@@ -156,6 +156,13 @@ def _steps(session):
   return collect_session_facts(session.rows, profile=_PROFILE).steps
 
 
+def _nullable_status_rows(session):
+  pd = pytest.importorskip("pandas")
+  frame = pd.DataFrame(session.rows)
+  frame["status"] = frame["status"].astype("string")
+  return [row._asdict() for row in frame.itertuples(index=False)]
+
+
 def _label(**overrides):
   fields = dict(
       session_id="sess-1",
@@ -605,6 +612,71 @@ class TestSessionFacts:
 
 
 class TestToolBlockers:
+
+  def test_nullable_status_on_clean_agent_completion(self):
+    session = _Session().start().add("AGENT_COMPLETED", status=None)
+    session.rows = [
+        row
+        for row in session.rows
+        if not row["event_type"].startswith("INVOCATION_")
+    ]
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert facts.completed
+    label = _by_rule(label_failed_session_rules(rows, profile=_PROFILE))[
+        "TB-NO-TOOLS"
+    ]
+    assert (label.failure_category, label.target_kind) == (
+        "tool blockers",
+        "gap_after_span",
+    )
+
+  def test_nullable_status_on_clean_invocation_completion(self):
+    session = _Session().start().add("INVOCATION_COMPLETED", status=None)
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert facts.completed
+    label = _by_rule(label_failed_session_rules(rows, profile=_PROFILE))[
+        "TB-NO-TOOLS"
+    ]
+    assert (label.failure_category, label.target_kind) == (
+        "tool blockers",
+        "gap_after_span",
+    )
+
+  def test_nullable_status_on_tool_error(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "backend unavailable", error=True)
+    session.rows[-1]["status"] = None
+    session.rows[-1]["error_message"] = None
+    session.answer("unknown")
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert facts.completed
+    assert facts.steps[-1].status == "ERROR"
+    assert _ids(label_failed_session_rules(rows, profile=_PROFILE)) == [
+        "TB-UNRECOVERED"
+    ]
+
+  def test_nullable_status_with_error_message(self):
+    session = (
+        _Session()
+        .start()
+        .add(
+            "INVOCATION_COMPLETED",
+            status=None,
+            error_message="backend unavailable",
+            span_id="terminal-error",
+        )
+    )
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert not facts.completed
+    label = _by_rule(label_failed_session_rules(rows, profile=_PROFILE))[
+        "TB-ABORT"
+    ]
+    assert label.span_id == "terminal-error"
+    assert "backend unavailable" in label.evidence
 
   def test_abort_anchors_to_the_first_error_outside_tool_rows(self):
     session = _Session().start()
