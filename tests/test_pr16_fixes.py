@@ -369,30 +369,45 @@ class TestCanonicalErrorPredicates:
 
   def test_trace_filter_has_error_uses_canonical_predicate(self):
     """TraceFilter.has_error should use full canonical SQL."""
+    from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
+    from bigquery_agent_analytics.event_semantics import NO_ERROR_SQL_PREDICATE
+
     filt = TraceFilter(has_error=True)
     where, _ = filt.to_sql_conditions()
-    assert "ENDS_WITH(event_type, '_ERROR')" in where
-    assert "error_message IS NOT NULL" in where
-    assert "status = 'ERROR'" in where
+    assert where == ERROR_SQL_PREDICATE
+    filt = TraceFilter(has_error=False)
+    where, _ = filt.to_sql_conditions()
+    assert where == NO_ERROR_SQL_PREDICATE
 
   def test_evaluator_query_uses_canonical_predicate(self):
     """SESSION_SUMMARY_QUERY should use canonical error predicate."""
     from bigquery_agent_analytics.evaluators import SESSION_SUMMARY_QUERY
+    from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
 
-    assert "ENDS_WITH(event_type, '_ERROR')" in SESSION_SUMMARY_QUERY
+    assert ERROR_SQL_PREDICATE in SESSION_SUMMARY_QUERY
+    SESSION_SUMMARY_QUERY.format(
+        project="p", dataset="d", table="t", where="TRUE"
+    )
 
   def test_insights_query_uses_canonical_predicate(self):
     """_SESSION_METADATA_QUERY should use canonical error predicate."""
+    from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
     from bigquery_agent_analytics.insights import _SESSION_METADATA_QUERY
 
-    assert "ENDS_WITH(event_type, '_ERROR')" in _SESSION_METADATA_QUERY
+    assert ERROR_SQL_PREDICATE in _SESSION_METADATA_QUERY
+    _SESSION_METADATA_QUERY.format(
+        project="p", dataset="d", table="t", where="TRUE"
+    )
 
   def test_feedback_unanswered_query_uses_canonical_predicate(self):
     """_FREQUENTLY_UNANSWERED_QUERY uses canonical error predicate."""
+    from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
     from bigquery_agent_analytics.feedback import _FREQUENTLY_UNANSWERED_QUERY
 
-    assert "ENDS_WITH(event_type, '_ERROR')" in _FREQUENTLY_UNANSWERED_QUERY
-    assert "error_message IS NOT NULL" in _FREQUENTLY_UNANSWERED_QUERY
+    assert ERROR_SQL_PREDICATE in _FREQUENTLY_UNANSWERED_QUERY
+    _FREQUENTLY_UNANSWERED_QUERY.format(
+        project="p", dataset="d", table="t", where="TRUE"
+    )
 
 
 # ================================================================== #
@@ -886,10 +901,14 @@ class TestEventSemanticsWired:
 
   def test_error_sql_predicate_canonical_form(self):
     from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
+    from bigquery_agent_analytics.event_semantics import NO_ERROR_SQL_PREDICATE
 
-    assert "ENDS_WITH(event_type, '_ERROR')" in ERROR_SQL_PREDICATE
-    assert "error_message IS NOT NULL" in ERROR_SQL_PREDICATE
-    assert "status = 'ERROR'" in ERROR_SQL_PREDICATE
+    assert "COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)" in (
+        ERROR_SQL_PREDICATE
+    )
+    assert "COALESCE(LOWER(TRIM(error_message)) NOT IN" in ERROR_SQL_PREDICATE
+    assert "COALESCE(status = 'ERROR', FALSE)" in ERROR_SQL_PREDICATE
+    assert NO_ERROR_SQL_PREDICATE == "NOT " + ERROR_SQL_PREDICATE
 
   def test_response_event_types_includes_llm_response(self):
     from bigquery_agent_analytics.event_semantics import RESPONSE_EVENT_TYPES

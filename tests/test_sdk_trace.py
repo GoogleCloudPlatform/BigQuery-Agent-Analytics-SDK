@@ -22,6 +22,8 @@ import json
 import pytest
 
 from bigquery_agent_analytics import trace as trace_module
+from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
+from bigquery_agent_analytics.event_semantics import NO_ERROR_SQL_PREDICATE
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ContentPart
 from bigquery_agent_analytics.trace import ObjectRef
@@ -834,7 +836,12 @@ class TestTraceFilter:
   def test_error_filter(self):
     filt = TraceFilter(has_error=True)
     where, _ = filt.to_sql_conditions()
-    assert "status = 'ERROR'" in where
+    assert where == ERROR_SQL_PREDICATE
+
+  def test_no_error_filter(self):
+    filt = TraceFilter(has_error=False)
+    where, _ = filt.to_sql_conditions()
+    assert where == NO_ERROR_SQL_PREDICATE
 
   def test_session_ids_filter(self):
     filt = TraceFilter(session_ids=["s1", "s2"])

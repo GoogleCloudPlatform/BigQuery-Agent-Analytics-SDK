@@ -42,6 +42,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from bigquery_agent_analytics.udf_kernels import _MISSING_ERROR_TEXT
 from bigquery_agent_analytics.udf_kernels import extract_response_text_from_dict
 from bigquery_agent_analytics.udf_kernels import is_error_event
 from bigquery_agent_analytics.udf_kernels import tool_outcome
@@ -62,19 +63,18 @@ __all__ = [
 ]
 
 
-# SQL fragment for use in BigQuery WHERE clauses.
+# Null-safe SQL fragments matching the Python kernel's error signals.
+_MISSING_ERROR_SQL_LITERALS = ", ".join(
+    f"'{value}'" for value in sorted(_MISSING_ERROR_TEXT)
+)
 ERROR_SQL_PREDICATE = (
-    "(ENDS_WITH(event_type, '_ERROR')"
-    " OR error_message IS NOT NULL"
-    " OR status = 'ERROR')"
+    "(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)"
+    " OR COALESCE(LOWER(TRIM(error_message)) NOT IN ("
+    f"{_MISSING_ERROR_SQL_LITERALS}), FALSE)"
+    " OR COALESCE(status = 'ERROR', FALSE))"
 )
 
-# Negated version for filtering out errors.
-NO_ERROR_SQL_PREDICATE = (
-    "NOT ENDS_WITH(event_type, '_ERROR')"
-    " AND error_message IS NULL"
-    " AND status != 'ERROR'"
-)
+NO_ERROR_SQL_PREDICATE = "NOT " + ERROR_SQL_PREDICATE
 
 
 # ------------------------------------------------------------------ #

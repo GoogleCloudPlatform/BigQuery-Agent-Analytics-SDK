@@ -43,6 +43,8 @@ import re
 from types import MappingProxyType
 from typing import Any, Optional, Sequence, Union
 
+from .event_semantics import ERROR_SQL_PREDICATE
+from .event_semantics import NO_ERROR_SQL_PREDICATE
 from .udf_kernels import has_error_signal
 
 _ANSI_RED = "\x1b[31m"
@@ -1494,17 +1496,9 @@ class TraceFilter:
           )
       )
     if self.has_error is True:
-      conditions.append(
-          "(ENDS_WITH(event_type, '_ERROR')"
-          " OR error_message IS NOT NULL"
-          " OR status = 'ERROR')"
-      )
+      conditions.append(ERROR_SQL_PREDICATE)
     elif self.has_error is False:
-      conditions.append(
-          "NOT ENDS_WITH(event_type, '_ERROR')"
-          " AND error_message IS NULL"
-          " AND status != 'ERROR'"
-      )
+      conditions.append(NO_ERROR_SQL_PREDICATE)
     if self.error_type:
       conditions.append("error_message LIKE @error_type")
       params.append(
