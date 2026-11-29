@@ -43,6 +43,8 @@ import re
 from types import MappingProxyType
 from typing import Any, Optional, Sequence, Union
 
+from .udf_kernels import has_error_signal
+
 _ANSI_RED = "\x1b[31m"
 _ANSI_YELLOW = "\x1b[33m"
 _ANSI_RESET = "\x1b[0m"
@@ -1004,10 +1006,8 @@ class Span:
     ends with ``_ERROR``, the ``error_message`` field is populated,
     or the ``status`` column is ``'ERROR'``.
     """
-    return (
-        self.event_type.endswith("_ERROR")
-        or self.error_message is not None
-        or self.status == "ERROR"
+    return self.event_type.endswith("_ERROR") or has_error_signal(
+        self.status, self.error_message
     )
 
   @property

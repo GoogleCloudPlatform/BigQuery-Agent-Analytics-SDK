@@ -37,6 +37,18 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+_MISSING_ERROR_TEXT = frozenset({"", "<na>", "nan", "none", "null", "nat"})
+
+
+def has_error_signal(status: Any, error_message: Any = None) -> bool:
+  """Returns whether a status or populated message indicates an error."""
+  if isinstance(status, str) and status == "ERROR":
+    return True
+  if error_message is None:
+    return False
+  return str(error_message).strip().lower() not in _MISSING_ERROR_TEXT
+
+
 # ------------------------------------------------------------------ #
 # Event Semantics Kernels                                              #
 # ------------------------------------------------------------------ #
@@ -57,10 +69,8 @@ def is_error_event(
       error_message: The error_message column value.
       status: The status column value.
   """
-  return (
-      event_type.endswith("_ERROR")
-      or error_message is not None
-      or status == "ERROR"
+  return event_type.endswith("_ERROR") or has_error_signal(
+      status, error_message
   )
 
 
@@ -74,7 +84,7 @@ def tool_outcome(event_type: str, status: str = "OK") -> str:
   Returns:
       One of ``"success"``, ``"error"``, or ``"in_progress"``.
   """
-  if event_type == "TOOL_ERROR" or status == "ERROR":
+  if event_type == "TOOL_ERROR" or has_error_signal(status):
     return "error"
   if event_type == "TOOL_COMPLETED":
     return "success"

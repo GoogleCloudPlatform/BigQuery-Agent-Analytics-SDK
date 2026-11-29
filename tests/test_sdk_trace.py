@@ -882,6 +882,15 @@ class TestSpanErrorVisibility:
     s = self._make_span(status="OK")
     assert s.is_error is False
 
+  def test_nullable_status_and_missing_messages_are_not_errors(self):
+    pd = pytest.importorskip("pandas")
+
+    for message in (None, "", "  ", pd.NA):
+      span = self._make_span(status=pd.NA, error_message=message)
+      assert span.has_error is False
+      assert span.is_error is False
+    assert self._make_span(status=pd.NA, error_message="boom").is_error is True
+
   def test_subtree_has_error_direct(self):
     s = self._make_span(status="ERROR")
     assert s.subtree_has_error is True

@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `Span.has_error`/`is_error`, `udf_kernels.is_error_event` and
+  `tool_outcome`, `label_failed_session_spans`, and EvalBench
+  `classify_sessions` paths no longer count or raise on nullable/non-string
+  statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
+  missing-text error messages; tool outcomes, span labels, and EvalBench
+  session classification check status only. Generated BigQuery Python UDF
+  bodies match this behavior; redeploy existing UDFs to pick it up (#621).
 - **`label_failed_session_rules()` / `collect_session_facts()` error-message
   handling (#602)** — error messages now mark terminal, model and tool rows
   as failed even when their status does not. An error on the deciding terminal
