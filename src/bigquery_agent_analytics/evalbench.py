@@ -63,6 +63,7 @@ from google.cloud import bigquery
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .failure_taxonomy import categorize_failed_session
+from .udf_kernels import has_error_signal
 
 if TYPE_CHECKING:
   from .trace import TraceFilter
@@ -1589,7 +1590,7 @@ def classify_sessions(
     scenario_id = _usable_text(attributes.get("evalbench_scenario_id"))
     if state["scenario_id"] is None and scenario_id is not None:
       state["scenario_id"] = scenario_id
-    if row.get("status") == "ERROR":
+    if has_error_signal(row.get("status")):
       state["process_failed"] = True
     if row.get("event_type") == "AGENT_COMPLETED":
       state["missing_completion"] = False

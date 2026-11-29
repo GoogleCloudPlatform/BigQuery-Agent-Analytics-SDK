@@ -83,6 +83,7 @@ from .native_events import _prompt_text
 from .native_events import _tool_names
 from .native_events import _TOOL_START_EVENT
 from .native_events import NativeAgentEventsRun
+from .udf_kernels import has_error_signal
 
 # Deterministic labels carry full confidence: the evidence is a checkable
 # fact of the event stream (an ERROR status, an absent event), not a judged
@@ -224,7 +225,7 @@ def label_failed_session_spans(
       (
           index
           for index, event in enumerate(ordered)
-          if event.get("status") == "ERROR"
+          if has_error_signal(event.get("status"))
       ),
       None,
   )

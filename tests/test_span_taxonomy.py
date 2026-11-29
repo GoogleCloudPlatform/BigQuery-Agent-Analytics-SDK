@@ -285,6 +285,38 @@ def test_a_session_no_flag_tripped_gets_no_span_labels() -> None:
   )
 
 
+def test_nullable_status_is_not_a_process_error_or_direct_anchor() -> None:
+  pd = pytest.importorskip("pandas")
+  session = "aa11bb22-3333-4444-8555-666677778888"
+  events = _with_spans(
+      [
+          _event(session, "USER_MESSAGE_RECEIVED", {"text_summary": "hi"}),
+          _event(session, "AGENT_COMPLETED", {"response": "done"}, offset=1),
+      ],
+      "10aa20bb30cc40dd50ee60ff70aa80bb",
+      ["1111111111111111", "2222222222222222"],
+  )
+  for event in events:
+    event["status"] = pd.NA
+
+  (verdict,) = classify_sessions(events, [])
+  assert verdict.process_failed is False
+  assert verdict.failed is False
+
+  labels = label_failed_session_spans(
+      events,
+      {
+          "process_failed": False,
+          "missing_completion": True,
+          "score_failed": False,
+      },
+      eval_id="aa11bb22",
+  )
+  assert len(labels) == 1
+  assert labels[0].span_id == "2222222222222222"
+  assert labels[0].target_kind == span_taxonomy.TARGET_GAP_AFTER_SPAN
+
+
 # --- direct ERROR spans and per-category anchoring ------------------------
 
 
