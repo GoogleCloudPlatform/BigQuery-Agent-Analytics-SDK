@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`label_failed_session_rules()` / `collect_session_facts()` error-message
+  handling (#602)** — error messages now mark terminal, model and tool rows
+  as failed even when their status does not. Failed terminal rows produce
+  `TB-ABORT`, and tool ends that carry only `error_message` produce
+  `TB-UNRECOVERED`; missing DataFrame values remain non-errors.
 - **`final_response` no longer returns a tool call, an empty turn or an
   earlier turn's answer** — the ADK plugin logs a model turn as its parts
   joined by ` | `: `text: '...'`, `call: <tool>` and others, or the bare
