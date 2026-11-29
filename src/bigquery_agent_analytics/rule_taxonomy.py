@@ -646,7 +646,8 @@ def collect_session_facts(
 
 def _is_error(span: Span) -> bool:
   return (
-      span.status == "ERROR"
+      isinstance(span.status, str)
+      and span.status == "ERROR"
       or str(span.event_type or "").endswith("_ERROR")
       or _error_text(span.error_message) is not None
   )
