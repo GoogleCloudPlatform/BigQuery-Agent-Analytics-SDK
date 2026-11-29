@@ -1,0 +1,238 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Parity tests for shipped deployment SQL."""
+
+from pathlib import Path
+import re
+import sqlite3
+import textwrap
+
+import pytest
+
+from bigquery_agent_analytics import udf_kernels
+from bigquery_agent_analytics.udf_sql_templates import generate_udf
+from bigquery_agent_analytics.udf_sql_templates import UDF_NAMES
+
+_ROOT = Path(__file__).parents[1]
+_REGISTER_SQL = _ROOT / "deploy" / "python_udf" / "register.sql"
+_CONTINUOUS_QUERY_FILES = (
+    Path("deploy/continuous_queries/bigtable_dashboard.sql"),
+    Path("deploy/continuous_queries/pubsub_alerting.sql"),
+    Path("deploy/continuous_queries/realtime_error_analysis.sql"),
+    Path("deploy/continuous_queries/session_scoring.sql"),
+    Path("examples/continuous_query_alerting.sql"),
+)
+_COLUMN_STYLE_FILES = (
+    "bigtable_dashboard.sql",
+    "session_scoring.sql",
+)
+_WHERE_CLAUSE_FILES = (
+    Path("deploy/continuous_queries/pubsub_alerting.sql"),
+    Path("deploy/continuous_queries/realtime_error_analysis.sql"),
+    Path("examples/continuous_query_alerting.sql"),
+)
+_UDF_BLOCK_RE = re.compile(
+    r"(?ms)^(?P<block>-- [^\n]+\n"
+    r"CREATE OR REPLACE FUNCTION "
+    r"`PROJECT\.UDF_DATASET\.(?P<name>bqaa_[a-z0-9_]+)`\(.*?^\"\"\";)$"
+)
+_OLD_ERROR_PREDICATE_RE = re.compile(
+    r"error_message\s+IS\s+NOT\s+NULL", re.IGNORECASE
+)
+_NORMALIZED_ERROR_PREDICATE_RE = re.compile(
+    r"LOWER\s*\(\s*TRIM\s*\(\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?error_message\s*\)\s*\)"
+    r"\s+NOT\s+IN\s*\((?P<values>[^)]*)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+_IS_ERROR_RE = re.compile(
+    r"(?ms)^\s*(?P<expression>\(COALESCE\(ENDS_WITH\(event_type, "
+    r"'_ERROR'\), FALSE\).*?\)) AS is_error,"
+)
+
+_PLAIN_ROWS = (
+    ("LLM_REQUEST", "", "OK"),
+    ("LLM_REQUEST", "  ", "OK"),
+    ("LLM_REQUEST", "null", "OK"),
+    ("LLM_REQUEST", "NaN", "OK"),
+    ("LLM_REQUEST", "<NA>", "OK"),
+    ("LLM_REQUEST", "boom", "OK"),
+    ("LLM_REQUEST", None, "ERROR"),
+    ("TOOL_ERROR", None, "OK"),
+    ("LLM_REQUEST", None, None),
+)
+
+
+def _read_required(path):
+  assert path.is_file(), f"Required deployment SQL is missing: {path}"
+  return path.read_text()
+
+
+def _extract_where_clause(sql):
+  """Returns the condition of the file's only WHERE clause."""
+  code = "\n".join(
+      line for line in sql.splitlines() if not line.lstrip().startswith("--")
+  )
+  parts = re.split(r"\bWHERE\b", code, flags=re.IGNORECASE)
+  assert len(parts) == 2, "Expected exactly one WHERE clause outside comments"
+  condition, semicolon, _ = parts[1].partition(";")
+  assert semicolon, "Could not find the semicolon ending the WHERE clause"
+  return condition.strip()
+
+
+def _extract_udf_blocks(sql):
+  matches = list(_UDF_BLOCK_RE.finditer(sql))
+  assert matches, "No UDF DDL blocks found in deploy/python_udf/register.sql"
+  blocks = {}
+  for match in matches:
+    name = match.group("name")
+    assert name not in blocks, f"Duplicate shipped UDF block: {name}"
+    blocks[name] = match.group("block")
+  return blocks
+
+
+def _split_udf(ddl):
+  marker = 'AS r"""'
+  assert ddl.count(marker) == 1
+  header, body = ddl.split(marker)
+  return header, body
+
+
+def _exec_udf(ddl, name):
+  start_marker = 'AS r"""'
+  start = ddl.index(start_marker) + len(start_marker)
+  end = ddl.index('""";', start)
+  namespace = {}
+  exec(textwrap.dedent(ddl[start:end]), namespace)  # noqa: S102
+  return namespace[name]
+
+
+def _udf_sources(name):
+  shipped = _extract_udf_blocks(_read_required(_REGISTER_SQL))[name]
+  generated = generate_udf(name, "PROJECT", "UDF_DATASET")
+  return shipped, generated
+
+
+def test_shipped_udfs_match_generated_spec():
+  blocks = _extract_udf_blocks(_read_required(_REGISTER_SQL))
+  assert set(blocks) == set(UDF_NAMES), (
+      "Shipped UDF names differ from UDF_NAMES: "
+      f"shipped={sorted(blocks)}, expected={sorted(UDF_NAMES)}"
+  )
+  assert len(blocks) == len(UDF_NAMES)
+
+  for name in UDF_NAMES:
+    shipped_header, shipped_body = _split_udf(blocks[name])
+    generated_header, generated_body = _split_udf(
+        generate_udf(name, "PROJECT", "UDF_DATASET")
+    )
+    # The shipped file wraps long parameter lists over several lines, so
+    # the DDL header is compared modulo whitespace; the Python body must
+    # match exactly.
+    assert shipped_header.split() == generated_header.split(), name
+    assert shipped_body == generated_body, name
+
+
+@pytest.mark.parametrize("source_index", (0, 1), ids=("shipped", "generated"))
+def test_error_udf_plain_behaviour_matches_kernels(source_index):
+  is_error_ddl = _udf_sources("bqaa_is_error_event")[source_index]
+  outcome_ddl = _udf_sources("bqaa_tool_outcome")[source_index]
+  is_error = _exec_udf(is_error_ddl, "bqaa_is_error_event")
+  outcome = _exec_udf(outcome_ddl, "bqaa_tool_outcome")
+
+  for event_type, error_message, status in _PLAIN_ROWS:
+    assert is_error(event_type, error_message, status) == (
+        udf_kernels.is_error_event(event_type, error_message, status)
+    )
+    assert outcome(event_type, status) == udf_kernels.tool_outcome(
+        event_type, status
+    )
+
+
+@pytest.mark.parametrize("source_index", (0, 1), ids=("shipped", "generated"))
+def test_error_udf_pd_na_status_matches_kernels(source_index):
+  pd = pytest.importorskip("pandas")
+  is_error_ddl = _udf_sources("bqaa_is_error_event")[source_index]
+  outcome_ddl = _udf_sources("bqaa_tool_outcome")[source_index]
+  is_error = _exec_udf(is_error_ddl, "bqaa_is_error_event")
+  outcome = _exec_udf(outcome_ddl, "bqaa_tool_outcome")
+
+  assert is_error("LLM_REQUEST", None, pd.NA) == (
+      udf_kernels.is_error_event("LLM_REQUEST", None, pd.NA)
+  )
+  assert outcome("TOOL_COMPLETED", pd.NA) == udf_kernels.tool_outcome(
+      "TOOL_COMPLETED", pd.NA
+  )
+
+
+@pytest.mark.parametrize("relative_path", _CONTINUOUS_QUERY_FILES, ids=str)
+def test_continuous_query_error_message_normalization(relative_path):
+  path = _ROOT / relative_path
+  sql = _read_required(path)
+  assert not _OLD_ERROR_PREDICATE_RE.search(sql)
+
+  literal_lists = [
+      frozenset(re.findall(r"'([^']*)'", match.group("values")))
+      for match in _NORMALIZED_ERROR_PREDICATE_RE.finditer(sql)
+  ]
+  assert (
+      udf_kernels._MISSING_ERROR_TEXT in literal_lists
+  ), f"{relative_path} does not contain the normalized error-message predicate"
+
+
+@pytest.mark.parametrize("relative_path", _WHERE_CLAUSE_FILES, ids=str)
+def test_where_clause_error_semantics_match_kernel(relative_path):
+  sql = _read_required(_ROOT / relative_path)
+  where_clause = _extract_where_clause(sql)
+  assert where_clause, f"Extracted an empty WHERE clause from {relative_path}"
+
+  connection = sqlite3.connect(":memory:")
+  query = (
+      f"SELECT CASE WHEN ({where_clause}) THEN 1 ELSE 0 END FROM "
+      "(SELECT ? AS event_type, ? AS error_message, ? AS status) AS e"
+  )
+  # These SQL files use event_type = 'TOOL_ERROR' rather than ENDS_WITH;
+  # _PLAIN_ROWS only includes TOOL_ERROR among error event types, so they agree.
+  for row in _PLAIN_ROWS:
+    result = connection.execute(query, row).fetchone()[0]
+    assert bool(result) == udf_kernels.is_error_event(*row)
+
+
+@pytest.mark.parametrize("filename", _COLUMN_STYLE_FILES)
+def test_column_style_is_error_sql_matches_kernel(filename):
+  path = _ROOT / "deploy" / "continuous_queries" / filename
+  sql = _read_required(path)
+  match = _IS_ERROR_RE.search(sql)
+  assert match, f"Could not extract is_error expression from {filename}"
+  expression = match.group("expression")
+
+  connection = sqlite3.connect(":memory:")
+  connection.create_function(
+      "ENDS_WITH",
+      2,
+      lambda value, suffix: (
+          None if value is None or suffix is None else value.endswith(suffix)
+      ),
+  )
+  query = (
+      f"SELECT {expression} FROM "
+      "(SELECT ? AS event_type, ? AS error_message, ? AS status)"
+  )
+  for row in _PLAIN_ROWS:
+    result = connection.execute(query, row).fetchone()[0]
+    assert bool(result) == udf_kernels.is_error_event(*row)
+
+  result = connection.execute(query, (None, None, None)).fetchone()[0]
+  assert result == 0

@@ -57,9 +57,10 @@ SELECT
   event_type = 'TOOL_ERROR' AS is_tool_error,
   event_type = 'LLM_REQUEST' AS is_llm_call,
   event_type = 'USER_MESSAGE_RECEIVED' AS is_user_turn,
-  (ENDS_WITH(event_type, '_ERROR')
-   OR error_message IS NOT NULL
-   OR status = 'ERROR') AS is_error,
+  (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
+   OR COALESCE(LOWER(TRIM(error_message)) NOT IN
+               ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+   OR COALESCE(status = 'ERROR', FALSE)) AS is_error,
   CAST(
     JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64
   ) AS latency_total_ms,
