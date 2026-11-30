@@ -1592,7 +1592,8 @@ def classify_sessions(
       state["scenario_id"] = scenario_id
     if has_error_signal(row.get("status")):
       state["process_failed"] = True
-    if row.get("event_type") == "AGENT_COMPLETED":
+    event_type = row.get("event_type")
+    if isinstance(event_type, str) and event_type == "AGENT_COMPLETED":
       state["missing_completion"] = False
 
   scores: dict[str, dict[str, list[Optional[float]]]] = {}

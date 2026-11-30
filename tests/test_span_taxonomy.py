@@ -197,6 +197,41 @@ def test_label_native_run_labels_only_the_failed_session() -> None:
   )
 
 
+def test_nullable_event_type_does_not_count_as_completed_sibling() -> None:
+  pd = pytest.importorskip("pandas")
+  nullable_gold = []
+  for event in _gold_events_with_spans():
+    event = dict(event)
+    if event["event_type"] == "AGENT_COMPLETED":
+      event["event_type"] = pd.NA
+    nullable_gold.append(event)
+  run = NativeAgentEventsRun.from_agent_events(
+      _stuck_events_with_spans() + nullable_gold,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  scores = {
+      row["session_id"]: row["score"]
+      for row in run.to_score_rows(import_version="v1")
+  }
+  assert scores[_SESSION_GOLD] == 0.0
+
+  labels = label_native_run(run, policy=_POLICY)
+
+  assert {label.session_id for label in labels} == {
+      _SESSION_STUCK,
+      _SESSION_GOLD,
+  }
+  blocker = {
+      label.failure_category: label
+      for label in labels
+      if label.session_id == _SESSION_STUCK
+  }["tool blockers"]
+  assert "check_inventory was never called" not in blocker.evidence
+  assert "no tool was ever started" in blocker.evidence
+
+
 # --- identity: joinable to the frozen eval_id rule ------------------------
 
 
@@ -315,6 +350,43 @@ def test_nullable_status_is_not_a_process_error_or_direct_anchor() -> None:
   assert len(labels) == 1
   assert labels[0].span_id == "2222222222222222"
   assert labels[0].target_kind == span_taxonomy.TARGET_GAP_AFTER_SPAN
+
+
+def test_nullable_status_row_is_never_chosen_as_the_direct_anchor() -> None:
+  pd = pytest.importorskip("pandas")
+  session = "bb22cc33-4444-4555-8666-777788889999"
+  events = _with_spans(
+      [
+          _event(
+              session,
+              "USER_MESSAGE_RECEIVED",
+              {"text_summary": "hi"},
+              status=pd.NA,
+          ),
+          _event(
+              session,
+              "TOOL_COMPLETED",
+              {"tool": "check_inventory"},
+              offset=1,
+              status="ERROR",
+              error_message="inventory backend timed out",
+          ),
+          _event(session, "AGENT_COMPLETED", {"response": "done"}, offset=2),
+      ],
+      "20aa30bb40cc50dd60ee70ff80aa90bb",
+      ["3333333333333333", "4444444444444444", "5555555555555555"],
+  )
+
+  (verdict,) = classify_sessions(events, [])
+  assert verdict.process_failed is True
+
+  labels = label_failed_session_spans(events, verdict, eval_id="bb22cc33")
+  assert len(labels) == 1
+  assert labels[0].failure_category == "tool blockers"
+  assert labels[0].span_id == "4444444444444444"
+  assert labels[0].target_kind == span_taxonomy.TARGET_SPAN
+  assert "status ERROR" in labels[0].evidence
+  assert "inventory backend timed out" in labels[0].evidence
 
 
 # --- direct ERROR spans and per-category anchoring ------------------------

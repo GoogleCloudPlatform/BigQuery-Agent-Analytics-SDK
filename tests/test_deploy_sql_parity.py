@@ -14,6 +14,7 @@
 
 """Parity tests for shipped deployment SQL."""
 
+from collections import Counter
 from pathlib import Path
 import re
 import sqlite3
@@ -48,6 +49,14 @@ _UDF_BLOCK_RE = re.compile(
     r"CREATE OR REPLACE FUNCTION "
     r"`PROJECT\.UDF_DATASET\.(?P<name>bqaa_[a-z0-9_]+)`\(.*?^\"\"\";)$"
 )
+_UDF_DECLARATION_RE = re.compile(
+    r"(?:^|;)\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:TEMP|TEMPORARY)\s+)?(?:(?:TABLE|AGGREGATE)\s+)?FUNCTION\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?P<name>(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?:\s*\.\s*(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*))*)\s*\(",
+    re.IGNORECASE | re.MULTILINE,
+)
 _OLD_ERROR_PREDICATE_RE = re.compile(
     r"error_message\s+IS\s+NOT\s+NULL", re.IGNORECASE
 )
@@ -76,6 +85,8 @@ _PLAIN_ROWS = (
     ("LLM_ERROR", "", "OK"),
     ("LLM_ERROR", None, "OK"),
     ("TOOL_ERROR", None, "OK"),
+    ("AGENT_ERROR", None, "OK"),
+    ("INVOCATION_ERROR", "", "OK"),
     ("LLM_REQUEST", None, None),
 )
 
@@ -120,6 +131,18 @@ def _extract_udf_blocks(sql):
   return blocks
 
 
+def _extract_udf_declarations(sql):
+  code = re.sub(r'(?is)\bAS\s*r?""".*?""";', ";", sql)
+  code = re.sub(r"(?s)/\*.*?\*/", "", code)
+  code = re.sub(r"(?m)--[^\n]*$", "", code)
+  matches = list(_UDF_DECLARATION_RE.finditer(code))
+  assert matches, "No UDF declarations found in deploy/python_udf/register.sql"
+  return Counter(
+      match.group("name").replace("`", "").split(".")[-1].lower()
+      for match in matches
+  )
+
+
 def _split_udf(ddl):
   marker = 'AS r"""'
   assert ddl.count(marker) == 1
@@ -160,6 +183,11 @@ def test_shipped_udfs_match_generated_spec():
     # match exactly.
     assert shipped_header.split() == generated_header.split(), name
     assert shipped_body == generated_body, name
+
+
+def test_register_sql_declares_each_udf_once():
+  declarations = _extract_udf_declarations(_read_required(_REGISTER_SQL))
+  assert declarations == Counter({name: 1 for name in UDF_NAMES})
 
 
 @pytest.mark.parametrize("source_index", (0, 1), ids=("shipped", "generated"))
@@ -224,6 +252,15 @@ def test_where_clause_error_semantics_match_kernel(relative_path):
     result = connection.execute(query, row).fetchone()[0]
     assert bool(result) == udf_kernels.is_error_event(*row)
 
+  # SQL-only rows: the Python kernel and UDF need an event type, so these
+  # pin the WHERE clause's own NULL handling.
+  for row, expected in (
+      ((None, "boom", "OK"), True),
+      ((None, None, None), False),
+  ):
+    result = connection.execute(query, row).fetchone()[0]
+    assert bool(result) is expected
+
 
 def test_continuous_query_alerting_severity_case():
   path = _ROOT / "examples" / "continuous_query_alerting.sql"
@@ -241,6 +278,8 @@ def test_continuous_query_alerting_severity_case():
       (("LLM_RESPONSE", "boom", "OK"), "medium"),
       (("LLM_RESPONSE", "null", "OK"), "low"),
       (("LLM_ERROR", "", "OK"), "medium"),
+      (("AGENT_ERROR", None, "OK"), "medium"),
+      (("INVOCATION_ERROR", "", "OK"), "medium"),
       (("TOOL_ERROR", "x", "ERROR"), "high"),
       (("LLM_REQUEST", "", "ERROR"), "critical"),
       (("LLM_ERROR", "x", "ERROR"), "critical"),

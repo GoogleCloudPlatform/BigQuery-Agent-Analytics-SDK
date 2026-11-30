@@ -16,12 +16,14 @@
 
 from datetime import datetime
 from datetime import timezone
+import json
 import threading
 from unittest.mock import AsyncMock
 from unittest.mock import call
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.cloud.bigquery.table import Row
 import pytest
 
 from bigquery_agent_analytics.client import Client
@@ -42,6 +44,10 @@ from bigquery_agent_analytics.trace_evaluator import ToolCall
 from bigquery_agent_analytics.trace_evaluator import TraceEvent
 from bigquery_agent_analytics.trace_evaluator import TraceReplayRunner
 from bigquery_agent_analytics.trace_evaluator import TrajectoryMetrics
+
+
+def _bigquery_row(**values):
+  return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
 
 
 class TestTraceEvent:
@@ -102,6 +108,94 @@ class TestTraceEvent:
 
     assert event.latency_ms == 300
 
+  @pytest.mark.parametrize("value", [None, float("nan")])
+  def test_from_bigquery_row_normalizes_non_string_values(self, value):
+    event = TraceEvent.from_bigquery_row(
+        {
+            "event_type": value,
+            "content": value,
+            "attributes": value,
+            "span_id": value,
+            "parent_span_id": value,
+            "invocation_id": value,
+        }
+    )
+
+    assert event.event_type == "UNKNOWN"
+    assert event.content == {}
+    assert event.attributes == {}
+    assert event.span_id is None
+    assert event.parent_span_id is None
+    assert event.invocation_id is None
+
+  @pytest.mark.parametrize("attributes", [["invalid"], False])
+  def test_from_bigquery_row_normalizes_non_dict_attributes(self, attributes):
+    event = TraceEvent.from_bigquery_row({"attributes": attributes})
+
+    assert event.attributes == {}
+
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (False, "false"),
+          (0, "0"),
+          ([], "[]"),
+          (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+      ],
+  )
+  def test_from_bigquery_row_keeps_decoded_json_answers(self, value, expected):
+    for content in (value, json.dumps(value)):
+      event = TraceEvent.from_bigquery_row(
+          _bigquery_row(
+              event_type="AGENT_RESPONSE", content=content, attributes={}
+          )
+      )
+
+      assert event.content == value
+      trace = SessionTrace(session_id="session", user_id="user", events=[event])
+      assert trace.extract_final_response() == expected
+
+  def test_from_bigquery_row_normalizes_nullable_values(self):
+    pd = pytest.importorskip("pandas")
+
+    event = TraceEvent.from_bigquery_row(
+        {
+            "event_type": pd.NA,
+            "content": pd.NA,
+            "attributes": pd.NA,
+            "span_id": pd.NA,
+            "parent_span_id": pd.NA,
+            "invocation_id": pd.NA,
+        }
+    )
+
+    assert event.event_type == "UNKNOWN"
+    assert event.content == {}
+    assert event.attributes == {}
+    assert event.span_id is None
+    assert event.parent_span_id is None
+    assert event.invocation_id is None
+
+  @pytest.mark.parametrize("value", [None, float("nan")])
+  def test_from_bigquery_row_missing_content_has_no_final_response(self, value):
+    event = TraceEvent.from_bigquery_row(
+        _bigquery_row(event_type="AGENT_RESPONSE", content=value, attributes={})
+    )
+
+    assert event.content == {}
+    trace = SessionTrace(session_id="session", user_id="user", events=[event])
+    assert trace.extract_final_response() is None
+
+  def test_from_bigquery_row_nullable_content_has_no_final_response(self):
+    pd = pytest.importorskip("pandas")
+    event = TraceEvent.from_bigquery_row(
+        _bigquery_row(event_type="AGENT_RESPONSE", content=pd.NA, attributes={})
+    )
+
+    assert event.content == {}
+    trace = SessionTrace(session_id="session", user_id="user", events=[event])
+    assert trace.extract_final_response() is None
+
 
 class TestSessionTrace:
   """Tests for SessionTrace class."""
@@ -159,6 +253,47 @@ class TestSessionTrace:
     assert tool_calls[0].status == "OK"
     assert tool_calls[1].tool_name == "format"
     assert tool_calls[1].status == "ERROR"
+
+  def test_extract_tool_trajectory_ignores_nullable_row_values(self):
+    pd = pytest.importorskip("pandas")
+    timestamp = datetime.now(timezone.utc)
+    events = [
+        TraceEvent.from_bigquery_row(
+            {
+                "event_type": pd.NA,
+                "timestamp": timestamp,
+                "content": pd.NA,
+                "attributes": pd.NA,
+                "span_id": pd.NA,
+            }
+        ),
+        TraceEvent.from_bigquery_row(
+            {
+                "event_type": "TOOL_STARTING",
+                "timestamp": timestamp,
+                "content": {"tool": "search", "args": {"q": "weather"}},
+                "attributes": {},
+                "span_id": "span-1",
+            }
+        ),
+        TraceEvent.from_bigquery_row(
+            {
+                "event_type": "TOOL_COMPLETED",
+                "timestamp": timestamp,
+                "content": {"tool": "search", "result": {"sunny": True}},
+                "attributes": {},
+                "span_id": "span-1",
+            }
+        ),
+    ]
+    trace = SessionTrace(session_id="sess-1", user_id=None, events=events)
+
+    tool_calls = trace.extract_tool_trajectory()
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].tool_name == "search"
+    assert tool_calls[0].args == {"q": "weather"}
+    assert tool_calls[0].result == {"sunny": True}
 
   @pytest.mark.parametrize("terminal_type", ["TOOL_COMPLETED", "TOOL_ERROR"])
   def test_extract_tool_trajectory_pairs_tied_terminal_before_start(
@@ -470,6 +605,44 @@ class TestBigQueryTraceEvaluator:
         table_id="test-table",
         client=mock_client,
     )
+
+  def test_nullable_span_ids_survive_session_trace_conversion(self):
+    pd = pytest.importorskip("pandas")
+    now = datetime.now(timezone.utc)
+    spans = [
+        Span.from_bigquery_row(
+            {
+                "event_type": "TOOL_STARTING",
+                "timestamp": now,
+                "content": {"tool": "search", "args": {"q": "weather"}},
+                "span_id": pd.NA,
+                "parent_span_id": pd.NA,
+                "invocation_id": pd.NA,
+            }
+        ),
+        Span.from_bigquery_row(
+            {
+                "event_type": "TOOL_COMPLETED",
+                "timestamp": now,
+                "content": {"tool": "search", "result": "sunny"},
+                "span_id": pd.NA,
+                "parent_span_id": pd.NA,
+                "invocation_id": pd.NA,
+            }
+        ),
+    ]
+    trace = Trace(trace_id="trace-1", session_id="sess-1", spans=spans)
+
+    converted = PerformanceEvaluator._to_session_trace(
+        trace, ["TOOL_STARTING", "TOOL_COMPLETED"]
+    )
+    tool_calls = converted.extract_tool_trajectory()
+
+    assert [event.span_id for event in converted.events] == [None, None]
+    assert [event.parent_span_id for event in converted.events] == [None, None]
+    assert [event.invocation_id for event in converted.events] == [None, None]
+    assert len(tool_calls) == 1
+    assert tool_calls[0].tool_name == "search"
 
   @pytest.mark.asyncio
   async def test_get_session_trace(self, evaluator, mock_client):
@@ -866,6 +1039,62 @@ class TestTraceReplayRunner:
     assert ctx.get_tool_response("greet") == {"message": "Hello!"}
 
   @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [
+          (False, "false"),
+          (0, "0"),
+          ([], "[]"),
+          (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+      ],
+  )
+  async def test_replay_session_keeps_decoded_llm_answers(
+      self, replay_runner, mock_evaluator, value, expected
+  ):
+    """A decoded non-object LLM answer replays as its JSON text (#631)."""
+    event = TraceEvent.from_bigquery_row(
+        {
+            "event_type": "LLM_RESPONSE",
+            "timestamp": datetime.now(timezone.utc),
+            "content": value,
+            "attributes": {},
+        }
+    )
+    mock_evaluator.get_session_trace = AsyncMock(
+        return_value=SessionTrace(
+            session_id="sess-631", user_id="user-1", events=[event]
+        )
+    )
+
+    ctx = await replay_runner.replay_session("sess-631", replay_mode="full")
+
+    assert ctx.get_llm_response(0) == expected
+
+  @pytest.mark.asyncio
+  async def test_replay_session_keeps_numpy_array_llm_answer(
+      self, replay_runner, mock_evaluator
+  ):
+    """A multi-element array answer replays instead of raising (#631)."""
+    np = pytest.importorskip("numpy")
+    event = TraceEvent.from_bigquery_row(
+        {
+            "event_type": "LLM_RESPONSE",
+            "timestamp": datetime.now(timezone.utc),
+            "content": np.array(["sku-1", "sku-2"]),
+            "attributes": {},
+        }
+    )
+    mock_evaluator.get_session_trace = AsyncMock(
+        return_value=SessionTrace(
+            session_id="sess-631", user_id="user-1", events=[event]
+        )
+    )
+
+    ctx = await replay_runner.replay_session("sess-631", replay_mode="full")
+
+    assert "sku-1" in ctx.get_llm_response(0)
+
+  @pytest.mark.asyncio
   async def test_replay_session_tool_only(self, replay_runner, mock_evaluator):
     """Test tool-only replay mode."""
     events = [
@@ -1031,6 +1260,49 @@ class TestPerformanceEvaluatorAdditions:
 
     assert scores["trajectory_exact_match"] == 1.0
     assert scores["step_efficiency"] == 1.0
+
+  @pytest.mark.asyncio
+  async def test_custom_rubric_serializes_numpy_scalar_content(self, evaluator):
+    np = pytest.importorskip("numpy")
+    trace = SessionTrace(
+        session_id="sess-123",
+        user_id=None,
+        events=[
+            TraceEvent(
+                event_type="AGENT_RESPONSE",
+                agent=None,
+                timestamp=datetime.now(timezone.utc),
+                content=np.int64(3),
+                attributes={},
+            )
+        ],
+    )
+    evaluator.add_rubric(
+        name="numeric_answer",
+        prompt_template="{trace_text}",
+        score_key="score",
+    )
+    evaluator.llm_judge_evaluate = AsyncMock(
+        return_value=(
+            {
+                "llm_judge_sentiment": 1.0,
+                "llm_judge_hallucination": 1.0,
+            },
+            None,
+        )
+    )
+    evaluator._evaluate_custom_rubric = AsyncMock(
+        return_value=(1.0, "numeric content accepted")
+    )
+
+    result = await evaluator.evaluate_session(
+        session_id="sess-123", trace=trace, use_llm_judge=True
+    )
+
+    assert result.eval_status == EvalStatus.PASSED
+    assert result.scores["numeric_answer"] == 1.0
+    trace_text = evaluator._evaluate_custom_rubric.await_args.args[1]
+    assert trace_text == 'AGENT_RESPONSE: "3"'
 
   @pytest.mark.asyncio
   async def test_llm_judge_evaluate_one_sided(self, evaluator):

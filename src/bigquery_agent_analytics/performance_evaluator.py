@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import collections.abc
 import copy
 from dataclasses import dataclass
 from dataclasses import field
@@ -62,7 +63,10 @@ from bigquery_agent_analytics.utils import strip_markdown_fences
 
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
+from .trace import _answer_text
 from .trace import _final_answer
+from .trace import _is_missing
+from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
 from .trace import TraceScope
@@ -100,7 +104,7 @@ class TraceEvent:
   event_type: str
   agent: Optional[str]
   timestamp: datetime
-  content: dict[str, Any]
+  content: Any
   attributes: dict[str, Any]
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
@@ -118,7 +122,7 @@ class TraceEvent:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
         content = {"raw": content}
-    elif content is None:
+    if _is_missing(content):
       content = {}
 
     attributes = row.get("attributes")
@@ -127,8 +131,12 @@ class TraceEvent:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
         attributes = {}
-    elif attributes is None:
+    elif not isinstance(attributes, dict):
       attributes = {}
+
+    event_type = row.get("event_type", "UNKNOWN")
+    if not isinstance(event_type, str):
+      event_type = "UNKNOWN"
 
     latency_ms = row.get("latency_ms")
     if isinstance(latency_ms, str):
@@ -141,17 +149,17 @@ class TraceEvent:
       latency_ms = latency_ms.get("total_ms")
 
     return cls(
-        event_type=row.get("event_type", "UNKNOWN"),
+        event_type=event_type,
         agent=row.get("agent"),
         timestamp=row.get("timestamp", datetime.now()),
         content=content,
         attributes=attributes,
-        span_id=row.get("span_id"),
-        parent_span_id=row.get("parent_span_id"),
+        span_id=_str_or_none(row.get("span_id")),
+        parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
         status=row.get("status", "OK"),
         error_message=row.get("error_message"),
-        invocation_id=row.get("invocation_id"),
+        invocation_id=_str_or_none(row.get("invocation_id")),
     )
 
 
@@ -187,13 +195,23 @@ class SessionTrace:
     tool_starts: dict[tuple[str, str], deque[TraceEvent]] = {}
     for event in self.events:
       if event.event_type == "TOOL_STARTING":
-        tool_name = event.content.get("tool", "unknown")
+        content = (
+            event.content
+            if isinstance(event.content, collections.abc.Mapping)
+            else {}
+        )
+        tool_name = content.get("tool", "unknown")
         key = ("span", event.span_id) if event.span_id else ("tool", tool_name)
         tool_starts.setdefault(key, deque()).append(event)
 
     for event in self.events:
       if event.event_type == "TOOL_COMPLETED":
-        tool_name = event.content.get("tool", "unknown")
+        content = (
+            event.content
+            if isinstance(event.content, collections.abc.Mapping)
+            else {}
+        )
+        tool_name = content.get("tool", "unknown")
         key = ("span", event.span_id) if event.span_id else ("tool", tool_name)
         starts = tool_starts.get(key)
         start_event = None
@@ -202,20 +220,30 @@ class SessionTrace:
 
         args = {}
         if start_event:
-          args = start_event.content.get("args", {})
+          start_content = (
+              start_event.content
+              if isinstance(start_event.content, collections.abc.Mapping)
+              else {}
+          )
+          args = start_content.get("args", {})
 
         tool_calls.append(
             ToolCall(
                 tool_name=tool_name,
                 args=args,
-                result=event.content.get("result"),
+                result=content.get("result"),
                 status="OK",
                 latency_ms=event.latency_ms,
             )
         )
 
       elif event.event_type == "TOOL_ERROR":
-        tool_name = event.content.get("tool", "unknown")
+        content = (
+            event.content
+            if isinstance(event.content, collections.abc.Mapping)
+            else {}
+        )
+        tool_name = content.get("tool", "unknown")
         key = ("span", event.span_id) if event.span_id else ("tool", tool_name)
         starts = tool_starts.get(key)
         start_event = None
@@ -224,7 +252,12 @@ class SessionTrace:
 
         args = {}
         if start_event:
-          args = start_event.content.get("args", {})
+          start_content = (
+              start_event.content
+              if isinstance(start_event.content, collections.abc.Mapping)
+              else {}
+          )
+          args = start_content.get("args", {})
 
         tool_calls.append(
             ToolCall(
@@ -856,7 +889,8 @@ Required JSON format:
       feedback_parts = [llm_feedback] if llm_feedback else []
       if self._custom_rubrics:
         trace_text = "\n".join(
-            f"{e.event_type}: {json.dumps(e.content)}" for e in trace.events
+            f"{e.event_type}: {json.dumps(e.content, default=str)}"
+            for e in trace.events
         )
         for rubric in self._custom_rubrics:
           try:
@@ -1282,13 +1316,20 @@ class TraceReplayRunner:
         response_text = ""
         if isinstance(content, dict):
           response_text = content.get("response", "")
-        elif content:
-          response_text = str(content)
+        elif not _is_missing(content):
+          # A kept JSON answer (false, 0, a list or an array) has no truth
+          # value to test; it replays as the text final_response shows.
+          response_text = _answer_text(content)
         replay_context.inject_llm_response(response_text)
 
       elif event.event_type == "TOOL_COMPLETED":
-        tool_name = event.content.get("tool", "unknown")
-        result = event.content.get("result")
+        content = (
+            event.content
+            if isinstance(event.content, collections.abc.Mapping)
+            else {}
+        )
+        tool_name = content.get("tool", "unknown")
+        result = content.get("result")
         replay_context.inject_tool_response(tool_name, result)
 
       # Invoke callback if provided

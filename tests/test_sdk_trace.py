@@ -19,6 +19,7 @@ from datetime import datetime
 from datetime import timezone
 import json
 
+from google.cloud.bigquery.table import Row
 import pytest
 
 from bigquery_agent_analytics import trace as trace_module
@@ -37,6 +38,10 @@ from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 from bigquery_agent_analytics.trace import TraceSelector
 from bigquery_agent_analytics.trace import UNSET
+
+
+def _bigquery_row(**values):
+  return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
 
 
 class TestSpan:
@@ -92,6 +97,21 @@ class TestSpan:
     assert span.event_type == "UNKNOWN"
     assert span.has_error is False
 
+  def test_from_bigquery_row_normalizes_nullable_correlation_ids(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row(
+        {
+            "span_id": pd.NA,
+            "parent_span_id": pd.NA,
+            "invocation_id": pd.NA,
+        }
+    )
+
+    assert span.span_id is None
+    assert span.parent_span_id is None
+    assert span.invocation_id is None
+
   def test_from_bigquery_row_json_latency(self):
     row = {
         "event_type": "LLM_RESPONSE",
@@ -139,6 +159,112 @@ class TestSpan:
     assert len(span.content_parts) == 1
     assert span.content_parts[0].mime_type == "image/png"
     assert span.content_parts[0].uri == "gs://bucket/img.png"
+
+  @pytest.mark.parametrize(
+      "content_parts", [None, float("nan"), "not-parts", {"text": "no"}, 1]
+  )
+  def test_from_bigquery_row_ignores_non_sequence_content_parts(
+      self, content_parts
+  ):
+    span = Span.from_bigquery_row({"content_parts": content_parts})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_ignores_nullable_content_parts(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row({"content_parts": pd.NA})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_accepts_numpy_content_parts(self):
+    np = pytest.importorskip("numpy")
+    parts = np.array(
+        [
+            {"mime_type": "text/plain", "text": "first"},
+            {"mime_type": "text/plain", "text": "second"},
+        ],
+        dtype=object,
+    )
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == ["first", "second"]
+    assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
+  def test_from_bigquery_row_normalizes_nullable_content_and_attributes(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row({"content": pd.NA, "attributes": pd.NA})
+
+    assert span.content == {}
+    assert span.attributes == {}
+
+  @pytest.mark.parametrize("value", [None, float("nan")])
+  def test_from_bigquery_row_normalizes_missing_content_and_attributes(
+      self, value
+  ):
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=value, attributes=value
+        )
+    )
+
+    assert span.content == {}
+    assert span.attributes == {}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response is None
+
+  def test_from_bigquery_row_normalizes_nullable_content_and_attributes_row(
+      self,
+  ):
+    pd = pytest.importorskip("pandas")
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=pd.NA, attributes=pd.NA
+        )
+    )
+
+    assert span.content == {}
+    assert span.attributes == {}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response is None
+
+  @pytest.mark.parametrize("attributes", [["invalid"], False])
+  def test_from_bigquery_row_normalizes_non_dict_attributes(self, attributes):
+    span = Span.from_bigquery_row({"attributes": attributes})
+
+    assert span.attributes == {}
+
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (False, "false"),
+          (0, "0"),
+          ([], "[]"),
+          (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+      ],
+  )
+  def test_from_bigquery_row_keeps_decoded_json_answers(self, value, expected):
+    for content in (value, json.dumps(value)):
+      span = Span.from_bigquery_row(
+          _bigquery_row(
+              event_type="AGENT_RESPONSE", content=content, attributes={}
+          )
+      )
+
+      assert span.content == value
+      assert span.summary == expected
+      trace = Trace(trace_id="trace", session_id="session", spans=[span])
+      assert trace.final_response == expected
+
+  def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
+    span = Span.from_bigquery_row(
+        {"content": {"text": "hello"}, "attributes": {"model": "test"}}
+    )
+
+    assert span.content == {"text": "hello"}
+    assert span.attributes == {"model": "test"}
 
   def test_label_tool_event(self):
     span = Span(
@@ -914,6 +1040,16 @@ class TestSpanErrorVisibility:
   def test_is_error_false(self):
     s = self._make_span(status="OK")
     assert s.is_error is False
+
+  def test_none_event_type_uses_status_for_error_detection(self):
+    assert self._make_span(event_type=None, status="OK").has_error is False
+    assert self._make_span(event_type=None, status="ERROR").has_error is True
+
+  def test_nullable_event_type_uses_status_for_error_detection(self):
+    pd = pytest.importorskip("pandas")
+
+    assert self._make_span(event_type=pd.NA, status="OK").has_error is False
+    assert self._make_span(event_type=pd.NA, status="ERROR").has_error is True
 
   def test_nullable_status_and_missing_messages_are_not_errors(self):
     pd = pytest.importorskip("pandas")
