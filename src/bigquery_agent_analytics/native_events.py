@@ -1554,13 +1554,13 @@ class NativeAgentEventsRun(EvalBenchRun):
     for session_id in sorted(kept):
       events = kept[session_id]
       completed = any(
-          event.get("event_type") == _COMPLETION_EVENT for event in events
+          _event_type(event) == _COMPLETION_EVENT for event in events
       )
       marker_index = next(
           (
               index
               for index, event in enumerate(events)
-              if event.get("event_type") == _PROMPT_EVENT
+              if _event_type(event) == _PROMPT_EVENT
           ),
           0,
       )
@@ -1636,7 +1636,7 @@ class NativeAgentEventsRun(EvalBenchRun):
     for session_id in sorted(kept):
       events = kept[session_id]
       completed = any(
-          event.get("event_type") == _COMPLETION_EVENT for event in events
+          _event_type(event) == _COMPLETION_EVENT for event in events
       )
       fact = {
           "session_id": session_id,
@@ -1674,7 +1674,7 @@ class NativeAgentEventsRun(EvalBenchRun):
     skipped: list[str] = []
     for session_id, entries in sessions.items():
       ordered = [row for _, _, row in sorted(entries, key=lambda e: e[:2])]
-      if any(row.get("event_type") == _PROMPT_EVENT for row in ordered):
+      if any(_event_type(row) == _PROMPT_EVENT for row in ordered):
         kept[session_id] = ordered
       else:
         skipped.append(session_id)
@@ -1733,7 +1733,7 @@ def _native_scenario_ids(session_ids: tuple[str, ...]) -> dict[str, str]:
 def _prompt_text(events: list[dict[str, Any]]) -> Optional[str]:
   """The session's real prompt: first ``USER_MESSAGE_RECEIVED`` text."""
   for event in events:
-    if event.get("event_type") != _PROMPT_EVENT:
+    if _event_type(event) != _PROMPT_EVENT:
       continue
     content = _structured(event.get("content"))
     if isinstance(content, Mapping):
@@ -1750,6 +1750,12 @@ def _text_or_none(value: Any) -> Optional[str]:
   return None if value is None else str(value)
 
 
+def _event_type(row: Mapping[str, Any]) -> Optional[str]:
+  """Return a raw row's event type only when it is an exact string."""
+  value = row.get("event_type")
+  return value if isinstance(value, str) else None
+
+
 def native_next_action(
     session_events: Sequence[Mapping[str, Any]],
     *,
@@ -1763,7 +1769,7 @@ def native_next_action(
   "the agent never answered ... never called check_inventory".
   """
   completed = any(
-      event.get("event_type") == _COMPLETION_EVENT for event in session_events
+      _event_type(event) == _COMPLETION_EVENT for event in session_events
   )
   if completed:
     return (
@@ -1793,7 +1799,7 @@ def native_next_action(
 def _tool_names(events: Sequence[Mapping[str, Any]]) -> set[str]:
   names: set[str] = set()
   for event in events:
-    if event.get("event_type") != _TOOL_START_EVENT:
+    if _event_type(event) != _TOOL_START_EVENT:
       continue
     content = _structured(event.get("content"))
     if isinstance(content, Mapping):

@@ -906,7 +906,7 @@ class Span:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
         content = {"raw": content}
-    elif content is None:
+    elif not isinstance(content, dict):
       content = {}
 
     attributes = row.get("attributes")
@@ -915,7 +915,7 @@ class Span:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
         attributes = {}
-    elif attributes is None:
+    elif not isinstance(attributes, dict):
       attributes = {}
 
     # Correlation IDs (#312). A column projected by a per-event view wins
@@ -958,7 +958,13 @@ class Span:
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
-    if parts_raw:
+    if (
+        isinstance(parts_raw, collections.abc.Iterable)
+        and isinstance(parts_raw, collections.abc.Sized)
+        and not isinstance(
+            parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
+        )
+    ):
       for p in parts_raw:
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
@@ -987,14 +993,14 @@ class Span:
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
         attributes=attributes,
-        span_id=row.get("span_id"),
-        parent_span_id=row.get("parent_span_id"),
+        span_id=_str_or_none(row.get("span_id")),
+        parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
         status=row.get("status", "OK"),
         error_message=row.get("error_message"),
         content_parts=content_parts,
         session_id=row.get("session_id"),
-        invocation_id=row.get("invocation_id"),
+        invocation_id=_str_or_none(row.get("invocation_id")),
         user_id=row.get("user_id"),
         trace_id=row.get("trace_id"),
         time_to_first_token_ms=time_to_first_token_ms,
@@ -1012,9 +1018,9 @@ class Span:
     ends with ``_ERROR``, the ``error_message`` field is populated,
     or the ``status`` column is ``'ERROR'``.
     """
-    return self.event_type.endswith("_ERROR") or has_error_signal(
-        self.status, self.error_message
-    )
+    return (
+        isinstance(self.event_type, str) and self.event_type.endswith("_ERROR")
+    ) or has_error_signal(self.status, self.error_message)
 
   @property
   def is_error(self) -> bool:
