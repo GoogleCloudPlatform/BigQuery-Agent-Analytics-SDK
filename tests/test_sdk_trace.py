@@ -66,6 +66,32 @@ class TestSpan:
     assert span.status == "OK"
     assert span.session_id == "sess-1"
 
+  def test_from_bigquery_row_nullable_event_type_is_unknown(self):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame(
+        [
+            {
+                "event_type": "LLM_RESPONSE",
+                "agent": "agent",
+                "timestamp": datetime.now(timezone.utc),
+            }
+        ]
+    )
+    frame["event_type"] = frame["event_type"].astype("string")
+    frame.loc[0, "event_type"] = pd.NA
+    row = next(frame.itertuples(index=False))._asdict()
+
+    span = Span.from_bigquery_row(row)
+
+    assert span.event_type == "UNKNOWN"
+    assert span.has_error is False
+
+  def test_from_bigquery_row_none_event_type_is_unknown(self):
+    span = Span.from_bigquery_row({"event_type": None})
+
+    assert span.event_type == "UNKNOWN"
+    assert span.has_error is False
+
   def test_from_bigquery_row_json_latency(self):
     row = {
         "event_type": "LLM_RESPONSE",
@@ -1219,6 +1245,44 @@ class TestSpanOtelCorrelation:
     assert span.otel_span_id == self._OTEL_SPAN_ID
     assert span.otel_trace_id == self._OTEL_TRACE_ID
     assert span.source_event_id == "evt-123"
+
+  @pytest.mark.parametrize(
+      ("field", "expected"),
+      [
+          ("otel_span_id", _OTEL_SPAN_ID),
+          ("otel_trace_id", _OTEL_TRACE_ID),
+          ("source_event_id", "evt-123"),
+      ],
+  )
+  def test_nullable_view_column_falls_back_to_attributes(self, field, expected):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame([self._row(attributes=self._attributes())])
+    frame[field] = "projected"
+    frame[field] = frame[field].astype("string")
+    frame.loc[0, field] = pd.NA
+    row = next(frame.itertuples(index=False))._asdict()
+
+    span = Span.from_bigquery_row(row)
+
+    assert getattr(span, field) == expected
+
+  @pytest.mark.parametrize(
+      ("field", "expected"),
+      [
+          ("otel_span_id", _OTEL_SPAN_ID),
+          ("otel_trace_id", _OTEL_TRACE_ID),
+          ("source_event_id", "evt-123"),
+      ],
+  )
+  @pytest.mark.parametrize("missing", [None, float("nan"), ""])
+  def test_other_missing_view_columns_fall_back_to_attributes(
+      self, field, expected, missing
+  ):
+    row = self._row(attributes=self._attributes(), **{field: missing})
+
+    span = Span.from_bigquery_row(row)
+
+    assert getattr(span, field) == expected
 
   @pytest.mark.parametrize(
       "attributes",

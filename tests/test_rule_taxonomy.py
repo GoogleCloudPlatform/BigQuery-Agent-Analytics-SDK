@@ -601,6 +601,16 @@ class TestSessionFacts:
     session.answer("42")
     assert collect_session_facts(session.rows).completed
 
+  def test_tolerates_a_nullable_missing_event_type(self):
+    pd = pytest.importorskip("pandas")
+    session = _Session().start()
+    session.add(None)
+    session.answer("42")
+    frame = pd.DataFrame(session.rows)
+    frame["event_type"] = frame["event_type"].astype("string")
+    rows = [row._asdict() for row in frame.itertuples(index=False)]
+    assert collect_session_facts(rows).completed
+
   def test_rejects_several_sessions(self):
     rows = _Session("a").start().rows + _Session("b").start().rows
     with pytest.raises(ValueError, match="per-session"):

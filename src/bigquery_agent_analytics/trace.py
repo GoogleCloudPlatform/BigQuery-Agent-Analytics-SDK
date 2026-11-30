@@ -927,17 +927,21 @@ class Span:
     adk_dict = attrs.get("adk")
     if not isinstance(adk_dict, dict):
       adk_dict = {}
-    otel_span_id = row.get("otel_span_id") or _str_or_none(
+    otel_span_id = _str_or_none(row.get("otel_span_id")) or _str_or_none(
         otel_dict.get("span_id")
     )
-    otel_trace_id = row.get("otel_trace_id") or _str_or_none(
+    otel_trace_id = _str_or_none(row.get("otel_trace_id")) or _str_or_none(
         otel_dict.get("trace_id")
     )
     source_event_id = (
-        row.get("source_event_id")
+        _str_or_none(row.get("source_event_id"))
         or _str_or_none(adk_dict.get("source_event_id"))
         or _str_or_none(attrs.get("source_event_id"))
     )
+
+    event_type = row.get("event_type", "UNKNOWN")
+    if not isinstance(event_type, str):
+      event_type = "UNKNOWN"
 
     latency_ms = row.get("latency_ms")
     time_to_first_token_ms = None
@@ -978,7 +982,7 @@ class Span:
         )
 
     return cls(
-        event_type=row.get("event_type", "UNKNOWN"),
+        event_type=event_type,
         agent=row.get("agent"),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
