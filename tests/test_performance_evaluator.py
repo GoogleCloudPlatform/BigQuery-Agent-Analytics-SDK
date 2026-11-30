@@ -102,6 +102,47 @@ class TestTraceEvent:
 
     assert event.latency_ms == 300
 
+  @pytest.mark.parametrize("value", [None, float("nan"), ["invalid"]])
+  def test_from_bigquery_row_normalizes_non_string_values(self, value):
+    event = TraceEvent.from_bigquery_row(
+        {
+            "event_type": value,
+            "content": value,
+            "attributes": value,
+            "span_id": value,
+            "parent_span_id": value,
+            "invocation_id": value,
+        }
+    )
+
+    assert event.event_type == "UNKNOWN"
+    assert event.content == {}
+    assert event.attributes == {}
+    assert event.span_id is None
+    assert event.parent_span_id is None
+    assert event.invocation_id is None
+
+  def test_from_bigquery_row_normalizes_nullable_values(self):
+    pd = pytest.importorskip("pandas")
+
+    event = TraceEvent.from_bigquery_row(
+        {
+            "event_type": pd.NA,
+            "content": pd.NA,
+            "attributes": pd.NA,
+            "span_id": pd.NA,
+            "parent_span_id": pd.NA,
+            "invocation_id": pd.NA,
+        }
+    )
+
+    assert event.event_type == "UNKNOWN"
+    assert event.content == {}
+    assert event.attributes == {}
+    assert event.span_id is None
+    assert event.parent_span_id is None
+    assert event.invocation_id is None
+
 
 class TestSessionTrace:
   """Tests for SessionTrace class."""
@@ -159,6 +200,47 @@ class TestSessionTrace:
     assert tool_calls[0].status == "OK"
     assert tool_calls[1].tool_name == "format"
     assert tool_calls[1].status == "ERROR"
+
+  def test_extract_tool_trajectory_ignores_nullable_row_values(self):
+    pd = pytest.importorskip("pandas")
+    timestamp = datetime.now(timezone.utc)
+    events = [
+        TraceEvent.from_bigquery_row(
+            {
+                "event_type": pd.NA,
+                "timestamp": timestamp,
+                "content": pd.NA,
+                "attributes": pd.NA,
+                "span_id": pd.NA,
+            }
+        ),
+        TraceEvent.from_bigquery_row(
+            {
+                "event_type": "TOOL_STARTING",
+                "timestamp": timestamp,
+                "content": {"tool": "search", "args": {"q": "weather"}},
+                "attributes": {},
+                "span_id": "span-1",
+            }
+        ),
+        TraceEvent.from_bigquery_row(
+            {
+                "event_type": "TOOL_COMPLETED",
+                "timestamp": timestamp,
+                "content": {"tool": "search", "result": {"sunny": True}},
+                "attributes": {},
+                "span_id": "span-1",
+            }
+        ),
+    ]
+    trace = SessionTrace(session_id="sess-1", user_id=None, events=events)
+
+    tool_calls = trace.extract_tool_trajectory()
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].tool_name == "search"
+    assert tool_calls[0].args == {"q": "weather"}
+    assert tool_calls[0].result == {"sunny": True}
 
   @pytest.mark.parametrize("terminal_type", ["TOOL_COMPLETED", "TOOL_ERROR"])
   def test_extract_tool_trajectory_pairs_tied_terminal_before_start(
@@ -470,6 +552,44 @@ class TestBigQueryTraceEvaluator:
         table_id="test-table",
         client=mock_client,
     )
+
+  def test_nullable_span_ids_survive_session_trace_conversion(self):
+    pd = pytest.importorskip("pandas")
+    now = datetime.now(timezone.utc)
+    spans = [
+        Span.from_bigquery_row(
+            {
+                "event_type": "TOOL_STARTING",
+                "timestamp": now,
+                "content": {"tool": "search", "args": {"q": "weather"}},
+                "span_id": pd.NA,
+                "parent_span_id": pd.NA,
+                "invocation_id": pd.NA,
+            }
+        ),
+        Span.from_bigquery_row(
+            {
+                "event_type": "TOOL_COMPLETED",
+                "timestamp": now,
+                "content": {"tool": "search", "result": "sunny"},
+                "span_id": pd.NA,
+                "parent_span_id": pd.NA,
+                "invocation_id": pd.NA,
+            }
+        ),
+    ]
+    trace = Trace(trace_id="trace-1", session_id="sess-1", spans=spans)
+
+    converted = PerformanceEvaluator._to_session_trace(
+        trace, ["TOOL_STARTING", "TOOL_COMPLETED"]
+    )
+    tool_calls = converted.extract_tool_trajectory()
+
+    assert [event.span_id for event in converted.events] == [None, None]
+    assert [event.parent_span_id for event in converted.events] == [None, None]
+    assert [event.invocation_id for event in converted.events] == [None, None]
+    assert len(tool_calls) == 1
+    assert tool_calls[0].tool_name == "search"
 
   @pytest.mark.asyncio
   async def test_get_session_trace(self, evaluator, mock_client):

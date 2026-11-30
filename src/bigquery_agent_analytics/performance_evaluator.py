@@ -63,6 +63,7 @@ from bigquery_agent_analytics.utils import strip_markdown_fences
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _final_answer
+from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
 from .trace import TraceScope
@@ -118,7 +119,7 @@ class TraceEvent:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
         content = {"raw": content}
-    elif content is None:
+    elif not isinstance(content, dict):
       content = {}
 
     attributes = row.get("attributes")
@@ -127,8 +128,12 @@ class TraceEvent:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
         attributes = {}
-    elif attributes is None:
+    elif not isinstance(attributes, dict):
       attributes = {}
+
+    event_type = row.get("event_type", "UNKNOWN")
+    if not isinstance(event_type, str):
+      event_type = "UNKNOWN"
 
     latency_ms = row.get("latency_ms")
     if isinstance(latency_ms, str):
@@ -141,17 +146,17 @@ class TraceEvent:
       latency_ms = latency_ms.get("total_ms")
 
     return cls(
-        event_type=row.get("event_type", "UNKNOWN"),
+        event_type=event_type,
         agent=row.get("agent"),
         timestamp=row.get("timestamp", datetime.now()),
         content=content,
         attributes=attributes,
-        span_id=row.get("span_id"),
-        parent_span_id=row.get("parent_span_id"),
+        span_id=_str_or_none(row.get("span_id")),
+        parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
         status=row.get("status", "OK"),
         error_message=row.get("error_message"),
-        invocation_id=row.get("invocation_id"),
+        invocation_id=_str_or_none(row.get("invocation_id")),
     )
 
 
