@@ -23,16 +23,21 @@ and fail on any difference that the export does not explain:
    rewrites allowed below: defaults Grafana fills in (FILLED_DEFAULTS, with
    their exact values), schema-migration changes (_panel_change_allowed), and
    the export's own changes (constants and the data source become __inputs
-   references, query variables lose their saved state).
+   references, query variables lose their saved state). Panels keep their
+   order and nesting and variables their order, so a duplicate cannot hide
+   behind the entry it shadows, and values match in JSON type as well, so
+   true does not pass for 1.
 2. Export-only rules: no top-level id; __requires lists only Grafana 12.3.4 or
-   later and the BigQuery plugin version that run_local.py pins; the six VAR_*
-   inputs carry the placeholder defaults; the datasource input is exactly
-   DS_BIGQUERY, labelled "BigQuery", and binds only through the datasource
-   variable, so every BigQuery reference keeps ${datasource}.
+   later and the BigQuery plugin version that run_local.py pins; __inputs is
+   exactly the DS_BIGQUERY input, labelled "BigQuery", and the six VAR_*
+   inputs with the trial's labels and the placeholder defaults; the data
+   source binds only through the datasource variable, so every BigQuery
+   reference keeps ${datasource}.
 3. Sanitization: no saved variable state beyond those references, and no URLs,
-   credentials or hosts anywhere in the file.
+   credentials, host names or IP addresses anywhere in the file.
 """
 
+import collections
 import json
 import pathlib
 import re
@@ -97,7 +102,6 @@ FILLED_DEFAULTS = {
     _CUSTOM + ("axisPlacement",): "auto",
     _CUSTOM + ("barAlignment",): 0,
     _CUSTOM + ("barWidthFactor",): 0.6,
-    _CUSTOM + ("footer",): {"reducers": []},
     _CUSTOM + ("hideFrom",): {"legend": False, "tooltip": False, "viz": False},
     _CUSTOM + ("insertNulls",): False,
     _CUSTOM + ("inspect",): False,
@@ -116,6 +120,23 @@ FILLED_DEFAULTS = {
     ("options", "wideLayout"): True,
     ("options", "xTickLabelSpacing"): 0,
 }
+# Grafana 12.3 replaces a table's options.footer with
+# fieldConfig.defaults.custom.footer when it migrates the panel, and it
+# migrates only the panels on screen during the export (panel 22 in a 1600x900
+# window). A hidden footer migrates to no reducers: the trial's "sum" is
+# dropped, not moved, which changes nothing on screen because the footer was
+# never shown. This exact pair is the only footer change allowed.
+HIDDEN_FOOTER = {"countRows": False, "reducer": ["sum"], "show": False}
+MIGRATED_FOOTER = {"reducers": []}
+# Host names: dotted labels ending in a suffix that public or internal hosts
+# use. The file's other dotted words (README.md, the *.py and *.sql paths,
+# JSON paths such as $.usage.prompt) end in something else.
+HOST = re.compile(
+    r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|app|cloud|internal|local"
+    r"|localdomain|lan|corp|intranet|goog|googleplex)\b",
+    re.IGNORECASE,
+)
+IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 GRAFANA_VERSION = next(
     (
         r.get("version")
@@ -127,7 +148,11 @@ GRAFANA_VERSION = next(
 
 
 def _diff(trial, gallery, path=()):
-  """Yields (kind, path, trial value, gallery value) for every difference."""
+  """Yields (kind, path, trial value, gallery value) for every difference.
+
+  Lists must match in length and order. Leaves must match in JSON type as well
+  as value: in Python True == 1, so a boolean could stand in for a number.
+  """
   if isinstance(trial, dict) and isinstance(gallery, dict):
     for key in sorted(set(trial) | set(gallery)):
       sub = path + (key,)
@@ -144,14 +169,37 @@ def _diff(trial, gallery, path=()):
   ):
     for index, (old, new) in enumerate(zip(trial, gallery)):
       yield from _diff(old, new, path + (index,))
-  elif trial != gallery:
+  elif trial != gallery or isinstance(trial, bool) != isinstance(gallery, bool):
     yield "changed", path, trial, gallery
 
 
-def _walk(panels):
+def _same(trial, gallery):
+  """True when the two values are equal, JSON types included."""
+  return next(_diff(trial, gallery), None) is None
+
+
+def _get(node, path):
+  """The value at ``path``, or None when any key on the way is missing."""
+  for key in path:
+    if not isinstance(node, dict) or key not in node:
+      return None
+    node = node[key]
+  return node
+
+
+def _walk(panels, parent=None):
+  """Yields (parent panel id, panel) for every panel, depth first."""
   for panel in panels:
-    yield panel
-    yield from _walk(panel.get("panels", []))
+    yield parent, panel
+    yield from _walk(panel.get("panels", []), panel["id"])
+
+
+def _layout(dashboard):
+  """Every panel's id, parent id and whether it holds a panels list, in order."""
+  return [
+      (panel["id"], parent, "panels" in panel)
+      for parent, panel in _walk(dashboard["panels"])
+  ]
 
 
 def _panels(dashboard):
@@ -159,8 +207,12 @@ def _panels(dashboard):
       panel["id"]: {
           key: value for key, value in panel.items() if key != "panels"
       }
-      for panel in _walk(dashboard["panels"])
+      for _, panel in _walk(dashboard["panels"])
   }
+
+
+def _names(items):
+  return [item["name"] for item in items]
 
 
 def _variables(dashboard):
@@ -178,40 +230,59 @@ def _plugin_pin():
   return re.search(r'^PLUGIN_VERSION = "([^"]+)"', text, re.M).group(1)
 
 
-def _datasource_uids(node):
+def _datasource_refs(node):
+  """Yields every data source reference in ``node``.
+
+  An object reference yields its uid, or None when it has none; the legacy
+  string form yields the string.
+  """
   if isinstance(node, dict):
     ref = node.get("datasource")
-    if isinstance(ref, dict) and "uid" in ref:
-      yield ref["uid"]
+    if isinstance(ref, dict):
+      yield ref.get("uid")
+    elif ref is not None:
+      yield ref if isinstance(ref, str) else json.dumps(ref)
     for value in node.values():
-      yield from _datasource_uids(value)
+      yield from _datasource_refs(value)
   elif isinstance(node, list):
     for value in node:
-      yield from _datasource_uids(value)
+      yield from _datasource_refs(value)
 
 
-def _panel_change_allowed(panel, kind, path, old, new):
+def _footer_migrated(trial, gallery):
+  """True when a table's hidden footer became the migrated one, and only that."""
+  return (
+      trial["type"] == "table"
+      and _same(_get(trial, ("options", "footer")), HIDDEN_FOOTER)
+      and _get(gallery, ("options", "footer")) is None
+      and _same(_get(gallery, _CUSTOM + ("footer",)), MIGRATED_FOOTER)
+  )
+
+
+def _panel_change_allowed(trial, gallery, kind, path, old, new):
   """True for the rewrites Grafana's export and schema migration make."""
   if kind == "added":
+    if path == _CUSTOM + ("footer",):
+      return _footer_migrated(trial, gallery)
     if path in FILLED_DEFAULTS:
-      return new == FILLED_DEFAULTS[path]
+      return _same(new, FILLED_DEFAULTS[path])
     if path == ("pluginVersion",):
-      return new == GRAFANA_VERSION
+      return _same(new, GRAFANA_VERSION)
     # A percentunit field is bounded to 0..1.
     if path in (
         ("fieldConfig", "defaults", "min"),
         ("fieldConfig", "defaults", "max"),
     ):
-      unit = panel.get("fieldConfig", {}).get("defaults", {}).get("unit")
-      return unit == "percentunit" and new == (0 if path[-1] == "min" else 1)
+      unit = _get(trial, _DEFAULTS + ("unit",))
+      return unit == "percentunit" and _same(new, 0 if path[-1] == "min" else 1)
     return False
   # The base threshold step (-Infinity, saved as null) is written as 0 or
   # dropped.
   if path == ("fieldConfig", "defaults", "thresholds", "steps", 0, "value"):
-    return old is None and (kind == "removed" or new == 0)
-  # A hidden table footer moves into fieldConfig.defaults.custom.footer.
+    return old is None and (kind == "removed" or _same(new, 0))
+  # A hidden table footer gives way to the migrated one (see HIDDEN_FOOTER).
   if path == ("options", "footer"):
-    return panel["type"] == "table" and kind == "removed" and not old["show"]
+    return kind == "removed" and _footer_migrated(trial, gallery)
   # Series hidden from the viz are hidden from the tooltip too.
   if (
       kind == "changed"
@@ -220,7 +291,7 @@ def _panel_change_allowed(panel, kind, path, old, new):
       and path[3] == "properties"
       and path[5:] == ("value", "tooltip")
   ):
-    prop = panel["fieldConfig"]["overrides"][path[2]]["properties"][path[4]]
+    prop = trial["fieldConfig"]["overrides"][path[2]]["properties"][path[4]]
     return (
         prop["id"] == "custom.hideFrom"
         and prop["value"].get("viz") is True
@@ -233,7 +304,7 @@ def _panel_change_allowed(panel, kind, path, old, new):
 def _variable_change_allowed(variable, kind, path, old, new):
   """True for the export's own rewrites of a variable."""
   if kind == "removed" and len(path) == 1 and path[0] in VARIABLE_DEFAULTS:
-    return old == VARIABLE_DEFAULTS[path[0]]
+    return _same(old, VARIABLE_DEFAULTS[path[0]])
   if variable["type"] == "constant":
     ref = "${VAR_" + variable["name"].upper() + "}"
     if path in (
@@ -243,7 +314,7 @@ def _variable_change_allowed(variable, kind, path, old, new):
         ("options", 0, "text"),
         ("options", 0, "value"),
     ):
-      return kind == "changed" and new == ref
+      return kind == "changed" and _same(new, ref)
     if path == ("options", 0, "selected"):
       return new is False
   # The datasource variable gets the DS_* reference and query variables lose
@@ -265,22 +336,30 @@ QUERY_VARIABLES = [
 
 
 def test_gallery_has_the_trial_panels_in_order():
-  assert list(GALLERY_PANELS) == list(TRIAL_PANELS)
+  # Ids in order with their parents. A duplicate panel, or Trace detail moved
+  # into a row or under another panel (where viewPanel=19 would not find it),
+  # changes this list even where flattening the panels would hide it.
+  assert _layout(GALLERY) == _layout(TRIAL)
+  ids = [panel_id for panel_id, _, _ in _layout(TRIAL)]
+  assert len(ids) == len(set(ids))
 
 
 @pytest.mark.parametrize("panel_id", list(TRIAL_PANELS))
 def test_gallery_panel_matches_the_trial(panel_id):
-  trial = TRIAL_PANELS[panel_id]
+  trial, gallery = TRIAL_PANELS[panel_id], GALLERY_PANELS[panel_id]
   unexplained = [
       (kind, path, old, new)
-      for kind, path, old, new in _diff(trial, GALLERY_PANELS[panel_id])
-      if not _panel_change_allowed(trial, kind, path, old, new)
+      for kind, path, old, new in _diff(trial, gallery)
+      if not _panel_change_allowed(trial, gallery, kind, path, old, new)
   ]
   assert unexplained == []
 
 
 def test_gallery_has_the_trial_variables_in_order():
-  assert list(GALLERY_VARIABLES) == list(TRIAL_VARIABLES)
+  # Names in order, duplicates included.
+  trial = _names(TRIAL["templating"]["list"])
+  assert _names(GALLERY["templating"]["list"]) == trial
+  assert len(set(trial)) == len(trial)
   assert set(GALLERY["templating"]) == set(TRIAL["templating"]) == {"list"}
 
 
@@ -303,12 +382,18 @@ def test_gallery_dashboard_settings_match_the_trial():
   for kind, path, old, new in _diff(trial, gallery):
     key = path[0]
     if len(path) == 1 and kind == "removed" and key in DASHBOARD_DEFAULTS:
-      if old == DASHBOARD_DEFAULTS[key]:
+      if _same(old, DASHBOARD_DEFAULTS[key]):
         continue
     if len(path) == 1 and kind == "added" and key in DASHBOARD_ADDITIONS:
-      if new == DASHBOARD_ADDITIONS[key]:
+      if _same(new, DASHBOARD_ADDITIONS[key]):
         continue
-    if path == ("schemaVersion",) and kind == "changed" and new >= old:
+    if (
+        path == ("schemaVersion",)
+        and kind == "changed"
+        and isinstance(new, int)
+        and not isinstance(new, bool)
+        and new >= old
+    ):
       continue
     unexplained.append((kind, path, old, new))
   assert unexplained == []
@@ -326,32 +411,38 @@ def test_gallery_requires_the_tested_versions():
   assert plugin["version"] == _plugin_pin()
 
 
-def test_gallery_constants_are_placeholder_inputs():
-  inputs = {item["name"]: item for item in GALLERY["__inputs"]}
+def test_gallery_inputs_are_the_datasource_and_the_six_constants():
+  # Whole entries, in order. The import screen shows each label, and a second
+  # entry under the same name would otherwise go unnoticed.
+  expected = [DATASOURCE_INPUT] + [
+      {
+          "name": f"VAR_{name.upper()}",
+          "type": "constant",
+          "label": TRIAL_VARIABLES[name]["label"],
+          "value": value,
+          "description": "",
+      }
+      for name, value in PLACEHOLDERS.items()
+  ]
+  assert list(_diff(expected, GALLERY["__inputs"])) == []
+
+
+def test_gallery_constants_are_placeholder_variables():
   constants = {
       name: variable
       for name, variable in GALLERY_VARIABLES.items()
       if variable["type"] == "constant"
   }
-  assert set(constants) == set(PLACEHOLDERS)
-  assert set(inputs) == {DATASOURCE_INPUT["name"]} | {
-      f"VAR_{name.upper()}" for name in PLACEHOLDERS
-  }
+  assert list(constants) == list(PLACEHOLDERS)
   for name, value in PLACEHOLDERS.items():
-    ref = f"VAR_{name.upper()}"
-    assert inputs[ref]["type"] == "constant"
-    assert inputs[ref]["value"] == value
+    ref = "${VAR_" + name.upper() + "}"
     variable = constants[name]
-    assert variable["query"] == "${" + ref + "}"
-    assert (
-        variable["current"]["text"]
-        == variable["current"]["value"]
-        == "${" + ref + "}"
-    )
+    assert variable["query"] == ref
+    assert variable["current"]["text"] == variable["current"]["value"] == ref
     assert [(o["text"], o["value"]) for o in variable["options"]] == [
-        ("${" + ref + "}", "${" + ref + "}")
+        (ref, ref)
     ]
-    assert variable["hide"] == 2
+    assert _same(variable["hide"], 2)
     assert variable["skipUrlSync"] is True
     # The trial holds the same placeholder, so no real value is exported.
     assert TRIAL_VARIABLES[name]["query"] == value
@@ -359,15 +450,14 @@ def test_gallery_constants_are_placeholder_inputs():
 
 def test_gallery_datasource_input_binds_only_through_the_variable():
   (item,) = [i for i in GALLERY["__inputs"] if i["type"] == "datasource"]
-  assert item == DATASOURCE_INPUT
+  assert _same(item, DATASOURCE_INPUT)
   datasource = GALLERY_VARIABLES["datasource"]
   assert datasource["type"] == "datasource"
   assert datasource["query"] == BIGQUERY_PLUGIN
-  assert datasource["current"] == {
-      "selected": True,
-      "text": "",
-      "value": "${DS_BIGQUERY}",
-  }
+  assert _same(
+      datasource["current"],
+      {"selected": True, "text": "", "value": "${DS_BIGQUERY}"},
+  )
   assert datasource.get("options", []) == []
   assert GALLERY_TEXT.count("${DS_BIGQUERY}") == 1
 
@@ -380,8 +470,10 @@ def test_gallery_query_variable_holds_no_saved_state(name):
 
 
 def test_gallery_keeps_every_runtime_datasource_reference():
-  gallery = sorted(_datasource_uids(GALLERY))
-  assert gallery == sorted(_datasource_uids(TRIAL))
+  gallery = collections.Counter(_datasource_refs(GALLERY))
+  assert gallery == collections.Counter(_datasource_refs(TRIAL))
+  # Every reference is an object with one of these uids: no string form, no
+  # reference without a uid.
   assert set(gallery) <= {"${datasource}"} | BUILT_IN_UIDS
 
 
@@ -391,9 +483,12 @@ def test_gallery_holds_no_urls_credentials_or_hosts():
       "PRIVATE KEY",
       "client_email",
       "googleusercontent",
+      "ya29.",
       "localhost",
-      "127.0.0.1",
   ):
     assert needle not in GALLERY_TEXT
   assert not re.search(r"https?://", GALLERY_TEXT)
   assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", GALLERY_TEXT)
+  # Host names without a scheme, and IPv4 addresses, private ones included.
+  assert HOST.findall(GALLERY_TEXT) == []
+  assert IPV4.findall(GALLERY_TEXT) == []
