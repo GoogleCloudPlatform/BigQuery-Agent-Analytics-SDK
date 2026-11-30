@@ -12,12 +12,14 @@ AI Agent app ──SDK──▶ BigQuery agent_events ──ViewManager──▶
                               └──────────▶ Grafana ◀───────────────┘
 ```
 
-| File                      | Purpose                                                                            |
-| ------------------------- | ---------------------------------------------------------------------------------- |
-| `bqaa-dashboard.json`     | The dashboard. Import this into Grafana.                                           |
-| `bqaa-public-demo.json`   | Stripped build for public sharing (see [Sharing publicly](#sharing-publicly)).     |
-| `queries/*.sql`           | Panel SQL, the **source of truth** (see [`queries/README.md`](queries/README.md)). |
-| `datasource.example.yaml` | Provisioning example for self-managed Grafana.                                     |
+| File                                                   | Purpose                                                                                    |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `bqaa-dashboard.json`                                  | The dashboard. Import this into Grafana.                                                   |
+| `bqaa-public-demo.json`                                | Stripped build for public sharing (see [Sharing publicly](#sharing-publicly)).             |
+| `bqaa-dashboard-efficiency-trial.json`                 | Experimental copy with its own embedded SQL (see [Efficiency trial](#efficiency-trial)).   |
+| `gallery/bqaa-dashboard-efficiency-trial.gallery.json` | The trial as exported for the grafana.com gallery (see [Gallery export](#gallery-export)). |
+| `queries/*.sql`                                        | Panel SQL, the **source of truth** (see [`queries/README.md`](queries/README.md)).         |
+| `datasource.example.yaml`                              | Provisioning example for self-managed Grafana.                                             |
 
 ## Setup
 
@@ -380,6 +382,10 @@ It differs from the main dashboard in three ways:
   is interpolated as `ARRAY<STRING>${agent:json}`, with the custom All value
   `["___ALL___"]`. A JSON string is also a valid BigQuery string literal, so a
   value such as `O'Brien`, or one containing backslashes, stays data.
+  The four dropdowns leave out blank values. An import of the gallery export
+  has no saved selection, and Grafana would otherwise open it filtered to a
+  blank value whenever the data held one, instead of All. Events with blank
+  values still count under All.
 - **Both usage shapes.** Token sums read `content.usage` and fall back to
   `attributes.usage_metadata`, which the direct logger
   (`BigQueryAgentAnalyticsLogger.log_llm_response`) writes instead. `COALESCE`
@@ -429,24 +435,37 @@ fails when the two drift apart.
    fails on this dashboard with `Datasource ${DS_BIGQUERY} was not found`
    ([grafana/grafana#113319](https://github.com/grafana/grafana/pull/113319)
    fixed it in 12.3.4).
-2. Import the trial file. If you set the six constants to real values, reset
+2. Install grafana-bigquery-datasource at the version `run_local.py` pins
+   (`PLUGIN_VERSION`), and name the data source **BigQuery**, as
+   `run_local.py` does. The export records the plugin version in `__requires`
+   and names its data source input after the data source: `DS_BIGQUERY` for
+   *BigQuery*, but `DS_BQAA_BIGQUERY` for the *BQAA BigQuery* that
+   `datasource.example.yaml` provisions. The tests expect the pinned version
+   and `DS_BIGQUERY`.
+3. Import the trial file. If you set the six constants to real values, reset
    them to the placeholders first (`my-project`, `agent_analytics`,
    `agent_events`, `adk_`, `1.25`, `5.00`): the export copies whatever they
    hold.
-3. **Export → Export as code**, model **Classic**, turn on **Export for
+4. **Export → Export as code**, model **Classic**, turn on **Export for
    sharing externally**, and download the file. Save it as
    `dashboards/grafana/gallery/exported.json`, which `.gitignore` ignores.
-4. Drop the instance `id` and the built-in requirements with an empty
-   `version`, which grafana.com rejects on revision upload:
+5. Drop the instance `id` and the built-in requirements with an empty
+   `version`, which grafana.com rejects on revision upload. `jq` writes to a
+   temporary file that replaces the gallery file only if `jq` succeeds, and
+   the download is deleted only after that:
 
    ```bash
+   gallery=dashboards/grafana/gallery
    jq 'del(.id) | del(.__requires[] | select(.version == ""))' \
-     dashboards/grafana/gallery/exported.json \
-     > dashboards/grafana/gallery/bqaa-dashboard-efficiency-trial.gallery.json
-   rm dashboards/grafana/gallery/exported.json
+     "$gallery/exported.json" > "$gallery/converted.json" \
+     && mv "$gallery/converted.json" \
+       "$gallery/bqaa-dashboard-efficiency-trial.gallery.json" \
+     && rm "$gallery/exported.json"
    ```
 
-   `exported.json` can hold real project and dataset names. `.gitignore`
-   ignores every `*.json` under `gallery/` except `*.gallery.json`, so it
-   can't be staged by accident while it's there.
-5. Run `pytest tests/test_grafana_gallery_export.py tests/test_grafana_efficiency_trial.py`.
+   If `jq` reports an error, nothing was replaced or deleted: download the
+   file again. `exported.json` can hold real project and dataset names.
+   `.gitignore` ignores every `*.json` under `gallery/` except
+   `*.gallery.json`, so neither it nor `converted.json` can be staged by
+   accident.
+6. Run `pytest tests/test_grafana_gallery_export.py tests/test_grafana_efficiency_trial.py`.
