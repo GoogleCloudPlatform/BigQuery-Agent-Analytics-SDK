@@ -299,6 +299,39 @@ def _answer_text(value: Any) -> str:
   return str(value)
 
 
+def _from_numpy(value: Any) -> Any:
+  """Recursively converts NumPy values, preserving unchanged containers.
+
+  Arrays become lists, scalars use ``item()``, and NumPy dates and durations
+  become text (or ``None`` for NaT). Nested dict, list, and tuple values follow
+  the same rules without copying an all-Python container.
+  """
+  numpy = sys.modules.get("numpy")
+  if numpy is None:
+    return value
+  if isinstance(value, numpy.ndarray):
+    if value.ndim == 0:
+      return _from_numpy(value[()])
+    return [_from_numpy(item) for item in value]
+  if isinstance(value, numpy.generic):
+    if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
+      return None if numpy.isnat(value) else str(value)
+    return value.item()
+  if isinstance(value, dict):
+    converted = {key: _from_numpy(item) for key, item in value.items()}
+    if any(converted[key] is not item for key, item in value.items()):
+      return converted
+  elif isinstance(value, list):
+    converted = [_from_numpy(item) for item in value]
+    if any(new is not old for new, old in zip(converted, value)):
+      return converted
+  elif isinstance(value, tuple):
+    converted = tuple(_from_numpy(item) for item in value)
+    if any(new is not old for new, old in zip(converted, value)):
+      return converted
+  return value
+
+
 def _is_missing(value: Any) -> bool:
   """Returns whether a scalar is a missing value from a loaded row."""
   if value is None:
@@ -916,8 +949,9 @@ class Span:
   @classmethod
   def from_bigquery_row(cls, row: dict[str, Any]) -> Span:
     """Creates a Span from a BigQuery row dictionary."""
-    content = row.get("content")
-    if isinstance(content, str):
+    row_content = row.get("content")
+    content = _from_numpy(row_content)
+    if isinstance(row_content, str):  # a NumPy str_ is a str too
       try:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):

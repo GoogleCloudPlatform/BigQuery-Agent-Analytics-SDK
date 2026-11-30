@@ -65,6 +65,7 @@ from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
 from .trace import _final_answer
+from .trace import _from_numpy
 from .trace import _is_missing
 from .trace import _str_or_none
 from .trace import Trace
@@ -116,8 +117,9 @@ class TraceEvent:
   @classmethod
   def from_bigquery_row(cls, row: dict[str, Any]) -> "TraceEvent":
     """Creates a TraceEvent from a BigQuery row."""
-    content = row.get("content")
-    if isinstance(content, str):
+    row_content = row.get("content")
+    content = _from_numpy(row_content)
+    if isinstance(row_content, str):  # a NumPy str_ is a str too
       try:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
