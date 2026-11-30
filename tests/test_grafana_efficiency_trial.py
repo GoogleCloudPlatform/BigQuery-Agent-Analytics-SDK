@@ -28,6 +28,10 @@ public demo, so these tests pin the trial's own contract:
 4. Every panel and variable query runs, as Grafana would send it, in SQLite
    against the SDK's own view definitions, and the LLM calls query returns the
    expected call count, estimated cost and total tokens for fixture rows.
+5. Opened with no saved filter selection, as an import of the gallery export
+   is, the trial and the gallery file both start on All even when the data
+   holds blank agent, user, event type or session values, and still count
+   those events.
 """
 
 import contextlib
@@ -47,6 +51,11 @@ from bigquery_agent_analytics.views import ViewManager
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TRIAL_PATH = (
     ROOT / "dashboards" / "grafana" / "bqaa-dashboard-efficiency-trial.json"
+)
+GALLERY_PATH = (
+    TRIAL_PATH.parent
+    / "gallery"
+    / "bqaa-dashboard-efficiency-trial.gallery.json"
 )
 FILTER_VARIABLES = ("agent", "user_id", "event_type", "session_id")
 ALL_VALUE = '["___ALL___"]'
@@ -823,6 +832,63 @@ def test_every_query_runs_against_the_sdk_views(name):
   # empty table and some rows for the sample events.
   assert _run(ALL_QUERIES[name])[1] == []
   assert _run(ALL_QUERIES[name], _SAMPLE_EVENTS)[1]
+
+
+# --------------------------------------------------------------------------- #
+# First load without a saved selection                                        #
+# --------------------------------------------------------------------------- #
+#
+# The gallery export saves no selection for the four filters. Grafana 12.3 then
+# starts each variable at "" and keeps that value if the dropdown query returns
+# it, so a single event with a blank value, which the SDK writer accepts, would
+# open the whole dashboard filtered to that event. The dropdown queries leave
+# blanks out, so the dashboard opens on All, where the panels still count them.
+
+# One event with all four filter columns blank, and two with known values.
+_BLANK_EVENTS = [
+    _event("", agent="", user_id="", session_id=""),
+    _event(session_id="known-1"),
+    _event(session_id="known-2"),
+]
+
+
+def _first_load_selection(variable, options):
+  """The values Grafana 12.3 opens with when the URL sets none; None is All.
+
+  The variable starts at its saved current value, or "" when nothing is saved.
+  Values that match an option are kept. When none is left, a variable with an
+  All option falls back to All.
+  """
+  value = variable.get("current", {}).get("value", "")
+  values = value if isinstance(value, list) else [value]
+  if values[:1] == ["$__all"]:
+    return None
+  kept = [v for v in values if v in options]
+  if kept:
+    return kept
+  assert variable["includeAll"], variable["name"]
+  return None
+
+
+@pytest.mark.parametrize(
+    "path", [TRIAL_PATH, GALLERY_PATH], ids=["trial", "gallery"]
+)
+def test_first_load_opens_on_all_despite_blank_values(path):
+  dashboard = json.loads(path.read_text(encoding="utf-8"))
+  variables = {v["name"]: v for v in dashboard["templating"]["list"]}
+  selections = {}
+  for name in FILTER_VARIABLES:
+    rows = _run(variables[name]["query"]["rawSql"], _BLANK_EVENTS)[1]
+    options = [value for (value,) in rows]
+    assert "" not in options, name
+    selections[name] = _first_load_selection(variables[name], options)
+  assert selections == dict.fromkeys(FILTER_VARIABLES)
+  panels = {panel["id"]: panel for panel in _walk(dashboard["panels"])}
+  (target,) = panels[2]["targets"]
+  columns, (row,) = _run(target["rawSql"], _BLANK_EVENTS, **selections)
+  overview = dict(zip(columns, row))
+  # All counts the blank-valued event too.
+  assert (overview["sessions"], overview["events"]) == (3, 3)
 
 
 # --------------------------------------------------------------------------- #
