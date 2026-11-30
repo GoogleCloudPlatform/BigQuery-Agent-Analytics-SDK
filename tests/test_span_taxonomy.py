@@ -197,6 +197,41 @@ def test_label_native_run_labels_only_the_failed_session() -> None:
   )
 
 
+def test_nullable_event_type_does_not_count_as_completed_sibling() -> None:
+  pd = pytest.importorskip("pandas")
+  nullable_gold = []
+  for event in _gold_events_with_spans():
+    event = dict(event)
+    if event["event_type"] == "AGENT_COMPLETED":
+      event["event_type"] = pd.NA
+    nullable_gold.append(event)
+  run = NativeAgentEventsRun.from_agent_events(
+      _stuck_events_with_spans() + nullable_gold,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  scores = {
+      row["session_id"]: row["score"]
+      for row in run.to_score_rows(import_version="v1")
+  }
+  assert scores[_SESSION_GOLD] == 0.0
+
+  labels = label_native_run(run, policy=_POLICY)
+
+  assert {label.session_id for label in labels} == {
+      _SESSION_STUCK,
+      _SESSION_GOLD,
+  }
+  blocker = {
+      label.failure_category: label
+      for label in labels
+      if label.session_id == _SESSION_STUCK
+  }["tool blockers"]
+  assert "check_inventory was never called" not in blocker.evidence
+  assert "no tool was ever started" in blocker.evidence
+
+
 # --- identity: joinable to the frozen eval_id rule ------------------------
 
 

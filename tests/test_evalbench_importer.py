@@ -2260,6 +2260,21 @@ def _verdicts(run: EvalBenchRun, policy: EvalScorePolicy):
   }
 
 
+def test_classify_sessions_ignores_nullable_event_type_for_completion() -> None:
+  pd = pytest.importorskip("pandas")
+  verdicts = classify_sessions(
+      [{"session_id": "session-1", "event_type": pd.NA, "status": "OK"}],
+      [],
+      EvalScorePolicy(),
+  )
+
+  assert len(verdicts) == 1
+  assert verdicts[0].session_id == "session-1"
+  assert verdicts[0].missing_completion is True
+  assert verdicts[0].process_failed is False
+  assert verdicts[0].failed is True
+
+
 def test_classify_sessions_counts_low_scoring_completed_runs_as_failed() -> (
     None
 ):

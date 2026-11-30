@@ -78,6 +78,7 @@ from .failure_taxonomy import categorize_failed_session
 from .failure_taxonomy import FLAG_TO_CATEGORY
 from .failure_taxonomy import FROZEN_CATEGORY_NAMES
 from .native_events import _COMPLETION_EVENT
+from .native_events import _event_type
 from .native_events import _native_scenario_ids
 from .native_events import _prompt_text
 from .native_events import _tool_names
@@ -306,7 +307,7 @@ def label_native_run(
   gold_by_prompt: dict[str, Optional[list[dict[str, Any]]]] = {}
   for session_id in sorted(kept):
     events = kept[session_id]
-    if not any(e.get("event_type") == _COMPLETION_EVENT for e in events):
+    if not any(_event_type(event) == _COMPLETION_EVENT for event in events):
       continue
     prompt = _prompt_text(events)
     if prompt is None:
