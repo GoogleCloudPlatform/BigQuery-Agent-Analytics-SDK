@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Span.from_bigquery_row()` treats a missing projected correlation ID (`None`,
+  a nullable NA, NaN or an empty string) as absent and falls back to the IDs in
+  `attributes`; a projected string ID still takes precedence. A null or
+  non-string `event_type` now reads `"UNKNOWN"`, the same as a row without the
+  column, instead of raising later in the rule taxonomy (#621).
 - `TraceFilter(has_error=...)`, `ERROR_SQL_PREDICATE` /
   `NO_ERROR_SQL_PREDICATE` and the session summary queries in
   `insights.py`, `system_evaluator.py` and `feedback.py` now use the same
