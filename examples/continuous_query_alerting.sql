@@ -66,8 +66,9 @@ SELECT
       CASE
         WHEN event_type = 'TOOL_ERROR' THEN 'high'
         WHEN status = 'ERROR' THEN 'critical'
-        WHEN LOWER(TRIM(error_message)) NOT IN
-             ('', '<na>', 'nan', 'nat', 'none', 'null') THEN 'medium'
+        WHEN ENDS_WITH(event_type, '_ERROR')
+             OR LOWER(TRIM(error_message)) NOT IN
+                ('', '<na>', 'nan', 'nat', 'none', 'null') THEN 'medium'
         ELSE 'low'
       END AS severity
     )
@@ -76,9 +77,9 @@ FROM
   APPENDS(TABLE `PROJECT.DATASET.agent_events`)
 WHERE
   -- Match the SDK's error semantics:
-  -- TOOL_ERROR events, status='ERROR', or a non-blank, non-placeholder
+  -- *_ERROR events, status='ERROR', or a non-blank, non-placeholder
   -- error_message
-  event_type = 'TOOL_ERROR'
+  ENDS_WITH(event_type, '_ERROR')
   OR status = 'ERROR'
   OR LOWER(TRIM(error_message)) NOT IN
      ('', '<na>', 'nan', 'nat', 'none', 'null');

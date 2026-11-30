@@ -61,6 +61,9 @@ _IS_ERROR_RE = re.compile(
     r"(?ms)^\s*(?P<expression>\(COALESCE\(ENDS_WITH\(event_type, "
     r"'_ERROR'\), FALSE\).*?\)) AS is_error,"
 )
+_SEVERITY_CASE_RE = re.compile(
+    r"(?ms)^\s*(?P<expression>CASE\b.*?^\s*END)\s+AS\s+severity\b"
+)
 
 _PLAIN_ROWS = (
     ("LLM_REQUEST", "", "OK"),
@@ -70,9 +73,23 @@ _PLAIN_ROWS = (
     ("LLM_REQUEST", "<NA>", "OK"),
     ("LLM_REQUEST", "boom", "OK"),
     ("LLM_REQUEST", None, "ERROR"),
+    ("LLM_ERROR", "", "OK"),
+    ("LLM_ERROR", None, "OK"),
     ("TOOL_ERROR", None, "OK"),
     ("LLM_REQUEST", None, None),
 )
+
+
+def _sqlite_connection():
+  connection = sqlite3.connect(":memory:")
+  connection.create_function(
+      "ENDS_WITH",
+      2,
+      lambda value, suffix: (
+          None if value is None or suffix is None else value.endswith(suffix)
+      ),
+  )
+  return connection
 
 
 def _read_required(path):
@@ -198,16 +215,39 @@ def test_where_clause_error_semantics_match_kernel(relative_path):
   where_clause = _extract_where_clause(sql)
   assert where_clause, f"Extracted an empty WHERE clause from {relative_path}"
 
-  connection = sqlite3.connect(":memory:")
+  connection = _sqlite_connection()
   query = (
       f"SELECT CASE WHEN ({where_clause}) THEN 1 ELSE 0 END FROM "
       "(SELECT ? AS event_type, ? AS error_message, ? AS status) AS e"
   )
-  # These SQL files use event_type = 'TOOL_ERROR' rather than ENDS_WITH;
-  # _PLAIN_ROWS only includes TOOL_ERROR among error event types, so they agree.
   for row in _PLAIN_ROWS:
     result = connection.execute(query, row).fetchone()[0]
     assert bool(result) == udf_kernels.is_error_event(*row)
+
+
+def test_continuous_query_alerting_severity_case():
+  path = _ROOT / "examples" / "continuous_query_alerting.sql"
+  sql = _read_required(path)
+  match = _SEVERITY_CASE_RE.search(sql)
+  assert match, "Could not extract severity CASE expression"
+  expression = match.group("expression")
+
+  connection = _sqlite_connection()
+  query = (
+      f"SELECT {expression} FROM "
+      "(SELECT ? AS event_type, ? AS error_message, ? AS status)"
+  )
+  rows = (
+      (("LLM_RESPONSE", "boom", "OK"), "medium"),
+      (("LLM_RESPONSE", "null", "OK"), "low"),
+      (("LLM_ERROR", "", "OK"), "medium"),
+      (("TOOL_ERROR", "x", "ERROR"), "high"),
+      (("LLM_REQUEST", "", "ERROR"), "critical"),
+      (("LLM_ERROR", "x", "ERROR"), "critical"),
+  )
+  for row, expected in rows:
+    result = connection.execute(query, row).fetchone()[0]
+    assert result == expected
 
 
 @pytest.mark.parametrize("filename", _COLUMN_STYLE_FILES)
@@ -218,14 +258,7 @@ def test_column_style_is_error_sql_matches_kernel(filename):
   assert match, f"Could not extract is_error expression from {filename}"
   expression = match.group("expression")
 
-  connection = sqlite3.connect(":memory:")
-  connection.create_function(
-      "ENDS_WITH",
-      2,
-      lambda value, suffix: (
-          None if value is None or suffix is None else value.endswith(suffix)
-      ),
-  )
+  connection = _sqlite_connection()
   query = (
       f"SELECT {expression} FROM "
       "(SELECT ? AS event_type, ? AS error_message, ? AS status)"

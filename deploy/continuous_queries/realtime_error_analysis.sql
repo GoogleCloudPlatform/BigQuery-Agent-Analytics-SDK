@@ -74,7 +74,7 @@ FROM
     ).ml_generate_text_llm_result
   ]) AS classification
 WHERE
-  e.event_type = 'TOOL_ERROR'
+  ENDS_WITH(e.event_type, '_ERROR')
   OR LOWER(TRIM(e.error_message)) NOT IN
      ('', '<na>', 'nan', 'nat', 'none', 'null')
   OR e.status = 'ERROR';
