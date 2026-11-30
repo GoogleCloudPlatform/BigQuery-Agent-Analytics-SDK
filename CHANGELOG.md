@@ -54,6 +54,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `TraceEvent.from_bigquery_row()` reads a null or non-string `event_type` as
+  `"UNKNOWN"` and a non-string `span_id`, `parent_span_id` or `invocation_id` as
+  `None`, so `SessionTrace.extract_tool_trajectory()` no longer raises on a
+  nullable NA. `Span.from_bigquery_row()` reads those three IDs the same way,
+  which also covers the evaluator path that builds `TraceEvent`s from spans.
+  In both `TraceEvent.from_bigquery_row()` and
+  `Span.from_bigquery_row()`, a `content` or `attributes` value that is neither
+  a string nor a dict (`None`, NaN, a nullable NA, a list) reads as `{}`.
+  `Span.from_bigquery_row()` reads `content_parts` only from a list-like value
+  (including the NumPy array a REPEATED column gives in a DataFrame) and
+  otherwise as `[]`. `Span.has_error` on a directly built span with a
+  non-string `event_type`, `classify_sessions()`, `label_native_run()` and the
+  `NativeAgentEventsRun` completion, prompt and tool scans treat a non-string
+  event type as no event type instead of raising (#621).
 - `Span.from_bigquery_row()` treats a missing projected correlation ID (`None`,
   a nullable NA, NaN or an empty string) as absent and falls back to the IDs in
   `attributes`; a projected string ID still takes precedence. A null or
