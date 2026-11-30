@@ -35,9 +35,14 @@ and the task text, and tools return arbitrary data. The dossier therefore
 * fences code and results with more backticks than they contain;
 * breaks up the ``trace_data`` tag name wherever untrusted text holds it,
   so the text cannot close the tag a judge prompt wraps the dossier in;
-* puts the agent's ``purpose`` and the tool name on one line;
+* puts the agent's ``purpose``, the tool name and the event type of a
+  run-ending error on one line;
 * cuts long values, marks every cut, and breaks up anything in untrusted
   text that looks like a cut marker;
+* records where each value from the session sits in the text
+  (``SessionDossier.quotable``), so a judge's quote can be checked
+  against the session's text and never the dossier's own headings,
+  labels or markers;
 * over a total budget, drops the bodies of middle steps first. The task,
   expected answer, context, outcome and final response are cut only by
   ``max_result_chars``, so they can keep a dossier over budget.
@@ -72,6 +77,7 @@ _KEEP_STEPS = ((10, 20), (3, 10), (1, 3), (0, 1), (0, 0))
 _TAG_RE = re.compile(re.escape(DOSSIER_TAG), re.IGNORECASE)
 _BACKTICKS_RE = re.compile(r"`+")
 _ZERO_WIDTH_SPACE = "​"
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -105,6 +111,14 @@ class SessionDossier:
     sections: character ranges of the parts that are not steps: ``task``,
       ``reference``, ``context``, ``outcome`` and ``final_response``, when
       present.
+    step_ranges: the character range of every step by number, including
+      steps that cannot be cited.
+    quotable: character ranges, in order, of the values taken from the
+      session or given by the caller: the task, expected answer, context
+      values, run-ending error message, each step's purpose, arguments,
+      code, result and error message, and the final response. Headings,
+      labels, tool and event names, fences and cut markers are outside
+      them.
     cut_markers: every cut marker the text holds, in order.
     digest: a short hash of ``text``, usable as a cache key.
   """
@@ -114,13 +128,15 @@ class SessionDossier:
   steps: Mapping[int, DossierStep]
   gap_anchor: Optional[tuple[str, Optional[str]]]
   sections: Mapping[str, tuple[int, int]]
+  step_ranges: Mapping[int, tuple[int, int]]
+  quotable: tuple[tuple[int, int], ...]
   cut_markers: tuple[str, ...]
   digest: str
 
   def locate(self, start: int) -> Optional[str]:
     """Where a character offset of ``text`` falls: ``"step:N"`` or a section."""
-    for index, step in self.steps.items():
-      if step.start <= start < step.end:
+    for index, (begin, end) in self.step_ranges.items():
+      if begin <= start < end:
         return f"step:{index}"
     for name, (begin, end) in self.sections.items():
       if begin <= start < end:
@@ -201,17 +217,17 @@ def build_session_dossier(
       _step_body(s, facts, max_result_chars, max_arg_chars) for s in facts.steps
   ]
   headers = [_step_header(s, facts) for s in facts.steps]
-  fixed = sum(len(part) for _, part in head) + len(final[1])
+  fixed = sum(_size(part) for _, part in head) + _size(final[1])
   fixed += sum(len(h) for h in headers) + len("\n## Steps (in order)\n")
   if not facts.steps:
     fixed += len(_NO_STEPS)
 
   keep = None  # None: every body is kept.
-  if fixed + sum(len(b) for b in bodies) > max_total_chars:
+  if fixed + sum(_size(b) for b in bodies) > max_total_chars:
     for first, last in _KEEP_STEPS:
       kept = _kept(len(bodies), first, last)
       size = sum(
-          len(b if i in kept else _shrunk(b)) for i, b in enumerate(bodies)
+          _size(b if i in kept else _shrunk(b)) for i, b in enumerate(bodies)
       )
       keep = kept
       if fixed + size <= max_total_chars:
@@ -222,10 +238,12 @@ def build_session_dossier(
     builder.add(part, section=name)
   builder.add("\n## Steps (in order)\n")
   steps: dict[int, DossierStep] = {}
+  step_ranges: dict[int, tuple[int, int]] = {}
   for i, step in enumerate(facts.steps):
     start = builder.size
     builder.add(headers[i])
     builder.add(bodies[i] if keep is None or i in keep else _shrunk(bodies[i]))
+    step_ranges[step.index] = (start, builder.size)
     if step.span_id:
       steps[step.index] = DossierStep(
           index=step.index,
@@ -245,6 +263,8 @@ def build_session_dossier(
       steps=steps,
       gap_anchor=_gap_anchor(facts),
       sections=builder.sections,
+      step_ranges=step_ranges,
+      quotable=tuple(builder.quotable),
       cut_markers=tuple(_CUT_RE.findall(text)),
       digest=hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
   )
@@ -260,51 +280,47 @@ _CUT_RE = re.compile(
 # The start of a cut marker. Untrusted text has its brackets broken up
 # here, so only the dossier's own markers match.
 MARKER_START_RE = re.compile(r"\[(?=cut:|step body omitted)")
+# Longest event type shown in the outcome line.
+_EVENT_TYPE_CHARS = 100
 
 
-# The dossier's own headings and labels. A quote made only of these holds
-# no text from the session.
-GENERATED_RE = re.compile(
-    "|".join(
-        [
-            r"#+ ?(?:Session|Task|Expected answer|Context|Outcome"
-            r"|Steps \(in order\)|Final response)\b",
-            r"### Step \d+: \S*",
-            r"\[status (?:OK|ERROR|MISSING)\]",
-            r"\((?:earlier invocation|no span id; cannot be cited"
-            r"|no task text recorded|no tool calls|no final response"
-            r"|no message|empty|unknown tool"
-            r"|no end row was logged for this call)\)",
-            r"\b(?:purpose|args|code|result|tool error message):",
-            r"The run (?:completed|did not complete"
-            r"|stopped at the LLM call limit|stopped on an error \(\w+\))[.:]?",
-            r"Tool calls: \d+ in the session, \d+ in the last invocation\.",
-            r"Steps marked \(earlier invocation\) belong to an earlier turn of"
-            r" the session\.",
-            r"\[producer marked this row as clipped\]",
-            r"`{3,}",
-        ]
-    )
-)
+class _Quoted(str):
+  """A rendered value from the session, which a judge may quote.
+
+  Parts are kept in lists, never added together, so the builder can
+  record where each one lands. Adding one to a str gives a plain str,
+  which is not quotable: a slip fails closed.
+  """
 
 
-def _shrunk(body: str) -> str:
-  return _OMITTED if len(body) > len(_OMITTED) else body
+def _size(parts: Sequence[str]) -> int:
+  return sum(len(part) for part in parts)
+
+
+def _shrunk(body: Sequence[str]) -> list[str]:
+  return [_OMITTED] if _size(body) > len(_OMITTED) else list(body)
 
 
 class _Builder:
-  """Concatenates parts and records the range of each named section."""
+  """Concatenates parts and records named sections and quotable ranges."""
 
   def __init__(self) -> None:
     self._parts: list[str] = []
     self.size = 0
     self.sections: dict[str, tuple[int, int]] = {}
+    self.quotable: list[tuple[int, int]] = []
 
-  def add(self, part: str, *, section: Optional[str] = None) -> None:
+  def add(self, parts: Sequence[str], *, section: Optional[str] = None) -> None:
+    if isinstance(parts, str):
+      parts = [parts]
+    begin = self.size
+    for part in parts:
+      if isinstance(part, _Quoted) and part:
+        self.quotable.append((self.size, self.size + len(part)))
+      self._parts.append(str(part))
+      self.size += len(part)
     if section is not None:
-      self.sections[section] = (self.size, self.size + len(part))
-    self._parts.append(part)
-    self.size += len(part)
+      self.sections[section] = (begin, self.size)
 
   def text(self) -> str:
     return "".join(self._parts)
@@ -315,7 +331,9 @@ def _kept(count: int, first: int, last: int) -> set[int]:
 
 
 def neutralize(text: str) -> str:
-  """Untrusted text with the dossier tag name and cut markers broken up."""
+  """Untrusted text with the dossier tag name and cut markers broken up,
+  and lone surrogates (which cannot be encoded) replaced."""
+  text = _SURROGATE_RE.sub("\ufffd", text)
   text = _TAG_RE.sub(
       lambda m: m.group(0)[:5] + _ZERO_WIDTH_SPACE + m.group(0)[5:], text
   )
@@ -330,13 +348,26 @@ def _one_line(text: str) -> str:
 def _cut(text: str, limit: int) -> str:
   if len(text) <= limit:
     return text
-  return text[:limit] + f" ...[cut: {limit} of {len(text)} chars shown]"
+  return text[:limit] + _marker(limit, len(text))
 
 
-def _fenced(text: str) -> str:
-  longest = max((len(m) for m in _BACKTICKS_RE.findall(text)), default=0)
+def _marker(limit: int, total: int) -> str:
+  return f" ...[cut: {limit} of {total} chars shown]"
+
+
+def _fenced(parts: Sequence[str]) -> list[str]:
+  """``parts`` in a code fence longer than any backtick run they hold."""
+  body = list(parts)
+  while body and not body[-1].rstrip():
+    body.pop()
+  if body:
+    last = body[-1]
+    body[-1] = type(last)(last.rstrip())
+  longest = max(
+      (len(m) for m in _BACKTICKS_RE.findall("".join(body))), default=0
+  )
   fence = "`" * max(3, longest + 1)
-  return f"{fence}\n{text.rstrip()}\n{fence}\n"
+  return [f"{fence}\n", *body, f"\n{fence}\n"]
 
 
 def _value(value: Any) -> str:
@@ -347,8 +378,22 @@ def _value(value: Any) -> str:
   return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
 
 
-def _untrusted(value: Any, limit: int) -> str:
-  return _cut(neutralize(_value(value)), limit)
+def _untrusted(value: Any, limit: int, *, one_line: bool = False) -> list[str]:
+  """A session value, neutralized and cut: the quotable text, then any
+  cut marker. Empty when the value is."""
+  text = _value(value)
+  text = _one_line(text) if one_line else neutralize(text)
+  if not text:
+    return []
+  if len(text) <= limit:
+    return [_Quoted(text)]
+  return [_Quoted(text[:limit]), _marker(limit, len(text))]
+
+
+def _block(value: Any, limit: int, placeholder: str) -> list[str]:
+  """A fenced session value, or ``placeholder`` (not quotable) when empty."""
+  parts = _untrusted(value, limit)
+  return _fenced(parts) if parts else [placeholder + "\n"]
 
 
 def _task_text(facts: SessionFacts) -> Optional[str]:
@@ -365,7 +410,14 @@ def _task_text(facts: SessionFacts) -> Optional[str]:
       value = content.get(key)
       if isinstance(value, str) and value.strip():
         return value
-    if content:
+    texts = [
+        part.text
+        for part in span.content_parts or ()
+        if isinstance(part.text, str) and part.text.strip()
+    ]
+    if texts:
+      return "\n".join(texts)
+    if any(value not in (None, "") for value in content.values()):
       return _value(content)
   return None
 
@@ -375,42 +427,38 @@ def _head(
     task: Optional[str],
     context: Optional[Mapping[str, str]],
     limit: int,
-) -> list[tuple[Optional[str], str]]:
-  parts: list[tuple[Optional[str], str]] = [
-      (None, f"# Session {_one_line(facts.session_id)}\n")
+) -> list[tuple[Optional[str], list[str]]]:
+  parts: list[tuple[Optional[str], list[str]]] = [
+      (None, [f"# Session {_one_line(facts.session_id)}\n"])
   ]
   task_text = task if task is not None else _task_text(facts)
   parts.append(
       (
           "task",
-          "\n## Task\n"
-          + (
-              _fenced(_untrusted(task_text, limit))
-              if task_text
-              else "(no task text recorded)\n"
-          ),
+          ["\n## Task\n", *_block(task_text, limit, "(no task text recorded)")],
       )
   )
   if facts.reference_answer is not None:
     parts.append(
         (
             "reference",
-            "\n## Expected answer\n"
-            + _fenced(_untrusted(facts.reference_answer, limit)),
+            [
+                "\n## Expected answer\n",
+                *_block(facts.reference_answer, limit, "(empty)"),
+            ],
         )
     )
   if context:
-    body = "\n## Context\n"
+    body = ["\n## Context\n"]
     for title, value in context.items():
-      body += f"\n### {_one_line(_value(title))}\n" + _fenced(
-          _untrusted(value, limit)
-      )
+      body.append(f"\n### {_one_line(_value(title))}\n")
+      body.extend(_block(value, limit, "(empty)"))
     parts.append(("context", body))
   parts.append(("outcome", _outcome(facts, limit)))
   return parts
 
 
-def _outcome(facts: SessionFacts, limit: int) -> str:
+def _outcome(facts: SessionFacts, limit: int) -> list[str]:
   run_steps = facts.run_steps
   lines = ["\n## Outcome\n"]
   if facts.completed:
@@ -426,13 +474,12 @@ def _outcome(facts: SessionFacts, limit: int) -> str:
         ),
         None,
     )
-    lines.append(_fenced(_untrusted(message or "(no message)", limit)))
+    lines.extend(_block(message, limit, "(no message)"))
   elif facts.abort_row is not None:
     span = facts.spans[facts.abort_row]
-    lines.append(f"The run stopped on an error ({span.event_type}):\n")
-    lines.append(
-        _fenced(_untrusted(span.error_message or "(no message)", limit))
-    )
+    event = _cut(_one_line(_value(span.event_type)), _EVENT_TYPE_CHARS)
+    lines.append(f"The run stopped on an error ({event or 'no event type'}):\n")
+    lines.extend(_block(span.error_message, limit, "(no message)"))
   else:
     lines.append("The run did not complete.\n")
   lines.append(
@@ -444,7 +491,7 @@ def _outcome(facts: SessionFacts, limit: int) -> str:
         "Steps marked (earlier invocation) belong to an earlier turn of the"
         " session.\n"
     )
-  return "".join(lines)
+  return lines
 
 
 def _step_header(step: ToolStep, facts: SessionFacts) -> str:
@@ -460,11 +507,12 @@ def _step_header(step: ToolStep, facts: SessionFacts) -> str:
 
 def _step_body(
     step: ToolStep, facts: SessionFacts, max_result: int, max_arg: int
-) -> str:
+) -> list[str]:
   profile = facts.profile
-  out = []
-  if step.purpose:
-    out.append(f"purpose: {_cut(_one_line(step.purpose), max_arg)}\n")
+  out: list[str] = []
+  purpose = _untrusted(step.purpose, max_arg, one_line=True)
+  if purpose:
+    out.extend(["purpose: ", *purpose, "\n"])
   args = dict(step.args or {})
   code = (
       args.pop(profile.code_arg, None)
@@ -472,31 +520,27 @@ def _step_body(
       else None
   )
   if args:
-    out.append("args:\n" + _fenced(_untrusted(args, max_arg)))
+    out.extend(["args:\n", *_fenced(_untrusted(args, max_arg))])
   if code is not None:
-    out.append("code:\n" + _fenced(_untrusted(code, max_arg)))
+    out.extend(["code:\n", *_block(code, max_arg, "(empty)")])
   if step.status == "MISSING":
     out.append("result: (no end row was logged for this call)\n")
   else:
-    out.append(
-        "result:\n" + _fenced(_untrusted(step.result, max_result) or "(empty)")
-    )
+    out.extend(["result:\n", *_block(step.result, max_result, "(empty)")])
   if step.is_truncated:
     out.append("[producer marked this row as clipped]\n")
-  if step.error_message:
-    out.append(
-        "tool error message:\n"
-        + _fenced(_untrusted(step.error_message, max_result))
-    )
-  return "".join(out)
+  message = _untrusted(step.error_message, max_result)
+  if message:
+    out.extend(["tool error message:\n", *_fenced(message)])
+  return out
 
 
-def _final_section(facts: SessionFacts, limit: int) -> tuple[str, str]:
+def _final_section(facts: SessionFacts, limit: int) -> tuple[str, list[str]]:
   if facts.final_response is None:
-    body = "(no final response)\n"
+    body = ["(no final response)\n"]
   else:
-    body = _fenced(_untrusted(facts.final_response, limit))
-  return ("final_response", "\n## Final response\n" + body)
+    body = _block(facts.final_response, limit, "(empty)")
+  return ("final_response", ["\n## Final response\n", *body])
 
 
 def _gap_anchor(facts: SessionFacts) -> Optional[tuple[str, Optional[str]]]:

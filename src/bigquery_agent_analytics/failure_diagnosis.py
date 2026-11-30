@@ -33,8 +33,8 @@ none           neither did                                 no
 =============  ==========================================  ========
 
 An accepted diagnosis takes the judge's anchor (span and target kind);
-``anchors_agree`` says whether the rules' label is on the same span, or
-whether both are gaps after the last step. On
+``anchors_agree`` says whether the rules' label is on the same span of
+the same trace, or whether both are gaps after the last step. On
 44 human-labeled KramaBench runs (#435), with the built-in rules,
 agreement covered 8 or 9 runs and was right on all but one. With the
 contributors' benchmark rules added as ``checks`` it covered 27 runs,
@@ -53,6 +53,7 @@ from typing import Any, Optional
 from .failure_judge import judge_failed_sessions
 from .failure_judge import JudgeBackend
 from .failure_judge import JudgeResult
+from .failure_judge import REMOTE_MODEL_RE
 from .failure_judge import STATUS_EXCLUDED
 from .failure_judge import STATUS_LABELED
 from .failure_taxonomy import TAXONOMY_VERSION
@@ -111,7 +112,7 @@ def model_family(model_id: Optional[str]) -> Optional[str]:
   if not isinstance(model_id, str) or not model_id.strip():
     return None
   name = model_id.strip().lower().rsplit("/", 1)[-1]
-  if name.count(".") >= 2 and not re.match(r"[a-z]+-?\d", name):
+  if REMOTE_MODEL_RE.match(name):
     return None
   match = _FAMILY_RE.match(name.split(":", 1)[0])
   return match.lastgroup if match else None
@@ -142,8 +143,9 @@ class SessionDiagnosis:
 
   ``agent_models`` are the models the agent called (``LLM_REQUEST`` rows,
   ``attributes.model``). ``same_family`` is True when the judge's model
-  is from one of their families, False when it is from none of them, and
-  None when a family is unknown or no judge ran. It is a flag for review;
+  is from one of their families, False when every agent model's family
+  is known and the judge's is none of them, and None otherwise (an
+  unknown family, no agent model, or no judge). It is a flag for review;
   it does not change ``accepted``.
   """
 
@@ -183,6 +185,8 @@ def combine_diagnosis(
   sessions = {label.session_id for label in rule_labels}
   if judge is not None:
     sessions.add(judge.session_id)
+    if judge.label is not None:
+      sessions.add(judge.label.session_id)
   if session_id is not None:
     sessions.add(session_id)
   if len(sessions) != 1:
@@ -221,7 +225,7 @@ def combine_diagnosis(
   if engine is not None and judged is not None:
     # Two gap labels both say no step is at fault. Rules anchor that gap
     # on the last call or the last row, so their spans may differ.
-    fields["anchors_agree"] = engine.span_id == judged.span_id or (
+    fields["anchors_agree"] = _same_span(engine, judged) or (
         engine.target_kind == judged.target_kind == TARGET_GAP_AFTER_SPAN
     )
     if engine.failure_category != judged.failure_category:
@@ -241,16 +245,31 @@ def combine_diagnosis(
   return SessionDiagnosis(outcome=OUTCOME_NONE, **fields)
 
 
+def _same_span(engine: RuleFailureLabel, judged: Any) -> bool:
+  """The same span id, in the same trace when both name one."""
+  if engine.span_id != judged.span_id:
+    return False
+  return (
+      engine.trace_id is None
+      or judged.trace_id is None
+      or engine.trace_id == judged.trace_id
+  )
+
+
 def _same_family(
     judge: Optional[JudgeResult], models: Sequence[str]
 ) -> Optional[bool]:
+  """True when a known agent family is the judge's; False when every
+  agent family is known and none is; else None."""
   if judge is None:
     return None
   judge_family = model_family(judge.judge_model)
   families = {model_family(m) for m in models}
-  if judge_family is None or not families or None in families:
+  if judge_family is None or not families:
     return None
-  return judge_family in families
+  if judge_family in families:
+    return True
+  return None if None in families else False
 
 
 def diagnose_failed_session(

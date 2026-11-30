@@ -48,13 +48,22 @@ the same way on every backend.
 
 - **`BigQueryJudgeBackend`** (built in; start here) keeps trace text in the project.
   - A Gemini endpoint runs through `AI.GENERATE`, with an optional
-    `connection_id` and the reply schema as `output_schema`.
+    `connection_id` and the reply schema as `output_schema`. The
+    endpoint can be a model name (`gemini-2.5-flash`), a Vertex AI
+    `https://` URL or a `projects/.../models/...` resource name.
   - `AI.GENERATE` only accepts Gemini endpoints. To judge with another
     model family and stay in BigQuery, create a remote model over a
     partner or open model and pass `endpoint="project.dataset.model"`;
-    that runs through `ML.GENERATE_TEXT`.
-  - One query answers a batch, split when it exceeds
-    `max_request_bytes`.
+    that runs through `ML.GENERATE_TEXT`. `max_output_tokens` defaults
+    to 4096 there (the most partner and open models take) and to 8192
+    for `AI.GENERATE`.
+  - BigQuery takes the endpoint and connection only as string literals,
+    so the backend validates them when it is created and raises
+    `ValueError` for anything else. The trace text and prompts are
+    always query parameters.
+  - One query answers a batch, split when it would exceed
+    `max_request_bytes` as sent (JSON-escaped). A single request over
+    the limit is not sent; it gets an error reply.
 - **`CallableJudgeBackend`** wraps `fn(system, prompt, output_schema)`
   for a judge outside BigQuery. It returns the text, or
   `(text, model_id)`. The SDK adds no provider dependency.
@@ -70,7 +79,13 @@ the same way on every backend.
 - Untrusted text (the task, code, tool output, the final response) cannot
   add a step, cannot close a code fence early, cannot fake a cut marker,
   and cannot close the `<trace_data>` tag the judge prompt wraps the
-  dossier in. The agent's `purpose` and the tool name stay on one line.
+  dossier in. The agent's `purpose`, the tool name and the event type of
+  a run-ending error stay on one line.
+- `SessionDossier.quotable` holds the ranges of the values taken from
+  the session or the caller (the task, expected answer, context values,
+  error messages, each step's purpose, arguments, code and result, and
+  the final response). Headings, labels, tool and event names, fences
+  and cut markers are outside them.
 - Results over `max_result_chars` and code over `max_arg_chars` are cut
   with a `[cut: N of M chars shown]` marker. Over `max_total_chars`, the
   bodies of middle steps are dropped first; every step header stays. The
@@ -91,14 +106,19 @@ pass `rubric=` to use your own). A reply becomes a label only when:
   with no label;
 - the step is one the dossier numbers and can cite; a `span` label needs
   one; a `gap_after_span` label without one anchors to the run's last row;
-- `evidence_quote` (8 to 200 characters) is found in the dossier with
-  whitespace runs compared equal, is not made only of the dossier's own
-  headings, and does not include a cut marker. `quote_location` says
-  where its first occurrence is (a step, or a section such as `task`,
-  `context` or `final_response`).
+- `evidence_quote` (8 to 200 characters, at least four letters or
+  digits) lies inside one of `SessionDossier.quotable`, with whitespace
+  runs compared equal and the dossier's zero-width spaces ignored. A quote of a heading, a label or part of a cut
+  marker, or one that runs across two values, never passes. Every
+  occurrence is tried, so a quote that also appears in the session
+  title still matches the task. `quote_location` says where the match
+  is (a step, or a section such as `task`, `context` or
+  `final_response`).
 
-A rejected reply is sent back with the reason, up to `max_attempts`
-replies. Backend errors are not retried. `exclusions` lets the judge set
+A rejected reply, including one that is not JSON or is nested too
+deeply to decode, is sent back with the reason, up to `max_attempts`
+replies. The reason never repeats the reply's own text, and the reply
+is shown as data, cut to 4,000 characters, after it. Backend errors are not retried. `exclusions` lets the judge set
 a run aside instead of labeling it (for example a known-bad reference
 answer); it is empty by default.
 
@@ -120,15 +140,17 @@ prompt, the taxonomy version and the dossier format, so a cache keyed on
 | `none` | neither did | no |
 
 An accepted diagnosis takes the judge's span and target kind;
-`anchors_agree` says whether the rules' label is on the same span (two
-gap labels count as agreeing). Only the rules' primary label is compared;
+`anchors_agree` says whether the rules' label is on the same span of the
+same trace (two gap labels count as agreeing). Only the rules' primary label is compared;
 the others are in `engine_secondary`.
 
 A judge from the agent's own model family tends to share its blind
 spots. `agent_models` lists the models on the session's `LLM_REQUEST`
 rows (`attributes.model`), and `same_family` is True when the judge's
-model is from one of their families (`model_family()` knows the common
-ones; a remote model reference is unknown, so the flag is None). The flag
+model is from one of their families, False when every agent model's
+family is known and the judge's is not among them, and None otherwise
+(`model_family()` knows the common ones; a remote model reference is
+unknown). The flag
 is for review and does not change `accepted`.
 
 ## How well it works

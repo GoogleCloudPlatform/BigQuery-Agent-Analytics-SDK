@@ -17,16 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ended, every tool call with its arguments and result, and the final
     response. Steps are numbered like `rule_taxonomy`'s and map to real
     `span_id`s. Untrusted text cannot add steps or close the judge's
-    `<trace_data>` tag, and long values are cut with a marker.
+    `<trace_data>` tag, and long values are cut with a marker. The
+    dossier records where each session value sits (`quotable`).
   - `failure_judge` asks a model for a label from the dossier and a
     benchmark-agnostic rubric, and accepts it only when the category is
     a G1-frozen name, the step is one the dossier can anchor, and the
-    `evidence_quote` is copied verbatim from the dossier. A rejected
+    `evidence_quote` is copied verbatim from one value the session or the
+    caller supplied, never from the dossier's headings or markers. A rejected
     reply is sent back once with the reason. The model is reached
     through a `JudgeBackend` that only sends prompts and returns text
     and the model id. The built-in `BigQueryJudgeBackend` runs in the
-    project: `AI.GENERATE` for Gemini endpoints, `ML.GENERATE_TEXT` for
-    a `project.dataset.model` remote model. `CallableJudgeBackend` wraps
+    project: `AI.GENERATE` for Gemini endpoints (a model name, a Vertex
+    AI URL or a resource name), `ML.GENERATE_TEXT` for a
+    `project.dataset.model` remote model. Endpoints and connections are
+    validated, since BigQuery takes them only as literals. `CallableJudgeBackend` wraps
     any function for a judge outside BigQuery, with no new dependency.
     Every label records the model that answered.
   - `failure_diagnosis` accepts a label only when the rules' primary

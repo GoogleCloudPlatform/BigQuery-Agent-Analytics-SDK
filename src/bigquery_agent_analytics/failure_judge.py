@@ -22,10 +22,12 @@ and a confidence. Its reply is checked before it becomes a label:
 * it must be one JSON object with the documented fields;
 * the category must be a frozen name, and the step one the dossier
   numbers and can anchor to a real native ``span_id``;
-* ``evidence_quote`` must be copied verbatim (up to whitespace) from the
-  dossier, must not span a cut, and must not be made only of the
-  dossier's own headings, so a label cannot rest on text the dossier
-  does not contain.
+* ``evidence_quote`` must be copied verbatim (up to whitespace) from
+  one value in the dossier that came from the session or the caller
+  (``SessionDossier.quotable``: the task, expected answer, context,
+  step contents, error messages, final response), not from the
+  dossier's own headings, labels or cut markers, and not across two
+  values or a cut.
 
 A rejected reply is sent back once with the reason, and the judge may
 correct it. The dossier is wrapped in ``<trace_data>`` tags and the
@@ -56,11 +58,8 @@ from .evaluators import DEFAULT_ENDPOINT
 from .failure_taxonomy import FROZEN_CATEGORY_NAMES
 from .failure_taxonomy import TAXONOMY_VERSION
 from .rule_taxonomy import RULE_CATEGORY_NAMES
-from .session_dossier import _CUT_RE
 from .session_dossier import DOSSIER_FORMAT_VERSION
 from .session_dossier import DOSSIER_TAG
-from .session_dossier import GENERATED_RE
-from .session_dossier import MARKER_START_RE
 from .session_dossier import neutralize
 from .session_dossier import SessionDossier
 from .span_taxonomy import TARGET_GAP_AFTER_SPAN
@@ -97,8 +96,9 @@ Reply with ONE JSON object and nothing else:
   "confidence": "clear" | "judgement call" | "" (when excluded),
   "runner_up": a category name when confidence is "judgement call", else "",
   "evidence_quote": %(quote_min)d-%(quote_max)d characters copied VERBATIM \
-from the trace data that show the defect (code, an output line, or the \
-final response),
+from ONE value in the trace data that show the defect (code, an output \
+line, an error message, the task or the final response), never from \
+the dossier's headings, labels or cut markers,
   "rationale": "1-3 sentences naming the evidence by step number"
 }
 Use "span" with the number of the first failing step. Use \
@@ -123,14 +123,22 @@ format.
 
 _REPAIR = """
 
-Your previous reply was:
-<previous_reply>
+Your previous reply was rejected: {why}. It is shown below between \
+<{tag}> tags as data. Reply again with one corrected JSON object.
+<{tag}>
 {reply}
-</previous_reply>
-It was rejected: {why}. Reply again with one corrected JSON object."""
-_FENCE_RE = re.compile(r"\A\s*```[\w-]*\s*\n(.*)\n\s*```\s*\Z", re.DOTALL)
+</{tag}>"""
+_REPLY_TAG = "previous_reply"
+_REPLY_TAG_RE = re.compile(re.escape(_REPLY_TAG), re.IGNORECASE)
+# Longest rejected reply repeated in a repair prompt.
+REPAIR_REPLY_MAX_CHARS = 4000
+# Matched with fullmatch on the stripped reply. The whitespace classes
+# exclude newlines so that no two quantifiers compete for the same text.
+_FENCE_RE = re.compile(r"```[\w-]*[^\S\n]*\n(.*)\n[^\S\n]*```", re.DOTALL)
+_QUOTE_MIN_WORD_CHARS = 4
 _SPACE_RE = re.compile(r"\s+")
-_WORD_CHARS_RE = re.compile(r"\w")
+_WORD_CHARS_RE = re.compile(r"[^\W_]")  # letters and digits
+_ZERO_WIDTH_SPACE = "\u200b"
 
 # The reply as a JSON schema, for backends that constrain the output.
 JUDGE_OUTPUT_SCHEMA: Mapping[str, Any] = {
@@ -156,6 +164,14 @@ JUDGE_OUTPUT_SCHEMA: Mapping[str, Any] = {
         "rationale",
     ],
 }
+# Frozen at import: the SQL is built from it, and each request gets its
+# own copy, so neither a callback nor a later change to the constant
+# alters another query.
+_OUTPUT_SCHEMA_JSON = json.dumps(JUDGE_OUTPUT_SCHEMA)
+
+
+def _output_schema() -> dict[str, Any]:
+  return json.loads(_OUTPUT_SCHEMA_JSON)
 
 
 # ---------------------------------------------------------------- backend
@@ -167,9 +183,9 @@ class JudgeRequest:
 
   ``system`` is the same for every request of a batch, so a backend can
   send it once. ``prompt`` holds the dossier and, in a repair round, the
-  rejected reply and why. ``output_schema`` is ``JUDGE_OUTPUT_SCHEMA``,
-  for backends that can constrain the reply; the prompt states the
-  format too.
+  rejected reply and why. ``output_schema`` is a fresh copy of
+  ``JUDGE_OUTPUT_SCHEMA``, for backends that can constrain the reply;
+  the prompt states the format too.
   """
 
   key: str
@@ -419,55 +435,73 @@ def _check_exclusions(exclusions: Sequence[str]) -> tuple[str, ...]:
 
 
 def _normalized(text: str) -> tuple[str, list[int]]:
-  """``text`` with whitespace runs collapsed, and each character's offset."""
+  """``text`` with whitespace runs collapsed and the zero-width spaces
+  ``neutralize`` inserts dropped, and each character's offset."""
   chars: list[str] = []
   offsets: list[int] = []
   pos = 0
   for match in _SPACE_RE.finditer(text):
     for i in range(pos, match.start()):
-      chars.append(text[i])
-      offsets.append(i)
+      if text[i] != _ZERO_WIDTH_SPACE:
+        chars.append(text[i])
+        offsets.append(i)
     if chars and match.end() < len(text):
       chars.append(" ")
       offsets.append(match.start())
     pos = match.end()
   for i in range(pos, len(text)):
-    chars.append(text[i])
-    offsets.append(i)
+    if text[i] != _ZERO_WIDTH_SPACE:
+      chars.append(text[i])
+      offsets.append(i)
   return "".join(chars), offsets
 
 
-def verify_quote(quote: Any, dossier: SessionDossier) -> Optional[str]:
-  """Where ``quote`` occurs verbatim in the dossier, or None.
+def _normalized_quote(quote: str) -> str:
+  return " ".join(quote.replace(_ZERO_WIDTH_SPACE, "").split())
 
-  Whitespace runs compare equal. A quote never passes when it is outside
-  ``QUOTE_MIN_CHARS`` to ``QUOTE_MAX_CHARS``, includes (part of) a cut
-  marker, or is made of the dossier's own headings and labels rather than
-  the session's text. Returns where its first occurrence starts:
-  ``"step:N"`` or a section name (``"task"``, ``"final_response"`` and so
-  on).
+
+def verify_quote(quote: Any, dossier: SessionDossier) -> Optional[str]:
+  """Where ``quote`` occurs verbatim in the session's text, or None.
+
+  Whitespace runs compare equal, and the zero-width spaces
+  ``neutralize`` puts into the dossier are ignored. The quote must lie
+  inside one of ``dossier.quotable``, the ranges of values that came
+  from the session or the caller, so headings, labels, cut markers and
+  text spanning two values never match. Every occurrence is tried, so a
+  quote that also appears in a heading still passes. It must be ``QUOTE_MIN_CHARS`` to
+  ``QUOTE_MAX_CHARS`` long with at least four letters or digits. Returns
+  where the first matching occurrence starts: ``"step:N"`` or a section
+  name (``"task"``, ``"final_response"`` and so on).
   """
   if not isinstance(quote, str):
     return None
-  needle = " ".join(quote.split())
+  needle = _normalized_quote(quote)
   if not QUOTE_MIN_CHARS <= len(needle) <= QUOTE_MAX_CHARS:
     return None
-  if MARKER_START_RE.search(needle) or _CUT_RE.search(needle):
-    return None
-  if len(_WORD_CHARS_RE.findall(GENERATED_RE.sub(" ", needle))) < 4:
+  if len(_WORD_CHARS_RE.findall(needle)) < _QUOTE_MIN_WORD_CHARS:
     return None
   haystack, offsets = _normalized(dossier.text)
   found = haystack.find(needle)
-  if found < 0:
-    return None
-  return dossier.locate(offsets[found])
+  while found >= 0:
+    start, end = offsets[found], offsets[found + len(needle) - 1]
+    if any(begin <= start and end < stop for begin, stop in dossier.quotable):
+      location = dossier.locate(start)
+      if location is not None:
+        return location
+    found = haystack.find(needle, found + 1)
+  return None
 
 
 def _parse_reply(text: Optional[str]) -> Any:
+  """The reply's JSON value. Raises ValueError for anything unreadable,
+  including JSON nested too deep to decode."""
   if text is None:
     raise ValueError("empty reply")
-  match = _FENCE_RE.match(text)
-  return json.loads(match.group(1) if match else text)
+  match = _FENCE_RE.fullmatch(text.strip())
+  try:
+    return json.loads(match.group(1) if match else text)
+  except RecursionError as exc:
+    raise ValueError("the reply is nested too deeply") from exc
 
 
 def validate_judge_reply(
@@ -489,14 +523,16 @@ def validate_judge_reply(
   excluded = _clean(reply.get("excluded"))
   if excluded and excluded not in exclusions:
     allowed = ", ".join(exclusions) if exclusions else "none"
-    return None, f"excluded {excluded!r} is not allowed (allowed: {allowed})"
+    return None, f"excluded is not one of the allowed values ({allowed})"
   quote = reply.get("evidence_quote")
   location = verify_quote(quote, dossier)
   if location is None:
     return None, (
         f"evidence_quote must be {QUOTE_MIN_CHARS}-{QUOTE_MAX_CHARS}"
-        " characters copied verbatim from the session's text in the trace"
-        " data (code, output or the final response), without a cut marker"
+        " characters copied verbatim from one value in the trace data (the"
+        " task, expected answer, a context value, code, arguments, a tool"
+        " result or error message, or the final response), not from the"
+        " dossier's headings, labels or cut markers"
     )
   fields: dict[str, Any] = {
       "excluded": excluded,
@@ -505,18 +541,18 @@ def validate_judge_reply(
       "target_kind": "",
       "certainty": "",
       "runner_up": "",
-      "evidence_quote": " ".join(str(quote).split()),
+      "evidence_quote": _normalized_quote(quote),
       "quote_location": location,
-      "rationale": str(reply.get("rationale") or "")[:RATIONALE_MAX_CHARS],
+      "rationale": _clean(reply.get("rationale"))[:RATIONALE_MAX_CHARS],
   }
   if excluded:
     return fields, None
   category = _clean(reply.get("primary_category")).lower()
   if category not in FROZEN_CATEGORY_NAMES:
-    return None, f"primary_category {category!r} is not a frozen name"
+    return None, "primary_category is not one of the category names"
   kind = _clean(reply.get("target_kind"))
   if kind not in (TARGET_SPAN, TARGET_GAP_AFTER_SPAN):
-    return None, f"target_kind {kind!r} is not span or gap_after_span"
+    return None, "target_kind is not span or gap_after_span"
   step = reply.get("first_error_step")
   if isinstance(step, str) and step.strip().isdecimal():
     try:
@@ -532,8 +568,8 @@ def validate_judge_reply(
   ):
     cited = ", ".join(str(i) for i in sorted(dossier.steps)) or "none"
     return None, (
-        f"first_error_step {step!r} is not a step of this run that can be"
-        f" cited (steps: {cited})"
+        "first_error_step is not a step of this run that can be cited"
+        f" (steps: {cited})"
     )
   if step is None and kind == TARGET_SPAN and category != UNKNOWN:
     return None, "target_kind span needs a first_error_step"
@@ -551,7 +587,7 @@ def validate_judge_reply(
       _clean(reply.get("confidence")).lower().replace("judgment", "judgement")
   )
   if certainty not in JUDGE_CERTAINTIES:
-    return None, f"confidence {certainty!r} is not clear or judgement call"
+    return None, "confidence is not clear or judgement call"
   runner_up = _clean(reply.get("runner_up")).lower()
   if runner_up not in FROZEN_CATEGORY_NAMES or runner_up == category:
     runner_up = ""
@@ -645,7 +681,7 @@ def judge_failed_sessions(
     if not pending:
       break
     requests = [
-        JudgeRequest(key, system, prompts[key], JUDGE_OUTPUT_SCHEMA)
+        JudgeRequest(key, system, prompts[key], _output_schema())
         for key in pending
     ]
     replies = list(backend.complete(requests))
@@ -698,7 +734,7 @@ def judge_failed_sessions(
       if fields is None:
         if round_no < max_attempts:
           prompts[key] = _user_message(by_key[key]) + _REPAIR.format(
-              reply=neutralize(reply.text), why=why
+              why=why, tag=_REPLY_TAG, reply=_rejected_reply(reply.text)
           )
           retry.append(key)
         else:
@@ -714,6 +750,17 @@ def judge_failed_sessions(
         )
     pending = retry
   return tuple(results[d.session_id] for d in dossiers)
+
+
+def _rejected_reply(text: str) -> str:
+  """A rejected reply as data for the repair prompt: cut, and unable to
+  close its own tag or the dossier's."""
+  text = _REPLY_TAG_RE.sub(
+      lambda m: m.group(0)[:8] + "\u200b" + m.group(0)[8:], neutralize(text)
+  )
+  if len(text) > REPAIR_REPLY_MAX_CHARS:
+    text = text[:REPAIR_REPLY_MAX_CHARS] + "\n...[reply cut]"
+  return text
 
 
 def _add_usage(total: dict[str, Any], usage: Mapping[str, Any]) -> None:
@@ -737,6 +784,9 @@ def _output_schema_sql(schema: Mapping[str, Any]) -> str:
     fields.append(f"{name} {_SQL_TYPES[kind]}")
   return ", ".join(fields)
 
+
+_OUTPUT_FIELDS = tuple(json.loads(_OUTPUT_SCHEMA_JSON)["properties"])
+_OUTPUT_SCHEMA_SQL = _output_schema_sql(json.loads(_OUTPUT_SCHEMA_JSON))
 
 _AI_GENERATE_QUERY = """\
 SELECT
@@ -777,20 +827,86 @@ FROM ML.GENERATE_TEXT(
 )"""
 
 
+# Endpoint forms, checked in this order. ``AI.GENERATE`` takes a Vertex AI
+# HTTPS URL, a ``projects/...`` resource name or a model name; the
+# ``endpoint`` and ``connection_id`` arguments must be string literals,
+# so they are validated rather than bound. A BigQuery remote model is
+# ``project.dataset.model``: a project id (domain-scoped ids hold "." and
+# ":") and two identifiers.
+_ENDPOINT_URL_RE = re.compile(
+    r"https://(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com/[A-Za-z0-9._~@:/-]+\Z"
+)
+_ENDPOINT_RESOURCE_RE = re.compile(r"projects/[A-Za-z0-9._~@:/-]+\Z")
+REMOTE_MODEL_RE = re.compile(
+    r"(?P<project>[A-Za-z0-9](?:[A-Za-z0-9:-]|\.(?=[A-Za-z0-9]))*)"
+    r"\.(?P<dataset>[A-Za-z0-9_]+)\.(?P<model>[A-Za-z0-9_]+)\Z"
+)
+_MODEL_NAME_RE = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9_@:-]|\.(?=[A-Za-z0-9]))*\Z"
+)
+_CONNECTION_RE = re.compile(
+    r"(?:projects/[A-Za-z0-9._:-]+/locations/[A-Za-z0-9_-]+"
+    r"/connections/[A-Za-z0-9_-]+"
+    r"|[A-Za-z0-9](?:[A-Za-z0-9_:-]|\.(?=[A-Za-z0-9]))*\.[A-Za-z0-9_-]+)\Z"
+)
+# Output token defaults: Gemini through AI.GENERATE takes 8192 (thinking
+# counts against it); partner and open models behind a remote model
+# take at most 4096.
+_AI_GENERATE_MAX_OUTPUT_TOKENS = 8192
+_REMOTE_MODEL_MAX_OUTPUT_TOKENS = 4096
+# Request size beyond the escaped prompt texts: the query, the job
+# config, and the JSON around each array element.
+_REQUEST_OVERHEAD_BYTES = 8192
+_ELEMENT_OVERHEAD_BYTES = 256
+
+
+def _wire_bytes(text: str) -> int:
+  """Bytes ``text`` takes as a JSON string in the API request, which
+  escapes non-ASCII and control characters."""
+  return len(json.dumps(text))
+
+
+def classify_endpoint(endpoint: str) -> str:
+  """``"remote_model"`` for ``project.dataset.model``, else ``"ai_generate"``.
+
+  Raises:
+    ValueError: ``endpoint`` is none of a Vertex AI HTTPS URL, a
+      ``projects/...`` resource name, a ``project.dataset.model``
+      reference or a model name (letters, digits, ``._@:-``, with no
+      empty dot-separated part).
+  """
+  if _ENDPOINT_URL_RE.match(endpoint) or _ENDPOINT_RESOURCE_RE.match(endpoint):
+    return "ai_generate"
+  if REMOTE_MODEL_RE.match(endpoint):
+    return "remote_model"
+  if _MODEL_NAME_RE.match(endpoint):
+    return "ai_generate"
+  raise ValueError(
+      f"endpoint {endpoint!r} is not a Vertex AI https:// URL, a"
+      " projects/... resource name, a project.dataset.model reference or"
+      " a model name"
+  )
+
+
 class BigQueryJudgeBackend:
   """Runs the judge in BigQuery, so trace text stays in the project.
 
   One query answers a batch: the system prompt is one parameter and the
   prompts an ``ARRAY<STRUCT<key, prompt>>`` parameter. A batch larger
-  than ``max_request_bytes`` is split over several queries.
+  than ``max_request_bytes`` is split over several queries; a single
+  request larger than that is not sent and gets an error reply.
 
-  * A Gemini endpoint (the default, ``gemini-2.5-flash``) runs through
-    ``AI.GENERATE`` with ``output_schema``, like the categorical
+  * A Gemini endpoint (the default, ``gemini-2.5-flash``; also a Vertex
+    AI ``https://`` URL or a ``projects/...`` resource name) runs
+    through ``AI.GENERATE`` with ``output_schema``, like the categorical
     evaluator; ``connection_id`` is optional. The reply records the
     model version Gemini reports.
   * A ``project.dataset.model`` endpoint is a BigQuery remote model,
     which can sit over a partner or open model of another family. It runs
     through ``ML.GENERATE_TEXT``, and the reference is the model id.
+
+  ``max_output_tokens`` defaults to 8192 for ``AI.GENERATE`` and 4096,
+  the most partner and open models take, for a remote model.
 
   A row whose ``status`` is not empty, a key the query did not return,
   and a failed query each become that request's ``JudgeReply.error``.
@@ -803,15 +919,30 @@ class BigQueryJudgeBackend:
       endpoint: str = DEFAULT_ENDPOINT,
       connection_id: Optional[str] = None,
       temperature: float = 0.0,
-      max_output_tokens: int = 8192,
+      max_output_tokens: Optional[int] = None,
       max_request_bytes: int = 8_000_000,
   ) -> None:
     if not isinstance(endpoint, str) or not endpoint.strip():
       raise ValueError("endpoint must be a non-empty string")
     self._bq = bq_client
     self.endpoint = endpoint.strip()
-    self.connection_id = connection_id or None
+    self.is_remote_model = classify_endpoint(self.endpoint) == "remote_model"
+    if connection_id is not None and not isinstance(connection_id, str):
+      raise ValueError("connection_id must be a string")
+    self.connection_id = (connection_id or "").strip() or None
+    if self.connection_id and not _CONNECTION_RE.match(self.connection_id):
+      raise ValueError(
+          f"connection_id {self.connection_id!r} is not a connection name"
+          " (PROJECT.LOCATION.CONNECTION, LOCATION.CONNECTION or"
+          " projects/.../locations/.../connections/...)"
+      )
     self.temperature = _finite_float(temperature, "temperature")
+    if max_output_tokens is None:
+      max_output_tokens = (
+          _REMOTE_MODEL_MAX_OUTPUT_TOKENS
+          if self.is_remote_model
+          else _AI_GENERATE_MAX_OUTPUT_TOKENS
+      )
     self.max_output_tokens = _whole_int(max_output_tokens, "max_output_tokens")
     if self.max_output_tokens < 1:
       raise ValueError("max_output_tokens must be at least 1")
@@ -827,11 +958,6 @@ class BigQueryJudgeBackend:
     kwargs.setdefault("connection_id", client.connection_id)
     return cls(client.bq_client, **kwargs)
 
-  @property
-  def is_remote_model(self) -> bool:
-    """True when ``endpoint`` is a ``project.dataset.model`` reference."""
-    return self.endpoint.count(".") >= 2
-
   def query(self) -> str:
     """The SQL one batch runs."""
     if self.is_remote_model:
@@ -843,44 +969,79 @@ class BigQueryJudgeBackend:
     connection = ""
     if self.connection_id:
       connection = f"\n      connection_id => '{_escape_sql_quoted(self.connection_id)}',"
-    names = list(JUDGE_OUTPUT_SCHEMA["properties"])
     return _AI_GENERATE_QUERY.format(
-        fields=", ".join(f"gen.{n} AS {n}" for n in names),
+        fields=", ".join(f"gen.{n} AS {n}" for n in _OUTPUT_FIELDS),
         endpoint=_escape_sql_quoted(self.endpoint),
         connection=connection,
         temperature=self.temperature,
         max_output_tokens=self.max_output_tokens,
-        output_schema=_output_schema_sql(JUDGE_OUTPUT_SCHEMA),
+        output_schema=_OUTPUT_SCHEMA_SQL,
     )
 
   def complete(self, requests: Sequence[JudgeRequest]) -> Sequence[JudgeReply]:
+    """One reply per request, in order.
+
+    Raises:
+      ValueError: two requests share a key.
+    """
+    if len({r.key for r in requests}) != len(requests):
+      raise ValueError("request keys must be unique within a batch")
     replies: dict[str, JudgeReply] = {}
-    for chunk in self._chunks(requests):
+    chunks, oversized = self._chunks(requests)
+    for request, size in oversized:
+      replies[request.key] = JudgeReply(
+          request.key,
+          None,
+          error=(
+              f"the request is about {size} bytes, over max_request_bytes"
+              f" ({self.max_request_bytes}); it was not sent"
+          ),
+      )
+    for chunk in chunks:
       replies.update(self._run(chunk))
     return [replies[r.key] for r in requests]
 
+  def request_bytes(self, system: str) -> int:
+    """The estimated size of a query request before its prompts."""
+    return (
+        _wire_bytes(system)
+        + len(self.query().encode("utf-8"))
+        + _REQUEST_OVERHEAD_BYTES
+    )
+
   def _chunks(
       self, requests: Sequence[JudgeRequest]
-  ) -> list[list[JudgeRequest]]:
+  ) -> tuple[list[list[JudgeRequest]], list[tuple[JudgeRequest, int]]]:
+    """Requests in order, grouped into queries under ``max_request_bytes``,
+    and the requests too large to send alone, with their sizes."""
     chunks: list[list[JudgeRequest]] = []
+    oversized: list[tuple[JudgeRequest, int]] = []
+    base: dict[str, int] = {}
+    total = 0
     for request in requests:
-      size = len(request.prompt.encode("utf-8")) + len(request.key)
+      if request.system not in base:
+        base[request.system] = self.request_bytes(request.system)
+      size = (
+          _wire_bytes(request.key)
+          + _wire_bytes(request.prompt)
+          + _ELEMENT_OVERHEAD_BYTES
+      )
+      alone = base[request.system] + size
+      if alone > self.max_request_bytes:
+        oversized.append((request, alone))
+        continue
       last = chunks[-1] if chunks else None
       if (
           last
           and last[0].system == request.system
-          and self._size(last) + size <= self.max_request_bytes
+          and total + size <= self.max_request_bytes
       ):
         last.append(request)
+        total += size
       else:
         chunks.append([request])
-    return chunks
-
-  @staticmethod
-  def _size(chunk: Sequence[JudgeRequest]) -> int:
-    return len(chunk[0].system.encode("utf-8")) + sum(
-        len(r.prompt.encode("utf-8")) + len(r.key) for r in chunk
-    )
+        total = alone
+    return chunks, oversized
 
   def _run(self, chunk: Sequence[JudgeRequest]) -> dict[str, JudgeReply]:
     from google.cloud import bigquery

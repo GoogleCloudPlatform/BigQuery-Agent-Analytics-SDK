@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -290,6 +291,9 @@ class TestModelFamily:
           ("deepseek-flash", "deepseek"),
           ("llama-3.1-70b", "meta"),
           ("my-project.my_dataset.partner_model", None),
+          ("gpt4proj.ds.m", None),
+          ("gemini-proj.ds.m", None),
+          ("example.com:gpt.ds.m", None),
           ("omni", None),
           ("", None),
           (None, None),
@@ -324,6 +328,9 @@ class TestModelFamily:
           ((), "deepseek-flash", None),
           (("p.d.remote",), "deepseek-flash", None),
           (("gemini-2.5-flash",), "p.d.remote", None),
+          (("gemini-2.5-flash", "custom-alias"), "gemini-2.5-pro", True),
+          (("gemini-2.5-flash", "custom-alias"), "deepseek-flash", None),
+          (("p.d.remote", "gemini-2.5-flash"), "gemini-2.5-pro", True),
       ],
   )
   def test_same_family_flag(self, agents, judge, expected):
@@ -338,3 +345,32 @@ class TestModelFamily:
   def test_no_judge_no_flag(self):
     d = diagnose_failed_session(self._session("gemini-2.5-flash").rows)
     assert d.same_family is None
+
+
+class TestPR607Review:
+  """Regressions from the review of #607 (#609 items 13 and 14)."""
+
+  def test_same_span_id_in_another_trace_does_not_agree(self):
+    judge = _judge(category="wrong source", span="span-3", kind="span")
+    judge = dataclasses.replace(
+        judge, label=dataclasses.replace(judge.label, trace_id="other")
+    )
+    d = combine_diagnosis([_rule("wrong source", "span-3", kind="span")], judge)
+    assert d.outcome == "agreed" and d.anchors_agree is False
+
+  def test_unknown_trace_compares_span_only(self):
+    rule = dataclasses.replace(
+        _rule("wrong source", "span-3", kind="span"), trace_id=None
+    )
+    d = combine_diagnosis(
+        [rule], _judge(category="wrong source", span="span-3", kind="span")
+    )
+    assert d.anchors_agree is True
+
+  def test_label_of_another_session_rejected(self):
+    judge = _judge()
+    judge = dataclasses.replace(
+        judge, label=dataclasses.replace(judge.label, session_id="other")
+    )
+    with pytest.raises(ValueError, match="one session"):
+      combine_diagnosis([_rule()], judge)
