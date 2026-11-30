@@ -39,7 +39,9 @@ from datetime import timezone
 from enum import Enum
 import functools
 import json
+import math
 import re
+import sys
 from types import MappingProxyType
 from typing import Any, Optional, Sequence, Union
 
@@ -290,11 +292,25 @@ def _writes_verbatim(event: Any) -> bool:
 
 def _answer_text(value: Any) -> str:
   """A non-string answer value as text (compact JSON, as BigQuery prints it)."""
-  if isinstance(value, (dict, list)):
+  if isinstance(value, (bool, int, float, dict, list)):
     return json.dumps(
         value, ensure_ascii=False, separators=(",", ":"), default=str
     )
   return str(value)
+
+
+def _is_missing(value: Any) -> bool:
+  """Returns whether a scalar is a missing value from a loaded row."""
+  if value is None:
+    return True
+  if isinstance(value, float):
+    return math.isnan(value)
+  pandas = sys.modules.get("pandas")
+  if pandas is None:
+    return False
+  return value is getattr(pandas, "NA", None) or value is getattr(
+      pandas, "NaT", None
+  )
 
 
 def _turn_answer(event: Any) -> tuple[str, Optional[str]]:
@@ -878,7 +894,7 @@ class Span:
   event_type: str
   agent: Optional[str]
   timestamp: datetime
-  content: dict[str, Any] = field(default_factory=dict)
+  content: Any = field(default_factory=dict)
   attributes: dict[str, Any] = field(default_factory=dict)
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
@@ -906,7 +922,7 @@ class Span:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
         content = {"raw": content}
-    elif not isinstance(content, dict):
+    if _is_missing(content):
       content = {}
 
     attributes = row.get("attributes")
@@ -1072,19 +1088,29 @@ class Span:
         "TOOL_ERROR",
     ) and not self.event_type.startswith("HITL_"):
       return None
-    tool = self.content.get("tool")
+    content = (
+        self.content
+        if isinstance(self.content, collections.abc.Mapping)
+        else {}
+    )
+    tool = content.get("tool")
     return tool if tool else None
 
   @property
   def label(self) -> str:
     """Returns a human-readable label for this span."""
     parts = [self.event_type]
+    content = (
+        self.content
+        if isinstance(self.content, collections.abc.Mapping)
+        else {}
+    )
     if self.agent:
       parts.append(f"[{self.agent}]")
 
     # Add contextual detail
     if self.event_type in ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR"):
-      tool = self.content.get("tool", "")
+      tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
     elif self.event_type == "LLM_REQUEST":
@@ -1092,7 +1118,7 @@ class Span:
       if model:
         parts.append(f"({model})")
     elif self.event_type.startswith("HITL_"):
-      tool = self.content.get("tool", "")
+      tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
     elif self.event_type == "STATE_DELTA":
@@ -1106,17 +1132,22 @@ class Span:
   @property
   def summary(self) -> str:
     """Returns a brief content summary for display."""
+    content = (
+        self.content
+        if isinstance(self.content, collections.abc.Mapping)
+        else {}
+    )
     if self.error_message:
       return self.error_message[:120]
 
     # HITL events: show tool name and args/result
     if self.event_type.startswith("HITL_"):
-      tool = self.content.get("tool", "")
+      tool = content.get("tool", "")
       if self.event_type.endswith("_COMPLETED"):
-        result = self.content.get("result", "")
+        result = content.get("result", "")
         text = f"{tool}: {result}" if tool else str(result)
       else:
-        args = self.content.get("args", "")
+        args = content.get("args", "")
         text = f"{tool}: {args}" if tool else str(args)
       if len(text) > 120:
         return text[:117] + "..."
@@ -1128,7 +1159,7 @@ class Span:
     if self.event_type == "STATE_DELTA":
       delta = self.attributes.get("state_delta")
       if not delta:
-        delta = self.content.get("delta")
+        delta = content.get("delta")
       if not delta:
         delta = self.content
       if isinstance(delta, dict):
@@ -1140,13 +1171,16 @@ class Span:
           return text
       return ""
 
-    text = self.content.get("text_summary") or ""
-    if not text:
-      text = self.content.get("response") or ""
-    if not text:
-      text = self.content.get("text") or ""
-    if not text:
-      text = self.content.get("raw") or ""
+    if isinstance(self.content, collections.abc.Mapping):
+      text = content.get("text_summary") or ""
+      if not text:
+        text = content.get("response") or ""
+      if not text:
+        text = content.get("text") or ""
+      if not text:
+        text = content.get("raw") or ""
+    else:
+      text = _answer_text(self.content) if not _is_missing(self.content) else ""
     text = _unwrap_text_field(text) if isinstance(text, str) else text
     if not text and self.content_parts:
       for p in self.content_parts:
@@ -3608,19 +3642,29 @@ class Trace(_WeakrefableSlotted):
     starts: dict[str, Span] = {}
 
     for span in self.spans:
+      content = (
+          span.content
+          if isinstance(span.content, collections.abc.Mapping)
+          else {}
+      )
       if span.event_type == "TOOL_STARTING":
-        key = span.span_id or span.content.get("tool", "")
+        key = span.span_id or content.get("tool", "")
         starts[key] = span
       elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-        key = span.span_id or span.content.get("tool", "")
+        key = span.span_id or content.get("tool", "")
         start = starts.pop(key, None)
-        origin = span.content.get("tool_origin") or (
-            start.content.get("tool_origin") if start else None
+        start_content = (
+            start.content
+            if start and isinstance(start.content, collections.abc.Mapping)
+            else {}
+        )
+        origin = content.get("tool_origin") or (
+            start_content.get("tool_origin") if start else None
         )
         entry = {
-            "tool_name": span.content.get("tool", "unknown"),
-            "args": start.content.get("args", {}) if start else {},
-            "result": span.content.get("result"),
+            "tool_name": content.get("tool", "unknown"),
+            "args": start_content.get("args", {}) if start else {},
+            "result": content.get("result"),
             "status": span.status,
             "error": span.error_message,
             "latency_ms": span.latency_ms,
@@ -3680,10 +3724,15 @@ class Trace(_WeakrefableSlotted):
             "latency_ms": span.latency_ms,
             "timestamp": span.timestamp,
         }
-        tool = span.content.get("tool")
+        content = (
+            span.content
+            if isinstance(span.content, collections.abc.Mapping)
+            else {}
+        )
+        tool = content.get("tool")
         if tool:
           entry["tool"] = tool
-        origin = span.content.get("tool_origin")
+        origin = content.get("tool_origin")
         if origin:
           entry["tool_origin"] = origin
         results.append(entry)
