@@ -75,5 +75,6 @@ FROM
   ]) AS classification
 WHERE
   e.event_type = 'TOOL_ERROR'
-  OR e.error_message IS NOT NULL
+  OR LOWER(TRIM(e.error_message)) NOT IN
+     ('', '<na>', 'nan', 'nat', 'none', 'null')
   OR e.status = 'ERROR';

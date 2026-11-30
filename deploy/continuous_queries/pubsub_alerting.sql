@@ -54,5 +54,6 @@ FROM
   APPENDS(TABLE `PROJECT.DATASET.agent_events`)
 WHERE
   event_type = 'TOOL_ERROR'
-  OR error_message IS NOT NULL
+  OR LOWER(TRIM(error_message)) NOT IN
+     ('', '<na>', 'nan', 'nat', 'none', 'null')
   OR status = 'ERROR';
