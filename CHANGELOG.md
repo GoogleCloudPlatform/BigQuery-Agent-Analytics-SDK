@@ -58,6 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Published native text columns use the missing-text rule: `None`, `pd.NA`,
+  NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
+  structured values publish as compact JSON text. `content_parts` accepts JSON
+  text and sized sequences, keeping only object parts; nullable `is_truncated`
+  is false; and `classify_sessions()` skips missing session IDs (#631).
 - `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` preserve
   already-decoded JSON `content` values such as booleans, numbers and lists,
   while missing `content` (`None`, NaN or a nullable NA) still reads as `{}`.

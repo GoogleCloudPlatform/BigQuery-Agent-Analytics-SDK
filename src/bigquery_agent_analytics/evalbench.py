@@ -1576,7 +1576,7 @@ def classify_sessions(
   sessions: dict[str, dict[str, Any]] = {}
   for row in event_rows:
     session_id = row.get("session_id")
-    if not session_id:
+    if _usable_text(session_id) is None:
       continue
     state = sessions.setdefault(
         session_id,
@@ -1600,7 +1600,7 @@ def classify_sessions(
   for row in score_rows:
     session_id = row.get("session_id")
     comparator = row.get("comparator")
-    if not session_id or comparator is None:
+    if _usable_text(session_id) is None or comparator is None:
       continue
     scores.setdefault(session_id, {}).setdefault(comparator, []).append(
         _score_value(row.get("score"))
