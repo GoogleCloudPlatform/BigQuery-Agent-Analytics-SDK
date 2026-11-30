@@ -19,6 +19,7 @@ from datetime import datetime
 from datetime import timezone
 import json
 
+from google.cloud.bigquery.table import Row
 import pytest
 
 from bigquery_agent_analytics import trace as trace_module
@@ -37,6 +38,10 @@ from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 from bigquery_agent_analytics.trace import TraceSelector
 from bigquery_agent_analytics.trace import UNSET
+
+
+def _bigquery_row(**values):
+  return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
 
 
 class TestSpan:
@@ -195,14 +200,63 @@ class TestSpan:
     assert span.content == {}
     assert span.attributes == {}
 
-  @pytest.mark.parametrize("value", [None, float("nan"), ["invalid"]])
-  def test_from_bigquery_row_normalizes_non_dict_content_and_attributes(
+  @pytest.mark.parametrize("value", [None, float("nan")])
+  def test_from_bigquery_row_normalizes_missing_content_and_attributes(
       self, value
   ):
-    span = Span.from_bigquery_row({"content": value, "attributes": value})
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=value, attributes=value
+        )
+    )
 
     assert span.content == {}
     assert span.attributes == {}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response is None
+
+  def test_from_bigquery_row_normalizes_nullable_content_and_attributes_row(
+      self,
+  ):
+    pd = pytest.importorskip("pandas")
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=pd.NA, attributes=pd.NA
+        )
+    )
+
+    assert span.content == {}
+    assert span.attributes == {}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response is None
+
+  @pytest.mark.parametrize("attributes", [["invalid"], False])
+  def test_from_bigquery_row_normalizes_non_dict_attributes(self, attributes):
+    span = Span.from_bigquery_row({"attributes": attributes})
+
+    assert span.attributes == {}
+
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (False, "false"),
+          (0, "0"),
+          ([], "[]"),
+          (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+      ],
+  )
+  def test_from_bigquery_row_keeps_decoded_json_answers(self, value, expected):
+    for content in (value, json.dumps(value)):
+      span = Span.from_bigquery_row(
+          _bigquery_row(
+              event_type="AGENT_RESPONSE", content=content, attributes={}
+          )
+      )
+
+      assert span.content == value
+      assert span.summary == expected
+      trace = Trace(trace_id="trace", session_id="session", spans=[span])
+      assert trace.final_response == expected
 
   def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
     span = Span.from_bigquery_row(
