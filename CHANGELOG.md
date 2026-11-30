@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `TraceFilter(has_error=...)`, `ERROR_SQL_PREDICATE` /
+  `NO_ERROR_SQL_PREDICATE` and the session summary queries in
+  `insights.py`, `system_evaluator.py` and `feedback.py` now use the same
+  error definition as `udf_kernels.is_error_event()`: a blank or
+  missing-text `error_message` (`""`, `null`, `nan` and so on, trimmed and
+  case-insensitive) is not an error, and a NULL `event_type` or `status`
+  no longer drops a row from both the error and the no-error filter (#623).
 - The `Span.has_error`/`is_error`, `udf_kernels.is_error_event` and
   `tool_outcome`, `label_failed_session_spans`, and EvalBench
   `classify_sessions` paths no longer count or raise on nullable/non-string

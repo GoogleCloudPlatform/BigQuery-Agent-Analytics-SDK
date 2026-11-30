@@ -48,6 +48,7 @@ from pydantic import Field
 
 from .evaluators import _parse_json_from_text
 from .evaluators import DEFAULT_ENDPOINT
+from .event_semantics import ERROR_SQL_PREDICATE
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
@@ -370,7 +371,8 @@ class InsightsReport(BaseModel):
 # SQL Templates                                                        #
 # ------------------------------------------------------------------ #
 
-_SESSION_METADATA_QUERY = """\
+_SESSION_METADATA_QUERY = (
+    """\
 SELECT
   session_id,
   COUNT(*) AS event_count,
@@ -397,9 +399,9 @@ SELECT
     IGNORE NULLS
   ) AS tools_used,
   COUNTIF(
-    ENDS_WITH(event_type, '_ERROR')
-    OR error_message IS NOT NULL
-    OR status = 'ERROR'
+    """
+    + ERROR_SQL_PREDICATE
+    + """
   ) > 0 AS has_error,
   COUNTIF(event_type LIKE 'HITL_%') AS hitl_events,
   COUNTIF(event_type = 'STATE_DELTA') AS state_changes,
@@ -413,6 +415,7 @@ HAVING event_count >= @min_events
 ORDER BY start_time DESC
 LIMIT @max_sessions
 """
+)
 
 # Callers read only the transcript; the final answer of a session is
 # Trace.final_response.
