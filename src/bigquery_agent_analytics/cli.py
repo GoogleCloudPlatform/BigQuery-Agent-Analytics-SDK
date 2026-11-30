@@ -1902,18 +1902,49 @@ def views_create_all(
         "--denied-column",
         help=_DENIED_COLUMN_HELP,
     ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview the ordered CREATE OR REPLACE VIEW plan without BigQuery.",
+    ),
     fmt: str = typer.Option(
         "json",
         "--format",
         help="Output format: json|text|table.",
     ),
 ) -> None:
-  """Create all per-event-type views and all cross-event views."""
+  """Create all views, or preview the ordered plan with --dry-run."""
   try:
     vm = _build_view_manager(
         project_id, dataset_id, table_id, prefix, denied_columns
     )
-    result = vm.create_all_views()
+    if dry_run:
+      plan = vm.plan_all_views()
+      if fmt == "table":
+        result = [
+            {
+                "key": view["key"],
+                "name": view["name"],
+                "target": view["target"],
+                "action": (
+                    "skip"
+                    if view["denied_columns"]
+                    else "CREATE OR REPLACE VIEW"
+                ),
+                "denied_columns": ",".join(view["denied_columns"]),
+            }
+            for view in plan
+        ]
+      else:
+        result = {
+            "dry_run": True,
+            "created": False,
+            "action": "CREATE OR REPLACE VIEW",
+            "views": [view for view in plan if not view["denied_columns"]],
+            "skipped": [view for view in plan if view["denied_columns"]],
+        }
+    else:
+      result = vm.create_all_views()
     typer.echo(format_output(result, fmt))
   except Exception as exc:
     typer.echo(f"Error: {exc}", err=True)

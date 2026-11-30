@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`bq-agent-sdk views create-all --dry-run` (#638)** — previews the shared
+  ordered view plan without creating a BigQuery client or changing BigQuery,
+  and lists views skipped because they read denied columns;
+  `ViewManager.plan_all_views()` returns the same plan in Python.
 - **`Span.is_truncated`** — `Span.from_bigquery_row()` now keeps the
   events table's `is_truncated` column, which `get_trace()` and
   `list_traces()` already selected but dropped. It is the producer's
