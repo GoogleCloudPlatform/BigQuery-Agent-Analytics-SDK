@@ -2276,10 +2276,23 @@ def test_classify_sessions_ignores_nullable_event_type_for_completion() -> None:
 
 
 @pytest.mark.parametrize("nullable_row_kind", ["event", "score"])
+@pytest.mark.parametrize(
+    "missing_name", ["pd.NA", "NaN", "None", "null", "<NA>", "whitespace"]
+)
 def test_classify_sessions_skips_nullable_session_ids(
-    nullable_row_kind,
+    nullable_row_kind, missing_name
 ) -> None:
-  pd = pytest.importorskip("pandas")
+  if missing_name == "pd.NA":
+    pd = pytest.importorskip("pandas")
+    missing = pd.NA
+  else:
+    missing = {
+        "NaN": float("nan"),
+        "None": None,
+        "null": "null",
+        "<NA>": "<NA>",
+        "whitespace": "   ",
+    }[missing_name]
   events = [
       {"session_id": "passed", "event_type": "AGENT_COMPLETED", "status": "OK"},
       {"session_id": "failed", "event_type": "AGENT_STARTING", "status": "OK"},
@@ -2289,14 +2302,16 @@ def test_classify_sessions_skips_nullable_session_ids(
       {"session_id": "failed", "comparator": "quality", "score": 0.0},
   ]
   nullable = {
-      "session_id": pd.NA,
+      "session_id": missing,
       "event_type": "AGENT_COMPLETED",
       "status": "OK",
   }
   if nullable_row_kind == "event":
     events.append(nullable)
   else:
-    scores.append({"session_id": pd.NA, "comparator": "quality", "score": 1.0})
+    scores.append(
+        {"session_id": missing, "comparator": "quality", "score": 1.0}
+    )
 
   verdicts = {
       verdict.session_id: verdict

@@ -1749,7 +1749,13 @@ def _prompt_text(events: list[dict[str, Any]]) -> Optional[str]:
 
 
 def _content_parts(value: Any) -> list[Any]:
-  """Return a JSON-safe list of parts without truth-testing the source."""
+  """Return mapping parts from JSON text or a sized sequence.
+
+  JSON (or Python-literal) text is decoded first. Only sized iterables are
+  read; one-shot iterables such as generators and zero-dimensional arrays
+  produce an empty list, and elements that are not objects (mappings) are
+  dropped.
+  """
   value = _structured(value)
   if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
     return []
