@@ -356,7 +356,19 @@ def test_never_completed_session_publishes_the_process_failure_marker() -> None:
 
 
 @pytest.mark.parametrize(
-    "missing_name", ["None", "empty", "<NA>", "pd.NA", "NaN"]
+    "missing_name",
+    [
+        "None",
+        "empty",
+        "<NA>",
+        "pd.NA",
+        "NaN",
+        pytest.param("none", id="none-string"),
+        pytest.param("null", id="null-string"),
+        pytest.param("nan", id="nan-string"),
+        pytest.param("NULL", id="mixed-case-null-string"),
+        pytest.param("whitespace", id="whitespace-only"),
+    ],
 )
 def test_native_event_row_normalizes_missing_text(missing_name) -> None:
   if missing_name == "pd.NA":
@@ -365,7 +377,16 @@ def test_native_event_row_normalizes_missing_text(missing_name) -> None:
   elif missing_name == "NaN":
     missing = float("nan")
   else:
-    missing = {"None": None, "empty": "", "<NA>": "<NA>"}[missing_name]
+    missing = {
+        "None": None,
+        "empty": "",
+        "<NA>": "<NA>",
+        "none": "none",
+        "null": "null",
+        "nan": "nan",
+        "NULL": "NULL",
+        "whitespace": "   ",
+    }[missing_name]
   fields = (
       "event_type",
       "agent",
@@ -416,12 +437,26 @@ def test_native_event_row_missing_content_parts_are_empty(missing_name) -> None:
   assert _published(content_parts=missing)["content_parts"] == []
 
 
-def test_native_event_row_decodes_json_content_parts() -> None:
-  value = '[{"text":"hi","part_index":0}]'
-
-  assert _published(content_parts=value)["content_parts"] == [
-      {"text": "hi", "part_index": 0}
-  ]
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            '[{"text":"hi","part_index":0}]',
+            [{"text": "hi", "part_index": 0}],
+        ),
+        (
+            ({"text": "first"}, "not an object", {"text": "second"}),
+            [{"text": "first"}, {"text": "second"}],
+        ),
+        (
+            [{"text": "first"}, None, {"text": "second"}],
+            [{"text": "first"}, {"text": "second"}],
+        ),
+    ],
+    ids=("json-text", "tuple", "list"),
+)
+def test_native_event_row_keeps_object_content_parts(value, expected) -> None:
+  assert _published(content_parts=value)["content_parts"] == expected
 
 
 def test_native_event_row_materializes_numpy_content_parts() -> None:
@@ -451,14 +486,33 @@ def test_native_event_row_ignores_generator_content_parts() -> None:
 
 @pytest.mark.parametrize(
     ("case", "expected"),
-    [("None", False), ("NaN", False), ("true", True), ("pd.NA", False)],
+    [
+        ("None", False),
+        ("NaN", False),
+        ("true", True),
+        ("true text", True),
+        ("TRUE text", True),
+        ("False", False),
+        ("1 text", False),
+        ("yes text", False),
+        ("pd.NA", False),
+    ],
 )
 def test_native_event_row_normalizes_is_truncated(case, expected) -> None:
   if case == "pd.NA":
     pd = pytest.importorskip("pandas")
     value = pd.NA
   else:
-    value = {"None": None, "NaN": float("nan"), "true": True}[case]
+    value = {
+        "None": None,
+        "NaN": float("nan"),
+        "true": True,
+        "true text": "true",
+        "TRUE text": "TRUE",
+        "False": False,
+        "1 text": "1",
+        "yes text": "yes",
+    }[case]
 
   assert _published(is_truncated=value)["is_truncated"] is expected
 
