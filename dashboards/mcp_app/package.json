@@ -27,7 +27,7 @@
     "esbuild": "^0.28.1",
     "tsx": "^4.23.8",
     "typescript": "^7.0.2",
-    "vite": "^8.2.0",
+    "vite": "^8.4.0",
     "vite-plugin-singlefile": "^2.3.3"
   }
 }
