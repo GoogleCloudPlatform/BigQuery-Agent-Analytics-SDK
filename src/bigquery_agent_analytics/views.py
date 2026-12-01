@@ -52,7 +52,7 @@ from __future__ import annotations
 from collections.abc import Collection
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from google.cloud import bigquery
 
@@ -914,6 +914,42 @@ class ViewManager:
     self.bq_client.query(sql, job_config=job_config).result()
     logger.info("View %s created successfully.", view_name)
 
+  def _view_plan(self) -> list[tuple[str, list[str]]]:
+    """Returns ordered view keys and their denied columns without rendering."""
+    _check_view_registries()
+    return [
+        (key, self._denied_columns_read_by(key))
+        for key in [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]
+    ]
+
+  def plan_all_views(self) -> list[dict[str, Any]]:
+    """Returns the ordered plan for all views without creating a client.
+
+    Per-event views come first in registry order, followed by cross-event
+    views in registry order. A non-empty ``denied_columns`` list marks a
+    view that ``create_all_views()`` will skip.
+
+    Returns:
+        JSON-friendly plan entries containing the registry key, view name,
+        fully-qualified target, rendered SQL and denied columns read.
+
+    Raises:
+        ValueError: If the two view registries collide.
+    """
+    plan = []
+    for key, denied in self._view_plan():
+      view_name = self.get_view_name(key)
+      plan.append(
+          {
+              "key": key,
+              "name": view_name,
+              "target": f"{self.project_id}.{self.dataset_id}.{view_name}",
+              "sql": self.get_view_sql(key),
+              "denied_columns": denied,
+          }
+      )
+    return plan
+
   def create_all_views(self) -> dict[str, str]:
     """Creates all per-event-type views, then all cross-event views.
 
@@ -928,24 +964,22 @@ class ViewManager:
     Raises:
         ValueError: If the two view registries collide.
     """
-    _check_view_registries()
     created = {}
-    for event_type in [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]:
-      denied = self._denied_columns_read_by(event_type)
+    for key, denied in self._view_plan():
       if denied:
         logger.warning(
             "Skipping view for %s: it reads denied column(s) %s.",
-            event_type,
+            key,
             denied,
         )
         continue
       try:
-        self.create_view(event_type)
-        created[event_type] = self.get_view_name(event_type)
+        self.create_view(key)
+        created[key] = self.get_view_name(key)
       except Exception as e:
         logger.error(
             "Failed to create view for %s: %s",
-            event_type,
+            key,
             e,
             exc_info=True,
         )
