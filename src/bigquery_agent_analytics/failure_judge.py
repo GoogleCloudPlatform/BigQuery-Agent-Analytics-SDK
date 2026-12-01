@@ -132,9 +132,14 @@ _REPLY_TAG = "previous_reply"
 _REPLY_TAG_RE = re.compile(re.escape(_REPLY_TAG), re.IGNORECASE)
 # Longest rejected reply repeated in a repair prompt.
 REPAIR_REPLY_MAX_CHARS = 4000
+# Deepest nesting of JSON arrays and objects a reply may have. A good reply
+# is one flat object; a deeper one is refused before it is decoded.
+REPLY_MAX_DEPTH = 64
 # Matched with fullmatch on the stripped reply. The whitespace classes
 # exclude newlines so that no two quantifiers compete for the same text.
 _FENCE_RE = re.compile(r"```[\w-]*[^\S\n]*\n(.*)\n[^\S\n]*```", re.DOTALL)
+# Brackets, quotes and backslashes: all _check_depth reads of a reply.
+_JSON_NESTING_RE = re.compile(r'[\[\]{}"\\]')
 _QUOTE_MIN_WORD_CHARS = 4
 _SPACE_RE = re.compile(r"\s+")
 _WORD_CHARS_RE = re.compile(r"[^\W_]")  # letters and digits
@@ -492,15 +497,44 @@ def verify_quote(quote: Any, dossier: SessionDossier) -> Optional[str]:
   return None
 
 
+def _check_depth(text: str) -> None:
+  """Raises ValueError when ``text`` nests JSON arrays and objects more
+  than ``REPLY_MAX_DEPTH`` deep. Brackets inside strings do not count."""
+  depth = 0
+  in_string = False
+  escaped = -1  # index of the character after a backslash in a string
+  for match in _JSON_NESTING_RE.finditer(text):
+    char, at = match.group(), match.start()
+    if in_string:
+      if at == escaped:
+        continue
+      if char == "\\":
+        escaped = at + 1
+      elif char == '"':
+        in_string = False
+    elif char == '"':
+      in_string = True
+    elif char in "[{":
+      depth += 1
+      if depth > REPLY_MAX_DEPTH:
+        raise ValueError("the reply is nested too deeply")
+    elif char in "]}":
+      depth -= 1
+
+
 def _parse_reply(text: Optional[str]) -> Any:
   """The reply's JSON value. Raises ValueError for anything unreadable,
-  including JSON nested too deep to decode."""
+  including arrays and objects nested more than ``REPLY_MAX_DEPTH`` deep.
+  Those are refused before decoding, so the outcome does not depend on
+  the Python version or the stack size."""
   if text is None:
     raise ValueError("empty reply")
   match = _FENCE_RE.fullmatch(text.strip())
+  payload = match.group(1) if match else text
+  _check_depth(payload)
   try:
-    return json.loads(match.group(1) if match else text)
-  except RecursionError as exc:
+    return json.loads(payload)
+  except RecursionError as exc:  # a backstop; _check_depth comes first
     raise ValueError("the reply is nested too deeply") from exc
 
 

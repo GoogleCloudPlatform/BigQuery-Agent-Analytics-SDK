@@ -844,6 +844,40 @@ class TestUnreadableReplies:
     assert a.status == "invalid" and "not valid JSON" in a.reason
     assert b.status == "labeled"
 
+  def test_one_level_past_the_limit_is_not_json(self):
+    # Every Python decodes both replies, so only REPLY_MAX_DEPTH can reject
+    # one. Two side-by-side branches: depth counts, not the number of lists.
+    def lists(depth):
+      branch = []
+      for _ in range(depth - 2):
+        branch = [branch]
+      return [branch, branch]
+
+    limit = fj.REPLY_MAX_DEPTH
+    backend = Scripted(
+        {
+            "a": [_reply(rationale=lists(limit - 1))],
+            "b": [_reply(rationale=lists(limit))],
+        }
+    )
+    a, b = judge_failed_sessions(
+        [_dossier("a"), _dossier("b")], backend, max_attempts=1
+    )
+    assert a.status == "labeled"  # the reply object is one more level
+    assert b.status == "invalid" and "not valid JSON" in b.reason
+
+  def test_brackets_in_strings_do_not_count(self):
+    limit = fj.REPLY_MAX_DEPTH
+    quoted = _reply(rationale='"[{' * limit + "\\")
+    # A value ending in a backslash must not hide the nesting after it.
+    hidden = '{"runner_up": "\\\\", "rationale": ' + "[" * limit + "]" * limit
+    backend = Scripted({"a": [quoted], "b": [hidden + "}"]})
+    a, b = judge_failed_sessions(
+        [_dossier("a"), _dossier("b")], backend, max_attempts=1
+    )
+    assert a.status == "labeled"
+    assert b.status == "invalid" and "not valid JSON" in b.reason
+
   def test_non_string_rationale_dropped(self):
     deep = []
     for _ in range(500):
