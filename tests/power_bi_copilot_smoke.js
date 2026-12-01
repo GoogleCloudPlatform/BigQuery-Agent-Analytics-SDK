@@ -237,7 +237,7 @@ els.importText.value = JSON.stringify([
   {timestamp: '2026-07-16 23:30:00', event_type: 'TOOL_ERROR', agent: '@SUM(A1)',
     status: 'ERROR', error_message: '=HYPERLINK("http://x.test","y")'},
   {timestamp: '2026-07-16 22:00:00 UTC', event_type: 'LLM_RESPONSE', agent: 'a2',
-    error_message: '\tcmd', attributes: {usage_metadata: {total_tokens: 77}}},
+    error_message: '\t=cmd', attributes: {usage_metadata: {total_tokens: 77}}},
   {timestamp: '2026-07-15T08:00:00Z', event_type: 'LLM_RESPONSE', agent: 'a3',
     content: {usage: {total: 55}}},
 ]);
@@ -249,7 +249,8 @@ const guarded = downloads[downloads.length - 1];
 check(guarded.includes('\'@SUM(A1)'), 'an @-leading cell is prefixed on export');
 check(guarded.includes('"\'=HYPERLINK(""http://x.test"",""y"")"'),
     'an =-leading cell is prefixed before quoting');
-check(guarded.includes('\'\tcmd'), 'a tab-leading cell is prefixed on export');
+check(guarded.includes('\t\'=cmd') && !guarded.includes('\'\t=cmd'),
+    'a tab-leading formula is guarded after the tab, where a split would start');
 check(!/(^|,)[=@+\-]/m.test(guarded.replace(/"[^"]*"/g, '')),
     'no exported cell starts with a formula character');
 
@@ -659,8 +660,102 @@ els.btnApplyImport.fire('click');
 els.slicerDate.fire('change', {target: {value: '7'}});
 els.promptInput.value = 'Overview of sessions and users';
 els.promptForm.fire('submit');
-check(!/[+-]\d+(\.\d+)?%/.test(els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
+check(!/[+-]\d+(\.\d+)?(%| pts)/.test(
+    els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
     'deltas need a fully covered previous window');
+
+// ===== Follow-ups from issue #659 =====
+
+// 1. Guard shapes: separator at the start, tab-leading formulas, ";\t" runs,
+// and a tab-leading "'=x" all neutralize and round-trip.
+const shapes = [';=SUM(A1)', '\t=cmd', 'a;\t=1', '\t\'=x', ';\t;@x', 'ok;plain'];
+els.importText.value = JSON.stringify(shapes.map((agent, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent})));
+els.btnApplyImport.fire('click');
+els.btnExportCsv.fire('click');
+const shapeCsv = downloads[downloads.length - 1];
+// Split every exported agent cell the way a spreadsheet might: no piece may
+// start (after spaces) with a formula character.
+const pieces = csvRows(shapeCsv).flatMap((r) => r.agent.split(/[;\t]/));
+check(pieces.every((piece) => !/^ *[=+\-@]/.test(piece)),
+    `no piece is a bare formula after splitting: ${JSON.stringify(pieces)}`);
+els.importText.value = shapeCsv;
+els.btnApplyImport.fire('click');
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1] === shapeCsv,
+    'separator-leading and tab-leading guards round-trip');
+
+// 3. "Failed calls only" has a label in the pill and the narrative.
+els.importText.value = JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_ERROR', agent: 'a'},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'LLM_RESPONSE', agent: 'a'},
+]);
+els.btnApplyImport.fire('click');
+els.promptInput.value = 'Which tools fail most, failed calls only';
+els.promptForm.fire('submit');
+check(/Failed calls:<\/span>/.test(els.filterPills.innerHTML) &&
+    /aria-label="Remove Failed calls filter"/.test(els.filterPills.innerHTML),
+    'the failed-calls pill has a label');
+check(/failed calls only/.test(els.smartNarrative.innerHTML) &&
+    !/filtered to <b>\s*=/.test(els.smartNarrative.innerHTML),
+    'the narrative names the failed-calls filter');
+els.btnResetPage.fire('click');
+
+// 4. "by <member>" still filters; "by <dimension>" groups.
+els.importText.value = JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'root_agent'},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'LLM_RESPONSE', agent: 'agent'},
+]);
+els.btnApplyImport.fire('click');
+els.promptInput.value = 'LLM calls by root_agent';
+els.promptForm.fire('submit');
+els.btnShowSql.fire('click');
+check(/agent = 'root_agent'/.test(els.sqlModalCode.textContent),
+    '"by root_agent" still filters to that agent');
+els.btnResetPage.fire('click');
+// 5. "agent = agent" filters to the agent named agent (explicit form).
+els.promptInput.value = 'LLM calls where agent = agent';
+els.promptForm.fire('submit');
+els.btnShowSql.fire('click');
+check(/agent = 'agent'/.test(els.sqlModalCode.textContent),
+    '"agent = agent" filters to the agent named agent');
+els.btnResetPage.fire('click');
+
+// 5. prompt_tokens_details.cached_tokens counts on the page.
+els.importText.value = JSON.stringify([{timestamp: '2026-07-16T10:00:00Z',
+  event_type: 'LLM_RESPONSE', agent: 'a',
+  content: {usage: {prompt: 100, total: 120, prompt_tokens_details: {cached_tokens: 25}}}}]);
+els.btnApplyImport.fire('click');
+els.promptInput.value = 'Token usage and cache hit rate by agent';
+els.promptForm.fire('submit');
+check(/>25\.0%</.test(els.kpiGrid.innerHTML),
+    'prompt_tokens_details.cached_tokens counts toward the cache hit rate');
+
+// 5. A covered previous window shows a signed delta (% or pts).
+els.importText.value = JSON.stringify(Array.from({length: 14}, (_, i) => ({
+  timestamp: `2026-07-${String(3 + i).padStart(2, '0')}T10:00:00Z`,
+  event_type: i % 2 ? 'LLM_ERROR' : 'LLM_RESPONSE', agent: 'a',
+  session_id: `s${i < 7 ? 0 : i}`})));
+els.btnApplyImport.fire('click');
+els.slicerDate.fire('change', {target: {value: '7'}});
+els.promptInput.value = 'Overview of sessions and users';
+els.promptForm.fire('submit');
+const deltaRe = /[+-]\d+(\.\d+)?(%| pts)/;
+check(deltaRe.test(els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
+    'a covered previous window shows a signed delta');
+
+// 5. Per-day line points don't look or act clickable.
+const dayLine = created.filter((e) => /<polyline/.test(e.innerHTML) &&
+    />07-1\d<\/text>/.test(e.innerHTML));
+check(dayLine.length > 0 && dayLine.every((e) => !/<circle[^>]*cursor:pointer/.test(e.innerHTML)),
+    'per-day line points have no pointer cursor');
+check(dayLine.flatMap((e) => e.matched || []).every((e) => !(e.listeners.click || []).length),
+    'per-day line points have no click handler');
+
+// 5. Empty dimension members stay out of the copied SQL, as on the page.
+els.btnShowSql.fire('click');
+check(/NULLIF\(event_type, ''\) IS NOT NULL/.test(els.sqlModalCode.textContent),
+    'copied SQL drops empty dimension members');
 
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);

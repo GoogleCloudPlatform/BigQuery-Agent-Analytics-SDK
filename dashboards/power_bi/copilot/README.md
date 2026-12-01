@@ -67,13 +67,13 @@ that are malformed or have no parseable timestamp are skipped and counted.
 The data stays in the browser tab.
 
 **Export CSV** writes the rows shown in the table view, after slicers,
-cross-filters, and the search box. Text cells that a spreadsheet would run as
-a formula (starting with `=`, `+`, `-`, `@`, a tab, or a CR, even after
-leading apostrophes) get one more leading `'`, and a formula character right
-after a `;` or a tab inside a cell gets a `'` before it too, for spreadsheets
-that split cells on those. The export ends with a
-`copilot_formula_guard` column, and the importer removes that one apostrophe
-only from files that have it, so other CSVs keep their text as written.
+cross-filters, and the search box. A spreadsheet can split a cell at `;`
+or a tab, so each piece between those (and the cell start) is checked on its
+own: a piece that starts with `=`, `+`, `-`, or `@` (after spaces or
+apostrophes) or a CR gets one more `'` right before it. The export ends with a
+`copilot_formula_guard` column, and the importer removes exactly the
+apostrophes the guard added, only from files that have that column, so other
+CSVs keep their text as written.
 
 ## Metrics
 
@@ -87,7 +87,7 @@ metric definitions** view lists them all. The main ones:
 | Error rate | Failed calls (`LLM_ERROR`, `TOOL_ERROR`, or `LLM_RESPONSE` / `TOOL_COMPLETED` with an `ERROR` status) as a share of all LLM and tool calls |
 | LLM latency, time to first token | `latency_ms.total_ms` and `latency_ms.time_to_first_token_ms` on `LLM_RESPONSE` |
 | Tool latency | `latency_ms.total_ms` on `TOOL_COMPLETED` |
-| Cache hit rate | `cached_content_token_count` as a share of `prompt_token_count` |
+| Cache hit rate | Cached prompt tokens (`cached_content_token_count`, `usage_metadata.cached_tokens`, or `content.usage.cached_tokens` / `prompt_tokens_details.cached_tokens`) as a share of prompt tokens; `--` when no row reports cached tokens |
 
 KPI cards compare the selected window with the window of the same length just
 before it. When the earlier window has no data, the change shows `--`.

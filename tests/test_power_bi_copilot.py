@@ -51,9 +51,10 @@ def test_loads_nothing_from_the_network(name):
   text = _read(name)
   urls = re.findall(r"https?://[^\s\"'<>)]+", text)
   assert set(urls) <= {"https://www.apache.org/licenses/LICENSE-2.0"}, urls
-  # Scheme-relative references ("//host/path") load over the network too.
+  # Scheme-relative references ("//host/path") load over the network too,
+  # including in template literals and for hosts without a dot.
   relative = re.findall(
-      r"""(?<=["'(=\s])//[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+""", text
+      r"""(?<=["'`(=,\s])//[A-Za-z0-9][\w.-]*(?=[/:"'`)\s]|$)""", text
   )
   assert not relative, relative
 
@@ -68,10 +69,17 @@ def test_script_uses_no_network_apis():
   script = _read("app.js")
   apis = re.findall(
       r"\b(fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon"
-      r"|importScripts|import\s*\()",
+      r"|importScripts|import\s*\(|new\s+Image\b|Worker\s*\()",
       script,
   )
   assert not apis, apis
+  # Elements that can load a URL (img, script, iframe, ...) are never
+  # created; the page only builds div and a elements.
+  created = set(re.findall(r"createElement\(\s*['\"`](\w+)['\"`]", script))
+  assert created <= {"div", "a"}, created
+  assert "createElement(" not in re.sub(
+      r"createElement\(\s*['\"`]\w+['\"`]\s*\)", "", script
+  ), "createElement with a computed tag"
 
 
 def test_page_uses_only_local_assets():

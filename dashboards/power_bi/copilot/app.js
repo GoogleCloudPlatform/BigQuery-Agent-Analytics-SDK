@@ -236,6 +236,15 @@
   // the page and FAILED_CALL_SQL in the SQL. Failed *_ERROR events can have
   // no status, so a status filter would drop them.
   const FAILED_FILTER = 'failed_calls';
+
+  // Display name and value for a cross-filter, including "failed calls only",
+  // which isn't a dimension.
+  function filterLabel(field) {
+    return field === FAILED_FILTER ? 'Failed calls' : (DIMENSIONS[field] || field);
+  }
+  function filterValue(field, value) {
+    return field === FAILED_FILTER ? 'only' : value;
+  }
   const FAILED_CALL_SQL =
       '(event_type IN (\'LLM_ERROR\', \'TOOL_ERROR\') OR ' +
       '(event_type IN (\'LLM_RESPONSE\', \'TOOL_COMPLETED\') AND ' +
@@ -683,38 +692,33 @@
     return escHtml(s).replace(/"/g, '&quot;');
   }
 
-  // A text cell that a spreadsheet would read as a formula: one that starts
-  // with = + - @, a tab, or a CR, possibly after leading whitespace.
-  const FORMULA_LEAD = /^[\t\r]|^\s*[=+\-@]/;
-
-  // True for text that, once any leading apostrophes are removed, a
-  // spreadsheet would run as a formula. Guarding these (including ones that
-  // already start with an apostrophe) keeps the guard reversible: removing
-  // one apostrophe on import always restores the original text.
-  function needsFormulaGuard(text) {
-    return FORMULA_LEAD.test(text.replace(/^'+/, ''));
-  }
+  // A spreadsheet can split a cell at ";" or a tab, so each piece between
+  // those separators (and the cell start) is checked on its own. A piece
+  // would run as a formula when, after any apostrophes, it starts with
+  // = + - @ (after spaces or line breaks, never after a tab) or with a CR.
+  const CELL_SEPARATORS = /([;\t])/;
+  const FORMULA_PIECE = /^'*(?:[ \n\r\f\v]*[=+\-@]|\r)/;
 
   // Formats one CSV field per RFC 4180: doubles embedded quotes and quotes any
   // field that contains a comma, quote, CR, or LF. Text that a spreadsheet
   // would run as a formula gets a leading apostrophe first, because quoting
   // alone doesn't stop Excel or Sheets from evaluating it.
-  // Guards a text cell: a leading apostrophe when the cell would run as a
-  // formula, and one after any ";" or tab (past the first character) that is
-  // followed by a formula character, since a spreadsheet splitting on those
-  // would start a new cell there.
+  // Guards a text cell: each piece that would run as a formula gets one more
+  // leading apostrophe, right after the last separator before it. A piece
+  // that already starts with apostrophes still counts, so the guard is
+  // reversible: unguardText() removes exactly one apostrophe per such piece.
   function guardText(text) {
-    const inner = text.replace(/(?<=[\s\S])([;\t])('*\s*[=+\-@])/g, '$1\'$2');
-    return needsFormulaGuard(text) ? `'${inner}` : inner;
+    return text.split(CELL_SEPARATORS).map((piece, i) =>
+        (i % 2 === 0 && FORMULA_PIECE.test(piece) ? `'${piece}` : piece))
+        .join('');
   }
 
-  // Reverses guardText(). Tries the possible originals and keeps the one that
-  // guards back to the exact cell, so the result is always consistent.
+  // Reverses guardText(): the same pieces lose the apostrophe it added.
   function unguardText(cell) {
-    const unInner = (t) => t.replace(/([;\t])'('*\s*[=+\-@])/g, '$1$2');
-    const candidates = [unInner(cell)];
-    if (cell.startsWith('\'')) candidates.unshift(unInner(cell.slice(1)));
-    return candidates.find((c) => guardText(c) === cell) ?? cell;
+    return cell.split(CELL_SEPARATORS).map((piece, i) =>
+        (i % 2 === 0 && piece.startsWith('\'') &&
+         FORMULA_PIECE.test(piece.slice(1)) ? piece.slice(1) : piece))
+        .join('');
   }
 
   function csvCell(v) {
@@ -819,8 +823,11 @@
     let days = null;
     // Grouping clauses ("by agent", "per model") name a dimension, not a
     // member, so they don't count as filters.
+    // Only clauses that name a dimension are removed, so "by root_agent"
+    // still filters to that agent.
     const memberText = ql.replace(
-        /\b(by|per|across|for each)\s+(event\s+types?|[a-z_]+)/g, ' ');
+        /\b(by|per|across|for each)\s+(event\s+types?|agents?|models?|tools?|users?|status(?:es)?|days?|dates?|events?)\b/g,
+        ' ');
     if (/\b(7d|7 days|last week|past week)\b/.test(ql)) days = 7;
     else if (/\b(14d|14 days|2 weeks|two weeks)\b/.test(ql)) days = 14;
     else if (/\b(30d|30 days|last month|past month)\b/.test(ql)) days = 30;
@@ -1211,7 +1218,7 @@
         select.push(`  ${METRICS[v.secondaryMetric].sql} AS ${v.secondaryMetric}`);
       }
       const extra = v.dim === 'event_date' ? [inWindow] :
-                                             [inWindow, `${v.dim} IS NOT NULL`];
+                                             [inWindow, `NULLIF(${v.dim}, '') IS NOT NULL`];
       const from = `FROM events${whereSql(extra, v.dim)}`;
       // Like the page, drop groups with no value. A line chart keeps a group
       // when either of its series has one.
@@ -1400,7 +1407,8 @@
     const dots = series
         .map((d, i) => (!isNum(d.value) ? '' : `<circle cx="${xFor(i).toFixed(1)}" cy="${
             yFor(d.value).toFixed(1)}" r="3.5" fill="var(--chart-1)" ` +
-            `stroke="var(--card)" stroke-width="1.5" style="cursor:pointer" ` +
+            `stroke="var(--card)" stroke-width="1.5"${
+                vis.dim === 'event_date' ? '' : ' style="cursor:pointer"'} ` +
             `data-idx="${i}"/>`))
         .join('');
 
@@ -1423,8 +1431,11 @@
       el.addEventListener('mousemove', (e) => showTooltip(e, tooltipHtml(
           d, vis.metric, vis.secondaryMetric, vis.dim !== 'event_date')));
       el.addEventListener('mouseleave', hideTooltip);
-      // A point on a line over a category filters like a bar does.
-      el.addEventListener('click', () => toggleCrossFilter(vis.dim, d.label));
+      // A point on a line over a category filters like a bar does; days
+      // can't be filtered, so their points get no click handler.
+      if (vis.dim !== 'event_date') {
+        el.addEventListener('click', () => toggleCrossFilter(vis.dim, d.label));
+      }
     });
   }
 
@@ -1729,8 +1740,9 @@
   function buildNarrative(s, rows) {
     const filters = Object.entries(state.crossFilters);
     const scope = filters.length ?
-        ` (filtered to ${filters.map(([k, v]) => `<b>${escHtml(DIMENSIONS[k])} = ${
-            escHtml(v)}</b>`).join(', ')})` :
+        ` (filtered to ${filters.map(([k, v]) => `<b>${
+            escHtml(k === FAILED_FILTER ? 'failed calls only' :
+                `${filterLabel(k)} = ${v}`)}</b>`).join(', ')})` :
         '';
     const busiest = aggregateBy(rows, 'agent', 'llm_calls')[0];
     const slowest = aggregateBy(rows, 'model', 'p95_llm_latency')[0];
@@ -1765,10 +1777,10 @@
     filterBar.classList.toggle('hidden', !filterKeys.length);
     document.getElementById('filterPills').innerHTML = filterKeys.map((k) =>
         `<span class="filter-pill"><span style="color:var(--muted-foreground);">` +
-        `${escHtml(DIMENSIONS[k])}:</span><span style="font-weight:500;">${
-            escHtml(k === FAILED_FILTER ? 'only' : state.crossFilters[k])}</span>` +
+        `${escHtml(filterLabel(k))}:</span><span style="font-weight:500;">${
+            escHtml(filterValue(k, state.crossFilters[k]))}</span>` +
         `<button type="button" data-rm-filter="${escAttr(k)}" aria-label="Remove ${
-            escAttr(DIMENSIONS[k])} filter">×</button></span>`).join('');
+            escAttr(filterLabel(k))} filter">×</button></span>`).join('');
     document.querySelectorAll('[data-rm-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
         delete state.crossFilters[btn.dataset.rmFilter];
