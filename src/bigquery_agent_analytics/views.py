@@ -927,11 +927,18 @@ class ViewManager:
 
     Per-event views come first in registry order, followed by cross-event
     views in registry order. A non-empty ``denied_columns`` list marks a
-    view that ``create_all_views()`` will skip.
+    view that ``create_all_views()`` will skip; like the real run, the plan
+    does not render its SQL, so its ``sql`` is ``None`` (``get_view_sql()``
+    still returns it for inspection). If a view's SQL fails to render, the
+    failure is logged, the entry keeps ``sql`` as ``None`` with the message
+    in ``error``, and the remaining views are still planned, as
+    ``create_all_views()`` logs the failure and creates the rest.
 
     Returns:
         JSON-friendly plan entries containing the registry key, view name,
-        fully-qualified target, rendered SQL and denied columns read.
+        fully-qualified target, rendered SQL (``None`` for a skipped view or
+        one that failed to render), denied columns read and the render
+        error (``None`` unless rendering failed).
 
     Raises:
         ValueError: If the two view registries collide.
@@ -939,13 +946,24 @@ class ViewManager:
     plan = []
     for key, denied in self._view_plan():
       view_name = self.get_view_name(key)
+      sql = None
+      error = None
+      if not denied:
+        try:
+          sql = self.get_view_sql(key)
+        except Exception as e:
+          logger.error(
+              "Failed to render view for %s: %s", key, e, exc_info=True
+          )
+          error = str(e) or repr(e)
       plan.append(
           {
               "key": key,
               "name": view_name,
               "target": f"{self.project_id}.{self.dataset_id}.{view_name}",
-              "sql": self.get_view_sql(key),
+              "sql": sql,
               "denied_columns": denied,
+              "error": error,
           }
       )
     return plan
