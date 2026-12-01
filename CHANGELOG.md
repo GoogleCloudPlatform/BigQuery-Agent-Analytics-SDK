@@ -91,6 +91,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pandas `NaT`, and `NA` or `NaT` nested in JSON values, are treated as
+  missing (#658). Native published rows: text columns publish NULL instead of
+  `"NaT"`, and a native source row whose timestamp or session ID is `NaT` now
+  fails validation like any other missing value instead of publishing
+  `"NaT"`. `classify_sessions()` skips a `NaT` session ID instead of raising
+  when it sorts string IDs. The shared JSON helper now writes JSON null
+  instead of `"<NA>"` / `"NaT"` for these values, so `content`, content
+  parts, attributes and `to_dict()` output change the same way in the native
+  writer and the EvalBench adapter. Rows that contain these values serialize
+  differently, so their fingerprints change: re-importing the same pandas
+  data under an existing explicit `import_version` reports a fingerprint
+  conflict (use a new version), and an import without one derives a new
+  `import_version` instead of reporting it unchanged.
 - Published native text columns use the missing-text rule: `None`, `pd.NA`,
   NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
   structured values publish as compact JSON text. `content_parts` accepts JSON
