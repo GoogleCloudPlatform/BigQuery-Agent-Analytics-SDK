@@ -2275,6 +2275,66 @@ def test_classify_sessions_ignores_nullable_event_type_for_completion() -> None:
   assert verdicts[0].failed is True
 
 
+@pytest.mark.parametrize("nullable_row_kind", ["event", "score"])
+def test_classify_sessions_skips_nullable_session_ids(
+    nullable_row_kind,
+) -> None:
+  pd = pytest.importorskip("pandas")
+  events = [
+      {"session_id": "passed", "event_type": "AGENT_COMPLETED", "status": "OK"},
+      {"session_id": "failed", "event_type": "AGENT_STARTING", "status": "OK"},
+  ]
+  scores = [
+      {"session_id": "passed", "comparator": "quality", "score": 1.0},
+      {"session_id": "failed", "comparator": "quality", "score": 0.0},
+  ]
+  nullable = {
+      "session_id": pd.NA,
+      "event_type": "AGENT_COMPLETED",
+      "status": "OK",
+  }
+  if nullable_row_kind == "event":
+    events.append(nullable)
+  else:
+    scores.append({"session_id": pd.NA, "comparator": "quality", "score": 1.0})
+
+  verdicts = {
+      verdict.session_id: verdict
+      for verdict in classify_sessions(
+          events,
+          scores,
+          EvalScorePolicy({"quality": 0.5}),
+      )
+  }
+
+  assert set(verdicts) == {"passed", "failed"}
+  assert verdicts["passed"].failed is False
+  assert verdicts["failed"].failed is True
+
+
+def test_classify_sessions_preserves_id_type_while_skipping_missing() -> None:
+  pd = pytest.importorskip("pandas")
+  verdicts = classify_sessions(
+      [
+          {"session_id": 7, "event_type": "AGENT_COMPLETED", "status": "OK"},
+          {
+              "session_id": pd.NA,
+              "event_type": "AGENT_COMPLETED",
+              "status": "OK",
+          },
+      ],
+      [
+          {"session_id": 7, "comparator": "quality", "score": 1.0},
+          {"session_id": pd.NA, "comparator": "quality", "score": 1.0},
+      ],
+      EvalScorePolicy({"quality": 0.5}),
+  )
+
+  assert {verdict.session_id: verdict.failed for verdict in verdicts} == {
+      7: False
+  }
+
+
 def test_classify_sessions_counts_low_scoring_completed_runs_as_failed() -> (
     None
 ):

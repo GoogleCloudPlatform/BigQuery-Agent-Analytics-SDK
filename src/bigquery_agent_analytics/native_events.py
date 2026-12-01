@@ -73,6 +73,7 @@ Everything except the optional BigQuery read is pure and offline
 
 from __future__ import annotations
 
+import collections.abc
 from collections.abc import Mapping, Sequence
 import dataclasses
 from datetime import datetime
@@ -126,6 +127,7 @@ from .evalbench import EvalScorePolicy
 from .evalbench import LOCK_TABLE
 from .evalbench import MANIFEST_TABLE
 from .failure_taxonomy import TAXONOMY_VERSION
+from .trace import _flag
 
 # The one deterministic native comparator: completion, not correctness.
 NATIVE_COMPARATOR = "goal_completion"
@@ -1692,23 +1694,23 @@ class NativeAgentEventsRun(EvalBenchRun):
     assert timestamp is not None  # _kept_and_skipped validated it.
     return {
         "timestamp": timestamp.isoformat(),
-        "event_type": _text_or_none(source.get("event_type")),
-        "agent": _text_or_none(source.get("agent")),
+        "event_type": _usable_text(source.get("event_type")),
+        "agent": _usable_text(source.get("agent")),
         "session_id": _usable_text(source.get("session_id")),
-        "invocation_id": _text_or_none(source.get("invocation_id")),
-        "user_id": _text_or_none(source.get("user_id")),
-        "trace_id": _text_or_none(source.get("trace_id")),
-        "span_id": _text_or_none(source.get("span_id")),
-        "parent_span_id": _text_or_none(source.get("parent_span_id")),
+        "invocation_id": _usable_text(source.get("invocation_id")),
+        "user_id": _usable_text(source.get("user_id")),
+        "trace_id": _usable_text(source.get("trace_id")),
+        "span_id": _usable_text(source.get("span_id")),
+        "parent_span_id": _usable_text(source.get("parent_span_id")),
         "content": _json_safe(_structured(source.get("content"))),
-        "content_parts": _json_safe(source.get("content_parts") or []),
+        "content_parts": _content_parts(source.get("content_parts")),
         "attributes": _json_safe(attributes),
         "latency_ms": _json_safe(
             _as_mapping(_structured(source.get("latency_ms")))
         ),
-        "status": _text_or_none(source.get("status")),
-        "error_message": _text_or_none(source.get("error_message")),
-        "is_truncated": bool(source.get("is_truncated") or False),
+        "status": _usable_text(source.get("status")),
+        "error_message": _usable_text(source.get("error_message")),
+        "is_truncated": _flag(source.get("is_truncated")),
     }
 
 
@@ -1746,8 +1748,17 @@ def _prompt_text(events: list[dict[str, Any]]) -> Optional[str]:
   return None
 
 
-def _text_or_none(value: Any) -> Optional[str]:
-  return None if value is None else str(value)
+def _content_parts(value: Any) -> list[Any]:
+  """Return a JSON-safe list of parts without truth-testing the source."""
+  value = _structured(value)
+  if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
+    return []
+  if not isinstance(value, collections.abc.Sized):
+    return []
+  try:
+    return [_json_safe(part) for part in value if isinstance(part, Mapping)]
+  except TypeError:
+    return []
 
 
 def _event_type(row: Mapping[str, Any]) -> Optional[str]:

@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **LLM judge for failed sessions, and a rule that combines it with the
+  failure rules** (#435). Three modules; only the judge's backend calls a
+  model, and everything else is offline. See `docs/failure_diagnosis.md`.
+  - `session_dossier` renders one failed session as a plain-text
+    dossier: the task, the expected answer when given, how the run
+    ended, every tool call with its arguments and result, and the final
+    response. Steps are numbered like `rule_taxonomy`'s and map to real
+    `span_id`s. Untrusted text cannot add steps or close the judge's
+    `<trace_data>` tag, and long values are cut with a marker. The
+    dossier records where each session value sits (`quotable`).
+  - `failure_judge` asks a model for a label from the dossier and a
+    benchmark-agnostic rubric, and accepts it only when the category is
+    a G1-frozen name, the step is one the dossier can anchor, and the
+    `evidence_quote` is copied verbatim from one value the session or the
+    caller supplied, never from the dossier's headings or markers. A rejected
+    reply is sent back once with the reason. The model is reached
+    through a `JudgeBackend` that only sends prompts and returns text
+    and the model id. The built-in `BigQueryJudgeBackend` runs in the
+    project: `AI.GENERATE` for Gemini endpoints (a model name, a Vertex
+    AI URL or a resource name), `ML.GENERATE_TEXT` for a
+    `project.dataset.model` remote model. Endpoints and connections are
+    validated, since BigQuery takes them only as literals. `CallableJudgeBackend` wraps
+    any function for a judge outside BigQuery, with no new dependency.
+    Every label records the model that answered.
+  - `failure_diagnosis` accepts a label only when the rules' primary
+    label and the judge name the same category, and otherwise leaves
+    the session for review with both opinions (`agreed`, `disagreed`,
+    `engine_only`, `judge_only`, `excluded`, `none`). It also flags a
+    judge from the same model family as the agent (`same_family`, from
+    the agent's `LLM_REQUEST` rows).
 - **`bq-agent-sdk views create-all --dry-run` (#638)** — previews the shared
   ordered view plan without creating a BigQuery client or changing BigQuery,
   and lists views skipped because they read denied columns;
@@ -58,6 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Published native text columns use the missing-text rule: `None`, `pd.NA`,
+  NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
+  structured values publish as compact JSON text. `content_parts` accepts JSON
+  text and sized sequences, keeping only object parts; nullable `is_truncated`
+  is false; and `classify_sessions()` skips missing session IDs (#631).
 - `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` preserve
   already-decoded JSON `content` values such as booleans, numbers and lists,
   while missing `content` (`None`, NaN or a nullable NA) still reads as `{}`.
