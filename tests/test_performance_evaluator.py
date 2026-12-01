@@ -155,6 +155,100 @@ class TestTraceEvent:
       trace = SessionTrace(session_id="session", user_id="user", events=[event])
       assert trace.extract_final_response() == expected
 
+  @pytest.mark.parametrize(
+      ("kind", "expected"),
+      [
+          ("object", ["sku-1", "sku-2"]),
+          ("nested_dict", {"response": [1, 2]}),
+          ("nested_object", [{"ids": ["a", "b"]}, 1]),
+          (
+              "datetime",
+              ["2024-01-01T00:00:00.000000000", None],
+          ),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_numpy_array_content(
+      self, kind, expected
+  ):
+    np = pytest.importorskip("numpy")
+    content = {
+        "object": np.array(["sku-1", "sku-2"], dtype=object),
+        "nested_dict": {"response": np.array([1, 2])},
+        "nested_object": np.array(
+            [{"ids": np.array(["a", "b"])}, np.int64(1)], dtype=object
+        ),
+        "datetime": np.array(["2024-01-01", "NaT"], dtype="datetime64[ns]"),
+    }[kind]
+
+    event = TraceEvent.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content=content,
+            attributes={},
+        )
+    )
+    python_event = TraceEvent.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=expected, attributes={}
+        )
+    )
+
+    assert event.content == expected
+    if kind == "nested_dict":
+      assert type(event.content["response"][0]) is int
+    elif kind == "nested_object":
+      assert type(event.content[0]["ids"][0]) is str
+      assert type(event.content[1]) is int
+    trace = SessionTrace(session_id="session", user_id="user", events=[event])
+    python_trace = SessionTrace(
+        session_id="session", user_id="user", events=[python_event]
+    )
+    assert (
+        trace.extract_final_response() == python_trace.extract_final_response()
+    )
+    if kind == "object":
+      assert trace.extract_final_response() == '["sku-1","sku-2"]'
+
+  @pytest.mark.parametrize(
+      ("kind", "expected", "expected_type"),
+      [
+          ("bool", False, bool),
+          ("int", 0, int),
+          (
+              "datetime",
+              "2024-01-01T00:00:00.000000000",
+              str,
+          ),
+          ("str_json", {"response": "ok"}, dict),
+          ("nan", {}, dict),
+          ("nat", {}, dict),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_numpy_scalar_content(
+      self, kind, expected, expected_type
+  ):
+    np = pytest.importorskip("numpy")
+    values = {
+        "bool": np.bool_(False),
+        "int": np.int64(0),
+        "datetime": np.datetime64("2024-01-01T00:00:00", "ns"),
+        "nan": np.float32("nan"),
+        "nat": np.datetime64("NaT"),
+        "str_json": np.str_('{"response": "ok"}'),
+    }
+
+    event = TraceEvent.from_bigquery_row({"content": values[kind]})
+
+    assert event.content == expected
+    assert type(event.content) is expected_type
+
+  def test_from_bigquery_row_keeps_plain_python_content_object(self):
+    row_content = {"text": "hello"}
+
+    event = TraceEvent.from_bigquery_row({"content": row_content})
+
+    assert event.content is row_content
+
   def test_from_bigquery_row_normalizes_nullable_values(self):
     pd = pytest.importorskip("pandas")
 
@@ -1092,7 +1186,7 @@ class TestTraceReplayRunner:
 
     ctx = await replay_runner.replay_session("sess-631", replay_mode="full")
 
-    assert "sku-1" in ctx.get_llm_response(0)
+    assert ctx.get_llm_response(0) == '["sku-1","sku-2"]'
 
   @pytest.mark.asyncio
   async def test_replay_session_tool_only(self, replay_runner, mock_evaluator):

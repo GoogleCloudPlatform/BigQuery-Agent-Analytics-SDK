@@ -25,6 +25,7 @@ import pytest
 from bigquery_agent_analytics import trace as trace_module
 from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
 from bigquery_agent_analytics.event_semantics import NO_ERROR_SQL_PREDICATE
+from bigquery_agent_analytics.formatter import format_output
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ContentPart
 from bigquery_agent_analytics.trace import ObjectRef
@@ -258,12 +259,101 @@ class TestSpan:
       trace = Trace(trace_id="trace", session_id="session", spans=[span])
       assert trace.final_response == expected
 
-  def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
+  @pytest.mark.parametrize(
+      ("kind", "expected"),
+      [
+          ("object", ["sku-1", "sku-2"]),
+          ("nested_dict", {"response": [1, 2]}),
+          ("nested_object", [{"ids": ["a", "b"]}, 1]),
+          (
+              "datetime",
+              ["2024-01-01T00:00:00.000000000", None],
+          ),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_numpy_array_content(
+      self, kind, expected
+  ):
+    np = pytest.importorskip("numpy")
+    content = {
+        "object": np.array(["sku-1", "sku-2"], dtype=object),
+        "nested_dict": {"response": np.array([1, 2])},
+        "nested_object": np.array(
+            [{"ids": np.array(["a", "b"])}, np.int64(1)], dtype=object
+        ),
+        "datetime": np.array(["2024-01-01", "NaT"], dtype="datetime64[ns]"),
+    }[kind]
+
     span = Span.from_bigquery_row(
-        {"content": {"text": "hello"}, "attributes": {"model": "test"}}
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content=content,
+            attributes={},
+        )
+    )
+    python_span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=expected, attributes={}
+        )
+    )
+
+    assert span.content == expected
+    if kind == "nested_dict":
+      assert type(span.content["response"][0]) is int
+    elif kind == "nested_object":
+      assert type(span.content[0]["ids"][0]) is str
+      assert type(span.content[1]) is int
+    assert span.summary == python_span.summary
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    python_trace = Trace(
+        trace_id="trace", session_id="session", spans=[python_span]
+    )
+    assert trace.final_response == python_trace.final_response
+    if kind == "object":
+      assert trace.final_response == '["sku-1","sku-2"]'
+    assert json.loads(format_output(span))["content"] == expected
+
+  @pytest.mark.parametrize(
+      ("kind", "expected", "expected_type"),
+      [
+          ("bool", False, bool),
+          ("int", 0, int),
+          (
+              "datetime",
+              "2024-01-01T00:00:00.000000000",
+              str,
+          ),
+          ("str_json", {"response": "ok"}, dict),
+          ("nan", {}, dict),
+          ("nat", {}, dict),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_numpy_scalar_content(
+      self, kind, expected, expected_type
+  ):
+    np = pytest.importorskip("numpy")
+    values = {
+        "bool": np.bool_(False),
+        "int": np.int64(0),
+        "datetime": np.datetime64("2024-01-01T00:00:00", "ns"),
+        "nan": np.float32("nan"),
+        "nat": np.datetime64("NaT"),
+        "str_json": np.str_('{"response": "ok"}'),
+    }
+
+    span = Span.from_bigquery_row({"content": values[kind]})
+
+    assert span.content == expected
+    assert type(span.content) is expected_type
+
+  def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
+    row_content = {"text": "hello"}
+    span = Span.from_bigquery_row(
+        {"content": row_content, "attributes": {"model": "test"}}
     )
 
     assert span.content == {"text": "hello"}
+    assert span.content is row_content
     assert span.attributes == {"model": "test"}
 
   def test_label_tool_event(self):
