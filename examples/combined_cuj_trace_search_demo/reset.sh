@@ -110,35 +110,61 @@ validate_bq_ident() {
 is_valid_bq_table_id() {
   local val="$1"
   local py_bin="${PYTHON_BIN:-python3}"
-  PYTHONSAFEPATH=1 "$py_bin" - "$val" <<'PY' >/dev/null 2>&1
+  local rc=0
+  if PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 "$py_bin" -B - "$SCRIPT_DIR" "$val" <<'PY' >/dev/null 2>&1
+import importlib.util
+from pathlib import Path
 import sys
-import unicodedata
 
-val = sys.argv[1]
-allowed = {
-    "Lu", "Ll", "Lt", "Lm", "Lo",
-    "Mn", "Mc", "Me",
-    "Nd", "Nl", "No",
-    "Pc", "Pd", "Zs",
-}
+guard_path = Path(sys.argv[1]) / "analytics" / "table_guard.py"
+val = sys.argv[2]
+if not guard_path.is_file():
+  raise SystemExit(2)
 try:
-  encoded = val.encode("utf-8")
-except UnicodeEncodeError:
-  sys.exit(1)
-if not (1 <= len(encoded) <= 1024) or not val.strip():
-  sys.exit(1)
-if not all(unicodedata.category(ch) in allowed for ch in val):
-  sys.exit(1)
+  spec = importlib.util.spec_from_file_location("_demo_table_guard", guard_path)
+  if spec is None or spec.loader is None:
+    raise SystemExit(2)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  guard_fn = getattr(module, "is_valid_bq_table_id", None)
+  if not callable(guard_fn):
+    raise SystemExit(2)
+except SystemExit:
+  raise
+except Exception:
+  raise SystemExit(2)
+try:
+  is_valid = bool(guard_fn(val))
+except Exception:
+  raise SystemExit(1)
+raise SystemExit(0 if is_valid else 1)
 PY
+  then
+    rc=0
+  else
+    rc=$?
+  fi
+  return "$rc"
 }
 
 validate_bq_table_id() {
   local name="$1"
   local val="$2"
-  if ! is_valid_bq_table_id "$val"; then
-    echo "ERROR: Invalid $name in .env: $val" >&2
+  local rc=0
+  if is_valid_bq_table_id "$val"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "$rc" -eq 2 || "$rc" -gt 1 ]]; then
+    echo "ERROR: Failed to load table_guard.py validator at ${SCRIPT_DIR}/analytics/table_guard.py" >&2
     exit 1
   fi
+  echo "ERROR: Invalid $name in .env: $val" >&2
+  exit 1
 }
 
 # Return codes:
@@ -163,7 +189,7 @@ check_table_owned_by_demo() {
   fi
   rm -f "$err_file"
   local parse_rc=0
-  if printf '%s' "$show_out" | PYTHONSAFEPATH=1 "$PYTHON_BIN" -c '
+  if printf '%s' "$show_out" | PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 "$PYTHON_BIN" -B -c '
 import json, sys
 try:
   data = json.load(sys.stdin)
@@ -214,7 +240,7 @@ discover_run_scoped_tables() {
   local parsed_list=""
   local parse_rc=0
   if parsed_list="$(
-    printf '%s' "$ls_out" | PYTHONSAFEPATH=1 "$PYTHON_BIN" -c '
+    printf '%s' "$ls_out" | PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 "$PYTHON_BIN" -B -c '
 import json, sys
 raw = sys.stdin.read().strip()
 if not raw:

@@ -2113,6 +2113,13 @@ def test_legal_bq_table_id_support_across_analytics():
       except KeyError as exc:
         raise AttributeError(name) from exc
 
+  from analytics.table_guard import is_valid_bq_table_id as table_guard_is_valid  # noqa: PLC0415
+  from analytics.table_guard import validate_bq_identifiers as table_guard_validate  # noqa: PLC0415
+
+  assert is_valid_bq_table_id is table_guard_is_valid
+  assert validate_bq_identifiers is table_guard_validate
+  assert not is_valid_bq_table_id("a" * 1_000_000)
+
   legal_tables = (
       "eval_turns",
       "eval-turns-2026",
