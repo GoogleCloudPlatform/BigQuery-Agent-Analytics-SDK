@@ -19,7 +19,8 @@ with offline rules (#594), and `session_dossier`, `failure_judge` and
 the session and a rule that accepts a label only when the judge and the
 rules agree (#607); `bq-agent-sdk views create-all --dry-run` and
 `ViewManager.plan_all_views()` preview the view plan without changing
-BigQuery (#641); `Span` keeps the events table's `is_truncated` flag
+BigQuery and keep planning the other views when one fails to render
+(#641, #664); `Span` keeps the events table's `is_truncated` flag
 (#593); and `gm import-dataplex-glossary` imports a Knowledge Catalog
 (Dataplex) Business Glossary into an ontology (#613).
 `Trace.final_response`, `SessionTrace.extract_final_response()` and the
@@ -51,7 +52,9 @@ gets a grafana.com gallery export and two rounds of follow-ups (#592,
 `examples/` (#606), with three hardening follow-ups (#610, #615, #657);
 PyPI publishing moves to the OSS Exit Gate, and CI checks package
 metadata with Twine (#590); and new tests pin the nullable-value and
-error rules (#628, #629, #632, #639).
+error rules (#628, #629, #632, #639) and more of #655's missing-value
+cases, alongside a clearer `_content_parts` docstring and no behavior
+change (#663).
 
 ### Added
 
@@ -111,10 +114,15 @@ error rules (#628, #629, #632, #639).
     `engine_only`, `judge_only`, `excluded`, `none`). It also flags a
     judge from the same model family as the agent (`same_family`, from
     the agent's `LLM_REQUEST` rows).
-- **`bq-agent-sdk views create-all --dry-run` (#638 / #641)** — previews
-  the shared ordered view plan without creating a BigQuery client or
-  changing BigQuery, and lists views skipped because they read denied
-  columns; `ViewManager.plan_all_views()` returns the same plan in Python.
+- **`bq-agent-sdk views create-all --dry-run` (#638 / #641, #654 / #664)** —
+  previews the shared ordered view plan without creating a BigQuery
+  client or changing BigQuery, and lists views skipped because they read
+  denied columns; `ViewManager.plan_all_views()` returns the same plan in
+  Python. Like `create_all_views()`, the plan does not render skipped
+  views, and a view whose SQL fails to render is logged while the rest are
+  still planned: its plan entry keeps `sql` as `None` with the failure in
+  `error`, and the command lists it under `failed` (action `error` in
+  `--format table`) and still exits 0.
 - **`Span.is_truncated` (#593)** — `Span.from_bigquery_row()` now keeps the
   events table's `is_truncated` column, which `get_trace()` and
   `list_traces()` already selected but dropped. It is the producer's
@@ -368,6 +376,19 @@ error rules (#628, #629, #632, #639).
   tests (#629); and `tests/test_deploy_sql_parity.py` checks the `_ERROR`
   suffix rule with more error types and that `register.sql` declares each
   UDF once (#632). No library code changes.
+- **More tests for #655's missing-value rules (#658 / #663)** —
+  `tests/test_native_events_writer.py` adds the missing-text values
+  `"none"`, `"null"`, `"nan"`, `"NULL"` and whitespace-only text,
+  `content_parts` given as JSON text, a tuple or a list (non-object
+  elements are dropped), and `is_truncated` text (`"true"` and `"TRUE"`
+  read as true, `"1"` and `"yes"` as false); and
+  `tests/test_evalbench_importer.py` runs the `classify_sessions()`
+  missing-session-ID test over `pd.NA`, NaN, `None`, `"null"`, `"<NA>"`
+  and whitespace. The only library change is the `_content_parts`
+  docstring in `native_events.py`, which now says that JSON (or
+  Python-literal) text is decoded first, that only sized iterables are
+  read (a generator or a zero-dimensional array gives `[]`) and that
+  non-object elements are dropped. No behavior changes.
 - **MCP App dashboard lock bumps (#642–#645, #647–#651, #653)** — in
   `dashboards/mcp_app/package.json` and `package-lock.json`,
   `@modelcontextprotocol/sdk` 1.30.0 → 1.32.2, `zod` 3.25.76 → 4.6.7 (a
