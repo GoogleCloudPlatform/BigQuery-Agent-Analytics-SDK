@@ -31,6 +31,7 @@ import json
 import re
 import sys
 from typing import Any
+import unicodedata
 
 from analytics.table_guard import _is_bq_not_found_error
 from analytics.table_guard import apply_demo_table_label
@@ -38,19 +39,58 @@ from analytics.table_guard import assert_demo_table_ownership_or_absent
 from analytics.table_guard import DEMO_OWNERSHIP_LABEL_KEY
 from analytics.table_guard import DEMO_OWNERSHIP_LABEL_VALUE
 
-_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_DATASET_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_PROJECT_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+_DATASET_ID_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
+_DATASET_TABLE_ID_RE = re.compile(r"\A[A-Za-z0-9_]+\Z")
+_ALLOWED_TABLE_ID_CATEGORIES = frozenset(
+    {
+        "Lu",
+        "Ll",
+        "Lt",
+        "Lm",
+        "Lo",
+        "Mn",
+        "Mc",
+        "Me",
+        "Nd",
+        "Nl",
+        "No",
+        "Pc",
+        "Pd",
+        "Zs",
+    }
+)
+
+
+def is_valid_bq_table_id(table_id: Any) -> bool:
+  """Returns True if table_id conforms to BigQuery table naming rules."""
+  if not isinstance(table_id, str):
+    return False
+  try:
+    encoded = table_id.encode("utf-8")
+  except UnicodeEncodeError:
+    return False
+  if not 1 <= len(encoded) <= 1024 or not table_id.strip():
+    return False
+  return all(
+      unicodedata.category(ch) in _ALLOWED_TABLE_ID_CATEGORIES
+      for ch in table_id
+  )
 
 
 def validate_bq_identifiers(
     project_id: str, dataset_id: str, table_id: str
 ) -> None:
   """Validates BigQuery project, dataset, and table identifiers."""
-  if not _PROJECT_ID_RE.match(project_id):
+  if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(
+      project_id
+  ):
     raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
-  if not _DATASET_TABLE_ID_RE.match(dataset_id):
+  if not isinstance(dataset_id, str) or not _DATASET_ID_RE.fullmatch(
+      dataset_id
+  ):
     raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
-  if not _DATASET_TABLE_ID_RE.match(table_id):
+  if not is_valid_bq_table_id(table_id):
     raise ValueError(f"Invalid BigQuery table_id: {table_id!r}")
 
 
@@ -258,7 +298,11 @@ def seed_scale_rows_to_bigquery(
   validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
   if isinstance(count, bool) or count < 0:
     raise ValueError("count must be non-negative")
-  if not prefix or not _DATASET_TABLE_ID_RE.match(prefix):
+  if (
+      not isinstance(prefix, str)
+      or not prefix
+      or not _DATASET_TABLE_ID_RE.fullmatch(prefix)
+  ):
     raise ValueError(f"Invalid synthetic row prefix: {prefix!r}")
   _ = location  # Caller initializes BigQuery client in the target location.
   existed_owned = assert_demo_table_ownership_or_absent(

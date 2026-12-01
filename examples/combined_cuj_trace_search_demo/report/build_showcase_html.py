@@ -1758,7 +1758,8 @@ td.mono {{ font-family: var(--mono); font-size: 12px; }}
     const code = document.getElementById('lazy-trace-code');
     if (drawer && !drawer.classList.contains('hidden') && code) {{
       const firstHit = (q.step1_hits || [])[0] || {{}};
-      const evalTurnsTable = String(DATA.eval_turns_table || 'eval_turns').replace(/[^A-Za-z0-9_.-]/g, '') || 'eval_turns';
+      const sanitizedEvalTurnsTable = String(DATA.eval_turns_table || 'eval_turns').replace(/[^\\p{{L}}\\p{{M}}\\p{{N}}\\p{{Pc}}\\p{{Pd}}\\p{{Zs}}]/gu, '');
+      const evalTurnsTable = sanitizedEvalTurnsTable.trim() ? sanitizedEvalTurnsTable : 'eval_turns';
       const step2Sql =
         'SELECT session_id, invocation_id, trace FROM `' + evalTurnsTable + '`\\n' +
         'WHERE session_id = ' + JSON.stringify(firstHit.session_id || '') +

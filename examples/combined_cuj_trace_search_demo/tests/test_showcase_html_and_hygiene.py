@@ -905,6 +905,110 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
     rm_calls5 = [c for c in calls5 if c.startswith("rm ")]
     self.assertTrue(any("eval_turns_warn1" in c for c in rm_calls5))
 
+    # 6. Legal BigQuery table IDs (hyphens, spaces, Unicode) work end-to-end.
+    from analytics.table_guard import DEMO_OWNERSHIP_LABEL_KEY  # noqa: PLC0415
+    from analytics.table_guard import DEMO_OWNERSHIP_LABEL_VALUE  # noqa: PLC0415
+
+    owned_json = json.dumps(
+        {
+            "labels": {
+                DEMO_OWNERSHIP_LABEL_KEY: DEMO_OWNERSHIP_LABEL_VALUE,
+            }
+        }
+    )
+    legal_triples = (
+        (
+            "agent-events",
+            "eval-turns-2026",
+            "eval-turns-2026__stage_abcd1234",
+        ),
+        (
+            "table with spaces",
+            "tablé_unicode",
+            "table with spaces__stage_abcd1234",
+        ),
+        (
+            "table with spaces",
+            "あ" * 341,
+            "table with spaces__stage_abcd1234",
+        ),
+    )
+    for tbl_id, eval_tbl, stage_tbl in legal_triples:
+      with self.subTest(table_id=tbl_id, eval_turns_table=eval_tbl):
+        ls_json = json.dumps(
+            [
+                {"tableReference": {"tableId": tbl_id}},
+                {"tableReference": {"tableId": eval_tbl}},
+                {"tableReference": {"tableId": stage_tbl}},
+            ]
+        )
+        bq_legal_script = (
+            "#!/usr/bin/env bash\n"
+            'echo "$*" >> "$BQ_LOG_FILE"\n'
+            'case "$1" in\n'
+            "  ls)\n"
+            f"    cat <<'EOF'\n{ls_json}\nEOF\n"
+            "    exit 0\n"
+            "    ;;\n"
+            "  show)\n"
+            f"    cat <<'EOF'\n{owned_json}\nEOF\n"
+            "    exit 0\n"
+            "    ;;\n"
+            "  rm|query)\n"
+            "    exit 0\n"
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        legal_env = (
+            "PROJECT_ID=demo-project\n"
+            "DATASET_ID=demo_ds\n"
+            f'TABLE_ID="{tbl_id}"\n'
+            f'EVAL_TURNS_TABLE="{eval_tbl}"\n'
+            "BQ_LOCATION=US\n"
+        )
+        proc_drop, calls_drop = _run_reset(
+            args=["--drop-demo-tables"],
+            dotenv_text=legal_env,
+            bq_script=bq_legal_script,
+        )
+        self.assertEqual(proc_drop.returncode, 0, proc_drop.stderr)
+        rm_calls_drop = [c for c in calls_drop if c.startswith("rm ")]
+        self.assertTrue(any(tbl_id in c for c in rm_calls_drop), rm_calls_drop)
+        self.assertTrue(
+            any(eval_tbl in c for c in rm_calls_drop), rm_calls_drop
+        )
+        self.assertTrue(
+            any(stage_tbl in c for c in rm_calls_drop), rm_calls_drop
+        )
+
+        proc_scale, calls_scale = _run_reset(
+            args=["--delete-scale-rows"],
+            dotenv_text=legal_env,
+            bq_script=bq_legal_script,
+        )
+        self.assertEqual(proc_scale.returncode, 0, proc_scale.stderr)
+        query_calls_scale = [c for c in calls_scale if c.startswith("query ")]
+        self.assertTrue(
+            any(eval_tbl in c for c in query_calls_scale), query_calls_scale
+        )
+
+    # 7. Illegal .env EVAL_TURNS_TABLE fails closed with zero bq calls.
+    bq_noop_script = (
+        "#!/usr/bin/env bash\n" 'echo "$*" >> "$BQ_LOG_FILE"\n' "exit 0\n"
+    )
+    for bad_eval in ("bad; DROP TABLE x", "bad`table", "   ", "あ" * 342):
+      bad_env = f"{base_env.rstrip()}\n" f"EVAL_TURNS_TABLE='{bad_eval}'\n"
+      for reset_flag in ("--drop-demo-tables", "--delete-scale-rows"):
+        with self.subTest(bad_eval=bad_eval, flag=reset_flag):
+          proc_bad, calls_bad = _run_reset(
+              args=[reset_flag],
+              dotenv_text=bad_env,
+              bq_script=bq_noop_script,
+          )
+          self.assertNotEqual(proc_bad.returncode, 0)
+          self.assertEqual(calls_bad, [])
+
   def test_issue608_readme_safepath_setup_notebook_and_html_redaction(
       self,
   ) -> None:
@@ -1603,14 +1707,222 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
     from agent.run_live_demo import run_demo  # noqa: PLC0415
     from agent.run_live_demo import run_demo_async  # noqa: PLC0415
 
-    for bad_table in ("bad; DROP TABLE x", "bad-table", ""):
+    invalid_tables = (
+        "bad; DROP TABLE x",
+        "bad`table",
+        "bad.table",
+        "bad/table",
+        "bad$20260101",
+        "",
+        "   ",
+        "t" * 1025,
+        "あ" * 342,
+        None,
+        123,
+    )
+    for bad_table in invalid_tables:
       with self.subTest(eval_turns_table=bad_table):
         with self.assertRaises(ValueError):
-          run_demo(mock_live=True, eval_turns_table=bad_table)
+          run_demo(mock_live=True, eval_turns_table=bad_table, output_json=None)
         with self.assertRaises(ValueError):
           asyncio.run(
-              run_demo_async(mock_live=True, eval_turns_table=bad_table)
+              run_demo_async(
+                  mock_live=True, eval_turns_table=bad_table, output_json=None
+              )
           )
+      with self.subTest(table_id=bad_table):
+        with self.assertRaises(ValueError):
+          run_demo(mock_live=True, table_id=bad_table, output_json=None)
+        with self.assertRaises(ValueError):
+          asyncio.run(
+              run_demo_async(
+                  mock_live=True, table_id=bad_table, output_json=None
+              )
+          )
+
+    with self.subTest(project_id="demo-proj\n"):
+      with self.assertRaises(ValueError):
+        run_demo(mock_live=True, project_id="demo-proj\n", output_json=None)
+      with self.assertRaises(ValueError):
+        asyncio.run(
+            run_demo_async(
+                mock_live=True, project_id="demo-proj\n", output_json=None
+            )
+        )
+    with self.subTest(dataset_id="agent_ops\n"):
+      with self.assertRaises(ValueError):
+        run_demo(mock_live=True, dataset_id="agent_ops\n", output_json=None)
+      with self.assertRaises(ValueError):
+        asyncio.run(
+            run_demo_async(
+                mock_live=True, dataset_id="agent_ops\n", output_json=None
+            )
+        )
+
+  def test_run_demo_mock_live_accepts_legal_bq_eval_turns_table(self) -> None:
+    import asyncio  # noqa: PLC0415
+
+    from agent.run_live_demo import run_demo  # noqa: PLC0415
+    from agent.run_live_demo import run_demo_async  # noqa: PLC0415
+
+    for table_id, eval_turns_table in (
+        ("agent-events", "eval-turns-2026"),
+        ("table with spaces", "tablé_unicode"),
+        ("agent-events", "日本語_テーブル-1"),
+        ("agent-events", "あ" * 341),
+    ):
+      with self.subTest(table_id=table_id, eval_turns_table=eval_turns_table):
+        sync_res = run_demo(
+            mock_live=True,
+            table_id=table_id,
+            eval_turns_table=eval_turns_table,
+            output_json=None,
+        )
+        self.assertEqual(sync_res.get("table_id"), table_id)
+        self.assertEqual(sync_res.get("eval_turns_table"), eval_turns_table)
+        async_res = asyncio.run(
+            run_demo_async(
+                mock_live=True,
+                table_id=table_id,
+                eval_turns_table=eval_turns_table,
+                output_json=None,
+            )
+        )
+        self.assertEqual(async_res.get("table_id"), table_id)
+        self.assertEqual(async_res.get("eval_turns_table"), eval_turns_table)
+
+  def test_showcase_html_sanitizes_unicode_and_legal_bq_eval_turns_table(
+      self,
+  ) -> None:
+    import shutil  # noqa: PLC0415
+
+    from report.build_showcase_html import build_showcase_html  # noqa: PLC0415
+
+    legal_names = (
+        "eval-turns-2026",
+        "table with spaces",
+        "tablé_unicode",
+        "日本語_テーブル-1",
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp_root = Path(tmpdir)
+      for idx, legal_name in enumerate(legal_names):
+        with self.subTest(eval_turns_table=legal_name):
+          json_path = tmp_root / f"live_{idx}.json"
+          out_html = tmp_root / f"showcase_{idx}.html"
+          json_path.write_text(
+              json.dumps(
+                  {
+                      "mode": "mock_live",
+                      "project_id": "demo-proj",
+                      "dataset_id": "agent_ops",
+                      "table_id": "agent_events",
+                      "eval_turns_table": legal_name,
+                      "turns": [],
+                  }
+              ),
+              encoding="utf-8",
+          )
+          build_showcase_html(
+              live_json=json_path,
+              search_json=None,
+              output_path=out_html,
+          )
+          html_text = out_html.read_text(encoding="utf-8")
+          self.assertIn(
+              "const sanitizedEvalTurnsTable = String(DATA.eval_turns_table || 'eval_turns')"
+              ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}]/gu, '');",
+              html_text,
+          )
+          self.assertNotIn(
+              ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}.]/gu, '');",
+              html_text,
+          )
+          self.assertIn(
+              "sanitizedEvalTurnsTable.trim() ? sanitizedEvalTurnsTable : 'eval_turns';",
+              html_text,
+          )
+          match = re.search(
+              r'<script[^>]*\bid=["\']showcase-data["\'][^>]*>(.*?)</script>',
+              html_text,
+              flags=re.DOTALL,
+          )
+          self.assertIsNotNone(match, "Missing showcase-data JSON script tag")
+          assert match is not None
+          embedded = json.loads(match.group(1))
+          self.assertEqual(embedded["eval_turns_table"], legal_name)
+
+    import unicodedata  # noqa: PLC0415
+
+    allowed_cats = {
+        "Lu",
+        "Ll",
+        "Lt",
+        "Lm",
+        "Lo",
+        "Mn",
+        "Mc",
+        "Me",
+        "Nd",
+        "Nl",
+        "No",
+        "Pc",
+        "Pd",
+        "Zs",
+    }
+    for raw_val, expected_val in (
+        ("...", "eval_turns"),
+        ("bad.table", "badtable"),
+    ):
+      sanitized = "".join(
+          ch for ch in raw_val if unicodedata.category(ch) in allowed_cats
+      )
+      self.assertEqual(
+          sanitized if sanitized.strip() else "eval_turns", expected_val
+      )
+
+    node_bin = shutil.which("node")
+    if node_bin:
+      js_inputs = [
+          "eval-turns-2026",
+          "table with spaces",
+          "tablé_unicode",
+          "日本語_テーブル-1",
+          "bad`table;<>",
+          "   ",
+          "```;;;",
+          "...",
+          "bad.table",
+      ]
+      js_code = (
+          "const inputs = JSON.parse(process.argv[1]);\n"
+          "const out = inputs.map((val) => {\n"
+          "  const sanitizedEvalTurnsTable = String(val || 'eval_turns')"
+          ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}]/gu, '');\n"
+          "  return sanitizedEvalTurnsTable.trim() ? sanitizedEvalTurnsTable : 'eval_turns';\n"
+          "});\n"
+          "process.stdout.write(JSON.stringify(out));\n"
+      )
+      proc = subprocess.run(
+          [node_bin, "-e", js_code, json.dumps(js_inputs)],
+          check=True,
+          capture_output=True,
+          text=True,
+      )
+      self.assertEqual(
+          json.loads(proc.stdout),
+          [
+              "eval-turns-2026",
+              "table with spaces",
+              "tablé_unicode",
+              "日本語_テーブル-1",
+              "badtable",
+              "eval_turns",
+              "eval_turns",
+              "eval_turns",
+              "badtable",
+          ],
+      )
 
 
 if __name__ == "__main__":

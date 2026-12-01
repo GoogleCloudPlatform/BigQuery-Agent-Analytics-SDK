@@ -2094,6 +2094,288 @@ def test_hybrid_no_rerank_and_embeddings_zero_fallback(tmp_path: Path):
   assert [r["session_id"] for r in fused[1:]] == ["c_sess", "a_sess"]
 
 
+def test_legal_bq_table_id_support_across_analytics():
+  import json  # noqa: PLC0415
+
+  from analytics.index_and_search import _run_live_bigquery_search  # noqa: PLC0415
+  from analytics.index_and_search import build_materialize_eval_turns_sql  # noqa: PLC0415
+  from analytics.index_and_search import hydrate_trace_on_demand  # noqa: PLC0415
+  from analytics.index_and_search import populate_trajectories_in_bigquery  # noqa: PLC0415
+  from analytics.index_and_search import QueryRouter  # noqa: PLC0415
+  from analytics.seed_scale_benchmark import is_valid_bq_table_id  # noqa: PLC0415
+  from analytics.seed_scale_benchmark import validate_bq_identifiers  # noqa: PLC0415
+
+  class _FakeRow(dict):
+
+    def __getattr__(self, name: str):
+      try:
+        return self[name]
+      except KeyError as exc:
+        raise AttributeError(name) from exc
+
+  legal_tables = (
+      "eval_turns",
+      "eval-turns-2026",
+      "agent-events",
+      "table with spaces",
+      "tablé_unicode",
+      "日本語_テーブル-1",
+      "t" * 1024,
+      "あ" * 341,
+  )
+  for table_id in legal_tables:
+    assert is_valid_bq_table_id(table_id), f"Expected valid: {table_id!r}"
+    validate_bq_identifiers("demo-proj", "agent_ops", table_id)
+
+  invalid_tables = (
+      "",
+      "   ",
+      None,
+      123,
+      "bad;table",
+      "bad`table",
+      "bad.table",
+      "bad/table",
+      "bad$20260101",
+      "bad@123",
+      "bad\ntable",
+      "t" * 1025,
+      "あ" * 342,
+  )
+  for bad_table in invalid_tables:
+    assert not is_valid_bq_table_id(
+        bad_table
+    ), f"Expected invalid: {bad_table!r}"
+    with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+      validate_bq_identifiers("demo-proj", "agent_ops", bad_table)  # type: ignore[arg-type]
+
+  for bad_project in (None, 123, "demo-proj\n", "\ndemo-proj"):
+    with pytest.raises(ValueError, match="Invalid BigQuery project_id"):
+      validate_bq_identifiers(bad_project, "agent_ops", "eval_turns")  # type: ignore[arg-type]
+
+  for bad_dataset in (None, 123, "a" * 1025, "agent_ops\n", "\nagent_ops"):
+    with pytest.raises(ValueError, match="Invalid BigQuery dataset_id"):
+      validate_bq_identifiers("demo-proj", bad_dataset, "eval_turns")  # type: ignore[arg-type]
+
+  import sys  # noqa: PLC0415
+  from unittest.mock import patch  # noqa: PLC0415
+
+  from agent.run_live_demo import _validate_live_bq_identifiers  # noqa: PLC0415
+
+  with patch.dict(sys.modules, {"analytics.seed_scale_benchmark": None}):
+    _validate_live_bq_identifiers(
+        "demo-proj", "agent_ops", "agent-events", "あ" * 341
+    )
+    with pytest.raises(ValueError, match="Invalid BigQuery project_id"):
+      _validate_live_bq_identifiers(
+          "demo-proj\n", "agent_ops", "agent-events", "eval_turns"
+      )
+    with pytest.raises(ValueError, match="Invalid BigQuery dataset_id"):
+      _validate_live_bq_identifiers(
+          "demo-proj", "agent_ops\n", "agent-events", "eval_turns"
+      )
+    with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+      _validate_live_bq_identifiers(
+          "demo-proj", "agent_ops", "agent-events", "あ" * 342
+      )
+
+  # build_materialize_eval_turns_sql accepts legal hyphen/space/Unicode names.
+  sql_parts = build_materialize_eval_turns_sql(
+      project_id="demo-proj",
+      dataset_id="agent_ops",
+      events_table="agent-events 2026",
+      eval_turns_table="eval-turns 日本語",
+      raw_where_clause="",
+      replace_existing=True,
+  )
+  assert len(sql_parts) == 2
+  combined_sql = "\n".join(sql_parts)
+  assert "`demo-proj.agent_ops.eval-turns 日本語`" in combined_sql
+  assert "`demo-proj.agent_ops.agent-events 2026`" in combined_sql
+
+  with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+    build_materialize_eval_turns_sql(
+        project_id="demo-proj",
+        dataset_id="agent_ops",
+        events_table="agent_events",
+        eval_turns_table="bad`table",
+    )
+  with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+    build_materialize_eval_turns_sql(
+        project_id="demo-proj",
+        dataset_id="agent_ops",
+        events_table="bad;events",
+        eval_turns_table="eval_turns",
+    )
+
+  # populate_trajectories_in_bigquery works with Unicode/spaces and 1024-byte
+  # table IDs, keeping the created staging table_id within 1024 UTF-8 bytes.
+  for target_table in ("eval-turns 2026 日本語", "t" * 1024, "あ" * 341):
+    queries_run: list[str] = []
+    created_tables: list[Any] = []
+    bq_client = MagicMock()
+
+    def _fake_query(sql: str, *args, _queries=queries_run, **kwargs):
+      _queries.append(sql)
+      job = MagicMock()
+      if "WHERE _ai_index_trajectory IS NULL" in sql:
+        job.result.return_value = [
+            _FakeRow(
+                {
+                    "session_id": "s1",
+                    "invocation_id": "inv1",
+                    "root_agent": "root_agent",
+                    "has_error": False,
+                    "tool_call_count": 1,
+                    "tool_error_count": 0,
+                    "has_tool_loop": False,
+                    "turn_latency_ms": 42,
+                    "error_summary": "",
+                    "trace": json.dumps(
+                        {
+                            "user_message": "check order",
+                            "final_response": "done",
+                            "tool_calls": [],
+                        }
+                    ),
+                }
+            )
+        ]
+      else:
+        job.result.return_value = []
+      return job
+
+    def _fake_create_table(stage_tbl, *args, _created=created_tables, **kwargs):
+      _created.append(stage_tbl)
+      return stage_tbl
+
+    bq_client.query.side_effect = _fake_query
+    bq_client.create_table.side_effect = _fake_create_table
+    bq_client.load_table_from_json.return_value.result.return_value = None
+
+    updated = populate_trajectories_in_bigquery(
+        bq_client,
+        project_id="demo-proj",
+        dataset_id="agent_ops",
+        eval_turns_table=target_table,
+    )
+    assert updated == 1
+    assert len(created_tables) == 1
+    stage_tbl = created_tables[0]
+    assert len(stage_tbl.table_id.encode("utf-8")) <= 1024
+    assert is_valid_bq_table_id(stage_tbl.table_id)
+    assert bq_client.load_table_from_json.called
+    assert len(queries_run) >= 2
+    assert any(
+        f"`demo-proj.agent_ops.{target_table}`" in q for q in queries_run
+    )
+
+  with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+    populate_trajectories_in_bigquery(
+        MagicMock(),
+        project_id="demo-proj",
+        dataset_id="agent_ops",
+        eval_turns_table="bad;table",
+    )
+
+  # hydrate_trace_on_demand quotes legal BigQuery table IDs and rejects invalid ones.
+  trace_payload = json.dumps(
+      {
+          "user_message": "hello",
+          "final_response": "world",
+      }
+  )
+  hydrate_sqls: list[str] = []
+  hydrate_client = MagicMock()
+
+  def _fake_hydrate_query(sql: str, *args, **kwargs):
+    hydrate_sqls.append(sql)
+    job = MagicMock()
+    job.result.return_value = [_FakeRow({"trace": trace_payload})]
+    return job
+
+  hydrate_client.query.side_effect = _fake_hydrate_query
+  hydrated = hydrate_trace_on_demand(
+      hydrate_client,
+      project_id="demo-proj",
+      dataset_id="agent_ops",
+      eval_turns_table="eval-turns 2026 日本語",
+      session_id="s1",
+      invocation_id="inv1",
+  )
+  assert hydrated == {"trace": trace_payload}
+  assert hydrate_sqls
+  assert "`demo-proj.agent_ops.eval-turns 2026 日本語`" in hydrate_sqls[0]
+
+  with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+    hydrate_trace_on_demand(
+        MagicMock(),
+        project_id="demo-proj",
+        dataset_id="agent_ops",
+        eval_turns_table="bad`table",
+        session_id="s1",
+        invocation_id="inv1",
+    )
+
+  # _run_live_bigquery_search quotes legal table IDs and rejects invalid ones.
+  search_sqls: list[str] = []
+  search_client = MagicMock()
+
+  def _fake_search_query(sql: str, *args, **kwargs):
+    search_sqls.append(sql)
+    job = MagicMock()
+    job._properties = {}
+    job.total_bytes_processed = 1024
+    job.slot_millis = 0
+    job.result.return_value = []
+    return job
+
+  search_client.query.side_effect = _fake_search_query
+  legal_search_table = "eval-turns 2026 日本語"
+  router = QueryRouter(offline=True)
+  search_results = _run_live_bigquery_search(
+      search_client,
+      project_id="demo-proj",
+      dataset_id="agent_ops",
+      eval_turns_table=legal_search_table,
+      router=router,
+      queries=[{"query_id": "q1", "query_text": "show tool errors"}],
+      top_k=5,
+      rerank=False,
+      embeddings_ready=0,
+      endpoint="text-embedding-005",
+      connection_id=None,
+      hydrate_top_trace=False,
+  )
+  assert isinstance(search_results, list)
+  assert len(search_results) == 1
+  assert len(search_sqls) >= 2
+  assert (
+      f"SELECT session_id, invocation_id, trace FROM `demo-proj.agent_ops.{legal_search_table}`"
+      in search_sqls[0]
+  )
+  assert any(
+      f"`demo-proj.agent_ops.{legal_search_table}`" in sql
+      for sql in search_sqls[1:]
+  )
+
+  with pytest.raises(ValueError, match="Invalid BigQuery table_id"):
+    _run_live_bigquery_search(
+        MagicMock(),
+        project_id="demo-proj",
+        dataset_id="agent_ops",
+        eval_turns_table="bad;table",
+        router=router,
+        queries=[{"query_id": "q1", "query_text": "show tool errors"}],
+        top_k=5,
+        rerank=False,
+        embeddings_ready=0,
+        endpoint="text-embedding-005",
+        connection_id=None,
+        hydrate_top_trace=False,
+    )
+
+
 def test_bq_identifier_validation_and_location_threading(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -2111,7 +2393,7 @@ def test_bq_identifier_validation_and_location_threading(
         MagicMock(),
         project_id="demo-proj",
         dataset_id="agent_ops",
-        eval_turns_table="bad-table",
+        eval_turns_table="bad;table",
         count=1,
     )
 
