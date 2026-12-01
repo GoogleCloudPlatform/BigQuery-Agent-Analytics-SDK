@@ -107,6 +107,40 @@ validate_bq_ident() {
   fi
 }
 
+is_valid_bq_table_id() {
+  local val="$1"
+  local py_bin="${PYTHON_BIN:-python3}"
+  PYTHONSAFEPATH=1 "$py_bin" - "$val" <<'PY' >/dev/null 2>&1
+import sys
+import unicodedata
+
+val = sys.argv[1]
+allowed = {
+    "Lu", "Ll", "Lt", "Lm", "Lo",
+    "Mn", "Mc", "Me",
+    "Nd", "Nl", "No",
+    "Pc", "Pd", "Zs",
+}
+try:
+  encoded = val.encode("utf-8")
+except UnicodeEncodeError:
+  sys.exit(1)
+if not (1 <= len(encoded) <= 1024) or not val.strip():
+  sys.exit(1)
+if not all(unicodedata.category(ch) in allowed for ch in val):
+  sys.exit(1)
+PY
+}
+
+validate_bq_table_id() {
+  local name="$1"
+  local val="$2"
+  if ! is_valid_bq_table_id "$val"; then
+    echo "ERROR: Invalid $name in .env: $val" >&2
+    exit 1
+  fi
+}
+
 # Return codes:
 #   0 = table exists and has bqaa_demo=combined_cuj_trace_search
 #   2 = table confirmed absent (404 / Not found)
@@ -231,8 +265,12 @@ if [[ "$DELETE_SCALE_ROWS" == "true" || "$DROP_TABLES" == "true" ]]; then
   : "${DATASET_ID:?missing in .env}"
   validate_bq_ident "PROJECT_ID" "$PROJECT_ID" '^[A-Za-z0-9_-]+$'
   validate_bq_ident "DATASET_ID" "$DATASET_ID" '^[A-Za-z0-9_]+$'
-  validate_bq_ident "TABLE_ID" "$TABLE_ID" '^[A-Za-z0-9_]+$'
-  validate_bq_ident "EVAL_TURNS_TABLE" "$EVAL_TURNS_TABLE" '^[A-Za-z0-9_]+$'
+  if [[ "${#DATASET_ID}" -gt 1024 ]]; then
+    echo "ERROR: Invalid DATASET_ID in .env: $DATASET_ID" >&2
+    exit 1
+  fi
+  validate_bq_table_id "TABLE_ID" "$TABLE_ID"
+  validate_bq_table_id "EVAL_TURNS_TABLE" "$EVAL_TURNS_TABLE"
   validate_bq_ident "BQ_LOCATION" "$BQ_LOCATION" '^[A-Za-z0-9_-]+$'
 
   FAILURES=0
@@ -243,7 +281,7 @@ if [[ "$DELETE_SCALE_ROWS" == "true" || "$DROP_TABLES" == "true" ]]; then
     SCALE_CANDIDATES=("$EVAL_TURNS_TABLE")
     if [[ "${#RUN_SCOPED_TABLES[@]}" -gt 0 ]]; then
       for run_tbl in "${RUN_SCOPED_TABLES[@]}"; do
-        if [[ "$run_tbl" == eval_turns_* && "$run_tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+        if [[ "$run_tbl" == eval_turns_* ]] && is_valid_bq_table_id "$run_tbl"; then
           SCALE_CANDIDATES+=("$run_tbl")
         fi
       done
@@ -299,7 +337,7 @@ if [[ "$DELETE_SCALE_ROWS" == "true" || "$DROP_TABLES" == "true" ]]; then
 
     if [[ "${#RUN_SCOPED_TABLES[@]}" -gt 0 ]]; then
       for run_tbl in "${RUN_SCOPED_TABLES[@]}"; do
-        if [[ ! "$run_tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+        if ! is_valid_bq_table_id "$run_tbl"; then
           continue
         fi
         set +e

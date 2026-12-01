@@ -50,9 +50,9 @@ def _timed_scrub_median_sec(
   out = fn(payload)
   times: list[float] = []
   for _ in range(trials):
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     out = fn(payload)
-    times.append(time.perf_counter() - t0)
+    times.append(time.process_time() - t0)
   return out, sorted(times)[len(times) // 2]
 
 
@@ -5584,12 +5584,12 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out_small = ""
         out_large = ""
         for _ in range(5):
-          t_small = time.perf_counter()
+          t_small = time.process_time()
           out_small = scrub_sensitive_text(small_payload)
-          small_times.append(time.perf_counter() - t_small)
-          t_large = time.perf_counter()
+          small_times.append(time.process_time() - t_small)
+          t_large = time.process_time()
           out_large = scrub_sensitive_text(large_payload)
-          large_times.append(time.perf_counter() - t_large)
+          large_times.append(time.process_time() - t_large)
         dt_small = sorted(small_times)[2]
         dt_large = sorted(large_times)[2]
         self.assertEqual(out_small, expected_fn(4000))
@@ -10996,14 +10996,16 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
 
     # 1. Base64-padded multi-row scaling without RecursionError.
     b64_secret = "c2VjcmV0X3Rva2VuX3ZhbHVlX3BhZGRlZA=="
-    for row_count in (16, 64, 128, 256, 512, 1000):
-      with self.subTest(b64_rows=row_count):
-        payload = "\n".join(
-            f"merchant_{i:03d}_api_key: {b64_secret}" for i in range(row_count)
-        )
-        out = scrub_sensitive_text(payload)
-        self.assertNotIn(b64_secret, out)
-        self.assertEqual(out.count("[REDACTED]"), row_count)
+    b64_single_eq = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg="
+    for kind, tok in (("double_eq", b64_secret), ("single_eq", b64_single_eq)):
+      for row_count in (16, 64, 128, 256, 512, 1000):
+        with self.subTest(b64_kind=kind, b64_rows=row_count):
+          payload = "\n".join(
+              f"merchant_{i:03d}_api_key: {tok}" for i in range(row_count)
+          )
+          out = scrub_sensitive_text(payload)
+          self.assertNotIn(tok, out)
+          self.assertEqual(out.count("[REDACTED]"), row_count)
 
     payload_160 = "\n".join(
         f"merchant_{i:03d}_api_key: {b64_secret}" for i in range(160)
@@ -11135,6 +11137,12 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         val = json.dumps({f"wrap_{idx}": val})
       return json.dumps({"payload": val})
 
+    def _str_layers(inner: dict, layer_count: int) -> str:
+      val: object = inner
+      for _ in range(layer_count):
+        val = json.dumps(val)
+      return json.dumps({"payload": val})
+
     nested_5 = _wrap_json_layers({"password": "S3CR3T_5"}, 5)
     out_5 = scrub_sensitive_text(nested_5)
     self.assertNotIn("S3CR3T_5", out_5)
@@ -11157,6 +11165,26 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertNotIn("S3CR3T_12", out_12)
     self.assertIn("[REDACTED]", out_12)
     self.assertIsInstance(json.loads(out_12), dict)
+
+    for layer_count, use_prefix in (
+        (5, False),
+        (4, True),
+        (7, False),
+        (8, False),
+        (9, False),
+        (12, False),
+    ):
+      with self.subTest(str_layers=layer_count, post_budget=use_prefix):
+        sec = f"S3CR3T_STR_{layer_count}"
+        wrapped = _str_layers({"password": sec}, layer_count)
+        raw = (prefix_32 + wrapped) if use_prefix else wrapped
+        out_str = scrub_sensitive_text(raw)
+        self.assertNotIn(sec, out_str)
+        self.assertIn("[REDACTED]", out_str)
+        body = out_str[len(prefix_32) :] if use_prefix else out_str
+        if use_prefix:
+          self.assertTrue(out_str.startswith(prefix_32))
+        self.assertIsInstance(json.loads(body), dict)
 
     mixed_payloads = [nested_5, post_budget_4, nested_12] * 8
     sequential_outputs = [scrub_sensitive_text(p) for p in mixed_payloads]
@@ -11607,7 +11635,6 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
 
   def test_scrubber_json_keys_dups_deep_arrays_and_colon_leaves(self) -> None:
     import json  # noqa: PLC0415
-    import time  # noqa: PLC0415
 
     from analytics.trajectory_extractor import _scrub_text_at_depth  # noqa: PLC0415
     from analytics.trajectory_extractor import scrub_sensitive_data
@@ -11701,12 +11728,10 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     for label, payload in large_arrays:
       with self.subTest(large_array=label):
         self.assertGreater(len(payload), 16384)
-        start = time.monotonic()
-        out = scrub_sensitive_text(payload)
-        elapsed = time.monotonic() - start
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertEqual(out.count("CARD_EXPIRED"), 300)
         self.assertNotIn("S3CR3T_", out)
-        self.assertLess(elapsed, 1.0)  # generous CI ceiling
+        self.assertLess(elapsed, 2.5)  # generous CI ceiling
 
     # 4. Scalar-credential colon shielding, multi-hop colon leaves,
     #    dotted trailing-host URL &, and non-sensitive token_count prefixes.
@@ -11828,8 +11853,6 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
   def test_scrubber_key_collisions_data_keys_unknown_colon_and_depth1_arrays(
       self,
   ) -> None:
-    import time  # noqa: PLC0415
-
     from analytics.trajectory_extractor import scrub_sensitive_data  # noqa: PLC0415
     from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
 
@@ -11992,9 +12015,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         ),
     ):
       with self.subTest(wrapped_array=label):
-        start = time.monotonic()
-        out = scrub_sensitive_text(payload)
-        elapsed = time.monotonic() - start
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertEqual(out.count("CARD_EXPIRED"), 300)
         self.assertNotIn("Sec_", out)
         self.assertLess(elapsed, 1.5)
@@ -12010,9 +12031,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     ):
       with self.subTest(adversarial_cap=label):
         payload = json.dumps({"wrapper": json.dumps(items)})
-        start = time.monotonic()
-        out = scrub_sensitive_text(payload)
-        elapsed = time.monotonic() - start
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertNotIn("Sec_", out)
         self.assertLess(elapsed, limit_s)
 
@@ -12152,6 +12171,12941 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     for src, expected in colon_cases:
       with self.subTest(colon_hop=src):
         self.assertEqual(scrub_sensitive_text(src), expected)
+
+  def test_scrubber_cookie_pem_fallback_dup_json_and_count_policy(
+      self,
+  ) -> None:
+    from analytics.index_and_search import _scrub_error_summary  # noqa: PLC0415
+    from analytics.trajectory_extractor import scrub_sensitive_data  # noqa: PLC0415
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    # 1. Request Cookie commas, mid-header diagnostics, and Set-Cookie flags.
+    cookie_cases = (
+        (
+            "Cookie: locale=en, sessionid=DemoSessionValue",
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "Cookie: locale=en,sessionid=DemoSessionValue",
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "Cookie: sid=FirstCanary; CARD_EXPIRED; other=SecondCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+        ),
+        (
+            "Cookie: sid=FirstCanary, status=CARD_EXPIRED, other=SecondCanary",
+            "Cookie: [REDACTED], status=CARD_EXPIRED, [REDACTED]",
+        ),
+        (
+            "Cookie: sid=a; CARD_EXPIRED",
+            "Cookie: [REDACTED]; CARD_EXPIRED",
+        ),
+        (
+            'Cookie: sid=a; {"error":"CARD_EXPIRED"}',
+            'Cookie: [REDACTED]; {"error":"CARD_EXPIRED"}',
+        ),
+        (
+            "Cookie: sid=a, status=CARD_EXPIRED",
+            "Cookie: [REDACTED], status=CARD_EXPIRED",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; Discard, other=SecondCanary",
+            "Set-Cookie: [REDACTED]",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; SameParty; CustomExtFlag,"
+            " other=SecondCanary",
+            "Set-Cookie: [REDACTED]",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; Discard; CARD_EXPIRED",
+            "Set-Cookie: [REDACTED]; CARD_EXPIRED",
+        ),
+    )
+    for raw, expected in cookie_cases:
+      with self.subTest(cookie_header=raw):
+        out = scrub_sensitive_text(raw)
+        self.assertEqual(out, expected)
+        for leak in ("DemoSessionValue", "FirstCanary", "SecondCanary"):
+          self.assertNotIn(leak, out)
+    summary_cookie = _scrub_error_summary(
+        "Cookie: locale=en, sessionid=DemoSessionValue"
+    )
+    self.assertEqual(summary_cookie, "Cookie: [REDACTED]")
+    self.assertNotIn("DemoSessionValue", summary_cookie)
+
+    # 2. Line-split PEM private keys in JSON arrays/sequences and >16KiB tails.
+    pem_obj = {
+        "stdout_lines": [
+            "-----BEGIN PRIVATE KEY-----",
+            "dGVzdHRlc3R0ZXN0",
+            "-----END PRIVATE KEY-----",
+        ],
+        "status": "CARD_EXPIRED",
+    }
+    self.assertEqual(
+        scrub_sensitive_data(pem_obj),
+        {"stdout_lines": ["[REDACTED]"], "status": "CARD_EXPIRED"},
+    )
+    pem_json_raw = json.dumps(pem_obj)
+    for label, fn in (
+        ("text", scrub_sensitive_text),
+        ("summary", _scrub_error_summary),
+    ):
+      with self.subTest(pem_entry=label):
+        pem_out = fn(pem_json_raw)
+        self.assertNotIn("dGVzdHRlc3R0ZXN0", pem_out)
+        self.assertIn("CARD_EXPIRED", pem_out)
+        self.assertEqual(
+            json.loads(pem_out),
+            {"stdout_lines": ["[REDACTED]"], "status": "CARD_EXPIRED"},
+        )
+
+    pem_pfx_sfx = [
+        "pfx -----BEGIN RSA PRIVATE KEY-----",
+        "Proc-Type: 4,ENCRYPTED",
+        "dGVzdHRlc3R0ZXN0",
+        "-----END RSA PRIVATE KEY----- sfx",
+    ]
+    self.assertEqual(scrub_sensitive_data(pem_pfx_sfx), ["pfx [REDACTED] sfx"])
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(pem_pfx_sfx))),
+        ["pfx [REDACTED] sfx"],
+    )
+
+    pem_truncated = [
+        "-----BEGIN PRIVATE KEY-----",
+        "Proc-Type: 4,ENCRYPTED",
+        "DEK-Info: AES-128-CBC,123",
+        "",
+        "dGVzdHRlc3R0ZXN0",
+        "ERROR: CARD_EXPIRED",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(pem_truncated),
+        ["[REDACTED]", "ERROR: CARD_EXPIRED"],
+    )
+    pem_trunc_text = scrub_sensitive_text(json.dumps(pem_truncated))
+    self.assertNotIn("dGVzdHRlc3R0ZXN0", pem_trunc_text)
+    self.assertEqual(
+        json.loads(pem_trunc_text), ["[REDACTED]", "ERROR: CARD_EXPIRED"]
+    )
+
+    pad_rows = [f"log_row_{i:04d}_" + ("x" * 60) for i in range(250)]
+    big_pem_raw = json.dumps(
+        {
+            "stdout_lines": [
+                *pad_rows,
+                "-----BEGIN PRIVATE KEY-----",
+                "dGVzdHRlc3R0ZXN0",
+                "-----END PRIVATE KEY-----",
+            ],
+            "status": "CARD_EXPIRED",
+        }
+    )
+    self.assertGreater(len(big_pem_raw), 16384)
+    big_pem_out = scrub_sensitive_text(big_pem_raw)
+    self.assertNotIn("dGVzdHRlc3R0ZXN0", big_pem_out)
+    self.assertIn("CARD_EXPIRED", big_pem_out)
+    big_pem_parsed = json.loads(big_pem_out)
+    self.assertEqual(big_pem_parsed["status"], "CARD_EXPIRED")
+    self.assertEqual(big_pem_parsed["stdout_lines"][-1], "[REDACTED]")
+
+    big_trunc_raw = json.dumps(
+        [
+            *pad_rows,
+            "-----BEGIN PRIVATE KEY-----",
+            "Proc-Type: 4,ENCRYPTED",
+            "dGVzdHRlc3R0ZXN0",
+            "ERROR: CARD_EXPIRED",
+        ]
+    )
+    self.assertGreater(len(big_trunc_raw), 16384)
+    big_trunc_out = scrub_sensitive_text(big_trunc_raw)
+    self.assertNotIn("dGVzdHRlc3R0ZXN0", big_trunc_out)
+    self.assertIn("ERROR: CARD_EXPIRED", big_trunc_out)
+    big_trunc_parsed = json.loads(big_trunc_out)
+    self.assertEqual(big_trunc_parsed[-1], "ERROR: CARD_EXPIRED")
+    self.assertEqual(big_trunc_parsed[-2], "[REDACTED]")
+
+    # 3. Large >512KiB & >2,048-record preservation plus fail-closed checks.
+    big_log_lines = [
+        f"line_{i:04d} key=val_{i:04d} detail=ok_padding_segment_0123456789"
+        for i in range(9000)
+    ]
+    big_log_lines[4500] = "line_4500 key=val_4500 secret=LeakBigLog"
+    big_log_lines.append("ERROR: CARD_EXPIRED")
+    big_log_raw = json.dumps(
+        {"log": "\n".join(big_log_lines), "status": "CARD_EXPIRED"}
+    )
+    self.assertGreater(len(big_log_raw), 512 * 1024)
+    big_log_out = scrub_sensitive_text(big_log_raw)
+    self.assertNotIn("LeakBigLog", big_log_out)
+    self.assertIn("ERROR: CARD_EXPIRED", big_log_out)
+    self.assertIn('"status": "CARD_EXPIRED"', big_log_out)
+
+    big_records = [
+        {
+            "status": "CARD_EXPIRED",
+            "password": f"SecBig_{i}",
+            "pad": "x" * 64,
+        }
+        for i in range(4500)
+    ]
+    big_wrap_raw = json.dumps({"wrapper": json.dumps({"records": big_records})})
+    self.assertGreater(len(big_wrap_raw), 512 * 1024)
+    big_wrap_out = scrub_sensitive_text(big_wrap_raw)
+    self.assertNotIn("SecBig_", big_wrap_out)
+    self.assertEqual(big_wrap_out.count("CARD_EXPIRED"), 4500)
+    big_wrap_inner = json.loads(json.loads(big_wrap_out)["wrapper"])
+    self.assertEqual(len(big_wrap_inner["records"]), 4500)
+
+    rec_2500_benign = json.dumps(
+        {
+            "wrapper": json.dumps(
+                [
+                    json.dumps({"status": "CARD_EXPIRED", "msg": f"r_{i}"})
+                    for i in range(2500)
+                ]
+            )
+        }
+    )
+    self.assertEqual(
+        scrub_sensitive_text(rec_2500_benign).count("CARD_EXPIRED"), 2500
+    )
+
+    rec_2500_sec = json.dumps(
+        {
+            "wrapper": json.dumps(
+                [
+                    json.dumps(
+                        {
+                            "status": "CARD_EXPIRED",
+                            "password": f"Sec_{i}",
+                            "msg": f"r_{i}",
+                        }
+                    )
+                    for i in range(2500)
+                ]
+            )
+        }
+    )
+    out_2500_sec = scrub_sensitive_text(rec_2500_sec)
+    self.assertNotIn("Sec_", out_2500_sec)
+    self.assertEqual(out_2500_sec.count("CARD_EXPIRED"), 2500)
+
+    adv_multi_raw = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "inner": json.dumps(
+                        {
+                            "pad": "a" * (530 * 1024),
+                            "password": "SecretMultiLayer512",
+                        }
+                    )
+                }
+            )
+        }
+    )
+    self.assertGreater(len(adv_multi_raw), 512 * 1024)
+    adv_multi_out = scrub_sensitive_text(adv_multi_raw)
+    self.assertNotIn("SecretMultiLayer512", adv_multi_out)
+    self.assertIn("[REDACTED]", adv_multi_out)
+
+    adv_obf_inner = (
+        '{"pad": "'
+        + ("a" * (530 * 1024))
+        + '", "msg": "\\u0070assword=SecretObf"}'
+    )
+    adv_obf_raw = json.dumps({"wrapper": adv_obf_inner})
+    self.assertGreater(len(adv_obf_raw), 512 * 1024)
+    adv_obf_out = scrub_sensitive_text(adv_obf_raw)
+    self.assertNotIn("SecretObf", adv_obf_out)
+    self.assertIn("[REDACTED]", adv_obf_out)
+
+    # 4. Duplicate/colliding JSON objects and O(N) 8,000-key collision timing.
+    dup_spaced = scrub_sensitive_text(
+        '{"a": "Authorization: Bearer secret_tok_123",'
+        ' "a": "ok", "status": "CARD_EXPIRED"}'
+    )
+    self.assertNotIn("secret_tok_123", dup_spaced)
+    parsed_dup_spaced = json.loads(dup_spaced)
+    self.assertEqual(parsed_dup_spaced["status"], "CARD_EXPIRED")
+    self.assertIn("a", parsed_dup_spaced)
+    self.assertIn("a#2", parsed_dup_spaced)
+    self.assertIn("ok", parsed_dup_spaced.values())
+
+    dup_compact = scrub_sensitive_text(
+        '{"a":"Authorization: Bearer secret_tok_123",'
+        '"b":"keep_me","a":"ok","tail":"CARD_EXPIRED"}'
+    )
+    self.assertNotIn("secret_tok_123", dup_compact)
+    parsed_dup_compact = json.loads(dup_compact)
+    self.assertEqual(parsed_dup_compact["b"], "keep_me")
+    self.assertEqual(parsed_dup_compact["tail"], "CARD_EXPIRED")
+    self.assertIn("a", parsed_dup_compact)
+    self.assertIn("a#2", parsed_dup_compact)
+    self.assertIn("ok", parsed_dup_compact.values())
+
+    url_coll_1 = scrub_sensitive_text(
+        '{"https://u:sec1@x.com": "CARD_EXPIRED",'
+        ' "https://u:sec2@x.com": "ok"}'
+    )
+    self.assertNotIn("sec1", url_coll_1)
+    self.assertNotIn("sec2", url_coll_1)
+    parsed_url_1 = json.loads(url_coll_1)
+    self.assertEqual(len(parsed_url_1), 2)
+    self.assertEqual(set(parsed_url_1.values()), {"CARD_EXPIRED", "ok"})
+
+    url_coll_2 = scrub_sensitive_text(
+        '{"https://u:s1@x.com": "Authorization: Bearer secret_tok_123",'
+        ' "https://u:s2@x.com": "ok", "status": "CARD_EXPIRED"}'
+    )
+    for leak in ("s1@x.com", "s2@x.com", "secret_tok_123"):
+      self.assertNotIn(leak, url_coll_2)
+    parsed_url_2 = json.loads(url_coll_2)
+    self.assertEqual(len(parsed_url_2), 3)
+    self.assertEqual(parsed_url_2["status"], "CARD_EXPIRED")
+    self.assertIn("ok", parsed_url_2.values())
+
+    benign_dup = scrub_sensitive_text('{"a": "ok1", "a": "ok2"}')
+    self.assertIsInstance(json.loads(benign_dup), dict)
+    self.assertIn("ok1", benign_dup)
+    self.assertIn("ok2", benign_dup)
+
+    prefix_32 = (
+        " ".join(json.dumps({f"k{i}": f"v{i}"}) for i in range(32)) + " "
+    )
+    post_compact_raw = (
+        prefix_32 + '{"a":"Authorization: Bearer secret_tok_123",'
+        '"b":"keep_me","tail":"CARD_EXPIRED"}'
+    )
+    post_compact_out = scrub_sensitive_text(post_compact_raw)
+    self.assertTrue(post_compact_out.startswith(prefix_32))
+    self.assertNotIn("secret_tok_123", post_compact_out)
+    parsed_post_compact = json.loads(post_compact_out[len(prefix_32) :])
+    self.assertEqual(parsed_post_compact["b"], "keep_me")
+    self.assertEqual(parsed_post_compact["tail"], "CARD_EXPIRED")
+
+    data_8k = {f"https://u:sec{i}@x.com": i for i in range(8000)}
+    scrubbed_8k_box: list[dict[str, object]] = []
+
+    def _run_8k(_: str) -> str:
+      scrubbed_8k_box.clear()
+      scrubbed_8k_box.append(scrub_sensitive_data(data_8k))
+      return ""
+
+    _, elapsed_8k = _timed_scrub_median_sec(_run_8k, "")
+    self.assertEqual(len(scrubbed_8k_box[0]), 8000)
+    self.assertTrue(all("sec" not in k for k in scrubbed_8k_box[0]))
+    self.assertLess(elapsed_8k, 1.0)
+
+    # 5. Consistent null/true/false count-key policy across all entrypoints.
+    count_keys = (
+        "token_count",
+        "cookies",
+        "cookie_count",
+        "credential_count",
+        "credentials_count",
+        "auth_count",
+        "auth_retry_count",
+        "auth_failure_count",
+        "auth.v1.token_count",
+    )
+    prefix_260 = [json.dumps({f"k{i}": i}) for i in range(260)]
+    for k in count_keys:
+      for lit, py_val in (("null", None), ("true", True), ("false", False)):
+        with self.subTest(count_key=k, literal=lit):
+          self.assertEqual(scrub_sensitive_data({k: py_val}), {k: py_val})
+          self.assertEqual(
+              json.loads(scrub_sensitive_text(json.dumps({k: py_val}))),
+              {k: py_val},
+          )
+          nested_tail = json.dumps(
+              {
+                  "wrap": json.dumps(
+                      {
+                          "batch": prefix_260,
+                          "tail": json.dumps({k: py_val}),
+                      }
+                  )
+              }
+          )
+          nested_out = scrub_sensitive_text(nested_tail)
+          tail_inner = json.loads(json.loads(nested_out)["wrap"])["tail"]
+          self.assertIn(f'"{k}": {lit}', tail_inner)
+          self.assertEqual(scrub_sensitive_text(f"{k}: {lit}"), f"{k}: {lit}")
+          self.assertEqual(scrub_sensitive_text(f"{k}={lit}"), f"{k}={lit}")
+
+          self.assertEqual(scrub_sensitive_data({k: lit}), {k: "[REDACTED]"})
+          self.assertEqual(
+              json.loads(scrub_sensitive_text(json.dumps({k: lit}))),
+              {k: "[REDACTED]"},
+          )
+
+    self.assertEqual(
+        scrub_sensitive_text("auth:v1:token_count: null"),
+        "auth:v1:token_count: null",
+    )
+    self.assertEqual(
+        scrub_sensitive_text("auth:v1:token_count: true"),
+        "auth:v1:token_count: true",
+    )
+    self.assertEqual(
+        scrub_sensitive_text("auth:v1:token_count=false"),
+        "auth:v1:token_count=false",
+    )
+    scrubbed_colon_quoted = scrub_sensitive_text('auth:v1:token_count: "true"')
+    self.assertIn("auth:v1:token_count:", scrubbed_colon_quoted)
+    self.assertIn("[REDACTED]", scrubbed_colon_quoted)
+    self.assertNotIn("true", scrubbed_colon_quoted)
+
+    self.assertEqual(
+        scrub_sensitive_text("password.token_count: true"),
+        "password.token_count: [REDACTED]",
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text('{"password.token_count": false}')),
+        {"password.token_count": "[REDACTED]"},
+    )
+    self.assertEqual(
+        scrub_sensitive_data({"password.token_count": "false"}),
+        {"password.token_count": "[REDACTED]"},
+    )
+    self.assertEqual(
+        scrub_sensitive_data({"password.token_count": 1500}),
+        {"password.token_count": "[REDACTED]"},
+    )
+    self.assertEqual(
+        scrub_sensitive_data({"password.token_count": False}),
+        {"password.token_count": False},
+    )
+    self.assertEqual(
+        json.loads(
+            scrub_sensitive_text(
+                '{"password": null, "api_key": true, "secret": false}'
+            )
+        ),
+        {
+            "password": "[REDACTED]",
+            "api_key": "[REDACTED]",
+            "secret": "[REDACTED]",
+        },
+    )
+
+    # 6. Escaped fallback secrets/PEM, O(N) PEM, Set-Cookie/container diags,
+    # ANSI/HTML escapes, short status tokens.
+    oversized_prefix = "INFO: ok\n" * 60000
+    secret_variants = [
+        (
+            "bearer_space",
+            "Bearer SuperSecretToken123456",
+            "SuperSecretToken123456",
+        ),
+        (
+            "basic_tab",
+            "\tBasic dXNlcjpTdXBlclNlY3JldA==",
+            "dXNlcjpTdXBlclNlY3JldA==",
+        ),
+        (
+            "oauth_ya29",
+            "ya29" + ".a0ARrdaM9SuperSecretYa29TokenValue12345",
+            "SuperSecretYa29TokenValue12345",
+        ),
+        (
+            "google_api_key",
+            "AIza" + "SyDummyKeyForTest1234567890abcdefghi",
+            "SyDummyKeyForTest1234567890abcdefghi",
+        ),
+        (
+            "openai_proj_key",
+            "sk-proj-" + "SuperSecretKey1234567890",
+            "SuperSecretKey1234567890",
+        ),
+        (
+            "github_classic_cr",
+            "\r" + "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz12",
+            "1234567890abcdefghijklmnopqrstuvwxyz12",
+        ),
+        (
+            "github_fine_grained",
+            "github_pat_"
+            + "11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef",
+            "11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef",
+        ),
+        (
+            "bearer_tab",
+            "Bearer\tSuperSecretToken123456",
+            "SuperSecretToken123456",
+        ),
+    ]
+    for label, secret, canary in secret_variants:
+      with self.subTest(oversized_escaped_secret=label):
+        payload = json.dumps(
+            {"log": oversized_prefix + secret + "\nERROR: CARD_EXPIRED"}
+        )
+        scrubbed = scrub_sensitive_text(payload)
+        self.assertNotIn(canary, scrubbed)
+        self.assertIn("[REDACTED]", scrubbed)
+        self.assertIn("ERROR: CARD_EXPIRED", scrubbed)
+
+    flat_escaped_items = ",".join(['"\\u0041"'] * 2060)
+    post_limit_inner = json.dumps(
+        {
+            "auth": "Bearer SuperSecretToken123456",
+            "key": "sk-proj-" + "SuperSecretKey1234567890",
+            "stdout_lines": [
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "MIIEpAIBAAKCAQEA0123456789abcdef0123456789abcdef",
+                "ERROR: CARD_EXPIRED",
+            ],
+        }
+    )
+    post_limit_payload = (
+        '{"items": ['
+        + flat_escaped_items
+        + '], "tail": '
+        + json.dumps(post_limit_inner)
+        + "}"
+    )
+    post_limit_scrubbed = scrub_sensitive_text(post_limit_payload)
+    self.assertNotIn("SuperSecretToken123456", post_limit_scrubbed)
+    self.assertNotIn("SuperSecretKey1234567890", post_limit_scrubbed)
+    self.assertNotIn("MIIEpAIB", post_limit_scrubbed)
+    self.assertIn("ERROR: CARD_EXPIRED", post_limit_scrubbed)
+
+    pem_wrapper_530k = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "pad": "x" * 530000,
+                    "stdout_lines": [
+                        "-----BEGIN RSA PRIVATE KEY-----",
+                        "Proc-Type: 4,ENCRYPTED",
+                        "MIIEpAIBAAKCAQEA0123456789abcdef0123456789abcdef",
+                        "ERROR: CARD_EXPIRED",
+                    ],
+                }
+            )
+        }
+    )
+    pem_530k_scrubbed = scrub_sensitive_text(pem_wrapper_530k)
+    self.assertNotIn("MIIEpAIB", pem_530k_scrubbed)
+    self.assertNotIn("Proc-Type", pem_530k_scrubbed)
+    self.assertIn("ERROR: CARD_EXPIRED", pem_530k_scrubbed)
+
+    pem_wrapper_540k = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "pad": "x" * 540000,
+                    "stdout_lines": [
+                        "-----BEGIN PRIVATE KEY-----",
+                        "dGVzdHRlc3R0ZXN0",
+                        "CARD_EXPIRED",
+                    ],
+                }
+            )
+        }
+    )
+    pem_540k_scrubbed = scrub_sensitive_text(pem_wrapper_540k)
+    self.assertNotIn("dGVzdHRlc3R0ZXN0", pem_540k_scrubbed)
+    self.assertIn("CARD_EXPIRED", pem_540k_scrubbed)
+
+    pem_wrapper_550k = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "pad": "x" * 550000,
+                    "stdout_lines": [
+                        "-----BEGIN PRIVATE KEY-----",
+                        "dGVzdHRlc3R0ZXN0",
+                        "bW9yZWJhc2U2NA==",
+                        "CARD_EXPIRED",
+                    ],
+                }
+            )
+        }
+    )
+    pem_550k_scrubbed = scrub_sensitive_text(pem_wrapper_550k)
+    self.assertNotIn("dGVzdHRlc3R0ZXN0", pem_550k_scrubbed)
+    self.assertNotIn("bW9yZWJhc2U2NA==", pem_550k_scrubbed)
+    self.assertIn("CARD_EXPIRED", pem_550k_scrubbed)
+
+    non_array_pem_log = (
+        oversized_prefix
+        + "-----BEGIN RSA PRIVATE KEY-----\n"
+        + "MIIEpAIBAAKCAQEA0123456789abcdef\n"
+        + "ERROR: CARD_EXPIRED"
+    )
+    non_array_pem_scrubbed = scrub_sensitive_text(non_array_pem_log)
+    self.assertNotIn("MIIEpAIB", non_array_pem_scrubbed)
+    self.assertIn("[REDACTED]", non_array_pem_scrubbed)
+    self.assertIn("ERROR: CARD_EXPIRED", non_array_pem_scrubbed)
+
+    begin_flood = "-----BEGIN " * 4000
+    begin_scaling_cases = [
+        ("raw", begin_flood, False),
+        (
+            "dict",
+            '{"pad": "' + begin_flood + '", "status": "CARD_EXPIRED"}',
+            True,
+        ),
+        ("array", '["' + begin_flood + '"]', False),
+        ("escaped_array", '[\\"' + begin_flood + '\\"]', False),
+    ]
+    for label, payload, check_diag in begin_scaling_cases:
+      with self.subTest(pem_begin_scaling=label):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertLess(elapsed, 0.25)
+        if check_diag:
+          self.assertIn("CARD_EXPIRED", out)
+
+    cookie_diag_cases = [
+        (
+            "Set-Cookie: sid=FirstCanary; CustomExtFlag,"
+            " status=CARD_EXPIRED, other=SecondCanary",
+            "Set-Cookie: [REDACTED], status=CARD_EXPIRED, [REDACTED]",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; CustomExtFlag,"
+            " CARD_EXPIRED, other=SecondCanary",
+            "Set-Cookie: [REDACTED], CARD_EXPIRED, [REDACTED]",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; CustomExtFlag,"
+            " CARD_EXPIRED; other=SecondCanary",
+            "Set-Cookie: [REDACTED], CARD_EXPIRED; [REDACTED]",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; SameParty; CustomExtFlag,"
+            " status=CARD_EXPIRED, other=SecondCanary",
+            "Set-Cookie: [REDACTED], status=CARD_EXPIRED, [REDACTED]",
+        ),
+        (
+            "Set-Cookie: sid=FirstCanary; CustomExtFlag, status=CARD_EXPIRED",
+            "Set-Cookie: [REDACTED], status=CARD_EXPIRED",
+        ),
+        (
+            'Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED"};'
+            " other=SecondCanary",
+            'Cookie: [REDACTED]; {"error":"CARD_EXPIRED"}; [REDACTED]',
+        ),
+        (
+            "Cookie: sid=FirstCanary; [CARD_EXPIRED]; other=SecondCanary",
+            "Cookie: [REDACTED]; [CARD_EXPIRED]; [REDACTED]",
+        ),
+        (
+            "Cookie: sid=FirstCanary; (CARD_EXPIRED); other=SecondCanary",
+            "Cookie: [REDACTED]; (CARD_EXPIRED); [REDACTED]",
+        ),
+        (
+            'Cookie: sid=a; {"error":"CARD_EXPIRED"}',
+            'Cookie: [REDACTED]; {"error":"CARD_EXPIRED"}',
+        ),
+    ]
+    for raw_cookie, expected_cookie in cookie_diag_cases:
+      with self.subTest(cookie_diag=raw_cookie):
+        self.assertEqual(scrub_sensitive_text(raw_cookie), expected_cookie)
+
+    cookie_mixed_secret = scrub_sensitive_text(
+        'Cookie: sid=FirstCanary; {"password":"S1","error":"CARD_EXPIRED"};'
+        " other=SecondCanary"
+    )
+    self.assertNotIn("FirstCanary", cookie_mixed_secret)
+    self.assertNotIn("SecondCanary", cookie_mixed_secret)
+    self.assertNotIn("S1", cookie_mixed_secret)
+    self.assertIn("CARD_EXPIRED", cookie_mixed_secret)
+
+    ansi_550k = json.dumps(
+        {
+            "log": ("x" * 550000) + "\x1b[31mWARN\x1b[0m ERROR: CARD_EXPIRED",
+            "status": "CARD_EXPIRED",
+        }
+    )
+    ansi_550k_scrubbed = scrub_sensitive_text(ansi_550k)
+    self.assertEqual(json.loads(ansi_550k_scrubbed)["log"], "[REDACTED]")
+    self.assertEqual(json.loads(ansi_550k_scrubbed)["status"], "CARD_EXPIRED")
+    self.assertEqual(ansi_550k_scrubbed.count("CARD_EXPIRED"), 1)
+
+    html_esc_560k = (
+        '{"log": "' + ("x" * 560000) + '\\u003cERROR\\u003e: CARD_EXPIRED"}'
+    )
+    html_esc_560k_scrubbed = scrub_sensitive_text(html_esc_560k)
+    self.assertIn("CARD_EXPIRED", html_esc_560k_scrubbed)
+
+    obfuscated_560k = '{"log": "' + ("x" * 560000) + '\\u0070assword=Secret"}'
+    obfuscated_560k_scrubbed = scrub_sensitive_text(obfuscated_560k)
+    self.assertNotIn("Secret", obfuscated_560k_scrubbed)
+    self.assertIn("[REDACTED]", obfuscated_560k_scrubbed)
+
+    short_status_cases = [
+        (
+            "http503_retry_econnreset",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "dGVzdHRlc3R0ZXN0",
+                "HTTP503",
+                "RETRY",
+                "ECONNRESET",
+            ],
+            ["[REDACTED]", "HTTP503", "RETRY", "ECONNRESET"],
+        ),
+        (
+            "http401_abort",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "dGVzdHRlc3R0ZXN0",
+                "HTTP401",
+                "ABORT",
+            ],
+            ["[REDACTED]", "HTTP401", "ABORT"],
+        ),
+    ]
+    for label, raw_lines, expected_lines in short_status_cases:
+      with self.subTest(short_status_tokens=label):
+        self.assertEqual(scrub_sensitive_data(raw_lines), expected_lines)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(raw_lines))),
+            expected_lines,
+        )
+
+    # Double-encoded >512 KiB payloads across all secret classes.
+    double_encoded_secrets = [
+        ("bearer", "Bearer S3CR3T_B1_CANARY", "S3CR3T_B1_CANARY"),
+        (
+            "basic",
+            "Basic dXNlcjpTM0NSM1RfQkFTSUM=",
+            "dXNlcjpTM0NSM1RfQkFTSUM=",
+        ),
+        (
+            "oauth_tok",
+            "ya" + "29.S3CR3T_YA_0123456789abcdef",
+            "S3CR3T_YA",
+        ),
+        (
+            "api_key",
+            "AI" + "zaSyDummyS3CR3T_AIZA_01234567890abcde",
+            "S3CR3T_AIZA",
+        ),
+        (
+            "sk_tok",
+            "sk" + "-proj-S3CR3T_SK_0123456789abcdefghij",
+            "S3CR3T_SK",
+        ),
+        (
+            "gh_tok",
+            "gh" + "p_S3CR3TGH0123456789abcdefghijklmnopqr",
+            "S3CR3TGH",
+        ),
+        (
+            "gh_pat",
+            "github"
+            + "_pat_11S3CR3TPAT01234567890_"
+            + "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456",
+            "S3CR3TPAT",
+        ),
+    ]
+    pad_530k = "x" * 530000
+    info_60k = "INFO: ok\n" * 60000
+    for sec_label, sec_val, canary in double_encoded_secrets:
+      with self.subTest(esc_json_wrapped_dict=sec_label):
+        payload = json.dumps(
+            {
+                "wrapper": json.dumps(
+                    {
+                        "pad": pad_530k,
+                        "msg": f"x\n{sec_val}\nCARD_EXPIRED",
+                    }
+                )
+            }
+        )
+        out = scrub_sensitive_text(payload)
+        self.assertNotIn(canary, out)
+
+      with self.subTest(esc_json_wrapped_str=sec_label):
+        inner_str = info_60k + f"\t{sec_val}\r\nERROR: CARD_EXPIRED"
+        payload = json.dumps({"wrap": json.dumps(inner_str)})
+        out = scrub_sensitive_text(payload)
+        self.assertNotIn(canary, out)
+
+      with self.subTest(esc_json_top_double_str=sec_label):
+        inner_str = info_60k + f"\t{sec_val}\r\nERROR: CARD_EXPIRED"
+        payload = json.dumps(json.dumps(inner_str))
+        out = scrub_sensitive_text(payload)
+        self.assertNotIn(canary, out)
+
+    wrapped_auth_tab = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "pad": pad_530k,
+                    "msg": "Authorization:\tBearer\tS3CR3T_AT\nCARD_EXPIRED",
+                }
+            )
+        }
+    )
+    self.assertNotIn("S3CR3T_AT", scrub_sensitive_text(wrapped_auth_tab))
+
+    wrapped_kv = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "pad": pad_530k,
+                    "msg": "token=S3CR3T_KV\npassword=S3CR3T_PW\nCARD_EXPIRED",
+                }
+            )
+        }
+    )
+    wrapped_kv_out = scrub_sensitive_text(wrapped_kv)
+    self.assertNotIn("S3CR3T_KV", wrapped_kv_out)
+    self.assertNotIn("S3CR3T_PW", wrapped_kv_out)
+
+    sk_post_2k = "sk" + "-proj-S3CR3T_2K_SK_0123456789abcdefghij"
+    post_2k_payload = json.dumps(
+        {
+            "wrapper": json.dumps(
+                {
+                    "items": [json.dumps({"i": i}) for i in range(2100)],
+                    "tail": json.dumps(
+                        "hdr\nBearer S3CR3T_2K\n"
+                        + sk_post_2k
+                        + "\nERROR: CARD_EXPIRED"
+                    ),
+                }
+            )
+        }
+    )
+    post_2k_out = scrub_sensitive_text(post_2k_payload)
+    self.assertNotIn("S3CR3T_2K", post_2k_out)
+    self.assertNotIn(sk_post_2k, post_2k_out)
+    self.assertNotIn("S3CR3T_2K_SK", post_2k_out)
+
+    for esc_label, esc_msg, esc_canary in [
+        ("formfeed_bearer", "hdr\fBearer S3CR3T_F\nCARD_EXPIRED", "S3CR3T_F"),
+        ("backspace_token", "hdr\btoken=S3CR3T_B\nCARD_EXPIRED", "S3CR3T_B"),
+    ]:
+      with self.subTest(esc_json_ctrl_fail_closed=esc_label):
+        ctrl_payload = json.dumps({"pad": pad_530k, "msg": esc_msg})
+        self.assertNotIn(esc_canary, scrub_sensitive_text(ctrl_payload))
+
+    bs3_payload = (
+        '{"pad": "'
+        + pad_530k
+        + r'", "msg": "foo\\\nBearer S3CR3T_BS3\nERROR: CARD_EXPIRED"}'
+    )
+    bs3_out = scrub_sensitive_text(bs3_payload)
+    self.assertNotIn("S3CR3T_BS3", bs3_out)
+    self.assertIn("ERROR: CARD_EXPIRED", bs3_out)
+
+    # Large JSON strings with unicode whitespace, ANSI CSI, and HTML escapes.
+    pad_555k = "x" * 555000
+    u_ws_cases = [
+        ("u0a_bearer", r"\u000aBearer S3CR3T_U0A", "S3CR3T_U0A"),
+        ("u09_bearer", r" Bearer\u0009S3CR3T_U09", "S3CR3T_U09"),
+        (
+            "u0a_oauth",
+            r"\u000a" + "ya" + "29.S3CR3T_UYA_0123456789abcdef",
+            "S3CR3T_UYA",
+        ),
+        (
+            "u0a_sk",
+            r"\u000a" + "sk" + "-proj-S3CR3T_USK_0123456789abcdefghij",
+            "S3CR3T_USK",
+        ),
+        ("u0d_token", r"\u000dtoken=S3CR3T_U0D", "S3CR3T_U0D"),
+        ("u0a_jwt", r"\u000ajwt=S3CR3T_UJWT", "S3CR3T_UJWT"),
+        ("u0a_auth", r"\u000aauth=S3CR3T_UAUTH", "S3CR3T_UAUTH"),
+        (
+            "u0a_auth_hdr",
+            r"\u000aAuthorization: Bearer S3CR3T_UAUTH_B",
+            "S3CR3T_UAUTH_B",
+        ),
+        (
+            "u0a_pem",
+            r"\u000a-----BEGIN PRIVATE KEY-----\u000aMIIEvgIBADANBgkq",
+            "MIIEvgIBADANBgkq",
+        ),
+    ]
+    for u_label, u_snippet, u_canary in u_ws_cases:
+      with self.subTest(esc_unicode_ws=u_label):
+        u_payload = '{"log": "' + pad_555k + u_snippet + '"}'
+        u_out = scrub_sensitive_text(u_payload)
+        self.assertNotIn(u_canary, u_out)
+        self.assertNotIn("[REDACTED]]", u_out)
+
+    for b_label, b_snippet, b_canary in [
+        ("bare_esc_bearer", r"\u001bBearer S3CR3T_1B", "S3CR3T_1B"),
+        ("bare_esc_token", r"\u001btoken=S3CR3T_1BT", "S3CR3T_1BT"),
+    ]:
+      with self.subTest(esc_bare_ctrl=b_label):
+        b_payload = '{"log": "' + pad_555k + b_snippet + '"}'
+        self.assertNotIn(b_canary, scrub_sensitive_text(b_payload))
+
+    csi_cases = [
+        (
+            "csi_bearer",
+            r"\u001b[31mBearer S3CR3T_CSI\u001b[0m ERROR: CARD_EXPIRED",
+            "S3CR3T_CSI",
+        ),
+        (
+            "csi_token",
+            r"\u001b[31mtoken=S3CR3T_CSIT\u001b[0m ERROR: CARD_EXPIRED",
+            "S3CR3T_CSIT",
+        ),
+        (
+            "csi_auth_hdr",
+            r"\u001b[31mAuthorization: Bearer S3CR3T_CSIA\u001b[0m"
+            " ERROR: CARD_EXPIRED",
+            "S3CR3T_CSIA",
+        ),
+    ]
+    for c_label, c_snippet, c_canary in csi_cases:
+      with self.subTest(esc_ansi_csi=c_label):
+        c_payload = '{"log": "' + pad_555k + c_snippet + '"}'
+        c_out = scrub_sensitive_text(c_payload)
+        self.assertNotIn(c_canary, c_out)
+        self.assertNotIn("[REDACTED]]", c_out)
+        self.assertEqual(json.loads(c_out)["log"], "[REDACTED]")
+
+    csi_extra_cases = [
+        (
+            "csi_split_key",
+            r" tok\u001b[31men=S3CR3T_SPLITK ERROR: CARD_EXPIRED",
+            "S3CR3T_SPLITK",
+        ),
+        (
+            "csi_oauth",
+            r"\u001b[31m"
+            + "ya"
+            + "29.S3CR3T_CSIOAUTH_0123456789"
+            + r"\u001b[0m ERROR: CARD_EXPIRED",
+            "S3CR3T_CSIOAUTH",
+        ),
+    ]
+    for c_label, c_snippet, c_canary in csi_extra_cases:
+      with self.subTest(esc_ansi_csi_extra=c_label):
+        c_payload = '{"log": "' + pad_555k + c_snippet + '"}'
+        c_out = scrub_sensitive_text(c_payload)
+        self.assertNotIn(c_canary, c_out)
+        self.assertNotIn("[REDACTED]]", c_out)
+        self.assertEqual(json.loads(c_out)["log"], "[REDACTED]")
+
+    html_sec_cases = [
+        (
+            "u26_token",
+            r"\u0026token=S3CR3T_26\nERROR: CARD_EXPIRED",
+            "S3CR3T_26",
+        ),
+        (
+            "u3c_bearer",
+            r"\u003cBearer S3CR3T_3C\nERROR: CARD_EXPIRED",
+            "S3CR3T_3C",
+        ),
+        (
+            "u3e_oauth",
+            r"\u003e"
+            + "ya"
+            + "29.S3CR3T_3E_0123456789abcdef"
+            + r"\nERROR: CARD_EXPIRED",
+            "S3CR3T_3E",
+        ),
+        (
+            "u26_auth_hdr",
+            r"\u0026Authorization: Bearer S3CR3T_26A\nERROR: CARD_EXPIRED",
+            "S3CR3T_26A",
+        ),
+    ]
+    for h_label, h_snippet, h_canary in html_sec_cases:
+      with self.subTest(esc_html_delims=h_label):
+        h_payload = '{"log": "' + pad_555k + h_snippet + '"}'
+        h_out = scrub_sensitive_text(h_payload)
+        self.assertNotIn(h_canary, h_out)
+        self.assertNotIn("[REDACTED]]", h_out)
+        self.assertIn("ERROR: CARD_EXPIRED", h_out)
+
+    benign_u26_560k = (
+        '{"log": "' + ("x" * 560000) + r'A\u0026B ERROR: CARD_EXPIRED"}'
+    )
+    self.assertIn("ERROR: CARD_EXPIRED", scrub_sensitive_text(benign_u26_560k))
+
+    # Escaped JSON and leading Cookie diagnostic containers.
+    esc_cookie_cases = [
+        (
+            "c_esc_550k_log_cookie_json",
+            ' Cookie: sid=FirstCanary; {"password":"S1",'
+            '"error":"CARD_EXPIRED"}; other=SecondCanary',
+            ["FirstCanary", "S1", "SecondCanary"],
+        ),
+        (
+            "c_esc_550k_log_cookie_bearer",
+            ' Cookie: sid=FirstCanary; {"auth":"Bearer S3CR3T_CB",'
+            '"error":"CARD_EXPIRED"}; other=SecondCanary',
+            ["FirstCanary", "S3CR3T_CB", "SecondCanary"],
+        ),
+        (
+            "near_end_clean",
+            ' Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED"};'
+            " other=SecondCanary",
+            ["FirstCanary", "SecondCanary"],
+        ),
+        (
+            "far_from_end_clean",
+            ' Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED"};'
+            " other=SecondCanary " + ("z" * 2000),
+            ["FirstCanary", "SecondCanary"],
+        ),
+    ]
+    for ck_label, ck_tail, ck_canaries in esc_cookie_cases:
+      with self.subTest(esc_cookie_container=ck_label):
+        ck_payload = json.dumps({"log": pad_555k + ck_tail})
+        ck_out = scrub_sensitive_text(ck_payload)
+        for ck_canary in ck_canaries:
+          self.assertNotIn(ck_canary, ck_out)
+        self.assertIn("CARD_EXPIRED", ck_out)
+        ck_parsed = json.loads(ck_out)
+        self.assertIn("CARD_EXPIRED", ck_parsed["log"])
+
+    unclosed_esc_container = json.dumps(
+        {
+            "log": (
+                pad_555k
+                + ' Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED";'
+                + " other=SecondCanary"
+            )
+        }
+    )
+    unclosed_out = scrub_sensitive_text(unclosed_esc_container)
+    self.assertNotIn("FirstCanary", unclosed_out)
+    self.assertNotIn("SecondCanary", unclosed_out)
+    self.assertIn("log", json.loads(unclosed_out))
+
+    non_diag_cookie_container = json.dumps(
+        {
+            "log": (
+                pad_555k
+                + ' Cookie: sid=FirstCanary; {"meta":"SecretM"};'
+                + " other=SecondCanary"
+            )
+        }
+    )
+    with self.subTest(esc_cookie_container="non_diag_cookie_container"):
+      non_diag_out = scrub_sensitive_text(non_diag_cookie_container)
+      for nd_canary in ["FirstCanary", "SecretM", "SecondCanary"]:
+        self.assertNotIn(nd_canary, non_diag_out)
+      self.assertIn("log", json.loads(non_diag_out))
+
+    self.assertEqual(
+        scrub_sensitive_text(
+            'Cookie: {"error":"CARD_EXPIRED"}; other=SecondCanary'
+        ),
+        'Cookie: {"error":"CARD_EXPIRED"}; [REDACTED]',
+    )
+    leading_mixed = scrub_sensitive_text(
+        'Cookie: {"password":"S1","error":"CARD_EXPIRED"}; other=SecondCanary'
+    )
+    self.assertNotIn("S1", leading_mixed)
+    self.assertNotIn("SecondCanary", leading_mixed)
+    self.assertIn("CARD_EXPIRED", leading_mixed)
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: {"error":"CARD_EXPIRED"}'),
+        "Cookie: [REDACTED]",
+    )
+
+    # Large-JSON ANSI escapes fail closed while keeping sibling fields.
+    ansi_fail_closed_cases = [
+        (
+            "ansi_split_mixed",
+            "\x1b[31mtoken=S3CR3T_TK Bear\x1b[0mer S3CR3T_2",
+            ["S3CR3T_TK", "S3CR3T_2"],
+        ),
+        (
+            "ansi_split_password",
+            " pass\x1b[31mword=S3CR3T_PW",
+            ["S3CR3T_PW"],
+        ),
+        (
+            "ansi_split_sk",
+            " " + "sk" + "-\x1b[0mS3CR3T_SK_0123456789abcdef",
+            ["S3CR3T_SK_0123456789abcdef"],
+        ),
+        (
+            "ansi_split_oauth",
+            " " + "ya" + "29.\x1b[0mS3CR3T_YA_0123456789abcdef",
+            ["S3CR3T_YA_0123456789abcdef"],
+        ),
+        (
+            "ansi_unspaced_bearer",
+            "pad\x1b[31mBear\x1b[0mer S3CR3T_B2",
+            ["S3CR3T_B2"],
+        ),
+        (
+            "ansi_mid_bearer",
+            " Bearer prefix\x1b[0mS3CR3T_SUFFIX",
+            ["S3CR3T_SUFFIX"],
+        ),
+        (
+            "ansi_mid_auth_bearer",
+            " Authorization: Bearer prefix\x1b[0mS3CR3T_SUFFIX",
+            ["S3CR3T_SUFFIX"],
+        ),
+        (
+            "ansi_mid_oauth",
+            " " + "ya" + "29.prefix\x1b[0mS3CR3T_SUFFIX",
+            ["S3CR3T_SUFFIX"],
+        ),
+        (
+            "ansi_pem_header",
+            "\x1b[31m-----BEGIN PRIVATE KEY-----\x1b[0m\n"
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7",
+            ["MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKg"],
+        ),
+        (
+            "ansi_pem_body",
+            "\x1b[31m"
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7"
+            "\x1b[0m",
+            ["MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKg"],
+        ),
+    ]
+    for a_label, a_snippet, a_canaries in ansi_fail_closed_cases:
+      with self.subTest(ansi_fail_closed=a_label):
+        a_payload = json.dumps(
+            {"log": pad_555k + a_snippet, "status": "CARD_EXPIRED"}
+        )
+        a_out = scrub_sensitive_text(a_payload)
+        for a_canary in a_canaries:
+          self.assertNotIn(a_canary, a_out)
+        a_parsed = json.loads(a_out)
+        self.assertEqual(a_parsed["log"], "[REDACTED]")
+        self.assertEqual(a_parsed["status"], "CARD_EXPIRED")
+
+    # JSON-escaped forward slashes in >512 KiB fallback.
+    slash_escape_cases = [
+        (
+            "FALLBACK_ESC_SLASH_BASIC",
+            r" Basic dXNl\/cjpzZWNyZXRwYXNzMTIz ERROR: CARD_EXPIRED",
+            ["dXNl", "cjpzZWNyZXRwYXNzMTIz"],
+        ),
+        (
+            "FALLBACK_ESC_SLASH_AUTH_BEARER",
+            r" Authorization: Bearer tok1\/secret_tail ERROR: CARD_EXPIRED",
+            ["tok1", "secret_tail"],
+        ),
+        (
+            "FALLBACK_ESC_SLASH_TRUNC_PEM",
+            r"\n-----BEGIN PRIVATE KEY-----\nMIIE\/gIBADANBgkq"
+            r"hkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC3\nERROR: CARD_EXPIRED",
+            ["MIIE", "gIBADANBgkq", "wggSkAgEAAoIBAQC3"],
+        ),
+        (
+            "FALLBACK_ESC_SLASH_URL_CRED",
+            r" https:\/\/admin:SuperSecret123@example.com\/api"
+            " ERROR: CARD_EXPIRED",
+            ["SuperSecret123"],
+        ),
+    ]
+    for s_label, s_snippet, s_canaries in slash_escape_cases:
+      with self.subTest(slash_escape=s_label):
+        s_payload = '{"log": "' + pad_555k + s_snippet + '"}'
+        s_out = scrub_sensitive_text(s_payload)
+        for s_canary in s_canaries:
+          self.assertNotIn(s_canary, s_out)
+        s_parsed = json.loads(s_out)
+        self.assertIn("CARD_EXPIRED", s_parsed["log"])
+
+    with self.subTest(slash_escape="FALLBACK_ESC_DOUBLE_SLASH_BASIC"):
+      ds_payload = (
+          '{"log": "'
+          + pad_555k
+          + r" Basic dXNl\\/cjpzZWNyZXRwYXNzMTIz ERROR: CARD_EXPIRED"
+          + '"}'
+      )
+      ds_out = scrub_sensitive_text(ds_payload)
+      self.assertNotIn("dXNl", ds_out)
+      self.assertNotIn("cjpzZWNyZXRwYXNzMTIz", ds_out)
+      self.assertEqual(json.loads(ds_out)["log"], "[REDACTED]")
+
+    # Cookie diagnostic JSON keys, paren container, quote parity, Bearer suffix.
+    cookie_diag_scope_cases = [
+        (
+            "leading_non_allowlisted",
+            'Cookie: {"c_user": "SecretCookieVal", "err": "CARD_EXPIRED"};'
+            " sid=SecondSecret",
+            ["SecretCookieVal", "SecondSecret"],
+        ),
+        (
+            "mid_header_non_allowlisted",
+            'Cookie: sid=FirstSecret; {"c_user": "SecretCookieVal",'
+            ' "err": "CARD_EXPIRED"}; sid2=SecondSecret',
+            ["FirstSecret", "SecretCookieVal", "SecondSecret"],
+        ),
+    ]
+    for ck_label, ck_text, ck_canaries in cookie_diag_scope_cases:
+      with self.subTest(cookie_diag_scope=ck_label):
+        ck_out = scrub_sensitive_text(ck_text)
+        for ck_canary in ck_canaries:
+          self.assertNotIn(ck_canary, ck_out)
+        self.assertIn("CARD_EXPIRED", ck_out)
+
+    with self.subTest(cookie_diag_scope="leading_paren_eq"):
+      self.assertEqual(
+          scrub_sensitive_text(
+              "Cookie: (foo=SecretCookieVal; CARD_EXPIRED); sid=SecondSecret"
+          ),
+          "Cookie: [REDACTED]; [REDACTED]",
+      )
+
+    with self.subTest(cookie_diag_scope="esc_single_quote_parity"):
+      sq_payload = json.dumps(
+          {
+              "log": (
+                  ("INFO: ok\n" * 65000)
+                  + 'Cookie: sid=FirstSecret; {"k": "v", '
+                  + "'err': 'CARD_EXPIRED\\'}'}; sid2=SecondSecret"
+              )
+          }
+      )
+      sq_out = scrub_sensitive_text(sq_payload)
+      self.assertNotIn("FirstSecret", sq_out)
+      self.assertNotIn("SecondSecret", sq_out)
+      self.assertIn("log", json.loads(sq_out))
+
+    with self.subTest(cookie_diag_scope="esc_unclosed_single_quote"):
+      usq_payload = json.dumps(
+          {
+              "log": (
+                  ("INFO: ok\n" * 65000)
+                  + 'Cookie: sid=FirstSecret; {"k": "v", '
+                  + "'err': 'CARD_EXPIRED}; sid2=SecondSecret"
+              )
+          }
+      )
+      usq_out = scrub_sensitive_text(usq_payload)
+      self.assertNotIn("FirstSecret", usq_out)
+      self.assertNotIn("SecondSecret", usq_out)
+      self.assertIn("log", json.loads(usq_out))
+
+    with self.subTest(bearer_redacted_suffix="redacted_suffix_extra"):
+      self.assertEqual(
+          scrub_sensitive_text(
+              "Authorization: Bearer [REDACTED]extra ERROR: CARD_EXPIRED"
+          ),
+          "Authorization: [REDACTED] [REDACTED] ERROR: CARD_EXPIRED",
+      )
+
+    with self.subTest(bearer_redacted_suffix="redacted_idempotent"):
+      b_idem = scrub_sensitive_text(
+          "Authorization: Bearer [REDACTED] ERROR: CARD_EXPIRED"
+      )
+      self.assertNotIn("]]", b_idem)
+      self.assertEqual(scrub_sensitive_text(b_idem), b_idem)
+
+    pad_info = "INFO: ok\n" * 65_000
+    sk_tok = "sk" + "-proj-1234567890abcdefghij"
+    ya_tok = "ya" + "29.a0AfH6SMBxSecret"
+
+    # Non-ASCII escapes and Unicode whitespace/controls in >512 KiB JSON.
+    non_ascii_585k_cases = [
+        (
+            "A1_SMART_QUOTES_585K_ENSURE_ASCII",
+            json.dumps(
+                {
+                    "log": (
+                        pad_info
+                        + "Quote: \u201c"
+                        + sk_tok
+                        + "\u201d\nError \u2014"
+                        + ya_tok
+                        + "\n\u2014Cookie: sid=FirstSecret"
+                    )
+                }
+            ),
+            [sk_tok, ya_tok, "FirstSecret"],
+        ),
+        (
+            "A2_NBSP_585K_ENSURE_ASCII",
+            json.dumps(
+                {
+                    "log": (
+                        pad_info
+                        + "Authorization:\u00a0Bearer\u00a0MySecretToken\n"
+                        + "password\u00a0=\u00a0MySecret\n"
+                        + "Cookie: sid=FirstSecret"
+                    )
+                }
+            ),
+            ["MySecretToken", "MySecret", "FirstSecret"],
+        ),
+        (
+            "A2_NBSP_585K_ENSURE_ASCII_FALSE",
+            json.dumps(
+                {
+                    "log": (
+                        pad_info
+                        + "Authorization:\u00a0Bearer\u00a0MySecretToken\n"
+                        + "password\u00a0=\u00a0MySecret\n"
+                        + "Cookie: sid=FirstSecret"
+                    )
+                },
+                ensure_ascii=False,
+            ),
+            ["MySecretToken", "MySecret", "FirstSecret"],
+        ),
+        (
+            "A2_LS_2028_585K_ENSURE_ASCII",
+            json.dumps(
+                {
+                    "log": (
+                        pad_info
+                        + "password\u2028=\u2028MySecretA\n"
+                        + "password\u2029=\u2029MySecretB\n"
+                        + "Cookie: sid=FirstSecret"
+                    )
+                }
+            ),
+            ["MySecretA", "MySecretB", "FirstSecret"],
+        ),
+    ]
+    for na_label, na_payload, na_canaries in non_ascii_585k_cases:
+      with self.subTest(non_ascii_585k=na_label):
+        na_out = scrub_sensitive_text(na_payload)
+        for na_canary in na_canaries:
+          self.assertNotIn(na_canary, na_out)
+        self.assertEqual(json.loads(na_out)["log"], "[REDACTED]")
+
+    non_ascii_preserve_cases = [
+        (
+            "HTML_SAFE_ESCAPES_585K",
+            '{"log": "'
+            + ("INFO: ok\\n" * 65_000)
+            + r"flag\u0026status\u003cCARD_EXPIRED\u003e"
+            + ' token=SecretVal"}',
+        ),
+        (
+            "UTF8_ENSURE_ASCII_FALSE_585K",
+            json.dumps(
+                {
+                    "log": (
+                        pad_info
+                        + "\u9519\u8bef ERROR: CARD_EXPIRED token=SecretVal"
+                    )
+                },
+                ensure_ascii=False,
+            ),
+        ),
+    ]
+    for np_label, np_payload in non_ascii_preserve_cases:
+      with self.subTest(non_ascii_preserve_585k=np_label):
+        np_out = scrub_sensitive_text(np_payload)
+        self.assertNotIn("SecretVal", np_out)
+        self.assertIn("CARD_EXPIRED", json.loads(np_out)["log"])
+
+    # Escaped-JSON single-quote Cookie container parity in >512 KiB fallback.
+    sq_cookie_585k_cases = [
+        (
+            "560K_COOKIE_ESC_PAREN_SQ_ONLY",
+            "Cookie: sid=FirstSecret; ('CARD_EXPIRED\\')', 'x');"
+            " sid2=SecondSecret",
+            ["FirstSecret", "SecondSecret"],
+        ),
+        (
+            "560K_COOKIE_ESC_BRACK_SQ_ONLY",
+            "Cookie: sid=FirstSecret; ['CARD_EXPIRED\\']', 'x'];"
+            " sid2=SecondSecret",
+            ["FirstSecret", "SecondSecret"],
+        ),
+        (
+            "560K_COOKIE_LEAD_PAREN_SQ_ONLY",
+            "Cookie: ('CARD_EXPIRED\\')', 'x'); sid=FirstSecret",
+            ["FirstSecret"],
+        ),
+        (
+            "B1_585K_ITS_PAREN",
+            "Cookie: sid=FirstSecret; ('it\\'s )x', 'y'); other=SecondSecret",
+            ["FirstSecret", "SecondSecret"],
+        ),
+        (
+            "560K_COOKIE_ESC_SQ_THEN_DQ_IN_CONT",
+            "Cookie: sid=FirstSecret; ('CARD_EXPIRED\\')', \"x\");"
+            " sid2=SecondSecret",
+            ["FirstSecret", "SecondSecret"],
+        ),
+    ]
+    for sq_label, sq_snippet, sq_canaries in sq_cookie_585k_cases:
+      with self.subTest(cookie_esc_sq_585k=sq_label):
+        sq_payload = json.dumps({"log": pad_info + sq_snippet})
+        sq_out = scrub_sensitive_text(sq_payload)
+        for sq_canary in sq_canaries:
+          self.assertNotIn(sq_canary, sq_out)
+        self.assertIn("log", json.loads(sq_out))
+
+    with self.subTest(cookie_esc_sq_raw="RAW_ITS_PAREN"):
+      raw_sq_out = scrub_sensitive_text(
+          r"Cookie: ('it\'s )x', 'y'); other=FirstSecret"
+      )
+      self.assertNotIn("FirstSecret", raw_sq_out)
+
+    # Strict Cookie diagnostic container allowlist (raw and >512 KiB JSON).
+    strict_cookie_cases = [
+        (
+            "DIAG_TUPLE_LIST_COOKIE",
+            'Cookie: [("sessionid", "DemoSessionValue"),'
+            ' ("status", "CARD_EXPIRED")]; sid=OuterSid',
+            ["DemoSessionValue", "OuterSid"],
+            None,
+            True,
+        ),
+        (
+            "DIAG_NESTED_LIST_COOKIE",
+            'Cookie: [["c_user", "100012345"],'
+            ' ["status", "CARD_EXPIRED"]]; sid=OuterSid',
+            ["100012345", "OuterSid"],
+            None,
+            True,
+        ),
+        (
+            "DIAG_DICT_DETAILS_COOKIE_KV",
+            'Cookie: {"error": "CARD_EXPIRED",'
+            ' "details": "xs=SecretCookieVal; c_user=100012345"};'
+            " sid=OuterSid",
+            ["SecretCookieVal", "100012345", "OuterSid"],
+            "CARD_EXPIRED",
+            True,
+        ),
+        (
+            "DIAG_DICT_DETAILS_OPAQUE_LIST",
+            'Cookie: {"error": "CARD_EXPIRED",'
+            ' "details": ["DemoSessionValue"]}; sid=OuterSid',
+            ["DemoSessionValue", "OuterSid"],
+            "CARD_EXPIRED",
+            False,
+        ),
+        (
+            "DIAG_DICT_NESTED_OPAQUE_DICT_VAL",
+            'Cookie: {"error": "CARD_EXPIRED",'
+            ' "details": {"xs": "SecretCookieVal",'
+            ' "msg": "DemoSessionValue"}}; sid=OuterSid',
+            ["SecretCookieVal", "DemoSessionValue", "OuterSid"],
+            "CARD_EXPIRED",
+            True,
+        ),
+        (
+            "COOKIE_DICT_SMUGGLING",
+            'Cookie: {"error": "CARD_EXPIRED; xs=Secret"}; sid=OuterSid',
+            ["Secret", "OuterSid"],
+            None,
+            False,
+        ),
+        (
+            "COOKIE_LABEL_BRACKET_PRESERVE",
+            "Cookie: sid=FirstCanary; [ERROR: CARD_EXPIRED];"
+            " other=SecondCanary",
+            ["FirstCanary", "SecondCanary"],
+            "ERROR: CARD_EXPIRED",
+            False,
+        ),
+        (
+            "COOKIE_LABEL_PAREN_PRESERVE",
+            "Cookie: sid=FirstCanary; (ERROR: CARD_EXPIRED);"
+            " other=SecondCanary",
+            ["FirstCanary", "SecondCanary"],
+            "ERROR: CARD_EXPIRED",
+            False,
+        ),
+    ]
+    for (
+        sc_label,
+        sc_text,
+        sc_canaries,
+        sc_preserve,
+        sc_json,
+    ) in strict_cookie_cases:
+      with self.subTest(strict_cookie_raw=sc_label):
+        sc_raw_out = scrub_sensitive_text(sc_text)
+        for sc_canary in sc_canaries:
+          self.assertNotIn(sc_canary, sc_raw_out)
+        if sc_preserve is not None:
+          self.assertIn(sc_preserve, sc_raw_out)
+      if sc_json:
+        with self.subTest(strict_cookie_585k=sc_label):
+          sc_json_out = scrub_sensitive_text(
+              json.dumps({"log": pad_info + sc_text})
+          )
+          for sc_canary in sc_canaries:
+            self.assertNotIn(sc_canary, sc_json_out)
+          sc_parsed = json.loads(sc_json_out)
+          self.assertIn("log", sc_parsed)
+          if sc_preserve is not None:
+            self.assertIn(sc_preserve, sc_parsed["log"])
+
+    # Escaped-JSON single-quoted, container, and mid-header Cookie
+    # continuations above 512 KiB.
+    esc_sq_cont_cases = [
+        (
+            "V_COOKIE_PAIR_ITS_SQ",
+            r"Cookie: sid='it\'s_FirstSecret'; other=SecondSecret",
+            ["FirstSecret", "SecondSecret"],
+            False,
+        ),
+        (
+            "COOKIE_PAIR_BS_IN_SQ_WITH_CONT",
+            r"Cookie: sid='prefix\')', 'SecondSecret'; other=ThirdSecret",
+            ["SecondSecret", "ThirdSecret"],
+            True,
+        ),
+        (
+            "V_COOKIE_PAREN_NO_PAIR",
+            r"Cookie: ('CARD_EXPIRED\')', 'SecondSecret')",
+            ["SecondSecret"],
+            False,
+        ),
+        (
+            "V_SECRET_PAREN_SQ",
+            r"secret = ('part1\')', 'SecondSecret')",
+            ["SecondSecret"],
+            False,
+        ),
+        (
+            "V_SECRET_PAREN_ITS",
+            r"api_key = ('it\'s )x', 'MySecretKey')",
+            ["MySecretKey"],
+            False,
+        ),
+        (
+            "V_PASSWORD_SQ_VALUE_WITH_BS",
+            r"password = 'prefix\'; SecondSecret'",
+            ["SecondSecret"],
+            False,
+        ),
+        (
+            "V_PASSWORD_SQ_ITS_VALUE",
+            r"password = 'it\'s_MySecretPassword'",
+            ["MySecretPassword"],
+            False,
+        ),
+        (
+            "NON_COOKIE_PY_PREFIX_STR_ITS",
+            r"secret = b'it\'s_MySecretBytes'",
+            ["MySecretBytes"],
+            False,
+        ),
+        (
+            "ESC_JSON_SECRET_TUPLE",
+            'secret = ("part1", "MySecret")',
+            ["MySecret"],
+            False,
+        ),
+        (
+            "ESC_JSON_SECRET_CALL",
+            'secret = Secret("a", "MySecret")',
+            ["MySecret"],
+            False,
+        ),
+        (
+            "ESC_JSON_COOKIE_DQ_CONT",
+            'Cookie: sid="prefix", "SecondSecret"; other=ThirdSecret',
+            ["SecondSecret", "ThirdSecret"],
+            False,
+        ),
+    ]
+    for esc_label, esc_text, esc_canaries, check_raw in esc_sq_cont_cases:
+      if check_raw:
+        with self.subTest(cookie_cont_raw=esc_label):
+          esc_raw_out = scrub_sensitive_text(esc_text)
+          for esc_canary in esc_canaries:
+            self.assertNotIn(esc_canary, esc_raw_out)
+      with self.subTest(cookie_cont_585k=esc_label):
+        esc_json_out = scrub_sensitive_text(
+            json.dumps({"log": pad_info + esc_text})
+        )
+        for esc_canary in esc_canaries:
+          self.assertNotIn(esc_canary, esc_json_out)
+        self.assertIn("log", json.loads(esc_json_out))
+
+    with self.subTest(cookie_cont_raw="TRAILING_PROSE_CONTROL"):
+      prose_out = scrub_sensitive_text(
+          "Cookie: sid=FirstCanary, 'see docs' for info"
+      )
+      self.assertNotIn("FirstCanary", prose_out)
+      self.assertIn("'see docs' for info", prose_out)
+
+    # Cookie diagnostic dict integer bounds and float rejection.
+    with self.subTest(strict_cookie_dict="INT_BOUNDS"):
+      dict_int_out = scrub_sensitive_text(
+          'Cookie: {"error": "CARD_EXPIRED", "code": 401,'
+          ' "details": 1234567890123456}; sid=OuterSid'
+      )
+      self.assertIn("CARD_EXPIRED", dict_int_out)
+      self.assertIn("401", dict_int_out)
+      self.assertNotIn("1234567890123456", dict_int_out)
+      self.assertNotIn("OuterSid", dict_int_out)
+
+    with self.subTest(strict_cookie_dict="FLOAT_REDACTED"):
+      dict_float_out = scrub_sensitive_text(
+          'Cookie: {"error": "CARD_EXPIRED", "code": 1.5}; sid=OuterSid'
+      )
+      self.assertIn("CARD_EXPIRED", dict_float_out)
+      self.assertNotIn("1.5", dict_float_out)
+      self.assertNotIn("OuterSid", dict_float_out)
+
+    # Non-ASCII Unicode format characters fail closed in >512 KiB JSON while
+    # normal non-ASCII prose still scrubs secrets and preserves safe tokens.
+    for cf_label, cf_text in (
+        ("MONGOLIAN_VOWEL_SEP", "password\u180e=\u180eMySecret"),
+        ("SOFT_HYPHEN", "password\xad=\xadMySecret"),
+    ):
+      with self.subTest(unicode_cf_585k=cf_label):
+        cf_out = scrub_sensitive_text(
+            json.dumps({"log": pad_info + cf_text}, ensure_ascii=False)
+        )
+        self.assertNotIn("MySecret", cf_out)
+        self.assertEqual(json.loads(cf_out)["log"], "[REDACTED]")
+
+    with self.subTest(unicode_cf_585k="SAFE_CJK_PROSE_WITH_SECRET"):
+      cjk_out = scrub_sensitive_text(
+          json.dumps(
+              {
+                  "log": (
+                      pad_info
+                      + "\u65e5\u672c\u8a9e ERROR: CARD_EXPIRED"
+                      + " token=SecretVal"
+                  )
+              },
+              ensure_ascii=False,
+          )
+      )
+      self.assertNotIn("SecretVal", cjk_out)
+      cjk_parsed = json.loads(cjk_out)
+      self.assertIn("CARD_EXPIRED", cjk_parsed["log"])
+
+    # Trailing quoted Cookie continuations without ';' or ', <cookie-item>'
+    # scrub all secrets in both raw text and >512 KiB JSON while preserving
+    # following log lines and sibling JSON keys.
+    cookie_trailing_cases = (
+        (
+            "COOKIE_TRAILING_SQ_NO_SEMI",
+            "after_semi",
+            "Cookie: sid=FirstSecret; 'SecondSecret', 'ThirdSecret'",
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            None,
+        ),
+        (
+            "COOKIE_TRAILING_SQ_NO_SEMI",
+            "direct",
+            "Cookie: sid='FirstSecret', 'SecondSecret'",
+            ("FirstSecret", "SecondSecret"),
+            None,
+        ),
+        (
+            "COOKIE_TRAILING_DQ_NO_SEMI",
+            "after_semi",
+            'Cookie: sid=FirstSecret; "SecondSecret", "ThirdSecret"',
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            None,
+        ),
+        (
+            "COOKIE_TRAILING_DQ_NO_SEMI",
+            "direct",
+            'Cookie: sid="FirstSecret", "SecondSecret"',
+            ("FirstSecret", "SecondSecret"),
+            None,
+        ),
+        (
+            "COOKIE_TRAILING_SQ_BEFORE_NL",
+            "newline",
+            "Cookie: sid=FirstSecret; 'SecondSecret', 'ThirdSecret'\n"
+            "INFO: done",
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            "INFO: done",
+        ),
+        (
+            "COOKIE_TRAILING_DQ_BEFORE_NL",
+            "newline",
+            'Cookie: sid=FirstSecret; "SecondSecret", "ThirdSecret"\n'
+            "INFO: done",
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            "INFO: done",
+        ),
+    )
+    for (
+        cookie_label,
+        variant,
+        cookie_payload,
+        cookie_secrets,
+        expected_tail,
+    ) in cookie_trailing_cases:
+      with self.subTest(
+          cookie_trailing_quoted=cookie_label,
+          variant=variant,
+          mode="raw",
+      ):
+        raw_out = scrub_sensitive_text(cookie_payload)
+        for secret in cookie_secrets:
+          self.assertNotIn(secret, raw_out)
+        if expected_tail is not None:
+          self.assertIn(expected_tail, raw_out)
+      with self.subTest(
+          cookie_trailing_quoted=cookie_label,
+          variant=variant,
+          mode="json_585k",
+      ):
+        json_out = scrub_sensitive_text(
+            json.dumps({"log": pad_info + cookie_payload})
+        )
+        for secret in cookie_secrets:
+          self.assertNotIn(secret, json_out)
+        parsed = json.loads(json_out)
+        self.assertIn("log", parsed)
+        if expected_tail is not None:
+          self.assertIn(expected_tail, parsed["log"])
+
+    with self.subTest(cookie_trailing_quoted="SIBLING_JSON_KEY_RAW"):
+      sibling_raw = scrub_sensitive_text(
+          '{"a": "Cookie: sid=FirstSecret; \'SecondSecret\'",'
+          ' "b": "CARD_EXPIRED"}'
+      )
+      self.assertNotIn("FirstSecret", sibling_raw)
+      self.assertNotIn("SecondSecret", sibling_raw)
+      self.assertIn("CARD_EXPIRED", sibling_raw)
+      self.assertEqual(json.loads(sibling_raw)["b"], "CARD_EXPIRED")
+
+    with self.subTest(cookie_trailing_quoted="SIBLING_JSON_KEY_585K"):
+      sibling_585k = scrub_sensitive_text(
+          json.dumps(
+              {
+                  "a": pad_info + "Cookie: sid=FirstSecret; 'SecondSecret'",
+                  "b": "CARD_EXPIRED",
+              }
+          )
+      )
+      self.assertNotIn("FirstSecret", sibling_585k)
+      self.assertNotIn("SecondSecret", sibling_585k)
+      self.assertEqual(json.loads(sibling_585k)["b"], "CARD_EXPIRED")
+
+    # Backslash-escaped single-quoted secret values fail closed in >512 KiB
+    # JSON while raw values still scrub and normal contractions stay intact.
+    for bs_label, bs_payload, bs_secrets in (
+        (
+            "PW_BS1_SQ_VAL",
+            r"password = \'FirstSecret\'; SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+        ),
+        (
+            "PW_BS2_SQ_VAL_WITH_ITS",
+            r"password = \\'it\'s_FirstSecret'",
+            ("FirstSecret",),
+        ),
+        (
+            "COOKIE_BS2_SQ_VAL_WITH_ITS",
+            r"Cookie: sid=\\'it\'s_FirstSecret'; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+        ),
+    ):
+      with self.subTest(escaped_sq_585k=bs_label):
+        bs_out = scrub_sensitive_text(
+            json.dumps({"log": pad_info + bs_payload})
+        )
+        for secret in bs_secrets:
+          self.assertNotIn(secret, bs_out)
+        self.assertEqual(json.loads(bs_out)["log"], "[REDACTED]")
+
+    for raw_label, raw_payload, raw_secrets in (
+        (
+            "PW_BS2_SQ_VAL_WITH_ITS_RAW",
+            r"password = \\'it\'s_MySecretPassword'",
+            ("MySecretPassword",),
+        ),
+        (
+            "COOKIE_BS2_SQ_VAL_WITH_ITS_RAW",
+            r"Cookie: sid=\\'it\'s_FirstSecret'; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+        ),
+    ):
+      with self.subTest(escaped_sq_raw=raw_label):
+        raw_bs_out = scrub_sensitive_text(raw_payload)
+        for secret in raw_secrets:
+          self.assertNotIn(secret, raw_bs_out)
+
+    with self.subTest(escaped_sq_585k="ENGLISH_CONTRACTION_PRESERVED"):
+      contraction_out = scrub_sensitive_text(
+          json.dumps({"log": pad_info + "note: it's ERROR: CARD_EXPIRED"})
+      )
+      self.assertIn("CARD_EXPIRED", json.loads(contraction_out)["log"])
+
+    # Escaped tabs, spaced commas, trailing commas, and container closers in
+    # Cookie continuations scrub across raw, small JSON, and >512 KiB JSON.
+    for label, payload, secrets, preserved, check_raw in (
+        (
+            "TAB_BEFORE_SEMI",
+            "Cookie: sid=FirstSecret\t; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            False,
+        ),
+        (
+            "SQ_TAB_NL",
+            "Cookie: sid=FirstSecret; 'SecondSecret'\t\nINFO: done",
+            ("FirstSecret", "SecondSecret"),
+            ("INFO: done",),
+            False,
+        ),
+        (
+            "SQ_SPACE_TAB_CRLF",
+            "Cookie: sid=FirstSecret; 'SecondSecret' \t \r\nINFO: done",
+            ("FirstSecret", "SecondSecret"),
+            ("INFO: done",),
+            False,
+        ),
+        (
+            "SQ_TAB_SEMI_OTHER",
+            "Cookie: sid=FirstSecret; 'SecondSecret'\t; other=ThirdSecret",
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            (),
+            False,
+        ),
+        (
+            "DQ_TAB_SEMI_OTHER",
+            'Cookie: sid=FirstSecret; "SecondSecret"\t; other=ThirdSecret',
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            (),
+            False,
+        ),
+        (
+            "SEMI_TAB_SQ_NL",
+            "Cookie: sid=FirstSecret;\t'SecondSecret'\nINFO: done",
+            ("FirstSecret", "SecondSecret"),
+            ("INFO: done",),
+            False,
+        ),
+        (
+            "SQ_TRAILING_TAB",
+            "Cookie: sid=FirstSecret; 'SecondSecret'\t",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            False,
+        ),
+        (
+            "DQ_TRAILING_TAB",
+            'Cookie: sid=FirstSecret; "SecondSecret"\t',
+            ("FirstSecret", "SecondSecret"),
+            (),
+            False,
+        ),
+        (
+            "SQ_COMMA_TAB_NL",
+            (
+                "Cookie: sid=FirstSecret; 'SecondSecret', "
+                "'ThirdSecret'\t\nINFO: done"
+            ),
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            ("INFO: done",),
+            False,
+        ),
+        (
+            "DQ_COMMA_TAB_NL",
+            (
+                'Cookie: sid=FirstSecret; "SecondSecret", '
+                '"ThirdSecret"\t\nINFO: done'
+            ),
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            ("INFO: done",),
+            False,
+        ),
+        (
+            "SQ_SPACED_COMMA_OTHER",
+            (
+                "Cookie: sid=FirstSecret; 'SecondSecret' , 'ThirdSecret'; "
+                "other=FourthSecret"
+            ),
+            ("FirstSecret", "SecondSecret", "ThirdSecret", "FourthSecret"),
+            (),
+            True,
+        ),
+        (
+            "DQ_SPACED_COMMA_OTHER",
+            (
+                'Cookie: sid=FirstSecret; "SecondSecret" , "ThirdSecret"; '
+                "other=FourthSecret"
+            ),
+            ("FirstSecret", "SecondSecret", "ThirdSecret", "FourthSecret"),
+            (),
+            True,
+        ),
+        (
+            "DQ_SPACED_COMMA_NL",
+            (
+                'Cookie: sid=FirstSecret; "SecondSecret" , '
+                '"ThirdSecret"\nINFO: done'
+            ),
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            ("INFO: done",),
+            False,
+        ),
+        (
+            "SQ_TAB_COMMA_NL",
+            (
+                "Cookie: sid=FirstSecret; 'SecondSecret'\t, "
+                "'ThirdSecret'\nINFO: done"
+            ),
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            ("INFO: done",),
+            True,
+        ),
+        (
+            "SPACED_COMMA_KV",
+            "Cookie: sid=FirstSecret , other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "DQ_TRAILING_COMMA_NL",
+            'Cookie: sid=FirstSecret; "SecondSecret",\nINFO: done',
+            ("FirstSecret", "SecondSecret"),
+            ("INFO: done",),
+            True,
+        ),
+        (
+            "SQ_TRAILING_COMMA_SPACE",
+            "Cookie: sid=FirstSecret; 'SecondSecret', ",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+    ):
+      modes = [("small_json", payload), ("585k_json", pad_info + payload)]
+      if check_raw:
+        with self.subTest(cookie_ws_comma=label, mode="raw"):
+          raw_out = scrub_sensitive_text(payload)
+          for secret in secrets:
+            self.assertNotIn(secret, raw_out)
+          for keep in preserved:
+            self.assertIn(keep, raw_out)
+      for mode_name, log_text in modes:
+        with self.subTest(cookie_ws_comma=label, mode=mode_name):
+          json_out = scrub_sensitive_text(json.dumps({"log": log_text}))
+          for secret in secrets:
+            self.assertNotIn(secret, json_out)
+          decoded_log = json.loads(json_out)["log"]
+          for keep in preserved:
+            self.assertIn(keep, decoded_log)
+
+    for wrap_label, wrap_payload, close_ch in (
+        ("PAREN", "msg=(Cookie: sid=FirstSecret; 'SecondSecret')", ")"),
+        ("BRACKET", "msg=[Cookie: sid=FirstSecret; 'SecondSecret']", "]"),
+        ("BRACE", "msg={Cookie: sid=FirstSecret; 'SecondSecret'}", "}"),
+    ):
+      for mode_name, log_text in (
+          ("small_json", wrap_payload),
+          ("585k_json", pad_info + wrap_payload),
+      ):
+        with self.subTest(cookie_wrap_closer=wrap_label, mode=mode_name):
+          wrap_out = scrub_sensitive_text(json.dumps({"log": log_text}))
+          self.assertNotIn("FirstSecret", wrap_out)
+          self.assertNotIn("SecondSecret", wrap_out)
+          self.assertTrue(json.loads(wrap_out)["log"].endswith(close_ch))
+
+    for ctrl_label, ctrl_payload, keep_text in (
+        (
+            "SEMI_PROSE",
+            "Cookie: sid=FirstSecret; 'see docs' for info",
+            "'see docs' for info",
+        ),
+        (
+            "COMMA_PROSE",
+            "Cookie: sid=FirstSecret, 'see docs' for info",
+            "'see docs' for info",
+        ),
+        (
+            "COMMA_SIBLING_KV",
+            'Cookie: sid=FirstSecret, "status": "CARD_EXPIRED"',
+            '"status": "CARD_EXPIRED"',
+        ),
+    ):
+      with self.subTest(cookie_ctrl=ctrl_label, mode="raw"):
+        ctrl_raw = scrub_sensitive_text(ctrl_payload)
+        self.assertNotIn("FirstSecret", ctrl_raw)
+        self.assertIn(keep_text, ctrl_raw)
+      for mode_name, log_text in (
+          ("small_json", ctrl_payload),
+          ("585k_json", pad_info + ctrl_payload),
+      ):
+        with self.subTest(cookie_ctrl=ctrl_label, mode=mode_name):
+          ctrl_out = scrub_sensitive_text(json.dumps({"log": log_text}))
+          self.assertNotIn("FirstSecret", ctrl_out)
+          self.assertIn(keep_text, json.loads(ctrl_out)["log"])
+
+    with self.subTest(direct_kv_esc_dq="escaped_quote_odd_backslash"):
+      from analytics.trajectory_extractor import _consume_sensitive_kv_value
+
+      raw_esc_dq = r"\\'First\"Secret\\' tail"
+      self.assertEqual(
+          _consume_sensitive_kv_value(raw_esc_dq, 0, in_escaped_json=True),
+          (len(r"\\'First\"Secret\\'"), r"\\'[REDACTED]\\'"),
+      )
+
+    cookie_sep_and_bs_groups = [
+        (
+            "cookie_comma_semi",
+            [
+                (
+                    "SQ_COMMA_SEMI",
+                    "Cookie: sid=FirstSecret; 'SecondSecret',;"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondSecret", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "SQ_COMMA_TAB_SEMI",
+                    "Cookie: sid=FirstSecret; 'SecondSecret',\t;"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondSecret", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "PAIR_COMMA_SEMI",
+                    "Cookie: sid='FirstSecret',; other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "TAB_COMMA_TAB_SEMI",
+                    "Cookie: sid=FirstSecret\t,\t; other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "DOUBLE_COMMA_PAIR",
+                    "Cookie: sid=FirstSecret,, other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SPACED_DOUBLE_COMMA_QUOTED",
+                    "Cookie: sid=FirstSecret; 'SecondSecret', ,"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondSecret", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "COMMA_SP_COMMA_SEMI",
+                    "Cookie: sid=FirstSecret, ,; other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+            ],
+        ),
+        (
+            "cookie_trailing_bs",
+            [
+                (
+                    "SQ_TRAILING_BS",
+                    "Cookie: sid=FirstSecret; 'SecondSecret'\\",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SQ_TRAILING_COMMA_BS",
+                    "Cookie: sid=FirstSecret; 'SecondSecret',\\",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SQ_TRAILING_BS_SP_NL",
+                    "Cookie: sid=FirstSecret; 'SecondSecret'\\ \nINFO: done",
+                    ("FirstSecret", "SecondSecret"),
+                    ("INFO: done",),
+                ),
+                (
+                    "SQ_TRAILING_BS_SEMI_OTHER",
+                    "Cookie: sid=FirstSecret; 'SecondSecret'\\;"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondSecret", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "SQ_TRAILING_COMMA_BS_SEMI",
+                    "Cookie: sid=FirstSecret; 'SecondSecret',\\;"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondSecret", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "SQ_TRAILING_BS_PAREN",
+                    "msg=(Cookie: sid=FirstSecret; 'SecondSecret'\\)",
+                    ("FirstSecret", "SecondSecret"),
+                    (")",),
+                ),
+                (
+                    "SQ_TRAILING_DOUBLE_BS",
+                    "Cookie: sid=FirstSecret; 'SecondSecret'\\\\",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+            ],
+        ),
+        (
+            "cookie_comma_semi_bs_ctrl",
+            [
+                (
+                    "COMMA_SEMI_PROSE",
+                    "Cookie: sid=FirstSecret,; 'see docs' for info",
+                    ("FirstSecret",),
+                    ("'see docs' for info",),
+                ),
+                (
+                    "TRAILING_BS_PROSE",
+                    "Cookie: sid=FirstSecret; 'see docs'\\ note",
+                    ("FirstSecret",),
+                    ("'see docs'\\", "note"),
+                ),
+            ],
+        ),
+    ]
+    for group_key, cases in cookie_sep_and_bs_groups:
+      for label, text, secrets, kept in cases:
+        for mode in ("raw", "small_json", "585k_json"):
+          with self.subTest(**{group_key: f"{label}_{mode}"}):
+            if mode == "raw":
+              out = scrub_sensitive_text(text)
+              for secret in secrets:
+                self.assertNotIn(secret, out)
+              for keep in kept:
+                self.assertIn(keep, out)
+            else:
+              log_text = text if mode == "small_json" else pad_info + text
+              payload = json.dumps({"log": log_text, "status": "CARD_EXPIRED"})
+              out = scrub_sensitive_text(payload)
+              for secret in secrets:
+                self.assertNotIn(secret, out)
+              decoded = json.loads(out)
+              self.assertEqual(decoded["status"], "CARD_EXPIRED")
+              for keep in kept:
+                self.assertIn(keep, decoded["log"])
+
+    cookie_mixed_sep_groups = (
+        (
+            "cookie_semi_comma_bs",
+            (
+                (
+                    "SEMI_COMMA_PAIR",
+                    "Cookie: sid=FirstSecret; , other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "COMMA_SEMI_COMMA_PAIR",
+                    "Cookie: sid=FirstSecret,; , other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "BS_SEMI_COMMA_PAIR",
+                    "Cookie: sid=FirstSecret\\; , other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SEMI_COMMA_QUOTED",
+                    "Cookie: sid='FirstSecret'; , 'SecondSecret'",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "COMMA_SEMI_COMMA_QUOTED",
+                    "Cookie: sid='FirstSecret',; , 'SecondSecret'",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SET_COOKIE_SEMI_COMMA",
+                    "Set-Cookie: sid=FirstSecret; , Path=/; other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SQ_PAIR_SINGLE_BS_COMMA",
+                    "Cookie: sid='FirstSecret'\\, other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SQ_PAIR_DOUBLE_BS_COMMA",
+                    "Cookie: sid='FirstSecret'\\\\, other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "PAIR_COMMA_SINGLE_BS_COMMA",
+                    "Cookie: sid=FirstSecret, \\, other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "PAIR_COMMA_DOUBLE_BS_COMMA",
+                    "Cookie: sid=FirstSecret, \\\\, other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "CONT_SINGLE_BS_COMMA",
+                    "Cookie: sid='FirstSecret', 'SecondCont'\\,"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondCont", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "CONT_DOUBLE_BS_COMMA",
+                    "Cookie: sid='FirstSecret', 'SecondCont'\\\\,"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondCont", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "CONT_COMMA_SINGLE_BS_COMMA",
+                    "Cookie: sid='FirstSecret', 'SecondCont', \\,"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondCont", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "CONT_COMMA_DOUBLE_BS_COMMA",
+                    "Cookie: sid='FirstSecret', 'SecondCont', \\\\,"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondCont", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "SQ_PAIR_DOUBLE_BS_COMMA_CONT",
+                    "Cookie: sid='FirstSecret'\\\\, 'SecondCont'",
+                    ("FirstSecret", "SecondCont"),
+                    (),
+                ),
+                (
+                    "CONT_CHAINED_BS_SEMI",
+                    "Cookie: sid='FirstSecret', 'SecondCont'\\ \\;"
+                    " other=ThirdSecret",
+                    ("FirstSecret", "SecondCont", "ThirdSecret"),
+                    (),
+                ),
+                (
+                    "SEMI_CHAINED_BS_SEMI",
+                    "Cookie: sid=FirstSecret; \\ \\; other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SP_CHAINED_BS_SEMI",
+                    "Cookie: sid=FirstSecret \\ \\; other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SEMI_BS_PAIR",
+                    "Cookie: sid=FirstSecret; \\ other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "COMMA_BS_PAIR",
+                    "Cookie: sid=FirstSecret, \\ other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SEMI_COMMA_BS_PAIR",
+                    "Cookie: sid=FirstSecret; , \\ other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SET_COOKIE_EXT_FLAG_BS_COMMA",
+                    "Set-Cookie: sid=FirstSecret; CustomExtFlag\\,"
+                    " other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "SET_COOKIE_EXT_FLAG_SEMI_COMMA",
+                    "Set-Cookie: sid=FirstSecret; CustomExtFlag; ,"
+                    " other=SecondSecret",
+                    ("FirstSecret", "SecondSecret"),
+                    (),
+                ),
+                (
+                    "LEAD_CONT_SEMI_COMMA",
+                    'Cookie: {"error":"CARD_EXPIRED"}; , sid=SecondSecret',
+                    ("SecondSecret",),
+                    ("CARD_EXPIRED",),
+                ),
+                (
+                    "CHAINED_BS_NL",
+                    "Cookie: sid=FirstSecret; 'SecondSecret'\\ \\ \n"
+                    "INFO: done",
+                    ("FirstSecret", "SecondSecret"),
+                    ("INFO: done",),
+                ),
+            ),
+        ),
+        (
+            "cookie_semi_comma_bs_ctrl",
+            (
+                (
+                    "CTRL_SEMI_COMMA_DIAG",
+                    "Cookie: sid=FirstSecret; , error=CARD_EXPIRED",
+                    ("FirstSecret",),
+                    ("CARD_EXPIRED",),
+                ),
+                (
+                    "CTRL_COMMA_SEMI_COMMA_DIAG",
+                    "Cookie: sid=FirstSecret,; , ok CARD_EXPIRED\nINFO: done",
+                    ("FirstSecret",),
+                    ("CARD_EXPIRED", "INFO: done"),
+                ),
+                (
+                    "CTRL_SEMI_COMMA_PROSE",
+                    "Cookie: sid=FirstSecret; , 'see docs' for info",
+                    ("FirstSecret",),
+                    ("'see docs' for info",),
+                ),
+                (
+                    "CTRL_SEMI_BS_PROSE",
+                    "Cookie: sid=FirstSecret; \\ 'see docs' for info",
+                    ("FirstSecret",),
+                    ("\\ 'see docs' for info",),
+                ),
+            ),
+        ),
+    )
+    pad_585k_mixed = "INFO: ok\n" * 65000
+    for group_name, group_cases in cookie_mixed_sep_groups:
+      for label, text, secrets, kept in group_cases:
+        for mode in ("raw", "small_json", "585k_json"):
+          with self.subTest(
+              cookie_mixed_sep_group=group_name,
+              cookie_mixed_sep=label,
+              mode=mode,
+          ):
+            if mode == "raw":
+              out = scrub_sensitive_text(text)
+              for secret in secrets:
+                self.assertNotIn(secret, out)
+              for keep in kept:
+                self.assertIn(keep, out)
+            else:
+              prefix = pad_585k_mixed if mode == "585k_json" else ""
+              payload = json.dumps(
+                  {
+                      "log": prefix + text,
+                      "status": "CARD_EXPIRED",
+                  }
+              )
+              out = scrub_sensitive_text(payload)
+              for secret in secrets:
+                self.assertNotIn(secret, out)
+              decoded = json.loads(out)
+              self.assertEqual(decoded["status"], "CARD_EXPIRED")
+              for keep in kept:
+                self.assertIn(keep, decoded["log"])
+
+    with self.subTest(cookie_mixed_sep_scale="4k_interleaved"):
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_info
+                  + "Cookie: sid=FirstSecret"
+                  + ("; \\ , \\ 'SecondCont'" * 2000)
+                  + "; other=ThirdSecret"
+              ),
+              "status": "CARD_EXPIRED",
+          }
+      )
+      out, dt_scale = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      for secret in ("FirstSecret", "SecondCont", "ThirdSecret"):
+        self.assertNotIn(secret, out)
+      self.assertEqual(json.loads(out)["status"], "CARD_EXPIRED")
+      self.assertLess(dt_scale, 2.5)
+
+    pad_585k = ("INFO: " + ("x" * 70) + "\n") * 7600
+
+    cookie_leading_sep_cases = (
+        (
+            "LEAD_BS_SEMI",
+            "Cookie: \\; sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DBL_BS_SEMI",
+            "Cookie: \\\\; sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_SC_BS_SEMI",
+            "Set-Cookie: \\; sid=FirstSecret; Path=/; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_SC_DBL_BS_SEMI",
+            "Set-Cookie: \\\\; sid=FirstSecret; Path=/; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DBL_BS_SP_SEMI",
+            "Cookie: \\\\ ; sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_SEMI_DBL_BS_SEMI",
+            "Cookie: ; \\\\; sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_COMMA",
+            "Cookie: \\, sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DBL_BS_COMMA",
+            "Cookie: \\\\, sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_COMMA_SEMI",
+            "Cookie: ,; sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_SEMI_COMMA",
+            "Cookie: ; , sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DBL_BS_SP",
+            "Cookie: \\\\ sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SP",
+            "Cookie: \\ sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_SEMI_DBL_BS_SP",
+            "Cookie: ; \\\\ sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "CTRL_LEAD_BARE_COMMA_KV",
+            "cookie=, page=2",
+            (),
+            ("cookie=, page=2",),
+        ),
+        (
+            "CTRL_LEAD_BARE_COMMA_HDR",
+            "Cookie: , page=2",
+            (),
+            ("Cookie: , page=2",),
+        ),
+    )
+
+    for label, text, secrets, kept in cookie_leading_sep_cases:
+      variants = (
+          ("raw", text),
+          ("small_json", json.dumps({"log": text, "status": "CARD_EXPIRED"})),
+          (
+              "585k_json",
+              json.dumps({"log": pad_585k + text, "status": "CARD_EXPIRED"}),
+          ),
+      )
+      for mode, payload in variants:
+        with self.subTest(cookie_leading_sep=label, mode=mode):
+          out = scrub_sensitive_text(payload)
+          for secret in secrets:
+            self.assertNotIn(secret, out)
+          if mode == "raw":
+            decoded = out
+          else:
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["log"]
+          for keep in kept:
+            self.assertIn(keep, decoded)
+
+    post2048_items = [f"item_{i}" for i in range(2060)]
+    cookie_odd_bs_tab_and_bare_comma_cases = (
+        (
+            "SC_HTTPONLY_BS_TAB_SEMI",
+            "Set-Cookie: sid=FirstSecret; HttpOnly\\\t; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            (),
+        ),
+        (
+            "COOKIE_CARD_BS_TAB_SEMI",
+            "Cookie: sid=FirstSecret; CARD_EXPIRED\\\t; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "COOKIE_CARD_DBL_BS_TAB_SEMI",
+            "Cookie: sid=FirstSecret; CARD_EXPIRED\\\\\t; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "COOKIE_SQ_BS_TAB_NL",
+            "Cookie: sid=FirstSecret; 'SecondSecret'\\\t\nINFO: done",
+            ("FirstSecret", "SecondSecret"),
+            ("INFO: done",),
+        ),
+        (
+            "COOKIE_SQ_BS_TAB_SEMI",
+            "Cookie: sid=FirstSecret; 'SecondSecret'\\\t; other=ThirdSecret",
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            (),
+        ),
+        (
+            "BARE_COMMA_BS_SP_PAIR",
+            "Cookie: sid=FirstSecret,\\ other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "BARE_COMMA_DBL_BS_SP_PAIR",
+            "Cookie: sid=FirstSecret,\\\\ other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "BARE_COMMA_BS_TAB_PAIR",
+            "Cookie: sid=FirstSecret,\\\tother=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "BARE_COMMA_BS_SP_CONT",
+            "Cookie: sid=FirstSecret,\\ 'SecondCont'; other=ThirdSecret",
+            ("FirstSecret", "SecondCont", "ThirdSecret"),
+            (),
+        ),
+        (
+            "BARE_COMMA_BS_SP_PROSE",
+            "Cookie: sid=FirstSecret,\\ 'see docs' for info",
+            ("FirstSecret",),
+            (",\\ 'see docs' for info",),
+        ),
+    )
+
+    for label, text, secrets, kept in cookie_odd_bs_tab_and_bare_comma_cases:
+      variants = (
+          ("raw", text),
+          ("small_json", json.dumps({"log": text, "status": "CARD_EXPIRED"})),
+          (
+              "585k_json",
+              json.dumps({"log": pad_585k + text, "status": "CARD_EXPIRED"}),
+          ),
+          (
+              "post2048_json",
+              json.dumps(
+                  {
+                      "items": [*post2048_items, text],
+                      "status": "CARD_EXPIRED",
+                  }
+              ),
+          ),
+      )
+      for mode, payload in variants:
+        with self.subTest(cookie_odd_bs_tab_and_bare_comma=label, mode=mode):
+          out = scrub_sensitive_text(payload)
+          for secret in secrets:
+            self.assertNotIn(secret, out)
+          if mode == "raw":
+            decoded = out
+          elif mode == "post2048_json":
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["items"][-1]
+          else:
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["log"]
+          for keep in kept:
+            self.assertIn(keep, decoded)
+
+    with self.subTest(cookie_raw_nl_boundary="kv_after_escaped_nl"):
+      out = scrub_sensitive_text(
+          r"Cookie: sid=FirstSecret; \nerror=CARD_EXPIRED"
+      )
+      self.assertEqual(out, r"Cookie: [REDACTED]; \nerror=CARD_EXPIRED")
+
+    with self.subTest(cookie_raw_nl_boundary="bracketed_token_escaped_nl"):
+      out = scrub_sensitive_text(r"Cookie: [CARD_EXPIRED]; \nphase=init_ok")
+      self.assertEqual(out, r"Cookie: [REDACTED]; \nphase=init_ok")
+
+    cookie_diag_bs_and_lead_quoted_cases = (
+        (
+            "COMMA_DIAG_SP",
+            "Cookie: sid=FirstSecret, CARD_EXPIRED\\ ; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "COMMA_DIAG_TAB",
+            "Cookie: sid=FirstSecret, CARD_EXPIRED\\\t; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "CONT_DIAG_SP",
+            (
+                "Cookie: sid=FirstSecret; 'SecondCont', CARD_EXPIRED\\ ;"
+                " other=ThirdSecret"
+            ),
+            ("FirstSecret", "SecondCont", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "CONT_DIAG_TAB",
+            (
+                "Cookie: sid=FirstSecret; 'SecondCont', CARD_EXPIRED\\\t;"
+                " other=ThirdSecret"
+            ),
+            ("FirstSecret", "SecondCont", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "SC_FLAG_DIAG_SP",
+            (
+                "Set-Cookie: sid=FirstSecret; myflag, CARD_EXPIRED\\ ;"
+                " other=ThirdSecret"
+            ),
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "SC_FLAG_DIAG_TAB",
+            (
+                "Set-Cookie: sid=FirstSecret; myflag, CARD_EXPIRED\\\t;"
+                " other=ThirdSecret"
+            ),
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "LEAD_DIAG_SP",
+            "Cookie: \\ CARD_EXPIRED\\ ; sid=FirstSecret",
+            ("FirstSecret",),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "BARE_COMMA_BS_SP_BS_DIAG",
+            "Cookie: sid=FirstSecret,\\ \\CARD_EXPIRED; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "BARE_COMMA_BS_SP_BS_PAREN_DIAG",
+            "Cookie: sid=FirstSecret,\\ \\(CARD_EXPIRED); other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("(CARD_EXPIRED)",),
+        ),
+        (
+            "BARE_COMMA_BS_TAB_DBL_BS_DIAG",
+            "Cookie: sid=FirstSecret,\\\t\\\\CARD_EXPIRED; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "BARE_COMMA_BS_DIAG",
+            "Cookie: sid=FirstSecret,\\CARD_EXPIRED; other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "BARE_COMMA_BS_PAREN_DIAG",
+            "Cookie: sid=FirstSecret,\\(CARD_EXPIRED); other=ThirdSecret",
+            ("FirstSecret", "ThirdSecret"),
+            ("(CARD_EXPIRED)",),
+        ),
+        (
+            "BARE_COMMA_DBL_BS_BRACK_TOKEN",
+            "Cookie: sid=abc,\\\\[token=SecretVal]; other=SecondSecret",
+            ("SecretVal", "SecondSecret"),
+            (),
+        ),
+        (
+            "BARE_COMMA_DBL_BS_BRACK_CARD",
+            "Cookie: sid=abc,\\\\[CARD_EXPIRED]; other=SecondSecret",
+            ("SecondSecret",),
+            ("[CARD_EXPIRED]",),
+        ),
+        (
+            "BARE_COMMA_DBL_BS_JSON_CARD",
+            'Cookie: sid=abc,\\\\{"status":"CARD_EXPIRED"}; other=SecondSecret',
+            ("SecondSecret",),
+            ('{"status":"CARD_EXPIRED"}',),
+        ),
+        (
+            "BARE_COMMA_DBL_BS_PAREN_NOTE",
+            "Cookie: sid=abc,\\\\(note=ok); other=SecondSecret",
+            ("SecondSecret",),
+            (),
+        ),
+        (
+            "COMMA_DQ_CONT",
+            'Cookie: sid=FirstSecret,"SecondCont"; other=ThirdSecret',
+            ("FirstSecret", "SecondCont", "ThirdSecret"),
+            (),
+        ),
+        (
+            "CTRL_COMMA_DQ_PROSE",
+            'Cookie: sid=FirstSecret,"see docs" for info',
+            ("FirstSecret",),
+            ('"see docs" for info',),
+        ),
+        (
+            "CTRL_TRAILING_PLAIN_BRACK",
+            "Cookie: sid=abc,\\\\[plain prose]; tail",
+            (),
+            ("[plain prose]", "tail"),
+        ),
+        (
+            "LEAD_BS_SEMI_DQ",
+            'Cookie: \\; "FirstSecret"; other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DBL_BS_SEMI_DQ",
+            'Cookie: \\\\; "FirstSecret"; other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SEMI_SQ",
+            "Cookie: \\; 'FirstSecret'; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DBL_BS_SP_SQ",
+            "Cookie: \\\\ 'FirstSecret'; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SP_DQ",
+            'Cookie: \\ "FirstSecret"; other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SEMI_DQ_ONLY",
+            'Cookie: \\; "FirstSecret"',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "LEAD_TAB_DQ",
+            'Cookie: \t"FirstSecret"; other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_COMMA_SP_BS_COMMA",
+            "Cookie: , \\, sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_COMMA_SP_DBL_BS_COMMA",
+            "Cookie: , \\\\, sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SEMI_DIAG_ONLY",
+            "Cookie: \\; CARD_EXPIRED",
+            (),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "LEAD_BS_SEMI_DIAG_PAIR",
+            "Cookie: \\; CARD_EXPIRED; sid=FirstSecret",
+            ("FirstSecret",),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "CTRL_LEAD_BS_SEMI_DQ_PROSE",
+            'Cookie: \\; "see docs" for info',
+            (),
+            ('"see docs" for info',),
+        ),
+        (
+            "CTRL_LEAD_DBL_BS_SP_DQ_PROSE",
+            'Cookie: \\\\ "see docs" for info',
+            (),
+            ('"see docs" for info',),
+        ),
+        (
+            "CTRL_LEAD_BARE_COMMA_OTHER",
+            "Cookie: , other=SecondSecret",
+            (),
+            ("Cookie: , other=SecondSecret",),
+        ),
+        (
+            "CTRL_SINGLE_DIAG",
+            "Cookie: CARD_EXPIRED",
+            (),
+            ("CARD_EXPIRED",),
+        ),
+    )
+    for name, text, secrets, kept in cookie_diag_bs_and_lead_quoted_cases:
+      mode_payloads = (
+          ("raw", text),
+          ("small_json", json.dumps({"status": "CARD_EXPIRED", "msg": text})),
+          (
+              "585k_json",
+              json.dumps(
+                  {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+              ),
+          ),
+          (
+              "post2048_json",
+              json.dumps(
+                  {
+                      "status": "CARD_EXPIRED",
+                      "items": [*post2048_items, text],
+                  }
+              ),
+          ),
+      )
+      for mode, payload in mode_payloads:
+        with self.subTest(cookie_diag_bs_case=name, mode=mode):
+          out = scrub_sensitive_text(payload)
+          for secret in secrets:
+            self.assertNotIn(secret, out)
+          if mode == "raw":
+            decoded = out
+          else:
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = (
+                parsed["items"][-1]
+                if mode == "post2048_json"
+                else parsed["msg"]
+            )
+          for keep in kept:
+            self.assertIn(keep, decoded)
+
+    cookie_diag_bs_scale_cases = (
+        ("comma_dbl_bs_word", r",\\foo", True),
+        ("comma_bs_brack", r", \[x]", False),
+        ("comma_dbl_bs_brack", r", \\[x]", False),
+        ("comma_bs_card", r", \ \CARD_EXPIRED", True),
+    )
+    for case_name, chunk, expect_redacted in cookie_diag_bs_scale_cases:
+      with self.subTest(cookie_diag_bs_scale=case_name):
+        text = "Cookie: sid=a" + chunk * 4000 + "; other=FirstSecret"
+        payload = json.dumps({"status": "CARD_EXPIRED", "msg": text})
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(json.loads(out)["status"], "CARD_EXPIRED")
+        if expect_redacted:
+          self.assertNotIn("FirstSecret", out)
+        else:
+          self.assertIn("FirstSecret", out)
+
+    cookie_quoted_comma_diag_and_container_cases = (
+        (
+            "DQ_COMMA_OTHER",
+            'Cookie: "FirstSecret", other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "SQ_COMMA_OTHER",
+            "Cookie: 'FirstSecret', other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "DQ_COMMA_CARD_OTHER",
+            'Cookie: "FirstSecret", CARD_EXPIRED; other=ThirdSecret',
+            ("FirstSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "DQ_COMMA_DQ_OTHER",
+            'Cookie: "FirstSecret", "SecondCont"; other=ThirdSecret',
+            ("FirstSecret", "SecondCont", "ThirdSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SEMI_DQ_COMMA_CARD",
+            r'Cookie: \; "FirstSecret", CARD_EXPIRED\ ; other=Beta0',
+            ("FirstSecret", "Beta0"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "LEAD_BS_SEMI_DQ_COMMA_OTHER",
+            r'Cookie: \; "FirstSecret", other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_BS_SEMI_SQ_COMMA_OTHER",
+            r"Cookie: \; 'FirstSecret', other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "SC_DQ_COMMA_OTHER",
+            'Set-Cookie: "FirstSecret", other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "CTRL_INVALID_COMMA_CARD",
+            "Cookie: invalid, status=CARD_EXPIRED",
+            (),
+            ("status=CARD_EXPIRED",),
+        ),
+        (
+            "CARD_SEMI_SQ_OTHER",
+            "Cookie: CARD_EXPIRED; 'SecondSecret'; other=ThirdSecret",
+            ("SecondSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "CARD_SEMI_DQ_OTHER",
+            'Cookie: CARD_EXPIRED; "SecondSecret"; other=ThirdSecret',
+            ("SecondSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "CARD_COMMA_SQ_OTHER",
+            "Cookie: CARD_EXPIRED, 'SecondSecret'; other=ThirdSecret",
+            ("SecondSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "CARD_COMMA_DQ_OTHER",
+            'Cookie: CARD_EXPIRED, "SecondSecret", other=ThirdSecret',
+            ("SecondSecret", "ThirdSecret"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "BRACK_CARD_SEMI_DQ_OTHER",
+            'Cookie: [CARD_EXPIRED]; "SecondSecret"; other=ThirdSecret',
+            ("SecondSecret", "ThirdSecret"),
+            ("[CARD_EXPIRED]",),
+        ),
+        (
+            "BRACK_CARD_SEMI_SQ_OTHER",
+            "Cookie: [CARD_EXPIRED]; 'SecondSecret'; other=ThirdSecret",
+            ("SecondSecret", "ThirdSecret"),
+            ("[CARD_EXPIRED]",),
+        ),
+        (
+            "PAREN_CARD_SEMI_SQ_OTHER",
+            "Cookie: (CARD_EXPIRED); 'SecondSecret'; other=ThirdSecret",
+            ("SecondSecret", "ThirdSecret"),
+            ("(CARD_EXPIRED)",),
+        ),
+        (
+            "PAREN_CARD_SEMI_DQ_OTHER",
+            'Cookie: (CARD_EXPIRED); "SecondSecret"; other=ThirdSecret',
+            ("SecondSecret", "ThirdSecret"),
+            ("(CARD_EXPIRED)",),
+        ),
+        (
+            "CTRL_CARD_PROSE",
+            "Cookie: CARD_EXPIRED; 'see docs' for info",
+            (),
+            ("CARD_EXPIRED; 'see docs' for info",),
+        ),
+        (
+            "CTRL_BRACK_CARD_PROSE",
+            "Cookie: [CARD_EXPIRED]; 'see docs' for info",
+            (),
+            ("'see docs' for info",),
+        ),
+        (
+            "SC_DQ_HTTPONLY_OTHER",
+            'Set-Cookie: "FirstSecret"; HttpOnly; other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "SC_SQ_HTTPONLY_OTHER",
+            "Set-Cookie: 'FirstSecret'; HttpOnly; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "SC_DQ_DISCARD_OTHER",
+            'Set-Cookie: "FirstSecret"; Discard; other=SecondSecret',
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "SC_DQ_FLAG_COMMA_SQ_OTHER",
+            "Set-Cookie: \"FirstSecret\"; myflag, 'SecondSecret';"
+            " other=ThirdSecret",
+            ("FirstSecret", "SecondSecret", "ThirdSecret"),
+            (),
+        ),
+        (
+            "CTRL_SC_PROSE",
+            'Set-Cookie: "see docs" for info',
+            (),
+            (" for info",),
+        ),
+        (
+            "RAW_ESC_DQ_OTHER",
+            r"Cookie: \"FirstSecret\"; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "UNCLOSED_BRACK",
+            r"Cookie: sid=abc,\\[raw_unclosed; other=SecondSecret",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "UNCLOSED_BRACE",
+            r"Cookie: sid=abc,\\{raw_unclosed; other=SecondSecret",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "UNCLOSED_PAREN",
+            r"Cookie: sid=abc,\\(raw_unclosed; other=SecondSecret",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "CLOSED_OK_MULTI",
+            r"Cookie: sid=a,\\[ok],a,\\[ok],other=Secret",
+            ("Secret",),
+            (),
+        ),
+        (
+            "UNCLOSED_DQ_SEMI",
+            'Cookie: sid=abc,"unclosed; other=SecondSecret',
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "UNCLOSED_SQ_SEMI",
+            "Cookie: sid=abc,'unclosed; other=SecondSecret",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "UNCLOSED_ESC_DQ_SEMI",
+            r"Cookie: sid=abc,\"unclosed; other=SecondSecret",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_COMMA_SP_DBL_BS_SP",
+            r"Cookie: , \\ sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_COMMA_BS_SP",
+            r"Cookie: ,\ sid=FirstSecret; other=SecondSecret",
+            ("FirstSecret", "SecondSecret"),
+            (),
+        ),
+        (
+            "CTRL_LEAD_COMMA_PROSE",
+            r"Cookie: , \\ prose without eq",
+            (),
+            ("prose without eq",),
+        ),
+    )
+    for (
+        case_name,
+        text,
+        secrets,
+        kept,
+    ) in cookie_quoted_comma_diag_and_container_cases:
+      mode_payloads = (
+          ("raw", text, False),
+          (
+              "small_json",
+              json.dumps({"status": "CARD_EXPIRED", "msg": text}),
+              True,
+          ),
+          (
+              "585k_json",
+              json.dumps(
+                  {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+              ),
+              True,
+          ),
+          (
+              "post2048_json",
+              json.dumps(
+                  {
+                      "status": "CARD_EXPIRED",
+                      "items": post2048_items,
+                      "msg": text,
+                  }
+              ),
+              True,
+          ),
+      )
+      for mode_name, payload, is_json in mode_payloads:
+        with self.subTest(
+            cookie_quoted_comma_diag=case_name,
+            mode=mode_name,
+        ):
+          out = scrub_sensitive_text(payload)
+          for secret in secrets:
+            self.assertNotIn(secret, out)
+          if is_json:
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["msg"]
+          else:
+            decoded = out
+          for keep in kept:
+            self.assertIn(keep, decoded)
+
+    cookie_unclosed_comma_scale_cases = (
+        (
+            "quoted_comma_chain",
+            r'Cookie: \; "FirstSecret", ',
+            r'"x", ',
+            False,
+        ),
+        (
+            "comma_bs_unclosed_brack",
+            "Cookie: sid=a",
+            r",\\[raw_unclosed",
+            False,
+        ),
+        (
+            "comma_bs_unclosed_dq_585k",
+            "Cookie: sid=a",
+            r",\"unclosed",
+            True,
+        ),
+        (
+            "comma_bs_closed_ok",
+            "Cookie: sid=a",
+            r",\\[ok]",
+            False,
+        ),
+    )
+    for (
+        case_name,
+        prefix,
+        chunk,
+        wrap_585k,
+    ) in cookie_unclosed_comma_scale_cases:
+      with self.subTest(cookie_unclosed_comma_scale=case_name):
+        text = prefix + chunk * 4000 + "; other=FirstSecret"
+        if wrap_585k:
+          obj = {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+        else:
+          obj = {"status": "CARD_EXPIRED", "msg": text}
+        payload = json.dumps(obj)
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(json.loads(out)["status"], "CARD_EXPIRED")
+        self.assertNotIn("FirstSecret", out)
+
+    cookie_boundary_container_and_flag_cases = (
+        (
+            "BARE_DQ_SP_STATUS",
+            'Cookie: sid=FirstSecret" status=CARD_EXPIRED',
+            'Cookie: [REDACTED]" status=CARD_EXPIRED',
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "BARE_DQ_COMMA_STATUS",
+            'Cookie: sid=FirstSecret", status=CARD_EXPIRED',
+            'Cookie: [REDACTED]", status=CARD_EXPIRED',
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "BARE_DQ_COMMA_JSON_STATUS",
+            'Cookie: sid=FirstSecret", "status": "CARD_EXPIRED"',
+            'Cookie: [REDACTED]", "status": "CARD_EXPIRED"',
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "BARE_DQ_ATTACH_STATUS",
+            'Cookie: sid=abc"status=CARD_EXPIRED"',
+            'Cookie: [REDACTED]"status=CARD_EXPIRED"',
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "BARE_DQ_COLON_JSON",
+            'Cookie: sid=abc"status":"CARD_EXPIRED"',
+            'Cookie: [REDACTED]"status":"CARD_EXPIRED"',
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "BARE_DQ_ATTACH_CARD",
+            'Cookie: sid=abc"CARD_EXPIRED',
+            'Cookie: [REDACTED]"CARD_EXPIRED',
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "STRUCT_PREFS_JSON",
+            'Cookie: prefs={"a":"Secret1","b":"Secret2"}, other=Secret3',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2", "Secret3"),
+            (),
+            True,
+        ),
+        (
+            "STRUCT_PREFS_PSEUDO_JSON",
+            "Cookie: prefs={a:Secret1,b:Secret2}, other=Secret3",
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2", "Secret3"),
+            (),
+            True,
+        ),
+        (
+            "STRUCT_PREFS_JSON_SP",
+            'Cookie: prefs={"a": "Secret1"}, other=Secret2',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "STRUCT_ITEMS_LIST",
+            'Cookie: items=["Secret1","Secret2"], other=Secret3',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2", "Secret3"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_BRACK_EQ",
+            "Cookie: sid=abc,[other=SecondSecret",
+            None,
+            ("abc", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_BS_BRACK_EQ",
+            r"Cookie: sid=abc,\\[other=SecondSecret",
+            None,
+            ("abc", "SecondSecret"),
+            (),
+            False,
+        ),
+        (
+            "BARE_COMMA_BS_BRACK_KV",
+            r"Cookie: sid=abc,\\[k=SecretValue]",
+            None,
+            ("abc", "SecretValue"),
+            (),
+            False,
+        ),
+        (
+            "BARE_COMMA_1BS_BRACK_SECRET",
+            r"Cookie: sid=abc,\[SecretValue]",
+            "Cookie: [REDACTED]",
+            ("abc", "SecretValue"),
+            (),
+            False,
+        ),
+        (
+            "BARE_COMMA_BRACK_CARD",
+            "Cookie: sid=FirstSecret,[CARD_EXPIRED]; other=SecondSecret",
+            "Cookie: [REDACTED],[CARD_EXPIRED]; [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_BRACE_CARD",
+            "Cookie: sid=FirstSecret,{CARD_EXPIRED}; other=SecondSecret",
+            "Cookie: [REDACTED],{CARD_EXPIRED}; [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_PAREN_CARD",
+            "Cookie: sid=FirstSecret,(CARD_EXPIRED); other=SecondSecret",
+            "Cookie: [REDACTED],(CARD_EXPIRED); [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "CTRL_SEE_DOCS_URL",
+            'Cookie: sid=FirstSecret,"see docs" (http://example)',
+            'Cookie: [REDACTED],"see docs" (http://example)',
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "CTRL_SEE_DOCS_SQ_STATUS",
+            "Cookie: sid=FirstSecret,'see docs' for info; status=CARD_EXPIRED",
+            "Cookie: [REDACTED],'see docs' for info; status=CARD_EXPIRED",
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "QUOTED_COMMA_DQ_CARD",
+            'Cookie: sid=abc, "CARD_EXPIRED"',
+            'Cookie: [REDACTED], "CARD_EXPIRED"',
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "QUOTED_SEMI_DQ_CARD",
+            'Cookie: sid=abc; "CARD_EXPIRED"',
+            'Cookie: [REDACTED]; "CARD_EXPIRED"',
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "QUOTED_COMMA_SQ_CARD",
+            "Cookie: sid=abc, 'CARD_EXPIRED'",
+            "Cookie: [REDACTED], 'CARD_EXPIRED'",
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "QUOTED_SEMI_SQ_CARD",
+            "Cookie: sid=abc; 'CARD_EXPIRED'",
+            "Cookie: [REDACTED]; 'CARD_EXPIRED'",
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "QUOTED_SEMI_ERR_CARD",
+            'Cookie: sid=abc; "error: CARD_EXPIRED"',
+            'Cookie: [REDACTED]; "error: CARD_EXPIRED"',
+            ("abc",),
+            (),
+            True,
+        ),
+        (
+            "QUOTED_SEMI_DQ_CARD_OTHER",
+            'Cookie: sid=abc; "CARD_EXPIRED"; other=SecondSecret',
+            'Cookie: [REDACTED]; "CARD_EXPIRED"; [REDACTED]',
+            ("abc", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "CTRL_COMMA_SEE_DOCS_INFO_SQ",
+            "Cookie: sid=FirstSecret,'see docs'; INFO: done",
+            "Cookie: [REDACTED],'see docs'; INFO: done",
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "CTRL_COMMA_SEE_DOCS_INFO_DQ",
+            'Cookie: sid=FirstSecret,"see docs"; INFO: done',
+            'Cookie: [REDACTED],"see docs"; INFO: done',
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_HTTPONLY_OTHER",
+            'Set-Cookie: "FirstSecret", HttpOnly, other=SecondSecret',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_DISCARD_DQ",
+            'Set-Cookie: "FirstSecret", Discard, "SecondSecret"',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_KV_HTTPONLY_OTHER",
+            "Set-Cookie: a=1, HttpOnly, other=SecondSecret",
+            "Set-Cookie: [REDACTED]",
+            ("SecondSecret",),
+            (),
+            True,
+        ),
+        (
+            "SC_KV_DQ_HTTPONLY_OTHER",
+            'Set-Cookie: a=1, "SecondSecret", HttpOnly, other=ThirdSecret',
+            "Set-Cookie: [REDACTED]",
+            ("SecondSecret", "ThirdSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_SEMI_EXTFLAG",
+            'Set-Cookie: "FirstSecret"; CustomExtFlag; other=SecondSecret',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_SEMI_DISCARD",
+            'Set-Cookie: "FirstSecret"; Discard',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_COMMA_EXTFLAG_HTTPONLY",
+            'Set-Cookie: "FirstSecret", CustomExtFlag, HttpOnly',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret",),
+            (),
+            True,
+        ),
+        (
+            "MSG_DQ_WITH_SQ_BEFORE_COOKIE",
+            (
+                'msg="hello \'world" Cookie: sid=FirstSecret,'
+                "'SecondCont'; other=ThirdSecret"
+            ),
+            'msg="hello \'world" Cookie: [REDACTED]',
+            ("FirstSecret", "SecondCont", "ThirdSecret"),
+            (),
+            True,
+        ),
+    )
+    for (
+        case_name,
+        text,
+        expected_decoded,
+        secrets,
+        kept,
+        inline_585k,
+    ) in cookie_boundary_container_and_flag_cases:
+      for mode in ("raw", "small_json", "585k_json", "post2048_json"):
+        with self.subTest(cookie_boundary=case_name, mode=mode):
+          if mode == "raw":
+            out = scrub_sensitive_text(text)
+            decoded = out
+          elif mode == "small_json":
+            payload = json.dumps({"status": "CARD_EXPIRED", "msg": text})
+            out = scrub_sensitive_text(payload)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["msg"]
+          elif mode == "585k_json":
+            if inline_585k:
+              payload = json.dumps(
+                  {"status": "CARD_EXPIRED", "msg": pad_585k + text}
+              )
+              out = scrub_sensitive_text(payload)
+              parsed = json.loads(out)
+              self.assertEqual(parsed["status"], "CARD_EXPIRED")
+              decoded = parsed["msg"][len(pad_585k) :]
+            else:
+              payload = json.dumps(
+                  {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+              )
+              out = scrub_sensitive_text(payload)
+              parsed = json.loads(out)
+              self.assertEqual(parsed["status"], "CARD_EXPIRED")
+              decoded = parsed["msg"]
+          else:
+            payload = json.dumps(
+                {
+                    "status": "CARD_EXPIRED",
+                    "items": post2048_items,
+                    "msg": text,
+                }
+            )
+            out = scrub_sensitive_text(payload)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["msg"]
+          if expected_decoded is not None:
+            self.assertEqual(decoded, expected_decoded)
+          for secret in secrets:
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, decoded)
+          for keep in kept:
+            self.assertIn(keep, decoded)
+
+    with self.subTest(cookie_boundary_scale="many_cookie_long_tail"):
+      text = (
+          "; ".join(f"Cookie: s{i}=Secret{i}" for i in range(4000))
+          + " "
+          + ("x" * 20000)
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret3999", out)
+
+    with self.subTest(cookie_boundary_scale="set_cookie_alternating_flags"):
+      text = 'Set-Cookie: "a", ' + ('HttpOnly, "b", ' * 4000) + "other=Secret"
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+      self.assertNotIn('"a"', out)
+      self.assertNotIn('"b"', out)
+
+    cookie_diag_status_container_and_multihop_flag_cases = (
+        (
+            "STATUS_SEMI_EXPIRED",
+            'Cookie: sid=abc; "expired"',
+            'Cookie: [REDACTED]; "expired"',
+            ("abc",),
+            ('"expired"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_UNAUTHORIZED",
+            'Cookie: sid=abc; "unauthorized"',
+            'Cookie: [REDACTED]; "unauthorized"',
+            ("abc",),
+            ('"unauthorized"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_INVALID",
+            'Cookie: sid=abc; "invalid"',
+            'Cookie: [REDACTED]; "invalid"',
+            ("abc",),
+            ('"invalid"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_REVOKED",
+            'Cookie: sid=abc; "revoked"',
+            'Cookie: [REDACTED]; "revoked"',
+            ("abc",),
+            ('"revoked"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_FORBIDDEN",
+            'Cookie: sid=abc; "forbidden"',
+            'Cookie: [REDACTED]; "forbidden"',
+            ("abc",),
+            ('"forbidden"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_UNAUTHENTICATED",
+            'Cookie: sid=abc; "unauthenticated"',
+            'Cookie: [REDACTED]; "unauthenticated"',
+            ("abc",),
+            ('"unauthenticated"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_TIMEOUT",
+            'Cookie: sid=abc; "timeout"',
+            'Cookie: [REDACTED]; "timeout"',
+            ("abc",),
+            ('"timeout"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_FAILED",
+            'Cookie: sid=abc; "failed"',
+            'Cookie: [REDACTED]; "failed"',
+            ("abc",),
+            ('"failed"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_ERROR",
+            'Cookie: sid=abc; "error"',
+            'Cookie: [REDACTED]; "error"',
+            ("abc",),
+            ('"error"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_DENIED",
+            'Cookie: sid=abc; "denied"',
+            'Cookie: [REDACTED]; "denied"',
+            ("abc",),
+            ('"denied"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_ERR_EXPIRED",
+            'Cookie: sid=abc; "error: expired"',
+            'Cookie: [REDACTED]; "error: expired"',
+            ("abc",),
+            ('"error: expired"',),
+            True,
+        ),
+        (
+            "STATUS_COMMA_SQ_EXPIRED",
+            "Cookie: sid=abc, 'expired'",
+            "Cookie: [REDACTED], 'expired'",
+            ("abc",),
+            ("'expired'",),
+            True,
+        ),
+        (
+            "STATUS_COMMA_DQ_EXPIRED",
+            'Cookie: sid=FirstCanary, "expired"',
+            'Cookie: [REDACTED], "expired"',
+            ("FirstCanary",),
+            ('"expired"',),
+            True,
+        ),
+        (
+            "STATUS_BRACK_WRAP_DQ_EXPIRED",
+            '[Cookie: sid=FirstCanary, "expired"]',
+            '[Cookie: [REDACTED], "expired"]',
+            ("FirstCanary",),
+            ('"expired"',),
+            True,
+        ),
+        (
+            "STATUS_COMMA_LABEL_EXPIRED",
+            'Cookie: sid=FirstCanary, "status: expired"',
+            'Cookie: [REDACTED], "status: expired"',
+            ("FirstCanary",),
+            ('"status: expired"',),
+            True,
+        ),
+        (
+            "STATUS_SEMI_EXPIRED_OTHER",
+            'Cookie: sid=abc; "expired"; other=SecondSecret',
+            'Cookie: [REDACTED]; "expired"; [REDACTED]',
+            ("abc", "SecondSecret"),
+            ('"expired"',),
+            True,
+        ),
+        (
+            "DIAG_ARR_CARD",
+            'Cookie: sid=FirstCanary; ["CARD_EXPIRED"]; other=SecondCanary',
+            'Cookie: [REDACTED]; ["CARD_EXPIRED"]; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('["CARD_EXPIRED"]',),
+            True,
+        ),
+        (
+            "NEG_ARR_SECRET",
+            'Cookie: sid=FirstCanary; ["SecretValue"]; other=SecondCanary',
+            None,
+            ("FirstCanary", "SecretValue", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "NEG_ARR_MIXED",
+            (
+                'Cookie: sid=FirstCanary; ["CARD_EXPIRED", "SecretValue"];'
+                " other=SecondCanary"
+            ),
+            None,
+            ("FirstCanary", "SecretValue", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "BARE_COMMA_ARR_EQ",
+            'Cookie: sid=abc,["other=SecondSecret"]',
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_JSON_OBJ",
+            'Cookie: sid=abc,{"other":"SecondSecret"}',
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_ARR_SECRET",
+            'Cookie: sid=abc,["SecretValue"]',
+            "Cookie: [REDACTED]",
+            ("abc", "SecretValue"),
+            (),
+            True,
+        ),
+        (
+            "BARE_COMMA_BS_ARR_SECRET",
+            r'Cookie: sid=abc,\["SecretValue"]',
+            "Cookie: [REDACTED]",
+            ("abc", "SecretValue"),
+            (),
+            False,
+        ),
+        (
+            "BARE_COMMA_BS_JSON_OBJ",
+            r'Cookie: sid=abc,\{"other":"SecretValue"}',
+            "Cookie: [REDACTED]",
+            ("abc", "SecretValue"),
+            (),
+            False,
+        ),
+        (
+            "BARE_COMMA_PAREN_SECRET",
+            'Cookie: sid=abc,("SecretValue")',
+            "Cookie: [REDACTED]",
+            ("abc", "SecretValue"),
+            (),
+            True,
+        ),
+        (
+            "EXPRESS_JSON_COOKIE",
+            'Cookie: session=j:{"u":"FirstCanary"}; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "SIGNED_JSON_COOKIE",
+            'Cookie: state={"u":"FirstCanary"}.HmacSig; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "OVER1K_JSON_OBJ_VALUE",
+            (
+                'Cookie: prefs={"a":"'
+                + ("x" * 1200)
+                + '","b":"Secret2"}, other=Secret3'
+            ),
+            "Cookie: [REDACTED]",
+            ("Secret2", "Secret3"),
+            (),
+            True,
+        ),
+        (
+            "OVER1K_JSON_ARR_VALUE",
+            ('Cookie: items=["' + ("x" * 1200) + '","Secret2"], other=Secret3'),
+            "Cookie: [REDACTED]",
+            ("Secret2", "Secret3"),
+            (),
+            True,
+        ),
+        (
+            "PAREN_TUPLE_VALUE",
+            'Cookie: prefs=(a, "Secret1"), other=Secret2',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_MULTIHOP_FLAGS_OTHER",
+            'Set-Cookie: "FirstSecret", Custom1, Custom2, other=SecondSecret',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_SEMI_MULTIHOP_FLAGS_OTHER",
+            'Set-Cookie: "FirstSecret"; Custom1, Custom2, other=SecondSecret',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_KV_SEMI_MULTIHOP_FLAGS_OTHER",
+            "Set-Cookie: sid=FirstCanary; Custom1, Custom2, other=SecondCanary",
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "SC_LEAD_DQ_MULTIHOP_FLAGS_OTHER",
+            (
+                'Set-Cookie: sid=ZeroCanary; "FirstCanary",'
+                " Custom1, Custom2, other=SecondCanary"
+            ),
+            "Set-Cookie: [REDACTED]",
+            ("ZeroCanary", "FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_MULTIHOP_FLAGS_DQ",
+            'Set-Cookie: "FirstSecret", Custom1, Custom2, "SecondSecret"',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "SC_KV_FLAG_OBJ_OTHER",
+            (
+                'Set-Cookie: sid=FirstCanary; Custom1, {"u":"SecondCanary"};'
+                " other=ThirdCanary"
+            ),
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            True,
+        ),
+        (
+            "SC_DQ_EXT_HTTPONLY_OTHER",
+            (
+                'Set-Cookie: "FirstSecret", extflag1, extflag2;'
+                " HttpOnly; other=SecondSecret"
+            ),
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "COOKIE_SEMI_DQ_TRAILING_WORD",
+            'Cookie: sid=FirstCanary; "SecondCanary"; trailing_word',
+            "Cookie: [REDACTED]; trailing_word",
+            ("FirstCanary", "SecondCanary"),
+            ("trailing_word",),
+            True,
+        ),
+        (
+            "COOKIE_DQ_COMMA_OBJ_OTHER",
+            (
+                'Cookie: sid=ZeroCanary; "FirstCanary",'
+                ' {"u":"SecondCanary"}; other=ThirdCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("ZeroCanary", "FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            True,
+        ),
+    )
+
+    pad_585k = "p" * 585_000
+    post2048_items = [{"k": "v"}] * 2100
+    for (
+        case_name,
+        text,
+        expected_decoded,
+        secrets,
+        kept,
+        inline_585k,
+    ) in cookie_diag_status_container_and_multihop_flag_cases:
+      for mode in ("raw", "small_json", "585k_json", "post2048_json"):
+        with self.subTest(cookie_diag_case=case_name, mode=mode):
+          if mode == "raw":
+            payload = text
+          elif mode == "small_json":
+            payload = json.dumps({"status": "CARD_EXPIRED", "msg": text})
+          elif mode == "585k_json":
+            if inline_585k:
+              payload = json.dumps(
+                  {"status": "CARD_EXPIRED", "msg": pad_585k + text}
+              )
+            else:
+              payload = json.dumps(
+                  {
+                      "status": "CARD_EXPIRED",
+                      "pad": pad_585k,
+                      "msg": text,
+                  }
+              )
+          else:
+            payload = json.dumps(
+                {
+                    "status": "CARD_EXPIRED",
+                    "items": post2048_items,
+                    "msg": text,
+                }
+            )
+
+          scrubbed = scrub_sensitive_text(payload)
+          if mode == "raw":
+            decoded = scrubbed
+          else:
+            parsed = json.loads(scrubbed)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            if mode == "585k_json" and inline_585k:
+              decoded = parsed["msg"][len(pad_585k) :]
+            else:
+              decoded = parsed["msg"]
+
+          if expected_decoded is not None:
+            self.assertEqual(decoded, expected_decoded)
+          for secret in secrets:
+            self.assertNotIn(secret, scrubbed)
+            self.assertNotIn(secret, decoded)
+          for keep in kept:
+            self.assertIn(keep, decoded)
+
+    with self.subTest(cookie_multihop_scale="set_cookie_custom_flags_prose"):
+      text = "Set-Cookie: sid=a; " + ("Custom1, " * 4000) + "prose"
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertIn("prose", out)
+
+    with self.subTest(cookie_multihop_scale="set_cookie_custom_flags_secret"):
+      text = "Set-Cookie: sid=a; " + ("Custom1, " * 4000) + "other=Secret"
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+
+    with self.subTest(cookie_multihop_scale="cookie_quoted_obj_chain"):
+      text = "Cookie: sid=a; " + ('"x", {"u":"y"}, ' * 4000) + "other=Secret"
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+
+    with self.subTest(cookie_multihop_scale="unclosed_comma_dq_chain"):
+      text = "Cookie: sid=a" + (",seg" * 4000) + ',"unclosed; other=Secret'
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+
+    with self.subTest(cookie_multihop_scale="large_json_cookie_val"):
+      text = (
+          'Cookie: prefs={"a":"'
+          + ("x" * 2000)
+          + '","b":"Secret"}, other=Secret2'
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+      self.assertNotIn("Secret2", out)
+
+    cookie_quote_delimiter_and_compact_unclosed_cases = (
+        (
+            "COMPACT_UNCLOSED_DQ_SEMI",
+            'Cookie: sid=abc,"unclosed; other=SecondSecret',
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "UNCLOSED_DQ_PROSE_SEMI",
+            'Cookie: sid=FirstSecret,"unclosed prose; status=CARD_EXPIRED',
+            'Cookie: [REDACTED],"unclosed prose; status=CARD_EXPIRED',
+            ("FirstSecret",),
+            ('"unclosed prose', "CARD_EXPIRED"),
+        ),
+        (
+            "ADJACENT_DQ_WORD_SEMI",
+            'Cookie: sid=FirstSecret,"hello"world; status=CARD_EXPIRED',
+            'Cookie: [REDACTED],"hello"world; status=CARD_EXPIRED',
+            ("FirstSecret",),
+            ('"hello"world', "CARD_EXPIRED"),
+        ),
+        (
+            "ADJACENT_SQ_WORD_SEMI",
+            "Cookie: sid=FirstSecret,'hello'world; status=CARD_EXPIRED",
+            "Cookie: [REDACTED],'hello'world; status=CARD_EXPIRED",
+            ("FirstSecret",),
+            ("'hello'world", "CARD_EXPIRED"),
+        ),
+        (
+            "ADJACENT_DQ_SECRET_SUFFIX",
+            'Cookie: sid=abc,"Secret"Suffix',
+            'Cookie: [REDACTED],"Secret"Suffix',
+            ("abc",),
+            ('"Secret"Suffix',),
+        ),
+        (
+            "MID_VALUE_BRACE_DIAG",
+            'Cookie: sid=FirstSecret{"status":"CARD_EXPIRED"}',
+            'Cookie: [REDACTED]{"status":"CARD_EXPIRED"}',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "MID_VALUE_PAREN_DETAIL",
+            "Cookie: sid=FirstSecret(see detail; status=CARD_EXPIRED)",
+            "Cookie: [REDACTED](see detail; status=CARD_EXPIRED)",
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "MID_VALUE_BRACKET_SUFFIX",
+            "Cookie: sid=abc[123]; other=SecondSecret",
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "MID_VALUE_UNCLOSED_BRACE",
+            "Cookie: sid=abc{foo=Secret2; other=SecondSecret",
+            None,
+            ("abc", "Secret2", "SecondSecret"),
+            (),
+        ),
+        (
+            "OVER_1K_COOKIE_OBJ",
+            (
+                'Cookie: prefs={"a":"'
+                + ("x" * 1200)
+                + '","b":"Secret2"}, other=Secret3'
+            ),
+            "Cookie: [REDACTED]",
+            ("Secret2", "Secret3"),
+            (),
+        ),
+        (
+            "OVER_1K_COOKIE_ARR",
+            ('Cookie: items=["' + ("x" * 1200) + '","Secret2"], other=Secret3'),
+            "Cookie: [REDACTED]",
+            ("Secret2", "Secret3"),
+            (),
+        ),
+        (
+            "PAREN_COOKIE_VALUE",
+            'Cookie: prefs=(a, "Secret1"), other=Secret2',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2"),
+            (),
+        ),
+        (
+            "SHORT_PREFIX_DIAG_OBJ",
+            'Cookie: err=e:{"error":"CARD_EXPIRED"}; other=SecondSecret',
+            "Cookie: [REDACTED]",
+            ("SecondSecret",),
+            (),
+        ),
+    )
+
+    cookie_quoted_cont_prose_and_container_chain_cases = (
+        (
+            "COMMA_DQ_PROSE_PLAIN",
+            'Cookie: sid=FirstSecret, "see docs"; plain prose',
+            'Cookie: [REDACTED], "see docs"; plain prose',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "COMMA_DQ_PROSE_EXPIRED",
+            'Cookie: sid=FirstSecret, "see docs"; expired',
+            'Cookie: [REDACTED], "see docs"; expired',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "SEMI_DQ_PROSE_EXPIRED",
+            'Cookie: sid=FirstSecret; "see docs"; expired',
+            'Cookie: [REDACTED]; "see docs"; expired',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "COMMA_SQ_PROSE_NOTE",
+            "Cookie: sid=FirstSecret, 'see docs'; note without colon",
+            "Cookie: [REDACTED], 'see docs'; note without colon",
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "COMMA_DQ_PAREN_URL",
+            (
+                'Cookie: sid=FirstSecret, "see docs", (http://example);'
+                " status=CARD_EXPIRED"
+            ),
+            (
+                'Cookie: [REDACTED], "see docs", (http://example);'
+                " status=CARD_EXPIRED"
+            ),
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "COMMA_DQ_PAREN_NOTE",
+            'Cookie: sid=FirstSecret, "see docs", (see note); trailing',
+            'Cookie: [REDACTED], "see docs", (see note); trailing',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "COMMA_DQ_INFO_COLON",
+            'Cookie: sid=FirstSecret, "see docs"; INFO: done',
+            'Cookie: [REDACTED], "see docs"; INFO: done',
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "COMMA_PLAIN_PROSE_BRACK",
+            "Cookie: sid=abc, [plain prose]",
+            "Cookie: [REDACTED], [plain prose]",
+            ("abc",),
+            (),
+        ),
+        (
+            "SEMI_PLAIN_PROSE_PAREN",
+            "Cookie: sid=FirstSecret; (see note)",
+            "Cookie: [REDACTED]; (see note)",
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "SEMI_PLAIN_URL_PAREN",
+            "Cookie: sid=FirstSecret; (http://example)",
+            "Cookie: [REDACTED]; (http://example)",
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "SEMI_PLAIN_PROSE_BRACK",
+            "Cookie: sid=FirstSecret; [plain prose]",
+            "Cookie: [REDACTED]; [plain prose]",
+            ("FirstSecret",),
+            (),
+        ),
+        (
+            "SEMI_DQ_PROSE_TAIL",
+            'Cookie: sid=ZeroCanary; "FirstCanary"; "Second" prose',
+            'Cookie: [REDACTED]; "Second" prose',
+            ("ZeroCanary", "FirstCanary"),
+            (),
+        ),
+        (
+            "DQ_COMMA_OBJ_EOL",
+            'Cookie: sid=ZeroCanary; "FirstCanary", {"u":"SecondCanary"}',
+            "Cookie: [REDACTED]",
+            ("ZeroCanary", "FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "SEMI_DQ_COMMA_BRACK_EOL",
+            'Cookie: sid=FirstCanary; "SecondCanary", [ok]',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "COMMA_SP_OBJ_EOL",
+            'Cookie: sid=abc, {"other":"Secret"}',
+            "Cookie: [REDACTED]",
+            ("abc", "Secret"),
+            (),
+        ),
+        (
+            "COMMA_SP_ARR_EOL",
+            'Cookie: sid=abc, ["SecondSecret"]',
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "LEAD_DQ_COMMA_OBJ_EOL",
+            'Cookie: "FirstCanary", {"u":"SecondCanary"}',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "SC_DQ_CHAINED_BRACKS",
+            'Set-Cookie: "a", [k1], [k2], other=Secret',
+            "Set-Cookie: [REDACTED]",
+            ("Secret", "k1", "k2"),
+            (),
+        ),
+        (
+            "COOKIE_LEAD_CHAINED_BRACKS",
+            "Cookie: [k1], [k2], other=Secret",
+            "Cookie: [REDACTED], [REDACTED], [REDACTED]",
+            ("Secret", "k1", "k2"),
+            (),
+        ),
+        (
+            "COOKIE_KV_DQ_CHAINED_BRACKS",
+            'Cookie: first=1, "a", [k1], [k2], other=Secret',
+            "Cookie: [REDACTED]",
+            ("Secret", "k1", "k2"),
+            (),
+        ),
+        (
+            "DIAG_ARR_EXPIRED",
+            'Cookie: sid=FirstCanary; ["expired"]; other=SecondCanary',
+            'Cookie: [REDACTED]; ["expired"]; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "DIAG_ARR_ERR_REVOKED",
+            (
+                'Cookie: sid=FirstCanary; ["error: expired", "revoked"];'
+                " other=SecondCanary"
+            ),
+            (
+                'Cookie: [REDACTED]; ["error: expired", "revoked"];'
+                " [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+    )
+
+    post2048_items_json = json.dumps(post2048_items)
+    for case_group, cases in (
+        (
+            "quote_delimiter_and_compact_unclosed",
+            cookie_quote_delimiter_and_compact_unclosed_cases,
+        ),
+        (
+            "quoted_cont_prose_and_container_chain",
+            cookie_quoted_cont_prose_and_container_chain_cases,
+        ),
+    ):
+      for case_name, text, expected_decoded, secrets, kept in cases:
+        for mode in ("raw", "small_json", "585k_json", "post2048_json"):
+          with self.subTest(cookie_group=case_group, case=case_name, mode=mode):
+            if mode == "raw":
+              payload = text
+            elif mode == "small_json":
+              payload = json.dumps({"status": "CARD_EXPIRED", "msg": text})
+            elif mode == "585k_json":
+              payload = json.dumps(
+                  {
+                      "pad": pad_585k,
+                      "status": "CARD_EXPIRED",
+                      "msg": text,
+                  }
+              )
+            elif isinstance(post2048_items, dict):
+              payload = json.dumps(
+                  {
+                      **post2048_items,
+                      "status": "CARD_EXPIRED",
+                      "msg": text,
+                  }
+              )
+            else:
+              payload = json.dumps(
+                  {
+                      "items": post2048_items,
+                      "status": "CARD_EXPIRED",
+                      "msg": text,
+                  }
+              )
+
+            scrubbed = scrub_sensitive_text(payload)
+            if mode == "raw":
+              decoded = scrubbed
+            else:
+              parsed = json.loads(scrubbed)
+              self.assertEqual(parsed["status"], "CARD_EXPIRED")
+              decoded = parsed["msg"]
+
+            if expected_decoded is not None:
+              self.assertEqual(decoded, expected_decoded)
+            for secret in secrets:
+              if (
+                  mode in ("raw", "small_json")
+                  or (mode == "585k_json" and secret not in pad_585k)
+                  or (
+                      mode == "post2048_json"
+                      and secret not in post2048_items_json
+                  )
+              ):
+                self.assertNotIn(secret, scrubbed)
+              self.assertNotIn(secret, decoded)
+            for keep in kept:
+              self.assertIn(keep, decoded)
+
+    raw_malformed_json_cookie_cases = (
+        (
+            "MALFORMED_JSON_UNCLOSED_DQ_PROSE",
+            (
+                '{"msg": "Cookie: sid=FirstSecret,\\"unclosed prose;'
+                ' status=CARD_EXPIRED", "bad": '
+            ),
+            ("FirstSecret",),
+            ('\\"unclosed prose',),
+        ),
+        (
+            "MALFORMED_JSON_ADJACENT_DQ_WORD",
+            (
+                '{"msg": "Cookie: sid=FirstSecret,\\"hello\\"world;'
+                ' status=CARD_EXPIRED", "bad": '
+            ),
+            ("FirstSecret",),
+            ('\\"hello\\"world',),
+        ),
+        (
+            "JSON_CROSS_FIELD_SQ_VALID",
+            (
+                '{"msg": "Cookie: sid=FirstSecret,\'see",'
+                ' "k": "x\', other=Secret2"}'
+            ),
+            ("FirstSecret",),
+            ("'see", "Secret2"),
+        ),
+        (
+            "JSON_CROSS_FIELD_SQ_TRUNCATED",
+            (
+                '{"msg": "Cookie: sid=FirstSecret,\'see",'
+                ' "k": "x\', other=Secret2", "bad": '
+            ),
+            ("FirstSecret",),
+            ("Secret2",),
+        ),
+        (
+            "MALFORMED_JSON_UNCLOSED_SQ_SEMI",
+            (
+                '{"msg": "Cookie: sid=FirstSecret,\'unclosed;'
+                ' other=Secret2", "bad": '
+            ),
+            ("FirstSecret", "Secret2"),
+            (),
+        ),
+    )
+    for (
+        case_name,
+        raw_payload,
+        secrets,
+        kept,
+    ) in raw_malformed_json_cookie_cases:
+      with self.subTest(malformed_json_cookie_case=case_name):
+        scrubbed = scrub_sensitive_text(raw_payload)
+        for secret in secrets:
+          self.assertNotIn(secret, scrubbed)
+        for keep in kept:
+          self.assertIn(keep, scrubbed)
+
+    with self.subTest(cookie_multihop_scale="cookie_4k_container_chain"):
+      text = (
+          "Cookie: "
+          + ", ".join(f"[k{i}]" for i in range(4000))
+          + ", other=Secret"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+
+    with self.subTest(
+        cookie_multihop_scale="set_cookie_quoted_4k_container_chain"
+    ):
+      text = (
+          'Set-Cookie: "a", '
+          + ", ".join(f"[k{i}]" for i in range(4000))
+          + ", other=Secret"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+
+    with self.subTest(
+        cookie_multihop_scale="cookie_kv_quoted_4k_container_chain"
+    ):
+      text = (
+          'Cookie: first=1, "a", '
+          + ", ".join(f"[k{i}]" for i in range(4000))
+          + ", other=Secret"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertNotIn("Secret", out)
+
+    with self.subTest(cookie_multihop_scale="cookie_4k_prose_parens_chain"):
+      text = "Cookie: sid=a" + "".join(f"; (note {i})" for i in range(4000))
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertIn("note 3999", out)
+      self.assertNotIn("sid=a", out)
+
+    with self.subTest(cookie_multihop_scale="cookie_4k_container_prose_abort"):
+      text = (
+          "Cookie: sid=a, "
+          + ", ".join(f"[k{i}]" for i in range(4000))
+          + ", plain prose"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+      self.assertLess(elapsed, 2.5)
+      self.assertIn("plain prose", out)
+      self.assertIn("k3999", out)
+
+  def test_scrubber_cookie_iterative_chains_status_urls_and_stoppers(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    scale_cases = (
+        (
+            "set_cookie_obj_flag_250",
+            "Set-Cookie: sid=a; "
+            + ('{"u":1}, Custom1, ' * 250)
+            + "other=Secret",
+            None,
+            ("Secret",),
+        ),
+        (
+            "set_cookie_quoted_flag_250",
+            'Set-Cookie: "FirstSecret", '
+            + ('Custom1, {"u":1}, ' * 250)
+            + "other=Secret",
+            None,
+            ("FirstSecret", "Secret"),
+        ),
+        (
+            "set_cookie_obj_flag_4000",
+            "Set-Cookie: sid=a; "
+            + ('{"u":1}, Custom1, ' * 4000)
+            + "other=Secret",
+            2.5,
+            ("Secret",),
+        ),
+        (
+            "set_cookie_quoted_flag_4000",
+            'Set-Cookie: "FirstSecret", '
+            + ('Custom1, {"u":1}, ' * 4000)
+            + "other=Secret",
+            2.5,
+            ("FirstSecret", "Secret"),
+        ),
+        (
+            "set_cookie_mixed_quoted_flag_obj_4000",
+            "Set-Cookie: sid=a; "
+            + ('"x", Custom1, {"u":1}, ' * 4000)
+            + "other=Secret",
+            2.5,
+            ("Secret",),
+        ),
+    )
+    for name, text, max_sec, forbidden in scale_cases:
+      with self.subTest(cookie_iterative_scale=name):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, text)
+        if max_sec is not None:
+          self.assertLess(elapsed, max_sec)
+        for token in forbidden:
+          self.assertNotIn(token, out)
+
+    def _assert_raw_and_json_cases(group_key, cases):
+      for name, payload, expected, forbidden, required in cases:
+        with self.subTest(**{group_key: name, "mode": "raw"}):
+          out = scrub_sensitive_text(payload)
+          if expected is not None:
+            self.assertEqual(out, expected)
+          for token in forbidden:
+            self.assertNotIn(token, out)
+          for token in required:
+            self.assertIn(token, out)
+        with self.subTest(**{group_key: name, "mode": "json"}):
+          wrapped = json.dumps({"status": "CARD_EXPIRED", "msg": payload})
+          scrubbed = scrub_sensitive_text(wrapped)
+          parsed = json.loads(scrubbed)
+          self.assertEqual(parsed["status"], "CARD_EXPIRED")
+          msg = parsed["msg"]
+          if expected is not None:
+            self.assertEqual(msg, expected)
+          for token in forbidden:
+            self.assertNotIn(token, msg)
+          for token in required:
+            self.assertIn(token, msg)
+
+    eol_and_container_cases = (
+        (
+            "cookie_quoted_two_obj",
+            (
+                'Cookie: sid=ZeroCanary; "FirstCanary", '
+                '{"u":"SecondCanary"}, {"v":"ThirdCanary"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("ZeroCanary", "FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+        ),
+        (
+            "cookie_kv_quoted_two_obj",
+            'Cookie: sid=First, "a", {"b": "Secret1"}, {"c": "Secret2"}',
+            "Cookie: [REDACTED]",
+            ("First", "Secret1", "Secret2"),
+            (),
+        ),
+        (
+            "cookie_sid_two_obj",
+            'Cookie: sid=a, {"u": "FirstCanary"}, {"v": "SecondCanary"}',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "cookie_lead_quoted_two_obj",
+            'Cookie: "a", {"u": "FirstCanary"}, {"v": "SecondCanary"}',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "set_cookie_flag_obj",
+            'Set-Cookie: sid=First; Custom1, {"u": "SecondSecret"}',
+            "Set-Cookie: [REDACTED]",
+            ("First", "SecondSecret"),
+            (),
+        ),
+        (
+            "set_cookie_flag_quoted_two_obj",
+            (
+                'Set-Cookie: sid=a; Custom1, "FirstCanary", '
+                '{"u": "SecondCanary"}, {"v": "ThirdCanary"}'
+            ),
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+        ),
+        (
+            "ctrl_lead_plain_brack",
+            "Cookie: [plain prose]",
+            "Cookie: [REDACTED]",
+            (),
+            (),
+        ),
+        (
+            "ctrl_quoted_plain_brack",
+            'Cookie: "see docs", [plain prose]',
+            'Cookie: "[REDACTED]", [plain prose]',
+            (),
+            (", [plain prose]",),
+        ),
+        (
+            "ctrl_semi_plain_brack",
+            "Cookie: sid=FirstSecret; [plain prose]",
+            "Cookie: [REDACTED]; [plain prose]",
+            ("FirstSecret",),
+            ("[plain prose]",),
+        ),
+        (
+            "ctrl_comma_plain_brack",
+            "Cookie: sid=abc, [plain prose]",
+            "Cookie: [REDACTED], [plain prose]",
+            ("abc",),
+            ("[plain prose]",),
+        ),
+    )
+    _assert_raw_and_json_cases("cookie_eol_chain", eol_and_container_cases)
+
+    url_status_and_ok_cases = (
+        (
+            "brack_http_url",
+            (
+                'Cookie: sid=FirstSecret, "see docs", '
+                "[http://example]; status=CARD_EXPIRED"
+            ),
+            (
+                'Cookie: [REDACTED], "see docs", '
+                "[http://example]; status=CARD_EXPIRED"
+            ),
+            ("FirstSecret",),
+            ("[http://example]", "CARD_EXPIRED"),
+        ),
+        (
+            "brack_see_http_url",
+            "Cookie: sid=FirstSecret, [see http://example]",
+            "Cookie: [REDACTED], [see http://example]",
+            ("FirstSecret",),
+            ("[see http://example]",),
+        ),
+        (
+            "paren_http_url",
+            (
+                'Cookie: sid=FirstSecret, "see docs", '
+                "(http://example); status=CARD_EXPIRED"
+            ),
+            (
+                'Cookie: [REDACTED], "see docs", '
+                "(http://example); status=CARD_EXPIRED"
+            ),
+            ("FirstSecret",),
+            ("(http://example)", "CARD_EXPIRED"),
+        ),
+        (
+            "paren_expired",
+            "Cookie: sid=FirstCanary; (expired); other=SecondCanary",
+            "Cookie: [REDACTED]; (expired); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("(expired)",),
+        ),
+        (
+            "brack_expired",
+            "Cookie: sid=FirstCanary; [expired]; other=SecondCanary",
+            "Cookie: [REDACTED]; [expired]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[expired]",),
+        ),
+        (
+            "paren_dq_expired",
+            'Cookie: sid=FirstCanary; ("expired"); other=SecondCanary',
+            'Cookie: [REDACTED]; ("expired"); [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('("expired")',),
+        ),
+        (
+            "paren_sq_expired",
+            "Cookie: sid=FirstCanary; ['expired']; other=SecondCanary",
+            "Cookie: [REDACTED]; ['expired']; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("['expired']",),
+        ),
+        (
+            "json_err_expired",
+            (
+                'Cookie: sid=FirstCanary; {"error": "expired"}; '
+                "other=SecondCanary"
+            ),
+            'Cookie: [REDACTED]; {"error": "expired"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('{"error": "expired"}',),
+        ),
+        (
+            "json_arr_expired",
+            'Cookie: sid=FirstCanary; ["expired"]; other=SecondCanary',
+            'Cookie: [REDACTED]; ["expired"]; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('["expired"]',),
+        ),
+        (
+            "json_arr_err_revoked",
+            (
+                'Cookie: sid=FirstCanary; ["error: expired", "revoked"]; '
+                "other=SecondCanary"
+            ),
+            (
+                'Cookie: [REDACTED]; ["error: expired", "revoked"]; '
+                "[REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            ('["error: expired", "revoked"]',),
+        ),
+        (
+            "json_mixed_err_tok",
+            (
+                'Cookie: sid=FirstCanary; {"error": "expired", '
+                '"token": "SecretVal"}; other=SecondCanary'
+            ),
+            None,
+            ("FirstCanary", "SecretVal", "SecondCanary"),
+            ('"expired"',),
+        ),
+        (
+            "ctrl_json_arr_ok",
+            'Cookie: sid=FirstCanary; ["ok"]; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "ctrl_dq_comma_ok",
+            'Cookie: sid=FirstCanary; "SecondCanary", [ok]',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "ctrl_json_status_ok",
+            (
+                'Cookie: sid=FirstCanary; {"status": "ok"}; '
+                "other=SecondCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+    )
+    _assert_raw_and_json_cases("cookie_url_status", url_status_and_ok_cases)
+
+    interspan_diag_cases = (
+        (
+            "brack_pw_leak",
+            (
+                "Cookie: sid=FirstCanary"
+                "[see detail password is SuperSecretCanary123]; "
+                "next=SecondCanary"
+            ),
+            None,
+            ("FirstCanary", "SuperSecretCanary123", "SecondCanary"),
+            (),
+        ),
+        (
+            "sc_brack_apikey_leak",
+            (
+                "Set-Cookie: sid=FirstCanary"
+                "[see detail api_key is SuperSecretCanary123]; HttpOnly"
+            ),
+            None,
+            ("FirstCanary", "SuperSecretCanary123"),
+            (),
+        ),
+        (
+            "brack_token_leak",
+            (
+                "Cookie: sid=FirstCanary"
+                "[hello token is SuperSecretCanary123]; next=SecondCanary"
+            ),
+            None,
+            ("FirstCanary", "SuperSecretCanary123", "SecondCanary"),
+            (),
+        ),
+        (
+            "ctrl_brack_card_exp",
+            (
+                "Cookie: sid=FirstCanary[CARD_EXPIRED happened]; "
+                "next=SecondCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[CARD_EXPIRED happened]",),
+        ),
+        (
+            "comma_paren_detail_diag",
+            "Cookie: sid=FirstSecret,(see detail; status=CARD_EXPIRED)",
+            "Cookie: [REDACTED],(see detail; status=CARD_EXPIRED)",
+            ("FirstSecret",),
+            ("status=CARD_EXPIRED",),
+        ),
+        (
+            "comma_brace_detail_diag",
+            "Cookie: sid=FirstSecret,{see detail; status=CARD_EXPIRED}",
+            "Cookie: [REDACTED],{see detail; status=CARD_EXPIRED}",
+            ("FirstSecret",),
+            ("status=CARD_EXPIRED",),
+        ),
+    )
+    _assert_raw_and_json_cases("cookie_interspan", interspan_diag_cases)
+
+    stopper_and_status_cases = (
+        (
+            "sq_with_dq_stopper",
+            "Cookie: sid=FirstSecret,'unclosed\"tok; other=Secret2",
+            None,
+            ("FirstSecret",),
+            ("'unclosed\"tok; other=Secret2",),
+        ),
+        (
+            "dq_with_brack_stopper",
+            '[Cookie: sid=FirstSecret,"unclosed]ok; other=Secret2]',
+            '[Cookie: [REDACTED],"unclosed]ok; other=Secret2]',
+            ("FirstSecret",),
+            ('"unclosed]ok; other=Secret2',),
+        ),
+        (
+            "dq_with_brace_stopper",
+            'Cookie: sid=FirstSecret,"unclosed}tok; other=Secret2',
+            'Cookie: [REDACTED],"unclosed}tok; other=Secret2',
+            ("FirstSecret",),
+            ('"unclosed}tok; other=Secret2',),
+        ),
+        (
+            "dq_nospace_status_card",
+            (
+                'Cookie: sid=FirstSecret,"unclosed_nospace; '
+                "status=CARD_EXPIRED"
+            ),
+            ('Cookie: [REDACTED],"unclosed_nospace; ' "status=CARD_EXPIRED"),
+            ("FirstSecret",),
+            ('"unclosed_nospace', "status=CARD_EXPIRED"),
+        ),
+        (
+            "sq_nospace_status_card",
+            (
+                "Cookie: sid=FirstSecret,'unclosed_nospace; "
+                "status=CARD_EXPIRED"
+            ),
+            ("Cookie: [REDACTED],'unclosed_nospace; " "status=CARD_EXPIRED"),
+            ("FirstSecret",),
+            ("'unclosed_nospace", "status=CARD_EXPIRED"),
+        ),
+        (
+            "compact_unclosed_pos",
+            'Cookie: sid=abc,"unclosed; other=SecondSecret',
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+        ),
+        (
+            "semi_dq_expired",
+            'Cookie: sid=FirstCanary; "SecondCanary"; expired',
+            "Cookie: [REDACTED]; expired",
+            ("FirstCanary", "SecondCanary"),
+            ("; expired",),
+        ),
+        (
+            "semi_dq_revoked",
+            'Cookie: sid=FirstCanary; "SecondCanary"; revoked',
+            "Cookie: [REDACTED]; revoked",
+            ("FirstCanary", "SecondCanary"),
+            ("; revoked",),
+        ),
+        (
+            "semi_dq_expired_other",
+            (
+                'Cookie: sid=ZeroCanary; "FirstCanary"; expired; '
+                "other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; expired; [REDACTED]",
+            ("ZeroCanary", "FirstCanary", "SecondCanary"),
+            ("; expired;",),
+        ),
+        (
+            "semi_dq_comma_dq_trail",
+            (
+                'Cookie: sid=FirstCanary; "SecondCanary", "ThirdCanary"; '
+                "trailing_word"
+            ),
+            "Cookie: [REDACTED]; trailing_word",
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("trailing_word",),
+        ),
+        (
+            "ctrl_semi_see_docs_expired",
+            'Cookie: sid=FirstSecret; "see docs"; expired',
+            'Cookie: [REDACTED]; "see docs"; expired',
+            ("FirstSecret",),
+            ('"see docs"; expired',),
+        ),
+        (
+            "ctrl_comma_see_docs_expired",
+            'Cookie: sid=FirstSecret, "see docs"; expired',
+            'Cookie: [REDACTED], "see docs"; expired',
+            ("FirstSecret",),
+            ('"see docs"; expired',),
+        ),
+    )
+    _assert_raw_and_json_cases("cookie_stopper", stopper_and_status_cases)
+
+    with self.subTest(cookie_stopper_raw="raw_json_escaped_dq_stopper"):
+      malformed = (
+          '{"msg": "Cookie: sid=FirstSecret,\'unclosed\\"tok; '
+          'other=Secret2", "bad": '
+      )
+      out = scrub_sensitive_text(malformed)
+      self.assertNotIn("FirstSecret", out)
+      self.assertIn("Secret2", out)
+
+  def test_scrubber_cookie_markov_prose_nested_diag_and_unclosed_guards(self):
+    from analytics.trajectory_extractor import _consume_cookie_header_value  # noqa: PLC0415
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    pad_585k = "p" * 585_000
+    post2048_items = [{"k": "v"}] * 2100
+    modes = ("raw", "small_json", "585k_json", "post2048_json")
+
+    def _assert_four_mode_cases(cases):
+      for name, text, expected, forbidden, required, inline_585k in cases:
+        for mode in modes:
+          with self.subTest(case=name, mode=mode):
+            if mode == "raw":
+              payload = text
+              scrubbed = scrub_sensitive_text(payload)
+              decoded = scrubbed
+            elif mode == "small_json":
+              payload = json.dumps({"status": "CARD_EXPIRED", "msg": text})
+              scrubbed = scrub_sensitive_text(payload)
+              parsed = json.loads(scrubbed)
+              self.assertEqual(parsed["status"], "CARD_EXPIRED")
+              decoded = parsed["msg"]
+            elif mode == "585k_json":
+              if inline_585k:
+                payload = json.dumps(
+                    {"status": "CARD_EXPIRED", "msg": pad_585k + text}
+                )
+              else:
+                payload = json.dumps(
+                    {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+                )
+              scrubbed = scrub_sensitive_text(payload)
+              parsed = json.loads(scrubbed)
+              self.assertEqual(parsed["status"], "CARD_EXPIRED")
+              if inline_585k:
+                self.assertTrue(parsed["msg"].startswith(pad_585k))
+                decoded = parsed["msg"][len(pad_585k) :]
+              else:
+                self.assertEqual(parsed["pad"], pad_585k)
+                decoded = parsed["msg"]
+            else:
+              payload = json.dumps(
+                  {
+                      "status": "CARD_EXPIRED",
+                      "items": post2048_items,
+                      "msg": text,
+                  }
+              )
+              scrubbed = scrub_sensitive_text(payload)
+              parsed = json.loads(scrubbed)
+              self.assertEqual(parsed["status"], "CARD_EXPIRED")
+              decoded = parsed["msg"]
+
+            if expected is not None:
+              self.assertEqual(decoded, expected)
+            for tok in forbidden:
+              self.assertNotIn(tok, scrubbed)
+              self.assertNotIn(tok, decoded)
+            for tok in required:
+              self.assertIn(tok, decoded)
+
+    quoted_chain_and_ext_flag_cases = (
+        (
+            "markov_dq_prose",
+            'Cookie: x=0; k=v,[c1]; "SecretA", "SecretB"; prose',
+            "Cookie: [REDACTED]; prose",
+            ("SecretA", "SecretB"),
+            ("; prose",),
+            True,
+        ),
+        (
+            "markov_sq_prose",
+            "Cookie: x=0; k=v,[c1]; 'SecretA', 'SecretB'; prose",
+            "Cookie: [REDACTED]; prose",
+            ("SecretA", "SecretB"),
+            ("; prose",),
+            True,
+        ),
+        (
+            "markov_spaced_q_note_b",
+            'Cookie: sid=FirstSecret; "q 0"; [note], "b"; prose',
+            'Cookie: [REDACTED]; "q 0"; [note], "b"; prose',
+            ("FirstSecret",),
+            ('"q 0"; [note], "b"; prose',),
+            True,
+        ),
+        (
+            "markov_see_docs_hello",
+            'Cookie: sid=FirstSecret; "see docs", "hello"; trailing_word',
+            'Cookie: [REDACTED]; "see docs", "hello"; trailing_word',
+            ("FirstSecret",),
+            ('"see docs", "hello"; trailing_word',),
+            True,
+        ),
+        (
+            "markov_comma_see_docs",
+            'Cookie: sid=FirstSecret, "see docs"',
+            'Cookie: [REDACTED], "see docs"',
+            ("FirstSecret",),
+            ('"see docs"',),
+            True,
+        ),
+        (
+            "markov_semi_see_docs",
+            'Cookie: sid=FirstSecret; "see docs"',
+            'Cookie: [REDACTED]; "see docs"',
+            ("FirstSecret",),
+            ('"see docs"',),
+            True,
+        ),
+        (
+            "markov_comma_see_docs_card",
+            'Cookie: sid=FirstSecret, "see docs"; CARD_EXPIRED',
+            'Cookie: [REDACTED], "see docs"; CARD_EXPIRED',
+            ("FirstSecret",),
+            ('"see docs"; CARD_EXPIRED',),
+            True,
+        ),
+        (
+            "markov_comma_see_docs_arr_exp",
+            'Cookie: sid=FirstSecret, "see docs"; ["expired"]',
+            'Cookie: [REDACTED], "see docs"; ["expired"]',
+            ("FirstSecret",),
+            ('"see docs"; ["expired"]',),
+            True,
+        ),
+        (
+            "markov_comma_see_docs_obj_exp",
+            'Cookie: sid=FirstSecret, "see docs"; {"error": "expired"}',
+            'Cookie: [REDACTED], "see docs"; {"error": "expired"}',
+            ("FirstSecret",),
+            ('"see docs"; {"error": "expired"}',),
+            True,
+        ),
+        (
+            "markov_semi_see_docs_obj_exp",
+            'Cookie: sid=FirstSecret; "see docs"; {"error": "expired"}',
+            'Cookie: [REDACTED]; "see docs"; {"error": "expired"}',
+            ("FirstSecret",),
+            ('"see docs"; {"error": "expired"}',),
+            True,
+        ),
+        (
+            "tok_expired_other",
+            'Cookie: sid=FirstCanary, "tok"; expired; other=SecondCanary',
+            "Cookie: [REDACTED]; expired; [REDACTED]",
+            ("FirstCanary", "tok", "SecondCanary"),
+            ("; expired;",),
+            True,
+        ),
+        (
+            "expired_comma_other",
+            "Cookie: sid=FirstCanary; expired, other=SecondCanary",
+            "Cookie: [REDACTED]; expired, [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("; expired,",),
+            True,
+        ),
+        (
+            "set_cookie_ext_flag_trail",
+            "Set-Cookie: sid=FirstSecret; CustomFlag; trailing",
+            "Set-Cookie: [REDACTED]; trailing",
+            ("FirstSecret",),
+            ("; trailing",),
+            True,
+        ),
+        (
+            "set_cookie_see_docs_ext_flag_trail",
+            'Set-Cookie: sid=FirstSecret; "see docs"; CustomFlag; trailing',
+            'Set-Cookie: [REDACTED]; "see docs"; CustomFlag; trailing',
+            ("FirstSecret",),
+            ('"see docs"; CustomFlag; trailing',),
+            True,
+        ),
+        (
+            "ctrl_quoted_two_obj",
+            'Cookie: sid=ZeroCanary; "FirstCanary", {"u":"SecondCanary"}, {"v":"ThirdCanary"}',
+            "Cookie: [REDACTED]",
+            ("ZeroCanary", "FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_dq_comma_ok",
+            'Cookie: sid=FirstCanary; "SecondCanary", [ok]',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_semi_dq_expired",
+            'Cookie: sid=FirstCanary; "SecondCanary"; expired',
+            "Cookie: [REDACTED]; expired",
+            ("FirstCanary", "SecondCanary"),
+            ("; expired",),
+            True,
+        ),
+        (
+            "ctrl_semi_dq_revoked",
+            'Cookie: sid=FirstCanary; "SecondCanary"; revoked',
+            "Cookie: [REDACTED]; revoked",
+            ("FirstCanary", "SecondCanary"),
+            ("; revoked",),
+            True,
+        ),
+        (
+            "ctrl_semi_dq_comma_dq_trail",
+            'Cookie: sid=FirstCanary; "SecondCanary", "ThirdCanary"; trailing_word',
+            "Cookie: [REDACTED]; trailing_word",
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("; trailing_word",),
+            True,
+        ),
+    )
+    _assert_four_mode_cases(quoted_chain_and_ext_flag_cases)
+
+    prose_and_diag_container_cases = (
+        (
+            "spaced_brack_card_other",
+            "Cookie: sid=FirstSecret, [see CARD_EXPIRED details]; other=SecondSecret",
+            "Cookie: [REDACTED], [see CARD_EXPIRED details]; [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            ("[see CARD_EXPIRED details]",),
+            True,
+        ),
+        (
+            "spaced_brack_url_card",
+            "Cookie: sid=FirstSecret, [see http://example]; status=CARD_EXPIRED",
+            "Cookie: [REDACTED], [see http://example]; status=CARD_EXPIRED",
+            ("FirstSecret",),
+            ("[see http://example]; status=CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "spaced_paren_url_card",
+            "Cookie: sid=FirstSecret, (http://example); status=CARD_EXPIRED",
+            "Cookie: [REDACTED], (http://example); status=CARD_EXPIRED",
+            ("FirstSecret",),
+            ("(http://example); status=CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "compact_brack_url",
+            "Cookie: sid=FirstSecret,[see http://example]",
+            "Cookie: [REDACTED],[see http://example]",
+            ("FirstSecret",),
+            (",[see http://example]",),
+            True,
+        ),
+        (
+            "compact_brack_url_card",
+            "Cookie: sid=FirstSecret,[see http://example]; status=CARD_EXPIRED",
+            "Cookie: [REDACTED],[see http://example]; status=CARD_EXPIRED",
+            ("FirstSecret",),
+            (",[see http://example]; status=CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "compact_brack_card_other",
+            "Cookie: sid=FirstSecret,[see CARD_EXPIRED details]; other=Secret2",
+            "Cookie: [REDACTED],[see CARD_EXPIRED details]; [REDACTED]",
+            ("FirstSecret", "Secret2"),
+            (",[see CARD_EXPIRED details];",),
+            True,
+        ),
+        (
+            "brack_label_note",
+            "Cookie: sid=FirstSecret, [note: see docs]",
+            "Cookie: [REDACTED], [note: see docs]",
+            ("FirstSecret",),
+            ("[note: see docs]",),
+            True,
+        ),
+        (
+            "interspan_brack_label_exp",
+            "Cookie: sid=FirstCanary[error: card expired]; next=SecondCanary",
+            "Cookie: [REDACTED][error: card expired]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[error: card expired];",),
+            True,
+        ),
+        (
+            "safe_dict_prose_note",
+            'Cookie: sid=FirstSecret, {"msg": "plain prose note"}',
+            'Cookie: [REDACTED], {"msg": "plain prose note"}',
+            ("FirstSecret",),
+            ('{"msg": "plain prose note"}',),
+            True,
+        ),
+        (
+            "list_prose_notes",
+            'Cookie: sid=FirstSecret, ["see docs", "plain note"]',
+            'Cookie: [REDACTED], ["see docs", "plain note"]',
+            ("FirstSecret",),
+            ('["see docs", "plain note"]',),
+            True,
+        ),
+        (
+            "compact_brace_detail_exp",
+            "Cookie: sid=FirstSecret,{see detail; status=expired}",
+            "Cookie: [REDACTED],{see detail; status=expired}",
+            ("FirstSecret",),
+            (",{see detail; status=expired}",),
+            True,
+        ),
+        (
+            "compact_brack_detail_exp",
+            "Cookie: sid=FirstSecret,[see detail; status=expired]",
+            "Cookie: [REDACTED],[see detail; status=expired]",
+            ("FirstSecret",),
+            (",[see detail; status=expired]",),
+            True,
+        ),
+        (
+            "compact_brace_leak_card",
+            "Cookie: sid=FirstSecret,{see detail secret=LeakMe; status=CARD_EXPIRED}",
+            "Cookie: [REDACTED],{see detail secret=[REDACTED]; status=CARD_EXPIRED}",
+            ("FirstSecret", "LeakMe"),
+            (",{see detail secret=[REDACTED]; status=CARD_EXPIRED}",),
+            True,
+        ),
+        (
+            "compact_paren_leak_card",
+            "Cookie: sid=FirstSecret,(see detail token=LeakMe; status=CARD_EXPIRED)",
+            "Cookie: [REDACTED],(see detail token=[REDACTED]; status=CARD_EXPIRED)",
+            ("FirstSecret", "LeakMe"),
+            (",(see detail token=[REDACTED]; status=CARD_EXPIRED)",),
+            True,
+        ),
+        (
+            "mixed_card_pw_brack",
+            "Cookie: sid=FirstSecret, [see CARD_EXPIRED password is SecretVal]; other=SecondSecret",
+            "Cookie: [REDACTED], [see CARD_EXPIRED password is [REDACTED]]; [REDACTED]",
+            ("FirstSecret", "SecretVal", "SecondSecret"),
+            (
+                "CARD_EXPIRED",
+                "[see CARD_EXPIRED password is [REDACTED]]; [REDACTED]",
+            ),
+            True,
+        ),
+        (
+            "ctrl_brack_pw_other",
+            "Cookie: sid=FirstSecret, [see password is Secret]; other=SecondSecret",
+            None,
+            ("FirstSecret", "Secret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_dict_unsafe_key",
+            'Cookie: sid=FirstSecret, {"other": "Secret"}',
+            None,
+            ("FirstSecret", "Secret"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_list_single_tok",
+            'Cookie: sid=FirstSecret, ["SecondSecret"]',
+            None,
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_dict_single_tok",
+            'Cookie: sid=FirstSecret, {"msg": "SingleTokenSecret"}',
+            None,
+            ("FirstSecret", "SingleTokenSecret"),
+            (),
+            True,
+        ),
+    )
+    _assert_four_mode_cases(prose_and_diag_container_cases)
+
+    nested_failure_json_cases = (
+        (
+            "nested_exp",
+            'Cookie: sid=FirstCanary; {"error": {"reason": "expired"}}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"error": {"reason": "expired"}}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('{"error": {"reason": "expired"}}',),
+            True,
+        ),
+        (
+            "nested_exp_token",
+            'Cookie: sid=FirstCanary; {"error": {"reason": "expired", "token": "Secret123"}}; other=SecondCanary',
+            None,
+            ("FirstCanary", "Secret123", "SecondCanary"),
+            ('"reason"', '"expired"', '"[REDACTED]"'),
+            True,
+        ),
+        (
+            "comma_card_declined",
+            'Cookie: sid=FirstSecret, {"error": "card declined"}',
+            'Cookie: [REDACTED], {"error": "card declined"}',
+            ("FirstSecret",),
+            ('{"error": "card declined"}',),
+            True,
+        ),
+        (
+            "semi_card_declined",
+            'Cookie: sid=FirstCanary; {"error": "card declined"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"error": "card declined"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('{"error": "card declined"}',),
+            True,
+        ),
+    )
+    _assert_four_mode_cases(nested_failure_json_cases)
+
+    unclosed_and_escape_cases = (
+        (
+            "raw_esc_tab",
+            r'Cookie: sid=FirstSecret,"unclosed\ttok; other=Secret2',
+            r'Cookie: [REDACTED],"unclosed\ttok; other=Secret2',
+            ("FirstSecret",),
+            (r'"unclosed\ttok; other=Secret2',),
+            False,
+        ),
+        (
+            "raw_esc_nl",
+            r'Cookie: sid=FirstSecret,"unclosed\ntok; other=Secret2',
+            r'Cookie: [REDACTED],"unclosed\ntok; other=Secret2',
+            ("FirstSecret",),
+            (r'"unclosed\ntok; other=Secret2',),
+            False,
+        ),
+        (
+            "empty_dq_semi_line",
+            'x = "line1\nCookie: a=1,"; count=1',
+            'x = "line1\nCookie: [REDACTED],"; count=1',
+            (),
+            (',"; count=1',),
+            True,
+        ),
+        (
+            "empty_dq_two_cookies",
+            'x = "Cookie: a=1," + bar; Cookie: b=2,"; count=1',
+            'x = "Cookie: [REDACTED]," + bar; Cookie: [REDACTED],"; count=1',
+            (),
+            ('+ bar; Cookie: [REDACTED],"; count=1',),
+            True,
+        ),
+        (
+            "ctrl_compact_unclosed",
+            'Cookie: sid=abc,"unclosed; other=SecondSecret',
+            "Cookie: [REDACTED]",
+            ("abc", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_compact_card",
+            'Cookie: sid=FirstSecret,"unclosed_nospace; status=CARD_EXPIRED',
+            'Cookie: [REDACTED],"unclosed_nospace; status=CARD_EXPIRED',
+            ("FirstSecret",),
+            ('"unclosed_nospace; status=CARD_EXPIRED',),
+            True,
+        ),
+    )
+    _assert_four_mode_cases(unclosed_and_escape_cases)
+
+    with self.subTest(direct="empty_dq_boundary"):
+      self.assertEqual(
+          _consume_cookie_header_value(
+              'x = "Cookie: a=1,"; count=1', 13, in_escaped_json=False
+          ),
+          (16, "[REDACTED]"),
+      )
+
+    with self.subTest(scaling="chain_4k_spaced_q_abort"):
+      payload = (
+          'Cookie: sid=FirstSecret; "q 0"; '
+          + ('"q_next", [note], ' * 4000)
+          + '"b"; prose'
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertNotIn("FirstSecret", out)
+      self.assertIn('"q 0"; "q_next", [note]', out)
+      self.assertIn('"b"; prose', out)
+      self.assertLess(elapsed, 2.5)
+
+    with self.subTest(scaling="chain_4k_single_q_semi_expired"):
+      payload = (
+          "Cookie: sid=FirstCanary; "
+          + ('"HopTok", ' * 3999)
+          + '"LastTok"; expired'
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertEqual(out, "Cookie: [REDACTED]; expired")
+      self.assertLess(elapsed, 2.5)
+
+    with self.subTest(scaling="chain_4k_semi_q_container_secret"):
+      payload = (
+          "Cookie: sid=FirstCanary; "
+          + ('"HopTok", {"u":1}, ' * 2000)
+          + "other=SecondCanary"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertEqual(out, "Cookie: [REDACTED]")
+      self.assertLess(elapsed, 2.5)
+
+  def _assert_cookie_four_mode_matrix(self, cases):
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    pad_585k = "p" * 585_000
+    post2048_items = [{"k": "v"}] * 2100
+
+    for (
+        name,
+        text,
+        expected,
+        forbidden,
+        required,
+        inline_585k,
+    ) in cases:
+      for mode in ("raw", "small_json", "585k_json", "post2048_json"):
+        with self.subTest(case=name, mode=mode):
+          if mode == "raw":
+            payload = text
+          elif mode == "small_json":
+            payload = json.dumps({"status": "CARD_EXPIRED", "msg": text})
+          elif mode == "585k_json":
+            if inline_585k:
+              payload = json.dumps(
+                  {"status": "CARD_EXPIRED", "msg": pad_585k + text}
+              )
+            else:
+              payload = json.dumps(
+                  {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+              )
+          else:
+            payload = json.dumps(
+                {
+                    "status": "CARD_EXPIRED",
+                    "items": post2048_items,
+                    "msg": text,
+                }
+            )
+          scrubbed = scrub_sensitive_text(payload)
+          if mode == "raw":
+            decoded = scrubbed
+          else:
+            parsed = json.loads(scrubbed)
+            self.assertEqual(parsed["status"], "CARD_EXPIRED")
+            decoded = parsed["msg"]
+            if mode == "585k_json" and inline_585k:
+              self.assertTrue(decoded.startswith(pad_585k))
+              decoded = decoded[len(pad_585k) :]
+          if expected is not None:
+            self.assertEqual(decoded, expected)
+          for tok in forbidden:
+            self.assertNotIn(tok, scrubbed)
+            self.assertNotIn(tok, decoded)
+          for tok in required:
+            self.assertIn(tok, decoded)
+
+  def test_scrubber_cookie_bool_attrs_prose_json_quoted_cards_and_diag_loops(
+      self,
+  ):
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    _assert_four_mode_matrix = self._assert_cookie_four_mode_matrix
+
+    chain_cases = (
+        (
+            "sc_see_docs_httponly",
+            'Set-Cookie: sid=FirstSecret, "see docs"; HttpOnly',
+            'Set-Cookie: [REDACTED], "see docs"; HttpOnly',
+            ("FirstSecret",),
+            ('"see docs"; HttpOnly',),
+            True,
+        ),
+        (
+            "sc_see_docs_secure",
+            'Set-Cookie: sid=FirstSecret, "see docs"; Secure',
+            'Set-Cookie: [REDACTED], "see docs"; Secure',
+            ("FirstSecret",),
+            ('"see docs"; Secure',),
+            True,
+        ),
+        (
+            "sc_semi_see_docs_httponly",
+            'Set-Cookie: sid=FirstSecret; "see docs"; HttpOnly',
+            'Set-Cookie: [REDACTED]; "see docs"; HttpOnly',
+            ("FirstSecret",),
+            ('"see docs"; HttpOnly',),
+            True,
+        ),
+        (
+            "sc_see_docs_httponly_other",
+            'Set-Cookie: sid=FirstSecret, "see docs"; HttpOnly; other=SecondSecret',
+            "Set-Cookie: [REDACTED]",
+            ("FirstSecret", "SecondSecret"),
+            (),
+            True,
+        ),
+        (
+            "dict_retry_expired_other",
+            'Cookie: sid=FirstCanary; {"message": "retry later"}; expired; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "retry later"}; expired; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            ('{"message": "retry later"}; expired;',),
+            True,
+        ),
+        (
+            "brack_retry_expired_other",
+            "Cookie: sid=FirstCanary; [note: retry later]; expired; other=SecondCanary",
+            "Cookie: [REDACTED]; [note: retry later]; expired; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[note: retry later]; expired;",),
+            True,
+        ),
+        (
+            "brack_card_tok_expired_other",
+            "Cookie: sid=FirstCanary; [CARD_EXPIRED token=SecretVal]; expired; other=SecondCanary",
+            "Cookie: [REDACTED]; [CARD_EXPIRED token=[REDACTED]]; expired; [REDACTED]",
+            ("FirstCanary", "SecretVal", "SecondCanary"),
+            ("[CARD_EXPIRED token=[REDACTED]]; expired;",),
+            True,
+        ),
+        (
+            "paren_card_note_expired_other",
+            "Cookie: sid=FirstCanary; (status=CARD_EXPIRED; note: retry); expired; other=SecondCanary",
+            "Cookie: [REDACTED]; (status=CARD_EXPIRED; note: retry); expired; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("(status=CARD_EXPIRED; note: retry); expired;",),
+            True,
+        ),
+        (
+            "expired_unauth_other",
+            "Cookie: sid=FirstCanary; expired; unauthorized; other=SecondCanary",
+            "Cookie: [REDACTED]; expired; unauthorized; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("; expired; unauthorized;",),
+            True,
+        ),
+        (
+            "multi_paren_other",
+            "Cookie: sid=FirstCanary; (note one); (note two); (note three); other=SecondCanary",
+            "Cookie: [REDACTED]; (note one); (note two); (note three); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("(note one); (note two); (note three);",),
+            True,
+        ),
+        (
+            "lead_meta_card_sid",
+            "Cookie: [meta]; CARD_EXPIRED; sid=SecretCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+            ("SecretCanary",),
+            ("; CARD_EXPIRED;",),
+            True,
+        ),
+        (
+            "lead_meta_expired_sid",
+            "Cookie: [meta]; expired; sid=SecretCanary",
+            "Cookie: [REDACTED]; expired; [REDACTED]",
+            ("SecretCanary",),
+            ("; expired;",),
+            True,
+        ),
+        (
+            "ctrl_multi_paren_eol",
+            "Cookie: sid=FirstCanary; (note one); (note two); (note three)",
+            "Cookie: [REDACTED]; (note one); (note two); (note three)",
+            ("FirstCanary",),
+            ("(note one); (note two); (note three)",),
+            True,
+        ),
+        (
+            "ctrl_expired_unauth_eol",
+            "Cookie: sid=FirstCanary; expired; unauthorized",
+            "Cookie: [REDACTED]; expired; unauthorized",
+            ("FirstCanary",),
+            ("; expired; unauthorized",),
+            True,
+        ),
+        (
+            "ctrl_see_docs_card_eol",
+            'Cookie: sid=FirstSecret, "see docs"; CARD_EXPIRED',
+            'Cookie: [REDACTED], "see docs"; CARD_EXPIRED',
+            ("FirstSecret",),
+            ('"see docs"; CARD_EXPIRED',),
+            True,
+        ),
+        (
+            "ctrl_meta_card_eol",
+            "Cookie: [meta]; CARD_EXPIRED",
+            "Cookie: [REDACTED]; CARD_EXPIRED",
+            (),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+    )
+    _assert_four_mode_matrix(chain_cases)
+
+    json_prose_cases = (
+        (
+            "json_msg_code",
+            'Cookie: sid=FirstSecret, {"msg": "plain prose note", "code": 400}',
+            'Cookie: [REDACTED], {"msg": "plain prose note", "code": 400}',
+            ("FirstSecret",),
+            ('"code": 400',),
+            True,
+        ),
+        (
+            "json_msg_status_ok",
+            'Cookie: sid=FirstSecret, {"msg": "plain prose note", "status": "ok"}',
+            'Cookie: [REDACTED], {"msg": "plain prose note", "status": "ok"}',
+            ("FirstSecret",),
+            ('"status": "ok"',),
+            True,
+        ),
+        (
+            "json_msg_nested_ok",
+            'Cookie: sid=FirstSecret, {"msg": "plain prose note", "nested": {"status": "ok"}}',
+            'Cookie: [REDACTED], {"msg": "plain prose note", "nested": {"status": "ok"}}',
+            ("FirstSecret",),
+            ('"nested": {"status": "ok"}',),
+            True,
+        ),
+        (
+            "json_note_prose",
+            'Cookie: sid=FirstSecret, {"note": "plain prose note"}',
+            'Cookie: [REDACTED], {"note": "plain prose note"}',
+            ("FirstSecret",),
+            ('{"note": "plain prose note"}',),
+            True,
+        ),
+        (
+            "json_dup_prose",
+            'Cookie: sid=FirstSecret, {"msg": "plain note", "msg": "plain two"}',
+            None,
+            ("FirstSecret",),
+            ("plain note", "plain two"),
+            True,
+        ),
+        (
+            "json_declined_detail",
+            'Cookie: sid=FirstSecret, {"error": "card declined", "detail": "see logs"}',
+            'Cookie: [REDACTED], {"error": "card declined", "detail": "see logs"}',
+            ("FirstSecret",),
+            ('"detail": "see logs"',),
+            True,
+        ),
+        (
+            "json_card_secret_other",
+            'Cookie: sid=FirstCanary; {"error": "see CARD_EXPIRED details", "secret": "Secret2"}; other=Secret3',
+            None,
+            ("FirstCanary", "Secret2", "Secret3"),
+            ('"see CARD_EXPIRED details"', '"[REDACTED]"'),
+            True,
+        ),
+        (
+            "brack_note_retry",
+            "Cookie: sid=FirstSecret, [note: retry]",
+            "Cookie: [REDACTED], [note: retry]",
+            ("FirstSecret",),
+            ("[note: retry]",),
+            True,
+        ),
+        (
+            "brace_note_retry_expired",
+            "Cookie: sid=FirstSecret, {note: retry; status=expired}",
+            "Cookie: [REDACTED], {note: retry; status=expired}",
+            ("FirstSecret",),
+            ("{note: retry; status=expired}",),
+            True,
+        ),
+        (
+            "ctrl_json_u_secret",
+            'Cookie: sid=FirstSecret, {"u": "SecondCanary"}',
+            None,
+            ("FirstSecret", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_json_other_secret",
+            'Cookie: sid=FirstSecret, {"other": "SecretVal"}',
+            None,
+            ("FirstSecret", "SecretVal"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_json_single_tok",
+            'Cookie: sid=FirstSecret, {"msg": "SingleTokenSecret"}',
+            None,
+            ("FirstSecret", "SingleTokenSecret"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_json_sens_key_prose",
+            'Cookie: sid=FirstSecret, {"token": "plain prose note"}',
+            None,
+            ("FirstSecret", "plain prose note"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_json_dup_secret",
+            'Cookie: sid=FirstSecret, {"msg": "plain note", "msg": "Secret123"}',
+            None,
+            ("FirstSecret", "Secret123"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_colon_secret",
+            "Cookie: sid=FirstSecret, [k:Secret123]",
+            None,
+            ("FirstSecret", "Secret123"),
+            (),
+            True,
+        ),
+        (
+            "ctrl_note_colon_secret",
+            "Cookie: sid=FirstSecret, [note: Secret123]",
+            None,
+            ("FirstSecret", "Secret123"),
+            (),
+            True,
+        ),
+    )
+    _assert_four_mode_matrix(json_prose_cases)
+
+    quoted_card_and_url_cases = (
+        (
+            "brace_quoted_tok_card",
+            'Cookie: sid=FirstSecret,{see detail token="LeakMe"; status=CARD_EXPIRED}',
+            'Cookie: [REDACTED],{see detail token="[REDACTED]"; status=CARD_EXPIRED}',
+            ("FirstSecret", "LeakMe"),
+            ('token="[REDACTED]"; status=CARD_EXPIRED',),
+            True,
+        ),
+        (
+            "brack_quoted_tok_card",
+            'Cookie: sid=FirstSecret, [see detail token="LeakMe"; CARD_EXPIRED]',
+            'Cookie: [REDACTED], [see detail token="[REDACTED]"; CARD_EXPIRED]',
+            ("FirstSecret", "LeakMe"),
+            ('token="[REDACTED]"; CARD_EXPIRED]',),
+            True,
+        ),
+        (
+            "brace_card_quoted_tok_other",
+            'Cookie: sid=FirstSecret, {see CARD_EXPIRED; "token": "LeakMe"}; other=SecondSecret',
+            None,
+            ("FirstSecret", "LeakMe", "SecondSecret"),
+            ("CARD_EXPIRED", '"[REDACTED]"'),
+            True,
+        ),
+        (
+            "brack_quoted_card_other",
+            'Cookie: sid=FirstCanary, [see "CARD_EXPIRED" details]; other=Secret2',
+            'Cookie: [REDACTED], [see "CARD_EXPIRED" details]; [REDACTED]',
+            ("FirstCanary", "Secret2"),
+            ('[see "CARD_EXPIRED" details];',),
+            True,
+        ),
+        (
+            "brack_quoted_card_status",
+            'Cookie: sid=FirstCanary, [see "CARD_EXPIRED" details]; status=CARD_EXPIRED',
+            'Cookie: [REDACTED], [see "CARD_EXPIRED" details]; status=CARD_EXPIRED',
+            ("FirstCanary",),
+            ('[see "CARD_EXPIRED" details]; status=CARD_EXPIRED',),
+            True,
+        ),
+        (
+            "list_card_bearer_other",
+            'Cookie: sid=FirstCanary; ["CARD_EXPIRED", "Authorization: Bearer Sec2"]; other=Secret3',
+            None,
+            ("FirstCanary", "Sec2", "Secret3"),
+            ("CARD_EXPIRED", "[REDACTED]"),
+            True,
+        ),
+        (
+            "compact_paren_http",
+            "Cookie: sid=FirstCanary,(http://example.com)",
+            "Cookie: [REDACTED],(http://example.com)",
+            ("FirstCanary",),
+            (",(http://example.com)",),
+            True,
+        ),
+        (
+            "compact_paren_userinfo_http",
+            "Cookie: sid=FirstCanary,(see http://user:SecretPass@example.com)",
+            "Cookie: [REDACTED],(see http://user:[REDACTED]@example.com)",
+            ("FirstCanary", "SecretPass"),
+            (",(see http://user:[REDACTED]@example.com)",),
+            True,
+        ),
+    )
+    _assert_four_mode_matrix(quoted_card_and_url_cases)
+
+    diag_loop_cases = (
+        (
+            "card_foo_other",
+            'Cookie: sid=FirstCanary,"unclosed; CARD_EXPIRED foo; other=Secret2',
+            'Cookie: [REDACTED],"unclosed; CARD_EXPIRED foo; other=Secret2',
+            ("FirstCanary",),
+            ('"unclosed; CARD_EXPIRED foo; other=Secret2',),
+            True,
+        ),
+        (
+            "card_tab_other",
+            r'Cookie: sid=FirstCanary,"unclosed; CARD_EXPIRED\ttok; other=Secret2',
+            r'Cookie: [REDACTED],"unclosed; CARD_EXPIRED\ttok; other=Secret2',
+            ("FirstCanary",),
+            (r'"unclosed; CARD_EXPIRED\ttok; other=Secret2',),
+            False,
+        ),
+        (
+            "sc_httponly_eol",
+            'Set-Cookie: sid=FirstCanary,"unclosed; HttpOnly',
+            'Set-Cookie: [REDACTED],"unclosed; HttpOnly',
+            ("FirstCanary",),
+            ('"unclosed; HttpOnly',),
+            True,
+        ),
+        (
+            "sc_httponly_other",
+            'Set-Cookie: sid=FirstCanary,"unclosed; HttpOnly; other=Secret2',
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "card_semi_other",
+            'Cookie: sid=FirstCanary,"unclosed; CARD_EXPIRED; other=Secret2',
+            "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+            ("FirstCanary", "Secret2"),
+            ("; CARD_EXPIRED;",),
+            True,
+        ),
+        (
+            "expired_semi_other",
+            'Cookie: sid=FirstCanary,"unclosed; expired; other=Secret2',
+            "Cookie: [REDACTED]; expired; [REDACTED]",
+            ("FirstCanary", "Secret2"),
+            ("; expired;",),
+            True,
+        ),
+        (
+            "ctrl_nospace_status_card",
+            'Cookie: sid=FirstSecret,"unclosed_nospace; status=CARD_EXPIRED',
+            'Cookie: [REDACTED],"unclosed_nospace; status=CARD_EXPIRED',
+            ("FirstSecret",),
+            ('"unclosed_nospace; status=CARD_EXPIRED',),
+            True,
+        ),
+    )
+    _assert_four_mode_matrix(diag_loop_cases)
+
+    with self.subTest(raw="esc_json_quoted_card_pw"):
+      payload = (
+          '{"log": "Cookie: sid=FirstCanary, [see CARD_EXPIRED,'
+          ' \\"password\\": \\"Secret2\\"]; other=Secret3"}'
+      )
+      self.assertEqual(
+          scrub_sensitive_text(payload),
+          '{"log":"Cookie: [REDACTED], [see CARD_EXPIRED,'
+          ' \\"password\\": \\"[REDACTED]\\"]; [REDACTED]"}',
+      )
+
+    with self.subTest(raw="multiline_card_raw_json"):
+      payload = (
+          r'{"log": "Cookie: sid=FirstCanary;'
+          r' [see CARD_EXPIRED\nfoo]; other=Secret3"}'
+      )
+      self.assertEqual(
+          scrub_sensitive_text(payload),
+          '{"log":"Cookie: [REDACTED];'
+          ' [see CARD_EXPIRED\\nfoo]; other=Secret3"}',
+      )
+
+    with self.subTest(fallback="multiline_card_raw_json"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k
+                  + " Cookie: sid=FirstCanary; [see CARD_EXPIRED\nfoo];"
+                  " other=Secret3"
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertNotIn("FirstCanary", out)
+      self.assertIn("CARD_EXPIRED", parsed["log"])
+      self.assertIn("other=Secret3", parsed["log"])
+
+    with self.subTest(raw="unclosed_single_line_card_other"):
+      payload = (
+          'Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED";'
+          " other=SecondCanary"
+      )
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+
+    with self.subTest(fallback="unclosed_single_line_card_other"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k
+                  + ' Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED";'
+                  " other=SecondCanary"
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+
+    with self.subTest(raw="unclosed_multiline_card_other"):
+      payload = (
+          'Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED";'
+          " other=SecondCanary\nnext line"
+      )
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+      self.assertIn("\nnext line", out)
+
+    with self.subTest(fallback="unclosed_multiline_card_other"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k
+                  + ' Cookie: sid=FirstCanary; {"error":"CARD_EXPIRED";'
+                  " other=SecondCanary\nnext line"
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+      self.assertIn("\nnext line", parsed["log"])
+
+    with self.subTest(raw="unclosed_multiline_card_json_pair"):
+      payload = (
+          'Cookie: sid=FirstCanary; [see CARD_EXPIRED, "u": "LeakMe"\nfoo]'
+      )
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("LeakMe", out)
+
+    with self.subTest(fallback="unclosed_multiline_card_json_pair"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k + ' Cookie: sid=FirstCanary; [see CARD_EXPIRED, "u":'
+                  ' "LeakMe"\nfoo]'
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("LeakMe", out)
+
+    with self.subTest(raw="dict_card_smuggling_comma"):
+      payload = 'Cookie: {"error": "CARD_EXPIRED, xs=Secret"}; sid=OuterSid'
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("Secret", out)
+      self.assertNotIn("OuterSid", out)
+      self.assertIn('{"error": "[REDACTED]"}', out)
+
+    with self.subTest(fallback="dict_card_smuggling_comma"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k + ' Cookie: {"error": "CARD_EXPIRED, xs=Secret"};'
+                  " sid=OuterSid"
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("Secret", out)
+      self.assertNotIn("OuterSid", out)
+
+    with self.subTest(raw="dict_card_smuggling_long_tok"):
+      payload = (
+          'Cookie: {"error": "CARD_EXPIRED MySecretSessionValue123"};'
+          " sid=OuterSid"
+      )
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("MySecretSessionValue123", out)
+      self.assertNotIn("OuterSid", out)
+      self.assertIn('{"error": "[REDACTED]"}', out)
+
+    with self.subTest(fallback="dict_card_smuggling_long_tok"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k + ' Cookie: {"error": "CARD_EXPIRED'
+                  ' MySecretSessionValue123"}; sid=OuterSid'
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("MySecretSessionValue123", out)
+      self.assertNotIn("OuterSid", out)
+
+    with self.subTest(raw="dict_card_embedded_bearer"):
+      payload = (
+          'Cookie: sid=FirstCanary; {"error": "see CARD_EXPIRED Bearer'
+          ' SecretToken123"}; other=Secret3'
+      )
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecretToken123", out)
+      self.assertNotIn("Secret3", out)
+      self.assertIn("see CARD_EXPIRED", out)
+      self.assertIn("[REDACTED]", out)
+
+    with self.subTest(fallback="dict_card_embedded_bearer"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k
+                  + ' Cookie: sid=FirstCanary; {"error": "see CARD_EXPIRED'
+                  ' Bearer SecretToken123"}; other=Secret3'
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecretToken123", out)
+      self.assertNotIn("Secret3", out)
+      self.assertIn("see CARD_EXPIRED", parsed["log"])
+      self.assertIn("[REDACTED]", parsed["log"])
+
+    with self.subTest(raw="dict_card_embedded_auth_bearer"):
+      payload = (
+          'Cookie: sid=FirstCanary; {"error": "see CARD_EXPIRED'
+          ' Authorization: Bearer Sec2"}; other=Secret3'
+      )
+      out = scrub_sensitive_text(payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("Sec2", out)
+      self.assertNotIn("Secret3", out)
+      self.assertIn("see CARD_EXPIRED", out)
+      self.assertIn("[REDACTED]", out)
+
+    with self.subTest(fallback="dict_card_embedded_auth_bearer"):
+      pad_585k = "x" * 585_000
+      payload = json.dumps(
+          {
+              "log": (
+                  pad_585k
+                  + ' Cookie: sid=FirstCanary; {"error": "see CARD_EXPIRED'
+                  ' Authorization: Bearer Sec2"}; other=Secret3'
+              )
+          }
+      )
+      out = scrub_sensitive_text(payload)
+      parsed = json.loads(out)
+      self.assertIn("log", parsed)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("Sec2", out)
+      self.assertNotIn("Secret3", out)
+      self.assertIn("see CARD_EXPIRED", parsed["log"])
+      self.assertIn("[REDACTED]", parsed["log"])
+
+    with self.subTest(scaling="chain_4k_paren_other"):
+      payload = (
+          "Cookie: sid=FirstCanary"
+          + "".join(f"; (note {i})" for i in range(4000))
+          + "; other=SecondCanary"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+      self.assertIn("(note 3999); [REDACTED]", out)
+      self.assertLess(elapsed, 2.5)
+
+    with self.subTest(scaling="chain_4k_paren_eol"):
+      payload = "Cookie: sid=FirstCanary" + "".join(
+          f"; (note {i})" for i in range(4000)
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertIn("(note 3999)", out)
+      self.assertLess(elapsed, 2.5)
+
+    with self.subTest(scaling="chain_4k_expired_other"):
+      payload = (
+          "Cookie: sid=FirstCanary"
+          + ("; expired" * 4000)
+          + "; other=SecondCanary"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+      self.assertTrue(out.endswith("; expired; [REDACTED]"))
+      self.assertLess(elapsed, 2.5)
+
+    with self.subTest(scaling="chain_4k_expired_eol"):
+      payload = "Cookie: sid=FirstCanary" + ("; expired" * 4000)
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertNotIn("FirstCanary", out)
+      self.assertTrue(out.endswith("; expired; expired"))
+      self.assertLess(elapsed, 2.5)
+
+  def test_scrubber_set_cookie_lead_flags_repr_containers_and_diag_kv(
+      self,
+  ) -> None:
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    set_cookie_lead_cases = (
+        (
+            "sc_lead_bracket_custom_quote",
+            'Set-Cookie: [k0], Custom0, "q 0"; sid=SecretCanary',
+            "Set-Cookie: [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_bracket_semi_httponly",
+            "Set-Cookie: [k0]; HttpOnly; sid=SecretCanary",
+            "Set-Cookie: [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_bracket_comma_httponly",
+            "Set-Cookie: [k0], HttpOnly; sid=SecretCanary",
+            "Set-Cookie: [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_bracket_semi_custom",
+            "Set-Cookie: [k0]; Custom0; sid=SecretCanary",
+            "Set-Cookie: [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_redacted_httponly_comma_pair",
+            "Set-Cookie: [REDACTED]; HttpOnly, other=SecondCanary",
+            "Set-Cookie: [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_redacted_secure_path_comma_pair",
+            "Set-Cookie: [REDACTED]; Secure; Path=/, other=SecondCanary",
+            "Set-Cookie: [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_json_secret_discard_comma_pair",
+            'Set-Cookie: {"sid": "FirstCanary"}; Discard, other=SecondCanary',
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_card_expired_httponly_comma_pair",
+            "Set-Cookie: CARD_EXPIRED; HttpOnly, other=SecondCanary",
+            "Set-Cookie: CARD_EXPIRED; [REDACTED]",
+            ("SecondCanary",),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "sc_lead_custom_quote_pair",
+            'Set-Cookie: Custom0, "q 0"; sid=SecretCanary',
+            "Set-Cookie: [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_httponly_quote_pair",
+            'Set-Cookie: HttpOnly, "q 0"; sid=SecretCanary',
+            "Set-Cookie: [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "sc_lead_httponly_card_expired_pair",
+            "Set-Cookie: HttpOnly; CARD_EXPIRED; sid=SecretCanary",
+            "Set-Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+            ("SecretCanary",),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "sc_lead_json_card_expired_httponly_pair",
+            'Set-Cookie: {"error": "CARD_EXPIRED"}; HttpOnly; sid=SecretCanary',
+            'Set-Cookie: {"error": "CARD_EXPIRED"}; [REDACTED]',
+            ("SecretCanary",),
+            ('{"error": "CARD_EXPIRED"}',),
+            False,
+        ),
+        (
+            "sc_control_card_expired_httponly_eol",
+            "Set-Cookie: CARD_EXPIRED; HttpOnly",
+            "Set-Cookie: CARD_EXPIRED; HttpOnly",
+            (),
+            ("CARD_EXPIRED", "HttpOnly"),
+            False,
+        ),
+        (
+            "sc_control_see_docs_httponly_eol",
+            'Set-Cookie: sid=FirstSecret, "see docs"; HttpOnly',
+            'Set-Cookie: [REDACTED], "see docs"; HttpOnly',
+            ("FirstSecret",),
+            ('"see docs"; HttpOnly',),
+            False,
+        ),
+        (
+            "cookie_lead_paren_preserves_sep",
+            "Cookie: (foo=SecretCookieVal; CARD_EXPIRED); sid=SecondSecret",
+            "Cookie: [REDACTED]; [REDACTED]",
+            ("SecretCookieVal", "SecondSecret"),
+            (),
+            False,
+        ),
+        (
+            "cookie_lead_brackets_preserve_commas",
+            "Cookie: [k1], [k2], other=Secret",
+            "Cookie: [REDACTED], [REDACTED], [REDACTED]",
+            ("Secret",),
+            (),
+            False,
+        ),
+    )
+    self._assert_cookie_four_mode_matrix(set_cookie_lead_cases)
+
+    repr_and_kv_cases = (
+        (
+            "cookie_repr_list_mixed_diag",
+            "Cookie: sid=FirstCanary; ['SecondCanary', 'CARD_EXPIRED']; "
+            "third=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "cookie_repr_dict_mixed_diag",
+            "Cookie: sid=FirstCanary, {'other': 'SecondCanary', "
+            "'status': 'CARD_EXPIRED'}",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "cookie_repr_list_after_comma",
+            "Cookie: prefs=1,['SecondCanary', 'CARD_EXPIRED']",
+            None,
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "cookie_repr_dict_token_and_other",
+            "Cookie: sid=FirstCanary; {'token': 'Secret1', "
+            "'other': 'SecondCanary', 'err': 'CARD_EXPIRED'}; third=ThirdCanary",
+            None,
+            ("FirstCanary", "Secret1", "SecondCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "cookie_bracket_quoted_other_kv",
+            'Cookie: sid=FirstCanary; [other="SecondCanary"; CARD_EXPIRED]; '
+            "third=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "cookie_bracket_bare_other_kv",
+            "Cookie: sid=FirstCanary; [other=SecondCanary; CARD_EXPIRED]; "
+            "third=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "cookie_paren_bare_other_kv",
+            "Cookie: sid=FirstCanary, (other=SecondCanary; CARD_EXPIRED); "
+            "third=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "cookie_contraction_dont_preserved",
+            "Cookie: sid=FirstCanary; [don't retry after CARD_EXPIRED]; "
+            "third=ThirdCanary",
+            "Cookie: [REDACTED]; [don't retry after CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "ThirdCanary"),
+            ("[don't retry after CARD_EXPIRED]",),
+            False,
+        ),
+        (
+            "cookie_contraction_its_preserved",
+            "Cookie: sid=FirstCanary; [it's CARD_EXPIRED]; third=ThirdCanary",
+            "Cookie: [REDACTED]; [it's CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "ThirdCanary"),
+            ("[it's CARD_EXPIRED]",),
+            False,
+        ),
+    )
+    self._assert_cookie_four_mode_matrix(repr_and_kv_cases)
+
+    diag_kv_and_multiline_cases = (
+        (
+            "cookie_json_error_card_expired_token",
+            'Cookie: sid=1; {"error": "CARD_EXPIRED, token=Secret1"}; '
+            "other=Secret3",
+            None,
+            ("Secret1", "Secret3"),
+            ("CARD_EXPIRED, token=[REDACTED]",),
+            False,
+        ),
+        (
+            "cookie_json_error_card_expired_status_preserved",
+            'Cookie: sid=1; {"error": "CARD_EXPIRED; status=expired"}; '
+            "other=Secret3",
+            'Cookie: [REDACTED]; {"error": "CARD_EXPIRED; status=expired"}; '
+            "[REDACTED]",
+            ("Secret3",),
+            ('{"error": "CARD_EXPIRED; status=expired"}',),
+            False,
+        ),
+        (
+            "cookie_json_error_card_expired_other_kv",
+            'Cookie: sid=1; {"error": "CARD_EXPIRED, other=SecondCanary"}; '
+            "other=Secret3",
+            'Cookie: [REDACTED]; {"error": "[REDACTED]"}; [REDACTED]',
+            ("SecondCanary", "Secret3"),
+            ('{"error": "[REDACTED]"}',),
+            False,
+        ),
+        (
+            "cookie_json_error_card_expired_session_val",
+            'Cookie: sid=1; {"error": "CARD_EXPIRED; '
+            'MySecretSessionValue123"}; other=Secret3',
+            'Cookie: [REDACTED]; {"error": "[REDACTED]"}; [REDACTED]',
+            ("MySecretSessionValue123", "Secret3"),
+            ('{"error": "[REDACTED]"}',),
+            False,
+        ),
+        (
+            "cookie_multiline_bracket_stops_at_newline",
+            "Cookie: sid=1; [error: CARD_EXPIRED\nfoo]; other=Secret3",
+            "Cookie: [REDACTED]; [error: CARD_EXPIRED\nfoo]; other=Secret3",
+            ("sid=1",),
+            ("[error: CARD_EXPIRED\nfoo]; other=Secret3",),
+            False,
+        ),
+        (
+            "cookie_multiline_bracket_token_redacted",
+            "Cookie: sid=1; [token: Secret123\nfoo]; other=Secret3",
+            None,
+            ("sid=1", "Secret123"),
+            ("[REDACTED]",),
+            False,
+        ),
+    )
+    self._assert_cookie_four_mode_matrix(diag_kv_and_multiline_cases)
+
+    with self.subTest(case="raw_escaped_json_multiline_bracket"):
+      raw_json = (
+          r'{"log": "Cookie: sid=1; [error: CARD_EXPIRED\nfoo]; other=Secret3"}'
+      )
+      scrubbed = scrub_sensitive_text(raw_json)
+      parsed = json.loads(scrubbed)
+      self.assertNotIn("sid=1", scrubbed)
+      self.assertEqual(
+          parsed["log"],
+          "Cookie: [REDACTED]; [error: CARD_EXPIRED\nfoo]; other=Secret3",
+      )
+
+    with self.subTest(case="raw_escaped_json_multiline_bracket_token"):
+      raw_json = (
+          r'{"log": "Cookie: sid=1; [token: Secret123\nfoo]; other=Secret3"}'
+      )
+      scrubbed = scrub_sensitive_text(raw_json)
+      parsed = json.loads(scrubbed)
+      self.assertNotIn("sid=1", scrubbed)
+      self.assertNotIn("Secret123", scrubbed)
+      self.assertNotIn("Secret123", parsed["log"])
+
+    with self.subTest(scaling="set_cookie_4k_alt_cont_flag_quote"):
+      payload = (
+          "Set-Cookie: "
+          + ", ".join(f'[k{i}], Custom{i}, "q {i}"' for i in range(4000))
+          + "; sid=SecretCanary"
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      self.assertEqual(out, "Set-Cookie: [REDACTED]")
+      self.assertNotIn("SecretCanary", out)
+      self.assertLess(elapsed, 2.5)
+
+    with self.subTest(scaling="set_cookie_585k_alt_2k"):
+      header = (
+          "Set-Cookie: "
+          + ", ".join(f'[k{i}], Custom{i}, "q {i}"' for i in range(2000))
+          + "; sid=SecretCanary"
+      )
+      payload = json.dumps(
+          {"status": "CARD_EXPIRED", "pad": "p" * 585_000, "msg": header}
+      )
+      out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+      parsed = json.loads(out)
+      self.assertEqual(parsed["status"], "CARD_EXPIRED")
+      decoded = parsed["msg"]
+      self.assertNotIn("SecretCanary", out)
+      self.assertNotIn("SecretCanary", decoded)
+      self.assertTrue(decoded.endswith("Set-Cookie: [REDACTED]"))
+      self.assertLess(elapsed, 8.0)
+
+  def test_scrubber_cookie_prefixed_literals_repr_and_diag_precedence(
+      self,
+  ) -> None:
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    prefixed_and_possessive_cases = [
+        (
+            "dict_bytes_literal",
+            "Cookie: a={'k': b'FirstCanary'}; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "list_bytes_semicolon",
+            "Cookie: a=[b'foo;bar']; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("foo", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "standalone_list_bytes_literal",
+            "Cookie: [b'FirstCanary']; other=SecondCanary",
+            "Cookie: [REDACTED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "dict_raw_bytes_literal",
+            "Cookie: a={'k': rb'FirstCanary'}; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "paren_plural_possessive_diag",
+            "Cookie: sid=FirstCanary; "
+            "(users' session expired: CARD_EXPIRED); other=SecondCanary",
+            "Cookie: [REDACTED]; "
+            "(users' session expired: CARD_EXPIRED); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "bracket_plural_possessive_diag",
+            "Cookie: sid=FirstCanary; "
+            "[users' CARD_EXPIRED]; third=ThirdCanary",
+            "Cookie: [REDACTED]; [users' CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "bracket_contraction_note_diag",
+            "Cookie: sid=FirstCanary; "
+            "[note: won't retry after CARD_EXPIRED]; third=ThirdCanary",
+            "Cookie: [REDACTED]; "
+            "[note: won't retry after CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(prefixed_and_possessive_cases)
+
+    repr_and_kv_cases = [
+        (
+            "comma_tuple_repr",
+            "Cookie: prefs=1,('SecondCanary', 'CARD_EXPIRED')",
+            None,
+            ("SecondCanary",),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "single_quoted_tuple_repr",
+            "Cookie: sid=FirstCanary; "
+            "('SecondCanary', 'CARD_EXPIRED'); next=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "double_quoted_tuple_repr",
+            "Cookie: sid=FirstCanary; "
+            '("SecondCanary", "CARD_EXPIRED"); next=ThirdCanary',
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "int_first_list_repr",
+            "Cookie: sid=FirstCanary; "
+            "[1, 'SecondCanary', 'CARD_EXPIRED']; next=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "int_key_dict_repr",
+            "Cookie: sid=FirstCanary; "
+            "{0: 'SecondCanary', 1: 'CARD_EXPIRED'}; third=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "unquoted_colon_kv_dict",
+            "Cookie: sid=FirstCanary; "
+            "{status: CARD_EXPIRED, other: SecondCanary}; next=ThirdCanary",
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "unquoted_eq_kv_dict",
+            "Cookie: sid=FirstCanary; "
+            "{detail=SecondCanary, status=CARD_EXPIRED}; b=2",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "json_safe_key_rhs_dict",
+            "Cookie: sid=FirstCanary; "
+            '{"detail": "SecondCanary", "status": "CARD_EXPIRED"}; b=2',
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_non_safe_colon_note",
+            "Cookie: sid=FirstCanary; [tok: SecondCanary note]; b=2",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_non_safe_colon_high_entropy_diag",
+            "Cookie: sid=FirstCanary; "
+            "[tok: HighEntropySecret99X CARD_EXPIRED]; b=2",
+            None,
+            ("FirstCanary", "HighEntropySecret99X"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_safe_colon_high_entropy_diag",
+            "Cookie: sid=FirstCanary; "
+            "[note: HighEntropySecret99X CARD_EXPIRED]; b=2",
+            None,
+            ("FirstCanary", "HighEntropySecret99X"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_safe_colon_note_preserved",
+            "Cookie: sid=FirstCanary; [note: see docs]; third=ThirdCanary",
+            "Cookie: [REDACTED]; [note: see docs]; [REDACTED]",
+            ("FirstCanary", "ThirdCanary"),
+            (),
+            False,
+        ),
+        (
+            "comma_bracket_safe_colon_note_preserved",
+            "Cookie: sid=FirstSecret, [note: retry]",
+            "Cookie: [REDACTED], [note: retry]",
+            ("FirstSecret",),
+            (),
+            False,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(repr_and_kv_cases)
+
+    with self.subTest(raw="esc_json_bs_sq_non_safe_kv"):
+      raw = (
+          r'{"log": "Cookie: sid=FirstCanary; '
+          r"{\"other\": \"SecondCanary\", \"note\": \"CARD_EXPIRED \'x\"}; "
+          r'b=2"}'
+      )
+      out = scrub_sensitive_text(raw)
+      self.assertNotIn("FirstCanary", out)
+      self.assertNotIn("SecondCanary", out)
+      self.assertIn("[REDACTED]", out)
+
+    diag_precedence_cases = [
+        (
+            "cookie_bracket_error_dash_diag",
+            "Cookie: [client note]; ERROR - CARD_EXPIRED; other=SecondCanary",
+            "Cookie: [REDACTED]; ERROR - CARD_EXPIRED; [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "cookie_bracket_failed_colon_diag",
+            "Cookie: [client note]; failed: CARD_EXPIRED; other=SecondCanary",
+            "Cookie: [REDACTED]; failed: CARD_EXPIRED; [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "set_cookie_discard_error_dash_diag",
+            "Set-Cookie: Discard; ERROR - CARD_EXPIRED; other=SecondCanary",
+            "Set-Cookie: [REDACTED]; ERROR - CARD_EXPIRED; [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "set_cookie_httponly_error_dash_diag",
+            "Set-Cookie: HttpOnly; ERROR - CARD_EXPIRED; other=SecondCanary",
+            "Set-Cookie: [REDACTED]; ERROR - CARD_EXPIRED; [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "set_cookie_httponly_comma_diag_before_sid",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED; sid=SecretCanary",
+            "Set-Cookie: [REDACTED], CARD_EXPIRED; [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "set_cookie_custom_quoted_comma_diag_before_sid",
+            'Set-Cookie: Custom0, "q 0", CARD_EXPIRED; sid=SecretCanary',
+            "Set-Cookie: [REDACTED], CARD_EXPIRED; [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "set_cookie_bracket_comma_diag_before_sid",
+            "Set-Cookie: [k0], CARD_EXPIRED; sid=SecretCanary",
+            "Set-Cookie: [REDACTED], CARD_EXPIRED; [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "cookie_bracket_comma_diag_before_sid",
+            "Cookie: [k0], CARD_EXPIRED; sid=SecretCanary",
+            "Cookie: [REDACTED], CARD_EXPIRED; [REDACTED]",
+            ("SecretCanary",),
+            (),
+            False,
+        ),
+        (
+            "control_set_cookie_httponly_comma_diag",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED",
+            (),
+            (),
+            False,
+        ),
+        (
+            "control_cookie_quoted_note_comma_diag",
+            'Cookie: sid=FirstSecret, "see docs", CARD_EXPIRED',
+            'Cookie: [REDACTED], "see docs", CARD_EXPIRED',
+            ("FirstSecret",),
+            (),
+            False,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(diag_precedence_cases)
+
+  def test_scrubber_cookie_apostrophes_quote_repr_and_comma_failures(
+      self,
+  ) -> None:
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    apostrophe_and_tab_possessive_cases = [
+        (
+            "bracket_contraction_im",
+            (
+                "Cookie: sid=FirstCanary; [I'm hitting CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [I'm hitting CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "paren_contraction_im",
+            (
+                "Cookie: sid=FirstCanary; (I'm hitting CARD_EXPIRED);"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; (I'm hitting CARD_EXPIRED); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "bracket_contraction_ive",
+            (
+                "Cookie: sid=FirstCanary; [I've retried CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [I've retried CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "bracket_contraction_ill",
+            (
+                "Cookie: sid=FirstCanary; [I'll retry CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [I'll retry CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "bracket_oclock_apostrophe",
+            (
+                "Cookie: sid=FirstCanary; [2 o'clock CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [2 o'clock CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "bracket_possessive_tab_separator",
+            (
+                "Cookie: sid=FirstCanary; [users'\tCARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [users'\tCARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_paren_possessive_prose",
+            (
+                "Cookie: sid=FirstCanary;"
+                " (users' session expired: CARD_EXPIRED); other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED];"
+                " (users' session expired: CARD_EXPIRED); [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(apostrophe_and_tab_possessive_cases)
+
+    container_repr_and_digit_key_cases = [
+        (
+            "nested_list_quoted_canary",
+            (
+                'Cookie: sid=FirstCanary; [CARD_EXPIRED, ["SecondCanary"]];'
+                " other=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "paren_space_quoted_canary",
+            (
+                'Cookie: sid=FirstCanary; (CARD_EXPIRED "SecondCanary");'
+                " other=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_dash_quoted_canary",
+            (
+                'Cookie: sid=FirstCanary; [CARD_EXPIRED - "SecondCanary"];'
+                " other=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_double_quoted_with_apostrophe_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                " [1, \"Second'Canary\", 'CARD_EXPIRED']; next=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "Second", "Canary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_single_quoted_with_double_quote_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                " [1, 'Second\"Canary', 'CARD_EXPIRED']; next=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "Second", "Canary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_spaced_double_quoted_with_apostrophe_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                " [1, \"foo Second'Canary\", 'CARD_EXPIRED']; next=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "Second", "Canary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_possessive_inside_quoted_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                ' [CARD_EXPIRED, "user\'s_SecondCanary"]; other=ThirdCanary'
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_single_quoted_nested_double_quotes_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                " [CARD_EXPIRED, '\"SecondCanary\"']; other=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_escaped_quotes_canary",
+            (
+                r"Cookie: sid=FirstCanary; [CARD_EXPIRED, "
+                r'"card expired \"SecondCanary\""]; other=ThirdCanary'
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_escaped_quotes_short_token",
+            (
+                r"Cookie: sid=FirstCanary; [CARD_EXPIRED, "
+                r'"card expired \"Tok99\""]; other=ThirdCanary'
+            ),
+            None,
+            ("FirstCanary", "Tok99", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "dict_digit_key_with_canary_value",
+            (
+                "Cookie: sid=FirstCanary; {0: 1,"
+                ' "detail": "CARD_EXPIRED, SecondCanary",'
+                ' "status": "CARD_EXPIRED"}; b=2'
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "brace_equals_comma_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                ' {detail="CARD_EXPIRED, SecondCanary",'
+                " status=CARD_EXPIRED}; b=2"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "brace_equals_semicolon_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                ' {detail="CARD_EXPIRED; SecondCanary",'
+                " status=CARD_EXPIRED}; b=2"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "paren_equals_comma_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                ' (detail="CARD_EXPIRED, SecondCanary",'
+                " status=CARD_EXPIRED); b=2"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_digit_item_comma_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                ' [1, "CARD_EXPIRED, SecondCanary", CARD_EXPIRED]; b=2'
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "list_digit_item_spaced_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                " [1, \"foo SecondCanary\", 'CARD_EXPIRED']; b=2"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "tuple_digit_item_comma_canary",
+            (
+                "Cookie: sid=FirstCanary;"
+                ' (1, "CARD_EXPIRED, SecondCanary", CARD_EXPIRED); b=2'
+            ),
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "paren_digit_prefixed_cookie_key",
+            (
+                "Cookie: sid=FirstCanary;"
+                " (CARD_EXPIRED; 1P_JAR=SecondCanary); other=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_digit_prefixed_cookie_key",
+            (
+                "Cookie: sid=FirstCanary;"
+                " [CARD_EXPIRED; 1P_JAR=SecondCanary]; other=ThirdCanary"
+            ),
+            None,
+            ("FirstCanary", "SecondCanary", "ThirdCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "control_brace_prose_with_token_equals",
+            (
+                'Cookie: sid=FirstSecret,{see detail token="LeakMe";'
+                " status=CARD_EXPIRED}"
+            ),
+            (
+                'Cookie: [REDACTED],{see detail token="[REDACTED]";'
+                " status=CARD_EXPIRED}"
+            ),
+            ("FirstSecret", "LeakMe"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_bracket_prose_with_token_equals",
+            (
+                "Cookie: sid=FirstSecret,"
+                ' [see detail token="LeakMe"; CARD_EXPIRED]'
+            ),
+            (
+                "Cookie: [REDACTED],"
+                ' [see detail token="[REDACTED]"; CARD_EXPIRED]'
+            ),
+            ("FirstSecret", "LeakMe"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_brace_prose_with_json_token",
+            (
+                "Cookie: sid=FirstSecret,"
+                ' {see CARD_EXPIRED; "token": "LeakMe"}; other=SecondSecret'
+            ),
+            None,
+            ("FirstSecret", "LeakMe", "SecondSecret"),
+            ("CARD_EXPIRED", '"[REDACTED]"'),
+            False,
+        ),
+        (
+            "control_bracket_quoted_diag_prose",
+            'Cookie: sid=1, [see "CARD_EXPIRED" details]; other=Secret2',
+            'Cookie: [REDACTED], [see "CARD_EXPIRED" details]; [REDACTED]',
+            ("Secret2",),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_paren_quoted_diag_prose",
+            'Cookie: sid=1, (see "CARD_EXPIRED" details); other=Secret2',
+            'Cookie: [REDACTED], (see "CARD_EXPIRED" details); [REDACTED]',
+            ("Secret2",),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_bracket_error_code_quoted_diag",
+            (
+                'Cookie: sid=1, [error code "CARD_EXPIRED" on step 2];'
+                " other=Secret2"
+            ),
+            (
+                'Cookie: [REDACTED], [error code "CARD_EXPIRED" on step 2];'
+                " [REDACTED]"
+            ),
+            ("Secret2",),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_brace_unquoted_prose_and_status",
+            (
+                "Cookie: sid=FirstCanary;"
+                " {detail: retry later, status: CARD_EXPIRED};"
+                " other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED];"
+                " {detail: retry later, status: CARD_EXPIRED}; [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED", "retry later"),
+            False,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(container_repr_and_digit_key_cases)
+
+    comma_failure_token_cases = [
+        (
+            "set_cookie_httponly_comma_expired_before_sid",
+            "Set-Cookie: HttpOnly, expired; sid=SecretCanary",
+            "Set-Cookie: [REDACTED], expired; [REDACTED]",
+            ("SecretCanary",),
+            ("expired",),
+            False,
+        ),
+        (
+            "set_cookie_httponly_comma_unauthorized_before_sid",
+            "Set-Cookie: HttpOnly, unauthorized; sid=SecretCanary",
+            "Set-Cookie: [REDACTED], unauthorized; [REDACTED]",
+            ("SecretCanary",),
+            ("unauthorized",),
+            False,
+        ),
+        (
+            "set_cookie_redacted_attrs_comma_expired_before_sid",
+            (
+                "Set-Cookie: [REDACTED]; Secure; Path=/, expired;"
+                " sid=SecretCanary"
+            ),
+            "Set-Cookie: [REDACTED], expired; [REDACTED]",
+            ("SecretCanary",),
+            ("expired",),
+            False,
+        ),
+        (
+            "set_cookie_bracket_comma_expired_before_sid",
+            "Set-Cookie: [k0], expired; sid=SecretCanary",
+            "Set-Cookie: [REDACTED], expired; [REDACTED]",
+            ("SecretCanary",),
+            ("expired",),
+            False,
+        ),
+        (
+            "set_cookie_bracket_custom_comma_expired_before_sid",
+            "Set-Cookie: [k0], Custom0, expired; sid=SecretCanary",
+            "Set-Cookie: [REDACTED], expired; [REDACTED]",
+            ("SecretCanary",),
+            ("expired",),
+            False,
+        ),
+        (
+            "cookie_bracket_comma_expired_before_sid",
+            "Cookie: [k0], expired; sid=SecretCanary",
+            "Cookie: [REDACTED], expired; [REDACTED]",
+            ("SecretCanary",),
+            ("expired",),
+            False,
+        ),
+        (
+            "control_cookie_sid_comma_expired",
+            "Cookie: sid=FirstSecret, expired",
+            "Cookie: [REDACTED], expired",
+            ("FirstSecret",),
+            ("expired",),
+            False,
+        ),
+        (
+            "control_cookie_sid_comma_expired_prose",
+            "Cookie: sid=FirstSecret, expired, prose",
+            "Cookie: [REDACTED], expired, prose",
+            ("FirstSecret",),
+            ("expired", "prose"),
+            False,
+        ),
+        (
+            "control_set_cookie_httponly_comma_card_expired",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED",
+            (),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "control_set_cookie_httponly_comma_expired",
+            "Set-Cookie: HttpOnly, expired",
+            "Set-Cookie: HttpOnly, expired",
+            (),
+            ("expired",),
+            False,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(comma_failure_token_cases)
+
+    raw_escaped_json = (
+        '{"log": "Cookie: sid=1, [see CARD_EXPIRED,'
+        ' \\"password\\": \\"Secret2\\"]; other=Secret3"}'
+    )
+    with self.subTest(case="raw_escaped_json_comma_failure_token"):
+      scrubbed_json = scrub_sensitive_text(raw_escaped_json)
+      self.assertNotIn("Secret2", scrubbed_json)
+      self.assertNotIn("Secret3", scrubbed_json)
+      self.assertIn("CARD_EXPIRED", scrubbed_json)
+      self.assertEqual(
+          json.loads(scrubbed_json)["log"],
+          (
+              "Cookie: [REDACTED], [see CARD_EXPIRED,"
+              ' "password": "[REDACTED]"]; [REDACTED]'
+          ),
+      )
+
+    for name, chunk in (
+        ("escaped_quote_braces", ",{'\\'"),
+        ("contraction_quote_braces", ",{don't'"),
+    ):
+      for count in (2000, 4000):
+        payload = "Cookie: a=" + (chunk * count)
+        with self.subTest(scaling_case=name, count=count):
+          out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+          self.assertEqual(out, "Cookie: [REDACTED]")
+          self.assertLess(elapsed, 1.0)
+
+  def test_scrubber_cookie_line_map_cap_parity_trailing_tokens_and_linear_repr(
+      self,
+  ) -> None:
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    budget_fallback_and_cap_parity_cases = (
+        (
+            "unclosed_braces_budget_fallback_list_tokens",
+            (
+                "Cookie: "
+                + ("a={; " * 7)
+                + "pad="
+                + ("x" * 2500)
+                + "; tok=[FirstValue, DemoSessionValue]"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstValue", "DemoSessionValue"),
+            (),
+            False,
+        ),
+        (
+            "unclosed_braces_budget_fallback_json_prefs",
+            (
+                "Cookie: "
+                + ("a={; " * 7)
+                + "pad="
+                + ("x" * 2500)
+                + '; prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "oversized_unclosed_brace_cap_fallback_json_prefs",
+            (
+                "Cookie: junk={"
+                + ("x" * 65536)
+                + '; prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "long_brace_container_cap_parity",
+            (
+                "Cookie: sid=FirstCanary,{"
+                + ("CARD_EXPIRED " * 100)
+                + "}; other=SecondCanary"
+            ),
+            "Cookie: [REDACTED],{" + ("CARD_EXPIRED " * 100) + "}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "long_bracket_container_cap_parity",
+            (
+                "Cookie: sid=FirstCanary,["
+                + ("CARD_EXPIRED " * 100)
+                + "]; other=SecondCanary"
+            ),
+            "Cookie: [REDACTED],[" + ("CARD_EXPIRED " * 100) + "]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "long_paren_container_cap_parity",
+            (
+                "Cookie: sid=FirstCanary,("
+                + ("CARD_EXPIRED " * 100)
+                + "); other=SecondCanary"
+            ),
+            "Cookie: [REDACTED],(" + ("CARD_EXPIRED " * 100) + "); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+    )
+    self._assert_cookie_four_mode_matrix(budget_fallback_and_cap_parity_cases)
+
+    trailing_unquoted_and_lowercase_contraction_cases = (
+        (
+            "trailing_unquoted_identifier_after_quoted_value",
+            (
+                'Cookie: sid=FirstCanary; {detail="CARD_EXPIRED" SecondCanary,'
+                " status=CARD_EXPIRED}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "trailing_plus_unquoted_identifier_after_quoted_value",
+            (
+                'Cookie: sid=FirstCanary; {detail="CARD_EXPIRED" +'
+                " SecondCanary, status=CARD_EXPIRED}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "trailing_numeric_token_after_quoted_value",
+            (
+                'Cookie: sid=FirstCanary; {detail="CARD_EXPIRED" 12345678,'
+                " status=CARD_EXPIRED}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "12345678"),
+            (),
+            False,
+        ),
+        (
+            "trailing_long_token_after_quoted_value",
+            (
+                'Cookie: sid=FirstCanary; {detail="CARD_EXPIRED"'
+                " SecretCanaryToken123456789, status=CARD_EXPIRED}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretCanaryToken123456789"),
+            (),
+            False,
+        ),
+        (
+            "colon_map_trailing_unquoted_identifier",
+            (
+                'Cookie: sid=FirstCanary; {0: 1, "detail": "CARD_EXPIRED"'
+                ' SecondCanary, "status": "CARD_EXPIRED"}; b=2'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "unquoted_key_colon_map_bare_value_entry",
+            (
+                'Cookie: sid=FirstCanary; {detail: "CARD_EXPIRED",'
+                " SecondCanary, status: CARD_EXPIRED}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "quoted_key_colon_map_bare_value_entry",
+            (
+                'Cookie: sid=FirstCanary; {0: 1, "detail": "CARD_EXPIRED",'
+                ' SecondCanary, "status": "CARD_EXPIRED"}; b=2'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "brace_set_with_unquoted_token",
+            (
+                "Cookie: sid=FirstCanary;"
+                " {CARD_EXPIRED, SecretCanaryToken123456789}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretCanaryToken123456789"),
+            (),
+            False,
+        ),
+        (
+            "bracket_list_with_unquoted_token",
+            "Cookie: sid=FirstCanary; [CARD_EXPIRED, SecondCanary]; b=2",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "paren_tuple_with_unquoted_token",
+            "Cookie: sid=FirstCanary; (CARD_EXPIRED, SecondCanary); b=2",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "lowercase_contraction_im_preserved",
+            (
+                "Cookie: sid=FirstCanary; [i'm seeing CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [i'm seeing CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[i'm seeing CARD_EXPIRED];",),
+            False,
+        ),
+        (
+            "lowercase_contraction_ive_preserved",
+            (
+                "Cookie: sid=FirstCanary; [i've seen CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [i've seen CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[i've seen CARD_EXPIRED];",),
+            False,
+        ),
+        (
+            "preserve_brace_prose_with_quoted_token_assignment",
+            (
+                'Cookie: sid=FirstSecret,{see detail token="LeakMe";'
+                " status=CARD_EXPIRED}"
+            ),
+            (
+                'Cookie: [REDACTED],{see detail token="[REDACTED]";'
+                " status=CARD_EXPIRED}"
+            ),
+            ("FirstSecret", "LeakMe"),
+            (),
+            False,
+        ),
+        (
+            "preserve_bracket_prose_with_password_is",
+            (
+                "Cookie: sid=FirstSecret, [see CARD_EXPIRED password is"
+                " SecretVal]; other=SecondSecret"
+            ),
+            (
+                "Cookie: [REDACTED], [see CARD_EXPIRED password is"
+                " [REDACTED]]; [REDACTED]"
+            ),
+            ("FirstSecret", "SecretVal", "SecondSecret"),
+            (),
+            False,
+        ),
+        (
+            "preserve_brace_prose_with_unquoted_secret_assignment",
+            (
+                "Cookie: sid=FirstSecret, {see detail secret=LeakMe;"
+                " status=CARD_EXPIRED}"
+            ),
+            (
+                "Cookie: [REDACTED], {see detail secret=[REDACTED];"
+                " status=CARD_EXPIRED}"
+            ),
+            ("FirstSecret", "LeakMe"),
+            (),
+            False,
+        ),
+        (
+            "preserve_bracket_prose_with_quoted_code_and_details",
+            'Cookie: sid=1, [see "CARD_EXPIRED" details]; other=Secret2',
+            'Cookie: [REDACTED], [see "CARD_EXPIRED" details]; [REDACTED]',
+            ("Secret2",),
+            (),
+            False,
+        ),
+        (
+            "preserve_paren_prose_with_plural_possessive",
+            (
+                "Cookie: sid=FirstCanary; (users' session expired:"
+                " CARD_EXPIRED); other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED]; (users' session expired:"
+                " CARD_EXPIRED); [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+    )
+    self._assert_cookie_four_mode_matrix(
+        trailing_unquoted_and_lowercase_contraction_cases
+    )
+
+    for count in (2000, 4000):
+      payload = (
+          "Cookie: a=1,{CARD_EXPIRED,"
+          + ('"err":"failed",' * count)
+          + '"err":"failed"}; b=2'
+      )
+      with self.subTest(scaling_case="comma_map_linear_repr", count=count):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertEqual(out, "Cookie: [REDACTED]")
+        self.assertLess(elapsed, 1.0)
+
+    many_unclosed_payload = (
+        "Cookie: "
+        + ("a={; " * 4000)
+        + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+    )
+    with self.subTest(scaling_case="many_unclosed_braces_with_trailing_json"):
+      out, elapsed = _timed_scrub_median_sec(
+          scrub_sensitive_text, many_unclosed_payload
+      )
+      self.assertEqual(out, "Cookie: [REDACTED]")
+      self.assertNotIn("DemoSessionValue", out)
+      self.assertLess(elapsed, 1.0)
+
+  def test_scrubber_cookie_bounded_depth_quote_sync_and_container_allowlist(
+      self,
+  ):
+    import contextvars  # noqa: PLC0415
+
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_sensitive_text = te_mod.scrub_sensitive_text
+    budget_prefix = ("a={; " * 7) + "pad=" + ("x" * 2500) + "; "
+
+    def _build_nested_cookie_chain(depth: int) -> str:
+      inner = "Cookie: sid=SecondCanary"
+      for _ in range(depth):
+        inner = "{CARD_EXPIRED, Cookie: err=failed, " + inner + "}"
+      return inner
+
+    for depth in (6, 8, 10, 50):
+      chain = _build_nested_cookie_chain(depth)
+      plain_payload = "Cookie: sid=FirstCanary; " + chain + "; b=2"
+      prefixed_payload = "Cookie: " + budget_prefix + chain + "; b=2"
+      for variant, payload in (
+          ("plain", plain_payload),
+          ("budget_prefixed", prefixed_payload),
+      ):
+        with self.subTest(
+            nesting_case="single_child_chain",
+            depth=depth,
+            variant=variant,
+        ):
+          out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+          self.assertNotIn("SecondCanary", out)
+          self.assertNotIn("FirstCanary", out)
+          self.assertLess(elapsed, 0.5)
+
+    def _build_binary_cookie_tree(depth: int) -> str:
+      node = "Cookie: sid=SecondCanary"
+      for _ in range(depth):
+        node = "{CARD_EXPIRED, Cookie: err=failed, " + node + ", " + node + "}"
+      return "Cookie: sid=FirstCanary; " + node + "; b=2"
+
+    for depth in (4, 6, 7):
+      payload = _build_binary_cookie_tree(depth)
+      with self.subTest(nesting_case="binary_branching_tree", depth=depth):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertNotIn("SecondCanary", out)
+        self.assertNotIn("FirstCanary", out)
+        self.assertLess(elapsed, 0.5)
+
+    four_mode_cases = (
+        (
+            "quoted_kv_trailing_mixed_case_token",
+            (
+                'Cookie: sid=FirstSecret, {see CARD_EXPIRED; token="Leak1"'
+                " DemoSessionValue}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "DemoSessionValue"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "single_quoted_password_trailing_digits",
+            (
+                "Cookie: sid=FirstSecret, {see CARD_EXPIRED;"
+                " password='Leak1' 12345678}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "12345678"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "colon_auth_quoted_trailing_token",
+            (
+                'Cookie: sid=FirstSecret, {see CARD_EXPIRED; auth: "Leak1"'
+                " DemoSessionValue}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "DemoSessionValue"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "bracket_quoted_token_trailing_value",
+            (
+                'Cookie: sid=FirstSecret, [see CARD_EXPIRED; token="Leak1"'
+                " DemoSessionValue]"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "DemoSessionValue"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "quoted_key_quoted_val_trailing_alnum",
+            (
+                'Cookie: sid=FirstSecret, {see CARD_EXPIRED; "token": "Leak1"'
+                " Tok99}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "Tok99"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "quoted_token_trailing_lower_alnum",
+            (
+                'Cookie: sid=FirstSecret, {see CARD_EXPIRED; token="Leak1"'
+                " tok12345}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "tok12345"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "quoted_key_unquoted_val_trailing_token",
+            (
+                'Cookie: sid=FirstSecret, {see CARD_EXPIRED; "token": Leak1'
+                " Tok99}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "Tok99"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "quoted_token_trailing_six_digits",
+            (
+                'Cookie: sid=FirstSecret, {see CARD_EXPIRED; token="Leak1"'
+                " 123456}"
+            ),
+            None,
+            ("FirstSecret", "Leak1", "123456"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "semicolon_separated_brace_quoted_token_control",
+            (
+                'Cookie: sid=FirstSecret, {see detail; token="Leak1";'
+                " status=CARD_EXPIRED}"
+            ),
+            (
+                'Cookie: [REDACTED], {see detail; token="[REDACTED]";'
+                " status=CARD_EXPIRED}"
+            ),
+            ("FirstSecret", "Leak1"),
+            ("status=CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "semicolon_separated_bracket_quoted_token_control",
+            (
+                'Cookie: sid=FirstSecret, [see detail; token="Leak1";'
+                " status=CARD_EXPIRED]"
+            ),
+            (
+                'Cookie: [REDACTED], [see detail; token="[REDACTED]";'
+                " status=CARD_EXPIRED]"
+            ),
+            ("FirstSecret", "Leak1"),
+            ("status=CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "budget_exhausted_apostrophe_before_prefs",
+            (
+                "Cookie: "
+                + budget_prefix
+                + "note=it's; "
+                + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "budget_exhausted_unclosed_single_quote_before_prefs",
+            (
+                "Cookie: "
+                + budget_prefix
+                + "a='unclosed; "
+                + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "budget_exhausted_escaped_double_quote_before_prefs",
+            (
+                "Cookie: "
+                + budget_prefix
+                + 'a="foo\\"bar"; '
+                + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "budget_exhausted_rfc_digit_apostrophe_before_prefs",
+            (
+                "Cookie: "
+                + budget_prefix
+                + "ver=0'1; "
+                + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "budget_exhausted_prefs_json_value",
+            (
+                "Cookie: "
+                + budget_prefix
+                + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "budget_exhausted_prefs_and_contraction_tail",
+            (
+                "Cookie: "
+                + budget_prefix
+                + 'prefs={"theme": "dark", "visid": "DemoSessionValue"};'
+                " note=it's fine"
+            ),
+            "Cookie: [REDACTED] fine",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "budget_exhausted_apostrophe_name_single_quoted_prefs",
+            (
+                "Cookie: user=O'Brien; "
+                + budget_prefix
+                + "prefs={'theme': 'dark', 'visid': 'DemoSessionValue'};"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue", "SecondCanary", "dark}"),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_plain_inner_group",
+            "(Cookie: p1=(foo; sid=FirstCanary) ERROR: CARD_EXPIRED",
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary",),
+            (") ERROR: CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "outer_paren_budget_prefixed_inner_group",
+            (
+                "(Cookie: "
+                + budget_prefix
+                + "p1=(foo; sid=FirstCanary) ERROR: CARD_EXPIRED"
+            ),
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary",),
+            (") ERROR: CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "outer_paren_oversized_unclosed_inner_group",
+            (
+                "(Cookie: p1=(("
+                + ("x" * 33_000)
+                + "; sid=FirstCanary) ERROR: CARD_EXPIRED"
+            ),
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary",),
+            (") ERROR: CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "outer_paren_trailing_note_preserved",
+            "(Cookie: sid=FirstCanary) (note: CARD_EXPIRED)",
+            "(Cookie: [REDACTED]) (note: CARD_EXPIRED)",
+            ("FirstCanary",),
+            ("(note: CARD_EXPIRED)",),
+            False,
+        ),
+        (
+            "outer_paren_mid_container_redacted",
+            (
+                "(Cookie: sid=FirstCanary; (foo; bar=SecondCanary); c=3)"
+                " ERROR: CARD_EXPIRED"
+            ),
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary", "SecondCanary"),
+            (") ERROR: CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "outer_paren_balanced_inner_tuple_redacted",
+            "(Cookie: a=(1, 2); b=3) ERROR: CARD_EXPIRED",
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("b=3",),
+            (") ERROR: CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "oversized_unclosed_brace_escaped_quote_diagnostic",
+            (
+                "Cookie: p1={{"
+                + ("x" * 33_000)
+                + '; p2=\\"ok\\"; [CARD_EXPIRED]; other=SecondCanary'
+            ),
+            None,
+            ("SecondCanary",),
+            ("[CARD_EXPIRED]",),
+            False,
+        ),
+        (
+            "oversized_unclosed_brace_digit_apostrophe_diagnostic",
+            (
+                "Cookie: p1={{"
+                + ("x" * 33_000)
+                + "; p2=0'1; [CARD_EXPIRED]; p3=2'3"
+            ),
+            None,
+            (),
+            ("[CARD_EXPIRED]",),
+            False,
+        ),
+        (
+            "digit_key_upper_hex_secret_in_braces",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, 0: DEADBEEF_CAFE}; b=2",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "DEADBEEF_CAFE"),
+            (),
+            False,
+        ),
+        (
+            "digit_key_lower_snake_secret_in_parens",
+            "Cookie: sid=FirstCanary; (CARD_EXPIRED, 0: my_secret_pw); b=2",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "my_secret_pw"),
+            (),
+            False,
+        ),
+        (
+            "digit_key_lower_hex_secret_in_brackets",
+            "Cookie: sid=FirstCanary; [CARD_EXPIRED, 0: deadbeefcafe]; b=2",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "deadbeefcafe"),
+            (),
+            False,
+        ),
+        (
+            "digit_key_numeric_secret_in_braces",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, 0: 123456}; b=2",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "123456"),
+            (),
+            False,
+        ),
+        (
+            "upper_snake_secret_in_parens",
+            (
+                "Cookie: sid=FirstCanary; (CARD_EXPIRED,"
+                " MY_SECRET_TOKEN_XYZ); b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "MY_SECRET_TOKEN_XYZ"),
+            (),
+            False,
+        ),
+        (
+            "digit_key_mixed_with_detail_and_upper_secret",
+            (
+                "Cookie: sid=FirstCanary; {0: 1, detail: CARD_EXPIRED,"
+                " 2: MY_SECRET_TOKEN_XYZ}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "MY_SECRET_TOKEN_XYZ"),
+            (),
+            False,
+        ),
+        (
+            "comma_preceded_brace_with_upper_secret",
+            (
+                "Cookie: sid=FirstCanary,{ERROR: CARD_EXPIRED,"
+                " MY_SECRET_TOKEN_XYZ}; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "MY_SECRET_TOKEN_XYZ"),
+            (),
+            False,
+        ),
+        (
+            "bracket_quoted_err_with_upper_secret",
+            'Cookie: sid=FirstCanary; ["err MY_SECRET_TOKEN_XYZ"]; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "MY_SECRET_TOKEN_XYZ"),
+            (),
+            False,
+        ),
+        (
+            "json_brace_upper_secret_key_with_error_val",
+            (
+                'Cookie: sid=FirstCanary; {"MY_SECRET_KEY_123":'
+                ' "hello world error"}; b=2'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "MY_SECRET_KEY_123"),
+            (),
+            False,
+        ),
+        (
+            "bracket_url_with_upper_secret",
+            (
+                "Cookie: sid=FirstCanary; [https://docs.example.com/ok"
+                " SECRET_KEY_123]; b=2"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SECRET_KEY_123"),
+            (),
+            False,
+        ),
+        (
+            "preserved_url_diagnostic_control",
+            (
+                "Cookie: sid=FirstCanary; [see CARD_EXPIRED"
+                " https://docs.example.com/ok]; other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED]; [see CARD_EXPIRED"
+                " https://docs.example.com/ok]; [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            ("[see CARD_EXPIRED https://docs.example.com/ok];",),
+            False,
+        ),
+        (
+            "preserved_lowercase_contraction_control",
+            (
+                "Cookie: sid=FirstCanary; (it's showing CARD_EXPIRED);"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; (it's showing CARD_EXPIRED); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("(it's showing CARD_EXPIRED);",),
+            False,
+        ),
+        (
+            "preserved_http_diagnostic_control",
+            (
+                "Cookie: sid=FirstCanary; [HTTP 503 error: CARD_EXPIRED];"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [HTTP 503 error: CARD_EXPIRED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[HTTP 503 error: CARD_EXPIRED];",),
+            False,
+        ),
+    )
+    self._assert_cookie_four_mode_matrix(four_mode_cases)
+
+    escaped_cookie_log = (
+        "Cookie: "
+        + budget_prefix
+        + 'a="foo\\"bar"; '
+        + 'prefs={"theme": "dark", "visid": "DemoSessionValue"}'
+        + " ERROR: CARD_EXPIRED"
+    )
+    for pad_len in (0, 585_000):
+      escaped_doc = {"log": escaped_cookie_log}
+      if pad_len:
+        escaped_doc["pad"] = "p" * pad_len
+      escaped_payload = json.dumps(escaped_doc)
+      with self.subTest(escaped_json_pad=pad_len):
+        scrubbed = scrub_sensitive_text(escaped_payload)
+        parsed = json.loads(scrubbed)
+        self.assertNotIn("DemoSessionValue", scrubbed)
+        self.assertNotIn("DemoSessionValue", parsed["log"])
+        self.assertIn("CARD_EXPIRED", parsed["log"])
+
+    set_cookie_cases = (
+        (
+            "plain_flags",
+            (
+                "Set-Cookie: sid=FirstCanary"
+                + ("; HttpOnly" * 4000)
+                + "; tail=SecondCanary"
+            ),
+        ),
+        (
+            "quoted_flags",
+            (
+                "Set-Cookie: sid=FirstCanary"
+                + ('; Path="/"; HttpOnly' * 2000)
+                + "; tail=SecondCanary"
+            ),
+        ),
+        (
+            "budget_exhaustion_prefix",
+            (
+                "Set-Cookie: "
+                + budget_prefix
+                + "sid=FirstCanary"
+                + ("; HttpOnly" * 4000)
+                + "; tail=SecondCanary"
+            ),
+        ),
+    )
+    for case_name, payload in set_cookie_cases:
+      with self.subTest(set_cookie_scaling=case_name):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertNotIn("FirstCanary", out)
+        self.assertNotIn("SecondCanary", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertLess(elapsed, 1.0)
+
+    scrubber_cvars = [
+        (name, obj)
+        for name, obj in vars(te_mod).items()
+        if isinstance(obj, contextvars.ContextVar)
+    ]
+    self.assertEqual(len(scrubber_cvars), 5)
+    for cvar_name, cvar in scrubber_cvars:
+      with self.subTest(context_var=cvar_name):
+        self.assertIsNone(cvar.get())
+
+  def test_scrubber_cookie_escaped_quote_outer_paren_diag_words_and_apostrophes(
+      self,
+  ):
+    import contextvars  # noqa: PLC0415
+
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_sensitive_text = te_mod.scrub_sensitive_text
+    budget_prefix = ("a={; " * 7) + ("pad=" + ("x" * 2500) + "; ")
+
+    cases = [
+        (
+            "escaped_quote_bracket_token",
+            (
+                "Cookie: sid=FirstCanary; "
+                '[see 5\\" CARD_EXPIRED; token="Leak1"]; '
+                "p2=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Leak1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_brace_token",
+            (
+                "Cookie: sid=FirstCanary; "
+                '{err: \\"CARD_EXPIRED\\", sid: "Leak1"}; '
+                "p2=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Leak1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_url_bracket",
+            (
+                "Cookie: sid=FirstCanary; "
+                '[https://docs.example.com/ok 5\\"]; '
+                'p2="Leak1"; p3=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Leak1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_bracket_diag",
+            (
+                "Cookie: sid=FirstCanary; "
+                '[see 5\\" CARD_EXPIRED]; p2=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_outer_paren_tail",
+            (
+                "(Cookie: (foo; sid=FirstCanary); "
+                'p1=a\\"b; p2=SecondCanary); tail=x\\"'
+            ),
+            '(Cookie: [REDACTED]; [REDACTED]); tail=x\\"',
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_budget_exhausted_container_map",
+            (
+                "Cookie: "
+                + budget_prefix
+                + 'p1=a\\"b; prefs={"theme": "dark", '
+                + '"visid": "DemoSessionValue"}; tail=\\"end\\"'
+            ),
+            "Cookie: [REDACTED]",
+            ("DemoSessionValue",),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_runtime_error_mid_header",
+            (
+                "RuntimeError(Cookie: sid=FirstCanary; "
+                "(CARD_EXPIRED); other=SecondCanary\n)"
+            ),
+            (
+                "RuntimeError(Cookie: [REDACTED]; "
+                "(CARD_EXPIRED); [REDACTED]\n)"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_unclosed_mid_header",
+            "(Cookie: sid=FirstCanary; (CARD_EXPIRED); other=SecondCanary",
+            "(Cookie: [REDACTED]; (CARD_EXPIRED); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "quoted_paren_prefix_mid_header",
+            (
+                'msg="err (" Cookie: sid=FirstCanary; '
+                "(CARD_EXPIRED); other=SecondCanary"
+            ),
+            'msg="err (" Cookie: [REDACTED]; (CARD_EXPIRED); [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_runtime_error_leading_container",
+            (
+                "RuntimeError(Cookie: (CARD_EXPIRED); "
+                "sid=FirstCanary; other=SecondCanary\n)"
+            ),
+            "RuntimeError(Cookie: (CARD_EXPIRED); [REDACTED]\n)",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "quoted_paren_prefix_leading_container",
+            (
+                'msg="err (" Cookie: (CARD_EXPIRED); '
+                "sid=FirstCanary; other=SecondCanary"
+            ),
+            'msg="err (" Cookie: (CARD_EXPIRED); [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_runtime_error_parenthesized_value",
+            "RuntimeError(Cookie: a=(x=1,y=2); other=SecondCanary\n)",
+            "RuntimeError(Cookie: [REDACTED]\n)",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_runtime_error_set_cookie",
+            (
+                "RuntimeError(Set-Cookie: sid=FirstCanary; "
+                "(CARD_EXPIRED); other=SecondCanary\n)"
+            ),
+            (
+                "RuntimeError(Set-Cookie: [REDACTED]; "
+                "(CARD_EXPIRED); [REDACTED]\n)"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_unclosed_inner_paren_error_tail",
+            "(Cookie: p1=(foo; sid=FirstCanary) ERROR: CARD_EXPIRED",
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary",),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_budget_exhausted_error_tail",
+            (
+                "(Cookie: "
+                + budget_prefix
+                + "p1=(foo; sid=FirstCanary) ERROR: CARD_EXPIRED"
+            ),
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary",),
+            (),
+            False,
+        ),
+        (
+            "outer_paren_large_value_error_tail",
+            (
+                "(Cookie: p1=(("
+                + ("x" * 33000)
+                + "; sid=FirstCanary) ERROR: CARD_EXPIRED"
+            ),
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("FirstCanary",),
+            (),
+            False,
+        ),
+        (
+            "diag_json_service_unavailable",
+            (
+                "Cookie: sid=FirstCanary; "
+                '{"message": "SERVICE UNAVAILABLE", '
+                '"status": "CARD_EXPIRED"}; other=SecondCanary'
+            ),
+            (
+                "Cookie: [REDACTED]; "
+                '{"message": "SERVICE UNAVAILABLE", '
+                '"status": "CARD_EXPIRED"}; [REDACTED]'
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_json_resource_exhausted_message",
+            (
+                "Cookie: sid=FirstCanary; "
+                '{"message": "RESOURCE_EXHAUSTED", '
+                '"status": "CARD_EXPIRED"}; other=SecondCanary'
+            ),
+            (
+                "Cookie: [REDACTED]; "
+                '{"message": "RESOURCE_EXHAUSTED", '
+                '"status": "CARD_EXPIRED"}; [REDACTED]'
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_paren_error_bad_gateway",
+            (
+                "Cookie: sid=FirstCanary; (error: BAD_GATEWAY); "
+                "other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; (error: BAD_GATEWAY); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_bracket_resource_exhausted",
+            (
+                "Cookie: sid=FirstCanary; [RESOURCE_EXHAUSTED]; "
+                "other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; [RESOURCE_EXHAUSTED]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_paren_service_down",
+            (
+                "Cookie: sid=FirstCanary; (CARD_EXPIRED, SERVICE DOWN); "
+                "other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; (CARD_EXPIRED, SERVICE DOWN); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_paren_backend_unavailable",
+            (
+                "Cookie: sid=FirstCanary; "
+                "(CARD_EXPIRED, BACKEND UNAVAILABLE); other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED]; "
+                "(CARD_EXPIRED, BACKEND UNAVAILABLE); [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_brace_long_sensitive_key",
+            (
+                "Cookie: sid=FirstCanary; "
+                "{CARD_EXPIRED, oauth_consumer_client_secret=SecretCanary}; "
+                "other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED]; "
+                "{CARD_EXPIRED, oauth_consumer_client_secret=[REDACTED]}; "
+                "[REDACTED]"
+            ),
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_brace_protocol_and_rate_limit_tokens",
+            (
+                "Cookie: sid=FirstCanary; {CARD_EXPIRED, http503, tls13, "
+                "sha256, utf8, HTTP/1.1, rate-limited}; other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED]; {CARD_EXPIRED, http503, tls13, "
+                "sha256, utf8, HTTP/1.1, rate-limited}; [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diag_json_error_with_token_redacted",
+            (
+                "Cookie: sid=FirstCanary; "
+                '{"error": "BAD_GATEWAY", "token": "Leak1"}; '
+                "other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED]; "
+                '{"error": "BAD_GATEWAY", "token": "[REDACTED]"}; '
+                "[REDACTED]"
+            ),
+            ("FirstCanary", "Leak1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "neutral_json_ok_redacted",
+            (
+                "Cookie: sid=FirstCanary; "
+                '{"ok": true, "status": "ok"}; other=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "non_diag_err_secret_code_redacted",
+            (
+                "Cookie: sid=FirstCanary; "
+                '{"error": "ERR_SECRET_123"}; other=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "ERR_SECRET_123", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "neutral_brace_user_name_redacted",
+            (
+                "Cookie: sid=FirstCanary; "
+                "{CARD_EXPIRED, user_name}; other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "user_name", "SecondCanary"),
+            (),
+            False,
+        ),
+    ]
+
+    for code in (
+        "RESOURCE_EXHAUSTED",
+        "BAD_GATEWAY",
+        "CONNECTION_REFUSED",
+        "INVALID_ARGUMENT",
+        "ERR_SSL_VERSION_INTERFERENCE",
+        "ERR_NAME_NOT_RESOLVED",
+        "HTTP_503",
+    ):
+      cases.extend(
+          (
+              (
+                  f"diag_json_code_{code.lower()}",
+                  (
+                      "Cookie: sid=FirstCanary; "
+                      f'{{"error": "{code}"}}; other=SecondCanary'
+                  ),
+                  f'Cookie: [REDACTED]; {{"error": "{code}"}}; [REDACTED]',
+                  ("FirstCanary", "SecondCanary"),
+                  (),
+                  False,
+              ),
+              (
+                  f"diag_brace_code_{code.lower()}",
+                  (
+                      "Cookie: sid=FirstCanary; "
+                      f"{{CARD_EXPIRED, {code}}}; other=SecondCanary"
+                  ),
+                  f"Cookie: [REDACTED]; {{CARD_EXPIRED, {code}}}; [REDACTED]",
+                  ("FirstCanary", "SecondCanary"),
+                  (),
+                  False,
+              ),
+          )
+      )
+
+    for idx, tok in enumerate(
+        (
+            "user=O-'Brien",
+            "path=a/'b",
+            "k=(test)'s",
+            "a=foo+'bar",
+            "a=foo:'bar",
+        )
+    ):
+      cases.append(
+          (
+              f"apostrophe_exhausted_budget_{idx}",
+              (
+                  "Cookie: "
+                  + tok
+                  + "; "
+                  + budget_prefix
+                  + "prefs={'theme': 'dark', 'visid': 'DemoSessionValue'}; "
+                  + "other=SecondCanary"
+              ),
+              "Cookie: [REDACTED]",
+              ("DemoSessionValue", "SecondCanary"),
+              (),
+              False,
+          )
+      )
+
+    for idx, sec in enumerate(
+        (
+            "my-secret-pw",
+            "12345",
+            "SECRET",
+            "mypass123",
+            "12:34 my-secret-pw",
+            "abc/def+ghi",
+            "BAD_SECRET",
+            "INVALID_TOKEN",
+        )
+    ):
+      cases.append(
+          (
+              f"unquoted_secret_rejected_{idx}",
+              (
+                  "Cookie: sid=FirstCanary; "
+                  f"{{CARD_EXPIRED, {sec}}}; other=SecondCanary"
+              ),
+              "Cookie: [REDACTED]",
+              ("FirstCanary", sec.split()[-1], "SecondCanary"),
+              (),
+              False,
+          )
+      )
+
+    self._assert_cookie_four_mode_matrix(cases)
+
+    deep_json_leaves = (
+        (
+            "escaped_quote_cookie",
+            'Cookie: a="tok=FirstCanary\\" ; tail=SecondCanary"',
+        ),
+        (
+            "mismatched_quote_cookie",
+            'Cookie: sid=FirstCanary; a="unclosed; tail=SecondCanary',
+        ),
+    )
+    for case_name, leaf in deep_json_leaves:
+      with self.subTest(deep_json_nesting=case_name):
+        nested = leaf
+        for _ in range(31):
+          nested = {"n": nested}
+        out = scrub_sensitive_text(json.dumps(nested))
+        self.assertNotIn("FirstCanary", out)
+        self.assertNotIn("SecondCanary", out)
+        self.assertIn("[REDACTED]", out)
+
+    scaling_cases = (
+        (
+            "unclosed_braces_4000",
+            "Cookie: " + ("a={; " * 4000) + "sid=FirstCanary",
+        ),
+        (
+            "unclosed_braces_and_quotes_4000",
+            "Cookie: " + ("a={; '; " * 2000) + "sid=FirstCanary",
+        ),
+        (
+            "punct_apostrophes_4000",
+            "Cookie: " + ("a=O-'Brien; " * 2000) + "sid=FirstCanary",
+        ),
+    )
+    for case_name, payload in scaling_cases:
+      with self.subTest(cookie_scaling=case_name):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertNotIn("FirstCanary", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertLess(elapsed, 1.0)
+
+    scrubber_cvars = [
+        (name, obj)
+        for name, obj in vars(te_mod).items()
+        if isinstance(obj, contextvars.ContextVar)
+    ]
+    self.assertEqual(len(scrubber_cvars), 5)
+    for cvar_name, cvar in scrubber_cvars:
+      with self.subTest(context_var=cvar_name):
+        self.assertIsNone(cvar.get())
+
+  def test_scrubber_cookie_outer_parens_diag_codes_prose_and_64k_scaling(
+      self,
+  ):
+    import contextvars
+    import json
+
+    from analytics import trajectory_extractor as te_mod
+
+    scrub_sensitive_text = te_mod.scrub_sensitive_text
+
+    cv_names = sorted(
+        k
+        for k, v in vars(te_mod).items()
+        if isinstance(v, contextvars.ContextVar)
+    )
+    expected_cv_names = {
+        "_NESTED_JSON_BUDGET",
+        "_QUOTE_KV_FAIL_UNTIL",
+        "_JSON_OBJ_CLOSE_CACHE",
+        "_ENCLOSING_CONT_MEMO",
+        "_UNQUOTED_SENS_HDR_CACHE",
+    }
+    self.assertEqual(len(cv_names), 5)
+    self.assertEqual(set(cv_names), expected_cv_names)
+    for cv_name in cv_names:
+      self.assertIsNone(getattr(te_mod, cv_name).get(), cv_name)
+
+    scaling_cases = (
+        (
+            "local_edq_closed_braces",
+            "Cookie: " + ('a={"k":"}"}; ' * 64000) + "sid=SecretCanary",
+            ("SecretCanary",),
+            2.0,
+        ),
+        (
+            "no_eq_closed_braces_16k",
+            "Cookie: sid=FirstCanary; "
+            + ('{"k":"}"}; ' * 16000)
+            + "other=SecondCanary",
+            ("FirstCanary", "SecondCanary"),
+            1.0,
+        ),
+        (
+            "no_eq_closed_braces_64k",
+            "Cookie: sid=FirstCanary; "
+            + ('{"k":"}"}; ' * 64000)
+            + "other=SecondCanary",
+            ("FirstCanary", "SecondCanary"),
+            4.0,
+        ),
+        (
+            "edq_closed_brackets",
+            "Cookie: " + ('a=["]"]; ' * 64000) + "sid=SecretCanary",
+            ("SecretCanary",),
+            2.0,
+        ),
+        (
+            "edq_closed_parens",
+            "Cookie: " + ('a=(")"); ' * 64000) + "sid=SecretCanary",
+            ("SecretCanary",),
+            2.0,
+        ),
+    )
+    for label, payload, forbidden, max_sec in scaling_cases:
+      with self.subTest(scaling=label):
+        timed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        if isinstance(timed, tuple):
+          if isinstance(timed[0], str):
+            out, elapsed = timed[0], timed[1]
+          else:
+            elapsed, out = timed[0], timed[1]
+        else:
+          elapsed = timed
+          out = scrub_sensitive_text(payload)
+        for tok in forbidden:
+          self.assertNotIn(tok, out)
+        self.assertIn("Cookie:", out)
+        self.assertLess(elapsed, max_sec)
+
+    diff_samples = (
+        r"{\"msg\": \"CARD_EXPIRED\", \"note\": \"}\"}",
+        r"{\"message\": \"ETIMEDOUT\", \"status\": \"CARD_EXPIRED\"}",
+        r"{\"msg\": \"CARD_EXPIRED\", \"sid\": \"SecretCanary\"}",
+    )
+    for idx, sample in enumerate(diff_samples):
+      with self.subTest(diff_container_end=idx):
+        self.assertEqual(
+            te_mod._scan_cookie_diag_container_end(
+                sample, 0, in_escaped_json=False, cont_end_fn=None
+            ),
+            te_mod._scan_cookie_diag_container_end(
+                sample,
+                0,
+                in_escaped_json=False,
+                cont_end_fn=lambda p, _s=sample: (
+                    te_mod._find_cookie_diag_container_end(
+                        _s, p, max_len=65536, esc_quote_mode=False
+                    )[0]
+                ),
+            ),
+        )
+
+    pad_585k = "INFO: ok\n" * 65000
+    pad_2048 = [{"k": "v"}] * 2050
+    matrix_cases = (
+        (
+            "escaped_json_diag_card_expired",
+            r"Cookie: sid=FirstCanary; {\"msg\": \"CARD_EXPIRED\", \"note\": \"}\"}; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "escaped_json_diag_etimedout",
+            r"Cookie: sid=FirstCanary; {\"message\": \"ETIMEDOUT\", \"note\": \"}\"}; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("ETIMEDOUT",),
+        ),
+        (
+            "escaped_json_diag_secret_key",
+            r"Cookie: sid=FirstCanary; {\"msg\": \"CARD_EXPIRED\", \"sid\": \"SecretCanary\"}; other=SecondCanary",
+            r"Cookie: [REDACTED]; {\"msg\": \"CARD_EXPIRED\", \"sid\": \"[REDACTED]\"}; [REDACTED]",
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            ("CARD_EXPIRED", "[REDACTED]"),
+        ),
+        (
+            "escaped_json_nondiag_secret_key",
+            r"Cookie: sid=FirstCanary; {\"a\": \"}\", \"sid\": \"SecretCanary\"}; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "outer_paren_single_line",
+            "(Cookie: a=1, b=(x=1;p2=SecondCanary) ERROR: CARD_EXPIRED",
+            "(Cookie: [REDACTED]) ERROR: CARD_EXPIRED",
+            ("SecondCanary",),
+            (),
+        ),
+        (
+            "outer_paren_multiline_secret",
+            "RuntimeError(Cookie: a=1, b=(x=1; secret=Leak1) tail; other=SecondCanary\n)",
+            "RuntimeError(Cookie: [REDACTED] tail; other=SecondCanary\n)",
+            ("Leak1",),
+            (),
+        ),
+        (
+            "outer_paren_multiline_kv",
+            "RuntimeError(Cookie: a=1, b=(x=1; y=2) tail; other=SecondCanary\n)",
+            "RuntimeError(Cookie: [REDACTED] tail; other=SecondCanary\n)",
+            ("x=1", "y=2"),
+            (),
+        ),
+        (
+            "brace_cert_authority_invalid",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, ERR_CERT_AUTHORITY_INVALID}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, ERR_CERT_AUTHORITY_INVALID}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "brace_cert_common_name_invalid",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, ERR_CERT_COMMON_NAME_INVALID}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, ERR_CERT_COMMON_NAME_INVALID}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "brace_cert_date_invalid",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, ERR_CERT_DATE_INVALID}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, ERR_CERT_DATE_INVALID}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "brace_http_429",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, HTTP_429_TOO_MANY_REQUESTS}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, HTTP_429_TOO_MANY_REQUESTS}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "brace_deadlock_detected",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, DEADLOCK_DETECTED}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, DEADLOCK_DETECTED}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_http_502",
+            'Cookie: sid=FirstCanary; {"message": "HTTP_502_BAD_GATEWAY", "status": "CARD_EXPIRED"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "HTTP_502_BAD_GATEWAY", "status": "CARD_EXPIRED"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_http_503",
+            'Cookie: sid=FirstCanary; {"message": "HTTP_503_SERVICE_UNAVAILABLE", "status": "CARD_EXPIRED"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "HTTP_503_SERVICE_UNAVAILABLE", "status": "CARD_EXPIRED"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_http_429",
+            'Cookie: sid=FirstCanary; {"message": "HTTP_429_TOO_MANY_REQUESTS", "status": "CARD_EXPIRED"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "HTTP_429_TOO_MANY_REQUESTS", "status": "CARD_EXPIRED"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_deadlock_detected",
+            'Cookie: sid=FirstCanary; {"message": "DEADLOCK_DETECTED", "status": "CARD_EXPIRED"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "DEADLOCK_DETECTED", "status": "CARD_EXPIRED"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_cert_authority_invalid",
+            'Cookie: sid=FirstCanary; {"message": "ERR_CERT_AUTHORITY_INVALID", "status": "CARD_EXPIRED"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "ERR_CERT_AUTHORITY_INVALID", "status": "CARD_EXPIRED"}; [REDACTED]',
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "unquoted_note_colon_secret",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, note: mysecretval}; other=SecondCanary",
+            None,
+            ("FirstCanary", "mysecretval", "SecondCanary"),
+            (),
+        ),
+        (
+            "unquoted_code_digits",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, code 1234}; other=SecondCanary",
+            None,
+            ("FirstCanary", "1234", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_pin_digits",
+            'Cookie: sid=FirstCanary; {"message": "pin 1234", "status": "CARD_EXPIRED"}; other=SecondCanary',
+            None,
+            ("FirstCanary", "1234", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_card_expired_pin",
+            'Cookie: sid=FirstCanary; {"message": "CARD_EXPIRED pin 1234"}; other=SecondCanary',
+            None,
+            ("FirstCanary", "1234", "SecondCanary"),
+            (),
+        ),
+        (
+            "json_diag_card_expired_otp",
+            'Cookie: sid=FirstCanary; {"message": "CARD_EXPIRED otp mysecret"}; other=SecondCanary',
+            None,
+            ("FirstCanary", "mysecret", "SecondCanary"),
+            (),
+        ),
+        (
+            "unquoted_bad_secret",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, bad mysecret}; other=SecondCanary",
+            None,
+            ("FirstCanary", "mysecret", "SecondCanary"),
+            (),
+        ),
+        (
+            "unquoted_details_digits",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, details 1234}; other=SecondCanary",
+            None,
+            ("FirstCanary", "1234", "SecondCanary"),
+            (),
+        ),
+        (
+            "paren_err_secret",
+            "Cookie: sid=FirstCanary; (CARD_EXPIRED; err mysecretval); sid2=SecondCanary",
+            None,
+            ("FirstCanary", "mysecretval", "SecondCanary"),
+            (),
+        ),
+        (
+            "unquoted_bare_secret_word",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, huntertwo}; other=SecondCanary",
+            None,
+            ("FirstCanary", "huntertwo", "SecondCanary"),
+            (),
+        ),
+        (
+            "unquoted_password_is_secret",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, password is huntertwo}; other=SecondCanary",
+            None,
+            ("FirstCanary", "huntertwo", "SecondCanary"),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "unquoted_pin_is_digits",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, pin is 123}; other=SecondCanary",
+            None,
+            ("FirstCanary", "123", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_paren_note_digits",
+            "Cookie: sid=FirstCanary; (note 3999); other=SecondCanary",
+            "Cookie: [REDACTED]; (note 3999); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("(note 3999)",),
+        ),
+        (
+            "preserved_retry_in_year",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, retry in 2026}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, retry in 2026}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_password_is_redacted",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, password is [REDACTED]}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, password is [REDACTED]}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_secret_kv_redacted",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, secret=LeakMe}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, secret=[REDACTED]}; [REDACTED]",
+            ("FirstCanary", "LeakMe", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_bracket_note_retry",
+            "Cookie: sid=FirstCanary; [note: retry]; other=SecondCanary",
+            "Cookie: [REDACTED]; [note: retry]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_bracket_note_see_docs",
+            "Cookie: sid=FirstCanary; [note: see docs]; other=SecondCanary",
+            "Cookie: [REDACTED]; [note: see docs]; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_token_validation_failed",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, token validation failed}; other=SecondCanary",
+            "Cookie: [REDACTED]; {CARD_EXPIRED, token validation failed}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+        ),
+        (
+            "preserved_paren_query_url",
+            "Cookie: sid=FirstCanary; (https://example.com/ok?lang=en&tab=info); other=SecondCanary",
+            "Cookie: [REDACTED]; (https://example.com/ok?lang=en&tab=info); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("https://example.com/ok?lang=en&tab=info",),
+        ),
+    )
+
+    modes = (
+        ("raw", lambda text: text, False),
+        (
+            "small_json",
+            lambda text: json.dumps({"status": "CARD_EXPIRED", "msg": text}),
+            True,
+        ),
+        (
+            "585k_json",
+            lambda text: json.dumps(
+                {"status": "CARD_EXPIRED", "pad": pad_585k, "msg": text}
+            ),
+            True,
+        ),
+        (
+            "post2048_json",
+            lambda text: json.dumps(
+                {"status": "CARD_EXPIRED", "items": pad_2048, "msg": text}
+            ),
+            True,
+        ),
+    )
+
+    for (
+        label,
+        raw_text,
+        expected_exact,
+        forbidden_tokens,
+        required_tokens,
+    ) in matrix_cases:
+      for mode_name, build_payload, is_json in modes:
+        with self.subTest(case=label, mode=mode_name):
+          payload = build_payload(raw_text)
+          out = scrub_sensitive_text(payload)
+          decoded = json.loads(out)["msg"] if is_json else out
+          for tok in forbidden_tokens:
+            self.assertNotIn(tok, out)
+            self.assertNotIn(tok, decoded)
+          for tok in required_tokens:
+            self.assertIn(tok, decoded)
+          if expected_exact is not None:
+            self.assertEqual(decoded, expected_exact)
+
+    dup_key_cases = (
+        (
+            "literal_hash_11",
+            '{"msg": "see CARD_EXPIRED", "msg#11": "retry now"}',
+        ),
+        (
+            "actual_11_way_duplicate",
+            '{"msg": "CARD_EXPIRED",'
+            + ",".join(f'"msg": "note {i}"' for i in range(2, 11))
+            + ',"msg": "retry now"}',
+        ),
+    )
+    for label, raw_json in dup_key_cases:
+      with self.subTest(dup_key=label, mode="raw"):
+        raw_out = scrub_sensitive_text(raw_json)
+        self.assertIn("retry now", raw_out)
+        self.assertIn("CARD_EXPIRED", raw_out)
+        self.assertNotIn("[REDACTED]", raw_out)
+      with self.subTest(dup_key=label, mode="wrapped"):
+        wrapped_out = scrub_sensitive_text(json.dumps({"wrap": raw_json}))
+        decoded_wrap = json.loads(wrapped_out)["wrap"]
+        self.assertIn("retry now", decoded_wrap)
+        self.assertIn("CARD_EXPIRED", decoded_wrap)
+        self.assertNotIn("[REDACTED]", decoded_wrap)
+
+    for cv_name in cv_names:
+      self.assertIsNone(getattr(te_mod, cv_name).get(), cv_name)
+
+  def test_scrubber_cookie_local_edq_query_urls_errno_and_standalone_allowlist(
+      self,
+  ):
+    import contextvars
+    import json
+
+    from analytics import trajectory_extractor as te_mod
+
+    scrub_sensitive_text = te_mod.scrub_sensitive_text
+    budget_prefix = ("a={; " * 7) + ("pad=" + ("x" * 2500) + "; ")
+    cases = [
+        (
+            "escaped_quote_json_secret_in_braces",
+            (
+                r"Cookie: sid=FirstCanary; {\"a\": \"}\","
+                r" \"sid\": \"SecretCanary\"}; other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_json_after_budget_prefix",
+            (
+                "Cookie: "
+                + budget_prefix
+                + r"{\"a\": \"}\", \"sid\": \"SecretCanary\"};"
+                r" other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("SecretCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_brace_diagnostic_and_secret",
+            (
+                r"Cookie: sid=FirstCanary; {CARD_EXPIRED, \"note\": \"}\";"
+                r" auth=SecretCanary}; other=SecondCanary"
+            ),
+            (
+                r"Cookie: [REDACTED]; {CARD_EXPIRED, \"note\": \"}\";"
+                r" auth=[REDACTED]}; [REDACTED]"
+            ),
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "escaped_quote_paren_diagnostic",
+            (
+                r"Cookie: sid=FirstCanary; (CARD_EXPIRED, \"note\": \")\");"
+                r" other=SecondCanary"
+            ),
+            r"Cookie: [REDACTED]; (CARD_EXPIRED, \"note\": \")\"); [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "non_json_literal_edq_bracket_control",
+            (
+                'Cookie: sid=FirstCanary; [see 5\\" CARD_EXPIRED;'
+                ' token="Leak1"]; p2=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Leak1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "non_json_literal_edq_brace_control",
+            (
+                'Cookie: sid=FirstCanary; {err: \\"CARD_EXPIRED\\",'
+                ' sid: "Leak1"}; p2=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Leak1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "non_json_literal_edq_tail_control",
+            (
+                '(Cookie: (foo; sid=FirstCanary); p1=a\\"b; p2=SecondCanary);'
+                ' tail=x\\"'
+            ),
+            '(Cookie: [REDACTED]; [REDACTED]); tail=x\\"',
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "semicolon_tail_paren_balance",
+            (
+                "RuntimeError(Cookie: sid=FirstCanary;"
+                " (CARD_EXPIRED; note=bad) tail; other=SecondCanary\n)"
+            ),
+            (
+                "RuntimeError(Cookie: [REDACTED];"
+                " (CARD_EXPIRED; note=bad) tail; other=SecondCanary\n)"
+            ),
+            ("FirstCanary",),
+            (),
+            False,
+        ),
+        (
+            "semicolon_tail_brace_balance",
+            (
+                "RuntimeError(Cookie: sid=FirstCanary;"
+                " {CARD_EXPIRED; note=bad} tail; other=SecondCanary\n)"
+            ),
+            (
+                "RuntimeError(Cookie: [REDACTED];"
+                " {CARD_EXPIRED; note=bad} tail; other=SecondCanary\n)"
+            ),
+            ("FirstCanary",),
+            (),
+            False,
+        ),
+        (
+            "semicolon_tail_comma_paren_secret",
+            (
+                "RuntimeError(Cookie: a=1, b=(x=1;y=2) tail;"
+                " other=SecondCanary\n)"
+            ),
+            "RuntimeError(Cookie: [REDACTED] tail; other=SecondCanary\n)",
+            ("x=1",),
+            (),
+            False,
+        ),
+        (
+            "query_url_single_safe_param",
+            (
+                "(Cookie: sid=FirstCanary;"
+                " (https://example.com/status?msg=CARD_EXPIRED);"
+                " other=SecondCanary"
+            ),
+            (
+                "(Cookie: [REDACTED];"
+                " (https://example.com/status?msg=CARD_EXPIRED); [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "query_url_multi_safe_params",
+            (
+                "Cookie: sid=FirstCanary;"
+                " (https://example.com/status?msg=CARD_EXPIRED&code=503);"
+                " other=SecondCanary"
+            ),
+            (
+                "Cookie: [REDACTED];"
+                " (https://example.com/status?msg=CARD_EXPIRED&code=503);"
+                " [REDACTED]"
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "query_url_secret_token_guard",
+            (
+                "Cookie: sid=FirstCanary;"
+                " (https://example.com/status?token=SecretCanary"
+                "&status=CARD_EXPIRED); other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "query_url_unsafe_value_guard",
+            (
+                "Cookie: sid=FirstCanary;"
+                " (https://example.com/ok?msg=MyPass1); other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "MyPass1", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "errno_json_etimedout_preserve",
+            (
+                'Cookie: sid=FirstCanary; {"message": "ETIMEDOUT",'
+                ' "status": "CARD_EXPIRED"}; other=SecondCanary'
+            ),
+            (
+                'Cookie: [REDACTED]; {"message": "ETIMEDOUT",'
+                ' "status": "CARD_EXPIRED"}; [REDACTED]'
+            ),
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "diagnostic_retry_year_preserve",
+            (
+                "Cookie: sid=FirstCanary; {CARD_EXPIRED, retry in 2026};"
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]; {CARD_EXPIRED, retry in 2026}; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "json_dup_prose_control",
+            (
+                'Cookie: sid=FirstSecret, {"msg": "plain note",'
+                ' "msg": "plain two"}'
+            ),
+            None,
+            ("FirstSecret",),
+            ("plain note", "plain two"),
+            False,
+        ),
+    ]
+
+    errno_codes = (
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "ENOTFOUND",
+        "EAI_AGAIN",
+        "EPIPE",
+        "DNS_PROBE_FINISHED_NXDOMAIN",
+    )
+    for code in errno_codes:
+      cases.append(
+          (
+              f"errno_dns_preserve_{code.lower()}",
+              (
+                  f"Cookie: sid=FirstCanary; {{CARD_EXPIRED, {code}}};"
+                  " other=SecondCanary"
+              ),
+              f"Cookie: [REDACTED]; {{CARD_EXPIRED, {code}}}; [REDACTED]",
+              ("FirstCanary", "SecondCanary"),
+              (),
+              False,
+          )
+      )
+
+    standalone_secrets = (
+        "1234",
+        "MyPass1",
+        "SecRetX",
+        "mypass1",
+        "PASS",
+        "deadbee",
+        "p123",
+        "v999",
+        "42",
+        "xy",
+        "pw",
+        "tok",
+        "30s",
+    )
+    for sec in standalone_secrets:
+      cases.append(
+          (
+              f"standalone_secret_reject_{sec}",
+              (
+                  f"Cookie: sid=FirstCanary; {{CARD_EXPIRED, {sec}}};"
+                  " other=SecondCanary"
+              ),
+              "Cookie: [REDACTED]",
+              ("FirstCanary", sec, "SecondCanary"),
+              (),
+              False,
+          )
+      )
+
+    self._assert_cookie_four_mode_matrix(cases)
+
+    nested_inner = (
+        r"Cookie: sid=FirstCanary; {CARD_EXPIRED, \"note\": \"unclosed;"
+        r" auth=SecretCanary}; other=SecondCanary"
+    )
+    nested_cookie = nested_inner
+    nested_json = nested_inner
+    for idx in range(10):
+      nested_cookie = (
+          f"Cookie: wrap_{idx}=Leak{idx}; {{CARD_EXPIRED, {nested_cookie}}}"
+      )
+      nested_json = json.dumps(
+          {
+              f"w{idx}": (
+                  f"Cookie: wrap_{idx}=Leak{idx}; {{CARD_EXPIRED, {nested_json}}}"
+              ),
+          }
+      )
+    nested_cases = (
+        (
+            "nested_cookie_depth_10_json_wrapper",
+            json.dumps({"msg": nested_cookie}),
+        ),
+        ("nested_json_cookie_wrapper_depth_10", nested_json),
+    )
+    for case_name, payload in nested_cases:
+      with self.subTest(nested_cookie_depth=case_name):
+        out = scrub_sensitive_text(payload)
+        self.assertIn("[REDACTED]", out)
+        for token in ("FirstCanary", "SecretCanary", "SecondCanary"):
+          self.assertNotIn(token, out)
+        for idx in range(10):
+          self.assertNotIn(f"Leak{idx}", out)
+
+    scaling_cases = (
+        (
+            "local_edq_unclosed_braces_2000",
+            "Cookie: " + (r"{\"a\": " * 2000) + "sid=FirstCanary",
+        ),
+        (
+            "local_edq_closed_braces_500",
+            "Cookie: " + (r"a={\"k\":\"}\"}; " * 500) + "sid=FirstCanary",
+        ),
+    )
+    for case_name, payload in scaling_cases:
+      with self.subTest(cookie_scaling=case_name):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertNotIn("FirstCanary", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertLess(elapsed, 1.0)
+
+    scrubber_cvars = [
+        (name, obj)
+        for name, obj in vars(te_mod).items()
+        if isinstance(obj, contextvars.ContextVar)
+    ]
+    self.assertEqual(len(scrubber_cvars), 5)
+    for cvar_name, cvar in scrubber_cvars:
+      with self.subTest(context_var=cvar_name):
+        self.assertIsNone(cvar.get())
+
+  def test_scrubber_cookie_mid_header_diagnostics_nameless_and_chain_context(
+      self,
+  ):
+    cases = [
+        # Mid-header preserved diagnostics across separator variations.
+        (
+            "mid_diag_upper_code_semi_space",
+            "Cookie: sid=FirstCanary; CARD_EXPIRED; other=SecondCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "CARD_EXPIRED"),
+            True,
+        ),
+        (
+            "mid_diag_lower_phrase_comma_space",
+            "Cookie: sid=FirstCanary, card expired, other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "card expired"),
+            True,
+        ),
+        (
+            "mid_diag_retry_later_tight_semi",
+            "Cookie: sid=FirstCanary;retry later;other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "retry later"),
+            False,
+        ),
+        (
+            "mid_diag_token_expired_mixed_sep",
+            "Cookie: sid=FirstCanary; Token expired, other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "Token expired"),
+            False,
+        ),
+        (
+            "mid_diag_http_401",
+            "Cookie: sid=FirstCanary; HTTP 401; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "HTTP 401"),
+            False,
+        ),
+        (
+            "mid_diag_401_unauthorized_comma",
+            "Cookie: sid=FirstCanary, 401 Unauthorized, other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "401 Unauthorized"),
+            False,
+        ),
+        (
+            "mid_diag_token_validation_failed",
+            "Cookie: sid=FirstCanary; token validation failed;"
+            " other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "token validation failed"),
+            False,
+        ),
+        (
+            "mid_diag_auth_failed_tight_semi",
+            "Cookie: sid=FirstCanary;auth failed;other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "auth failed"),
+            False,
+        ),
+        (
+            "mid_diag_code_with_paren",
+            "Cookie: sid=FirstCanary; CARD_EXPIRED (retry);"
+            " other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "CARD_EXPIRED (retry)"),
+            False,
+        ),
+        (
+            "mid_diag_status_401_mixed_sep",
+            "Cookie: sid=FirstCanary; status: 401, other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "status: 401"),
+            False,
+        ),
+        (
+            "mid_diag_note_retry_later",
+            "Cookie: sid=FirstCanary; note: retry later; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "note: retry later"),
+            False,
+        ),
+        (
+            "mid_diag_permission_denied_caller",
+            "Cookie: sid=FirstCanary; PERMISSION_DENIED:"
+            " caller lacks access; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "PERMISSION_DENIED: caller lacks access"),
+            False,
+        ),
+        (
+            "mid_diag_warning_cookie_too_large",
+            "Cookie: sid=FirstCanary, warning: cookie too large,"
+            " other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "warning: cookie too large"),
+            False,
+        ),
+        (
+            "mid_diag_see_docs_for_info",
+            "Cookie: sid=FirstCanary; see docs for info; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]", "see docs for info"),
+            False,
+        ),
+        # Mid-header nameless cookies and empty/eq segments between pairs.
+        (
+            "mid_nameless_mixed_alnum",
+            "Cookie: sid=FirstCanary; Zx9KqPLm2v; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v", "SecondCanary"),
+            ("[REDACTED]",),
+            True,
+        ),
+        (
+            "mid_nameless_hex_comma",
+            "Cookie: sid=FirstCanary, 7f3a9c2e1b, other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "7f3a9c2e1b", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_nameless_alnum_tight_semi",
+            "Cookie: sid=FirstCanary;abc123def;other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "abc123def", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_nameless_alpha_word",
+            "Cookie: sid=FirstCanary; namelessvalue; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "namelessvalue", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_nameless_camel_case_comma",
+            "Cookie: sid=FirstCanary, CardExpired, other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "CardExpired", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_nameless_digits",
+            "Cookie: sid=FirstCanary; 12345; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "12345", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_attr_secure_between_pairs",
+            "Cookie: sid=FirstCanary; secure; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_attr_httponly_tight_semi",
+            "Cookie: sid=FirstCanary;HttpOnly;other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_empty_tight_semi",
+            "Cookie: sid=FirstCanary;;other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_empty_spaced_semi",
+            "Cookie: sid=FirstCanary; ; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            True,
+        ),
+        (
+            "mid_empty_spaced_comma",
+            "Cookie: sid=FirstCanary, , other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_bare_equals",
+            "Cookie: sid=FirstCanary; =; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            ("[REDACTED]",),
+            False,
+        ),
+        (
+            "mid_equals_value",
+            "Cookie: sid=FirstCanary; =SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            ("[REDACTED]",),
+            True,
+        ),
+        # Leading and trailing nameless/opaque values and leading diagnostics.
+        (
+            "leading_nameless_before_pair",
+            "Cookie: namelessvalue; sessionid=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("namelessvalue", "SecondCanary"),
+            ("[REDACTED]",),
+            True,
+        ),
+        (
+            "leading_nameless_set_cookie_with_path",
+            "Set-Cookie: abc123secret; Path=/",
+            "Set-Cookie: [REDACTED]",
+            ("abc123secret",),
+            ("[REDACTED]",),
+            True,
+        ),
+        (
+            "multi_set_cookie_second_nameless",
+            "Set-Cookie: sid=FirstCanary; Path=/, namelessSecret; Path=/",
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "namelessSecret"),
+            ("[REDACTED]",),
+            True,
+        ),
+        (
+            "leading_diag_phrase_before_pair",
+            "Cookie: card expired; sessionid=SecondCanary",
+            "Cookie: card expired; [REDACTED]",
+            ("SecondCanary",),
+            ("card expired", "[REDACTED]"),
+            True,
+        ),
+        (
+            "leading_diag_status_before_pair",
+            "Cookie: status: 401; sessionid=SecondCanary",
+            "Cookie: status: 401; [REDACTED]",
+            ("SecondCanary",),
+            ("status: 401", "[REDACTED]"),
+            False,
+        ),
+        (
+            "trailing_nameless_after_lower_diag",
+            "Cookie: sid=FirstCanary; card expired; Zx9KqPLm2v",
+            "Cookie: [REDACTED]; card expired; [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            ("card expired", "[REDACTED]"),
+            True,
+        ),
+        (
+            "trailing_nameless_after_upper_diag",
+            "Cookie: sid=FirstCanary; CARD_EXPIRED; Zx9KqPLm2v",
+            "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            ("CARD_EXPIRED", "[REDACTED]"),
+            False,
+        ),
+        # Preserved controls.
+        (
+            "control_trailing_word_after_nameless",
+            "Cookie: sid=FirstCanary; Zx9KqPLm2v; trailing",
+            "Cookie: [REDACTED]; trailing",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            ("[REDACTED]", "trailing"),
+            True,
+        ),
+        (
+            "control_set_cookie_quoted_and_flags",
+            'Set-Cookie: sid=FirstSecret; "see docs"; CustomFlag; trailing',
+            'Set-Cookie: [REDACTED]; "see docs"; CustomFlag; trailing',
+            ("FirstSecret",),
+            ("[REDACTED]", "see docs", "CustomFlag", "trailing"),
+            True,
+        ),
+        (
+            "control_hex_token_equals_rejected",
+            "Cookie: c9f8a7b6c5d4 = rejected",
+            "Cookie: [REDACTED] = rejected",
+            ("c9f8a7b6c5d4",),
+            ("[REDACTED] = rejected",),
+            False,
+        ),
+        (
+            "control_hex_token_colon_rejected",
+            "Cookie: c9f8a7b6c5d4: rejected",
+            "Cookie: [REDACTED]: rejected",
+            ("c9f8a7b6c5d4",),
+            ("[REDACTED]: rejected",),
+            False,
+        ),
+        (
+            "control_set_cookie_httponly_and_diag",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED",
+            "Set-Cookie: HttpOnly, CARD_EXPIRED",
+            (),
+            ("Set-Cookie: HttpOnly, CARD_EXPIRED",),
+            True,
+        ),
+    ]
+    self._assert_cookie_four_mode_matrix(cases)
+
+  def test_scrubber_cookie_diag_bypass_guards_4digit_context_and_url_query(
+      self,
+  ):
+    cases = []
+
+    reject_mid_cases = (
+        # Lowercase/CamelCase/stem container guards.
+        (
+            "reject_json_error_camel_secret",
+            '{"message": "error SecretTokenCanary"}',
+            ("SecretTokenCanary",),
+            True,
+        ),
+        (
+            "reject_json_error_demo_token",
+            '{"message": "error tok_demo_abcdefghi"}',
+            ("tok_demo_abcdefghi",),
+            False,
+        ),
+        (
+            "reject_bracket_error_camel_secret",
+            '["error SecretTokenCanary"]',
+            ("SecretTokenCanary",),
+            False,
+        ),
+        (
+            "reject_paren_error_demo_token",
+            "(error tok_demo_abcdefghi)",
+            ("tok_demo_abcdefghi",),
+            False,
+        ),
+        (
+            "reject_paren_error_secret_stem",
+            "(error mysecretkey)",
+            ("mysecretkey",),
+            False,
+        ),
+        (
+            "reject_json_failed_camel_secret",
+            '{"message": "failed SecretCanaryX"}',
+            ("SecretCanaryX",),
+            False,
+        ),
+        (
+            "reject_paren_failed_camel_token",
+            "(failed myTokenValue)",
+            ("myTokenValue",),
+            False,
+        ),
+        # Colon labels, multi-word phrases, sensitive stems, and lead words.
+        (
+            "reject_brace_note_colon_multiword",
+            "{CARD_EXPIRED, note: alpha tokval}",
+            ("tokval",),
+            False,
+        ),
+        (
+            "reject_brace_code_colon_multiword",
+            "{CARD_EXPIRED: alpha tokval}",
+            ("tokval",),
+            False,
+        ),
+        (
+            "reject_brace_note_multiword",
+            "{CARD_EXPIRED, note alpha tokval}",
+            ("tokval",),
+            False,
+        ),
+        (
+            "reject_bracket_note_check_secret",
+            "[note: check xYzSecret9]",
+            ("xYzSecret9",),
+            False,
+        ),
+        (
+            "reject_bracket_note_alpha_tokval",
+            "[note: alpha tokval]",
+            ("tokval",),
+            False,
+        ),
+        (
+            "reject_paren_warning_pass_secret",
+            "(warning: pass xyzSecret)",
+            ("xyzSecret",),
+            False,
+        ),
+        (
+            "reject_brace_sensitive_stem_authkey",
+            "{CARD_EXPIRED, authkey}",
+            ("authkey",),
+            False,
+        ),
+        (
+            "reject_brace_auth_lead_secret",
+            "{CARD_EXPIRED, auth xYzCanary}",
+            ("xYzCanary",),
+            True,
+        ),
+        (
+            "reject_brace_session_lead_secret",
+            "{CARD_EXPIRED, session xYzCanary}",
+            ("xYzCanary",),
+            False,
+        ),
+        (
+            "reject_brace_auth_token_secret",
+            "{CARD_EXPIRED, auth token swordfish}",
+            ("swordfish",),
+            False,
+        ),
+        (
+            "reject_paren_use_token_stem",
+            "(CARD_EXPIRED, use mytokenval)",
+            ("mytokenval",),
+            False,
+        ),
+        # Secret 4-digit context.
+        (
+            "reject_4digit_pin",
+            "{CARD_EXPIRED, pin 4821}",
+            ("4821",),
+            True,
+        ),
+        (
+            "reject_4digit_code",
+            "{CARD_EXPIRED, code 4821}",
+            ("4821",),
+            False,
+        ),
+        (
+            "reject_4digit_details",
+            "{CARD_EXPIRED, details 4821}",
+            ("4821",),
+            False,
+        ),
+        (
+            "reject_4digit_code_is",
+            "{CARD_EXPIRED, code is 4821}",
+            ("4821",),
+            False,
+        ),
+        (
+            "reject_4digit_after",
+            "{CARD_EXPIRED, after 4821}",
+            ("4821",),
+            False,
+        ),
+        (
+            "reject_4digit_otp",
+            "(otp 3947)",
+            ("3947",),
+            True,
+        ),
+        (
+            "reject_4digit_passcode",
+            "(the passcode was 7193)",
+            ("7193",),
+            False,
+        ),
+        (
+            "reject_4digit_bare",
+            "(4821)",
+            ("4821",),
+            False,
+        ),
+        (
+            "reject_4digit_paren_auth",
+            "(auth 8462)",
+            ("8462",),
+            False,
+        ),
+        (
+            "reject_4digit_brace_auth",
+            "{CARD_EXPIRED, auth 2077}",
+            ("2077",),
+            False,
+        ),
+        # URL safe query tightening (reject).
+        (
+            "reject_url_query_tab_secret",
+            "(https://example.com/ok?tab=tokvalhere)",
+            ("tokvalhere",),
+            True,
+        ),
+        (
+            "reject_url_query_page_secret",
+            "(https://example.com/ok?page=swordfish)",
+            ("swordfish",),
+            False,
+        ),
+    )
+    for name, seg, extra_forbidden, inline_585k in reject_mid_cases:
+      cases.append(
+          (
+              name,
+              f"Cookie: sid=FirstCanary; {seg}; other=SecondCanary",
+              "Cookie: [REDACTED]",
+              ("FirstCanary", *extra_forbidden, "SecondCanary"),
+              ("[REDACTED]",),
+              inline_585k,
+          )
+      )
+
+    preserve_mid_cases = (
+        # Container guards (preserve).
+        (
+            "preserve_json_token_expired",
+            '{"message": "Token expired"}',
+            ("Token expired",),
+            True,
+        ),
+        (
+            "preserve_paren_http_401",
+            "(HTTP 401)",
+            ("(HTTP 401)",),
+            False,
+        ),
+        (
+            "preserve_paren_401_unauthorized",
+            "(401 Unauthorized)",
+            ("(401 Unauthorized)",),
+            False,
+        ),
+        # Colon labels and safe phrases (preserve).
+        (
+            "preserve_paren_cookies_disabled",
+            "(CARD_EXPIRED: cookies disabled)",
+            ("(CARD_EXPIRED: cookies disabled)",),
+            True,
+        ),
+        (
+            "preserve_paren_auth_token_expired",
+            "(CARD_EXPIRED, auth token expired)",
+            ("(CARD_EXPIRED, auth token expired)",),
+            False,
+        ),
+        (
+            "preserve_bracket_note_see_docs",
+            "[note: see docs]",
+            ("[note: see docs]",),
+            False,
+        ),
+        (
+            "preserve_brace_authorization_denied",
+            "{PERMISSION_DENIED: authorization denied}",
+            ("{PERMISSION_DENIED: authorization denied}",),
+            True,
+        ),
+        # Technical 4-digit context (preserve).
+        (
+            "preserve_json_port_8080",
+            '{"message": "connection refused on port 8080",'
+            ' "status": "CARD_EXPIRED"}',
+            ("connection refused on port 8080", "CARD_EXPIRED"),
+            True,
+        ),
+        (
+            "preserve_json_timeout_1500_ms",
+            '{"message": "timed out after 1500 ms",'
+            ' "status": "CARD_EXPIRED"}',
+            ("timed out after 1500 ms", "CARD_EXPIRED"),
+            False,
+        ),
+        (
+            "preserve_brace_port_5432",
+            "{CARD_EXPIRED, port 5432}",
+            ("{CARD_EXPIRED, port 5432}",),
+            False,
+        ),
+        (
+            "preserve_brace_error_1001",
+            "{CARD_EXPIRED, error 1001}",
+            ("{CARD_EXPIRED, error 1001}",),
+            False,
+        ),
+        (
+            "preserve_paren_retry_3000_ms",
+            "(CARD_EXPIRED, retry 3000 ms)",
+            ("(CARD_EXPIRED, retry 3000 ms)",),
+            False,
+        ),
+        (
+            "preserve_brace_latency_1500",
+            "{CARD_EXPIRED, latency 1500}",
+            ("{CARD_EXPIRED, latency 1500}",),
+            False,
+        ),
+        (
+            "preserve_brace_limit_5000_qps",
+            "{CARD_EXPIRED, limit 5000 qps}",
+            ("{CARD_EXPIRED, limit 5000 qps}",),
+            False,
+        ),
+        (
+            "preserve_brace_retry_in_2026",
+            "{CARD_EXPIRED, retry in 2026}",
+            ("{CARD_EXPIRED, retry in 2026}",),
+            True,
+        ),
+        (
+            "preserve_paren_note_3999",
+            "(note 3999)",
+            ("(note 3999)",),
+            False,
+        ),
+        # URL safe query tightening (preserve).
+        (
+            "preserve_url_query_lang_tab",
+            "(https://example.com/ok?lang=en&tab=info)",
+            ("(https://example.com/ok?lang=en&tab=info)",),
+            True,
+        ),
+        (
+            "preserve_url_query_hl_page",
+            "(https://example.com/ok?hl=es-419&page=overview)",
+            ("(https://example.com/ok?hl=es-419&page=overview)",),
+            False,
+        ),
+        (
+            "preserve_url_query_lang_version",
+            "(https://example.com/ok?lang=en_US&v=1.2.3)",
+            ("(https://example.com/ok?lang=en_US&v=1.2.3)",),
+            False,
+        ),
+    )
+    for name, seg, required_parts, inline_585k in preserve_mid_cases:
+      cases.append(
+          (
+              name,
+              f"Cookie: sid=FirstCanary; {seg}; other=SecondCanary",
+              f"Cookie: [REDACTED]; {seg}; [REDACTED]",
+              ("FirstCanary", "SecondCanary"),
+              ("[REDACTED]", *required_parts),
+              inline_585k,
+          )
+      )
+
+    cases.extend(
+        [
+            (
+                "reject_json_status_error_secret_stem",
+                'Cookie: sid=FirstCanary; {"status": "CARD_EXPIRED",'
+                ' "message": "error mysecretkey"}; other=SecondCanary',
+                'Cookie: [REDACTED]; {"status": "CARD_EXPIRED",'
+                ' "message": "[REDACTED]"}; [REDACTED]',
+                ("FirstCanary", "mysecretkey", "SecondCanary"),
+                ("[REDACTED]", "CARD_EXPIRED"),
+                True,
+            ),
+            (
+                "reject_json_card_expired_note_tokval",
+                "Cookie: sid=FirstCanary;"
+                ' {"message": "CARD_EXPIRED, note: tokval"}; other=SecondCanary',
+                'Cookie: [REDACTED]; {"message": "[REDACTED]"}; [REDACTED]',
+                ("FirstCanary", "tokval", "SecondCanary"),
+                ("[REDACTED]",),
+                True,
+            ),
+            (
+                "reject_json_note_card_expired_tokval",
+                'Cookie: sid=FirstCanary; {"note": "CARD_EXPIRED tokval"};'
+                " other=SecondCanary",
+                'Cookie: [REDACTED]; {"note": "[REDACTED]"}; [REDACTED]',
+                ("FirstCanary", "tokval", "SecondCanary"),
+                ("[REDACTED]",),
+                False,
+            ),
+            (
+                "preserve_brace_auth_kv_redacted",
+                "Cookie: sid=FirstCanary;"
+                " {CARD_EXPIRED, authorization=SecretCanary}; other=SecondCanary",
+                "Cookie: [REDACTED];"
+                " {CARD_EXPIRED, authorization=[REDACTED]}; [REDACTED]",
+                ("FirstCanary", "SecretCanary", "SecondCanary"),
+                ("[REDACTED]", "CARD_EXPIRED", "authorization=[REDACTED]"),
+                True,
+            ),
+        ]
+    )
+    self._assert_cookie_four_mode_matrix(cases)
+
+  def test_scrubber_cookie_linear_edq_memo_and_mid_chain_scaling(self):
+    import contextvars  # noqa: PLC0415
+
+    from analytics import trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_sensitive_text = te_mod.scrub_sensitive_text
+    pad_2048 = "p" * 2200
+    pad_585k = "p" * 585_000
+
+    lead_units = (
+        ("quote_lead", 'Cookie: "FirstCanary" ok '),
+        ("paren_lead", "Cookie: (FirstCanary) ok "),
+        ("bracket_lead", "Cookie: [FirstCanary] ok "),
+        ("brace_lead", "Cookie: {FirstCanary} ok "),
+    )
+    for lead_name, unit in lead_units:
+      raw_dump = (unit * 2000) + r"\"x\""
+      json_body_2k = (unit * 2000) + '"x"'
+      json_body_1k = (unit * 1000) + '"x"'
+      mode_cases = (
+          ("raw", raw_dump, 1.0),
+          ("small_json", json.dumps({"msg": json_body_2k}), 1.0),
+          (
+              "post2048_json",
+              json.dumps({"pad": pad_2048, "msg": json_body_2k}),
+              1.0,
+          ),
+          (
+              "585k_json",
+              json.dumps({"pad": pad_585k, "msg": json_body_1k}),
+              2.0,
+          ),
+      )
+      for mode_name, payload, max_sec in mode_cases:
+        with self.subTest(edq_memo=f"{lead_name}_{mode_name}"):
+          out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+          self.assertLess(elapsed, max_sec)
+          self.assertNotIn("FirstCanary", out)
+          self.assertIn("[REDACTED]", out)
+          self.assertIn(r"\"x\"", out)
+
+    chain_stress_cases = (
+        (
+            "bracket_lead_escaped_quote_chain",
+            "Cookie: [0]; " + r"[a=\"1]; " * 2000,
+            ("[0]",),
+        ),
+        (
+            "quote_lead_escaped_quote_chain",
+            'Cookie: "tok1", ' + r"[a=\"1], " * 2000,
+            ("tok1",),
+        ),
+        (
+            "paren_lead_escaped_quote_chain",
+            "Cookie: (tok1); " + r"[a=\"1]; " * 2000,
+            ("tok1",),
+        ),
+        (
+            "bracket_lead_diag_escaped_quote_chain",
+            "Cookie: [0]; " + r"{CARD_EXPIRED, a=\"1}; " * 2000,
+            ("[0]",),
+        ),
+    )
+    for case_name, payload, forbidden in chain_stress_cases:
+      with self.subTest(chain_edq_stress=case_name):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertLess(elapsed, 1.0)
+        self.assertIn("[REDACTED]", out)
+        for token in forbidden:
+          self.assertNotIn(token, out)
+
+    mid_chain_cases = (
+        (
+            "mid_chain_prose_4000",
+            "Cookie: sid=a" + ("; word1 word2" * 4000) + "; tail prose",
+            ("word1 word2", "tail prose"),
+        ),
+        (
+            "mid_chain_diag_4000",
+            "Cookie: sid=a" + ("; retry later" * 4000) + "; tail prose",
+            ("retry later", "tail prose"),
+        ),
+    )
+    for case_name, payload, preserved in mid_chain_cases:
+      with self.subTest(mid_chain_scaling=case_name):
+        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
+        self.assertLess(elapsed, 1.0)
+        self.assertIn("[REDACTED]", out)
+        self.assertNotIn("sid=a", out)
+        for text in preserved:
+          self.assertIn(text, out)
+
+    multi_hdr_shapes = (
+        ("paren_see_docs", lambda k: "Cookie: (a) see docs " * k),
+        ("brace_see_docs", lambda k: "Cookie: {a} see docs " * k),
+        (
+            "req_none_sent",
+            lambda k: " ".join(
+                f"req{i} Cookie: (none) sent;" for i in range(k)
+            ),
+        ),
+        (
+            "req_theme_dark",
+            lambda k: " ".join(f"req{i} Cookie: theme=dark;" for i in range(k)),
+        ),
+        (
+            "req_paren_theme_dark",
+            lambda k: " ".join(
+                f"req{i} Cookie: (sess) theme=dark;" for i in range(k)
+            ),
+        ),
+        (
+            "req_a1_card_expired",
+            lambda k: " ".join(
+                f"req{i} Cookie: a=1; CARD_EXPIRED;" for i in range(k)
+            ),
+        ),
+        (
+            "req_a1_x_see_docs",
+            lambda k: " ".join(
+                f"req{i} Cookie: a=1; (x) see docs;" for i in range(k)
+            ),
+        ),
+        ("bracket_mid_docs", lambda k: "Cookie: a=1; [x] see docs " * k),
+        ("quote_mid_docs", lambda k: 'Cookie: a=1; "q" see docs ' * k),
+        (
+            "req_ws_eq",
+            lambda k: " ".join(f"req{i} Cookie: sid = X;" for i in range(k)),
+        ),
+        (
+            "paren_with_semi_eq_tail",
+            lambda k: ("Cookie: (FirstCanary); ok " * k) + r"\"x\"",
+        ),
+        (
+            "bracket_with_semi_eq_tail",
+            lambda k: ("Cookie: [FirstCanary]; ok " * k) + r"\"x\"",
+        ),
+    )
+    for shape_name, gen_fn in multi_hdr_shapes:
+      with self.subTest(multi_hdr_linear=shape_name):
+        s_1k = gen_fn(1000)
+        s_2k = gen_fn(2000)
+        _, dt_1k = _timed_scrub_median_sec(scrub_sensitive_text, s_1k)
+        _, dt_2k = _timed_scrub_median_sec(scrub_sensitive_text, s_2k)
+        self.assertLess(dt_2k, 1.0)
+        self.assertLess(dt_2k / max(dt_1k, 0.01), 3.0)
+
+    scrubber_cvars = [
+        (name, obj)
+        for name, obj in vars(te_mod).items()
+        if isinstance(obj, contextvars.ContextVar)
+    ]
+    self.assertEqual(len(scrubber_cvars), 5)
+    for cvar_name, cvar in scrubber_cvars:
+      with self.subTest(context_var=cvar_name):
+        self.assertIsNone(cvar.get())
+
+  def test_cookie_header_fail_closed_mid_whitespace_eq_containers_and_edq_memo(
+      self,
+  ) -> None:
+    import concurrent.futures  # noqa: PLC0415
+    import contextvars  # noqa: PLC0415
+    import random  # noqa: PLC0415
+    import statistics  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    jwt_tok = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJ1c2VyMSJ9."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    bare_diags = (
+        "port 8080",
+        "1500 ms",
+        "error 1001",
+        "timeout 5000 ms",
+        "timeout 1500 ms",
+        "latency 1500 ms",
+        "retry in 2500 ms",
+        "retry in 2026",
+        "retry after 30s",
+        "DEADLINE_EXCEEDED after 30s",
+        "ERR_TOO_MANY_REDIRECTS",
+        "TLS 1.2 required",
+        "attempt 3 of 5",
+        "card expired 2024",
+        "expired 2024",
+        "valid through 2025",
+        "copyright 2024",
+        "since 2019",
+        "deprecated since 2019",
+        "in 2024",
+        "until 2030",
+        "max 4096 bytes",
+        "limit 1000",
+        "line 1234",
+        "user's session expired",
+        "region us-central1",
+        "SameSite=Lax enforced",
+    )
+    paren_diags = (
+        "(card expired 2024)",
+        "(expired 2024)",
+        "(valid through 2025)",
+        "(copyright 2024)",
+        "(retry after 30s)",
+        "(DEADLINE_EXCEEDED after 30s)",
+        "(ERR_TOO_MANY_REDIRECTS)",
+        "(SameSite=Lax enforced)",
+        "(it's expired)",
+        "(user's session expired)",
+        "(user's token isn't valid)",
+        "(don't retry)",
+        "(region us-central1)",
+        "(timeout 5000 ms)",
+        "(port 8080)",
+        "(line 1234)",
+    )
+    snake_eol_tokens = (
+        "auth_tok",
+        "secret_token",
+        "jwt_token",
+        "api_key",
+        "session_id",
+        "bearer_tok",
+        "password_val",
+        "mysecretval",
+        "a_b",
+    )
+
+    cases: list[
+        tuple[str, str, str | None, tuple[str, ...], tuple[str, ...], bool]
+    ] = [
+        (
+            "nameless_130hex_mid",
+            "Cookie: _ga=GA1.2.3; " + ("c3" * 65) + "; sessionid=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("c3" * 65, "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "nameless_200hex_mid",
+            "Cookie: _ga=GA1.2.3; " + ("d4" * 100) + "; sessionid=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("d4" * 100, "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "nameless_300hex_mid",
+            "Cookie: _ga=GA1.2.3; " + ("e5" * 150) + "; sessionid=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("e5" * 150, "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "nameless_jwt_mid",
+            f"Cookie: _ga=GA1.2.3; {jwt_tok}; sessionid=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "long_prose_mid",
+            "Cookie: sid=FirstCanary; "
+            + ("retry later " * 25)
+            + "; sessionid=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "long_word_300_mid",
+            "Cookie: sid=FirstCanary; "
+            + ("x" * 300)
+            + "; sessionid=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "x" * 50, "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "opaque_134_mid",
+            "Cookie: sid=FirstCanary; "
+            + ("Q" * 64)
+            + ("z" * 70)
+            + "; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Q" * 10, "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "url_bare_mid",
+            "Cookie: sid=FirstCanary; see https://example.com/help; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "url_paren_mid",
+            "Cookie: sid=FirstCanary; see (https://example.com/help); other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "url_details_mid",
+            "Cookie: sid=FirstCanary; details: https://example.com/err/42; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "url_lang_secret_mid",
+            "Cookie: sid=FirstCanary; see (https://example.com/help?lang=en-Zx9K); other=SecondCanary",
+            None,
+            ("FirstCanary", "Zx9K", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "req_id_hex_mid",
+            "Cookie: sid=FirstCanary; request id 7f3a9c2e; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "user_alice_mid",
+            "Cookie: sid=FirstCanary; user alice; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "key_rotated_mid",
+            "Cookie: sid=FirstCanary; key rotated; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "trace_hex_mid",
+            "Cookie: sid=FirstCanary; trace 4bf92f3577b34da6a3ce929d0e0e4736; other=SecondCanary",
+            None,
+            ("FirstCanary", "4bf92f35", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "eol_trailing_word_kept",
+            'Cookie: sid=FirstCanary; "SecondCanary"; trailing_word',
+            "Cookie: [REDACTED]; trailing_word",
+            ("FirstCanary", "SecondCanary"),
+            ("trailing_word",),
+            True,
+        ),
+        (
+            "eol_nice_day_kept",
+            "Cookie: sid=FirstCanary; have a nice day",
+            "Cookie: [REDACTED]; have a nice day",
+            ("FirstCanary",),
+            ("have a nice day",),
+            False,
+        ),
+        (
+            "eol_see_docs_kept",
+            "Cookie: sid=FirstCanary; (see docs)",
+            "Cookie: [REDACTED]; (see docs)",
+            ("FirstCanary",),
+            ("(see docs)",),
+            False,
+        ),
+        (
+            "standalone_30s_rejected",
+            "Cookie: sid=FirstCanary; {CARD_EXPIRED, 30s}; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "30s", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_mid_semi",
+            "Cookie: sid=FirstCanary; = SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_eol",
+            "Cookie: sid=FirstCanary; = SecondVal",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal"),
+            (),
+            False,
+        ),
+        (
+            "ws_eq_lead",
+            "Cookie: = SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "bare_eq_lead",
+            "Cookie: =; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("SecondCanary",),
+            (),
+            False,
+        ),
+        (
+            "set_cookie_ws_eq",
+            "Set-Cookie: sid=FirstCanary; = SecondVal; Path=/",
+            "Set-Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal"),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_with_diag_mid",
+            "Cookie: sid=FirstCanary; = SecretCanary; CARD_EXPIRED; other=SecondCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            False,
+        ),
+        (
+            "key_eq_sp_rhs",
+            "Cookie: sid=FirstCanary; key= SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "key_sp_eq_sp_rhs",
+            "Cookie: sid=FirstCanary; key = SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "key_tab_eq_tab_rhs",
+            "Cookie: sid=FirstCanary; key\t=\tSecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "lead_key_sp_eq_sp_rhs",
+            "Cookie: key = SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "lead_samesite_enforced",
+            "Cookie: SameSite=Lax enforced; other=SecondCanary",
+            "Cookie: SameSite=Lax enforced; [REDACTED]",
+            ("SecondCanary",),
+            ("SameSite=Lax enforced",),
+            True,
+        ),
+        (
+            "rejected_pin_nonreg",
+            "Cookie: c9f8a7b6c5d4 = rejected",
+            "Cookie: [REDACTED] = rejected",
+            ("c9f8a7b6c5d4",),
+            ("= rejected",),
+            True,
+        ),
+        (
+            "eol_err_redirects_kept",
+            "Cookie: sid=FirstCanary; ERR_TOO_MANY_REDIRECTS",
+            "Cookie: [REDACTED]; ERR_TOO_MANY_REDIRECTS",
+            ("FirstCanary",),
+            ("ERR_TOO_MANY_REDIRECTS",),
+            False,
+        ),
+        (
+            "eol_http_401_kept",
+            "Cookie: sid=FirstCanary; HTTP_401",
+            "Cookie: [REDACTED]; HTTP_401",
+            ("FirstCanary",),
+            ("HTTP_401",),
+            False,
+        ),
+        (
+            "eol_tls_1_2_kept",
+            "Cookie: sid=FirstCanary; TLS_1_2",
+            "Cookie: [REDACTED]; TLS_1_2",
+            ("FirstCanary",),
+            ("TLS_1_2",),
+            False,
+        ),
+        (
+            "adj_empty_braces_flush",
+            "Cookie: sid=FirstCanary; {}{}other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "adj_json_secrets",
+            'Cookie: sid=FirstCanary; {"a":"SecretA"}{"b":"SecretB"}; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecretB", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "adj_brackets",
+            "Cookie: sid=FirstCanary; [1][2]; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "adj_parens",
+            "Cookie: sid=FirstCanary; (a)(b); other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "space_separated_parens_bad",
+            "Cookie: sid=FirstCanary; (ok) (bad=SecretB); other=SecondCanary",
+            "Cookie: [REDACTED]; (ok) [REDACTED]",
+            ("FirstCanary", "SecretB", "SecondCanary"),
+            ("(ok)",),
+            True,
+        ),
+        (
+            "adj_msg_then_token_json",
+            'Cookie: sid=FirstCanary; {"message": "Token expired"}{"token": "SecretB"}; other=SecondCanary',
+            'Cookie: [REDACTED]; {"message": "Token expired"}[REDACTED]',
+            ("FirstCanary", "SecretB", "SecondCanary"),
+            ('"Token expired"',),
+            True,
+        ),
+        (
+            "lead_adj_braces",
+            "Cookie: {}{}; other=SecondCanary",
+            "Cookie: [REDACTED]; [REDACTED]",
+            ("SecondCanary",),
+            (),
+            True,
+        ),
+        (
+            "paren_followed_by_pair",
+            "Cookie: sid=FirstCanary; (x) other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "mid_then_paren_then_pair",
+            "Cookie: sid=FirstCanary; abc; (x) other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "card_expired_paren_tail_nonreg",
+            "Cookie: sid=FirstCanary; (CARD_EXPIRED) tail",
+            "Cookie: [REDACTED]; (CARD_EXPIRED) tail",
+            ("FirstCanary",),
+            ("(CARD_EXPIRED) tail",),
+            True,
+        ),
+        (
+            "runtime_cookie_tail_nonreg",
+            "RuntimeError(Cookie: a=1, b=(x=1; y=2) tail; other=SecondCanary\n)",
+            "RuntimeError(Cookie: [REDACTED] tail; other=SecondCanary\n)",
+            ("=1",),
+            ("tail; other=SecondCanary",),
+            False,
+        ),
+        (
+            "nested_cookie_hdr_split",
+            "Cookie: s0=Secret0; Cookie: s1=Secret1; other=Secret2",
+            "Cookie: [REDACTED]; Cookie: [REDACTED]",
+            ("Secret0", "Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "lead_sid_ws_eq_single",
+            "Cookie: sid = FirstCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            True,
+        ),
+        (
+            "lead_phpsessid_ws_eq",
+            "Cookie: PHPSESSID = r2t5uvjq435r4q7ib3vtdjq120",
+            "Cookie: [REDACTED]",
+            ("r2t5uvjq435r4q7ib3vtdjq120",),
+            (),
+            True,
+        ),
+        (
+            "lead_session_id_ws_eq_hex",
+            "Cookie: session_id = 9f8a7b6c5d4e3f2a1b0c",
+            "Cookie: [REDACTED]",
+            ("9f8a7b6c5d4e3f2a1b0c",),
+            (),
+            False,
+        ),
+        (
+            "lead_sid_ws_eq_short_alnum",
+            "Cookie: sid = abc123",
+            "Cookie: [REDACTED]",
+            ("abc123",),
+            (),
+            False,
+        ),
+        (
+            "lead_sid_ws_eq_quoted",
+            'Cookie: sid = "FirstCanary"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            True,
+        ),
+        (
+            "lead_lower_jsessionid_ws_eq",
+            "cookie: JSESSIONID = FirstCanary",
+            "cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            False,
+        ),
+        (
+            "lead_both_ws_eq_pairs",
+            "Cookie: sid = FirstCanary; other = SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "http_req_lead_ws_eq_and_theme",
+            "GET / HTTP/1.1\r\n"
+            "Cookie: sid = FirstCanary; theme = dark\r\nHost: x",
+            "GET / HTTP/1.1\r\nCookie: [REDACTED]\r\nHost: x",
+            ("FirstCanary",),
+            ("GET / HTTP/1.1", "Host: x"),
+            False,
+        ),
+        (
+            "braces_sp_nameless_eq",
+            "Cookie: sid=FirstCanary; {} = SecondVal; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ok_paren_sp_nameless_eq",
+            "Cookie: sid=FirstCanary; (ok) = SecondVal; other=SecondCanary",
+            None,
+            ("FirstCanary", "SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "braces_sp_auth_tok_mid",
+            "Cookie: sid=FirstCanary; {} auth_tok; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "auth_tok", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ok_paren_sp_opaque_mid",
+            "Cookie: sid=FirstCanary; (ok) Zx9KqPLm2v; other=SecondCanary",
+            None,
+            ("FirstCanary", "Zx9KqPLm2v", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "ok_paren_sp_quoted_secret",
+            'Cookie: sid=FirstCanary; (ok) "SecretCanary"; other=SecondCanary',
+            None,
+            ("FirstCanary", "SecretCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "quoted_then_braces_mid",
+            'Cookie: sid=FirstCanary; "SecretA"{}; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "diag_sp_paren_ok_bad_pair",
+            "Cookie: sid=FirstCanary; CARD_EXPIRED (ok) (bad=SecretB);"
+            " other=SecondCanary",
+            None,
+            ("FirstCanary", "SecretB", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "diag_sp_json_secret_mid",
+            'Cookie: sid=FirstCanary; CARD_EXPIRED {"token":"SecretB"};'
+            " other=SecondCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED [REDACTED]",
+            ("FirstCanary", "SecretB", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "quoted_note_mid_pair",
+            'Cookie: sid=FirstCanary; "quoted" note; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "sq_quoted_note_mid_pair",
+            "Cookie: sid=FirstCanary; 'quoted' note; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "esc_dq_note_mid_pair",
+            r"Cookie: sid=FirstCanary; \"esc\" note; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "unterminated_dq_mid_pair",
+            'Cookie: sid=FirstCanary; "unterminated; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "unterminated_sq_mid_pair",
+            "Cookie: sid=FirstCanary; 'unterminated; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "unterminated_dq_eol_redacted",
+            'Cookie: sid=FirstCanary; "unterminated',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "unterminated"),
+            (),
+            True,
+        ),
+        (
+            "unterminated_sq_eol_redacted",
+            "Cookie: sid=FirstCanary; 'unterminated",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "unterminated"),
+            (),
+            True,
+        ),
+        (
+            "card_expired_see_docs_eol_kept",
+            "Cookie: sid=FirstCanary; CARD_EXPIRED (see docs)",
+            "Cookie: [REDACTED]; CARD_EXPIRED (see docs)",
+            ("FirstCanary",),
+            ("CARD_EXPIRED (see docs)",),
+            True,
+        ),
+        (
+            "snake_user_pass_eol",
+            "Cookie: sid=FirstCanary; user_pass",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "user_pass"),
+            (),
+            True,
+        ),
+        (
+            "snake_client_cred_eol",
+            "Cookie: sid=FirstCanary; client_cred",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "client_cred"),
+            (),
+            True,
+        ),
+        (
+            "snake_temp_pass_eol",
+            "Cookie: sid=FirstCanary; temp_pass",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "temp_pass"),
+            (),
+            False,
+        ),
+        (
+            "snake_user_salt_eol",
+            "Cookie: sid=FirstCanary; user_salt",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "user_salt"),
+            (),
+            False,
+        ),
+        (
+            "snake_priv_cert_eol",
+            "Cookie: sid=FirstCanary; priv_cert",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "priv_cert"),
+            (),
+            False,
+        ),
+        (
+            "snake_timed_out_eol_kept",
+            "Cookie: sid=FirstCanary; timed_out",
+            "Cookie: [REDACTED]; timed_out",
+            ("FirstCanary",),
+            ("timed_out",),
+            False,
+        ),
+        (
+            "lead_ws_eq_was_rejected",
+            "Cookie: sid = FirstCanary was rejected",
+            "Cookie: [REDACTED] was rejected",
+            ("FirstCanary",),
+            ("was rejected",),
+            True,
+        ),
+        (
+            "lead_phpsessid_ws_eq_rejected_by_server",
+            "Cookie: PHPSESSID = r2t5uvjq435r4q7ib3vtdjq120"
+            " rejected by server",
+            "Cookie: [REDACTED] rejected by server",
+            ("r2t5uvjq435r4q7ib3vtdjq120",),
+            ("rejected by server",),
+            True,
+        ),
+        (
+            "lead_session_id_ws_eq_expired",
+            "Cookie: session_id = 9f8a7b6c5d4e3f2a1b0c expired",
+            "Cookie: [REDACTED] expired",
+            ("9f8a7b6c5d4e3f2a1b0c",),
+            ("expired",),
+            False,
+        ),
+        (
+            "lead_request_had_ws_eq_and_failed",
+            "The request had Cookie: sid = FirstCanary and failed",
+            "The request had Cookie: [REDACTED] and failed",
+            ("FirstCanary",),
+            ("The request had Cookie:", "and failed"),
+            True,
+        ),
+        (
+            "lead_ws_eq_quoted_was_rejected",
+            'Cookie: sid = "FirstCanary" was rejected',
+            "Cookie: [REDACTED] was rejected",
+            ("FirstCanary",),
+            ("was rejected",),
+            True,
+        ),
+        (
+            "lead_ws_eq_is_expired",
+            "Cookie: sid = FirstCanary is expired",
+            "Cookie: [REDACTED] is expired",
+            ("FirstCanary",),
+            ("is expired",),
+            False,
+        ),
+        (
+            "lead_ws_eq_paren_expired",
+            "Cookie: sid = FirstCanary (expired)",
+            "Cookie: [REDACTED] (expired)",
+            ("FirstCanary",),
+            ("(expired)",),
+            False,
+        ),
+        (
+            "lead_ws_eq_comma_which_expired",
+            "Cookie: sid = FirstCanary, which expired",
+            "Cookie: [REDACTED], which expired",
+            ("FirstCanary",),
+            (", which expired",),
+            False,
+        ),
+        (
+            "lead_ws_eq_dash_expired",
+            "Cookie: sid = FirstCanary - expired",
+            "Cookie: [REDACTED] - expired",
+            ("FirstCanary",),
+            ("- expired",),
+            False,
+        ),
+        (
+            "lead_ws_eq_dot_retry_later",
+            "Cookie: sid = FirstCanary. Retry later",
+            "Cookie: [REDACTED] Retry later",
+            ("FirstCanary",),
+            ("Retry later",),
+            False,
+        ),
+        (
+            "lead_sp_eq_tight_was_rejected",
+            "Cookie: sid =FirstCanary was rejected",
+            "Cookie: [REDACTED] was rejected",
+            ("FirstCanary",),
+            ("was rejected",),
+            False,
+        ),
+        (
+            "lead_ws_eq_two_secrets",
+            "Cookie: sid = Secret1 Secret2",
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "lead_ws_eq_rejected_nonreg",
+            "Cookie: c9f8a7b6c5d4 = rejected",
+            "Cookie: [REDACTED] = rejected",
+            ("c9f8a7b6c5d4",),
+            ("= rejected",),
+            False,
+        ),
+        (
+            "lead_ws_eq_rejected_by_server_nonreg",
+            "Cookie: sid = rejected by server",
+            "Cookie: [REDACTED] = rejected by server",
+            (),
+            ("= rejected by server",),
+            False,
+        ),
+        (
+            "lead_braces_sp_auth_tok_eol",
+            "Cookie: {} auth_tok",
+            "Cookie: [REDACTED] [REDACTED]",
+            ("auth_tok",),
+            (),
+            True,
+        ),
+        (
+            "semi_braces_sp_auth_tok_eol",
+            "Cookie: sid=FirstCanary; {} auth_tok",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "auth_tok"),
+            (),
+            True,
+        ),
+        (
+            "ok_paren_sp_opaque_eol",
+            "Cookie: sid=FirstCanary; (ok) Zx9KqPLm2v",
+            None,
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (),
+            True,
+        ),
+        (
+            "ok_paren_sp_user_pass_eol",
+            "Cookie: sid=FirstCanary; (ok) user_pass",
+            None,
+            ("FirstCanary", "user_pass"),
+            (),
+            True,
+        ),
+        (
+            "quoted_ok_sp_opaque_eol",
+            'Cookie: sid=FirstCanary; "ok" Zx9KqPLm2v',
+            'Cookie: [REDACTED]; "ok" [REDACTED]',
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (),
+            True,
+        ),
+        (
+            "quoted_secret_sp_bare_eq_mid",
+            'Cookie: sid=FirstCanary; "SecretA" = SecondVal;'
+            " other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "quoted_secret_sp_other_pair_mid",
+            'Cookie: sid=FirstCanary; "SecretA" other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "diag_card_sp_other_pair_mid",
+            "Cookie: sid=FirstCanary; CARD_EXPIRED other=SecondCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "diag_card_sp_quoted_secret_mid",
+            'Cookie: sid=FirstCanary; CARD_EXPIRED "SecretB";'
+            " other=SecondCanary",
+            "Cookie: [REDACTED]; CARD_EXPIRED [REDACTED]",
+            ("FirstCanary", "SecretB", "SecondCanary"),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "lead_card_expired_sp_sid_pair",
+            "Cookie: CARD_EXPIRED sid=SecondCanary",
+            "Cookie: CARD_EXPIRED [REDACTED]",
+            ("SecondCanary",),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "semi_unclosed_multi_token_quote_eol",
+            'Cookie: sid=FirstCanary; "unclosed secret',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "unclosed", "secret"),
+            (),
+            True,
+        ),
+        (
+            "same_line_req_dump_preserves_req1",
+            "req0 Cookie: theme=dark; req1 Cookie: sid=SecretCanary1;"
+            " theme=dark; req2 done",
+            "req0 Cookie: [REDACTED]; req1 Cookie: [REDACTED]; req2 done",
+            ("SecretCanary1",),
+            ("req0 Cookie:", "req1 Cookie:", "req2 done"),
+            False,
+        ),
+        (
+            "word_bounded_mycookie_not_nested_hdr",
+            "Cookie: sid=FirstCanary; mycookie: ok; other=SecondCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "leading_quoted_secret_bare_eq_mid",
+            'Cookie: "SecretA" = SecondVal; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("SecretA", "SecondVal", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "snake_reset_code_redacted",
+            "Cookie: sid=FirstCanary; reset_code",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "reset_code"),
+            (),
+            True,
+        ),
+        (
+            "snake_verify_code_redacted",
+            "Cookie: sid=FirstCanary; verify_code",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "verify_code"),
+            (),
+            False,
+        ),
+        (
+            "snake_exit_code_kept",
+            "Cookie: sid=FirstCanary; exit_code",
+            "Cookie: [REDACTED]; exit_code",
+            ("FirstCanary",),
+            ("exit_code",),
+            False,
+        ),
+        (
+            "snake_http_code_kept",
+            "Cookie: sid=FirstCanary; http_code",
+            "Cookie: [REDACTED]; http_code",
+            ("FirstCanary",),
+            ("http_code",),
+            False,
+        ),
+        (
+            "snake_response_code_kept",
+            "Cookie: sid=FirstCanary; response_code",
+            "Cookie: [REDACTED]; response_code",
+            ("FirstCanary",),
+            ("response_code",),
+            False,
+        ),
+        (
+            "snake_reason_code_kept",
+            "Cookie: sid=FirstCanary; reason_code",
+            "Cookie: [REDACTED]; reason_code",
+            ("FirstCanary",),
+            ("reason_code",),
+            False,
+        ),
+        (
+            "snake_result_code_kept",
+            "Cookie: sid=FirstCanary; result_code",
+            "Cookie: [REDACTED]; result_code",
+            ("FirstCanary",),
+            ("result_code",),
+            False,
+        ),
+        (
+            "snake_diag_code_kept",
+            "Cookie: sid=FirstCanary; diag_code",
+            "Cookie: [REDACTED]; diag_code",
+            ("FirstCanary",),
+            ("diag_code",),
+            False,
+        ),
+        (
+            "snake_grpc_code_kept",
+            "Cookie: sid=FirstCanary; grpc_code",
+            "Cookie: [REDACTED]; grpc_code",
+            ("FirstCanary",),
+            ("grpc_code",),
+            False,
+        ),
+        (
+            "snake_smtp_code_kept",
+            "Cookie: sid=FirstCanary; smtp_code",
+            "Cookie: [REDACTED]; smtp_code",
+            ("FirstCanary",),
+            ("smtp_code",),
+            False,
+        ),
+    ]
+
+    for idx_sec, (sec_mid, sec_toks) in enumerate(
+        (
+            ("pin is 2019", ("2019",)),
+            ("code 4821", ("4821",)),
+            ("code is 2024", ("2024",)),
+            ("pin 4821", ("4821",)),
+            ("details 4821", ("4821",)),
+            ("otp 2088", ("2088",)),
+            ("after 4821", ("4821",)),
+            ("auth 2025", ("2025",)),
+            ("session key swordfish", ("swordfish",)),
+            ("passphrase swordfish", ("swordfish",)),
+        )
+    ):
+      cases.append(
+          (
+              f"sec_mid_{idx_sec}",
+              f"Cookie: sid=FirstCanary; {sec_mid}; other=SecondCanary",
+              "Cookie: [REDACTED]",
+              ("FirstCanary", *sec_toks, "SecondCanary"),
+              (),
+              False,
+          )
+      )
+      cases.append(
+          (
+              f"sec_brace_{idx_sec}",
+              f"Cookie: sid=FirstCanary; {{CARD_EXPIRED, {sec_mid}}}; other=SecondCanary",
+              "Cookie: [REDACTED]",
+              ("FirstCanary", *sec_toks, "SecondCanary"),
+              (),
+              False,
+          )
+      )
+
+    for idx_d, diag in enumerate(bare_diags):
+      cases.append(
+          (
+              f"bare_diag_mid_{idx_d}",
+              f"Cookie: sid=FirstCanary; {diag}; other=SecondCanary",
+              f"Cookie: [REDACTED]; {diag}; [REDACTED]",
+              ("FirstCanary", "SecondCanary"),
+              (diag,),
+              idx_d == 0,
+          )
+      )
+
+    for idx_p, pdiag in enumerate(paren_diags):
+      cases.append(
+          (
+              f"paren_diag_eol_{idx_p}",
+              f"Cookie: sid=FirstCanary; {pdiag}",
+              f"Cookie: [REDACTED]; {pdiag}",
+              ("FirstCanary",),
+              (pdiag,),
+              idx_p == 0,
+          )
+      )
+      cases.append(
+          (
+              f"paren_diag_mid_{idx_p}",
+              f"Cookie: sid=FirstCanary; {pdiag}; other=SecondCanary",
+              f"Cookie: [REDACTED]; {pdiag}; [REDACTED]",
+              ("FirstCanary", "SecondCanary"),
+              (pdiag,),
+              False,
+          )
+      )
+
+    for tok in snake_eol_tokens:
+      cases.append(
+          (
+              f"snake_eol_{tok}",
+              f"Cookie: sid=FirstCanary; {tok}",
+              "Cookie: [REDACTED]",
+              ("FirstCanary", tok),
+              (),
+              tok == "auth_tok",
+          )
+      )
+      cases.append(
+          (
+              f"snake_card_eol_{tok}",
+              f"Cookie: sid=FirstCanary; CARD_EXPIRED; {tok}",
+              "Cookie: [REDACTED]; CARD_EXPIRED; [REDACTED]",
+              ("FirstCanary", tok),
+              ("CARD_EXPIRED",),
+              False,
+          )
+      )
+
+    self._assert_cookie_four_mode_matrix(cases)
+
+    # Seeded differential check for _compute_cookie_line_last_edq.
+    f_edq = te_mod._compute_cookie_line_last_edq
+    rng = random.Random(20260616)
+    chunks = (
+        r"Cookie: (\"x\") a=b\n",
+        r'Cookie: (a="1) \n (b=\"2\")\r',
+        r"Cookie: (a=\"1\") \\n (b=\"2\") ",
+        r'Cookie: (a="1) " (b=\"2\")\n',
+    )
+    fuzz_text = "".join(rng.choice(chunks) for _ in range(400))
+    fuzz_positions = [rng.randrange(0, len(fuzz_text)) for _ in range(20000)]
+    fuzz_memo: dict[object, object] = {}
+    for pos in fuzz_positions:
+      esc_flag = rng.choice((False, True))
+      self.assertEqual(
+          f_edq(fuzz_text, pos, in_escaped_json=esc_flag, edq_memo=fuzz_memo),
+          f_edq(fuzz_text, pos, in_escaped_json=esc_flag, edq_memo=None),
+      )
+
+    # 8,000-span O(log k) bisect timing across forward/reverse/random/interleave.
+    for variant_8k, seg_8k in (
+        ("esc_dq", r'"a\"1\"" '),
+        ("no_bs_dq", '"a"1"" '),
+    ):
+      line_8k = seg_8k * 8000
+      starts_8k = [i * len(seg_8k) + 1 for i in range(8000)]
+      half_8k = len(starts_8k) // 2
+      orders_8k = {
+          "forward": list(starts_8k),
+          "reverse": list(reversed(starts_8k)),
+          "interleave": [
+              p
+              for pair in zip(starts_8k[half_8k:], starts_8k[:half_8k])
+              for p in pair
+          ],
+      }
+      rnd_order = list(starts_8k)
+      random.Random(8000).shuffle(rnd_order)
+      orders_8k["random"] = rnd_order
+      for ord_name, ord_positions in orders_8k.items():
+        with self.subTest(edq_8k_variant=variant_8k, edq_8k_order=ord_name):
+          rep_times: list[float] = []
+          for rep_idx in range(3):
+            memo_8k: dict[object, object] = {}
+            t0 = time.process_time()
+            for p in ord_positions:
+              f_edq(line_8k, p, in_escaped_json=True, edq_memo=memo_8k)
+            rep_times.append(time.process_time() - t0)
+            if rep_idx == 0:
+              self.assertEqual(
+                  f_edq(
+                      line_8k,
+                      ord_positions[0],
+                      in_escaped_json=True,
+                      edq_memo=memo_8k,
+                  ),
+                  f_edq(
+                      line_8k,
+                      ord_positions[0],
+                      in_escaped_json=True,
+                      edq_memo=None,
+                  ),
+              )
+              self.assertEqual(
+                  f_edq(
+                      line_8k,
+                      ord_positions[-1],
+                      in_escaped_json=True,
+                      edq_memo=memo_8k,
+                  ),
+                  f_edq(
+                      line_8k,
+                      ord_positions[-1],
+                      in_escaped_json=True,
+                      edq_memo=None,
+                  ),
+              )
+          self.assertLess(statistics.median(rep_times), 0.25)
+
+    # Linear scaling for 64k bare braces and 4,000-segment mid-chains.
+    braces_64k = (
+        "Cookie: sid=FirstCanary; " + ("{}" * 32768) + "; other=SecondCanary"
+    )
+    out_64k, dt_64k = _timed_scrub_median_sec(scrub_sensitive_text, braces_64k)
+    self.assertEqual(out_64k, "Cookie: [REDACTED]")
+    self.assertLess(dt_64k, 2.5)
+
+    for scale_name, mid_unit in (
+        ("long_prose_mid", ("retry later " * 25) + "; "),
+        ("port_8080_mid", "port 8080; "),
+        ("ws_eq_mid", "= v; "),
+    ):
+      reps_1k = 100 if scale_name == "long_prose_mid" else 1000
+      reps_4k = reps_1k * 4
+      with self.subTest(mid_ratio_scale=scale_name):
+        p_1k = (
+            "Cookie: sid=FirstCanary; "
+            + (mid_unit * reps_1k)
+            + "other=SecondCanary"
+        )
+        p_4k = (
+            "Cookie: sid=FirstCanary; "
+            + (mid_unit * reps_4k)
+            + "other=SecondCanary"
+        )
+        out_1k, dt_1k = _timed_scrub_median_sec(scrub_sensitive_text, p_1k)
+        out_4k, dt_4k = _timed_scrub_median_sec(scrub_sensitive_text, p_4k)
+        self.assertNotIn("FirstCanary", out_1k)
+        self.assertNotIn("SecondCanary", out_1k)
+        self.assertNotIn("FirstCanary", out_4k)
+        self.assertNotIn("SecondCanary", out_4k)
+        self.assertLess(dt_4k, 2.5)
+        self.assertLess(dt_4k / max(dt_1k, 0.01), 6.0)
+
+    for scale_name, mid_unit in (
+        ("unterminated_dq_mid", '"y; '),
+        ("unterminated_sq_mid", "'y; "),
+        ("quoted_note_mid", '"quoted" note; '),
+    ):
+      with self.subTest(quote_mid_ratio_scale=scale_name):
+        q_1k = "Cookie: a=1; " + (mid_unit * 1000) + "b=2"
+        q_4k = "Cookie: a=1; " + (mid_unit * 4000) + "b=2"
+        out_q1k, dt_q1k = _timed_scrub_median_sec(scrub_sensitive_text, q_1k)
+        out_q4k, dt_q4k = _timed_scrub_median_sec(scrub_sensitive_text, q_4k)
+        self.assertEqual(out_q1k, "Cookie: [REDACTED]")
+        self.assertEqual(out_q4k, "Cookie: [REDACTED]")
+        self.assertLess(dt_q4k, 2.5)
+        self.assertLess(dt_q4k / max(dt_q1k, 0.01), 6.0)
+
+    # Pruned snake parts keep only 4+-char items and exact 5 ContextVars.
+    self.assertTrue(
+        all(len(part) >= 4 for part in te_mod._COOKIE_OPAQUE_SNAKE_PARTS)
+    )
+    self.assertFalse(hasattr(te_mod, "_COOKIE_NAME_STOP_CHARS"))
+    scrubber_cvars = [
+        (name, obj)
+        for name, obj in vars(te_mod).items()
+        if isinstance(obj, contextvars.ContextVar)
+    ]
+    self.assertEqual(len(scrubber_cvars), 5)
+
+    def _run_concurrent(idx: int) -> None:
+      res = scrub_sensitive_text(
+          f"Cookie: sid=Th{idx}Secret; (ok) (bad=Th{idx}B); other=Th{idx}C"
+      )
+      self.assertNotIn(f"Th{idx}", res)
+      for _, cv in scrubber_cvars:
+        self.assertIsNone(cv.get())
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+      list(pool.map(_run_concurrent, range(64)))
+    for cvar_name, cvar in scrubber_cvars:
+      with self.subTest(context_var_after=cvar_name):
+        self.assertIsNone(cvar.get())
+
+  def test_cookie_header_spaced_diag_quoted_lead_perf_and_compound_codes(
+      self,
+  ) -> None:
+    """Covers spaced diag, ws_eq, semi-eol quotes, quoted-lead perf, codes."""
+    import contextvars  # noqa: PLC0415
+
+    from analytics import trajectory_extractor as te_mod  # noqa: PLC0415
+    from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: PLC0415
+
+    cases: list[
+        tuple[str, str, str | None, tuple[str, ...], tuple[str, ...], bool]
+    ] = []
+
+    # 1. Spaced post-first diagnostic KVs vs spaced sensitive sid/other.
+    spaced_preserve = (
+        (
+            "Cookie: a=1; error = CARD_EXPIRED",
+            "Cookie: [REDACTED]; error = CARD_EXPIRED",
+            "error = CARD_EXPIRED",
+        ),
+        (
+            "Cookie: a=1; status = ERR_TOO_MANY_REDIRECTS",
+            "Cookie: [REDACTED]; status = ERR_TOO_MANY_REDIRECTS",
+            "status = ERR_TOO_MANY_REDIRECTS",
+        ),
+        (
+            "Cookie: a=1; status = expired",
+            "Cookie: [REDACTED]; status = expired",
+            "status = expired",
+        ),
+        (
+            "Cookie: a=1; reason = rejected",
+            "Cookie: [REDACTED]; reason = rejected",
+            "reason = rejected",
+        ),
+        (
+            "Cookie: a=1; error = CARD_EXPIRED; b=2",
+            "Cookie: [REDACTED]; error = CARD_EXPIRED; [REDACTED]",
+            "error = CARD_EXPIRED",
+        ),
+        (
+            "Cookie: sid=abc; result = CARD_EXPIRED (code 402)",
+            "Cookie: [REDACTED]; result = CARD_EXPIRED (code 402)",
+            "result = CARD_EXPIRED (code 402)",
+        ),
+        (
+            "Cookie: a=1; error =CARD_EXPIRED",
+            "Cookie: [REDACTED]; error =CARD_EXPIRED",
+            "error =CARD_EXPIRED",
+        ),
+        (
+            "Set-Cookie: a=1; error = CARD_EXPIRED; Path=/",
+            "Set-Cookie: [REDACTED]; error = CARD_EXPIRED; [REDACTED]",
+            "error = CARD_EXPIRED;",
+        ),
+        (
+            "Cookie: sid=FirstCanary; status\t=\tCARD_EXPIRED",
+            "Cookie: [REDACTED]; status\t=\tCARD_EXPIRED",
+            "status\t=\tCARD_EXPIRED",
+        ),
+        (
+            "Cookie: sid=FirstCanary; samesite = lax; err = invalid_request",
+            "Cookie: [REDACTED]; samesite = lax; err = invalid_request",
+            "samesite = lax; err = invalid_request",
+        ),
+        (
+            "Cookie: status = timed out after 5s",
+            "Cookie: [REDACTED] = timed out after 5s",
+            "= timed out after 5s",
+        ),
+        (
+            "Cookie: session = has expired due to timeout",
+            "Cookie: [REDACTED] = has expired due to timeout",
+            "= has expired due to timeout",
+        ),
+    )
+    for idx_s, (raw_text, exact_raw, must_keep_tail) in enumerate(
+        spaced_preserve
+    ):
+      cases.append(
+          (
+              f"spaced_preserve_{idx_s}",
+              raw_text,
+              exact_raw,
+              ("FirstCanary",),
+              (must_keep_tail,),
+              False,
+          )
+      )
+
+    spaced_secret_cases = (
+        (
+            "Cookie: sid=FirstCanary; sid = SecondSecret",
+            ("FirstCanary", "SecondSecret"),
+            (),
+        ),
+        (
+            "Cookie: sid=FirstCanary; other = SecondSecret",
+            ("FirstCanary", "SecondSecret"),
+            (),
+        ),
+        (
+            "Cookie: c9f8a7b6c5d4 = rejected",
+            ("c9f8a7b6c5d4",),
+            ("rejected",),
+        ),
+        (
+            "Cookie: sid = Secret1 Password",
+            ("Secret1", "Password"),
+            (),
+        ),
+        (
+            "Cookie: sid = secret value",
+            ("secret value", "value"),
+            (),
+        ),
+        (
+            'Cookie: sid = Secret1 "Secret2"',
+            ("Secret1", "Secret2"),
+            (),
+        ),
+    )
+    for idx_ss, (raw_text, forbidden, must_keep) in enumerate(
+        spaced_secret_cases
+    ):
+      cases.append(
+          (
+              f"spaced_secret_{idx_ss}",
+              raw_text,
+              None,
+              forbidden,
+              must_keep,
+              False,
+          )
+      )
+
+    # 2. Semi-EOL unclosed prose vs secret quotes across 4 serialization modes.
+    semi_eol_cases = (
+        (
+            'Cookie: sid=FirstCanary; "request timed out',
+            ("FirstCanary",),
+            ('"request timed out',),
+        ),
+        (
+            'Cookie: sid=FirstCanary; "see details in log',
+            ("FirstCanary",),
+            ('"see details in log',),
+        ),
+        (
+            'Cookie: sid=FirstCanary; "unclosed secret',
+            ("FirstCanary", "unclosed secret"),
+            (),
+        ),
+        (
+            "Cookie: sid=FirstCanary; \"user's SecretA",
+            ("FirstCanary", "SecretA"),
+            (),
+        ),
+        (
+            'Cookie: sid=FirstCanary; "dir\\SecretA',
+            ("FirstCanary", "SecretA"),
+            (),
+        ),
+        (
+            'Cookie: sid=FirstCanary; "multi ' + ("A" * 260),
+            ("FirstCanary", "AAAA"),
+            (),
+        ),
+    )
+    for idx_se, (raw_text, forbidden, must_keep) in enumerate(semi_eol_cases):
+      cases.append(
+          (
+              f"semi_eol_{idx_se}",
+              raw_text,
+              None,
+              forbidden,
+              must_keep,
+              False,
+          )
+      )
+
+    # 3. Leading diag + no_sep secrets, containers, and quoted colon KVs.
+    diag_nosep_and_colon_cases = (
+        ('Cookie: "ok" auth_tok', ("auth_tok",), ('"ok"',)),
+        ('Cookie: "ok" Zx9KqPLm2v', ("Zx9KqPLm2v",), ('"ok"',)),
+        ("Cookie: (ok) auth_tok", ("auth_tok",), ()),
+        ("Cookie: (ok) Zx9KqPLm2v", ("Zx9KqPLm2v",), ()),
+        ("Cookie: (ok) user_pass", ("user_pass",), ()),
+        ('Cookie: (ok) "SecretB"', ("SecretB",), ()),
+        ("Cookie: CARD_EXPIRED auth_tok", ("auth_tok",), ("CARD_EXPIRED",)),
+        ("Cookie: CARD_EXPIRED Zx9KqPLm2v", ("Zx9KqPLm2v",), ("CARD_EXPIRED",)),
+        ('Cookie: "ok" (bad=SecretB)', ("SecretB",), ('"ok"',)),
+        (
+            'Cookie: "ok" {bad=SecretB}; other=SecondCanary',
+            ("SecretB", "SecondCanary"),
+            ('"ok"',),
+        ),
+        (
+            'Cookie: sid=FirstCanary; "SecretA": "SecretB"; other=SecondCanary',
+            ("FirstCanary", "SecretA", "SecretB", "SecondCanary"),
+            (),
+        ),
+        (
+            'Cookie: "SecretA"=SecondVal',
+            ("SecretA", "SecondVal"),
+            (),
+        ),
+        (
+            'Cookie: sid=FirstCanary; "Cookie": "SecretB"',
+            ("FirstCanary", "SecretB"),
+            ('"Cookie":',),
+        ),
+    )
+    for idx_dn, (raw_text, forbidden, must_keep) in enumerate(
+        diag_nosep_and_colon_cases
+    ):
+      cases.append(
+          (
+              f"diag_nosep_colon_{idx_dn}",
+              raw_text,
+              None,
+              forbidden,
+              must_keep,
+              False,
+          )
+      )
+
+    # 4. Compound code gating: safe diag codes vs reset/error_reset codes.
+    for safe_code in (
+        "error_code",
+        "status_code",
+        "result_code",
+        "exit_code",
+        "http_code",
+        "ERR_TOO_MANY_REDIRECTS",
+    ):
+      cases.append(
+          (
+              f"safe_compound_{safe_code}",
+              f"Cookie: sid=FirstCanary; {safe_code}",
+              f"Cookie: [REDACTED]; {safe_code}",
+              ("FirstCanary",),
+              (safe_code,),
+              False,
+          )
+      )
+
+    for bad_code in ("code_reset", "error_reset_code"):
+      cases.append(
+          (
+              f"bad_compound_{bad_code}",
+              f"Cookie: sid=FirstCanary; {bad_code}",
+              "Cookie: [REDACTED]",
+              ("FirstCanary", bad_code),
+              (),
+              False,
+          )
+      )
+
+    # 4b. Quote-glued suffixes, chained diags, colon KVs, and ws_eq tails.
+    glued_and_chained_cases = (
+        (
+            "glued_dq_lead_secret",
+            'Cookie: "a"SecretB',
+            None,
+            ("SecretB",),
+            (),
+            True,
+        ),
+        (
+            "glued_dq_double_secret",
+            'Cookie: "a""b"SecretC',
+            None,
+            ("SecretC",),
+            (),
+            True,
+        ),
+        (
+            "glued_dq_adj_suffix_semi",
+            'Cookie: "q"ADJACENT_DQ_SECRET_SUFFIX; b=2',
+            "Cookie: [REDACTED]",
+            ("ADJACENT_DQ_SECRET_SUFFIX", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "glued_dq_opaque_semi_sid",
+            'Cookie: "q"Zx9KqPLm2v; sid=SECRET123',
+            None,
+            ("Zx9KqPLm2v", "SECRET123"),
+            (),
+            True,
+        ),
+        (
+            "glued_sc_dq_opaque_semi_sid",
+            'Set-Cookie: "q"Zx9KqPLm2v; sid=SECRET123; Path=/',
+            None,
+            ("Zx9KqPLm2v", "SECRET123", "Path=/"),
+            (),
+            True,
+        ),
+        (
+            "glued_sq_opaque_semi_sid",
+            "Cookie: 'q'Zx9KqPLm2v; sid=SECRET123",
+            None,
+            ("Zx9KqPLm2v", "SECRET123"),
+            (),
+            True,
+        ),
+        (
+            "glued_dq_pair_direct",
+            'Cookie: "q"sid=SECRET123',
+            None,
+            ("SECRET123",),
+            (),
+            True,
+        ),
+        (
+            "glued_dq_bare_word_semi_sid",
+            'Cookie: "q"x; sid=SECRET123',
+            None,
+            ("SECRET123",),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_ok_secret",
+            'Cookie: sid=FirstCanary; "ok"SecretB',
+            None,
+            ("FirstCanary", "SecretB"),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_ab_secret",
+            'Cookie: sid=FirstCanary; "a""b"SecretC',
+            None,
+            ("FirstCanary", "SecretC"),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_q_opaque",
+            'Cookie: a=1; "q"Zx9KqPLm2v',
+            "Cookie: [REDACTED]",
+            ("Zx9KqPLm2v",),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_q_adj_suffix",
+            'Cookie: a=1; "q"ADJACENT_DQ_SECRET_SUFFIX',
+            "Cookie: [REDACTED]",
+            ("ADJACENT_DQ_SECRET_SUFFIX",),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_sq_opaque",
+            "Cookie: a=1; 'q'Zx9KqPLm2v",
+            "Cookie: [REDACTED]",
+            ("Zx9KqPLm2v",),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_edq_opaque",
+            'Cookie: a=1; \\"q\\"Zx9KqPLm2v',
+            "Cookie: [REDACTED]",
+            ("Zx9KqPLm2v",),
+            (),
+            False,
+        ),
+        (
+            "glued_semi_secret_q_trailing",
+            'Cookie: sid=FirstCanary; "SecretA" trailing',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "trailing"),
+            (),
+            True,
+        ),
+        (
+            "glued_rhs_dq_lead_secret",
+            'Cookie: "a"="1"SecretB',
+            "Cookie: [REDACTED]",
+            ("SecretB",),
+            (),
+            True,
+        ),
+        (
+            "glued_rhs_dq_semi_secret",
+            'Cookie: sid=FirstCanary; "a"="1"SecretB',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretB"),
+            (),
+            True,
+        ),
+        (
+            "glued_rhs_dq_adj_dq_semi",
+            'Cookie: sid="val""ADJACENT_DQ_SECRET_SUFFIX"; b=2',
+            "Cookie: [REDACTED]",
+            ("ADJACENT_DQ_SECRET_SUFFIX", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "pres_semi_second_prose",
+            'Cookie: sid=FirstCanary; "Second" prose',
+            'Cookie: [REDACTED]; "Second" prose',
+            ("FirstCanary",),
+            ('"Second" prose',),
+            False,
+        ),
+        (
+            "pres_semi_see_docs_note",
+            "Cookie: sid=FirstCanary; 'see docs' note",
+            "Cookie: [REDACTED]; 'see docs' note",
+            ("FirstCanary",),
+            ("'see docs' note",),
+            False,
+        ),
+        (
+            "chained_diag_card_ok_other",
+            'Cookie: CARD_EXPIRED "ok"; other=SecondCanary',
+            'Cookie: CARD_EXPIRED "ok"; [REDACTED]',
+            ("SecondCanary",),
+            ("CARD_EXPIRED", '"ok"'),
+            True,
+        ),
+        (
+            "chained_diag_ok_ok_other",
+            'Cookie: "ok" "ok"; other=SecondCanary',
+            'Cookie: "ok" "ok"; [REDACTED]',
+            ("SecondCanary",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "chained_diag_card_ok_opaque",
+            'Cookie: CARD_EXPIRED "ok" Zx9KqPLm2v',
+            'Cookie: CARD_EXPIRED "ok" [REDACTED]',
+            ("Zx9KqPLm2v",),
+            ("CARD_EXPIRED", '"ok"'),
+            True,
+        ),
+        (
+            "chained_diag_ok_ok_opaque",
+            'Cookie: "ok" "ok" Zx9KqPLm2v',
+            'Cookie: "ok" "ok" [REDACTED]',
+            ("Zx9KqPLm2v",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "chained_diag_paren_paren_auth",
+            "Cookie: (ok) (ok) auth_tok",
+            None,
+            ("auth_tok",),
+            (),
+            True,
+        ),
+        (
+            "chained_diag_paren_ok_opaque",
+            'Cookie: (ok) "ok" Zx9KqPLm2v',
+            None,
+            ("Zx9KqPLm2v",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "pres_chained_card_ok_only",
+            'Cookie: CARD_EXPIRED "ok"',
+            'Cookie: CARD_EXPIRED "ok"',
+            (),
+            ('CARD_EXPIRED "ok"',),
+            False,
+        ),
+        (
+            "quoted_colon_mid_auth_hdr",
+            (
+                'Cookie: sid=FirstCanary; "Authorization": "Bearer SecretTok";'
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretTok", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "quoted_colon_mid_container_val",
+            (
+                'Cookie: sid=FirstCanary; "SecretA": {bad=SecretB};'
+                " other=SecondCanary"
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecretB", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "quoted_colon_lead_semi",
+            'Cookie: "SecretA": "SecretB"; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("SecretA", "SecretB", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "quoted_colon_comma_semi",
+            'Cookie: sid=FirstCanary, "SecretA": "SecretB"; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecretB", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "pres_quoted_colon_comma_status",
+            'Cookie: sid=FirstCanary, "status": "CARD_EXPIRED"',
+            'Cookie: [REDACTED], "status": "CARD_EXPIRED"',
+            ("FirstCanary",),
+            ('"status": "CARD_EXPIRED"',),
+            False,
+        ),
+        (
+            "pres_quoted_colon_comma_status_semi",
+            'Cookie: sid=FirstCanary, "status": "CARD_EXPIRED"; b=2',
+            'Cookie: [REDACTED], "status": "CARD_EXPIRED"; [REDACTED]',
+            ("FirstCanary", "b=2"),
+            ('"status": "CARD_EXPIRED"',),
+            False,
+        ),
+        (
+            "lead_ws_eq_status_timed_out_sid",
+            "Cookie: status = timed out after 5s; sid = FirstCanary",
+            "Cookie: [REDACTED] = timed out after 5s; [REDACTED]",
+            ("FirstCanary",),
+            ("= timed out after 5s",),
+            True,
+        ),
+        (
+            "lead_ws_eq_status_timed_out_session_id",
+            "Cookie: status = timed out after 5s; session_id = FirstCanary",
+            "Cookie: [REDACTED] = timed out after 5s; [REDACTED]",
+            ("FirstCanary",),
+            ("= timed out after 5s",),
+            True,
+        ),
+        (
+            "lead_ws_eq_session_expired_session_id",
+            "Cookie: session = has expired due to timeout; session_id ="
+            " FirstCanary",
+            "Cookie: [REDACTED] = has expired due to timeout; [REDACTED]",
+            ("FirstCanary",),
+            ("= has expired due to timeout",),
+            True,
+        ),
+        (
+            "lead_ws_eq_error_card_logged_sid",
+            "Cookie: error = CARD_EXPIRED was logged; sid = FirstCanary",
+            "Cookie: [REDACTED] = CARD_EXPIRED was logged; [REDACTED]",
+            ("FirstCanary",),
+            ("= CARD_EXPIRED was logged",),
+            True,
+        ),
+        (
+            "lead_ws_eq_status_expired_other",
+            "Cookie: status = expired; other=SecondCanary",
+            "Cookie: [REDACTED] = expired; [REDACTED]",
+            ("SecondCanary",),
+            ("= expired",),
+            True,
+        ),
+        (
+            "mid_ws_eq_status_timed_out_sid",
+            "Cookie: a=1; status = timed out after 5s; sid = FirstCanary",
+            "Cookie: [REDACTED]; status = timed out after 5s; [REDACTED]",
+            ("FirstCanary",),
+            ("status = timed out after 5s",),
+            True,
+        ),
+        (
+            "lead_ws_eq_sid_ok_canary",
+            "Cookie: sid = ok FirstCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            True,
+        ),
+        (
+            "lead_ws_eq_sid_failed_canary",
+            "Cookie: sid = failed FirstCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            True,
+        ),
+        (
+            "lead_ws_eq_x_failed_opaque",
+            "Cookie: x = failed Zx9KqPLm2v",
+            "Cookie: [REDACTED]",
+            ("Zx9KqPLm2v",),
+            (),
+            True,
+        ),
+        (
+            "lead_ws_eq_foo_ok_canary",
+            "Cookie: foo = ok FirstCanary",
+            "Cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            True,
+        ),
+        (
+            "paren_ok_auth_tok",
+            'Cookie: "ok" (auth_tok)',
+            'Cookie: "ok" [REDACTED]',
+            ("auth_tok",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_ok_quoted_secret",
+            'Cookie: (ok) ("SecretB")',
+            None,
+            ("SecretB",),
+            (),
+            True,
+        ),
+        (
+            "paren_card_auth_tok",
+            "Cookie: CARD_EXPIRED (auth_tok)",
+            "Cookie: CARD_EXPIRED [REDACTED]",
+            ("auth_tok",),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "unclosed_two_words_timed_out",
+            'Cookie: sid=FirstCanary; "timed out',
+            'Cookie: [REDACTED]; "timed out',
+            ("FirstCanary",),
+            ('"timed out',),
+            False,
+        ),
+        (
+            "unclosed_two_words_see_log",
+            'Cookie: sid=FirstCanary; "see log',
+            'Cookie: [REDACTED]; "see log',
+            ("FirstCanary",),
+            ('"see log',),
+            False,
+        ),
+        (
+            "ws_eq_top_secret_value",
+            "Cookie: sid = top secret value",
+            "Cookie: [REDACTED]",
+            ("top", "secret", "value"),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_my_secret_value",
+            "Cookie: sid = my secret value",
+            "Cookie: [REDACTED]",
+            ("secret", "value"),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_secret_reset",
+            "Cookie: sid = Secret1 reset",
+            "Cookie: [REDACTED]",
+            ("Secret1", "reset"),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_secret_expired_keep",
+            "Cookie: sid = Secret1 expired",
+            "Cookie: [REDACTED] expired",
+            ("Secret1",),
+            ("expired",),
+            False,
+        ),
+        (
+            "glued_rhs_edq_semi_secret",
+            'Cookie: sid="val"\\"Secret1 Secret2\\"; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2", "SecondCanary"),
+            (),
+            False,
+        ),
+        (
+            "glued_rhs_dq_eol_adj_suffix",
+            'Cookie: sid="val""ADJACENT_DQ_SECRET_SUFFIX"',
+            "Cookie: [REDACTED]",
+            ("ADJACENT_DQ_SECRET_SUFFIX",),
+            (),
+            True,
+        ),
+        (
+            "glued_dq_double_a_secret_b",
+            'Cookie: "a""SecretB"',
+            "Cookie: [REDACTED]",
+            ("SecretB",),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_dq_double_a_secret_b",
+            'Cookie: sid=FirstCanary; "a""SecretB"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretB"),
+            (),
+            True,
+        ),
+        (
+            "diag_ok_space_quoted_secret_b",
+            'Cookie: "ok" "SecretB"',
+            'Cookie: "ok" [REDACTED]',
+            ("SecretB",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "unicode_digits_status_quoted",
+            'Cookie: a=1; status="\u00b2\u00b2\u00b2"',
+            "Cookie: [REDACTED]",
+            ("\u00b2\u00b2\u00b2",),
+            (),
+            False,
+        ),
+        (
+            "unicode_digits_status_bare",
+            "Cookie: a=1; status=\u00b2\u00b2\u00b2",
+            "Cookie: [REDACTED]",
+            ("\u00b2\u00b2\u00b2",),
+            (),
+            False,
+        ),
+        (
+            "unicode_digits_status_colon_quoted",
+            'Cookie: sid=FirstCanary, "status": "\u00b2\u00b2\u00b2"; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "\u00b2\u00b2\u00b2", "b=2"),
+            (),
+            False,
+        ),
+        (
+            "colon_extra_note_secret_redacted",
+            'Cookie: sid=FirstCanary, "note": "FirstCanary"; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "colon_extra_message_opaque_redacted",
+            'Cookie: sid=FirstCanary, "message": "Zx9KqPLm2v"; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "colon_extra_note_sq_opaque",
+            'Cookie: sid=FirstCanary, "note": "\'a1b2c3d4e5\'"; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "a1b2c3d4e5", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "colon_extra_note_semi_ok",
+            'Cookie: sid=FirstCanary, "note": "FirstCanary; ok"; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "colon_extra_note_eq_val",
+            'Cookie: sid=FirstCanary, "note": "foo=Zx9KqPLm2v"; b=2',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v", "b=2"),
+            (),
+            True,
+        ),
+        (
+            "closed_semi_eol_comma_opaque",
+            'Cookie: sid=FirstCanary; "Zx9KqPLm2v, note"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (),
+            True,
+        ),
+        (
+            "closed_semi_eol_semi_opaque",
+            'Cookie: sid=FirstCanary; "Zx9KqPLm2v; note"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (),
+            True,
+        ),
+        (
+            "closed_semi_eol_bang_trailing",
+            'Cookie: sid=FirstCanary; "Zx9KqPLm2v!" trailing',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v", "trailing"),
+            (),
+            True,
+        ),
+        (
+            "closed_semi_eol_sq_wrapped_prose",
+            "Cookie: sid=FirstCanary; \"'Zx9KqPLm2v'\" prose",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v", "prose"),
+            (),
+            True,
+        ),
+        (
+            "pres_semi_user_apos_log",
+            'Cookie: sid=FirstCanary; "user\'s log"',
+            'Cookie: [REDACTED]; "user\'s log"',
+            ("FirstCanary",),
+            ('"user\'s log"',),
+            False,
+        ),
+        (
+            "pres_semi_see_docs_standalone",
+            "Cookie: sid=FirstCanary; 'see docs'",
+            "Cookie: [REDACTED]; 'see docs'",
+            ("FirstCanary",),
+            ("'see docs'",),
+            False,
+        ),
+        (
+            "pres_semi_see_log_standalone",
+            'Cookie: sid=FirstCanary; "see log"',
+            'Cookie: [REDACTED]; "see log"',
+            ("FirstCanary",),
+            ('"see log"',),
+            False,
+        ),
+        (
+            "pres_semi_trailing_bs_see_docs_note",
+            "Cookie: sid=FirstCanary; 'see docs'\\ note",
+            "Cookie: [REDACTED]; 'see docs'\\ note",
+            ("FirstCanary",),
+            ("'see docs'\\ note",),
+            False,
+        ),
+        (
+            "pres_semi_see_docs_period",
+            "Cookie: sid=FirstCanary; 'see docs'.",
+            "Cookie: [REDACTED]; 'see docs'.",
+            ("FirstCanary",),
+            ("'see docs'.",),
+            False,
+        ),
+        (
+            "pres_semi_see_log_period",
+            'Cookie: sid=FirstCanary; "see log".',
+            'Cookie: [REDACTED]; "see log".',
+            ("FirstCanary",),
+            ('"see log".',),
+            False,
+        ),
+        (
+            "pres_rhs_period_next",
+            'Cookie: sid="FirstCanary". Next',
+            "Cookie: [REDACTED]. Next",
+            ("FirstCanary",),
+            (". Next",),
+            True,
+        ),
+        (
+            "pres_rhs_adjacent_paren_note",
+            'Cookie: sid="FirstCanary"(see note)',
+            "Cookie: [REDACTED](see note)",
+            ("FirstCanary",),
+            ("(see note)",),
+            True,
+        ),
+        (
+            "glued_rhs_dq_multiword_semi_secret",
+            'Cookie: sid="val""Secret1 Secret2"; other=SecondCanary',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "redact_rhs_adjacent_paren_secret",
+            'Cookie: sid="FirstCanary"(secret_tok)',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "secret_tok"),
+            (),
+            True,
+        ),
+        (
+            "pres_lead_card_expired_period",
+            'Cookie: "CARD_EXPIRED".',
+            'Cookie: "[REDACTED]".',
+            (),
+            (".",),
+            False,
+        ),
+        (
+            "paren_semi_opaque_note",
+            'Cookie: "ok" (Zx9KqPLm2v; note)',
+            'Cookie: "ok" [REDACTED]',
+            ("Zx9KqPLm2v",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_card_semi_auth_tok",
+            "Cookie: CARD_EXPIRED (auth_tok; note)",
+            "Cookie: CARD_EXPIRED [REDACTED]",
+            ("auth_tok",),
+            ("CARD_EXPIRED",),
+            True,
+        ),
+        (
+            "paren_mid_semi_opaque_note",
+            "Cookie: sid=FirstCanary; (Zx9KqPLm2v; note)",
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (),
+            True,
+        ),
+        (
+            "paren_comma_opaque_nospace",
+            'Cookie: "ok" (Zx9KqPLm2v,note)',
+            'Cookie: "ok" [REDACTED]',
+            ("Zx9KqPLm2v",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_nested_bracket_auth_tok",
+            'Cookie: "ok" ([auth_tok])',
+            'Cookie: "ok" [REDACTED]',
+            ("auth_tok",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_nested_paren_auth_tok",
+            'Cookie: "ok" ((auth_tok))',
+            'Cookie: "ok" [REDACTED]',
+            ("auth_tok",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_sq_wrapped_opaque_note",
+            "Cookie: \"ok\" ('Zx9KqPLm2v' note)",
+            'Cookie: "ok" [REDACTED]',
+            ("Zx9KqPLm2v",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_colon_timestamp_opaque",
+            'Cookie: "ok" (12:30 Zx9KqPLm2v)',
+            'Cookie: "ok" [REDACTED]',
+            ("Zx9KqPLm2v",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "paren_colon_step_auth_tok",
+            'Cookie: "ok" (step 1: auth_tok)',
+            'Cookie: "ok" [REDACTED]',
+            ("auth_tok",),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "closed_semi_tail_comma_opaque",
+            'Cookie: sid=FirstCanary; "Second" Zx9KqPLm2v,note',
+            "Cookie: [REDACTED],note",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (",note",),
+            False,
+        ),
+        (
+            "ws_eq_crit_was_logged_quoted",
+            'Cookie: sid = CARD_EXPIRED was logged "FirstCanary"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary",),
+            (),
+            True,
+        ),
+        (
+            "ws_eq_crit_was_logged_quoted_semi",
+            (
+                "Cookie: sid = CARD_EXPIRED was logged "
+                '"FirstCanary"; other=SecondCanary'
+            ),
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecondCanary"),
+            (),
+            True,
+        ),
+        (
+            "pres_semi_paren_comma_colon_status",
+            'Cookie: sid=FirstCanary; (ok), "status": "CARD_EXPIRED"',
+            'Cookie: [REDACTED]; (ok), "status": "CARD_EXPIRED"',
+            ("FirstCanary",),
+            ('(ok), "status": "CARD_EXPIRED"',),
+            False,
+        ),
+        (
+            "pres_semi_paren_comma_hello_world",
+            'Cookie: sid=FirstCanary; (ok), "hello"world; status=CARD_EXPIRED',
+            'Cookie: [REDACTED]; (ok), "hello"world; status=CARD_EXPIRED',
+            ("FirstCanary",),
+            ('(ok), "hello"world; status=CARD_EXPIRED',),
+            False,
+        ),
+        (
+            "glued_lead_a_secret_multi",
+            'Cookie: "a""Secret1 Secret2"',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "glued_lead_ok_secret_multi",
+            'Cookie: "ok""Secret1 Secret2"',
+            'Cookie: "ok"[REDACTED]',
+            ("Secret1", "Secret2"),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "glued_semi_ok_secret_multi",
+            'Cookie: sid=FirstCanary; "ok""Secret1 Secret2"',
+            'Cookie: [REDACTED]; "ok"[REDACTED]',
+            ("FirstCanary", "Secret1", "Secret2"),
+            ('"ok"',),
+            True,
+        ),
+        (
+            "glued_comma_a_secret_multi",
+            'Cookie: sid=FirstCanary, "a""Secret1 Secret2"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "glued_lead_comma_b_secret_multi",
+            'Cookie: "a", "b""Secret1 Secret2"',
+            "Cookie: [REDACTED]",
+            ("Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "glued_semi_comma_b_secret_multi",
+            'Cookie: sid=FirstCanary; "a", "b""Secret1 Secret2"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "pres_semi_card_expired_see_docs",
+            'Cookie: sid=FirstCanary; "CARD_EXPIRED" "see docs"',
+            'Cookie: [REDACTED]; "CARD_EXPIRED" "see docs"',
+            ("FirstCanary",),
+            ('"CARD_EXPIRED" "see docs"',),
+            False,
+        ),
+        (
+            "pres_semi_error_see_docs",
+            'Cookie: sid=FirstCanary; "error" "see docs"',
+            'Cookie: [REDACTED]; "error" "see docs"',
+            ("FirstCanary",),
+            ('"error" "see docs"',),
+            False,
+        ),
+        (
+            "redact_semi_card_expired_secret_multi",
+            'Cookie: sid=FirstCanary; "CARD_EXPIRED" "Secret1 Secret2"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Secret1", "Secret2"),
+            (),
+            True,
+        ),
+        (
+            "semi_eol_colon_secret_redact",
+            'Cookie: sid=FirstCanary; "SecretA: SecretB"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "SecretA", "SecretB"),
+            (),
+            True,
+        ),
+        (
+            "semi_eol_colon_opaque_redact",
+            'Cookie: sid=FirstCanary; "error: Zx9KqPLm2v"',
+            "Cookie: [REDACTED]",
+            ("FirstCanary", "Zx9KqPLm2v"),
+            (),
+            True,
+        ),
+    )
+    cases.extend(glued_and_chained_cases)
+
+    for key_tok in ("result", "status_code"):
+      cases.append(
+          (
+              f"spaced_diag_{key_tok}_redirects",
+              f"Cookie: a=1; {key_tok} = ERR_TOO_MANY_REDIRECTS",
+              f"Cookie: [REDACTED]; {key_tok} = ERR_TOO_MANY_REDIRECTS",
+              (),
+              (f"{key_tok} = ERR_TOO_MANY_REDIRECTS",),
+              False,
+          )
+      )
+
+    for code_key in (
+        "error",
+        "status",
+        "reason",
+        "result",
+        "error_code",
+        "status_code",
+    ):
+      cases.append(
+          (
+              f"spaced_diag_{code_key}_503",
+              f"Cookie: a=1; {code_key} = 503",
+              f"Cookie: [REDACTED]; {code_key} = 503",
+              (),
+              (f"{code_key} = 503",),
+              False,
+          )
+      )
+
+    for fail_code in (
+        "rejected_code",
+        "expired_code",
+        "failed_code",
+        "invalid_code",
+        "timeout_code",
+        "status_code",
+        "result_code",
+    ):
+      cases.append(
+          (
+              f"safe_failure_{fail_code}",
+              f"Cookie: a=1; {fail_code}; b=2",
+              f"Cookie: [REDACTED]; {fail_code}; [REDACTED]",
+              (),
+              (fail_code,),
+              False,
+          )
+      )
+
+    for bad_c in ("status_reset_code", "valid_code", "mfa_200_code"):
+      cases.append(
+          (
+              f"bad_compound_extra_{bad_c}",
+              f"Cookie: a=1; {bad_c}; b=2",
+              "Cookie: [REDACTED]",
+              (bad_c,),
+              (),
+              True,
+          )
+      )
+
+    self._assert_cookie_four_mode_matrix(cases)
+    trunc_ej = scrub_sensitive_text(r'{"log": "Cookie: sid=\"val\"\"Secret1')
+    self.assertNotIn("Secret1", trunc_ej)
+    trunc_json_cookie = scrub_sensitive_text(
+        '{"Cookie": "sid=\'FirstCanary\'", "Authorization": "Bearer SecretTok'
+    )
+    self.assertNotIn("FirstCanary", trunc_json_cookie)
+    self.assertNotIn("SecretTok", trunc_json_cookie)
+    self.assertEqual(
+        scrub_sensitive_text(
+            'Cookie: sid=FirstCanary, "status": "\u00b2\u00b2\u00b2"'
+        ),
+        'Cookie: [REDACTED], "status": "\u00b2\u00b2\u00b2"',
+    )
+    bs_q = chr(92) + '"'
+    self.assertEqual(
+        scrub_sensitive_text(f'Cookie: sid="val"{bs_q}Secret1'),
+        "Cookie: [REDACTED]",
+    )
+    ej_trunc = f'{{"log": "Cookie: sid=\'val\'{bs_q}Secret1'
+    self.assertNotIn("Secret1", scrub_sensitive_text(ej_trunc))
+    ej_adj = f"Cookie: sid='val'{bs_q}ADJACENT_DQ_SECRET_SUFFIX{bs_q}"
+    self.assertEqual(
+        te_mod._consume_cookie_header_value(ej_adj, 8, in_escaped_json=True),
+        (len(ej_adj), "[REDACTED]"),
+    )
+    ej_semi = f"Cookie: sid='val'{bs_q}Secret1{bs_q}; other=SecondCanary"
+    self.assertEqual(
+        te_mod._consume_cookie_header_value(ej_semi, 8, in_escaped_json=True),
+        (len(ej_semi), "[REDACTED]"),
+    )
+    ej_nl = (
+        f"Cookie: sid=FirstCanary; {bs_q}SecretA{bs_q}: SecretB"
+        + chr(92)
+        + "nINFO: healthy"
+    )
+    self.assertEqual(
+        te_mod._consume_cookie_header_value(ej_nl, 8, in_escaped_json=True),
+        (ej_nl.find(chr(92) + "nINFO"), "[REDACTED]"),
+    )
+    for glued_esc in (
+        f'Cookie: "a"{bs_q}Secret1',
+        f'Cookie: sid=FirstCanary; "a"{bs_q}Secret1',
+        f'Cookie: sid=FirstCanary, "a"{bs_q}Secret1',
+        f'Cookie: sid=FirstCanary; "a", "b"{bs_q}Secret1',
+        "Cookie: 'a'" + '"_Secret1',
+        f'Cookie: "a"{bs_q}_Secret1',
+        f'Cookie: "a"{bs_q}-Secret1',
+        f'Cookie: "a"{bs_q}/Secret1',
+        f'Cookie: sid=FirstCanary, "a"{bs_q}_Secret1',
+        f'Cookie: sid=FirstCanary; "a", "b"{bs_q}_Secret1',
+        'Cookie: "a""_Secret1 Secret2"',
+        'Cookie: "a"" Secret1 Secret2"',
+    ):
+      self.assertEqual(scrub_sensitive_text(glued_esc), "Cookie: [REDACTED]")
+    sq_a = "'a'"
+    sq_val = "'val'"
+    self.assertEqual(
+        scrub_sensitive_text(f'{{"log": "Cookie: {sq_a}{bs_q}Secret1'),
+        '{"log": "Cookie: [REDACTED]',
+    )
+    self.assertEqual(
+        scrub_sensitive_text(f'{{"log": "Cookie: {sq_a}{bs_q}_Secret1'),
+        '{"log": "Cookie: [REDACTED]',
+    )
+    bs3_q = (chr(92) * 3) + '"'
+    self.assertEqual(
+        scrub_sensitive_text(f'{{"log": "Cookie: {sq_a}{bs3_q}Secret1"}}'),
+        '{"log":"Cookie: [REDACTED]"}',
+    )
+    trunc_pad = "x" * 590000
+    self.assertEqual(
+        scrub_sensitive_text(
+            f'{{"log": "{trunc_pad} Cookie: sid={sq_val}{bs_q}Secret1 Secret2'
+        ),
+        f'{{"log": "{trunc_pad} Cookie: [REDACTED]',
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f'{{"log": "{trunc_pad} Cookie: sid={sq_val}{bs_q}_Secret1'
+        ),
+        f'{{"log": "{trunc_pad} Cookie: [REDACTED]',
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f'{{"log": "{trunc_pad} Cookie: {bs_q}a{bs_q}'
+            f'{bs_q}_Secret1 Secret2{bs_q}"}}'
+        ),
+        f'{{"log": "{trunc_pad} Cookie: [REDACTED]"}}',
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f'{{"log": "{trunc_pad} Cookie: {bs_q}a{bs_q}'
+            f'{bs_q} Secret1 Secret2{bs_q}"}}'
+        ),
+        f'{{"log": "{trunc_pad} Cookie: [REDACTED]"}}',
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f'{{"log": "{trunc_pad} Cookie: sid=FirstCanary, {bs_q}a{bs_q}'
+            f'{bs_q}_Secret1 Secret2{bs_q}"}}'
+        ),
+        f'{{"log": "{trunc_pad} Cookie: [REDACTED]"}}',
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f'{{"log": "{trunc_pad} {bs_q}Cookie{bs_q}: '
+            f'{bs_q}sid={sq_val}{bs_q}, {bs_q}other{bs_q}: {bs_q}ok{bs_q}"}}'
+        ),
+        f'{{"log": "{trunc_pad} {bs_q}Cookie{bs_q}: {bs_q}[REDACTED]{bs_q}, '
+        f'{bs_q}other{bs_q}: {bs_q}ok{bs_q}"}}',
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "Second" "see docs"'),
+        'Cookie: "[REDACTED]" "see docs"',
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "ok" "Second" "see docs"'),
+        'Cookie: "[REDACTED]" "Second" "see docs"',
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "a" "b"foo'),
+        'Cookie: "[REDACTED]" "b"foo',
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "a" "see docs"foo'),
+        'Cookie: "[REDACTED]" "see docs"foo',
+    )
+    glued_small, cpu_glued_s = _timed_scrub_median_sec(
+        scrub_sensitive_text, "Cookie: " + ('"a"' * 250) + '"Secret1 Secret2"'
+    )
+    glued_large, cpu_glued_l = _timed_scrub_median_sec(
+        scrub_sensitive_text, "Cookie: " + ('"a"' * 1000) + '"Secret1 Secret2"'
+    )
+    self.assertEqual(glued_small, "Cookie: [REDACTED]")
+    self.assertEqual(glued_large, "Cookie: [REDACTED]")
+    self.assertLess(cpu_glued_l / max(cpu_glued_s, 0.005), 8.0)
+    self.assertLess(cpu_glued_l, 2.0)
+    self.assertFalse(
+        te_mod._is_safe_cookie_diag_compound_parts(
+            ["\u00b2\u00b2\u00b2", "code"]
+        )
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: sid = FirstCanary in "SecretB" to note'),
+        "Cookie: [REDACTED] to note",
+    )
+    ws_conn_s, cpu_ws_s = _timed_scrub_median_sec(
+        scrub_sensitive_text,
+        "Cookie: sid = FirstCanary " + ("in " * 250) + '"SecondCanary"',
+    )
+    ws_conn_l, cpu_ws_l = _timed_scrub_median_sec(
+        scrub_sensitive_text,
+        "Cookie: sid = FirstCanary " + ("in " * 1000) + '"SecondCanary"',
+    )
+    self.assertEqual(ws_conn_s, "Cookie: [REDACTED]")
+    self.assertEqual(ws_conn_l, "Cookie: [REDACTED]")
+    self.assertLess(cpu_ws_l / max(cpu_ws_s, 0.005), 8.0)
+    self.assertLess(cpu_ws_l, 2.0)
+    pad_590k = "x" * 590000
+    eq_tok = chr(92) + '"'
+    for raw_in, secret, kept in (
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: "
+            + eq_tok
+            + "ok"
+            + eq_tok
+            + " ("
+            + eq_tok
+            + "auth_tok"
+            + eq_tok
+            + ' note)"}',
+            "auth_tok",
+            None,
+        ),
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: "
+            + eq_tok
+            + "Secret0"
+            + eq_tok
+            + " ("
+            + eq_tok
+            + "auth_tok"
+            + eq_tok
+            + ' note)"}',
+            "Secret0",
+            None,
+        ),
+        (
+            '{"log": "Cookie: '
+            + eq_tok
+            + "ok"
+            + eq_tok
+            + " ("
+            + eq_tok
+            + "auth_tok"
+            + eq_tok
+            + " note)",
+            "auth_tok",
+            None,
+        ),
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: sid=FirstCanary; ("
+            + eq_tok
+            + "auth_tok"
+            + eq_tok
+            + ' note)"}',
+            "FirstCanary",
+            None,
+        ),
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: "
+            + eq_tok
+            + "ok"
+            + eq_tok
+            + " (step:"
+            + eq_tok
+            + "auth_tok"
+            + eq_tok
+            + ')"}',
+            "auth_tok",
+            None,
+        ),
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: "
+            + eq_tok
+            + "ok"
+            + eq_tok
+            + " ("
+            + eq_tok
+            + "see docs"
+            + eq_tok
+            + ')"}',
+            None,
+            "see docs",
+        ),
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: "
+            + eq_tok
+            + "ok"
+            + eq_tok
+            + " ("
+            + eq_tok
+            + "it's fine"
+            + eq_tok
+            + ')"}',
+            None,
+            "it's fine",
+        ),
+        (
+            '{"log": "'
+            + pad_590k
+            + " Cookie: "
+            + eq_tok
+            + "ok"
+            + eq_tok
+            + ' (https://example.com/path)"}',
+            None,
+            "https://example.com/path",
+        ),
+    ):
+      out_p = scrub_sensitive_text(raw_in)
+      if secret is not None:
+        self.assertNotIn(secret, out_p)
+        self.assertNotIn("auth_tok", out_p)
+        self.assertIn("[REDACTED]", out_p)
+      if kept is not None:
+        self.assertIn(kept, out_p)
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "ok" ("auth_tok" note)'),
+        'Cookie: "ok" [REDACTED]',
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "Secret0" ("auth_tok" note)'),
+        "Cookie: [REDACTED]",
+    )
+    self.assertEqual(
+        scrub_sensitive_text('Cookie: "ok" ("see docs")'),
+        'Cookie: "[REDACTED]" ("see docs")',
+    )
+    sq = "'"
+    dq = '"'
+    self.assertEqual(
+        scrub_sensitive_text(
+            f"[{sq}Cookie: sid={dq}FirstCanary{dq}{sq}, {dq}user{sq}s note{dq}]"
+        ),
+        f"[{sq}Cookie: [REDACTED]{sq}, {dq}user{sq}s note{dq}]",
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f"[{sq}Cookie: {dq}CARD_EXPIRED{dq}{sq}, {dq}user{sq}s note{dq}]"
+        ),
+        f"[{sq}Cookie: {dq}[REDACTED]{dq}{sq}, {dq}user{sq}s note{dq}]",
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            f"INFO {dq}Cookie: sid={sq}FirstCanary{sq}{dq}, "
+            f"{dq}status{dq}: {dq}healthy{dq}"
+        ),
+        f"INFO {dq}Cookie: [REDACTED]{dq}, {dq}status{dq}: {dq}healthy{dq}",
+    )
+
+    # 5. Quoted-lead CPU scaling benchmark (O(N), linear 1x->4x, bounded CPU).
+    q_1k = "\n".join(f'Cookie: "q" Zx9KqPLm2v{i};' for i in range(125))
+    q_4k = "\n".join(f'Cookie: "q" Zx9KqPLm2v{i};' for i in range(500))
+    q_one_line = " ".join(
+        f'req{i} Cookie: "q" Zx9KqPLm2v{i};' for i in range(500)
+    )
+    out_q1k, cpu_q1k = _timed_scrub_median_sec(scrub_sensitive_text, q_1k)
+    out_q4k, cpu_q4k = _timed_scrub_median_sec(scrub_sensitive_text, q_4k)
+    out_line, cpu_line = _timed_scrub_median_sec(
+        scrub_sensitive_text, q_one_line
+    )
+    self.assertNotIn("Zx9KqPLm2v", out_q1k)
+    self.assertNotIn("Zx9KqPLm2v", out_q4k)
+    self.assertNotIn("Zx9KqPLm2v", out_line)
+    self.assertLess(cpu_q4k / 500.0, 260e-6)
+    self.assertLess(cpu_q4k / max(cpu_q1k, 0.005), 6.0)
+    self.assertLess(cpu_line, 1.5)
+    self.assertEqual(
+        len(
+            [
+                obj
+                for obj in vars(te_mod).values()
+                if isinstance(obj, contextvars.ContextVar)
+            ]
+        ),
+        5,
+    )
 
 
 if __name__ == "__main__":

@@ -556,10 +556,13 @@ def populate_trajectories_in_bigquery(
   stage_fqn = ""
   stage_reserved = False
   for _ in range(3):
-    candidate_fqn = (
-        f"{project_id}.{dataset_id}.{eval_turns_table}"
-        f"__stage_{uuid.uuid4().hex[:8]}"
+    stage_suffix = f"__stage_{uuid.uuid4().hex[:8]}"
+    max_prefix_bytes = 1024 - len(stage_suffix.encode("utf-8"))
+    stage_prefix = eval_turns_table.encode("utf-8")[:max_prefix_bytes].decode(
+        "utf-8", errors="ignore"
     )
+    stage_table_id = f"{stage_prefix}{stage_suffix}"
+    candidate_fqn = f"{project_id}.{dataset_id}.{stage_table_id}"
     candidate_token = uuid.uuid4().hex[:16]
     stage_tbl = bigquery.Table(candidate_fqn, schema=stage_schema)
     stage_tbl.expires = datetime.now(timezone.utc) + timedelta(hours=1)
@@ -1045,6 +1048,8 @@ def _run_live_bigquery_search(
     hydrate_top_trace: bool = False,
 ) -> list[dict[str, Any]]:
   from google.cloud import bigquery
+
+  _validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
 
   search_queries = load_named_sql_queries(
       _sql_dir() / "03_search_keyword_and_semantic.sql"

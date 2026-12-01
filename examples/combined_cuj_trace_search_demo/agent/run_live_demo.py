@@ -29,6 +29,7 @@ import re
 import secrets
 import sys
 from typing import Any
+import unicodedata
 
 _DEMO_DIR = Path(__file__).resolve().parents[1]
 if str(_DEMO_DIR) not in sys.path:
@@ -56,8 +57,42 @@ _CONTRADICTION_FAIL_RE = re.compile(
 )
 
 
-_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_DATASET_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_PROJECT_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+_DATASET_ID_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
+_ALLOWED_TABLE_ID_CATEGORIES = frozenset(
+    {
+        "Lu",
+        "Ll",
+        "Lt",
+        "Lm",
+        "Lo",
+        "Mn",
+        "Mc",
+        "Me",
+        "Nd",
+        "Nl",
+        "No",
+        "Pc",
+        "Pd",
+        "Zs",
+    }
+)
+
+
+def _is_valid_bq_table_id(table_id: Any) -> bool:
+  """Returns True if table_id conforms to BigQuery table naming rules."""
+  if not isinstance(table_id, str):
+    return False
+  try:
+    encoded = table_id.encode("utf-8")
+  except UnicodeEncodeError:
+    return False
+  if not 1 <= len(encoded) <= 1024 or not table_id.strip():
+    return False
+  return all(
+      unicodedata.category(ch) in _ALLOWED_TABLE_ID_CATEGORIES
+      for ch in table_id
+  )
 
 
 def _validate_live_bq_identifiers(
@@ -81,12 +116,12 @@ def _validate_live_bq_identifiers(
     validate_bq_identifiers(project_id, dataset_id, table_id)
     validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
   except ImportError:
-    if not _PROJECT_ID_RE.match(project_id):
+    if not _PROJECT_ID_RE.fullmatch(project_id):
       raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
-    if not _DATASET_TABLE_ID_RE.match(dataset_id):
+    if not _DATASET_ID_RE.fullmatch(dataset_id):
       raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
     for tbl in (table_id, eval_turns_table):
-      if not _DATASET_TABLE_ID_RE.match(tbl):
+      if not _is_valid_bq_table_id(tbl):
         raise ValueError(f"Invalid BigQuery table_id: {tbl!r}")
 
 

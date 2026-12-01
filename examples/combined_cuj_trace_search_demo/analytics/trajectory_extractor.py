@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Mapping, Sequence
 import contextvars
 import functools
@@ -26,6 +27,8 @@ from pathlib import Path
 import re
 import tempfile
 from typing import Any, NamedTuple
+import unicodedata
+import urllib.parse
 
 DEFAULT_S3_MAX_CHARS = 4800
 _EMBED_TOKEN_LIMIT = 2048
@@ -77,6 +80,7 @@ _SAFE_AUTH_STATUS_VALUES = frozenset(
         "error",
         "denied",
         "rejected",
+        "revoked",
         "expired",
         "invalid",
         "missing",
@@ -170,6 +174,9 @@ _SENSITIVE_KEY_RE = re.compile(
 
 # Step 1: Secret redaction runs first (key-aware + string patterns) so split
 # tokens never leak into _ai_index_trajectory or downstream HTML reports.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
 _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -180,14 +187,18 @@ _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)\S+",
+            r"(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)"
+            r"(?:\[REDACTED\][^\s\"',;)}\]\\]+|"
+            r"(?!\[REDACTED\](?=$|[\s\"',;)}\]\\]))"
+            r"[^\s\"',;)}\]\\]+)",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}=*\b",
+            r"\b(Bearer|Basic)\s+"
+            r"[A-Za-z0-9._~+/=-]{6,}=*(?![A-Za-z0-9._~+/=-])",
             re.IGNORECASE,
         ),
         r"\1 [REDACTED]",
@@ -202,6 +213,80 @@ _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED]",
     ),
 )
+
+_ESCAPED_JSON_SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
+            r"(Authorization(?:[ \t\r\n]|\\[trn])*:(?:[ \t\r\n]|\\[trn])*"
+            r"(?:Bearer|Basic|Token)(?:[ \t\r\n]|\\[trn])+)"
+            r"(?:\[REDACTED\][^\s\"',;)}\]\\]+|"
+            r"(?!\[REDACTED\](?=$|[\s\"',;)}\]\\]))"
+            r"[^\s\"',;)}\]\\]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
+            r"((?:Bearer|Basic)(?:[ \t\r\n]|\\[trn])+)"
+            r"[A-Za-z0-9._~+/=-]{6,}=*(?![A-Za-z0-9._~+/=-])",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
+            r"ya29\.[A-Za-z0-9._-]+(?![A-Za-z0-9._-])"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
+            r"AIza[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
+            r"(?:gh[pousr]_[A-Za-z0-9_]{16,}(?![A-Za-z0-9_])|"
+            r"github_pat_[A-Za-z0-9_]{16,}(?![A-Za-z0-9_])|"
+            r"sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-]))"
+        ),
+        "[REDACTED]",
+    ),
+)
+
+
+def _apply_escaped_json_secret_rules(text: str) -> str:
+  """Applies _SECRET_RULES and escaped-JSON-boundary secret patterns."""
+  out = text
+  for pat, repl in _SECRET_RULES:
+    out = pat.sub(repl, out)
+  if "\\" not in out:
+    return out
+  for pat, repl in _ESCAPED_JSON_SECRET_RULES:
+
+    def _sub_match(m: re.Match[str], _repl: str = repl) -> str:
+      pos = m.start()
+      src = m.string
+      if pos >= 2 and src[pos - 2 : pos] in ("\\n", "\\t", "\\r"):
+        p = pos - 2
+        bs = 0
+        while p >= 0 and src[p] == "\\":
+          bs += 1
+          p -= 1
+        if bs % 2 == 0:
+          return m.group(0)
+      return m.expand(_repl)
+
+    out = pat.sub(_sub_match, out)
+  return out
+
 
 _QUOTED_STRUCTURAL_CONN_RE = re.compile(r"(?:[ \t\r\n]|\\[trn])*[:=]")
 _QUOTED_CONN_RE = re.compile(
@@ -574,13 +659,26 @@ _CANONICAL_SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = (
 )
 _BARE_VAL_STOP_CHARS = frozenset("\"',;)}]")
 _BARE_END_SCAN_RE = re.compile(r"[^\s,;)}\]\"'\\&]+")
-_COOKIE_NAME_STOP_CHARS = frozenset(";)}]{[(=\"',:")
-_COOKIE_VAL_ALWAYS_STOP_CHARS = frozenset(';}]"')
-_SET_COOKIE_BOOL_ATTRS = frozenset({"httponly", "secure", "partitioned"})
+_COOKIE_NAME_SCAN_RE = re.compile(r"[^\s\\;)}\]{\[\(=,\"':]+")
+_SET_COOKIE_BOOL_ATTRS = frozenset(
+    {"httponly", "secure", "partitioned", "discard", "sameparty"}
+)
 _COOKIE_KV_CONN_RE = re.compile(
     r"[ \t]*[:=]|[ \t]+(?:is|are)(?:[ \t]*:|(?=\s|\\[trn]))",
     re.IGNORECASE,
 )
+_COOKIE_NESTED_HDR_RE = re.compile(r"(?i)(?:set-)?cookie[ \t]*:")
+
+
+def _is_nested_cookie_hdr_at(text: str, idx: int) -> bool:
+  """Returns True if ``idx`` starts word-bounded ``Cookie:``/``Set-Cookie:``."""
+  if idx < 0 or idx >= len(text) or text[idx] not in ("c", "C", "s", "S"):
+    return False
+  if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] in ("_", "-")):
+    return False
+  return _COOKIE_NESTED_HDR_RE.match(text, idx) is not None
+
+
 _HTTP_COOKIE_DATE_RE = re.compile(
     r"[A-Za-z]{3},[ \t]+\d{1,2}[ \t-]+[A-Za-z]{3}[ \t-]+\d{2,4}"
     r"[ \t]+\d{2}:\d{2}:\d{2}[ \t]+GMT"
@@ -699,12 +797,10 @@ def _extract_valid_scalar_path_leaf_norm(key_name: str) -> str:
   return _extract_valid_scalar_path_leaf_norm_cached.__wrapped__(key_name)
 
 
-def _is_numeric_count_scalar(key_name: str, value: Any) -> bool:
-  """Returns True for small non-negative integer counts on allowlisted keys."""
+def _resolve_safe_count_key_spec(key_name: str) -> tuple[int, int] | None:
+  """Returns ``(max_val, max_len)`` for allowlisted count keys, else ``None``."""
   if not key_name:
-    return False
-  if isinstance(value, bool):
-    return False
+    return None
   norm = _normalize_key_name(key_name)
   leaf_norm: str | None = None
   if isinstance(key_name, str) and any(
@@ -739,13 +835,33 @@ def _is_numeric_count_scalar(key_name: str, value: Any) -> bool:
       ):
         leaf_norm = ""
   if norm in _SAFE_SMALL_COUNT_KEYS or leaf_norm in _SAFE_SMALL_COUNT_KEYS:
-    max_val = _MAX_SAFE_COUNT_VALUE
-    max_len = 3
-  elif norm in _LLM_METRIC_COUNT_KEYS or leaf_norm in _LLM_METRIC_COUNT_KEYS:
-    max_val = _MAX_LLM_METRIC_COUNT_VALUE
-    max_len = 8
-  else:
+    return _MAX_SAFE_COUNT_VALUE, 3
+  if norm in _LLM_METRIC_COUNT_KEYS or leaf_norm in _LLM_METRIC_COUNT_KEYS:
+    return _MAX_LLM_METRIC_COUNT_VALUE, 8
+  return None
+
+
+def _is_safe_count_bool_or_null_scalar(
+    key_name: str, unquoted_raw_val: str
+) -> bool:
+  """Returns True for unquoted bool/null literals on allowlisted count keys."""
+  return bool(
+      key_name
+      and _resolve_safe_count_key_spec(key_name) is not None
+      and unquoted_raw_val.strip().lower() in ("null", "true", "false", "none")
+  )
+
+
+def _is_numeric_count_scalar(key_name: str, value: Any) -> bool:
+  """Returns True for small non-negative integer counts on allowlisted keys."""
+  if not key_name:
     return False
+  if isinstance(value, bool):
+    return False
+  spec = _resolve_safe_count_key_spec(key_name)
+  if spec is None:
+    return False
+  max_val, max_len = spec
   if isinstance(value, int):
     return 0 <= value <= max_val
   if isinstance(value, (bytes, bytearray)):
@@ -838,6 +954,7 @@ def is_sensitive_key(key_name: str, *, is_container: bool = False) -> bool:
 
 
 _MAX_EMBEDDED_JSON_DEPTH = 32
+_MAX_COOKIE_CONT_DEPTH = 4
 _MAX_EMBEDDED_JSON_SPAN = 16384
 _MAX_KV_CONTAINER_SPAN = 262_144
 _MAX_EMBEDDED_JSON_DECODES = 32
@@ -858,6 +975,7 @@ def _find_balanced_container_end(
     allow_parens: bool = False,
     max_len: int = _MAX_EMBEDDED_JSON_SPAN,
     max_depth: int = _MAX_EMBEDDED_JSON_DEPTH,
+    in_escaped_json: bool = False,
 ) -> tuple[int | None, int, bool]:
   """Finds balanced closing index for a container starting at ``start``.
 
@@ -867,8 +985,90 @@ def _find_balanced_container_end(
   limit = min(len(text), start + max_len)
   stack: list[str] = []
   quote_char: str | None = None
-  escaped = False
   pos = start
+  if in_escaped_json:
+    while pos < limit:
+      ch = text[pos]
+      if quote_char == '\\"':
+        if ch == '"':
+          return None, pos, False
+        if ch == "\\":
+          bs = 0
+          while pos + bs < limit and text[pos + bs] == "\\":
+            bs += 1
+          if pos + bs < limit and text[pos + bs] == '"':
+            if bs % 2 == 1:
+              quote_char = None
+              pos += bs + 1
+              continue
+            return None, pos, False
+          pos += bs
+          continue
+      elif quote_char == "'":
+        if ch == '"':
+          return None, pos, False
+        if ch == "\\":
+          bs = 0
+          while pos + bs < limit and text[pos + bs] == "\\":
+            bs += 1
+          if pos + bs < limit and text[pos + bs] == '"':
+            if bs % 2 == 1:
+              pos += bs + 1
+              continue
+            return None, pos, False
+          if pos + bs < limit and text[pos + bs] == "'":
+            if bs % 2 == 1:
+              return None, pos, False
+            if (bs // 2) % 2 == 0:
+              quote_char = None
+            pos += bs + 1
+            continue
+          pos += bs
+          continue
+        if ch == "'":
+          quote_char = None
+          pos += 1
+          continue
+      else:
+        if ch == '"':
+          return None, pos, False
+        if ch == "\\":
+          bs = 0
+          while pos + bs < limit and text[pos + bs] == "\\":
+            bs += 1
+          if pos + bs < limit and text[pos + bs] == '"':
+            if bs % 2 == 0:
+              return None, pos, False
+            quote_char = '\\"'
+            pos += bs + 1
+            continue
+          pos += bs
+          continue
+        if allow_single_quotes and ch == "'":
+          quote_char = "'"
+          pos += 1
+          continue
+        if ch == "{":
+          stack.append("}")
+          if len(stack) > max_depth:
+            return None, pos + 1, True
+        elif ch == "[":
+          stack.append("]")
+          if len(stack) > max_depth:
+            return None, pos + 1, True
+        elif allow_parens and ch == "(":
+          stack.append(")")
+          if len(stack) > max_depth:
+            return None, pos + 1, True
+        elif ch in ("}", "]") or (allow_parens and ch == ")"):
+          if not stack or stack[-1] != ch:
+            return None, pos + 1, False
+          stack.pop()
+          if not stack:
+            return pos + 1, pos + 1, False
+      pos += 1
+    return None, pos, False
+  escaped = False
   while pos < limit:
     ch = text[pos]
     if quote_char is not None:
@@ -906,8 +1106,16 @@ def _find_balanced_container_end(
 _JSON_NUMERIC_ARRAY_CHARS = frozenset("[]0123456789.,-+eE \t\r\n")
 
 
+class _JsonDupPairs(list):
+  """Holds raw (key, value) pairs for JSON objects with duplicate raw keys."""
+
+
 def _scrub_embedded_json_segments(
-    text: str, *, _depth: int = 0, _skip_outer_budget: bool = False
+    text: str,
+    *,
+    _depth: int = 0,
+    _skip_outer_budget: bool = False,
+    _cookie_depth: int = 0,
 ) -> list[tuple[bool, str]]:
   """Scrubs balanced JSON objects/arrays embedded inside free text safely.
 
@@ -919,14 +1127,14 @@ def _scrub_embedded_json_segments(
       "{" not in text and "[" not in text
   ):
     return [(False, text)]
-  has_dup_key = False
 
-  def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    nonlocal has_dup_key
+  def _pairs_hook(
+      pairs: list[tuple[str, Any]],
+  ) -> dict[str, Any] | _JsonDupPairs:
     out_obj: dict[str, Any] = {}
     for k, v in pairs:
       if k in out_obj:
-        has_dup_key = True
+        return _JsonDupPairs(pairs)
       out_obj[k] = v
     return out_obj
 
@@ -974,7 +1182,6 @@ def _scrub_embedded_json_segments(
             flat=(_depth == 2 and not _has_escaped_nested_json(snippet)),
         ):
           break
-      has_dup_key = False
       try:
         parsed, local_end = decoder.raw_decode(snippet, 0)
       except (json.JSONDecodeError, RecursionError, ValueError):
@@ -985,20 +1192,13 @@ def _scrub_embedded_json_segments(
         continue
       decoded_count += 1
       abs_end = idx + local_end
-      if has_dup_key:
-        idx = abs_end
-        continue
       if isinstance(parsed, (Mapping, list)):
-        key_collision = [False]
         scrubbed = _scrub_data_at_depth(
             parsed,
             _depth=_depth + 1,
             scrub_keys=True,
-            key_collision_out=key_collision,
+            _cookie_depth=_cookie_depth,
         )
-        if key_collision[0]:
-          idx = abs_end
-          continue
         if idx > plain_start:
           segments.append((False, text[plain_start:idx]))
         if scrubbed != parsed:
@@ -1020,7 +1220,11 @@ def _scrub_embedded_json_segments(
 
 
 def _scan_quoted_value(
-    text: str, quote_pos: int, *, max_len: int = _MAX_EMBEDDED_JSON_SPAN
+    text: str,
+    quote_pos: int,
+    *,
+    max_len: int = _MAX_EMBEDDED_JSON_SPAN,
+    in_escaped_json: bool = False,
 ) -> int | None:
   """Scans a quoted string literal from ``quote_pos`` within span limit."""
   n = len(text)
@@ -1028,8 +1232,35 @@ def _scan_quoted_value(
     return None
   quote_char = text[quote_pos]
   limit = min(n, quote_pos + max_len)
-  escaped = False
   cursor = quote_pos + 1
+  if in_escaped_json and quote_char == "'":
+    while cursor < limit:
+      c = text[cursor]
+      if c == '"':
+        return None
+      if c == "\\":
+        bs = 0
+        while cursor + bs < limit and text[cursor + bs] == "\\":
+          bs += 1
+        if cursor + bs < limit and text[cursor + bs] == '"':
+          if bs % 2 == 1:
+            cursor += bs + 1
+            continue
+          return None
+        if cursor + bs < limit and text[cursor + bs] == "'":
+          if bs % 2 == 1:
+            return None
+          if (bs // 2) % 2 == 0:
+            return cursor + bs + 1
+          cursor += bs + 1
+          continue
+        cursor += bs
+        continue
+      if c == "'":
+        return cursor + 1
+      cursor += 1
+    return None
+  escaped = False
   while cursor < limit:
     c = text[cursor]
     if escaped:
@@ -1323,14 +1554,21 @@ def _unterminated_quote_error_stop(
   return best
 
 
-def _consume_sensitive_kv_value(text: str, pos: int) -> tuple[int, str] | None:
+def _consume_sensitive_kv_value(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> tuple[int, str] | None:
   """Consumes a quoted, escaped, container, repr, or bare value at ``pos``."""
   n = len(text)
   if pos >= n:
     return None
   ch = text[pos]
   if ch in ('"', "'"):
-    end_idx = _scan_quoted_value(text, pos, max_len=_MAX_KV_CONTAINER_SPAN)
+    end_idx = _scan_quoted_value(
+        text,
+        pos,
+        max_len=_MAX_KV_CONTAINER_SPAN,
+        in_escaped_json=in_escaped_json,
+    )
     if end_idx is not None:
       close_pos = end_idx - 1
       if _quote_opens_kv_at(
@@ -1419,6 +1657,95 @@ def _consume_sensitive_kv_value(text: str, pos: int) -> tuple[int, str] | None:
           "[REDACTED]",
       )
     return n, "[REDACTED]"
+  if (
+      lead_bs > 0
+      and lead_bs % 2 == 0
+      and pos + lead_bs < n
+      and text[pos + lead_bs] == "'"
+  ):
+    if in_escaped_json and (lead_bs // 2) % 2 == 1:
+      raw_lead_bs = lead_bs // 2
+      close_mod, period, low_zero = _escaped_quote_mod_and_period(raw_lead_bs)
+      esc_mod = 2 * close_mod
+      esc_period = 2 * period
+      delim = "\\" * lead_bs + "'"
+      limit = min(n, pos + _MAX_KV_CONTAINER_SPAN)
+      cursor = pos + lead_bs + 1
+      while cursor < limit:
+        if text[cursor] == '"':
+          return (
+              _unterminated_quote_error_stop(
+                  text, pos + lead_bs + 1, cursor, include_escaped_nl=True
+              ),
+              "[REDACTED]",
+          )
+        if text[cursor] == "\\":
+          bs = 0
+          while cursor + bs < limit and text[cursor + bs] == "\\":
+            bs += 1
+          if cursor + bs < limit and text[cursor + bs] == '"':
+            if bs % 2 == 1:
+              cursor += bs + 1
+              continue
+            return (
+                _unterminated_quote_error_stop(
+                    text,
+                    pos + lead_bs + 1,
+                    cursor + bs,
+                    include_escaped_nl=True,
+                ),
+                "[REDACTED]",
+            )
+          if cursor + bs < limit and text[cursor + bs] == "'":
+            if bs % 2 == 1:
+              return (
+                  _unterminated_quote_error_stop(
+                      text,
+                      pos + lead_bs + 1,
+                      cursor + bs,
+                      include_escaped_nl=True,
+                  ),
+                  "[REDACTED]",
+              )
+            if bs % esc_period == esc_mod:
+              return cursor + bs + 1, f"{delim}[REDACTED]{delim}"
+            if ((bs // 2 + 1) & -(bs // 2 + 1)) < low_zero:
+              return (
+                  _unterminated_quote_error_stop(
+                      text,
+                      pos + lead_bs + 1,
+                      cursor + bs,
+                      include_escaped_nl=True,
+                  ),
+                  "[REDACTED]",
+              )
+            cursor += bs + 1
+            continue
+          cursor += max(1, bs)
+          continue
+        cursor += 1
+      if limit == n:
+        return (
+            _unterminated_quote_error_stop(
+                text, pos + lead_bs + 1, n, include_escaped_nl=True
+            ),
+            "[REDACTED]",
+        )
+      return n, "[REDACTED]"
+    end_idx = _scan_quoted_value(
+        text,
+        pos + lead_bs,
+        max_len=_MAX_KV_CONTAINER_SPAN,
+        in_escaped_json=in_escaped_json,
+    )
+    if end_idx is not None:
+      return end_idx, "[REDACTED]"
+    return (
+        _unterminated_quote_error_stop(
+            text, pos + lead_bs + 1, n, include_escaped_nl=True
+        ),
+        "[REDACTED]",
+    )
   if ch in ("{", "[", "("):
     end_idx, _, depth_exceeded = _find_balanced_container_end(
         text,
@@ -1426,6 +1753,7 @@ def _consume_sensitive_kv_value(text: str, pos: int) -> tuple[int, str] | None:
         allow_single_quotes=True,
         allow_parens=True,
         max_len=_MAX_KV_CONTAINER_SPAN,
+        in_escaped_json=in_escaped_json,
     )
     if end_idx is not None and not depth_exceeded:
       return end_idx, "[REDACTED]"
@@ -1438,7 +1766,10 @@ def _consume_sensitive_kv_value(text: str, pos: int) -> tuple[int, str] | None:
   prefix_match = _PY_STR_PREFIX_RE.match(text, pos)
   if prefix_match is not None:
     end_idx = _scan_quoted_value(
-        text, prefix_match.end(), max_len=_MAX_KV_CONTAINER_SPAN
+        text,
+        prefix_match.end(),
+        max_len=_MAX_KV_CONTAINER_SPAN,
+        in_escaped_json=in_escaped_json,
     )
     if end_idx is not None:
       return end_idx, "[REDACTED]"
@@ -1456,6 +1787,7 @@ def _consume_sensitive_kv_value(text: str, pos: int) -> tuple[int, str] | None:
         allow_single_quotes=True,
         allow_parens=True,
         max_len=_MAX_KV_CONTAINER_SPAN,
+        in_escaped_json=in_escaped_json,
     )
     if end_idx is not None and not depth_exceeded:
       return end_idx, "[REDACTED]"
@@ -1633,11 +1965,42 @@ def _might_contain_kv(s: str) -> bool:
   )
 
 
-def _scan_same_line_quote_end(text: str, start: int) -> int | None:
+def _scan_same_line_quote_end(
+    text: str, start: int, *, in_escaped_json: bool = False
+) -> int | None:
   """Scans a same-line single- or double-quoted token starting at ``start``."""
   n = len(text)
   quote_char = text[start]
   p = start + 1
+  if in_escaped_json and quote_char == "'":
+    while p < n:
+      ch = text[p]
+      if ch == '"' or ch in ("\r", "\n"):
+        return None
+      if ch == "\\":
+        bs = 0
+        while p + bs < n and text[p + bs] == "\\":
+          bs += 1
+        if p + bs < n and text[p + bs] in ("r", "n") and bs % 2 == 1:
+          return None
+        if p + bs < n and text[p + bs] == '"':
+          if bs % 2 == 1:
+            p += bs + 1
+            continue
+          return None
+        if p + bs < n and text[p + bs] == "'":
+          if bs % 2 == 1:
+            return None
+          if (bs // 2) % 2 == 0:
+            return p + bs + 1
+          p += bs + 1
+          continue
+        p += bs
+        continue
+      if ch == "'":
+        return p + 1
+      p += 1
+    return None
   while p < n:
     ch = text[p]
     if ch == "\\" and p + 1 < n and text[p + 1] not in ("\r", "\n"):
@@ -1787,6 +2150,7 @@ def _quote_opens_kv_at(
     *,
     escaped_dq: bool,
     allow_semicolon_key: bool = False,
+    allow_eq_connector: bool = True,
 ) -> bool:
   """Returns True when a quote token at ``pos`` opens a quoted KV key."""
   n = len(text)
@@ -1801,7 +2165,13 @@ def _quote_opens_kv_at(
     if lead_bs % 2 == 0:
       return False
     close_mod, period, low_zero = _escaped_quote_mod_and_period(lead_bs)
-    fail_key = (True, close_mod, '"', allow_semicolon_key)
+    fail_key = (
+        True,
+        close_mod,
+        '"',
+        allow_semicolon_key,
+        allow_eq_connector,
+    )
     if fail_cache is not None and pos < fail_cache.get(fail_key, -1):
       return False
 
@@ -1823,11 +2193,15 @@ def _quote_opens_kv_at(
       if (
           not inner[0].isspace()
           and not require_sensitive
-          and _QUOTED_STRUCTURAL_CONN_RE.match(text, next_end) is not None
+          and (struct_m := _QUOTED_STRUCTURAL_CONN_RE.match(text, next_end))
+          is not None
+          and (allow_eq_connector or struct_m.group(0).rstrip().endswith(":"))
       ):
         return True
       conn_m = _QUOTED_CONN_RE.match(text, next_end)
-      if conn_m is not None:
+      if conn_m is not None and (
+          allow_eq_connector or conn_m.group(0).rstrip().endswith(":")
+      ):
         decoded_key = _decode_escaped_quoted_kv_key(inner)
         val_start, _ = _skip_kv_whitespace(text, conn_m.end())
         is_container = val_start < n and text[val_start] in ("{", "[", "(")
@@ -1879,7 +2253,13 @@ def _quote_opens_kv_at(
   quote_char = text[pos]
   if quote_char not in ('"', "'"):
     return False
-  fail_key = (False, 0, quote_char, allow_semicolon_key)
+  fail_key = (
+      False,
+      0,
+      quote_char,
+      allow_semicolon_key,
+      allow_eq_connector,
+  )
   if fail_cache is not None and pos < fail_cache.get(fail_key, -1):
     return False
   p = pos + 1
@@ -1904,11 +2284,15 @@ def _quote_opens_kv_at(
         return struct_m is not None and struct_m.group(0).rstrip().endswith(":")
       if (
           not inner[0].isspace()
-          and _QUOTED_STRUCTURAL_CONN_RE.match(text, next_end) is not None
+          and (struct_m := _QUOTED_STRUCTURAL_CONN_RE.match(text, next_end))
+          is not None
+          and (allow_eq_connector or struct_m.group(0).rstrip().endswith(":"))
       ):
         return True
       conn_m = _QUOTED_CONN_RE.match(text, next_end)
-      if conn_m is not None:
+      if conn_m is not None and (
+          allow_eq_connector or conn_m.group(0).rstrip().endswith(":")
+      ):
         decoded_key = (
             _decode_quoted_kv_key(text[pos:next_end])
             if quote_char == '"'
@@ -2130,8 +2514,11 @@ def _scan_mismatched_quote_key_kv(
   return None
 
 
-def _unescape_safe_ascii_unicode_escapes(text: str) -> str:
-  """Unescapes odd-backslash ASCII ``\\u0020``-``\\u007e`` except ``"``/``\\`` in O(N)."""
+_HTML_SAFE_JSON_UNICODE_CODES = frozenset((0x26, 0x3C, 0x3E))
+
+
+def _unescape_json_u00_codes(text: str, *, html_safe_only: bool = False) -> str:
+  """Unescapes odd-backslash ``\\u00XX`` sequences in O(N)."""
   pos = text.find("\\u00")
   if pos == -1:
     return text
@@ -2145,11 +2532,11 @@ def _unescape_safe_ascii_unicode_escapes(text: str) -> str:
       h2 = text[idx + 5]
       if "2" <= h1 <= "7" and h2 in "0123456789abcdefABCDEF":
         code = int(text[idx + 4 : idx + 6], 16)
-        if (
-            0x20 <= code <= 0x7E
-            and code not in (0x22, 0x5C)
-            and _count_backslashes_ending_at(text, idx) % 2 == 1
-        ):
+        if html_safe_only:
+          allowed = code in _HTML_SAFE_JSON_UNICODE_CODES
+        else:
+          allowed = 0x20 <= code <= 0x7E and code not in (0x22, 0x5C)
+        if allowed and _count_backslashes_ending_at(text, idx) % 2 == 1:
           out.append(text[emit_idx:idx])
           out.append(chr(code))
           emit_idx = idx + 6
@@ -2160,6 +2547,32 @@ def _unescape_safe_ascii_unicode_escapes(text: str) -> str:
     return text
   out.append(text[emit_idx:])
   return "".join(out)
+
+
+def _unescape_safe_ascii_unicode_escapes(text: str) -> str:
+  """Unescapes odd-backslash safe ASCII ``\\u0020``-``\\u007e`` escapes."""
+  return _unescape_json_u00_codes(text, html_safe_only=False)
+
+
+def _unescape_safe_fallback_json_escapes(text: str) -> str:
+  """Unescapes odd-backslash HTML-safe ``\\u00XX`` and ``\\/`` in O(N)."""
+  out = _unescape_json_u00_codes(text, html_safe_only=True)
+  pos = out.find("\\/")
+  if pos == -1:
+    return out
+  out_parts: list[str] = []
+  emit_idx = 0
+  idx = pos
+  while idx != -1:
+    if _count_backslashes_ending_at(out, idx) % 2 == 1:
+      out_parts.append(out[emit_idx:idx])
+      out_parts.append("/")
+      emit_idx = idx + 2
+    idx = out.find("\\/", idx + 2)
+  if not out_parts:
+    return out
+  out_parts.append(out[emit_idx:])
+  return "".join(out_parts)
 
 
 def _might_contain_secret_or_kv(s: str) -> bool:
@@ -2188,12 +2601,35 @@ def _might_contain_secret_or_kv(s: str) -> bool:
 
 _MAX_FLAT_JSON_DECODES = 2048
 _DOUBLE_ESC_UNICODE_RE = re.compile(r"\\\\u[0-9a-fA-F]{4}")
+_DOUBLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)+[nrtbf/']")
+_SINGLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[bf]")
+_DISALLOWED_UNICODE_ESC_RE = re.compile(r"\\u(?!00(?:26|3[cCeE]))")
 
 
 def _has_escaped_nested_json(text: str) -> bool:
   """Returns True when text still carries multi-layer JSON string escapes."""
-  return r'\\"' in text or (
-      r"\\u" in text and _DOUBLE_ESC_UNICODE_RE.search(text) is not None
+  return (
+      r'\\"' in text
+      or r"\\/" in text
+      or (r"\\u" in text and _DOUBLE_ESC_UNICODE_RE.search(text) is not None)
+      or (r"\\" in text and _DOUBLE_ESC_CTRL_RE.search(text) is not None)
+  )
+
+
+def _has_disallowed_fallback_escapes(text: str) -> bool:
+  """Returns True when fallback text has escapes that must fail closed."""
+  return (
+      _has_escaped_nested_json(text)
+      or _SINGLE_ESC_CTRL_RE.search(text) is not None
+      or ("\\u" in text and _DISALLOWED_UNICODE_ESC_RE.search(text) is not None)
+      or (
+          not text.isascii()
+          and any(
+              unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp")
+              for ch in text
+              if ord(ch) >= 0x80
+          )
+      )
   )
 
 
@@ -2223,8 +2659,14 @@ def _consume_nested_json_budget(
   return True
 
 
-def _fail_closed_if_nested_json(raw_val: str) -> str:
+def _fail_closed_if_nested_json(
+    raw_val: str, *, allow_single_layer: bool = False
+) -> str:
   """Redacts unexamined nested escaped JSON or secret-like payloads."""
+  if allow_single_layer:
+    if _has_disallowed_fallback_escapes(raw_val):
+      return "[REDACTED]"
+    return raw_val
   if (
       '\\"' in raw_val
       or "\\u" in raw_val
@@ -2242,18 +2684,36 @@ def _fail_closed_if_nested_json(raw_val: str) -> str:
 
 
 def _scrub_unescaped_fallback(
-    raw_inner: str, *, depth: int, fallback_hops: int = 0
+    raw_inner: str,
+    *,
+    depth: int,
+    fallback_hops: int = 0,
+    fail_closed_escapes: bool = True,
 ) -> str:
   """Scrubs unescaped inner plaintext when decode depth or budget is hit."""
-  if _fail_closed_if_nested_json(raw_inner) != raw_inner:
+  if (
+      _fail_closed_if_nested_json(
+          raw_inner, allow_single_layer=not fail_closed_escapes
+      )
+      != raw_inner
+  ):
     return "[REDACTED]"
-  out = raw_inner
-  for pat, repl in _SECRET_RULES:
-    out = pat.sub(repl, out)
+  out = _unescape_safe_fallback_json_escapes(raw_inner)
+  if "-----BEGIN " in out:
+    out = _scrub_json_array_pem_spans(out)
+  out = _apply_escaped_json_secret_rules(out)
   if fallback_hops < 4 and _might_contain_kv(out):
     out = _scrub_sensitive_kv_in_text(
-        out, _depth=depth + 1, fallback_hops=fallback_hops + 1
+        out,
+        _depth=depth + 1,
+        fallback_hops=fallback_hops + 1,
+        allow_nested_decode=False,
+        in_escaped_json=True,
     )
+  elif fallback_hops >= 4 and _might_contain_secret_or_kv(out):
+    return "[REDACTED]"
+  if "-----BEGIN " in out:
+    out = _scrub_truncated_pem_lines_fallback(out)
   if (
       depth >= _MAX_EMBEDDED_JSON_DEPTH + 4
       and _fail_closed_if_nested_json(out) != out
@@ -2269,12 +2729,33 @@ def _scrub_quoted_inner(
     depth: int,
     lead_bs: int = 1,
     fallback_hops: int = 0,
+    allow_nested_decode: bool = True,
+    in_escaped_json: bool = False,
+    _cookie_depth: int = 0,
 ) -> str:
   """Scrubs inner text of a quoted or escaped-quoted token at bounded depth."""
   if depth >= _MAX_QUOTED_NEST_DEPTH:
     return _scrub_unescaped_fallback(
-        raw_inner, depth=depth, fallback_hops=fallback_hops
+        raw_inner,
+        depth=depth,
+        fallback_hops=fallback_hops,
+        fail_closed_escapes=True,
     )
+  if not allow_nested_decode:
+    if _has_disallowed_fallback_escapes(raw_inner):
+      return "[REDACTED]"
+    if _might_contain_kv(raw_inner):
+      if fallback_hops >= 4:
+        return "[REDACTED]"
+      return _scrub_sensitive_kv_in_text(
+          raw_inner,
+          _depth=depth + 1,
+          fallback_hops=fallback_hops + 1,
+          allow_nested_decode=False,
+          in_escaped_json=True,
+          _cookie_depth=_cookie_depth,
+      )
+    return raw_inner
   has_escape = "\\" in raw_inner
   needs_decode = "\\u" in raw_inner or (
       has_escape and _might_contain_secret_or_kv(raw_inner)
@@ -2282,7 +2763,10 @@ def _scrub_quoted_inner(
   if quote_kind == '"' and needs_decode:
     if len(raw_inner) > _MAX_NESTED_JSON_BYTES:
       return _scrub_unescaped_fallback(
-          raw_inner, depth=depth, fallback_hops=fallback_hops
+          raw_inner,
+          depth=depth,
+          fallback_hops=fallback_hops,
+          fail_closed_escapes=False,
       )
     try:
       decoded_str = json.loads('"' + raw_inner + '"')
@@ -2294,10 +2778,16 @@ def _scrub_quoted_inner(
           len(raw_inner), charge=(depth >= 1), flat=is_flat_leaf
       ):
         return _scrub_unescaped_fallback(
-            raw_inner, depth=depth, fallback_hops=fallback_hops
+            raw_inner,
+            depth=depth,
+            fallback_hops=fallback_hops,
+            fail_closed_escapes=False,
         )
       scrubbed_decoded = _scrub_text_at_depth(
-          decoded_str, _depth=depth + 1, _skip_outer_budget=True
+          decoded_str,
+          _depth=depth + 1,
+          _skip_outer_budget=True,
+          _cookie_depth=_cookie_depth,
       )
       if scrubbed_decoded != decoded_str:
         return json.dumps(scrubbed_decoded, ensure_ascii=raw_inner.isascii())[
@@ -2311,6 +2801,7 @@ def _scrub_quoted_inner(
     layers: list[str] = [raw_inner]
     cur = raw_inner
     budget_exhausted = False
+    layer_idx = 0
     for layer_idx in range(max_layers):
       if layer_idx > 0 and "\\" not in cur:
         break
@@ -2337,8 +2828,12 @@ def _scrub_quoted_inner(
       layers.append(nxt)
       cur = nxt
     if budget_exhausted:
+      multi_layer = lead_bs > 1 or layer_idx >= 1
       return _scrub_unescaped_fallback(
-          raw_inner, depth=depth, fallback_hops=fallback_hops
+          raw_inner,
+          depth=depth,
+          fallback_hops=fallback_hops,
+          fail_closed_escapes=multi_layer,
       )
     if len(layers) > max_layers:
       try:
@@ -2347,11 +2842,17 @@ def _scrub_quoted_inner(
         extra = None
       if isinstance(extra, str) and extra != cur:
         return _scrub_unescaped_fallback(
-            raw_inner, depth=depth, fallback_hops=fallback_hops
+            raw_inner,
+            depth=depth,
+            fallback_hops=fallback_hops,
+            fail_closed_escapes=True,
         )
     if len(layers) > 1:
       scrubbed_decoded = _scrub_text_at_depth(
-          cur, _depth=depth + 1, _skip_outer_budget=True
+          cur,
+          _depth=depth + 1,
+          _skip_outer_budget=True,
+          _cookie_depth=_cookie_depth,
       )
       if scrubbed_decoded != cur:
         reencoded = scrubbed_decoded
@@ -2362,7 +2863,12 @@ def _scrub_quoted_inner(
       return raw_inner
   if _might_contain_kv(raw_inner):
     return _scrub_sensitive_kv_in_text(
-        raw_inner, _depth=depth + 1, fallback_hops=fallback_hops
+        raw_inner,
+        _depth=depth + 1,
+        fallback_hops=fallback_hops,
+        allow_nested_decode=allow_nested_decode,
+        in_escaped_json=in_escaped_json,
+        _cookie_depth=_cookie_depth,
     )
   return raw_inner
 
@@ -2379,6 +2885,9 @@ def _inspect_quoted_kv_token(
     lead_bs: int = 1,
     skip_inner_scrub: bool = False,
     fallback_hops: int = 0,
+    allow_nested_decode: bool = True,
+    in_escaped_json: bool = False,
+    _cookie_depth: int = 0,
 ) -> tuple[str, str, int, int, bool, bool]:
   """Inspects a quoted KV key token followed by a connector match.
 
@@ -2410,6 +2919,9 @@ def _inspect_quoted_kv_token(
         depth=depth,
         lead_bs=lead_bs,
         fallback_hops=fallback_hops,
+        allow_nested_decode=allow_nested_decode,
+        in_escaped_json=in_escaped_json,
+        _cookie_depth=_cookie_depth,
     )
   inner_changed = scrubbed_inner != raw_inner
   emitted_key = quote_kind + scrubbed_inner + closing_delim
@@ -6537,26 +7049,7585 @@ def _starts_cookie_eq_pair(text: str, pos: int) -> bool:
   """Returns True when ``pos`` begins a ``<valid_cookie_name>=`` pair."""
   n = len(text)
   k = pos
-  while (
-      k < n and not text[k].isspace() and text[k] not in _COOKIE_NAME_STOP_CHARS
-  ):
-    if text[k] == "\\":
-      bs = 0
-      while k + bs < n and text[k + bs] == "\\":
-        bs += 1
-      if k + bs < n and text[k + bs] in ("t", "r", "n") and bs % 2 == 1:
-        return False
-      k += bs
-    else:
-      k += 1
+  while k < n:
+    m = _COOKIE_NAME_SCAN_RE.match(text, k)
+    if m is not None:
+      k = m.end()
+      if k >= n:
+        break
+    if text[k] != "\\":
+      break
+    bs = 0
+    while k + bs < n and text[k + bs] == "\\":
+      bs += 1
+    if k + bs < n and text[k + bs] in ("t", "r", "n") and bs % 2 == 1:
+      return False
+    k += bs
   return k > pos and k < n and text[k] == "="
 
 
-def _consume_cookie_header_value(
-    text: str, pos: int, *, is_set_cookie: bool = False
-) -> tuple[int, str] | None:
-  """Consumes a single-line ``;``-separated Cookie header value in O(N)."""
+_COOKIE_DIAG_KEYS = frozenset(
+    {
+        "status",
+        "reason",
+        "result",
+        "state",
+        "error",
+        "err",
+        "code",
+        "error_code",
+        "status_code",
+        "msg",
+        "message",
+        "detail",
+    }
+)
+_SET_COOKIE_EXT_FLAG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+
+
+def _scan_cookie_diag_kv_end(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> int | None:
+  """Returns end offset when ``pos`` begins a safe diagnostic ``key=val``."""
   n = len(text)
+  k = pos
+  while k < n:
+    m = _COOKIE_NAME_SCAN_RE.match(text, k)
+    if m is not None:
+      k = m.end()
+      if k >= n:
+        break
+    if text[k] != "\\":
+      break
+    bs = 0
+    while k + bs < n and text[k + bs] == "\\":
+      bs += 1
+    if k + bs < n and text[k + bs] in ("t", "r", "n") and bs % 2 == 1:
+      break
+    k += bs
+  if k <= pos:
+    return None
+  eq_p = _skip_cookie_hws(text, k, in_escaped_json=in_escaped_json)
+  if eq_p >= n or text[eq_p] != "=":
+    return None
+  pair_name = text[pos:k]
+  if is_sensitive_key(pair_name, is_container=False):
+    return None
+  norm_name = _normalize_key_name(pair_name)
+  if (
+      norm_name not in _SAFE_DIAGNOSTIC_SCALAR_KEYS
+      and norm_name not in _COOKIE_DIAG_KEYS
+  ):
+    return None
+  val_start = _skip_cookie_hws(text, eq_p + 1, in_escaped_json=in_escaped_json)
+  if val_start >= n:
+    return None
+  if text[val_start] in ('"', "'"):
+    q = text[val_start]
+    val_end = val_start + 1
+    while val_end < n and text[val_end] != q and text[val_end] not in "\r\n":
+      val_end += 1
+    if val_end >= n or text[val_end] != q:
+      return None
+    unq_tok = text[val_start + 1 : val_end]
+    val_end += 1
+  else:
+    val_end = val_start
+    while (
+        val_end < n
+        and not text[val_end].isspace()
+        and text[val_end] not in ",;)}]\"'\r\n"
+    ):
+      if text[val_end] == "\\":
+        bs = 0
+        while val_end + bs < n and text[val_end + bs] == "\\":
+          bs += 1
+        if (
+            val_end + bs < n
+            and text[val_end + bs] in ("t", "r", "n", '"', "'")
+            and bs % 2 == 1
+        ):
+          val_end += bs - 1
+          break
+        val_end += bs
+      else:
+        val_end += 1
+    unq_tok = text[val_start:val_end]
+  if not unq_tok:
+    return None
+  if _CRITICAL_ERROR_MARKERS_RE.fullmatch(unq_tok) is not None or (
+      norm_name in _COOKIE_DIAG_KEYS
+      and (
+          unq_tok.lower() in _SAFE_AUTH_STATUS_VALUES
+          or (
+              unq_tok.isascii()
+              and unq_tok.isdigit()
+              and len(unq_tok) == 3
+              and 100 <= int(unq_tok) <= 599
+          )
+          or _is_safe_cookie_diag_error_code(unq_tok)
+      )
+  ):
+    return val_end
+  return None
+
+
+_COOKIE_DIAG_NON_EQ_PREFIX_LABELS = _SAFE_ERROR_LINE_PREFIX_LABELS | frozenset(
+    {"failed"}
+)
+
+
+def _scan_cookie_diag_non_eq_end(
+    text: str, pair_name: str, end_pos: int
+) -> int | None:
+  """Returns end offset when ``pair_name`` at ``end_pos`` is a diagnostic."""
+  n = len(text)
+  if _CRITICAL_ERROR_MARKERS_RE.fullmatch(pair_name) is not None and not (
+      end_pos < n
+      and (
+          text[end_pos] == ":"
+          or _COOKIE_KV_CONN_RE.match(text, end_pos) is not None
+      )
+  ):
+    return end_pos
+  if pair_name.lower() in _COOKIE_DIAG_NON_EQ_PREFIX_LABELS:
+    conn = end_pos
+    while conn < n and text[conn] in (" ", "\t"):
+      conn += 1
+    if conn < n and text[conn] in (":", "-"):
+      after_conn = conn + 1
+      while after_conn < n and text[after_conn] in (" ", "\t"):
+        after_conn += 1
+      err_m = _CRITICAL_ERROR_MARKERS_RE.match(text, after_conn)
+      if err_m is not None and (
+          err_m.end() >= n
+          or not (
+              text[err_m.end()].isalnum() or text[err_m.end()] in ("_", "=")
+          )
+      ):
+        return err_m.end()
+  return None
+
+
+def _scan_cookie_bare_token(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> int:
+  """Scans a bare cookie token name and returns its end offset."""
+  n = len(text)
+  k = pos
+  while k < n:
+    m = _COOKIE_NAME_SCAN_RE.match(text, k)
+    if m is not None:
+      k = m.end()
+      if k >= n:
+        break
+    if text[k] != "\\":
+      break
+    probe_bs = _skip_cookie_benign_bs_runs(
+        text, k, in_escaped_json=in_escaped_json
+    )
+    if probe_bs > k and (
+        (probe_bs < n and text[probe_bs] in (",", ";"))
+        or _is_cookie_header_end(
+            text, probe_bs, in_escaped_json=in_escaped_json
+        )
+    ):
+      break
+    bs = 0
+    while k + bs < n and text[k + bs] == "\\":
+      bs += 1
+    if (
+        k + bs < n
+        and (
+            text[k + bs] in ("t", "r", "n")
+            or (in_escaped_json and text[k + bs] == '"')
+        )
+        and bs % 2 == 1
+    ):
+      k += bs - 1
+      break
+    k += bs
+  return k
+
+
+def _odd_escaped_dq_lead_bs(text: str, pos: int) -> int:
+  """Returns odd leading backslash count before an escaped quote, else 0."""
+  n = len(text)
+  bs = 0
+  while pos + bs < n and text[pos + bs] == "\\":
+    bs += 1
+  if bs > 0 and bs % 2 == 1 and pos + bs < n and text[pos + bs] == '"':
+    return bs
+  return 0
+
+
+def _starts_cookie_diag_non_eq_at(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``pos`` begins a bare or label-prefixed error marker."""
+  n = len(text)
+  k = _scan_cookie_bare_token(text, pos, in_escaped_json=in_escaped_json)
+  if k <= pos or (k < n and text[k] == "="):
+    return False
+  return _scan_cookie_diag_non_eq_end(text, text[pos:k], k) is not None
+
+
+def _is_cookie_apostrophe(
+    text: str,
+    pos: int,
+    start: int,
+    limit: int,
+    *,
+    closing: bool = False,
+) -> bool:
+  """Returns True when ``'`` at ``pos`` is an English apostrophe."""
+  if pos <= start or pos + 1 >= limit:
+    return False
+  prev1 = text[pos - 1]
+  nxt1 = text[pos + 1]
+  if (
+      not closing
+      and nxt1 in (" ", "\t")
+      and prev1 in ("s", "S")
+      and pos >= start + 2
+      and text[pos - 2].isalpha()
+  ):
+    return True
+  if not nxt1.isalpha() or not prev1.isalpha():
+    return False
+  if pos >= start + 2 and text[pos - 2].isalpha():
+    return text[pos - 2 : pos].lower() not in ("br", "rb", "fr", "rf") or (
+        pos >= start + 3 and text[pos - 3].isalpha()
+    )
+  if prev1 in ("I", "i"):
+    return (
+        pos + 3 <= limit
+        and text[pos + 1 : pos + 3].lower() in ("ve", "ll")
+        and (pos + 3 >= limit or not text[pos + 3].isalpha())
+    ) or (
+        nxt1.lower() in ("m", "d")
+        and (pos + 2 >= limit or not text[pos + 2].isalpha())
+    )
+  if prev1 in ("o", "O"):
+    return (
+        pos + 6 <= limit
+        and text[pos + 1 : pos + 6].lower() == "clock"
+        and (pos + 6 >= limit or not text[pos + 6].isalpha())
+    )
+  return False
+
+
+def _can_open_cookie_quote_at(text: str, cur: int, start: int) -> bool:
+  """Returns True when a bare quote at ``cur`` is not mid-word."""
+  if cur <= start:
+    return True
+  prev = text[cur - 1]
+  if prev in (" ", "\t", "{", "[", "(", ",", ":", "=", ";"):
+    return True
+  prefix_seps = (" ", "\t", "{", "[", "(", ",", ":")
+  if prev.lower() in ("b", "r", "u", "f"):
+    if cur - 1 == start or text[cur - 2] in prefix_seps:
+      return True
+  if cur - 2 >= start and text[cur - 2 : cur].lower() in (
+      "rb",
+      "br",
+      "fr",
+      "rf",
+  ):
+    if cur - 2 == start or text[cur - 3] in prefix_seps:
+      return True
+  return False
+
+
+def _scan_cookie_line_quote_limits(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    esc_quote_mode: bool = False,
+) -> tuple[int, int, int, int]:
+  """Scans a cookie line for effective end and rightmost closing quote indices."""
+  last_edq = -1
+  last_close_dq = -1
+  last_close_sq = -1
+  cur = start
+  while cur < end:
+    ch = text[cur]
+    if ch in ("\n", "\r"):
+      break
+    if ch == "\\":
+      bs = 1
+      while cur + bs < end and text[cur + bs] == "\\":
+        bs += 1
+      if bs % 2 == 1 and cur + bs < end and text[cur + bs] in ("n", "r"):
+        break
+      if bs == 1 and cur + 1 < end and text[cur + 1] == '"':
+        last_edq = cur + 1
+        cur += 2
+        continue
+      if bs % 2 == 1 and cur + bs < end and text[cur + bs] in ("'", '"'):
+        cur += bs + 1
+        continue
+      cur += bs
+      continue
+    if ch == '"':
+      if esc_quote_mode:
+        break
+      last_close_dq = cur
+    elif ch == "'" and not _is_cookie_apostrophe(
+        text, cur, start, end, closing=True
+    ):
+      last_close_sq = cur
+    cur += 1
+  return cur, last_edq, last_close_dq, last_close_sq
+
+
+def _step_cookie_line_quote(
+    text: str,
+    cur: int,
+    start: int,
+    limit: int,
+    quote_char: str | None,
+    *,
+    esc_quote_mode: bool,
+    last_edq: int,
+    last_close_dq: int,
+    last_close_sq: int,
+    skip_escaped_parens: bool = False,
+) -> tuple[int, str | None, bool, bool]:
+  """Advances one quote or escape step on a single cookie line.
+
+  Returns ``(next_cur, next_quote_char, consumed, stop)``.
+  """
+  ch = text[cur]
+  if quote_char is None:
+    if ch in ("\n", "\r"):
+      return cur, None, True, True
+    if ch == "\\":
+      bs = 1
+      while cur + bs < limit and text[cur + bs] == "\\":
+        bs += 1
+      if bs % 2 == 1 and cur + bs < limit and text[cur + bs] in ("n", "r"):
+        return cur, None, True, True
+      if (
+          bs == 1
+          and cur + 1 < limit
+          and text[cur + 1] == '"'
+          and (esc_quote_mode or _can_open_cookie_quote_at(text, cur, start))
+      ):
+        next_q = '\\"' if cur + 1 < last_edq else None
+        return cur + 2, next_q, True, False
+      if bs % 2 == 1 and cur + bs < limit:
+        nxt = text[cur + bs]
+        if nxt in ("'", '"') or (skip_escaped_parens and nxt in ("(", ")")):
+          return cur + bs + 1, None, True, False
+      return cur + bs, None, True, False
+    if esc_quote_mode and ch == '"':
+      return cur, None, True, True
+    if ch == '"':
+      next_q = (
+          '"'
+          if cur < last_close_dq and _can_open_cookie_quote_at(text, cur, start)
+          else None
+      )
+      return cur + 1, next_q, True, False
+    if ch == "'":
+      next_q = (
+          "'"
+          if cur < last_close_sq
+          and _can_open_cookie_quote_at(text, cur, start)
+          and not _is_cookie_apostrophe(text, cur, start, limit, closing=False)
+          else None
+      )
+      return cur + 1, next_q, True, False
+    return cur, None, False, False
+
+  if ch in ("\n", "\r") or (esc_quote_mode and ch == '"'):
+    return cur, quote_char, True, True
+  if ch == "\\":
+    bs = 1
+    while cur + bs < limit and text[cur + bs] == "\\":
+      bs += 1
+    if bs % 2 == 1 and cur + bs < limit and text[cur + bs] in ("n", "r"):
+      return cur, quote_char, True, True
+    if quote_char == '\\"':
+      if bs == 1 and cur + 1 < limit and text[cur + 1] == '"':
+        return cur + 2, None, True, False
+      if bs % 2 == 1 and cur + bs < limit and text[cur + bs] == '"':
+        return cur + bs + 1, quote_char, True, False
+      return cur + bs, quote_char, True, False
+    if bs % 2 == 1 and cur + bs < limit:
+      return cur + bs + 1, quote_char, True, False
+    return cur + bs, quote_char, True, False
+  if quote_char == '"' and ch == '"':
+    return cur + 1, None, True, False
+  if (
+      quote_char == "'"
+      and ch == "'"
+      and not _is_cookie_apostrophe(text, cur, start, limit, closing=True)
+  ):
+    return cur + 1, None, True, False
+  return cur + 1, quote_char, True, False
+
+
+def _build_cookie_line_container_map(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    esc_quote_mode: bool = False,
+    max_len: int = 65536,
+    max_depth: int = 8,
+) -> dict[int, int]:
+  """Precomputes balanced container end offsets on a single line in O(N)."""
+  pairs = {"{": "}", "[": "]", "(": ")"}
+  closers = {"}", "]", ")"}
+  eff_end, last_edq, last_close_dq, last_close_sq = (
+      _scan_cookie_line_quote_limits(
+          text, start, end, esc_quote_mode=esc_quote_mode
+      )
+  )
+  stack: list[tuple[int, str, int]] = []
+  counts = {"}": 0, "]": 0, ")": 0}
+  quote_char: str | None = None
+  close_map: dict[int, int] = {}
+  cur = start
+  while cur < eff_end:
+    next_cur, next_quote, consumed, stop = _step_cookie_line_quote(
+        text,
+        cur,
+        start,
+        eff_end,
+        quote_char,
+        esc_quote_mode=esc_quote_mode,
+        last_edq=last_edq,
+        last_close_dq=last_close_dq,
+        last_close_sq=last_close_sq,
+    )
+    if stop:
+      break
+    if consumed:
+      cur = next_cur
+      quote_char = next_quote
+      continue
+    ch = text[cur]
+    if ch in pairs:
+      exp = pairs[ch]
+      stack.append((cur, exp, 1))
+      counts[exp] += 1
+    elif ch in closers and counts[ch] > 0:
+      dropped_depth = 0
+      while stack:
+        open_pos, exp_close, sub_depth = stack.pop()
+        counts[exp_close] -= 1
+        if exp_close == ch:
+          eff_depth = (
+              max(sub_depth, dropped_depth + 1)
+              if dropped_depth > 0
+              else sub_depth
+          )
+          if eff_depth <= max_depth and cur + 1 - open_pos <= max_len:
+            close_map[open_pos] = cur + 1
+          if stack:
+            p_open, p_exp, p_depth = stack[-1]
+            if eff_depth + 1 > p_depth:
+              stack[-1] = (p_open, p_exp, eff_depth + 1)
+          break
+        if sub_depth > dropped_depth:
+          dropped_depth = sub_depth
+    cur += 1
+  return close_map
+
+
+def _build_cookie_paren_balance(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    esc_quote_mode: bool = False,
+) -> tuple[list[int], list[int]]:
+  """Computes prefix paren balance and suffix minima over a cookie line."""
+  eff_end, last_edq, last_close_dq, last_close_sq = (
+      _scan_cookie_line_quote_limits(
+          text, start, end, esc_quote_mode=esc_quote_mode
+      )
+  )
+  span = max(0, eff_end - start)
+  prefix = [0] * (span + 1)
+  bal = 0
+  quote_char: str | None = None
+  cur = start
+  while cur < eff_end:
+    next_cur, next_quote, consumed, stop = _step_cookie_line_quote(
+        text,
+        cur,
+        start,
+        eff_end,
+        quote_char,
+        esc_quote_mode=esc_quote_mode,
+        last_edq=last_edq,
+        last_close_dq=last_close_dq,
+        last_close_sq=last_close_sq,
+        skip_escaped_parens=True,
+    )
+    if stop:
+      for fill_pos in range(cur + 1, eff_end + 1):
+        prefix[fill_pos - start] = bal
+      break
+    if consumed:
+      for fill_pos in range(cur + 1, next_cur + 1):
+        prefix[fill_pos - start] = bal
+      cur = next_cur
+      quote_char = next_quote
+      continue
+    ch = text[cur]
+    if ch == "(":
+      bal += 1
+    elif ch == ")":
+      bal -= 1
+    prefix[cur - start + 1] = bal
+    cur += 1
+  suffix_min = [0] * (span + 1)
+  suffix_min[span] = prefix[span]
+  for idx in range(span - 1, -1, -1):
+    val = prefix[idx]
+    nxt_min = suffix_min[idx + 1]
+    suffix_min[idx] = val if val < nxt_min else nxt_min
+  return prefix, suffix_min
+
+
+def _is_local_edq_cookie_container(raw_cont: str) -> bool:
+  """Returns True when a container uses balanced escaped double quotes only."""
+  if '\\"' not in raw_cont:
+    return False
+  n = len(raw_cont)
+  i = 0
+  saw_edq = False
+  in_edq = False
+  in_sq = False
+  while i < n:
+    ch = raw_cont[i]
+    if ch == "\\":
+      bs = 0
+      while i + bs < n and raw_cont[i + bs] == "\\":
+        bs += 1
+      nxt = raw_cont[i + bs] if i + bs < n else ""
+      if nxt == '"':
+        if not in_sq:
+          if bs % 2 == 0:
+            return False
+          if bs == 1:
+            if in_edq:
+              in_edq = False
+              saw_edq = True
+            elif _can_open_cookie_quote_at(raw_cont, i, 0):
+              in_edq = True
+        i += bs + 1
+        continue
+      if nxt == "'" and bs % 2 == 1:
+        i += bs + 1
+        continue
+      i += bs
+      continue
+    if in_sq:
+      if ch == "'" and not _is_cookie_apostrophe(
+          raw_cont, i, 0, n, closing=True
+      ):
+        in_sq = False
+    elif in_edq:
+      if ch == '"':
+        return False
+    else:
+      if ch == '"':
+        return False
+      if ch == "'" and not _is_cookie_apostrophe(
+          raw_cont, i, 0, n, closing=False
+      ):
+        in_sq = True
+    i += 1
+  return saw_edq and not in_edq
+
+
+CookieEdqMemo = dict[tuple[bool, int], list[tuple[int, int, int]]]
+
+
+def _compute_cookie_line_last_edq(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    edq_memo: CookieEdqMemo | None = None,
+) -> int:
+  """Returns the last escaped double-quote offset on the current line."""
+  n = len(text)
+  if pos >= n:
+    return -1
+  anchor = pos
+  while anchor > 0 and text[anchor - 1] == "\\":
+    anchor -= 1
+  nl = text.find("\n", pos)
+  cr = text.find("\r", pos)
+  line_end = n
+  if nl != -1 and nl < line_end:
+    line_end = nl
+  if cr != -1 and cr < line_end:
+    line_end = cr
+  if edq_memo is not None:
+    key = (in_escaped_json, line_end)
+    spans = edq_memo.get(key)
+    next_span_idx = -1
+    if spans:
+      last_s0, last_eff, last_cached_edq = spans[-1]
+      if last_s0 <= anchor <= last_eff:
+        if last_cached_edq == -1 or anchor > last_cached_edq:
+          return -1
+        return last_cached_edq if last_cached_edq > pos else -1
+      if anchor < last_s0:
+        idx = bisect.bisect_right(spans, (anchor, n + 1, n + 1))
+        if idx > 0:
+          _, eff_end, cached_edq = spans[idx - 1]
+          if anchor <= eff_end:
+            if cached_edq == -1 or anchor > cached_edq:
+              return -1
+            return cached_edq if cached_edq > pos else -1
+        if idx < len(spans):
+          next_span_idx = idx
+    scan_limit = (
+        spans[next_span_idx][0]
+        if spans is not None and next_span_idx >= 0
+        else line_end
+    )
+    if in_escaped_json:
+      if (dq := text.find('"', anchor, scan_limit)) != -1:
+        if dq > anchor and text.find("\\", anchor, dq) == -1:
+          if spans is None:
+            edq_memo[key] = [(anchor, dq, -1)]
+          elif next_span_idx >= 0:
+            spans.insert(next_span_idx, (anchor, dq, -1))
+          else:
+            spans.append((anchor, dq, -1))
+          return -1
+      elif text.find("\\", anchor, scan_limit) == -1:
+        if spans is not None and next_span_idx >= 0:
+          ns0, ne0, nedq = spans[next_span_idx]
+          if not (ns0 < line_end and text[ns0] == '"'):
+            spans[next_span_idx] = (anchor, ne0, nedq)
+            return nedq if nedq > pos else -1
+          spans.insert(next_span_idx, (anchor, ns0, -1))
+          return -1
+        if spans is None:
+          edq_memo[key] = [(anchor, line_end, -1)]
+        else:
+          spans.append((anchor, line_end, -1))
+        return -1
+    elif (
+        text.find('\\"', anchor, scan_limit) == -1
+        and text.find("\\", anchor, scan_limit) == -1
+    ):
+      if spans is not None and next_span_idx >= 0:
+        ns0, ne0, nedq = spans[next_span_idx]
+        spans[next_span_idx] = (anchor, ne0, nedq)
+        return nedq if nedq > pos else -1
+      if spans is None:
+        edq_memo[key] = [(anchor, line_end, -1)]
+      else:
+        spans.append((anchor, line_end, -1))
+      return -1
+    eff_end, last_edq, _, _ = _scan_cookie_line_quote_limits(
+        text, anchor, scan_limit, esc_quote_mode=in_escaped_json
+    )
+    if spans is not None and next_span_idx >= 0:
+      ns0, ne0, nedq = spans[next_span_idx]
+      if (
+          eff_end == scan_limit
+          and eff_end == ns0
+          and not (
+              in_escaped_json and eff_end < line_end and text[eff_end] == '"'
+          )
+      ):
+        comb_edq = nedq if nedq >= 0 else last_edq
+        spans[next_span_idx] = (anchor, ne0, comb_edq)
+        return comb_edq if comb_edq > pos else -1
+      spans.insert(next_span_idx, (anchor, eff_end, last_edq))
+    elif spans is None:
+      edq_memo[key] = [(anchor, eff_end, last_edq)]
+    else:
+      spans.append((anchor, eff_end, last_edq))
+    return last_edq if last_edq > pos else -1
+  if text.find('\\"', anchor, line_end) == -1:
+    return -1
+  last_edq = _scan_cookie_line_quote_limits(
+      text, anchor, line_end, esc_quote_mode=in_escaped_json
+  )[1]
+  return last_edq if last_edq > pos else -1
+
+
+def _find_cookie_diag_container_end(
+    text: str,
+    start: int,
+    *,
+    max_len: int = 1024,
+    max_depth: int = 8,
+    esc_quote_mode: bool = False,
+    failed_budget: list[int] | None = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+) -> tuple[int | None, int, bool]:
+  """Finds balanced ``{}``/``[]``/``()`` end in Cookie text."""
+  pairs = {"{": "}", "[": "]", "(": ")"}
+  if start >= len(text) or text[start] not in pairs:
+    return (None, start, esc_quote_mode)
+  if failed_budget is not None:
+    if failed_budget[0] <= 0:
+      return (None, start, esc_quote_mode)
+    max_len = min(max_len, failed_budget[0] + 1)
+
+  def _fail(stop_p: int, eq_mode: bool) -> tuple[None, int, bool]:
+    if failed_budget is not None:
+      failed_budget[0] = max(0, failed_budget[0] - max(1, stop_p - start))
+    return (None, stop_p, eq_mode)
+
+  limit = min(len(text), start + max_len)
+  stack: list[str] = [pairs[text[start]]]
+  pos = start + 1
+  quote_char: str | None = None
+  used_local_edq = False
+  saw_bare_dq = False
+  local_last_edq: int | None = line_last_edq
+  while pos < limit:
+    ch = text[pos]
+    if ch in ("\r", "\n"):
+      return _fail(pos, esc_quote_mode)
+    if quote_char is None:
+      if ch == "\\":
+        bs = 0
+        while pos + bs < limit and text[pos + bs] == "\\":
+          bs += 1
+        if pos + bs < limit and text[pos + bs] in ("n", "r") and bs % 2 == 1:
+          return _fail(pos + bs - 1, esc_quote_mode)
+        if pos + bs < limit and text[pos + bs] == '"':
+          if esc_quote_mode and bs == 1:
+            quote_char = '\\"'
+            pos += 2
+            continue
+          if (
+              not esc_quote_mode
+              and bs == 1
+              and _can_open_cookie_quote_at(text, pos, start)
+          ):
+            if local_last_edq is None:
+              if edq_memo is not None:
+                local_last_edq = _compute_cookie_line_last_edq(
+                    text,
+                    pos,
+                    in_escaped_json=esc_quote_mode,
+                    edq_memo=edq_memo,
+                )
+              else:
+                scan_p = pos
+                last_p = -1
+                while scan_p < limit:
+                  sch = text[scan_p]
+                  if sch in ("\r", "\n"):
+                    break
+                  if sch == "\\":
+                    sbs = 1
+                    while scan_p + sbs < limit and text[scan_p + sbs] == "\\":
+                      sbs += 1
+                    if (
+                        sbs % 2 == 1
+                        and scan_p + sbs < limit
+                        and text[scan_p + sbs] in ("n", "r")
+                    ):
+                      break
+                    if (
+                        sbs == 1
+                        and scan_p + 1 < limit
+                        and text[scan_p + 1] == '"'
+                    ):
+                      last_p = scan_p + 1
+                      scan_p += 2
+                      continue
+                    if (
+                        sbs % 2 == 1
+                        and scan_p + sbs < limit
+                        and text[scan_p + sbs] in ("'", '"')
+                    ):
+                      scan_p += sbs + 1
+                      continue
+                    scan_p += sbs
+                    continue
+                  scan_p += 1
+                local_last_edq = last_p
+            if pos + 1 < local_last_edq:
+              quote_char = '\\"'
+              used_local_edq = True
+              pos += 2
+              continue
+          if bs % 2 == 1:
+            if esc_quote_mode:
+              return _fail(pos, esc_quote_mode)
+            pos += bs + 1
+            continue
+        if bs % 2 == 1 and pos + bs < limit and text[pos + bs] == "'":
+          pos += bs + 1
+          continue
+        pos += bs
+        continue
+      if ch == '"':
+        if esc_quote_mode:
+          return _fail(pos, True)
+        saw_bare_dq = True
+        quote_char = '"'
+        pos += 1
+        continue
+      if ch == "'":
+        if not _is_cookie_apostrophe(text, pos, start, limit, closing=False):
+          quote_char = "'"
+        pos += 1
+        continue
+      if ch in pairs:
+        stack.append(pairs[ch])
+        if len(stack) > max_depth:
+          return _fail(pos + 1, esc_quote_mode)
+      elif ch in ("}", "]", ")"):
+        if not stack or stack[-1] != ch:
+          return _fail(pos + 1, esc_quote_mode)
+        stack.pop()
+        if not stack:
+          return (
+              pos + 1,
+              pos + 1,
+              esc_quote_mode or (used_local_edq and not saw_bare_dq),
+          )
+      pos += 1
+    elif quote_char == '\\"':
+      if ch == '"':
+        if esc_quote_mode:
+          return _fail(pos, True)
+        saw_bare_dq = True
+        pos += 1
+        continue
+      if ch == "\\":
+        bs = 0
+        while pos + bs < limit and text[pos + bs] == "\\":
+          bs += 1
+        if pos + bs < limit and text[pos + bs] in ("n", "r") and bs % 2 == 1:
+          return _fail(pos + bs - 1, esc_quote_mode)
+        if pos + bs < limit and text[pos + bs] == '"':
+          if bs == 1:
+            quote_char = None
+            pos += 2
+            continue
+          if esc_quote_mode:
+            return _fail(pos, True)
+          pos += bs + 1
+          continue
+        pos += bs
+        continue
+      pos += 1
+    elif esc_quote_mode and quote_char == "'":
+      if ch == '"':
+        return _fail(pos, True)
+      if ch == "\\":
+        bs = 0
+        while pos + bs < limit and text[pos + bs] == "\\":
+          bs += 1
+        if pos + bs < limit and text[pos + bs] in ("n", "r") and bs % 2 == 1:
+          return _fail(pos + bs - 1, True)
+        if pos + bs < limit and text[pos + bs] == '"':
+          if bs == 1:
+            pos += 2
+            continue
+          return _fail(pos, True)
+        if pos + bs < limit and text[pos + bs] == "'":
+          if bs % 2 == 1:
+            return _fail(pos, True)
+          if (bs // 2) % 2 == 0:
+            quote_char = None
+          pos += bs + 1
+          continue
+        pos += bs
+        continue
+      if ch == "'" and not _is_cookie_apostrophe(
+          text, pos, start, limit, closing=True
+      ):
+        quote_char = None
+      pos += 1
+    else:
+      if ch == "\\":
+        bs = 0
+        while pos + bs < limit and text[pos + bs] == "\\":
+          bs += 1
+        if pos + bs < limit and text[pos + bs] in ("n", "r") and bs % 2 == 1:
+          return _fail(pos + bs - 1, esc_quote_mode)
+        if pos + bs < limit and text[pos + bs] == quote_char:
+          if bs % 2 == 0:
+            quote_char = None
+          pos += bs + 1
+          continue
+        pos += bs
+        continue
+      if ch == quote_char and (
+          quote_char != "'"
+          or not _is_cookie_apostrophe(text, pos, start, limit, closing=True)
+      ):
+        quote_char = None
+      pos += 1
+  return _fail(pos, esc_quote_mode)
+
+
+def _scan_unclosed_cookie_container_end(
+    text: str, pos: int, *, esc_quote_mode: bool
+) -> int:
+  """Scans an unclosed container in a Cookie header up to a safe stop."""
+  n = len(text)
+  limit = min(n, pos + _MAX_KV_CONTAINER_SPAN)
+  cur = pos
+  while cur < limit:
+    ch = text[cur]
+    if ch in ("\r", "\n"):
+      return cur
+    if cur == pos and cur > 0 and text[cur - 1] == "\\":
+      if _count_backslashes_ending_at(text, cur - 1) % 2 == 1:
+        if ch in ("n", "r"):
+          return cur - 1
+        if ch == '"':
+          cur += 1
+          continue
+    if ch == "\\":
+      bs = 0
+      while cur + bs < limit and text[cur + bs] == "\\":
+        bs += 1
+      if cur + bs < limit and text[cur + bs] in ("n", "r") and bs % 2 == 1:
+        return cur + bs - 1
+      if cur + bs < limit and text[cur + bs] == '"' and bs % 2 == 1:
+        cur += bs + 1
+        continue
+      cur += bs
+      continue
+    if ch == '"':
+      if (
+          esc_quote_mode
+          or cur + 1 == n
+          or text[cur + 1] in ("}", "]")
+          or _quote_opens_kv_at(
+              text, cur, escaped_dq=False, allow_semicolon_key=True
+          )
+      ):
+        return cur
+    cur += 1
+  return cur
+
+
+_COOKIE_DIAG_SAFE_KEYS = frozenset(
+    {
+        "error",
+        "err",
+        "status",
+        "code",
+        "error_code",
+        "status_code",
+        "result",
+        "reason",
+        "message",
+        "msg",
+        "detail",
+        "details",
+        "note",
+        "type",
+        "level",
+        "severity",
+    }
+)
+_COOKIE_DIAG_SAFE_KEYS_SCAN_RE = re.compile(
+    "|".join(
+        re.escape(k)
+        for k in sorted(_COOKIE_DIAG_SAFE_KEYS, key=len, reverse=True)
+    ),
+    re.IGNORECASE,
+)
+
+
+_COOKIE_DIAG_LABEL_PREFIX_RE = re.compile(
+    r"^(?:error|err|warn(?:ing)?|status|reason|failed)\s*[:\-]\s*",
+    re.IGNORECASE,
+)
+
+
+def _scrub_cookie_text_once(
+    inner: str,
+    *,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    esc_quote_mode: bool = False,
+    cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    cache_key: tuple[int, int, bool] | None = None,
+) -> tuple[str, str, str | None] | None:
+  """Scrubs a cookie container interior once at bounded depth, with caching."""
+  if (
+      _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+      or _depth >= _MAX_EMBEDDED_JSON_DEPTH
+  ):
+    return None
+  if cache is not None and cache_key is not None and cache_key in cache:
+    return cache[cache_key]
+  if esc_quote_mode:
+    try:
+      dec_inner = json.loads('"' + inner + '"')
+    except ValueError:
+      dec_inner = None
+    if isinstance(dec_inner, str):
+      scrubbed_dec = _scrub_text_at_depth(
+          dec_inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      out_inner: str | None = (
+          inner
+          if scrubbed_dec == dec_inner
+          else json.dumps(scrubbed_dec, ensure_ascii=inner.isascii())[1:-1]
+      )
+      res: tuple[str, str, str | None] = (dec_inner, scrubbed_dec, out_inner)
+    else:
+      cand_inner = _scrub_text_at_depth(
+          inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      out_inner = (
+          cand_inner
+          if (
+              cand_inner == inner
+              or re.search(r'(?<!\\)(?:\\\\)*"', cand_inner) is None
+          )
+          else None
+      )
+      res = (inner, cand_inner, out_inner)
+  else:
+    scrubbed_dec = _scrub_text_at_depth(
+        inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+    )
+    res = (inner, scrubbed_dec, scrubbed_dec)
+  if cache is not None and cache_key is not None:
+    cache[cache_key] = res
+  return res
+
+
+def _is_safe_cookie_diag_str(
+    val: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True only for strict diagnostic error codes or status tokens."""
+  if (
+      len(val) > 128
+      or any(ch in val for ch in ("\n", "\r", "=", ";"))
+      or _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  s = val.strip()
+  if not s:
+    return False
+  core = _COOKIE_DIAG_LABEL_PREFIX_RE.sub("", s, count=1).strip()
+  if not (
+      _CRITICAL_ERROR_MARKERS_RE.fullmatch(core) is not None
+      or core.lower() in _SAFE_AUTH_STATUS_VALUES
+      or core.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      or _is_safe_cookie_diag_error_code(core)
+  ):
+    return False
+  return (
+      _scrub_text_at_depth(
+          val, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      == val
+  )
+
+
+def _is_clean_cookie_prose_str(
+    val: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True when ``val`` is short, clean multi-word prose."""
+  if (
+      not val
+      or len(val) > 128
+      or any(ch in val for ch in ("\n", "\r", "=", ";"))
+      or _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  s = val.strip()
+  if not any(c.isspace() for c in s):
+    return False
+  for w in s.split():
+    if len(w) >= 24:
+      return False
+    if len(w) >= 16 and (
+        (any(c.isupper() for c in w) and any(c.islower() for c in w))
+        or (
+            any(c.isdigit() for c in w)
+            and (any(c.isupper() for c in w) or any(c.islower() for c in w))
+        )
+        or any(c in "+/=" for c in w)
+    ):
+      return False
+  if _has_suspicious_cookie_diag_content(s):
+    return False
+  return (
+      _scrub_text_at_depth(
+          val, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      == val
+  )
+
+
+def _decode_cookie_container_for_check(
+    raw_cont: str, *, esc_quote_mode: bool = False
+) -> str:
+  """Unescapes escaped JSON quotes in a container slice for inspection."""
+  if esc_quote_mode and '\\"' in raw_cont:
+    try:
+      dec = json.loads('"' + raw_cont + '"')
+    except ValueError:
+      return re.sub(r'\\(["\\\'/])', r"\1", raw_cont)
+    if isinstance(dec, str):
+      return dec
+  return raw_cont
+
+
+def _is_safe_cookie_diag_rhs(
+    rhs: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True when a diagnostic key's value is safe and non-secret."""
+  return (
+      bool(rhs)
+      and (
+          _is_safe_cookie_diag_str(
+              rhs, _depth=_depth, _cookie_depth=_cookie_depth
+          )
+          or _is_lower_cookie_diag_str(
+              rhs, _depth=_depth, _cookie_depth=_cookie_depth
+          )
+          or _is_clean_cookie_prose_str(
+              rhs, _depth=_depth, _cookie_depth=_cookie_depth
+          )
+          or (rhs.isdigit() and len(rhs) <= 6)
+      )
+      and not _has_suspicious_cookie_diag_content(rhs)
+  )
+
+
+def _is_safe_cookie_diag_quoted_val(
+    val_str: str,
+    had_esc: bool,
+    *,
+    allow_delim_literal: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> bool:
+  """Returns True when a quoted diagnostic value is safe and non-secret."""
+  if had_esc or '"' in val_str or "\\" in val_str:
+    return False
+  if allow_delim_literal and val_str in ("}", ")"):
+    return True
+  val_len = len(val_str)
+  for idx, ch in enumerate(val_str):
+    if ch != "'":
+      continue
+    if not _is_cookie_apostrophe(val_str, idx, 0, val_len, closing=False):
+      return False
+    if idx + 1 < val_len and val_str[idx + 1].isalpha():
+      suffix_m = re.match(
+          r"(?:s|t|m|d|re|ve|ll|clock)(?![A-Za-z0-9_])",
+          val_str[idx + 1 :].lower(),
+      )
+      if suffix_m is None:
+        return False
+      raw_suffix = val_str[idx + 1 : idx + 1 + suffix_m.end()]
+      if raw_suffix != raw_suffix.lower():
+        w_start = idx - 1
+        while w_start > 0 and val_str[w_start - 1].isalpha():
+          w_start -= 1
+        prev_word = val_str[w_start:idx]
+        if not (prev_word.isupper() and raw_suffix.isupper()):
+          return False
+    elif idx > 0 and val_str[idx - 1].lower() == "s":
+      if idx + 1 < val_len and val_str[idx + 1] not in (" ", "\t"):
+        return False
+    else:
+      return False
+  return _is_safe_cookie_diag_rhs(
+      val_str, _depth=_depth, _cookie_depth=_cookie_depth
+  )
+
+
+_COOKIE_RHS_DELIM_RE = re.compile(r"[,;}\])]")
+_COOKIE_QUOTED_KEY_BEFORE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])['\"]?([A-Za-z_][A-Za-z0-9_.-]*)['\"]?\s*[:=]$"
+)
+_COOKIE_DIAG_URL_RE = re.compile(
+    r"(?:https?://|mailto:)[^\s,;)}\]\"']+", re.IGNORECASE
+)
+_COOKIE_LONG_DIGITS_RE = re.compile(r"\b\d{5,}\b")
+_COOKIE_REDACTED_KV_TRAILING_RE = re.compile(
+    r"""(?<![A-Za-z0-9_.-])['"]?([A-Za-z_][A-Za-z0-9_.-]*)['"]?\s*[:=]\s*(?:(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])(?:\s*\[REDACTED\])*)\s*(?!\[REDACTED\])([^\s,;}\])])"""
+)
+_COOKIE_REDACTED_SENSITIVE_KV_RE = re.compile(
+    r"""(?<![A-Za-z0-9_.-])['"]?([A-Za-z_][A-Za-z0-9_.-]*)['"]?\s*[:=]\s*(?:(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])(?:\s*\[REDACTED\])*)"""
+)
+_COOKIE_DIAG_CODE_WORD_RE = re.compile(
+    r"(?:http|https|err|error|code|status|tls|ssl|utf|sha|md|base|ipv)"
+    r"[_-]?\d{1,3}|v[1-9]|p[0-4]",
+    re.IGNORECASE,
+)
+_COOKIE_DIAG_ERROR_CODE_WORD_RE = re.compile(
+    r"(?:http|https|grpc|rpc|err|error|code|status|tls|ssl)" r"[_-]?\d{1,3}",
+    re.IGNORECASE,
+)
+_COOKIE_DIAG_EXACT_SAFE_CODES = frozenset(
+    {
+        "err_name_not_resolved",
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "enotfound",
+        "epipe",
+        "eagain",
+        "ewouldblock",
+        "eacces",
+        "eperm",
+        "enoent",
+        "ebadf",
+        "enomem",
+        "efault",
+        "ebusy",
+        "eexist",
+        "enodev",
+        "einval",
+        "emfile",
+        "enfile",
+        "enospc",
+        "erofs",
+        "edom",
+        "erange",
+        "ehostunreach",
+        "ehostdown",
+        "enetunreach",
+        "enetdown",
+        "enetreset",
+        "eaddrinuse",
+        "eaddrnotavail",
+        "econnaborted",
+        "enotconn",
+        "eshutdown",
+        "eproto",
+        "eprotonosupport",
+        "emsgsize",
+        "edestaddrreq",
+        "eintr",
+        "eio",
+        "eisdir",
+        "enotdir",
+        "eloop",
+        "enametoolong",
+        "eoverflow",
+        "esrch",
+        "echild",
+        "edeadlk",
+        "enosys",
+        "enotempty",
+        "eopnotsupp",
+        "enotsup",
+        "espipe",
+        "estale",
+        "etxtbsy",
+        "exdev",
+        "ecanceled",
+        "eai_again",
+        "eai_noname",
+        "eai_fail",
+        "eai_nodata",
+        "eai_memory",
+        "eai_service",
+        "eai_socktype",
+        "nxdomain",
+        "servfail",
+        "noerror",
+        "formerr",
+        "notimp",
+        "yxdomain",
+        "dns_probe_finished_nxdomain",
+        "dns_probe_finished_no_internet",
+        "dns_probe_possible",
+    }
+)
+_COOKIE_DIAG_ERROR_CODE_PREFIXES = frozenset(
+    {
+        "err",
+        "error",
+        "http",
+        "https",
+        "grpc",
+        "tls",
+        "ssl",
+        "bad",
+        "resource",
+        "deadline",
+        "permission",
+        "invalid",
+        "service",
+        "connection",
+        "rate",
+        "too",
+        "out",
+        "not",
+        "already",
+        "failed",
+        "backend",
+        "gateway",
+        "upstream",
+        "downstream",
+    }
+)
+
+
+_COOKIE_DIAG_ERROR_CODE_EXTRA_PARTS = frozenset(
+    {
+        "too",
+        "many",
+        "redirect",
+        "redirects",
+        "aborted",
+        "unreachable",
+        "changed",
+        "blocked",
+        "disconnected",
+        "empty",
+        "incomplete",
+        "insufficient",
+        "address",
+        "internet",
+        "name",
+        "resolved",
+        "client",
+        "by",
+        "not",
+        "out",
+        "of",
+        "range",
+    }
+)
+
+
+_COOKIE_DIAG_SEP_RE = re.compile(r"[_-]+")
+_COOKIE_SAFE_DIAG_CODE_PREFIXES = frozenset(
+    {
+        "diag",
+        "error",
+        "errors",
+        "exit",
+        "fault",
+        "grpc",
+        "http",
+        "reason",
+        "resp",
+        "response",
+        "result",
+        "return",
+        "smtp",
+        "status",
+    }
+)
+
+
+def _is_safe_cookie_diag_compound_parts(
+    parts: list[str], *, allow_error_code_parts: bool = False
+) -> bool:
+  """Returns True when split compound tokens form a safe diagnostic code."""
+  if len(parts) < 2:
+    return False
+  if any(p in ("code", "codes") for p in parts):
+    if parts[-1] not in ("code", "codes"):
+      return False
+    return all(
+        (
+            (
+                p in _COOKIE_SAFE_DIAG_CODE_PREFIXES
+                or p in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+            )
+            and not is_sensitive_key(p)
+        )
+        or (
+            p.isascii() and p.isdigit() and len(p) == 3 and 100 <= int(p) <= 599
+        )
+        for p in parts[:-1]
+    ) and any(not p.isdigit() for p in parts[:-1])
+  return all(
+      (
+          (
+              p in _COOKIE_DIAG_SAFE_WORDS
+              or (
+                  allow_error_code_parts
+                  and p in _COOKIE_DIAG_ERROR_CODE_EXTRA_PARTS
+              )
+          )
+          and not is_sensitive_key(p)
+      )
+      or (p.isascii() and p.isdigit() and len(p) == 3 and 100 <= int(p) <= 599)
+      for p in parts
+  ) and any(not p.isdigit() for p in parts)
+
+
+def _is_safe_cookie_diag_error_code(core: str) -> bool:
+  """Returns True when ``core`` is a safe HTTP/RPC diagnostic error code."""
+  if not core or len(core) > 128:
+    return False
+  low = core.lower()
+  if low in _COOKIE_DIAG_EXACT_SAFE_CODES:
+    return True
+  if (
+      re.fullmatch(r"(?:tls|ssl|http)_\d{1,2}(?:_\d{1,2}){0,2}", low)
+      is not None
+  ):
+    return True
+  if _COOKIE_DIAG_ERROR_CODE_WORD_RE.fullmatch(core) is not None:
+    return not is_sensitive_key(core)
+  if (
+      ("_" in core or "-" in core)
+      and core[0] not in "_-"
+      and core[-1] not in "_-"
+  ):
+    parts = [p for p in _COOKIE_DIAG_SEP_RE.split(low) if p]
+    if (
+        _is_safe_cookie_diag_compound_parts(
+            parts,
+            allow_error_code_parts=(
+                parts[0] in _COOKIE_DIAG_ERROR_CODE_PREFIXES
+            ),
+        )
+        and (
+            any(p in _COOKIE_DIAG_LOWER_FAILURE_STATUSES for p in parts)
+            or parts[0] in _COOKIE_DIAG_ERROR_CODE_PREFIXES
+            or parts[-1] in ("code", "codes")
+        )
+        and not is_sensitive_key(core)
+    ):
+      return True
+  return False
+
+
+def _is_safe_redacted_cookie_key(key: str) -> bool:
+  """Returns True when a redacted sensitive key name is non-secret."""
+  if not is_sensitive_key(key) or len(key) > 64:
+    return False
+  digit_count = sum(c.isdigit() for c in key)
+  if digit_count >= 4:
+    return False
+  if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{8,}", key) is not None:
+    return False
+  if (
+      digit_count > 0
+      and any(c.isupper() for c in key)
+      and any(c.islower() for c in key)
+  ):
+    return False
+  return True
+
+
+def _has_unredacted_cookie_kv_or_repr(
+    candidate: str,
+    inner: str,
+    *,
+    scrubbed_inner: str | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> bool:
+  """Returns True for repr-like quotes or non-safe unredacted key/value items."""
+  if re.match(r"^[\[{(\s]*(?:[bBrRfFuU]{1,2})?['\"]", candidate) is not None:
+    return True
+  inner_len = len(inner)
+  quoted_spans: list[tuple[int, int, str, bool]] = []
+  unquoted_buf = list(inner)
+  i = 0
+  while i < inner_len:
+    qch = inner[i]
+    if qch not in ('"', "'"):
+      i += 1
+      continue
+    if qch == "'" and _is_cookie_apostrophe(
+        inner, i, 0, inner_len, closing=False
+    ):
+      i += 1
+      continue
+    q_start = i
+    j = i + 1
+    had_esc = False
+    val_chars: list[str] = []
+    closed = False
+    while j < inner_len:
+      c = inner[j]
+      if c in ("\n", "\r"):
+        return True
+      if c == "\\":
+        if j + 1 >= inner_len or inner[j + 1] in ("\n", "\r"):
+          return True
+        had_esc = True
+        val_chars.append(inner[j + 1])
+        j += 2
+        continue
+      if c == qch:
+        if qch == "'" and _is_cookie_apostrophe(
+            inner, j, 0, inner_len, closing=True
+        ):
+          val_chars.append(c)
+          j += 1
+          continue
+        q_end = j + 1
+        quoted_spans.append((q_start, q_end, "".join(val_chars), had_esc))
+        unquoted_buf[q_start:q_end] = [" "] * (q_end - q_start)
+        i = q_end
+        closed = True
+        break
+      val_chars.append(c)
+      j += 1
+    if not closed:
+      return True
+  start_to_span = {qs: (qe, v, he) for qs, qe, v, he in quoted_spans}
+  for q_start, q_end, val_str, had_esc in quoted_spans:
+    a_pos = q_end
+    while a_pos < inner_len and inner[a_pos].isspace():
+      a_pos += 1
+    b_end = q_start
+    while b_end > 0 and inner[b_end - 1].isspace():
+      b_end -= 1
+    if (
+        a_pos < inner_len
+        and inner[a_pos] == ":"
+        and not (b_end > 0 and inner[b_end - 1] in (":", "="))
+    ):
+      if had_esc:
+        return True
+      key = val_str.strip()
+      rhs_pos = a_pos + 1
+      while rhs_pos < inner_len and inner[rhs_pos].isspace():
+        rhs_pos += 1
+      if rhs_pos in start_to_span:
+        nxt_end, _, _ = start_to_span[rhs_pos]
+        t_pos = nxt_end
+        while t_pos < inner_len and inner[t_pos].isspace():
+          t_pos += 1
+        if t_pos < inner_len and inner[t_pos] not in (",", ";", "}", "]", ")"):
+          return True
+      if is_sensitive_key(key):
+        continue
+      if key.lower() not in _COOKIE_DIAG_SAFE_KEYS:
+        return True
+      if rhs_pos in start_to_span:
+        _, nxt_val, nxt_esc = start_to_span[rhs_pos]
+        if not _is_safe_cookie_diag_quoted_val(
+            nxt_val,
+            nxt_esc,
+            allow_delim_literal=True,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+        ):
+          return True
+      else:
+        dm = _COOKIE_RHS_DELIM_RE.search(inner, rhs_pos)
+        rhs = inner[
+            rhs_pos : dm.start() if dm is not None else inner_len
+        ].strip()
+        if not _is_safe_cookie_diag_rhs(
+            rhs, _depth=_depth, _cookie_depth=_cookie_depth
+        ):
+          return True
+    elif b_end > 0 and inner[b_end - 1] in (":", "="):
+      km = _COOKIE_QUOTED_KEY_BEFORE_RE.search(
+          inner[max(0, b_end - 96) : b_end]
+      )
+      if km is None:
+        return True
+      t_pos = q_end
+      while t_pos < inner_len and inner[t_pos].isspace():
+        t_pos += 1
+      if t_pos < inner_len and inner[t_pos] not in (",", ";", "}", "]", ")"):
+        return True
+      if is_sensitive_key(km.group(1)):
+        continue
+      if km.group(1).lower() not in _COOKIE_DIAG_SAFE_KEYS:
+        return True
+      if not _is_safe_cookie_diag_quoted_val(
+          val_str,
+          had_esc,
+          allow_delim_literal=True,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+      ):
+        return True
+    else:
+      if not _is_safe_cookie_diag_quoted_val(
+          val_str, had_esc, _depth=_depth, _cookie_depth=_cookie_depth
+      ):
+        return True
+  unquoted_inner = "".join(unquoted_buf)
+  eq_matches = list(
+      re.finditer(
+          r"(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)\s*=",
+          unquoted_inner,
+      )
+  )
+  if len(eq_matches) != unquoted_inner.count("="):
+    return True
+  for m in eq_matches:
+    key = m.group(1)
+    if is_sensitive_key(key):
+      continue
+    v_pos = m.end()
+    while v_pos < inner_len and inner[v_pos].isspace():
+      v_pos += 1
+    if key.lower() == "samesite":
+      if v_pos < inner_len and inner[v_pos] in ('"', "'"):
+        return True
+      dm = _COOKIE_RHS_DELIM_RE.search(unquoted_inner, m.end())
+      rhs = unquoted_inner[
+          m.end() : dm.start() if dm is not None else inner_len
+      ].strip()
+      if not _is_safe_samesite_rhs(
+          rhs, _depth=_depth, _cookie_depth=_cookie_depth
+      ):
+        return True
+      continue
+    if key.lower() not in _COOKIE_DIAG_SAFE_KEYS:
+      return True
+    if v_pos < inner_len and inner[v_pos] in ('"', "'"):
+      continue
+    dm = _COOKIE_RHS_DELIM_RE.search(unquoted_inner, m.end())
+    rhs = unquoted_inner[
+        m.end() : dm.start() if dm is not None else inner_len
+    ].strip()
+    if not _is_safe_cookie_diag_rhs(
+        rhs, _depth=_depth, _cookie_depth=_cookie_depth
+    ):
+      return True
+  for m in re.finditer(
+      r"(?:^|[,;])\s*([A-Za-z0-9_.-]{1,25})\s*:\s*([^,;}\])]+)",
+      unquoted_inner,
+  ):
+    key = m.group(1)
+    rhs = m.group(2).strip()
+    key_l = key.lower()
+    if key_l in ("http", "https", "mailto") and (
+        rhs.startswith("//") or key_l == "mailto"
+    ):
+      continue
+    if (
+        m.end(1) + 1 < inner_len
+        and unquoted_inner[m.end(1)] == ":"
+        and not unquoted_inner[m.end(1) + 1].isspace()
+        and re.fullmatch(r"\d{1,2}", key) is not None
+        and re.match(r"^\d{2}(?::\d{2})?(?:$|\s)", rhs) is not None
+    ):
+      continue
+    if is_sensitive_key(key):
+      continue
+    colon_idx = unquoted_inner.find(":", m.end(1))
+    if not rhs:
+      v_pos = colon_idx + 1
+      while v_pos < inner_len and inner[v_pos].isspace():
+        v_pos += 1
+      if v_pos < inner_len and inner[v_pos] in ('"', "'"):
+        continue
+    is_crit_colon = _CRITICAL_ERROR_MARKERS_RE.fullmatch(key) is not None
+    if key_l not in _COOKIE_PROSE_NOTE_LABELS and not is_crit_colon:
+      return True
+    seg_text = m.group(0).lstrip(",; \t")
+    if _has_suspicious_cookie_diag_content(seg_text):
+      return True
+    if not any(c.isspace() for c in rhs) and not (
+        _is_safe_cookie_diag_str(
+            rhs, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+        or _is_lower_cookie_diag_str(
+            rhs, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+        or _is_safe_cookie_diag_word(rhs)
+        or (rhs.isdigit() and len(rhs) == 3 and 100 <= int(rhs) <= 599)
+    ):
+      return True
+  if scrubbed_inner is not None:
+    post_scrub = scrubbed_inner
+  else:
+    if (
+        _depth >= _MAX_EMBEDDED_JSON_DEPTH
+        or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+    ):
+      return True
+    post_scrub = _scrub_text_at_depth(
+        inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+    )
+  for tm in _COOKIE_REDACTED_KV_TRAILING_RE.finditer(post_scrub):
+    if is_sensitive_key(tm.group(1)):
+      return True
+  pre_redact_post = _COOKIE_REDACTED_SENSITIVE_KV_RE.sub(
+      lambda m: (
+          " " if _is_safe_redacted_cookie_key(m.group(1)) else m.group(0)
+      ),
+      post_scrub,
+  )
+  cleaned_post = pre_redact_post.replace("[REDACTED]", " ")
+  if _has_suspicious_cookie_diag_content(
+      pre_redact_post
+  ) or _has_unallowlisted_standalone_cookie_item(cleaned_post):
+    return True
+  return False
+
+
+def _is_safe_cookie_crit_container(
+    raw_cont: str,
+    *,
+    esc_quote_mode: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    cache_key: Any = None,
+    safe_crit_cache: dict[Any, bool] | None = None,
+    scrubbed_cont_cache: dict[Any, tuple[str, str, str | None]] | None = None,
+) -> bool:
+  """Returns True when a container holds critical text without raw kv/repr."""
+  if (
+      _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+      or _depth >= _MAX_EMBEDDED_JSON_DEPTH
+  ):
+    return False
+  if (
+      safe_crit_cache is not None
+      and cache_key is not None
+      and cache_key in safe_crit_cache
+  ):
+    return safe_crit_cache[cache_key]
+  candidate = _decode_cookie_container_for_check(
+      raw_cont, esc_quote_mode=esc_quote_mode
+  )
+  if len(candidate) < 2:
+    if safe_crit_cache is not None and cache_key is not None:
+      safe_crit_cache[cache_key] = False
+    return False
+  inner = candidate[1:-1]
+  if _CRITICAL_ERROR_MARKERS_RE.search(inner) is None:
+    if safe_crit_cache is not None and cache_key is not None:
+      safe_crit_cache[cache_key] = False
+    return False
+  scrub_res = _scrub_cookie_text_once(
+      raw_cont[1:-1],
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      esc_quote_mode=esc_quote_mode,
+      cache=scrubbed_cont_cache,
+      cache_key=cache_key,
+  )
+  if scrub_res is None:
+    if safe_crit_cache is not None and cache_key is not None:
+      safe_crit_cache[cache_key] = False
+    return False
+  dec_inner, scrubbed_dec, _ = scrub_res
+  is_safe = not _has_unredacted_cookie_kv_or_repr(
+      candidate,
+      inner,
+      scrubbed_inner=(scrubbed_dec if dec_inner == inner else None),
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+  )
+  if safe_crit_cache is not None and cache_key is not None:
+    safe_crit_cache[cache_key] = is_safe
+  return is_safe
+
+
+_COOKIE_DIAG_SENSITIVE_STEMS = (
+    "secret",
+    "passwd",
+    "password",
+    "passphrase",
+    "apikey",
+    "privkey",
+    "passcode",
+    "bearer",
+    "cookie",
+    "credential",
+    "token",
+    "auth",
+    "key",
+    "jwt",
+    "session",
+)
+_COOKIE_DIAG_SENSITIVE_STEMS_RE = re.compile(
+    "|".join(
+        re.escape(s)
+        for s in sorted(_COOKIE_DIAG_SENSITIVE_STEMS, key=len, reverse=True)
+    )
+)
+_COOKIE_VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+){1,2}")
+_COOKIE_WS_EQ_PROSE_CONNECTORS = frozenset(
+    {
+        "and",
+        "or",
+        "but",
+        "nor",
+        "yet",
+        "which",
+        "that",
+        "when",
+        "while",
+        "where",
+        "because",
+        "although",
+    }
+)
+_COOKIE_DIAG_SENSITIVE_LEAD_WORDS = frozenset(
+    {
+        "pin",
+        "otp",
+        "passcode",
+        "cvv",
+        "cvc",
+        "ssn",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "apikey",
+        "credential",
+        "bearer",
+        "sid",
+        "auth",
+        "key",
+        "jwt",
+        "session",
+        "code",
+    }
+)
+_COOKIE_DIAG_SENSITIVE_BRIDGE_WORDS = frozenset(
+    {
+        "is",
+        "was",
+        "are",
+        "were",
+        "be",
+        "been",
+        "being",
+        "has",
+        "had",
+        "for",
+        "of",
+        "in",
+        "on",
+        "to",
+        "with",
+        "at",
+        "by",
+        "from",
+        "expired",
+        "invalid",
+        "missing",
+        "required",
+        "failed",
+        "failure",
+        "denied",
+        "revoked",
+        "rejected",
+        "error",
+        "err",
+        "not",
+        "empty",
+        "bad",
+        "mismatch",
+        "exceeded",
+        "unavailable",
+        "unknown",
+        "disabled",
+        "closed",
+        "stale",
+        "rotation",
+        "rotated",
+        "refresh",
+        "refreshed",
+        "check",
+        "checks",
+        "validation",
+        "valid",
+        "through",
+    }
+)
+_COOKIE_DIAG_LABEL_WORDS = frozenset(
+    {
+        "err",
+        "error",
+        "bad",
+        "note",
+        "notes",
+        "detail",
+        "details",
+        "code",
+        "msg",
+        "message",
+        "reason",
+        "status",
+        "warn",
+        "warning",
+        "info",
+        "hint",
+    }
+)
+_COOKIE_TECH_4DIGIT_PREV_WORDS = frozenset(
+    {
+        "port",
+        "errno",
+        "error",
+        "err",
+        "status",
+        "http",
+        "https",
+        "grpc",
+        "rpc",
+        "tls",
+        "ssl",
+        "sql",
+        "rfc",
+        "iso",
+        "ieee",
+        "line",
+        "timeout",
+        "retry",
+        "wait",
+        "latency",
+        "duration",
+        "delay",
+        "within",
+        "max",
+        "min",
+        "limit",
+        "size",
+        "bytes",
+    }
+)
+_COOKIE_TECH_4DIGIT_NEXT_UNITS = frozenset(
+    {
+        "ms",
+        "msec",
+        "msecs",
+        "us",
+        "ns",
+        "s",
+        "sec",
+        "secs",
+        "b",
+        "kb",
+        "kib",
+        "mb",
+        "mib",
+        "gb",
+        "gib",
+        "bps",
+        "kbps",
+        "mbps",
+        "gbps",
+        "kbs",
+        "mbs",
+        "qps",
+        "rps",
+        "hz",
+        "khz",
+        "mhz",
+        "bytes",
+    }
+)
+_COOKIE_YEAR_PREV_PREPS = frozenset(
+    {"in", "since", "until", "before", "after", "from", "year", "circa"}
+)
+_COOKIE_YEAR_GUARDED_PREPS = frozenset({"expired", "through", "copyright"})
+_COOKIE_ENGLISH_CONTRACTION_RE = re.compile(
+    r"(?i)(?:won|can|don|doesn|didn|isn|aren|wasn|weren|hasn|haven|hadn"
+    r"|couldn|shouldn|wouldn|mustn)'t"
+    r"|(?:i|you|we|they|he|she|it|that|there|what|who)'(?:m|re|ve|ll|d|s)"
+    r"|o'clock"
+)
+_COOKIE_POSSESSIVE_WORD_RE = re.compile(r"([A-Za-z]{2,16})'s?")
+_COOKIE_DURATION_TOKEN_RE = re.compile(
+    r"\d{1,4}(?:ms|msec|msecs|us|ns|s|sec|secs|m|min|mins|h|hr|hrs|d)"
+)
+_COOKIE_DURATION_PREV_WORDS = frozenset(
+    {
+        "after",
+        "in",
+        "within",
+        "for",
+        "every",
+        "under",
+        "over",
+        "timeout",
+        "retry",
+        "wait",
+        "delay",
+        "latency",
+        "duration",
+        "backoff",
+        "exceeded",
+        "elapsed",
+        "took",
+    }
+)
+_COOKIE_CLOUD_REGION_RE = re.compile(
+    r"(?:us|eu|ap|sa|ca|me|af|asia|europe|australia|northamerica|southamerica)"
+    r"-(?:central|east|west|north|south|northeast|southeast|northwest|southwest)"
+    r"[1-9](?:-[a-z])?"
+)
+_COOKIE_PROTOCOL_PREV_WORDS = frozenset(
+    {"tls", "ssl", "http", "https", "version", "protocol", "v"}
+)
+_COOKIE_TECH_VERSION_TOKEN_RE = re.compile(r"\d{1,2}\.\d{1,2}(?:\.\d{1,2})?")
+_COOKIE_SAMESITE_ALLOWED_VALS = frozenset({"lax", "strict", "none"})
+_COOKIE_SAMESITE_SAFE_TAILS = frozenset(
+    {
+        "enforced",
+        "ignored",
+        "blocked",
+        "required",
+        "applied",
+        "enabled",
+        "disabled",
+        "only",
+    }
+)
+_COOKIE_SAMESITE_ASSIGN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])SameSite\s*=\s*(?:Lax|Strict|None)(?=$|[\s,;)}\]])"
+)
+_COOKIE_MID_DIAG_EXTRA_WORDS = frozenset(
+    {
+        "attempt",
+        "attempts",
+        "card",
+        "copyright",
+        "deprecated",
+        "enforced",
+        "limit",
+        "log",
+        "max",
+        "min",
+        "region",
+        "through",
+        "valid",
+        "version",
+        "zone",
+    }
+)
+
+
+def _is_safe_samesite_rhs(
+    rhs: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True when ``rhs`` is a valid SameSite enum plus safe policy tail."""
+  parts = rhs.split(None, 1)
+  if not parts or parts[0].lower() not in _COOKIE_SAMESITE_ALLOWED_VALS:
+    return False
+  if len(parts) == 1:
+    return True
+  tail = parts[1].strip()
+  if _has_suspicious_cookie_diag_content(tail):
+    return False
+  tail_words = [w for t in tail.split() if (w := t.strip(".,!?:()[]{}"))]
+  if not tail_words:
+    return False
+  for i, tw in enumerate(tail_words):
+    prev_tw = parts[0].lower() if i == 0 else tail_words[i - 1].lower()
+    next_tw = tail_words[i + 1].lower() if i + 1 < len(tail_words) else ""
+    if (
+        tw.lower() not in _COOKIE_SAMESITE_SAFE_TAILS
+        and not _is_allowed_cookie_diag_word_in_context(tw, prev_tw, next_tw)
+    ):
+      return False
+  return (
+      _scrub_text_at_depth(
+          tail, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      == tail
+  )
+
+
+def _is_safe_cookie_4digit_context(
+    year: int,
+    prev_w: str,
+    next_w: str,
+    *,
+    before_toks: Sequence[str] = (),
+) -> bool:
+  """Returns True only when a 4-digit integer is clearly non-secret context."""
+  if prev_w in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS or prev_w in (
+      "detail",
+      "details",
+      "is",
+      "was",
+      "are",
+      "were",
+  ):
+    return False
+  if (
+      next_w in _COOKIE_TECH_4DIGIT_NEXT_UNITS
+      or prev_w in _COOKIE_TECH_4DIGIT_PREV_WORDS
+  ):
+    return True
+  if 1970 <= year <= 2099:
+    if prev_w in _COOKIE_YEAR_PREV_PREPS:
+      return True
+    if prev_w in _COOKIE_YEAR_GUARDED_PREPS:
+      return not any(
+          t.lower() in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS for t in before_toks
+      )
+  return False
+
+
+_COOKIE_DIAG_PROSE_STOPWORDS = (
+    frozenset(
+        {
+            "the",
+            "a",
+            "an",
+            "is",
+            "was",
+            "for",
+            "to",
+            "in",
+            "on",
+            "of",
+            "with",
+            "from",
+            "at",
+            "by",
+            "not",
+            "no",
+            "see",
+            "please",
+            "try",
+            "again",
+            "later",
+            "occurred",
+            "happened",
+            "detected",
+            "found",
+            "returned",
+            "received",
+            "ok",
+            "here",
+            "now",
+            "today",
+            "response",
+            "request",
+            "value",
+            "input",
+            "output",
+            "state",
+            "header",
+            "body",
+            "line",
+            "file",
+            "path",
+            "host",
+            "port",
+            "user",
+            "client",
+            "server",
+            "service",
+            "backend",
+            "gateway",
+            "network",
+            "database",
+            "query",
+            "table",
+            "schema",
+            "config",
+            "cert",
+            "docs",
+            "doc",
+            "cookie",
+            "cookies",
+            "after",
+            "before",
+            "until",
+            "since",
+            "during",
+            "without",
+            "within",
+            "into",
+            "over",
+            "under",
+            "about",
+            "through",
+            "copyright",
+            "deprecated",
+            "enforced",
+            "region",
+            "zone",
+            "attempt",
+            "attempts",
+            "card",
+            "valid",
+            "max",
+            "min",
+            "limit",
+            "keyword",
+            "keywords",
+            "sessions",
+        }
+    )
+    | _COOKIE_TECH_4DIGIT_NEXT_UNITS
+)
+_COOKIE_DIAG_WORD_SCAN_RE = re.compile(r"[^\s,;:=()\[\]{}\"']+")
+_COOKIE_FOUR_DIGITS_RE = re.compile(r"\b(\d{4})\b")
+_COOKIE_BARE_NOTE_NUM_RE = re.compile(r"\s*note\s+\d{1,4}\s*", re.IGNORECASE)
+_COOKIE_SEG_SPLIT_RE = re.compile(r"[,;]")
+_COOKIE_URL_LANG_LOCALE_RE = re.compile(r"[a-z]{2,3}(?:[-_][A-Za-z0-9]{2,4})?")
+_COOKIE_URL_VERSION_VAL_RE = re.compile(r"v?\d{1,4}(?:\.\d{1,4}){0,2}")
+_COOKIE_URL_SAFE_NAV_VALUES = frozenset(
+    {
+        "overview",
+        "home",
+        "index",
+        "main",
+        "help",
+        "docs",
+        "doc",
+        "info",
+        "status",
+        "summary",
+        "details",
+        "detail",
+        "logs",
+        "metrics",
+        "traces",
+        "events",
+        "settings",
+        "general",
+        "billing",
+        "login",
+    }
+)
+_COOKIE_DIAG_HTTP_CODE_PREFIXES = frozenset(
+    {"status", "error", "err", "http", "https", "grpc", "rpc", "response"}
+)
+
+
+def _is_safe_cookie_diag_word(w_core: str) -> bool:
+  """Returns True when ``w_core`` is a safe diagnostic word or code."""
+  if (
+      _CRITICAL_ERROR_MARKERS_RE.fullmatch(w_core) is not None
+      or _is_safe_cookie_diag_error_code(w_core)
+      or w_core.lower() in _COOKIE_DIAG_SAFE_WORDS
+      or _COOKIE_DIAG_CODE_WORD_RE.fullmatch(w_core) is not None
+  ):
+    return True
+  if "_" in w_core or "-" in w_core:
+    parts = [p for p in _COOKIE_DIAG_SEP_RE.split(w_core.lower()) if p]
+    if _is_safe_cookie_diag_compound_parts(parts):
+      return True
+  if "/" in w_core and "+" not in w_core and "=" not in w_core:
+    parts = [p for p in w_core.split("/") if p]
+    if len(parts) >= 2 and all(
+        (
+            p.lower() in _COOKIE_DIAG_SAFE_WORDS
+            or (p.isdigit() and len(p) <= 3)
+            or re.fullmatch(r"\d+\.\d+", p) is not None
+        )
+        and not is_sensitive_key(p)
+        for p in parts
+    ):
+      return True
+  return False
+
+
+def _has_only_cookie_prose_apostrophes(text: str) -> bool:
+  """Returns True when every single quote in ``text`` is a prose apostrophe."""
+  if "'" not in text:
+    return True
+  for raw_tok in text.split():
+    tok = raw_tok.strip(".,!?;:()[]{}")
+    if "'" not in tok:
+      continue
+    if _COOKIE_ENGLISH_CONTRACTION_RE.fullmatch(tok) is not None:
+      continue
+    m = _COOKIE_POSSESSIVE_WORD_RE.fullmatch(tok)
+    if m is not None:
+      base = m.group(1)
+      if (
+          _is_safe_cookie_diag_word(base)
+          or base.lower() in _COOKIE_DIAG_PROSE_STOPWORDS
+          or base.lower() == "users"
+      ):
+        continue
+    return False
+  return True
+
+
+def _is_single_suspicious_cookie_diag_word(w_core: str) -> bool:
+  if not w_core or _is_safe_cookie_diag_word(w_core):
+    return False
+  w_low = w_core.lower()
+  if (
+      w_low not in ("cookies", "sessions")
+      and len(w_low) >= 7
+      and any(
+          stem in w_low and len(w_low) > len(stem)
+          for stem in _COOKIE_DIAG_SENSITIVE_STEMS
+      )
+  ):
+    return True
+  if len(w_core) >= 24:
+    return True
+  if any(ch in w_core for ch in ("_", "-", "+", "=", "/")):
+    return True
+  if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{7,}", w_core) is not None:
+    return True
+  if len(w_core) >= 4 and w_core.isalpha() and w_core.isupper():
+    return True
+  has_upper = any(c.isupper() for c in w_core)
+  has_lower = any(c.islower() for c in w_core)
+  has_digit = any(c.isdigit() for c in w_core)
+  if has_digit and (has_upper or has_lower):
+    return True
+  if len(w_core) >= 16 and has_upper and has_lower:
+    return True
+  if len(w_core) >= 6 and has_lower and any(c.isupper() for c in w_core[1:]):
+    return True
+  return False
+
+
+def _has_suspicious_cookie_diag_word(text: str) -> bool:
+  """Returns True when ``text`` contains a token-like or high-entropy word."""
+  no_urls = _COOKIE_DIAG_URL_RE.sub(" ", text) if ":" in text else text
+  for raw_sub in _COOKIE_SEG_SPLIT_RE.split(no_urls):
+    has_safe_samesite = (
+        "=" in raw_sub
+        and _COOKIE_SAMESITE_ASSIGN_RE.search(raw_sub) is not None
+    )
+    words_found = _COOKIE_DIAG_WORD_SCAN_RE.findall(raw_sub)
+    for idx_w, w in enumerate(words_found):
+      w_core = w.rstrip(".,!?")
+      if not w_core:
+        continue
+      if _is_safe_cookie_diag_word(w_core):
+        continue
+      prev_core = (
+          words_found[idx_w - 1].rstrip(".,!?").lower() if idx_w > 0 else ""
+      )
+      if has_safe_samesite and w_core.lower() == "samesite":
+        continue
+      if (
+          _COOKIE_DURATION_TOKEN_RE.fullmatch(w_core) is not None
+          and prev_core in _COOKIE_DURATION_PREV_WORDS
+      ):
+        continue
+      if _COOKIE_CLOUD_REGION_RE.fullmatch(
+          w_core
+      ) is not None and prev_core in ("region", "zone"):
+        continue
+      if _is_single_suspicious_cookie_diag_word(w_core):
+        return True
+  return False
+
+
+_COOKIE_DIAG_LABEL_INDEX_WORDS = frozenset({"one", "two", "three"})
+
+
+def _is_allowed_cookie_diag_arg(arg: str) -> bool:
+  """Returns True when ``arg`` is an allowed single diagnostic argument."""
+  if (
+      _is_safe_cookie_diag_word(arg)
+      or (arg.isdigit() and len(arg) == 3 and 100 <= int(arg) <= 599)
+      or arg.lower() in _COOKIE_DIAG_PROSE_STOPWORDS
+      or arg.lower() in _COOKIE_DIAG_LABEL_INDEX_WORDS
+      or _COOKIE_ENGLISH_CONTRACTION_RE.fullmatch(arg) is not None
+  ):
+    return True
+  m = _COOKIE_POSSESSIVE_WORD_RE.fullmatch(arg)
+  if m is not None:
+    base = m.group(1)
+    return (
+        _is_safe_cookie_diag_word(base)
+        or base.lower() in _COOKIE_DIAG_PROSE_STOPWORDS
+        or base.lower() == "users"
+    )
+  return False
+
+
+def _is_allowed_cookie_diag_word_in_context(
+    wi: str,
+    prev_w: str,
+    next_w: str,
+    *,
+    before_toks: Sequence[str] = (),
+    after_toks: Sequence[str] = (),
+) -> bool:
+  """Returns True when ``wi`` is an allowed diagnostic token in context."""
+  wi_low = wi.lower()
+  if (
+      wi_low in _COOKIE_DIAG_LABEL_WORDS
+      or wi_low in _COOKIE_MID_DIAG_EXTRA_WORDS
+      or _is_allowed_cookie_diag_arg(wi)
+  ):
+    return True
+  after_low = [t.lower() for t in after_toks]
+  if wi_low in ("session", "token", "auth", "cookie", "cookies") and (
+      prev_w in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      or next_w in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      or (
+          next_w in ("is", "was", "are", "were", "has", "must", "may")
+          and len(after_low) >= 2
+          and after_low[1] in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      )
+      or (
+          next_w in ("isn't", "wasn't", "aren't", "weren't")
+          and len(after_low) >= 2
+          and after_low[1] in ("valid", "active", "authorized")
+      )
+      or (
+          next_w in ("is", "was", "are", "were")
+          and len(after_low) >= 3
+          and after_low[1] == "not"
+          and after_low[2] in ("valid", "active", "authorized")
+      )
+  ):
+    return True
+  if (
+      _COOKIE_DURATION_TOKEN_RE.fullmatch(wi) is not None
+      and prev_w in _COOKIE_DURATION_PREV_WORDS
+  ):
+    return True
+  if _COOKIE_CLOUD_REGION_RE.fullmatch(wi) is not None and prev_w in (
+      "region",
+      "zone",
+  ):
+    return True
+  if _COOKIE_TECH_VERSION_TOKEN_RE.fullmatch(wi) is not None and (
+      prev_w in _COOKIE_PROTOCOL_PREV_WORDS
+      or next_w in ("required", "enforced", "only", "deprecated")
+  ):
+    return True
+  if wi.isdigit():
+    if (
+        len(wi) <= 3
+        and prev_w not in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS
+        and prev_w not in ("detail", "details", "is", "was", "are", "were")
+    ):
+      return True
+    if len(wi) == 4 and _is_safe_cookie_4digit_context(
+        int(wi), prev_w, next_w, before_toks=before_toks
+    ):
+      return True
+  return False
+
+
+def _has_suspicious_cookie_diag_content(text: str) -> bool:
+  """Returns True when ``text`` contains suspicious words or secret patterns."""
+  if _COOKIE_BARE_NOTE_NUM_RE.fullmatch(text) is not None:
+    return False
+  no_urls = _COOKIE_DIAG_URL_RE.sub(" ", text) if ":" in text else text
+  sanitized = (
+      no_urls.replace("[REDACTED]", " ") if "[REDACTED]" in no_urls else no_urls
+  )
+  if _has_suspicious_cookie_diag_word(sanitized):
+    return True
+  if _COOKIE_LONG_DIGITS_RE.search(sanitized) is not None:
+    return True
+  for raw_sub in _COOKIE_SEG_SPLIT_RE.split(sanitized):
+    for dm in _COOKIE_FOUR_DIGITS_RE.finditer(raw_sub):
+      before_toks = [
+          t.strip(".,!?:;()[]{}\"'")
+          for t in raw_sub[: dm.start()].split()
+          if t.strip(".,!?:;()[]{}\"'")
+      ]
+      after_toks = [
+          t.strip(".,!?:;()[]{}\"'")
+          for t in raw_sub[dm.end() :].split()
+          if t.strip(".,!?:;()[]{}\"'")
+      ]
+      prev_w = before_toks[-1].lower() if before_toks else ""
+      next_w = after_toks[0].lower() if after_toks else ""
+      if not _is_safe_cookie_4digit_context(
+          int(dm.group(1)), prev_w, next_w, before_toks=before_toks
+      ):
+        return True
+  if any(c.isspace() for c in no_urls):
+    norm_toks = []
+    for tok in no_urls.split():
+      if tok == "[REDACTED]" or tok.strip(".,!?;:()\"'") == "[REDACTED]":
+        norm_toks.append("[REDACTED]")
+      else:
+        norm_toks.append(tok.strip(".,!?;:()[]{}\"'").lower())
+    for idx in range(len(norm_toks) - 1):
+      if norm_toks[idx] in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS:
+        k = idx + 1
+        while (
+            k < len(norm_toks)
+            and norm_toks[k] in _COOKIE_DIAG_SENSITIVE_BRIDGE_WORDS
+        ):
+          k += 1
+        if k < len(norm_toks):
+          after = norm_toks[k]
+          if after in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS and (
+              k + 1 < len(norm_toks)
+              or (
+                  idx > 0
+                  and norm_toks[idx - 1] in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+              )
+          ):
+            continue
+          if (
+              norm_toks[idx] == "code"
+              and k == idx + 1
+              and idx > 0
+              and norm_toks[idx - 1] in _COOKIE_DIAG_HTTP_CODE_PREFIXES
+              and after.isdigit()
+              and len(after) == 3
+              and 100 <= int(after) <= 599
+          ):
+            continue
+          if (
+              norm_toks[idx]
+              in ("token", "session", "auth", "cookie", "cookies")
+              and after in ("isn't", "wasn't", "aren't", "weren't", "not")
+              and k + 1 < len(norm_toks)
+              and norm_toks[k + 1] in ("valid", "active", "authorized")
+          ):
+            continue
+          if (
+              after
+              and after != "[REDACTED]"
+              and not _is_safe_cookie_diag_word(after)
+              and after not in _COOKIE_DIAG_PROSE_STOPWORDS
+          ):
+            return True
+  if any(c.isspace() for c in sanitized):
+    for raw_seg in _COOKIE_SEG_SPLIT_RE.split(sanitized):
+      seg_words = [
+          t.strip(".,!?:()[]{}\"'")
+          for t in raw_seg.strip().split()
+          if t.strip(".,!?:()[]{}\"'")
+      ]
+      if len(seg_words) < 2:
+        continue
+      head = seg_words[0]
+      is_label_head = head.lower() in _COOKIE_DIAG_LABEL_WORDS
+      is_crit_head = _CRITICAL_ERROR_MARKERS_RE.fullmatch(head) is not None
+      if not (is_label_head or is_crit_head):
+        continue
+      for i in range(1, len(seg_words)):
+        wi = seg_words[i]
+        prev_w = seg_words[i - 1].lower()
+        next_w = seg_words[i + 1].lower() if i + 1 < len(seg_words) else ""
+        if _is_allowed_cookie_diag_word_in_context(
+            wi,
+            prev_w,
+            next_w,
+            before_toks=seg_words[:i],
+            after_toks=seg_words[i + 1 :],
+        ):
+          continue
+        return True
+  return False
+
+
+def _has_unallowlisted_standalone_cookie_item(text: str) -> bool:
+  """Returns True when a standalone delimited item is not allowlisted."""
+  no_urls = _COOKIE_DIAG_URL_RE.sub(" ", text)
+  for raw_seg in re.split(r"[,;]", no_urls):
+    seg = raw_seg.strip()
+    if (
+        not seg
+        or "=" in seg
+        or ":" in seg
+        or "[REDACTED]" in seg
+        or any(c.isspace() for c in seg)
+    ):
+      continue
+    seg_core = seg.rstrip(".,!?")
+    if not seg_core:
+      continue
+    if _is_safe_cookie_diag_word(seg_core) or (
+        seg_core.isdigit()
+        and len(seg_core) == 3
+        and 100 <= int(seg_core) <= 599
+    ):
+      continue
+    return True
+  return False
+
+
+def _is_scrubbed_cookie_diag_crit_str(
+    val: str, scrubbed: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True when a critical JSON diagnostic string is safe to keep."""
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  if not (scrubbed != val or "=" in val or ";" in val or "[REDACTED]" in val):
+    return False
+  if (
+      _CRITICAL_ERROR_MARKERS_RE.search(scrubbed) is None
+      or _scrub_text_at_depth(
+          scrubbed, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      != scrubbed
+      or _has_unredacted_cookie_kv_or_repr(
+          "",
+          scrubbed,
+          scrubbed_inner=scrubbed,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+      )
+  ):
+    return False
+  eq_matches = list(
+      re.finditer(
+          r"(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)\s*=", scrubbed
+      )
+  )
+  if len(eq_matches) != scrubbed.count("="):
+    return False
+  for m in eq_matches:
+    key = m.group(1)
+    if key.lower() in _COOKIE_DIAG_SAFE_KEYS:
+      continue
+    if not is_sensitive_key(key):
+      return False
+    after_eq = scrubbed[m.end() :].lstrip()
+    if (
+        re.match(
+            r"""(?:["']?\[REDACTED\]["']?)(?=$|[\s,;.)\]}])""",
+            after_eq,
+        )
+        is None
+    ):
+      return False
+  if scrubbed == val and "=" not in val and "[REDACTED]" not in val:
+    for seg in scrubbed.split(";"):
+      s = seg.strip()
+      if s and not (
+          _is_safe_cookie_diag_str(
+              s, _depth=_depth, _cookie_depth=_cookie_depth
+          )
+          or _is_lower_cookie_diag_str(
+              s, _depth=_depth, _cookie_depth=_cookie_depth
+          )
+          or _is_clean_cookie_prose_str(
+              s, _depth=_depth, _cookie_depth=_cookie_depth
+          )
+      ):
+        return False
+  pre_redact = _COOKIE_REDACTED_SENSITIVE_KV_RE.sub(
+      lambda m: (
+          " " if _is_safe_redacted_cookie_key(m.group(1)) else m.group(0)
+      ),
+      scrubbed,
+  )
+  cleaned = pre_redact.replace("[REDACTED]", " ")
+  if any(ch in cleaned for ch in ("{", "}", "[", "]")):
+    return False
+  return not (
+      _has_suspicious_cookie_diag_content(pre_redact)
+      or _has_unallowlisted_standalone_cookie_item(cleaned)
+  )
+
+
+def _scrub_cookie_diag_json_value(
+    val: Any, *, key_low: str = "", _depth: int = 0, _cookie_depth: int = 0
+) -> Any:
+  """Scrubs a JSON diagnostic value using strict key and value allowlists."""
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return "[REDACTED]"
+  if val is None or isinstance(val, bool):
+    return val
+  if isinstance(val, int):
+    if key_low in {"code", "status", "error_code"} and 0 <= val <= 999999:
+      return val
+    return "[REDACTED]"
+  if isinstance(val, str):
+    if (
+        _is_safe_cookie_diag_str(
+            val, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+        or _is_lower_cookie_diag_str(
+            val, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+        or _is_clean_cookie_prose_str(
+            val, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+    ):
+      return val
+    if (
+        len(val) <= 512
+        and not any(ch in val for ch in ("\n", "\r"))
+        and _CRITICAL_ERROR_MARKERS_RE.search(val) is not None
+    ):
+      scrubbed = _scrub_text_at_depth(
+          val, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      if (
+          scrubbed != val
+          and (
+              _is_safe_cookie_diag_str(
+                  scrubbed, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+              or _is_lower_cookie_diag_str(
+                  scrubbed, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+              or _is_clean_cookie_prose_str(
+                  scrubbed, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+          )
+      ) or _is_scrubbed_cookie_diag_crit_str(
+          val, scrubbed, _depth=_depth, _cookie_depth=_cookie_depth
+      ):
+        return scrubbed
+    return "[REDACTED]"
+  if isinstance(val, list):
+    return [
+        _scrub_cookie_diag_json_value(
+            item, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+        for item in val
+    ]
+  if isinstance(val, dict):
+    return {
+        k: (
+            _scrub_cookie_diag_json_value(
+                v,
+                key_low=str(k).lower(),
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+            )
+            if str(k).lower() in _COOKIE_DIAG_SAFE_KEYS
+            else "[REDACTED]"
+        )
+        for k, v in val.items()
+    }
+  return "[REDACTED]"
+
+
+_COOKIE_DIAG_LOWER_FAILURE_STATUSES = frozenset(
+    {
+        "failed",
+        "failure",
+        "error",
+        "denied",
+        "rejected",
+        "revoked",
+        "expired",
+        "invalid",
+        "missing",
+        "required",
+        "timeout",
+        "timed_out",
+        "unauthorized",
+        "unauthenticated",
+        "forbidden",
+        "declined",
+        "canceled",
+        "cancelled",
+        "blocked",
+        "throttled",
+        "unavailable",
+        "aborted",
+        "unimplemented",
+        "exhausted",
+        "refused",
+        "disconnected",
+        "overloaded",
+        "offline",
+        "unreachable",
+        "degraded",
+        "corrupt",
+        "corrupted",
+        "malformed",
+        "conflict",
+        "suspended",
+        "unsupported",
+        "deprecated",
+        "mismatch",
+        "deadlock",
+        "bad",
+    }
+)
+_COOKIE_DIAG_SAFE_WORDS = (
+    _SAFE_AUTH_STATUS_VALUES
+    | _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+    | _COOKIE_DIAG_SAFE_KEYS
+    | frozenset(
+        {
+            "note",
+            "notes",
+            "info",
+            "warn",
+            "warning",
+            "hint",
+            "tip",
+            "action",
+            "error",
+            "err",
+            "reason",
+            "status",
+            "detail",
+            "details",
+            "msg",
+            "authorization",
+            "authentication",
+            "authenticated",
+            "authenticate",
+            "authoritative",
+            "caller",
+            "lacks",
+            "access",
+            "message",
+            "service",
+            "unavailable",
+            "available",
+            "down",
+            "up",
+            "backend",
+            "frontend",
+            "upstream",
+            "downstream",
+            "gateway",
+            "proxy",
+            "bad",
+            "resource",
+            "exhausted",
+            "connection",
+            "connect",
+            "disconnected",
+            "refused",
+            "reset",
+            "closed",
+            "invalid",
+            "argument",
+            "arguments",
+            "request",
+            "requests",
+            "response",
+            "timeout",
+            "timed",
+            "deadline",
+            "exceeded",
+            "permission",
+            "denied",
+            "rate",
+            "limit",
+            "limited",
+            "internal",
+            "external",
+            "network",
+            "server",
+            "client",
+            "storage",
+            "database",
+            "query",
+            "payment",
+            "card",
+            "stock",
+            "out",
+            "of",
+            "not",
+            "found",
+            "empty",
+            "missing",
+            "malformed",
+            "corrupt",
+            "corrupted",
+            "conflict",
+            "aborted",
+            "precondition",
+            "unimplemented",
+            "unknown",
+            "retry",
+            "retryable",
+            "transient",
+            "overloaded",
+            "congestion",
+            "quota",
+            "billing",
+            "suspended",
+            "maintenance",
+            "offline",
+            "degraded",
+            "unreachable",
+            "unsupported",
+            "deprecated",
+            "too",
+            "many",
+            "large",
+            "long",
+            "slow",
+            "latency",
+            "handshake",
+            "certificate",
+            "expired",
+            "revoked",
+            "mismatch",
+            "failed",
+            "failure",
+            "errors",
+            "critical",
+            "fatal",
+            "panic",
+            "exception",
+            "overflow",
+            "underflow",
+            "memory",
+            "disk",
+            "space",
+            "full",
+            "lock",
+            "locked",
+            "deadlock",
+            "busy",
+            "stale",
+            "duplicate",
+            "already",
+            "exists",
+            "range",
+            "data",
+            "loss",
+            "checksum",
+            "parse",
+            "syntax",
+            "schema",
+            "type",
+            "value",
+            "field",
+            "header",
+            "body",
+            "payload",
+            "stream",
+            "socket",
+            "port",
+            "host",
+            "dns",
+            "tls",
+            "ssl",
+            "http",
+            "https",
+            "grpc",
+            "rpc",
+            "sql",
+            "api",
+            "json",
+            "xml",
+            "utf",
+            "eof",
+            "oom",
+            "read",
+            "write",
+            "only",
+            "non",
+            "self",
+            "signed",
+            "plain",
+            "text",
+            "application",
+            "html",
+            "css",
+            "csv",
+            "binary",
+            "octet",
+            "fail",
+            "version",
+            "interference",
+            "resolved",
+            "probe",
+            "finished",
+            "nxdomain",
+            "servfail",
+            "noerror",
+            "internet",
+            "again",
+            "noname",
+            "nodata",
+            "socktype",
+            "gone",
+            "wait",
+            "open",
+            "sync",
+            "ping",
+            "pong",
+            "time",
+            "size",
+            "load",
+            "pool",
+            "task",
+            "step",
+            "line",
+            "file",
+            "path",
+            "list",
+            "item",
+            "node",
+            "edge",
+            "peer",
+            "link",
+            "send",
+            "recv",
+            "done",
+            "live",
+            "safe",
+            "zero",
+            "next",
+            "prev",
+            "last",
+            "head",
+            "tail",
+            "exit",
+            "halt",
+            "stop",
+            "init",
+            "boot",
+            "drop",
+            "skip",
+            "trim",
+            "void",
+            "diag",
+            "unit",
+            "span",
+            "turn",
+            "tool",
+            "call",
+            "logs",
+            "seen",
+            "view",
+            "mode",
+            "root",
+            "true",
+            "false",
+            "null",
+            "none",
+            "jobs",
+            "cert",
+            "authority",
+            "common",
+            "name",
+            "date",
+            "detected",
+            "verification",
+            "verify",
+            "verified",
+            "unverified",
+            "chain",
+            "trust",
+            "untrusted",
+            "subject",
+            "issuer",
+            "hostname",
+            "protocol",
+            "cipher",
+            "weak",
+            "ephemeral",
+            "alpn",
+            "sni",
+            "ocsp",
+            "crl",
+            "pinning",
+            "constraint",
+            "serialization",
+            "rollback",
+            "transaction",
+            "deadlocked",
+            "contention",
+            "starvation",
+            "exhaustion",
+            "saturation",
+            "throttling",
+            "backpressure",
+            "circuit",
+            "breaker",
+            "fallback",
+            "degradation",
+            "outage",
+            "unhealthy",
+            "healthy",
+            "ready",
+            "liveness",
+            "readiness",
+            "startup",
+            "shutdown",
+            "termination",
+            "killed",
+            "evicted",
+            "preempted",
+            "crashed",
+            "truncated",
+            "oversized",
+            "undersized",
+        }
+    )
+)
+
+
+_COOKIE_DIAG_LOWER_WORD_RE = re.compile(r"(?:[a-z]+|[A-Z][a-z]+|[A-Z]{2,8})")
+
+
+def _is_lower_cookie_diag_str(
+    val: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  if (
+      not val
+      or len(val) > 128
+      or "\n" in val
+      or "\r" in val
+      or "=" in val
+      or ";" in val
+  ):
+    return False
+  s = val.strip()
+  if not s or _has_suspicious_cookie_diag_content(s):
+    return False
+  core = (
+      _COOKIE_DIAG_LABEL_PREFIX_RE.sub("", s, count=1).strip()
+      if (":" in s or "-" in s)
+      else s
+  )
+  if not core or (core != s and _has_suspicious_cookie_diag_content(core)):
+    return False
+  if (
+      core.lower() not in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      and not _is_safe_cookie_diag_error_code(core)
+  ):
+    words = core.split()
+    if not (
+        1 <= len(words) <= 6
+        and any(w.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES for w in words)
+        and all(
+            _COOKIE_DIAG_LOWER_WORD_RE.fullmatch(w) is not None
+            or _is_safe_cookie_diag_word(w)
+            or (w.isdigit() and len(w) == 3 and 100 <= int(w) <= 599)
+            for w in words
+        )
+    ):
+      return False
+  return (
+      _scrub_text_at_depth(
+          val, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      == val
+  )
+
+
+def _has_lower_failure_status_in_safe_json(
+    val: Any,
+    _json_depth: int = 0,
+    *,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> bool:
+  if (
+      _json_depth > 8
+      or _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+      or not isinstance(val, dict)
+  ):
+    return False
+  for k, v in val.items():
+    if str(k).lower() not in _COOKIE_DIAG_SAFE_KEYS:
+      continue
+    if isinstance(v, str) and _is_lower_cookie_diag_str(
+        v, _depth=_depth, _cookie_depth=_cookie_depth
+    ):
+      return True
+    if isinstance(v, dict) and _has_lower_failure_status_in_safe_json(
+        v, _json_depth + 1, _depth=_depth, _cookie_depth=_cookie_depth
+    ):
+      return True
+    if isinstance(v, list) and any(
+        (
+            isinstance(el, str)
+            and _is_lower_cookie_diag_str(
+                el, _depth=_depth, _cookie_depth=_cookie_depth
+            )
+        )
+        or (
+            isinstance(el, dict)
+            and _has_lower_failure_status_in_safe_json(
+                el, _json_depth + 1, _depth=_depth, _cookie_depth=_cookie_depth
+            )
+        )
+        for el in v
+    ):
+      return True
+  return False
+
+
+def _scrub_cookie_diag_json_dict(
+    parsed: dict[str, Any],
+    *,
+    ensure_ascii: bool,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> str | None:
+  scrubbed_dict: dict[str, Any] = {}
+  changed = False
+  for k, v in parsed.items():
+    k_low = str(k).lower()
+    if k_low in _COOKIE_DIAG_SAFE_KEYS:
+      sv = _scrub_cookie_diag_json_value(
+          v, key_low=k_low, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+      if sv != v or type(sv) is not type(v):
+        changed = True
+    else:
+      sv = "[REDACTED]"
+      changed = True
+    scrubbed_dict[k] = sv
+  if not changed:
+    return None
+  return json.dumps(scrubbed_dict, ensure_ascii=ensure_ascii)
+
+
+def _scan_cookie_diag_container_end(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+) -> tuple[int, str | None] | None:
+  """Returns ``(end, scrubbed_or_none)`` for a balanced diagnostic container."""
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+      or pos >= len(text)
+      or text[pos] not in ("{", "[", "(")
+  ):
+    return None
+  if diag_cont_cache is not None:
+    cache_key = (pos, in_escaped_json, cont_end_fn is not None)
+    if cache_key in diag_cont_cache:
+      return diag_cont_cache[cache_key]
+    res = _scan_cookie_diag_container_end_uncached(
+        text,
+        pos,
+        in_escaped_json=in_escaped_json,
+        cont_end_fn=cont_end_fn,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+    )
+    diag_cont_cache[cache_key] = res
+    return res
+  return _scan_cookie_diag_container_end_uncached(
+      text,
+      pos,
+      in_escaped_json=in_escaped_json,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+  )
+
+
+def _scan_cookie_diag_container_end_uncached(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+) -> tuple[int, str | None] | None:
+  if cont_end_fn is not None:
+    cont_end = cont_end_fn(pos)
+    esc_quote_mode = in_escaped_json or (
+        cont_end is not None
+        and _is_local_edq_cookie_container(text[pos:cont_end])
+    )
+  else:
+    cont_end, _, esc_quote_mode = _find_cookie_diag_container_end(
+        text,
+        pos,
+        max_len=65536,
+        esc_quote_mode=in_escaped_json,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+    )
+  if cont_end is None:
+    return None
+  cont_text = text[pos:cont_end]
+  if esc_quote_mode:
+    try:
+      candidate = json.loads('"' + cont_text + '"')
+    except ValueError:
+      return None
+    if not isinstance(candidate, str):
+      return None
+  else:
+    candidate = cont_text
+  if "\n" in candidate or "\r" in candidate:
+    return None
+  has_crit = _CRITICAL_ERROR_MARKERS_RE.search(candidate) is not None
+  str_ok = _is_safe_cookie_diag_str if has_crit else _is_lower_cookie_diag_str
+  if candidate.startswith("{"):
+    if (
+        not has_crit
+        and '"' in candidate
+        and "\\" not in candidate
+        and _COOKIE_DIAG_SAFE_KEYS_SCAN_RE.search(candidate) is None
+    ):
+      return None
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+      out_obj: dict[str, Any] = {}
+      for k, v in pairs:
+        if k in out_obj:
+          raise ValueError("duplicate key")
+        out_obj[k] = v
+      return out_obj
+
+    try:
+      parsed = json.loads(candidate, object_pairs_hook=_no_dup_pairs)
+    except (ValueError, RecursionError):
+      if candidate.startswith("{") and candidate.endswith("}"):
+        inner = candidate[1:-1].strip()
+        if not any(ch in inner for ch in ('"', "'", ":", "=")) and str_ok(
+            inner, _depth=_depth, _cookie_depth=_cookie_depth
+        ):
+          return (cont_end, None)
+      return None
+    if not isinstance(parsed, dict):
+      return None
+    if not has_crit and (
+        not parsed
+        or not _has_lower_failure_status_in_safe_json(
+            parsed, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+    ):
+      return None
+    scrubbed = _scrub_cookie_diag_json_dict(
+        parsed,
+        ensure_ascii=cont_text.isascii(),
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+    )
+    if scrubbed is None:
+      return (cont_end, None)
+  elif candidate and candidate[0] in ("[", "("):
+    inner = candidate[1:-1].strip()
+    if str_ok(inner, _depth=_depth, _cookie_depth=_cookie_depth):
+      return (cont_end, None)
+    if (
+        len(inner) >= 2
+        and inner[0] == inner[-1]
+        and inner[0] in ('"', "'")
+        and inner[0] not in inner[1:-1]
+        and str_ok(inner[1:-1], _depth=_depth, _cookie_depth=_cookie_depth)
+    ):
+      return (cont_end, None)
+    if candidate[0] == "[":
+      try:
+        parsed = json.loads(candidate)
+      except (ValueError, RecursionError):
+        return None
+      if isinstance(parsed, list) and parsed:
+        if all(
+            isinstance(el, str)
+            and str_ok(el, _depth=_depth, _cookie_depth=_cookie_depth)
+            for el in parsed
+        ):
+          return (cont_end, None)
+        if has_crit:
+          scrubbed_list = [
+              _scrub_cookie_diag_json_value(
+                  el, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+              for el in parsed
+          ]
+          if scrubbed_list == parsed:
+            return (cont_end, None)
+          scrubbed = json.dumps(scrubbed_list, ensure_ascii=cont_text.isascii())
+        else:
+          return None
+      else:
+        return None
+    else:
+      return None
+  else:
+    return None
+  if esc_quote_mode:
+    return (
+        cont_end,
+        json.dumps(scrubbed, ensure_ascii=cont_text.isascii())[1:-1],
+    )
+  return (cont_end, scrubbed)
+
+
+def _skip_cookie_hws(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> int:
+  """Advances past horizontal whitespace (and escaped \\t when in JSON)."""
+  n = len(text)
+  p = pos
+  while p < n:
+    if text[p] in (" ", "\t"):
+      p += 1
+    elif in_escaped_json and text[p] == "\\":
+      bs = 0
+      while p + bs < n and text[p + bs] == "\\":
+        bs += 1
+      if bs % 2 == 1 and p + bs < n and text[p + bs] == "t":
+        p += bs + 1
+        continue
+      break
+    else:
+      break
+  return p
+
+
+def _is_cookie_header_end(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``pos`` is at a Cookie header terminator."""
+  n = len(text)
+  p = pos
+  while True:
+    if p >= n:
+      return True
+    ch = text[p]
+    if ch in ("\r", "\n", ";", ")", "]", "}"):
+      return True
+    if in_escaped_json and ch == '"':
+      return True
+    if ch == "\\":
+      bs = 0
+      while p + bs < n and text[p + bs] == "\\":
+        bs += 1
+      after = p + bs
+      if bs % 2 == 1:
+        if after < n and text[after] in ("r", "n"):
+          return True
+        if in_escaped_json:
+          if after < n and text[after] == "t":
+            p = _skip_cookie_hws(text, after + 1, in_escaped_json=True)
+            continue
+          return False
+        if after < n and text[after] == "t":
+          return False
+        p = _skip_cookie_hws(text, after, in_escaped_json=False)
+        continue
+      p = _skip_cookie_hws(text, after, in_escaped_json=in_escaped_json)
+      continue
+    return False
+
+
+def _skip_cookie_benign_bs_runs(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> int:
+  """Skips benign backslash runs and trailing horizontal whitespace."""
+  n = len(text)
+  p = pos
+  while p < n and text[p] == "\\":
+    bs = 0
+    while p + bs < n and text[p + bs] == "\\":
+      bs += 1
+    after = p + bs
+    if bs % 2 == 1:
+      if in_escaped_json:
+        if after < n and text[after] == "t":
+          p = _skip_cookie_hws(text, after + 1, in_escaped_json=True)
+          continue
+        if after < n and text[after] in ("r", "n", '"') and bs > 1:
+          p += bs - 1
+        break
+      if after < n and text[after] in ("r", "n", "t", '"', "'"):
+        if bs > 1:
+          p += bs - 1
+        break
+      p = _skip_cookie_hws(text, after, in_escaped_json=False)
+      continue
+    p = _skip_cookie_hws(text, after, in_escaped_json=in_escaped_json)
+  return p
+
+
+def _advance_cookie_sep(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    allow_comma: bool = True,
+    allow_bs: bool = True,
+) -> tuple[int, bool, bool]:
+  """Advances past Kleene-closed Cookie separators and horizontal whitespace."""
+  n = len(text)
+  p = pos
+  saw_semi = False
+  saw_comma = False
+  while p < n:
+    ch = text[p]
+    if ch == " " or ch == "\t":
+      p += 1
+      continue
+    if ch == ";":
+      saw_semi = True
+      p += 1
+      continue
+    if allow_comma and ch == ",":
+      saw_comma = True
+      p += 1
+      continue
+    if ch == "\\":
+      nxt_p = _skip_cookie_hws(text, p, in_escaped_json=in_escaped_json)
+      if nxt_p != p:
+        p = nxt_p
+        continue
+      if allow_bs:
+        probe = _skip_cookie_benign_bs_runs(
+            text, p, in_escaped_json=in_escaped_json
+        )
+        if (
+            probe > p
+            and probe < n
+            and (text[probe] == ";" or (allow_comma and text[probe] == ","))
+        ):
+          p = probe
+          continue
+    break
+  return p, saw_semi, saw_comma
+
+
+_COOKIE_PROSE_NOTE_LABELS = frozenset(
+    {
+        "note",
+        "notes",
+        "info",
+        "warn",
+        "warning",
+        "hint",
+        "tip",
+        "action",
+        "error",
+        "err",
+        "reason",
+        "status",
+        "detail",
+        "details",
+        "msg",
+        "message",
+    }
+)
+_PROSE_JSON_OBJ_TAG = object()
+
+
+def _is_clean_colon_note(
+    seg: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True for clean prose ``label: note`` segments."""
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  m = re.fullmatch(
+      r"\s*([A-Za-z_][A-Za-z0-9_-]{0,24})\s*:\s*([^=:{}[\]\"']+)", seg
+  )
+  if (
+      m is None
+      or _scrub_text_at_depth(
+          seg, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      != seg
+  ):
+    return False
+  label = m.group(1).lower()
+  if label not in _COOKIE_PROSE_NOTE_LABELS:
+    return False
+  rhs = m.group(2).strip()
+  if any(c.isspace() for c in rhs):
+    return not _has_suspicious_cookie_diag_content(seg)
+  return (
+      _is_safe_cookie_diag_word(rhs)
+      or (rhs.isdigit() and len(rhs) == 3 and 100 <= int(rhs) <= 599)
+      or _is_safe_cookie_diag_str(
+          rhs, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+  )
+
+
+_COOKIE_URL_SAFE_QUERY_KEYS = frozenset(
+    {"lang", "hl", "locale", "v", "page", "tab"}
+)
+
+
+def _is_cookie_url_paren(
+    inner: str,
+    *,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> bool:
+  """Returns True when ``inner`` looks like a plain URL or mailto reference."""
+  if '"' in inner or "'" in inner:
+    return False
+  if "=" not in inner:
+    return (
+        "://" in inner
+        or inner.lstrip().lower().startswith(("http:", "https:", "mailto:"))
+    ) and not _has_suspicious_cookie_diag_content(inner)
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+      or inner != inner.strip()
+      or any(c.isspace() for c in inner)
+      or not inner.lower().startswith(("http://", "https://", "mailto:"))
+      or _has_suspicious_cookie_diag_content(inner)
+  ):
+    return False
+  try:
+    parsed = urllib.parse.urlsplit(inner)
+  except ValueError:
+    return False
+  if (
+      not parsed.query
+      or "=" in parsed.netloc
+      or "=" in parsed.path
+      or "=" in parsed.fragment
+  ):
+    return False
+  params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+  if not params:
+    return False
+  for qk, qv in params:
+    qk_low = qk.lower()
+    if is_sensitive_key(qk) or (
+        qk_low not in _COOKIE_DIAG_SAFE_KEYS
+        and qk_low not in _COOKIE_URL_SAFE_QUERY_KEYS
+    ):
+      return False
+    if qv and not (
+        _is_safe_cookie_diag_rhs(qv, _depth=_depth, _cookie_depth=_cookie_depth)
+        or (
+            qk_low in ("lang", "hl", "locale")
+            and _COOKIE_URL_LANG_LOCALE_RE.fullmatch(qv) is not None
+            and not is_sensitive_key(qv)
+        )
+        or (
+            qk_low == "v"
+            and _COOKIE_URL_VERSION_VAL_RE.fullmatch(qv) is not None
+        )
+        or (
+            qk_low in ("page", "tab")
+            and (
+                qv.lower() in _COOKIE_URL_SAFE_NAV_VALUES
+                or _is_safe_cookie_diag_word(qv)
+                or (qv.isdigit() and len(qv) <= 4)
+            )
+            and not _has_suspicious_cookie_diag_content(qv)
+        )
+    ):
+      return False
+  return (
+      _scrub_text_at_depth(
+          inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      == inner
+  )
+
+
+def _is_cookie_json_dict_or_list(
+    raw_cont: str, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``raw_cont`` parses as a JSON object or array."""
+  if in_escaped_json and '\\"' in raw_cont:
+    try:
+      cand = json.loads('"' + raw_cont + '"')
+    except ValueError:
+      cand = raw_cont
+  else:
+    cand = raw_cont
+  if not isinstance(cand, str):
+    return False
+  try:
+    parsed = json.loads(cand)
+  except (ValueError, RecursionError):
+    return False
+  return isinstance(parsed, (dict, list))
+
+
+def _strip_cookie_diag_kv_hws(s: str, *, in_escaped_json: bool) -> str:
+  """Strips spaces, tabs, and JSON-escaped ``\\t`` runs from KV ends."""
+  s = s.strip()
+  if not in_escaped_json:
+    return s
+  while len(s) >= 2:
+    if s.endswith("\\t"):
+      s = s[:-2].strip()
+      continue
+    if s.startswith("\\t"):
+      s = s[2:].strip()
+      continue
+    break
+  return s
+
+
+def _is_safe_cookie_diag_kv_phrase(
+    seg: str,
+    *,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> bool:
+  """Returns True when ``seg`` is a safe diagnostic ``key=val`` phrase."""
+  if "=" not in seg or any(c in seg for c in ("\n", "\r", '"', "'")):
+    return False
+  k, _, v = seg.partition("=")
+  k_s = _strip_cookie_diag_kv_hws(k, in_escaped_json=in_escaped_json).lower()
+  v_s = _strip_cookie_diag_kv_hws(v, in_escaped_json=in_escaped_json)
+  if not k_s or any(c.isspace() for c in k_s):
+    return False
+  if not v_s:
+    return False
+  if k_s == "samesite":
+    return _is_safe_samesite_rhs(
+        v_s, _depth=_depth, _cookie_depth=_cookie_depth
+    )
+  if k_s not in _COOKIE_DIAG_SAFE_KEYS:
+    return False
+  if _is_safe_cookie_diag_str(
+      v_s, _depth=_depth, _cookie_depth=_cookie_depth
+  ) or _is_lower_cookie_diag_str(
+      v_s, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    return True
+  v_words = [w for t in v_s.split() if (w := t.strip(".,!?:()[]{}"))]
+  if (
+      len(v_words) >= 2
+      and not _has_suspicious_cookie_diag_content(v_s)
+      and all(
+          _is_allowed_cookie_diag_word_in_context(
+              v_words[i],
+              v_words[i - 1].lower() if i > 0 else "",
+              v_words[i + 1].lower() if i + 1 < len(v_words) else "",
+              before_toks=v_words[:i],
+          )
+          for i in range(len(v_words))
+      )
+      and any(
+          _is_safe_cookie_diag_word(w)
+          or _CRITICAL_ERROR_MARKERS_RE.fullmatch(w) is not None
+          or w.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+          or _COOKIE_DURATION_TOKEN_RE.fullmatch(w) is not None
+          for w in v_words
+      )
+      and (
+          _scrub_text_at_depth(
+              v_s, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+          )
+          == v_s
+      )
+  ):
+    return True
+  parts = v_s.split(None, 1)
+  if len(parts) != 2:
+    return False
+  val_tok, tail = parts
+  if not (
+      _is_safe_cookie_diag_str(
+          val_tok, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+      or _is_lower_cookie_diag_str(
+          val_tok, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+  ):
+    return False
+  if _has_suspicious_cookie_diag_content(tail):
+    return False
+  tail_words = [w for t in tail.split() if (w := t.strip(".,!?:()[]{}"))]
+  if not tail_words:
+    return False
+  for i, tw in enumerate(tail_words):
+    prev_tw = val_tok.lower() if i == 0 else tail_words[i - 1].lower()
+    next_tw = tail_words[i + 1].lower() if i + 1 < len(tail_words) else ""
+    if not _is_allowed_cookie_diag_word_in_context(
+        tw, prev_tw, next_tw, before_toks=tail_words[:i]
+    ):
+      return False
+  return (
+      _scrub_text_at_depth(
+          tail, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      == tail
+  )
+
+
+def _is_cookie_diag_container_prose(
+    inner: str, *, _depth: int = 0, _cookie_depth: int = 0
+) -> bool:
+  """Returns True for single-line non-JSON diagnostic prose containers."""
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  if (
+      not inner
+      or any(ch in inner for ch in ("\n", "\r", '"'))
+      or not _has_only_cookie_prose_apostrophes(inner)
+      or not any(c.isspace() for c in inner)
+  ):
+    return False
+  segs = [s.strip() for s in re.split(r"[;,]", inner) if s.strip()]
+  if not segs:
+    return False
+  saw_safe_kv = False
+  for seg in segs:
+    if "=" in seg:
+      if not _is_safe_cookie_diag_kv_phrase(
+          seg, _depth=_depth, _cookie_depth=_cookie_depth
+      ):
+        return False
+      saw_safe_kv = True
+      continue
+    if any(ch in seg for ch in ("{", "}", "[", "]")):
+      return False
+    if ":" in seg:
+      if not _is_clean_colon_note(
+          seg, _depth=_depth, _cookie_depth=_cookie_depth
+      ):
+        return False
+      continue
+    if _has_suspicious_cookie_diag_content(
+        seg
+    ) or _has_unallowlisted_standalone_cookie_item(seg):
+      return False
+    if (
+        _scrub_text_at_depth(
+            seg, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+        )
+        != seg
+    ):
+      return False
+  return saw_safe_kv
+
+
+def _is_secret_bearing_cookie_paren(
+    text: str,
+    pos: int,
+    end_pos: int,
+    *,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+) -> bool:
+  """Returns True when ``(...)`` holds unredacted Cookie secrets or KVs."""
+  if (
+      pos >= end_pos
+      or text[pos] != "("
+      or _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return False
+  if (
+      _scan_cookie_diag_container_end(
+          text,
+          pos,
+          in_escaped_json=in_escaped_json,
+          cont_end_fn=lambda p: end_pos if p == pos else None,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          diag_cont_cache=diag_cont_cache,
+          line_last_edq=line_last_edq,
+          edq_memo=edq_memo,
+      )
+      is not None
+  ):
+    return False
+  raw = text[pos:end_pos]
+  cand = _decode_cookie_container_for_check(raw, esc_quote_mode=in_escaped_json)
+  if len(cand) < 2:
+    return False
+  inner = cand[1:-1]
+  if _is_cookie_url_paren(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ) or _is_cookie_diag_container_prose(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    return False
+  scrub_res = _scrub_cookie_text_once(
+      raw[1:-1],
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      esc_quote_mode=in_escaped_json,
+      cache=scrubbed_cont_cache,
+      cache_key=(pos + 1, end_pos - 1, in_escaped_json),
+  )
+  if scrub_res is None:
+    return True
+  dec_inner, scrubbed_dec, _ = scrub_res
+  dec_cand = f"({dec_inner})" if dec_inner != inner else cand
+  if (
+      ("=" in dec_inner or ":" in dec_inner)
+      and _has_unredacted_cookie_kv_or_repr(
+          dec_cand,
+          dec_inner,
+          scrubbed_inner=scrubbed_dec,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+      )
+  ) or (scrubbed_dec != dec_inner):
+    return True
+  if "=" not in dec_inner and not _is_cookie_url_paren(
+      dec_inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    stripped = dec_inner.strip()
+    paren_words: list[str] = []
+    for chunk in stripped.replace(",", " ").replace(";", " ").split():
+      w = chunk.strip(".,!?()[]{}\"':\\")
+      if w:
+        paren_words.append(w)
+        if ":" in w and not w.replace(":", "").isdigit():
+          for sub in w.split(":"):
+            sub_w = sub.strip(".,!?()[]{}\"'\\")
+            if sub_w:
+              paren_words.append(sub_w)
+    if paren_words and any(
+        _is_opaque_or_unclosed_quoted_cookie_tok(
+            w, opaque_tok_cache=opaque_tok_cache
+        )
+        for w in paren_words
+    ):
+      return True
+  return False
+
+
+def _is_cookie_non_prose_container(
+    text: str,
+    pos: int,
+    end_pos: int,
+    *,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+) -> bool:
+  """Returns True when ``{...}`` or ``[...]`` is not plain prose."""
+  if pos >= end_pos or text[pos] not in ("{", "["):
+    return False
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+  ):
+    return True
+  cache_key = (pos, end_pos, in_escaped_json)
+  if non_prose_cache is not None and cache_key in non_prose_cache:
+    return non_prose_cache[cache_key]
+
+  def _ret(res: bool) -> bool:
+    if non_prose_cache is not None:
+      non_prose_cache[cache_key] = res
+    return res
+
+  raw = text[pos:end_pos]
+  candidate = _decode_cookie_container_for_check(
+      raw, esc_quote_mode=in_escaped_json
+  )
+  if len(candidate) < 2:
+    return _ret(False)
+  inner = candidate[1:-1]
+  if candidate[0] == "[" and _is_cookie_url_paren(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    return _ret(False)
+  if (
+      any(c.isspace() for c in inner)
+      and _CRITICAL_ERROR_MARKERS_RE.search(inner) is not None
+      and not _is_cookie_json_dict_or_list(candidate, in_escaped_json=False)
+  ):
+    scrub_res = _scrub_cookie_text_once(
+        raw[1:-1],
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        esc_quote_mode=in_escaped_json,
+        cache=scrubbed_cont_cache,
+        cache_key=(pos + 1, end_pos - 1, in_escaped_json),
+    )
+    if scrub_res is None:
+      return _ret(True)
+    dec_inner, scrubbed_dec, _ = scrub_res
+    if not _has_unredacted_cookie_kv_or_repr(
+        candidate,
+        inner,
+        scrubbed_inner=(scrubbed_dec if dec_inner == inner else None),
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+    ) and (
+        (scrubbed_dec == dec_inner)
+        if dec_inner == inner
+        else (
+            _scrub_text_at_depth(
+                inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+            )
+            == inner
+        )
+    ):
+      return _ret(False)
+  if (
+      candidate[0] == "["
+      and not any(c in inner for c in ('"', "'", "=", "{", "["))
+      and _is_clean_colon_note(
+          inner, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+  ):
+    return _ret(False)
+  if candidate[0] == "[":
+    try:
+      parsed_list = json.loads(candidate)
+    except (ValueError, RecursionError):
+      parsed_list = None
+    if (
+        isinstance(parsed_list, list)
+        and parsed_list
+        and all(
+            isinstance(el, str)
+            and any(c.isspace() for c in el.strip())
+            and not any(ch in el for ch in ("=", "\n", "\r"))
+            and not _has_suspicious_cookie_diag_content(el)
+            and _scrub_text_at_depth(
+                el, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+            )
+            == el
+            for el in parsed_list
+        )
+    ):
+      return _ret(False)
+  if candidate[0] == "{" and ("\\" in inner or any(c.isspace() for c in inner)):
+    try:
+      parsed_dict = json.loads(
+          candidate,
+          object_pairs_hook=lambda pairs: (_PROSE_JSON_OBJ_TAG, pairs),
+      )
+    except (ValueError, RecursionError):
+      parsed_dict = None
+    if (
+        isinstance(parsed_dict, tuple)
+        and len(parsed_dict) == 2
+        and parsed_dict[0] is _PROSE_JSON_OBJ_TAG
+        and bool(parsed_dict[1])
+    ):
+      saw_prose_str = False
+
+      def _is_clean_prose_json(
+          obj: Any, depth: int = 0, key_low: str = ""
+      ) -> bool:
+        nonlocal saw_prose_str
+        if depth > 4:
+          return False
+        if obj is None or isinstance(obj, bool):
+          return True
+        if isinstance(obj, (int, float)):
+          return obj == obj and abs(obj) <= 1_000_000_000
+        if isinstance(obj, str):
+          if _is_clean_cookie_prose_str(
+              obj, _depth=_depth, _cookie_depth=_cookie_depth
+          ):
+            saw_prose_str = True
+            return True
+          if key_low in _COOKIE_DIAG_SAFE_KEYS and (
+              _is_safe_cookie_diag_str(
+                  obj, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+              or _is_lower_cookie_diag_str(
+                  obj, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+          ):
+            return True
+          return False
+        if isinstance(obj, list):
+          return bool(obj) and all(
+              _is_clean_prose_json(item, depth + 1) for item in obj
+          )
+        if (
+            isinstance(obj, tuple)
+            and len(obj) == 2
+            and obj[0] is _PROSE_JSON_OBJ_TAG
+        ):
+          pairs = obj[1]
+          if not pairs:
+            return False
+          for k, v in pairs:
+            if not isinstance(k, str):
+              return False
+            base_k = (
+                re.sub(r"#(?:[2-9]|[1-9]\d+)$", "", k)
+                if re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_.-]*#(?:[2-9]|[1-9]\d+)", k
+                )
+                else k
+            )
+            if (
+                is_sensitive_key(k)
+                or is_sensitive_key(base_k)
+                or _has_suspicious_cookie_diag_content(base_k)
+                or not _is_clean_prose_json(v, depth + 1, base_k.lower())
+            ):
+              return False
+          return True
+        return False
+
+      if _is_clean_prose_json(parsed_dict) and saw_prose_str:
+        return _ret(False)
+  if _is_cookie_diag_container_prose(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    return _ret(False)
+  return _ret(
+      not (
+          any(c.isspace() for c in inner)
+          and not any(c in inner for c in ("=", ":", '"'))
+          and _has_only_cookie_prose_apostrophes(inner)
+          and not _has_suspicious_cookie_diag_content(inner)
+          and not _has_unallowlisted_standalone_cookie_item(inner)
+      )
+  )
+
+
+_COOKIE_OPAQUE_SNAKE_PARTS = frozenset(
+    {
+        "auth",
+        "cert",
+        "certs",
+        "code",
+        "codes",
+        "cred",
+        "creds",
+        "csrf",
+        "hash",
+        "hashes",
+        "hmac",
+        "jwts",
+        "keys",
+        "nonce",
+        "nonces",
+        "oauth",
+        "otps",
+        "pass",
+        "pins",
+        "priv",
+        "pwds",
+        "salt",
+        "salts",
+        "secs",
+        "seed",
+        "seeds",
+        "sess",
+        "sids",
+        "sign",
+        "ssns",
+        "toks",
+        "uids",
+        "user",
+        "users",
+        "usrs",
+        "vals",
+    }
+)
+_COOKIE_PROSE_SNAKE_RE = re.compile(r"([a-z]{4,15})_([a-z]{4,15})")
+_ASCII_VOWELS = frozenset("aeiouy")
+
+
+def _is_ordinary_lowercase_word(word: str) -> bool:
+  """Returns True when ``word`` has both vowel and consonant characters."""
+  return any(c in _ASCII_VOWELS for c in word) and any(
+      c not in _ASCII_VOWELS for c in word
+  )
+
+
+def _is_opaque_nameless_cookie_token(
+    tok: str, *, opaque_tok_cache: dict[str, bool] | None = None
+) -> bool:
+  """Returns True when a bare token looks like an opaque nameless cookie."""
+  if opaque_tok_cache is not None and tok in opaque_tok_cache:
+    return opaque_tok_cache[tok]
+
+  def _ret(res: bool) -> bool:
+    if opaque_tok_cache is not None:
+      opaque_tok_cache[tok] = res
+    return res
+
+  if (
+      not tok
+      or tok[0] in ('"', "'", "\\")
+      or "=" in tok
+      or ":" in tok
+      or any(c.isspace() for c in tok)
+  ):
+    return _ret(False)
+  low = tok.lower()
+  if (
+      _CRITICAL_ERROR_MARKERS_RE.fullmatch(tok) is not None
+      or _is_safe_cookie_diag_word(tok)
+      or low in _COOKIE_DIAG_SAFE_WORDS
+      or low in _COOKIE_DIAG_PROSE_STOPWORDS
+      or low in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      or low in _COOKIE_DIAG_LABEL_WORDS
+      or low in _COOKIE_DIAG_LABEL_INDEX_WORDS
+      or low in _SET_COOKIE_BOOL_ATTRS
+  ):
+    return _ret(False)
+  if is_sensitive_key(tok):
+    return _ret(True)
+  if low not in ("cookies", "sessions"):
+    m_stem = _COOKIE_DIAG_SENSITIVE_STEMS_RE.search(low)
+    if m_stem is not None and len(low) > len(m_stem.group(0)):
+      return _ret(True)
+  if len(tok) <= 19 and tok.isascii() and tok.isalpha() and tok.islower():
+    return _ret(False)
+  m_snake = _COOKIE_PROSE_SNAKE_RE.fullmatch(tok)
+  if m_snake is not None:
+    p1, p2 = m_snake.group(1), m_snake.group(2)
+    is_diag_code_pair = p2 in ("code", "codes") and (
+        p1 in _COOKIE_SAFE_DIAG_CODE_PREFIXES
+        or p1 in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+    )
+    has_opaque_part = not is_diag_code_pair and (
+        p1 in _COOKIE_OPAQUE_SNAKE_PARTS or p2 in _COOKIE_OPAQUE_SNAKE_PARTS
+    )
+    if (
+        not has_opaque_part
+        and p1 not in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS
+        and p2 not in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS
+        and not is_sensitive_key(p1)
+        and not is_sensitive_key(p2)
+        and _is_ordinary_lowercase_word(p1)
+        and _is_ordinary_lowercase_word(p2)
+    ):
+      return _ret(False)
+    return _ret(True)
+  if len(tok) >= 20:
+    return _ret(True)
+  if _COOKIE_VERSION_NUM_RE.fullmatch(tok) is not None:
+    return _ret(False)
+  has_digit = False
+  has_upper = False
+  has_lower = False
+  has_alpha = False
+  has_sym = False
+  for ch in tok:
+    if ch.isdigit():
+      has_digit = True
+    elif ch.isalpha():
+      has_alpha = True
+      if ch.isupper():
+        has_upper = True
+      elif ch.islower():
+        has_lower = True
+    elif ch in "%+/~.-_":
+      has_sym = True
+  if has_digit and has_alpha:
+    return _ret(True)
+  if has_digit and len(tok) >= 5 and tok.isdigit():
+    return _ret(True)
+  if has_sym:
+    return _ret(True)
+  if has_upper and has_lower:
+    return _ret(True)
+  return _ret(False)
+
+
+def _is_single_unclosed_quoted_cookie_tok(tok: str) -> bool:
+  """Returns True when ``tok`` is an unclosed single-token non-diag quote."""
+  if not tok:
+    return False
+  lbs = _odd_escaped_dq_lead_bs(tok, 0)
+  if lbs > 0:
+    body = tok[lbs + 1 :]
+  elif tok[0] in ('"', "'"):
+    body = tok[1:]
+  else:
+    return False
+  if not body or any(
+      c.isspace() or c in ('"', "'", "\\", "=", ":") for c in body
+  ):
+    return False
+  low = body.lower()
+  if (
+      _CRITICAL_ERROR_MARKERS_RE.fullmatch(body) is not None
+      or _is_safe_cookie_diag_word(body)
+      or low in _SAFE_AUTH_STATUS_VALUES
+      or low in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      or low in _COOKIE_DIAG_SAFE_WORDS
+      or low in _COOKIE_DIAG_PROSE_STOPWORDS
+      or low in _COOKIE_DIAG_LABEL_WORDS
+      or low in _COOKIE_DIAG_LABEL_INDEX_WORDS
+      or low in _SET_COOKIE_BOOL_ATTRS
+  ):
+    return False
+  return True
+
+
+def _is_opaque_or_unclosed_quoted_cookie_tok(
+    tok: str, *, opaque_tok_cache: dict[str, bool] | None = None
+) -> bool:
+  """Returns True for an opaque token or single-token unclosed quote."""
+  return _is_opaque_nameless_cookie_token(
+      tok, opaque_tok_cache=opaque_tok_cache
+  ) or _is_single_unclosed_quoted_cookie_tok(tok)
+
+
+_COOKIE_PROSE_TITLE_WORD_RE = re.compile(r"^[A-Z][a-z]{1,18}$")
+
+
+def _is_clean_semi_eol_quote_inner(
+    inner: str,
+    *,
+    require_lower_prose: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    opaque_tok_cache: dict[str, bool] | None = None,
+) -> bool:
+  """Returns True when an extracted cookie quote interior is clean prose."""
+  if (
+      len(inner) > 64
+      or any(c in ('"', "\\", "=", "{", "[", "(", ";") for c in inner)
+      or ("'" in inner and not _has_only_cookie_prose_apostrophes(inner))
+      or is_sensitive_key(inner, is_container=False)
+      or _has_suspicious_cookie_diag_content(inner)
+  ):
+    return False
+  if _is_safe_cookie_diag_str(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ) or _is_lower_cookie_diag_str(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    return True
+  if ":" in inner:
+    return False
+  if not require_lower_prose and (
+      _COOKIE_PROSE_TITLE_WORD_RE.fullmatch(inner) is not None
+  ):
+    return True
+  if _is_opaque_nameless_cookie_token(inner, opaque_tok_cache=opaque_tok_cache):
+    return False
+  words = [
+      w
+      for chunk in inner.replace(",", " ").replace(";", " ").split()
+      if (w := chunk.strip(".,!?()[]{}\"'"))
+  ]
+  if require_lower_prose and (
+      not words
+      or not all(
+          w.isascii() and w.isalpha() and (w.islower() or w == "I")
+          for w in words
+      )
+  ):
+    return False
+  return all(
+      not _is_opaque_or_unclosed_quoted_cookie_tok(
+          w, opaque_tok_cache=opaque_tok_cache
+      )
+      and not _is_opaque_nameless_cookie_token(
+          w, opaque_tok_cache=opaque_tok_cache
+      )
+      and not is_sensitive_key(w, is_container=False)
+      for w in words
+  )
+
+
+def _is_semi_eol_closed_secret_quote_seg(
+    tok: str,
+    end_q: int,
+    *,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    opaque_tok_cache: dict[str, bool] | None = None,
+) -> bool:
+  """True when closed-quote + trailing at EOL is not clean prose."""
+  inner = _extract_quoted_cookie_inner(tok, 0, end_q)
+  if inner is None:
+    return True
+  inner_ok = _is_clean_semi_eol_quote_inner(
+      inner,
+      require_lower_prose=False,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      opaque_tok_cache=opaque_tok_cache,
+  )
+  after_bs = _skip_cookie_benign_bs_runs(
+      tok, end_q, in_escaped_json=in_escaped_json
+  )
+  if after_bs >= len(tok):
+    if not inner_ok:
+      return True
+    return (
+        _scrub_text_at_depth(
+            tok, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+        )
+        != tok
+    )
+  has_gap = tok[after_bs].isspace() or any(
+      c.isspace() for c in tok[end_q:after_bs]
+  )
+  tail = tok[after_bs:].strip()
+  if not tail or not inner_ok:
+    return True
+  if not has_gap and all(c in ".!?" for c in tail):
+    return (
+        _scrub_text_at_depth(
+            tok, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+        )
+        != tok
+    )
+  if not has_gap:
+    return True
+  if any(
+      c in ("=", ":", "{", "[", "(") for c in tail
+  ) or _has_suspicious_cookie_diag_content(tail):
+    return True
+  if any(c in ('"', "'", "\\") for c in tail):
+    pos_t = 0
+    len_t = len(tail)
+    while pos_t < len_t:
+      while pos_t < len_t and (tail[pos_t].isspace() or tail[pos_t] in ",;.!?"):
+        pos_t += 1
+      if pos_t >= len_t:
+        break
+      if tail[pos_t] in ('"', "'") or _odd_escaped_dq_lead_bs(tail, pos_t) > 0:
+        tq_end = _scan_cookie_quoted_token_end(
+            tail, pos_t, in_escaped_json=in_escaped_json
+        )
+        if tq_end is None:
+          return True
+        tq_inner = _extract_quoted_cookie_inner(tail, pos_t, tq_end)
+        if not tq_inner or not _is_clean_semi_eol_quote_inner(
+            tq_inner,
+            require_lower_prose=True,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            opaque_tok_cache=opaque_tok_cache,
+        ):
+          return True
+        pos_t = tq_end
+      else:
+        tok_e = pos_t
+        while tok_e < len_t and not (
+            tail[tok_e].isspace() or tail[tok_e] in ('"', "'", "\\")
+        ):
+          tok_e += 1
+        if tok_e <= pos_t:
+          return True
+        w = tail[pos_t:tok_e].strip(".,!?()[]{}")
+        if w and (
+            _is_opaque_nameless_cookie_token(
+                w, opaque_tok_cache=opaque_tok_cache
+            )
+            or is_sensitive_key(w, is_container=False)
+        ):
+          return True
+        pos_t = tok_e
+  else:
+    for chunk in tail.replace(",", " ").replace(";", " ").split():
+      w = chunk.strip(".,!?()[]{}\"'")
+      if w and (
+          _is_opaque_nameless_cookie_token(w, opaque_tok_cache=opaque_tok_cache)
+          or is_sensitive_key(w, is_container=False)
+      ):
+        return True
+  return (
+      _scrub_text_at_depth(
+          tok, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      != tok
+  )
+
+
+def _is_semi_eol_unclosed_quoted_cookie_seg(
+    tok: str,
+    *,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    opaque_tok_cache: dict[str, bool] | None = None,
+) -> bool:
+  """True for an unclosed or trailing-secret quoted seg at EOL."""
+  if _is_single_unclosed_quoted_cookie_tok(tok):
+    return True
+  if not tok:
+    return False
+  lbs = _odd_escaped_dq_lead_bs(tok, 0)
+  if lbs > 0:
+    end_q = _scan_same_line_escaped_dq_end(tok, lbs - 1, lead_bs=lbs)[0]
+    if end_q is not None:
+      return _is_semi_eol_closed_secret_quote_seg(
+          tok,
+          end_q,
+          in_escaped_json=in_escaped_json,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          opaque_tok_cache=opaque_tok_cache,
+      )
+    body = tok[lbs + 1 :].strip()
+  elif tok[0] in ('"', "'"):
+    end_q = _scan_same_line_quote_end(tok, 0, in_escaped_json=in_escaped_json)
+    if end_q is not None:
+      return _is_semi_eol_closed_secret_quote_seg(
+          tok,
+          end_q,
+          in_escaped_json=in_escaped_json,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          opaque_tok_cache=opaque_tok_cache,
+      )
+    body = tok[1:].strip()
+  else:
+    return False
+  if not body or any(c in ("\r", "\n") for c in body):
+    return False
+  if len(tok) > 256 or "=" in body:
+    return True
+  if any(c in ('"', "\\", ":") for c in body):
+    return True
+  if "'" in body and not _has_only_cookie_prose_apostrophes(body):
+    return True
+  if _is_safe_cookie_diag_str(
+      body, _depth=_depth, _cookie_depth=_cookie_depth
+  ) or _is_lower_cookie_diag_str(
+      body, _depth=_depth, _cookie_depth=_cookie_depth
+  ):
+    return False
+  words = [w for t in body.split() if (w := t.strip(".,!?()[]{}"))]
+  if (
+      len(words) >= 2
+      and not _has_suspicious_cookie_diag_content(body)
+      and all(
+          _is_allowed_cookie_diag_word_in_context(
+              words[i],
+              words[i - 1].lower() if i > 0 else "",
+              words[i + 1].lower() if i + 1 < len(words) else "",
+              before_toks=words[:i],
+          )
+          for i in range(len(words))
+      )
+      and any(
+          _is_safe_cookie_diag_word(w)
+          or w.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+          or w.lower() in _COOKIE_MID_DIAG_EXTRA_WORDS
+          or _COOKIE_DURATION_TOKEN_RE.fullmatch(w) is not None
+          for w in words
+      )
+  ):
+    return False
+  return True
+
+
+def _opens_nested_quoted_cookie_hdr_at(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``pos`` starts a nested quoted Cookie header key."""
+  n = len(text)
+  if pos < 0 or pos >= n:
+    return False
+  lead_bs = _odd_escaped_dq_lead_bs(text, pos)
+  decoded_key: str | None = None
+  end_q: int | None = None
+  if lead_bs > 0:
+    edq_start = pos + lead_bs - 1
+    end_tok, _, close_start = _scan_same_line_escaped_dq_end(
+        text, edq_start, lead_bs=lead_bs
+    )
+    if end_tok is None or close_start <= edq_start + 1:
+      return False
+    end_q = end_tok
+    decoded_key = _decode_escaped_quoted_kv_key(
+        text[edq_start + 2 : close_start]
+    )
+  elif text[pos] in ('"', "'"):
+    end_q = _scan_same_line_quote_end(
+        text, pos, in_escaped_json=in_escaped_json
+    )
+    if end_q is None or end_q - pos < 2:
+      return False
+    inner = text[pos + 1 : end_q - 1]
+    decoded_key = (
+        _decode_quoted_kv_key(text[pos:end_q]) if text[pos] == '"' else inner
+    )
+  else:
+    return False
+  if decoded_key is None or end_q is None:
+    return False
+  conn_m = _QUOTED_STRUCTURAL_CONN_RE.match(
+      text, end_q
+  ) or _QUOTED_CONN_RE.match(text, end_q)
+  if conn_m is None or not conn_m.group(0).rstrip().endswith(":"):
+    return False
+  return _is_cookie_header_key_norm(_normalize_key_name(decoded_key))
+
+
+CookieMidSegCacheKey = tuple[int, bool, bool, bool, bool, int, int]
+CookieMidSegCache = dict[CookieMidSegCacheKey, tuple[str, int] | None]
+CookieChainCacheKey = tuple[
+    int, str, bool, bool, bool, bool, bool, bool, bool, bool, int, int
+]
+CookieChainCache = dict[CookieChainCacheKey, bool]
+_MID_SEG_SPECIAL_CHARS = frozenset(";,)]}\r\n\\'\"{[(")
+
+
+def _scan_cookie_mid_segment(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    from_semi: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    line_last_edq: int | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+) -> tuple[str, int] | None:
+  """Scans one mid-header cookie segment as ``DIAG`` or ``REDACT``."""
+  cache_key: CookieMidSegCacheKey = (
+      pos,
+      in_escaped_json,
+      has_unclosed_sq,
+      has_unclosed_dq,
+      from_semi,
+      _depth,
+      _cookie_depth,
+  )
+  if mid_seg_cache is not None and cache_key in mid_seg_cache:
+    return mid_seg_cache[cache_key]
+
+  def _ret(res: tuple[str, int] | None) -> tuple[str, int] | None:
+    if mid_seg_cache is not None:
+      mid_seg_cache[cache_key] = res
+    return res
+
+  n = len(text)
+  if (
+      pos >= n
+      or text[pos].isspace()
+      or (in_escaped_json and text[pos] == '"')
+      or _is_cookie_header_end(text, pos, in_escaped_json=in_escaped_json)
+  ):
+    return _ret(None)
+  if text[pos] == "=":
+    nxt = pos + 1
+    if (
+        nxt >= n
+        or text[nxt] in (";", ",", ")", "]", "}", "\r", "\n")
+        or (in_escaped_json and text[nxt] == '"')
+        or _is_cookie_header_end(text, nxt, in_escaped_json=in_escaped_json)
+    ):
+      return _ret(("REDACT", nxt))
+    k = _skip_cookie_hws(text, nxt, in_escaped_json=in_escaped_json)
+    if k > nxt:
+      if (
+          k >= n
+          or text[k] in (";", ",", ")", "]", "}", "\r", "\n")
+          or (in_escaped_json and text[k] == '"')
+          or _is_cookie_header_end(text, k, in_escaped_json=in_escaped_json)
+      ):
+        return _ret(("REDACT", nxt))
+      nxt = k
+    if text[nxt] in ('"', "'") or _odd_escaped_dq_lead_bs(text, nxt) > 0:
+      q_end = _scan_cookie_quoted_token_end(
+          text,
+          nxt,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+      )
+      if q_end is not None:
+        return _ret(("REDACT", q_end))
+    v_end = nxt
+    while v_end < n:
+      ch = text[v_end]
+      if ch.isspace() or ch in (";", ",", ")", "]", "}", '"', "'"):
+        break
+      if ch == "\\":
+        bs_end = v_end
+        while bs_end < n and text[bs_end] == "\\":
+          bs_end += 1
+        if (bs_end - v_end) % 2 == 1 and bs_end < n:
+          esc_ch = text[bs_end]
+          if esc_ch in ("r", "n", "t") or (in_escaped_json and esc_ch == '"'):
+            break
+        bs_after = _skip_cookie_benign_bs_runs(
+            text, v_end, in_escaped_json=in_escaped_json
+        )
+        if bs_after > v_end and (
+            bs_after >= n
+            or text[bs_after] in (";", ",", ")", "]", "}", "\r", "\n")
+            or _is_cookie_header_end(
+                text, bs_after, in_escaped_json=in_escaped_json
+            )
+        ):
+          break
+        v_end = bs_end
+        continue
+      v_end += 1
+    if v_end > nxt:
+      return _ret(("REDACT", v_end))
+    bs_after = _skip_cookie_benign_bs_runs(
+        text, nxt, in_escaped_json=in_escaped_json
+    )
+    if _is_cookie_header_end(
+        text, bs_after, in_escaped_json=in_escaped_json
+    ) or (bs_after < n and text[bs_after] in (";", ",", ")", "]", "}")):
+      return _ret(("REDACT", nxt))
+    return _ret(None)
+  if text[pos] in "{[(":
+    return _ret(None)
+  if _is_nested_cookie_hdr_at(text, pos):
+    return _ret(None)
+  lead_q_end: int | None = None
+  lead_bs_pos = _odd_escaped_dq_lead_bs(text, pos)
+  if lead_bs_pos > 0 or text[pos] in ('"', "'"):
+    if _opens_nested_quoted_cookie_hdr_at(
+        text, pos, in_escaped_json=in_escaped_json
+    ):
+      return _ret(None)
+    if not from_semi:
+      if lead_bs_pos > 0 and _quote_opens_kv_at(
+          text,
+          pos + lead_bs_pos - 1,
+          escaped_dq=True,
+          allow_semicolon_key=True,
+          allow_eq_connector=False,
+      ):
+        return _ret(None)
+      if lead_bs_pos == 0 and _quote_opens_kv_at(
+          text,
+          pos,
+          escaped_dq=False,
+          allow_semicolon_key=True,
+          allow_eq_connector=False,
+      ):
+        return _ret(None)
+    lead_q_end = _scan_cookie_quoted_token_end(
+        text,
+        pos,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        ignore_kv_colon=True,
+    )
+    if lead_q_end is not None:
+      after_q = _skip_cookie_hws(
+          text, lead_q_end, in_escaped_json=in_escaped_json
+      )
+      after_q_bs = _skip_cookie_benign_bs_runs(
+          text, after_q, in_escaped_json=in_escaped_json
+      )
+      if (
+          after_q >= n
+          or text[after_q] in (";", ",", ")", "]", "}", "\r", "\n")
+          or (in_escaped_json and text[after_q] == '"')
+          or _is_cookie_header_end(
+              text, after_q, in_escaped_json=in_escaped_json
+          )
+          or _starts_cookie_ws_eq_pair(
+              text, after_q, in_escaped_json=in_escaped_json
+          )
+          or _starts_nonempty_nameless_cookie_eq(
+              text, after_q, in_escaped_json=in_escaped_json
+          )
+          or (
+              after_q_bs > after_q
+              and (
+                  after_q_bs >= n
+                  or text[after_q_bs] in (";", ",", ")", "]", "}", "\r", "\n")
+                  or _is_cookie_header_end(
+                      text, after_q_bs, in_escaped_json=in_escaped_json
+                  )
+                  or _starts_cookie_ws_eq_pair(
+                      text, after_q_bs, in_escaped_json=in_escaped_json
+                  )
+                  or _starts_nonempty_nameless_cookie_eq(
+                      text, after_q_bs, in_escaped_json=in_escaped_json
+                  )
+              )
+          )
+      ):
+        if (
+            from_semi
+            and (
+                after_q >= n
+                or (
+                    text[after_q] != ";"
+                    and _is_cookie_header_end(
+                        text, after_q, in_escaped_json=in_escaped_json
+                    )
+                )
+                or (
+                    after_q_bs > after_q
+                    and (
+                        after_q_bs >= n
+                        or (
+                            text[after_q_bs] != ";"
+                            and _is_cookie_header_end(
+                                text,
+                                after_q_bs,
+                                in_escaped_json=in_escaped_json,
+                            )
+                        )
+                    )
+                )
+            )
+            and _is_semi_eol_closed_secret_quote_seg(
+                text[pos:lead_q_end],
+                lead_q_end - pos,
+                in_escaped_json=in_escaped_json,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                opaque_tok_cache=opaque_tok_cache,
+            )
+        ):
+          return _ret(("REDACT", lead_q_end))
+        return _ret(None)
+  elif text[pos] == "\\":
+    bs_pos = _skip_cookie_benign_bs_runs(
+        text, pos, in_escaped_json=in_escaped_json
+    )
+    if bs_pos > pos and bs_pos < n and text[bs_pos] in "{[(\"'":
+      return _ret(None)
+  apos_limit = min(n, pos + 256)
+  if lead_q_end is not None:
+    cur = lead_q_end
+    trimmed_end = lead_q_end
+    has_non_diag_syntax = True
+  else:
+    cur = pos
+    trimmed_end = pos
+    has_non_diag_syntax = False
+  nested_budget = [1024]
+  special_chars = _MID_SEG_SPECIAL_CHARS
+  while cur < n:
+    ch = text[cur]
+    if ch in (";", ",", ")", "]", "}", "\r", "\n") or (
+        in_escaped_json and ch == '"'
+    ):
+      break
+    if ch == "\\":
+      bs_after = _skip_cookie_benign_bs_runs(
+          text, cur, in_escaped_json=in_escaped_json
+      )
+      if bs_after > cur and (
+          bs_after >= n
+          or text[bs_after] in (";", ",", ")", "]", "}", "\r", "\n")
+          or _is_cookie_header_end(
+              text, bs_after, in_escaped_json=in_escaped_json
+          )
+      ):
+        break
+      bs_end = cur
+      while bs_end < n and text[bs_end] == "\\":
+        bs_end += 1
+      if (bs_end - cur) % 2 == 1 and bs_end < n:
+        esc_ch = text[bs_end]
+        if esc_ch in ("r", "n"):
+          break
+        if esc_ch == '"':
+          has_non_diag_syntax = True
+          if in_escaped_json and bs_end - cur == 1 and nested_budget[0] > 0:
+            q_end = _scan_cookie_quoted_token_end(
+                text,
+                cur,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                ignore_kv_colon=True,
+            )
+            if q_end is not None:
+              trimmed_end = q_end
+              cur = q_end
+              continue
+            nested_budget[0] = 0
+          trimmed_end = bs_end + 1
+          cur = bs_end + 1
+          continue
+      has_non_diag_syntax = True
+      trimmed_end = bs_end
+      cur = bs_end
+      continue
+    if ch == "'":
+      if (
+          not has_non_diag_syntax
+          and cur < pos + 256
+          and _is_cookie_apostrophe(text, cur, pos, apos_limit, closing=False)
+      ):
+        trimmed_end = cur + 1
+        cur += 1
+        continue
+      has_non_diag_syntax = True
+      if nested_budget[0] > 0:
+        q_end = _scan_cookie_quoted_token_end(
+            text,
+            cur,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            ignore_kv_colon=True,
+        )
+        if q_end is not None:
+          trimmed_end = q_end
+          cur = q_end
+          continue
+        nested_budget[0] = 0
+      trimmed_end = cur + 1
+      cur += 1
+      continue
+    if ch == '"':
+      has_non_diag_syntax = True
+      if nested_budget[0] > 0:
+        q_end = _scan_cookie_quoted_token_end(
+            text,
+            cur,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            ignore_kv_colon=True,
+        )
+        if q_end is not None:
+          trimmed_end = q_end
+          cur = q_end
+          continue
+        nested_budget[0] = 0
+      trimmed_end = cur + 1
+      cur += 1
+      continue
+    if ch in ("{", "["):
+      has_non_diag_syntax = True
+      if nested_budget[0] > 0:
+        c_end, _, _ = _find_cookie_diag_container_end(
+            text,
+            cur,
+            max_len=1024,
+            esc_quote_mode=in_escaped_json,
+            failed_budget=nested_budget,
+            line_last_edq=line_last_edq,
+            edq_memo=edq_memo,
+        )
+        if c_end is not None:
+          trimmed_end = c_end
+          cur = c_end
+          continue
+      trimmed_end = cur + 1
+      cur += 1
+      continue
+    if ch == "(":
+      if nested_budget[0] > 0:
+        c_end, _, _ = _find_cookie_diag_container_end(
+            text,
+            cur,
+            max_len=512,
+            esc_quote_mode=in_escaped_json,
+            failed_budget=nested_budget,
+            line_last_edq=line_last_edq,
+            edq_memo=edq_memo,
+        )
+        if c_end is not None:
+          if c_end > pos + 256:
+            has_non_diag_syntax = True
+          trimmed_end = c_end
+          cur = c_end
+          continue
+      has_non_diag_syntax = True
+      trimmed_end = cur + 1
+      cur += 1
+      continue
+    if (
+        cur > pos
+        and ch in ("c", "C", "s", "S")
+        and _is_nested_cookie_hdr_at(text, cur)
+    ):
+      return _ret(None)
+    if not ch.isspace():
+      trimmed_end = cur + 1
+    cur += 1
+    while cur < n:
+      c2 = text[cur]
+      if c2 in special_chars:
+        break
+      if c2 in ("c", "C", "s", "S") and _is_nested_cookie_hdr_at(text, cur):
+        return _ret(None)
+      if not c2.isspace():
+        trimmed_end = cur + 1
+      cur += 1
+    if cur > pos + 256:
+      has_non_diag_syntax = True
+  if trimmed_end <= pos:
+    return _ret(None)
+  seg = text[pos:trimmed_end].strip()
+  if not seg:
+    return _ret(None)
+  if has_non_diag_syntax or len(seg) > 128:
+    return _ret(("REDACT", trimmed_end))
+  if "=" in seg:
+    if (
+        _depth < _MAX_EMBEDDED_JSON_DEPTH
+        and _cookie_depth < _MAX_COOKIE_CONT_DEPTH
+        and _is_safe_cookie_diag_kv_phrase(
+            seg,
+            in_escaped_json=in_escaped_json,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+        )
+    ):
+      return _ret(("DIAG", trimmed_end))
+    return _ret(("REDACT", trimmed_end))
+  if not any(c.isspace() for c in seg) and ":" not in seg and "(" not in seg:
+    if (
+        _CRITICAL_ERROR_MARKERS_RE.fullmatch(seg) is not None
+        or seg.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+        or _is_safe_cookie_diag_str(
+            seg, _depth=_depth, _cookie_depth=_cookie_depth
+        )
+    ):
+      return _ret(("DIAG", trimmed_end))
+    return _ret(("REDACT", trimmed_end))
+  if (
+      _depth >= _MAX_EMBEDDED_JSON_DEPTH
+      or _cookie_depth >= _MAX_COOKIE_CONT_DEPTH
+      or not _has_only_cookie_prose_apostrophes(seg)
+      or _has_suspicious_cookie_diag_content(seg)
+      or _scrub_text_at_depth(
+          seg, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+      )
+      != seg
+  ):
+    return _ret(("REDACT", trimmed_end))
+  if "(" in seg:
+    p_depth = 0
+    p_start = -1
+    for idx_c, ch in enumerate(seg):
+      if ch == "(":
+        if p_depth == 0:
+          p_start = idx_c
+        p_depth += 1
+      elif ch == ")":
+        if p_depth <= 0:
+          return _ret(("REDACT", trimmed_end))
+        p_depth -= 1
+        if p_depth == 0:
+          inner = seg[p_start + 1 : idx_c].strip()
+          inner_words = [
+              w for t in inner.split() if (w := t.strip('.,!?:()[]{}"'))
+          ]
+          if not (
+              _is_safe_cookie_diag_str(
+                  inner, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+              or _is_lower_cookie_diag_str(
+                  inner, _depth=_depth, _cookie_depth=_cookie_depth
+              )
+              or _is_clean_cookie_prose_str(inner)
+              or _is_cookie_url_paren(inner)
+              or _is_cookie_url_paren(seg[p_start : idx_c + 1])
+              or (
+                  inner_words
+                  and all(
+                      _is_allowed_cookie_diag_word_in_context(
+                          inner_words[i],
+                          inner_words[i - 1].lower() if i > 0 else "",
+                          inner_words[i + 1].lower()
+                          if i + 1 < len(inner_words)
+                          else "",
+                          before_toks=inner_words[:i],
+                      )
+                      for i in range(len(inner_words))
+                  )
+              )
+          ):
+            return _ret(("REDACT", trimmed_end))
+    if p_depth != 0:
+      return _ret(("REDACT", trimmed_end))
+  if (
+      _is_safe_cookie_diag_str(seg, _depth=_depth, _cookie_depth=_cookie_depth)
+      or _is_lower_cookie_diag_str(
+          seg, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+      or _is_clean_colon_note(seg, _depth=_depth, _cookie_depth=_cookie_depth)
+  ):
+    return _ret(("DIAG", trimmed_end))
+  words = [w for t in seg.split() if (w := t.strip('.,!?:()[]{}"'))]
+  if len(words) >= 2:
+    colon_ok = (":" not in seg) or (
+        words[0].lower() in _COOKIE_DIAG_LABEL_WORDS
+        or _CRITICAL_ERROR_MARKERS_RE.fullmatch(words[0]) is not None
+    )
+    all_ok = all(
+        _is_allowed_cookie_diag_word_in_context(
+            words[i],
+            words[i - 1].lower() if i > 0 else "",
+            words[i + 1].lower() if i + 1 < len(words) else "",
+            before_toks=words[:i],
+        )
+        for i in range(len(words))
+    )
+    has_anchor = any(
+        _is_safe_cookie_diag_word(w)
+        or w.lower() in _COOKIE_DIAG_LABEL_WORDS
+        or _CRITICAL_ERROR_MARKERS_RE.fullmatch(w) is not None
+        or w.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+        or w.lower() in _COOKIE_TECH_4DIGIT_PREV_WORDS
+        or w.lower() in _COOKIE_TECH_4DIGIT_NEXT_UNITS
+        or w.lower() in _COOKIE_MID_DIAG_EXTRA_WORDS
+        or (w.isdigit() and len(w) == 4)
+        or _COOKIE_DURATION_TOKEN_RE.fullmatch(w) is not None
+        or _COOKIE_CLOUD_REGION_RE.fullmatch(w) is not None
+        or w.lower() in ("doc", "docs")
+        for w in words
+    )
+    if colon_ok and all_ok and has_anchor:
+      return _ret(("DIAG", trimmed_end))
+  return _ret(("REDACT", trimmed_end))
+
+
+def _scan_cookie_diag_kv_phrase_end(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> int | None:
+  """Scans a safe ``key=val`` diagnostic attribute or short phrase."""
+  direct_end = _scan_cookie_diag_kv_end(
+      text, pos, in_escaped_json=in_escaped_json
+  )
+  if direct_end is not None:
+    return direct_end
+  n = len(text)
+  m = _COOKIE_NAME_SCAN_RE.match(text, pos)
+  if m is None:
+    return None
+  eq_p = _skip_cookie_hws(text, m.end(), in_escaped_json=in_escaped_json)
+  if eq_p >= n or text[eq_p] != "=":
+    return None
+  k_low = m.group(0).lower()
+  if k_low not in _COOKIE_DIAG_SAFE_KEYS and k_low != "samesite":
+    return None
+  limit = min(n, pos + 128)
+  cur = _skip_cookie_hws(text, eq_p + 1, in_escaped_json=in_escaped_json)
+  trimmed_end = cur
+  while cur < limit:
+    ch = text[cur]
+    if ch in (";", ",", ")", "]", "}", "\r", "\n", '"', "'"):
+      break
+    if ch == "\\":
+      bs_after = _skip_cookie_benign_bs_runs(
+          text, cur, in_escaped_json=in_escaped_json
+      )
+      if bs_after > cur and (
+          bs_after >= n
+          or text[bs_after] in (";", ",", ")", "]", "}", "\r", "\n")
+          or _is_cookie_header_end(
+              text, bs_after, in_escaped_json=in_escaped_json
+          )
+      ):
+        break
+      break
+    if not ch.isspace():
+      trimmed_end = cur + 1
+    cur += 1
+  if cur < n and text[cur] not in (
+      ";",
+      ",",
+      ")",
+      "]",
+      "}",
+      "\r",
+      "\n",
+      '"',
+      "\\",
+      " ",
+      "\t",
+  ):
+    return None
+  if _is_safe_cookie_diag_kv_phrase(
+      text[pos:trimmed_end],
+      in_escaped_json=in_escaped_json,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+  ):
+    return trimmed_end
+  return None
+
+
+def _starts_cookie_ws_eq_pair(
+    text: str, idx: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``idx`` begins ``name=val`` or ``name = val``."""
+  if _starts_cookie_eq_pair(text, idx):
+    return True
+  n = len(text)
+  k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+  if k <= idx or k >= n:
+    return False
+  eq_p = _skip_cookie_hws(text, k, in_escaped_json=in_escaped_json)
+  return eq_p > k and eq_p < n and text[eq_p] == "="
+
+
+def _is_safe_leading_ws_eq_status_word(tok: str) -> bool:
+  """Returns True when unquoted ``tok`` is a safe status/diagnostic word."""
+  if (
+      not tok
+      or is_sensitive_key(tok)
+      or _is_single_suspicious_cookie_diag_word(tok)
+      or _has_suspicious_cookie_diag_content(tok)
+  ):
+    return False
+  low = tok.lower()
+  return (
+      low in _SAFE_AUTH_STATUS_VALUES
+      or low in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      or _CRITICAL_ERROR_MARKERS_RE.fullmatch(tok) is not None
+      or _is_safe_cookie_diag_error_code(tok)
+  )
+
+
+def _starts_non_status_cookie_ws_eq_pair(
+    text: str, idx: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``idx`` begins ``name = val`` with a cookie-like RHS."""
+  if _starts_cookie_eq_pair(text, idx):
+    return True
+  n = len(text)
+  k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+  if k <= idx or k >= n:
+    return False
+  eq_p = _skip_cookie_hws(text, k, in_escaped_json=in_escaped_json)
+  if not (eq_p > k and eq_p < n and text[eq_p] == "="):
+    return False
+  rhs_p = _skip_cookie_hws(text, eq_p + 1, in_escaped_json=in_escaped_json)
+  if (
+      rhs_p >= n
+      or text[rhs_p] in (";", ",", ")", "]", "}", "\r", "\n")
+      or (in_escaped_json and text[rhs_p] == '"')
+      or _is_cookie_header_end(text, rhs_p, in_escaped_json=in_escaped_json)
+  ):
+    return False
+  if text[rhs_p] in ('"', "'") or _odd_escaped_dq_lead_bs(text, rhs_p) > 0:
+    return True
+  rhs_end = _scan_cookie_bare_token(
+      text, rhs_p, in_escaped_json=in_escaped_json
+  )
+  if rhs_end <= rhs_p:
+    return False
+  return not _is_safe_leading_ws_eq_status_word(text[rhs_p:rhs_end])
+
+
+def _starts_nonempty_nameless_cookie_eq(
+    text: str, idx: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``idx`` begins ``=val`` or ``= val`` with a value."""
+  n = len(text)
+  if idx >= n or text[idx] != "=":
+    return False
+  rhs = _skip_cookie_hws(text, idx + 1, in_escaped_json=in_escaped_json)
+  if (
+      rhs >= n
+      or text[rhs] in (";", ",", ")", "]", "}", "\r", "\n")
+      or (in_escaped_json and text[rhs] == '"')
+      or _is_cookie_header_end(text, rhs, in_escaped_json=in_escaped_json)
+  ):
+    return False
+  return True
+
+
+def _is_valid_after_cookie_quote(
+    text: str, q_end: int, *, in_escaped_json: bool = False
+) -> bool:
+  """Returns True when ``q_end`` is not glued directly to bare chars."""
+  n = len(text)
+  if q_end >= n:
+    return True
+  ch = text[q_end]
+  if ch.isspace() or ch in (
+      ";",
+      ",",
+      "{",
+      "[",
+      "(",
+      ")",
+      "]",
+      "}",
+      "=",
+      "\r",
+      "\n",
+  ):
+    return True
+  if in_escaped_json and ch == '"':
+    return True
+  if _is_cookie_header_end(text, q_end, in_escaped_json=in_escaped_json):
+    return True
+  if ch in ('"', "'") or _odd_escaped_dq_lead_bs(text, q_end) > 0:
+    return True
+  bs_after = _skip_cookie_benign_bs_runs(
+      text, q_end, in_escaped_json=in_escaped_json
+  )
+  return bs_after > q_end and (
+      bs_after >= n
+      or text[bs_after].isspace()
+      or text[bs_after]
+      in (";", ",", "{", "[", "(", ")", "]", "}", "=", "\r", "\n")
+      or _is_cookie_header_end(text, bs_after, in_escaped_json=in_escaped_json)
+  )
+
+
+def _scan_no_sep_opaque_cookie_tok_end(
+    text: str,
+    idx: int,
+    *,
+    in_escaped_json: bool = False,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> int | None:
+  """Returns token end when ``idx`` starts an O(1) opaque ``no_sep`` token."""
+  key = (idx, in_escaped_json)
+  if opaque_tok_end_cache is not None and key in opaque_tok_end_cache:
+    return opaque_tok_end_cache[key]
+  n = len(text)
+  res: int | None = None
+  if not (
+      idx >= n
+      or text[idx].isspace()
+      or text[idx] in (";", ",", "{", "[", "(", ")", "]", "}", "=", ":")
+      or (in_escaped_json and text[idx] == '"')
+      or _is_cookie_header_end(text, idx, in_escaped_json=in_escaped_json)
+      or _is_nested_cookie_hdr_at(text, idx)
+  ):
+    k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+    if (
+        k > idx
+        and any(c.isalnum() for c in text[idx:k])
+        and not (k < n and text[k] in ("=", ":"))
+        and _COOKIE_KV_CONN_RE.match(text, k) is None
+        and _is_opaque_or_unclosed_quoted_cookie_tok(
+            text[idx:k], opaque_tok_cache=opaque_tok_cache
+        )
+    ):
+      res = k
+  if opaque_tok_end_cache is not None:
+    opaque_tok_end_cache[key] = res
+  return res
+
+
+def _is_glued_quote_secret_start(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+) -> bool:
+  """Returns True when ``pos`` begins a glued secret/non-delimiter quote."""
+  n = len(text)
+  if pos >= n:
+    return False
+  stop_chars = (",", "}", "]", ")", ";", ":", '"', "'", "\r", "\n")
+  if text[pos] in ('"', "'") and not (in_escaped_json and text[pos] == '"'):
+    body_start = pos + 1
+  elif (lbs := _odd_escaped_dq_lead_bs(text, pos)) > 0:
+    body_start = pos + lbs + 1
+  else:
+    return False
+  if body_start >= n:
+    return False
+  ch = text[body_start]
+  if ch in stop_chars or _is_cookie_header_end(
+      text, body_start, in_escaped_json=in_escaped_json
+  ):
+    return False
+  if (
+      in_escaped_json
+      and ch == "\\"
+      and body_start + 1 < n
+      and text[body_start + 1] in ("n", "r", "t")
+  ):
+    return False
+  if not ch.isspace():
+    return True
+  trimmed = _skip_cookie_hws(text, body_start, in_escaped_json=in_escaped_json)
+  if (
+      trimmed >= n
+      or text[trimmed] in stop_chars
+      or _odd_escaped_dq_lead_bs(text, trimmed) > 0
+      or _is_cookie_header_end(text, trimmed, in_escaped_json=in_escaped_json)
+  ):
+    return False
+  return (
+      _scan_cookie_quoted_token_end(
+          text,
+          pos,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+      )
+      is not None
+  )
+
+
+def _has_no_sep_after_quoted_at(
+    text: str,
+    idx: int,
+    *,
+    glued_after_q: bool = False,
+    from_comma_q: bool = False,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    allow_eol_after_cont: bool = False,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> bool:
+  """Returns True when a quoted token may step with no separator to ``idx``."""
+  if idx >= len(text) or _is_nested_cookie_hdr_at(text, idx):
+    return False
+  if text[idx] in ("{", "[", "("):
+    return _cookie_chain_continues(
+        text,
+        idx,
+        "C",
+        is_set_cookie=is_set_cookie,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        allow_eol_after_cont=True,
+        chain_cache=chain_cache,
+        cont_end_fn=cont_end_fn,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        non_prose_cache=non_prose_cache,
+        scrubbed_cont_cache=scrubbed_cont_cache,
+        diag_cont_cache=diag_cont_cache,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+        mid_seg_cache=mid_seg_cache,
+        opaque_tok_cache=opaque_tok_cache,
+        opaque_tok_end_cache=opaque_tok_end_cache,
+    )
+  if _starts_cookie_ws_eq_pair(
+      text, idx, in_escaped_json=in_escaped_json
+  ) or _starts_nonempty_nameless_cookie_eq(
+      text, idx, in_escaped_json=in_escaped_json
+  ):
+    return True
+  q_end = _scan_cookie_quoted_token_end(
+      text,
+      idx,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+  )
+  if q_end is not None:
+    if glued_after_q:
+      return _is_glued_quote_secret_start(
+          text,
+          idx,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+      )
+    if _is_valid_after_cookie_quote(
+        text, q_end, in_escaped_json=in_escaped_json
+    ):
+      if _is_single_token_quoted(text, idx, q_end):
+        return True
+      after_q2, semi2, comma2 = _advance_cookie_sep(
+          text,
+          q_end,
+          in_escaped_json=in_escaped_json,
+          allow_comma=True,
+          allow_bs=True,
+      )
+      if (
+          semi2
+          or comma2
+          or not _is_cookie_header_end(
+              text, after_q2, in_escaped_json=in_escaped_json
+          )
+      ):
+        return True
+  if (
+      _scan_no_sep_opaque_cookie_tok_end(
+          text,
+          idx,
+          in_escaped_json=in_escaped_json,
+          opaque_tok_cache=opaque_tok_cache,
+          opaque_tok_end_cache=opaque_tok_end_cache,
+      )
+      is not None
+  ):
+    return True
+  if (
+      glued_after_q
+      and not from_comma_q
+      and not _is_nested_cookie_hdr_at(text, idx)
+      and text[idx] not in (";", ",", "{", "[", "(", ")", "]", "}", "=", ":")
+      and not (in_escaped_json and text[idx] == '"')
+      and not _is_cookie_header_end(text, idx, in_escaped_json=in_escaped_json)
+  ):
+    if _is_glued_quote_secret_start(
+        text,
+        idx,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+    ):
+      return True
+    bare_k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+    if (
+        bare_k > idx
+        and any(c.isalnum() for c in text[idx:bare_k])
+        and not (bare_k < len(text) and text[bare_k] in ("=", ":"))
+        and _COOKIE_KV_CONN_RE.match(text, bare_k) is None
+    ):
+      return True
+  return False
+
+
+def _cookie_chain_continues(
+    text: str,
+    pos: int,
+    node_kind: str,
+    *,
+    node_end: int | None = None,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    from_semi: bool = False,
+    allow_eol_after_cont: bool = False,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> bool:
+  """Iteratively checks whether a cookie chain node reaches a valid tail."""
+  n = len(text)
+  if pos < n and _is_nested_cookie_hdr_at(text, pos):
+    return False
+  local_edq_memo = edq_memo if edq_memo is not None else {}
+  local_mid_seg_cache: CookieMidSegCache = (
+      mid_seg_cache if mid_seg_cache is not None else {}
+  )
+  has_cont_fn = cont_end_fn is not None
+  resolved_kind = node_kind
+  if node_kind == "M":
+    if (
+        not from_semi
+        and pos < n
+        and (text[pos] in ('"', "'") or _odd_escaped_dq_lead_bs(text, pos) > 0)
+    ):
+      return False
+    mid_res = _scan_cookie_mid_segment(
+        text,
+        pos,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        from_semi=from_semi,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        mid_seg_cache=local_mid_seg_cache,
+        edq_memo=local_edq_memo,
+        line_last_edq=line_last_edq,
+        opaque_tok_cache=opaque_tok_cache,
+    )
+    if mid_res is None:
+      return False
+    m_kind, node_end = mid_res
+    if node_end == pos + 1 and pos < n and text[pos] in ('"', "'"):
+      return False
+    resolved_kind = "D" if m_kind == "DIAG" else "B"
+  elif node_end is None:
+    if node_kind == "C":
+      if cont_end_fn is not None:
+        node_end = cont_end_fn(pos)
+      else:
+        node_end, _, _ = _find_cookie_diag_container_end(
+            text,
+            pos,
+            max_len=65536,
+            esc_quote_mode=in_escaped_json,
+            line_last_edq=line_last_edq,
+            edq_memo=local_edq_memo,
+        )
+    elif node_kind == "Q":
+      node_end = _scan_cookie_quoted_token_end(
+          text,
+          pos,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+      )
+    elif node_kind == "F":
+      k = _scan_cookie_bare_token(text, pos, in_escaped_json=in_escaped_json)
+      node_end = k if k > pos else None
+    elif node_kind == "B":
+      if pos < n and text[pos] == "=":
+        mid_res = _scan_cookie_mid_segment(
+            text,
+            pos,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            mid_seg_cache=local_mid_seg_cache,
+            edq_memo=local_edq_memo,
+            line_last_edq=line_last_edq,
+            opaque_tok_cache=opaque_tok_cache,
+        )
+        node_end = mid_res[1] if mid_res is not None else None
+      else:
+        k = _scan_cookie_bare_token(text, pos, in_escaped_json=in_escaped_json)
+        node_end = k if k > pos else None
+    elif node_kind == "D":
+      k = _scan_cookie_bare_token(text, pos, in_escaped_json=in_escaped_json)
+      if (
+          k > pos
+          and not (
+              k < n
+              and (
+                  text[k] in ("=", ":")
+                  or _COOKIE_KV_CONN_RE.match(text, k) is not None
+              )
+          )
+          and text[pos:k].lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+      ):
+        node_end = k
+      else:
+        node_end = None
+    if node_end is None:
+      return False
+  cur_start = pos
+  cur_end = node_end
+  cur_kind = resolved_kind
+  prev_comma = False
+  if cur_kind == "Q" and not from_semi and cur_start > 0:
+    prev_c = cur_start - 1
+    while prev_c >= 0 and text[prev_c] in (" ", "\t"):
+      prev_c -= 1
+    prev_comma = prev_c >= 0 and text[prev_c] == ","
+  if prev_comma and not _is_valid_after_cookie_quote(
+      text, cur_end, in_escaped_json=in_escaped_json
+  ):
+    return False
+  cur_q_semi = (
+      cur_kind == "Q"
+      and from_semi
+      and _is_single_token_quoted(text, cur_start, cur_end)
+  )
+  cur_require_pair = (
+      cur_kind == "D"
+      or (
+          cur_kind == "Q"
+          and not _is_single_token_quoted(text, cur_start, cur_end)
+      )
+      or (
+          cur_kind == "C"
+          and (
+              not _is_secret_bearing_cookie_paren(
+                  text,
+                  cur_start,
+                  cur_end,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  diag_cont_cache=diag_cont_cache,
+                  line_last_edq=line_last_edq,
+                  edq_memo=local_edq_memo,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+              if text[cur_start] == "("
+              else not _is_cookie_non_prose_container(
+                  text,
+                  cur_start,
+                  cur_end,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+              )
+          )
+      )
+      or (
+          cur_kind == "B"
+          and not (
+              from_semi
+              and allow_eol_after_cont
+              and (
+                  _starts_nonempty_nameless_cookie_eq(
+                      text, cur_start, in_escaped_json=in_escaped_json
+                  )
+                  if text[cur_start : cur_start + 1] == "="
+                  else (
+                      _is_opaque_nameless_cookie_token(
+                          text[cur_start:cur_end].strip(),
+                          opaque_tok_cache=opaque_tok_cache,
+                      )
+                      or _is_semi_eol_unclosed_quoted_cookie_seg(
+                          text[cur_start:cur_end].strip(),
+                          in_escaped_json=in_escaped_json,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          opaque_tok_cache=opaque_tok_cache,
+                      )
+                  )
+              )
+          )
+      )
+  )
+  visited: list[CookieChainCacheKey] = []
+
+  def _finish(res: bool) -> bool:
+    if chain_cache is not None:
+      for key in visited:
+        chain_cache[key] = res
+    return res
+
+  while True:
+    state_key: CookieChainCacheKey = (
+        cur_start,
+        cur_kind,
+        cur_q_semi,
+        allow_eol_after_cont,
+        cur_require_pair,
+        is_set_cookie,
+        in_escaped_json,
+        has_unclosed_sq,
+        has_unclosed_dq,
+        has_cont_fn,
+        _depth,
+        _cookie_depth,
+    )
+    if chain_cache is not None:
+      if state_key in chain_cache:
+        return _finish(chain_cache[state_key])
+      if (
+          (
+              not cur_require_pair
+              and chain_cache.get(
+                  (
+                      cur_start,
+                      cur_kind,
+                      cur_q_semi,
+                      allow_eol_after_cont,
+                      True,
+                      is_set_cookie,
+                      in_escaped_json,
+                      has_unclosed_sq,
+                      has_unclosed_dq,
+                      has_cont_fn,
+                      _depth,
+                      _cookie_depth,
+                  )
+              )
+              is True
+          )
+          or (
+              allow_eol_after_cont
+              and chain_cache.get(
+                  (
+                      cur_start,
+                      cur_kind,
+                      cur_q_semi,
+                      False,
+                      cur_require_pair,
+                      is_set_cookie,
+                      in_escaped_json,
+                      has_unclosed_sq,
+                      has_unclosed_dq,
+                      has_cont_fn,
+                      _depth,
+                      _cookie_depth,
+                  )
+              )
+              is True
+          )
+          or (
+              allow_eol_after_cont
+              and not cur_require_pair
+              and chain_cache.get(
+                  (
+                      cur_start,
+                      cur_kind,
+                      cur_q_semi,
+                      False,
+                      True,
+                      is_set_cookie,
+                      in_escaped_json,
+                      has_unclosed_sq,
+                      has_unclosed_dq,
+                      has_cont_fn,
+                      _depth,
+                      _cookie_depth,
+                  )
+              )
+              is True
+          )
+      ):
+        visited.append(state_key)
+        return _finish(True)
+    visited.append(state_key)
+    after_sep, saw_semi, saw_comma = _advance_cookie_sep(
+        text,
+        cur_end,
+        in_escaped_json=in_escaped_json,
+        allow_comma=True,
+        allow_bs=True,
+    )
+    if (
+        cur_kind in ("F", "B")
+        and saw_semi
+        and not cur_require_pair
+        and allow_eol_after_cont
+    ):
+      return _finish(True)
+    if _is_cookie_header_end(text, after_sep, in_escaped_json=in_escaped_json):
+      if cur_require_pair:
+        return _finish(False)
+      return _finish(
+          (cur_kind == "B" and allow_eol_after_cont)
+          or (
+              cur_kind == "Q"
+              and _is_single_token_quoted(text, cur_start, cur_end)
+          )
+          or (cur_kind == "C" and allow_eol_after_cont and not cur_require_pair)
+      )
+    if after_sep < n and _is_nested_cookie_hdr_at(text, after_sep):
+      return _finish(False)
+    cand = _skip_cookie_benign_bs_runs(
+        text, after_sep, in_escaped_json=in_escaped_json
+    )
+    if cand > after_sep and cand < n and _is_nested_cookie_hdr_at(text, cand):
+      return _finish(False)
+    if not (saw_semi or saw_comma):
+      no_sep_positions = (after_sep, cand) if cand > after_sep else (after_sep,)
+      adj_cont_pos = (
+          after_sep
+          if after_sep < n and text[after_sep] in ("{", "[", "(")
+          else (cand if cand < n and text[cand] in ("{", "[", "(") else -1)
+      )
+      if cur_kind in ("C", "D", "Q") and adj_cont_pos >= 0:
+        nxt_end = (
+            cont_end_fn(adj_cont_pos)
+            if cont_end_fn is not None
+            else _find_cookie_diag_container_end(
+                text,
+                adj_cont_pos,
+                max_len=65536,
+                esc_quote_mode=in_escaped_json,
+                line_last_edq=line_last_edq,
+                edq_memo=local_edq_memo,
+            )[0]
+        )
+        if nxt_end is not None:
+          is_non_prose_adj = (
+              _is_secret_bearing_cookie_paren(
+                  text,
+                  adj_cont_pos,
+                  nxt_end,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  diag_cont_cache=diag_cont_cache,
+                  line_last_edq=line_last_edq,
+                  edq_memo=local_edq_memo,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+              if text[adj_cont_pos] == "("
+              else _is_cookie_non_prose_container(
+                  text,
+                  adj_cont_pos,
+                  nxt_end,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+              )
+          )
+          if not is_non_prose_adj:
+            cur_require_pair = True
+          else:
+            cur_require_pair = False
+            allow_eol_after_cont = True
+          cur_start = adj_cont_pos
+          cur_end = nxt_end
+          cur_kind = "C"
+          cur_q_semi = False
+          continue
+      if cur_kind in ("C", "D", "Q"):
+        no_sep_advanced = False
+        for idx in no_sep_positions:
+          if _starts_cookie_ws_eq_pair(
+              text, idx, in_escaped_json=in_escaped_json
+          ):
+            diag_p_end = _scan_cookie_diag_kv_phrase_end(
+                text,
+                idx,
+                in_escaped_json=in_escaped_json,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+            )
+            if diag_p_end is None:
+              return _finish(True)
+            cur_start = idx
+            cur_end = diag_p_end
+            cur_kind = "D"
+            cur_require_pair = not allow_eol_after_cont
+            cur_q_semi = False
+            no_sep_advanced = True
+            break
+          if _starts_nonempty_nameless_cookie_eq(
+              text, idx, in_escaped_json=in_escaped_json
+          ):
+            return _finish(True)
+          q_end = _scan_cookie_quoted_token_end(
+              text,
+              idx,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+          )
+          if q_end is not None and (
+              (
+                  idx == cur_end
+                  and _is_glued_quote_secret_start(
+                      text,
+                      idx,
+                      in_escaped_json=in_escaped_json,
+                      has_unclosed_sq=has_unclosed_sq,
+                      has_unclosed_dq=has_unclosed_dq,
+                  )
+              )
+              or _is_valid_after_cookie_quote(
+                  text, q_end, in_escaped_json=in_escaped_json
+              )
+          ):
+            next_single = _is_single_token_quoted(text, idx, q_end)
+            if (
+                cur_kind == "Q"
+                and idx == cur_end
+                and not next_single
+                and _glued_quote_mid_continues(
+                    text,
+                    idx,
+                    is_set_cookie=is_set_cookie,
+                    in_escaped_json=in_escaped_json,
+                    has_unclosed_sq=has_unclosed_sq,
+                    has_unclosed_dq=has_unclosed_dq,
+                    chain_cache=chain_cache,
+                    cont_end_fn=cont_end_fn,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                    non_prose_cache=non_prose_cache,
+                    scrubbed_cont_cache=scrubbed_cont_cache,
+                    diag_cont_cache=diag_cont_cache,
+                    line_last_edq=line_last_edq,
+                    edq_memo=local_edq_memo,
+                    mid_seg_cache=local_mid_seg_cache,
+                    opaque_tok_cache=opaque_tok_cache,
+                    opaque_tok_end_cache=opaque_tok_end_cache,
+                )
+            ):
+              return _finish(True)
+            is_diag_q = _is_quoted_cookie_diag_token(
+                text,
+                idx,
+                q_end,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+            )
+            can_eol_q = next_single and (
+                allow_eol_after_cont
+                or (cur_kind == "C" and not cur_require_pair)
+                or not is_diag_q
+            )
+            if can_eol_q:
+              allow_eol_after_cont = True
+            cur_start = idx
+            cur_end = q_end
+            cur_kind = "Q"
+            cur_q_semi = False
+            cur_require_pair = not can_eol_q
+            no_sep_advanced = True
+            break
+          opaque_end = _scan_no_sep_opaque_cookie_tok_end(
+              text,
+              idx,
+              in_escaped_json=in_escaped_json,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          if opaque_end is not None:
+            can_eol_b = (
+                allow_eol_after_cont
+                or cur_kind in ("C", "D", "Q")
+                or cur_start == pos
+            )
+            if can_eol_b:
+              allow_eol_after_cont = True
+            cur_start = idx
+            cur_end = opaque_end
+            cur_kind = "B"
+            cur_q_semi = False
+            cur_require_pair = not can_eol_b
+            no_sep_advanced = True
+            break
+          if (
+              cur_kind == "Q"
+              and idx == cur_end
+              and _glued_quote_mid_continues(
+                  text,
+                  idx,
+                  is_set_cookie=is_set_cookie,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  chain_cache=chain_cache,
+                  cont_end_fn=cont_end_fn,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  diag_cont_cache=diag_cont_cache,
+                  line_last_edq=line_last_edq,
+                  edq_memo=local_edq_memo,
+                  mid_seg_cache=local_mid_seg_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+              )
+          ):
+            return _finish(True)
+          if (
+              cur_kind == "Q"
+              and idx == cur_end
+              and not _is_nested_cookie_hdr_at(text, idx)
+              and text[idx]
+              not in (";", ",", "{", "[", "(", ")", "]", "}", "=", ":")
+              and not (in_escaped_json and text[idx] == '"')
+              and not _is_cookie_header_end(
+                  text, idx, in_escaped_json=in_escaped_json
+              )
+          ):
+            bare_k = _scan_cookie_bare_token(
+                text, idx, in_escaped_json=in_escaped_json
+            )
+            if (
+                bare_k > idx
+                and any(c.isalnum() for c in text[idx:bare_k])
+                and not (bare_k < n and text[bare_k] in ("=", ":"))
+                and _COOKIE_KV_CONN_RE.match(text, bare_k) is None
+            ):
+              cur_start = idx
+              cur_end = bare_k
+              cur_kind = "B"
+              cur_q_semi = False
+              cur_require_pair = not allow_eol_after_cont
+              no_sep_advanced = True
+              break
+        if no_sep_advanced:
+          continue
+      return _finish(False)
+    probe_positions = (after_sep, cand) if cand > after_sep else (after_sep,)
+    allow_diag = (not cur_require_pair) and (
+        (cur_kind == "Q" and _is_single_token_quoted(text, cur_start, cur_end))
+        or (cur_kind == "F" and allow_eol_after_cont)
+        or allow_eol_after_cont
+    )
+    for idx in probe_positions:
+      if _starts_cookie_ws_eq_pair(
+          text, idx, in_escaped_json=in_escaped_json
+      ) and (
+          not cur_require_pair
+          or _scan_cookie_diag_kv_phrase_end(
+              text,
+              idx,
+              in_escaped_json=in_escaped_json,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+          )
+          is None
+      ):
+        return _finish(True)
+      if _starts_nonempty_nameless_cookie_eq(
+          text, idx, in_escaped_json=in_escaped_json
+      ):
+        return _finish(True)
+      if is_set_cookie and not cur_require_pair and allow_eol_after_cont:
+        k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+        if (
+            k > idx
+            and not (
+                k < n
+                and (
+                    text[k] in ("=", ":")
+                    or _COOKIE_KV_CONN_RE.match(text, k) is not None
+                )
+            )
+            and text[idx:k].lower() in _SET_COOKIE_BOOL_ATTRS
+        ):
+          return _finish(True)
+      if allow_diag and (
+          _starts_cookie_diag_non_eq_at(
+              text, idx, in_escaped_json=in_escaped_json
+          )
+          or (
+              idx < n
+              and text[idx] in ("{", "[", "(")
+              and _scan_cookie_diag_container_end(
+                  text,
+                  idx,
+                  in_escaped_json=in_escaped_json,
+                  cont_end_fn=cont_end_fn,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  diag_cont_cache=diag_cont_cache,
+                  line_last_edq=line_last_edq,
+                  edq_memo=local_edq_memo,
+              )
+              is not None
+          )
+      ):
+        return _finish(True)
+    if (
+        cur_kind == "Q"
+        and saw_semi
+        and cur_q_semi
+        and not cur_require_pair
+        and _is_single_token_quoted(text, cur_start, cur_end)
+        and not any(
+            (
+                k := _scan_cookie_bare_token(
+                    text, idx, in_escaped_json=in_escaped_json
+                )
+            )
+            > idx
+            and k < n
+            and text[k] == ":"
+            for idx in probe_positions
+        )
+    ):
+      return _finish(True)
+    advanced = False
+    if saw_semi or saw_comma:
+      for idx in probe_positions:
+        k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+        if _starts_cookie_diag_non_eq_at(
+            text, idx, in_escaped_json=in_escaped_json
+        ):
+          d_end = _scan_cookie_diag_non_eq_end(text, text[idx:k], k)
+          if d_end is not None:
+            cur_start = idx
+            cur_end = d_end
+            cur_kind = "D"
+            cur_q_semi = False
+            cur_require_pair = True
+            advanced = True
+            break
+        diag_c = (
+            _scan_cookie_diag_container_end(
+                text,
+                idx,
+                in_escaped_json=in_escaped_json,
+                cont_end_fn=cont_end_fn,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                diag_cont_cache=diag_cont_cache,
+                line_last_edq=line_last_edq,
+                edq_memo=local_edq_memo,
+            )
+            if idx < n and text[idx] in ("{", "[", "(")
+            else None
+        )
+        d_end = (
+            diag_c[0]
+            if diag_c is not None
+            else _scan_cookie_diag_kv_phrase_end(
+                text,
+                idx,
+                in_escaped_json=in_escaped_json,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+            )
+        )
+        if d_end is not None:
+          cur_start = idx
+          cur_end = d_end
+          cur_kind = "D"
+          cur_q_semi = False
+          cur_require_pair = True
+          advanced = True
+          break
+        if (
+            k > idx
+            and not (
+                k < n
+                and (
+                    text[k] in ("=", ":")
+                    or _COOKIE_KV_CONN_RE.match(text, k) is not None
+                )
+            )
+            and text[idx:k].lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+        ):
+          cur_start = idx
+          cur_end = k
+          cur_kind = "D"
+          cur_q_semi = False
+          cur_require_pair = True
+          advanced = True
+          break
+    if advanced:
+      continue
+    check_pos = (after_sep,) if cur_kind == "C" else probe_positions
+    for idx in check_pos:
+      if idx < n and text[idx] in ("{", "[", "("):
+        if cont_end_fn is not None:
+          nxt_end = cont_end_fn(idx)
+        else:
+          nxt_end, _, _ = _find_cookie_diag_container_end(
+              text,
+              idx,
+              max_len=65536,
+              esc_quote_mode=in_escaped_json,
+              line_last_edq=line_last_edq,
+              edq_memo=local_edq_memo,
+          )
+        if nxt_end is not None:
+          is_non_prose_c = (
+              _is_secret_bearing_cookie_paren(
+                  text,
+                  idx,
+                  nxt_end,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  diag_cont_cache=diag_cont_cache,
+                  line_last_edq=line_last_edq,
+                  edq_memo=local_edq_memo,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+              if text[idx] == "("
+              else _is_cookie_non_prose_container(
+                  text,
+                  idx,
+                  nxt_end,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+              )
+          )
+          if not is_non_prose_c:
+            cur_require_pair = True
+          else:
+            cur_require_pair = False
+            allow_eol_after_cont = True
+          cur_start = idx
+          cur_end = nxt_end
+          cur_kind = "C"
+          cur_q_semi = False
+          advanced = True
+          break
+    if advanced:
+      continue
+    if is_set_cookie:
+      for idx in probe_positions:
+        k = _scan_cookie_bare_token(text, idx, in_escaped_json=in_escaped_json)
+        if k > idx and not (
+            k < n
+            and (
+                text[k] in ("=", ":")
+                or _COOKIE_KV_CONN_RE.match(text, k) is not None
+            )
+        ):
+          tok = text[idx:k]
+          if (
+              _SET_COOKIE_EXT_FLAG_RE.fullmatch(tok) is not None
+              and _CRITICAL_ERROR_MARKERS_RE.fullmatch(tok) is None
+              and tok.lower() not in _SAFE_AUTH_STATUS_VALUES
+          ):
+            cur_start = idx
+            cur_end = k
+            cur_kind = "F"
+            cur_q_semi = False
+            advanced = True
+            break
+    if advanced:
+      continue
+    for idx in probe_positions:
+      q_end = _scan_cookie_quoted_token_end(
+          text,
+          idx,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+      )
+      if q_end is not None and (
+          saw_semi
+          or _is_valid_after_cookie_quote(
+              text, q_end, in_escaped_json=in_escaped_json
+          )
+      ):
+        after_q = _skip_cookie_hws(text, q_end, in_escaped_json=in_escaped_json)
+        after_q_bs = _skip_cookie_benign_bs_runs(
+            text, after_q, in_escaped_json=in_escaped_json
+        )
+        if (
+            after_q >= n
+            or text[after_q]
+            in (";", ",", "{", "[", "(", ")", "]", "}", "\r", "\n")
+            or (in_escaped_json and text[after_q] == '"')
+            or _is_cookie_header_end(
+                text, after_q, in_escaped_json=in_escaped_json
+            )
+            or _has_no_sep_after_quoted_at(
+                text,
+                after_q,
+                glued_after_q=(after_q == q_end),
+                from_comma_q=(
+                    not saw_semi and idx > 0 and text[idx - 1] == ","
+                ),
+                is_set_cookie=is_set_cookie,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                allow_eol_after_cont=allow_eol_after_cont,
+                chain_cache=chain_cache,
+                cont_end_fn=cont_end_fn,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                non_prose_cache=non_prose_cache,
+                scrubbed_cont_cache=scrubbed_cont_cache,
+                diag_cont_cache=diag_cont_cache,
+                line_last_edq=line_last_edq,
+                edq_memo=local_edq_memo,
+                mid_seg_cache=local_mid_seg_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+            )
+            or (
+                after_q_bs > after_q
+                and (
+                    after_q_bs >= n
+                    or text[after_q_bs]
+                    in (";", ",", "{", "[", "(", ")", "]", "}", "\r", "\n")
+                    or _is_cookie_header_end(
+                        text, after_q_bs, in_escaped_json=in_escaped_json
+                    )
+                    or _has_no_sep_after_quoted_at(
+                        text,
+                        after_q_bs,
+                        is_set_cookie=is_set_cookie,
+                        in_escaped_json=in_escaped_json,
+                        has_unclosed_sq=has_unclosed_sq,
+                        has_unclosed_dq=has_unclosed_dq,
+                        allow_eol_after_cont=allow_eol_after_cont,
+                        chain_cache=chain_cache,
+                        cont_end_fn=cont_end_fn,
+                        _depth=_depth,
+                        _cookie_depth=_cookie_depth,
+                        non_prose_cache=non_prose_cache,
+                        scrubbed_cont_cache=scrubbed_cont_cache,
+                        diag_cont_cache=diag_cont_cache,
+                        line_last_edq=line_last_edq,
+                        edq_memo=local_edq_memo,
+                        mid_seg_cache=local_mid_seg_cache,
+                        opaque_tok_cache=opaque_tok_cache,
+                        opaque_tok_end_cache=opaque_tok_end_cache,
+                    )
+                )
+            )
+        ):
+          next_single = _is_single_token_quoted(text, idx, q_end)
+          cur_q_semi = (
+              next_single
+              if saw_semi
+              else (cur_kind == "Q" and cur_q_semi and next_single)
+          )
+          cur_require_pair = cur_require_pair or (not next_single)
+          cur_start = idx
+          cur_end = q_end
+          cur_kind = "Q"
+          advanced = True
+          break
+    if advanced:
+      continue
+    for idx in probe_positions:
+      is_q_lead = idx < n and (
+          text[idx] in ('"', "'") or _odd_escaped_dq_lead_bs(text, idx) > 0
+      )
+      if is_q_lead and not saw_semi:
+        continue
+      mid_res = _scan_cookie_mid_segment(
+          text,
+          idx,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+          from_semi=saw_semi,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          mid_seg_cache=local_mid_seg_cache,
+          edq_memo=local_edq_memo,
+          line_last_edq=line_last_edq,
+          opaque_tok_cache=opaque_tok_cache,
+      )
+      if (
+          mid_res is not None
+          and mid_res[1] == idx + 1
+          and idx < n
+          and text[idx] in ('"', "'")
+      ):
+        mid_res = None
+      if mid_res is not None:
+        m_kind, m_end = mid_res
+        cur_start = idx
+        cur_end = m_end
+        cur_q_semi = False
+        if m_kind == "DIAG":
+          cur_kind = "D"
+          cur_require_pair = True
+        else:
+          tok = text[idx:m_end]
+          can_end_opaque = (
+              saw_semi
+              and allow_eol_after_cont
+              and (
+                  _starts_nonempty_nameless_cookie_eq(
+                      text, idx, in_escaped_json=in_escaped_json
+                  )
+                  if text[idx : idx + 1] == "="
+                  else (
+                      _is_opaque_nameless_cookie_token(
+                          tok.strip(), opaque_tok_cache=opaque_tok_cache
+                      )
+                      or _is_semi_eol_unclosed_quoted_cookie_seg(
+                          tok.strip(),
+                          in_escaped_json=in_escaped_json,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          opaque_tok_cache=opaque_tok_cache,
+                      )
+                  )
+              )
+          )
+          cur_kind = "B"
+          cur_require_pair = not can_end_opaque
+        advanced = True
+        break
+    if advanced:
+      continue
+    return _finish(False)
+
+
+def _scan_cookie_leading_container(
+    text: str,
+    pos: int,
+    *,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    allow_eol: bool = False,
+    cache: dict[tuple[int, bool], int | None] | None = None,
+    ext_flag_cache: dict[tuple[int, int, bool], bool] | None = None,
+    cont_cache: (
+        dict[tuple[int, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> tuple[int, str | None] | None:
+  """Returns leading container span when followed by a ``name=val`` pair."""
+  del cache, ext_flag_cache
+  if pos >= len(text) or text[pos] not in ("{", "[", "("):
+    return None
+  cont_key = (pos, allow_eol)
+  if cont_cache is not None and cont_key in cont_cache:
+    return cont_cache[cont_key]
+  local_edq_memo = edq_memo if edq_memo is not None else {}
+  if cont_end_fn is not None:
+    first_end = cont_end_fn(pos)
+  else:
+    first_end, _, _ = _find_cookie_diag_container_end(
+        text,
+        pos,
+        max_len=65536,
+        esc_quote_mode=in_escaped_json,
+        line_last_edq=line_last_edq,
+        edq_memo=local_edq_memo,
+    )
+  if first_end is None:
+    if cont_cache is not None:
+      cont_cache[cont_key] = None
+    return None
+  local_diag_cache = diag_cont_cache if diag_cont_cache is not None else {}
+  if not _cookie_chain_continues(
+      text,
+      pos,
+      "C",
+      node_end=first_end,
+      is_set_cookie=is_set_cookie,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      allow_eol_after_cont=allow_eol,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=local_diag_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=local_edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  ):
+    if cont_cache is not None:
+      cont_cache[cont_key] = None
+    return None
+  res = _scan_cookie_diag_container_end(
+      text,
+      pos,
+      in_escaped_json=in_escaped_json,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      diag_cont_cache=local_diag_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=local_edq_memo,
+  )
+  if res is None:
+    res = (first_end, "[REDACTED]")
+  if cont_cache is not None:
+    cont_cache[cont_key] = res
+  return res
+
+
+def _is_set_cookie_ext_flag(
+    text: str,
+    pair_name: str,
+    end_pos: int,
+    *,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    allow_eol: bool = False,
+    cache: dict[tuple[int, bool], int | None] | None = None,
+    ext_flag_cache: dict[tuple[int, int, bool], bool] | None = None,
+    cont_cache: (
+        dict[tuple[int, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> bool:
+  """Returns True when ``pair_name`` is a Set-Cookie boolean/extension flag."""
+  del cache, cont_cache
+  low = pair_name.lower()
+  if low in _SET_COOKIE_BOOL_ATTRS:
+    if allow_eol:
+      return True
+  elif (
+      _SET_COOKIE_EXT_FLAG_RE.fullmatch(pair_name) is None
+      or _CRITICAL_ERROR_MARKERS_RE.fullmatch(pair_name) is not None
+      or low in _SAFE_AUTH_STATUS_VALUES
+  ):
+    return False
+  flag_key = (end_pos, len(pair_name), allow_eol)
+  if ext_flag_cache is not None and flag_key in ext_flag_cache:
+    return ext_flag_cache[flag_key]
+  local_diag_cache = diag_cont_cache if diag_cont_cache is not None else {}
+  res = _cookie_chain_continues(
+      text,
+      end_pos - len(pair_name),
+      "F",
+      node_end=end_pos,
+      is_set_cookie=True,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      allow_eol_after_cont=allow_eol,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=local_diag_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  )
+  if ext_flag_cache is not None:
+    ext_flag_cache[flag_key] = res
+  return res
+
+
+def _starts_set_cookie_ext_flag_at(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    allow_eol: bool = False,
+    cache: dict[tuple[int, bool], int | None] | None = None,
+    ext_flag_cache: dict[tuple[int, int, bool], bool] | None = None,
+    cont_cache: (
+        dict[tuple[int, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> bool:
+  """Returns True when ``pos`` begins a Set-Cookie boolean/extension flag."""
+  n = len(text)
+  k = _scan_cookie_bare_token(text, pos, in_escaped_json=in_escaped_json)
+  if k <= pos or (
+      k < n
+      and (
+          text[k] == "="
+          or text[k] == ":"
+          or _COOKIE_KV_CONN_RE.match(text, k) is not None
+      )
+  ):
+    return False
+  return _is_set_cookie_ext_flag(
+      text,
+      text[pos:k],
+      k,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      allow_eol=allow_eol,
+      cache=cache,
+      ext_flag_cache=ext_flag_cache,
+      cont_cache=cont_cache,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=diag_cont_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  )
+
+
+def _scan_cookie_quoted_token_end(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    ignore_kv_colon: bool = False,
+) -> int | None:
+  """Scans a single-line quoted cookie token and returns its end offset."""
+  if pos >= len(text):
+    return None
+  lead_bs = _odd_escaped_dq_lead_bs(text, pos)
+  if lead_bs > 0 and not (in_escaped_json and lead_bs == 1 and has_unclosed_dq):
+    edq_start = pos + lead_bs - 1
+    if ignore_kv_colon or not _quote_opens_kv_at(
+        text,
+        edq_start,
+        escaped_dq=True,
+        allow_semicolon_key=True,
+        allow_eq_connector=False,
+    ):
+      end_q, _, _ = _scan_same_line_escaped_dq_end(
+          text, edq_start, lead_bs=lead_bs
+      )
+      return end_q
+    return None
+  if (text[pos] == "'" and not has_unclosed_sq) or (
+      text[pos] == '"' and not in_escaped_json and not has_unclosed_dq
+  ):
+    if ignore_kv_colon or not _quote_opens_kv_at(
+        text,
+        pos,
+        escaped_dq=False,
+        allow_semicolon_key=True,
+        allow_eq_connector=False,
+    ):
+      return _scan_same_line_quote_end(
+          text, pos, in_escaped_json=in_escaped_json
+      )
+  return None
+
+
+_COOKIE_COLON_DIAG_EXTRA_KEYS = frozenset(
+    {"detail", "details", "note", "message", "msg"}
+)
+
+
+def _scan_cookie_quoted_colon_kv_end(
+    text: str,
+    pos: int,
+    *,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+) -> tuple[int, bool] | None:
+  """Scans a quoted ``key: val`` segment up to ``;`` or ``,``."""
+  n = len(text)
+  if pos >= n or _opens_nested_quoted_cookie_hdr_at(
+      text, pos, in_escaped_json=in_escaped_json
+  ):
+    return None
+  key_end = _scan_cookie_quoted_token_end(
+      text,
+      pos,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      ignore_kv_colon=True,
+  )
+  if key_end is None:
+    return None
+  colon_p = _skip_cookie_hws(text, key_end, in_escaped_json=in_escaped_json)
+  if colon_p >= n or text[colon_p] != ":":
+    return None
+  val_p = _skip_cookie_hws(text, colon_p + 1, in_escaped_json=in_escaped_json)
+  if (
+      val_p >= n
+      or text[val_p] in (";", ",", ")", "]", "}", "\r", "\n")
+      or (in_escaped_json and text[val_p] == '"')
+      or _is_cookie_header_end(text, val_p, in_escaped_json=in_escaped_json)
+  ):
+    return None
+  val_q_end: int | None = None
+  kv_end: int | None = None
+  if text[val_p] in ('"', "'") or _odd_escaped_dq_lead_bs(text, val_p) > 0:
+    val_q_end = _scan_cookie_quoted_token_end(
+        text,
+        val_p,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        ignore_kv_colon=True,
+    )
+    if val_q_end is not None:
+      after_vq = _skip_cookie_hws(
+          text, val_q_end, in_escaped_json=in_escaped_json
+      )
+      after_vq_bs = _skip_cookie_benign_bs_runs(
+          text, after_vq, in_escaped_json=in_escaped_json
+      )
+      if (
+          after_vq >= n
+          or text[after_vq] in (";", ",", ")", "]", "}", "\r", "\n")
+          or (in_escaped_json and text[after_vq] == '"')
+          or _is_cookie_header_end(
+              text, after_vq, in_escaped_json=in_escaped_json
+          )
+          or (
+              after_vq_bs > after_vq
+              and (
+                  after_vq_bs >= n
+                  or text[after_vq_bs] in (";", ",", ")", "]", "}", "\r", "\n")
+                  or _is_cookie_header_end(
+                      text, after_vq_bs, in_escaped_json=in_escaped_json
+                  )
+              )
+          )
+      ):
+        kv_end = val_q_end
+  elif text[val_p] in ("{", "[", "("):
+    c_end, _, _ = _find_cookie_diag_container_end(
+        text,
+        val_p,
+        max_len=1024,
+        esc_quote_mode=in_escaped_json,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+    )
+    if c_end is not None:
+      after_c = _skip_cookie_hws(text, c_end, in_escaped_json=in_escaped_json)
+      if (
+          after_c >= n
+          or text[after_c] in (";", ",", ")", "]", "}", "\r", "\n")
+          or (in_escaped_json and text[after_c] == '"')
+          or _is_cookie_header_end(
+              text, after_c, in_escaped_json=in_escaped_json
+          )
+      ):
+        kv_end = c_end
+  if kv_end is None:
+    cur = val_p
+    trimmed = val_p
+    while cur < n:
+      ch = text[cur]
+      if (
+          ch in (";", ",", ")", "]", "}", "\r", "\n")
+          or (in_escaped_json and ch == '"')
+          or (
+              in_escaped_json
+              and _is_cookie_header_end(text, cur, in_escaped_json=True)
+          )
+      ):
+        break
+      if ch == "\\":
+        bs_after = _skip_cookie_benign_bs_runs(
+            text, cur, in_escaped_json=in_escaped_json
+        )
+        if bs_after > cur and (
+            bs_after >= n
+            or text[bs_after] in (";", ",", ")", "]", "}", "\r", "\n")
+            or _is_cookie_header_end(
+                text, bs_after, in_escaped_json=in_escaped_json
+            )
+        ):
+          break
+        if _odd_escaped_dq_lead_bs(text, cur) > 0:
+          q_e = _scan_cookie_quoted_token_end(
+              text,
+              cur,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              ignore_kv_colon=True,
+          )
+          if q_e is not None:
+            trimmed = q_e
+            cur = q_e
+            continue
+      if ch in ('"', "'"):
+        q_e = _scan_cookie_quoted_token_end(
+            text,
+            cur,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            ignore_kv_colon=True,
+        )
+        if q_e is not None:
+          trimmed = q_e
+          cur = q_e
+          continue
+      elif ch in ("{", "[", "("):
+        c_e, _, _ = _find_cookie_diag_container_end(
+            text,
+            cur,
+            max_len=1024,
+            esc_quote_mode=in_escaped_json,
+            line_last_edq=line_last_edq,
+            edq_memo=edq_memo,
+        )
+        if c_e is not None:
+          trimmed = c_e
+          cur = c_e
+          continue
+      if not ch.isspace():
+        trimmed = cur + 1
+      cur += 1
+    kv_end = trimmed if trimmed > val_p else None
+  if kv_end is None or kv_end <= val_p:
+    return None
+  key_inner = _extract_quoted_cookie_inner(text, pos, key_end)
+  if key_inner is None:
+    return (kv_end, False)
+  norm_k = _normalize_key_name(key_inner)
+  if is_sensitive_key(key_inner, is_container=False) or (
+      norm_k not in _COOKIE_DIAG_KEYS
+      and norm_k not in _COOKIE_DIAG_SAFE_KEYS
+      and norm_k not in _SAFE_DIAGNOSTIC_SCALAR_KEYS
+      and norm_k not in _COOKIE_COLON_DIAG_EXTRA_KEYS
+  ):
+    return (kv_end, False)
+  if val_q_end == kv_end:
+    val_inner = _extract_quoted_cookie_inner(text, val_p, val_q_end)
+    if val_inner is None or not val_inner:
+      return (kv_end, False)
+  else:
+    raw_v = text[val_p:kv_end].strip()
+    if any(c in ('"', "'", "=", "{", "[", "(") for c in raw_v):
+      return (kv_end, False)
+    val_inner = raw_v
+  extra_words = [
+      w
+      for chunk in val_inner.replace(",", " ").replace(";", " ").split()
+      if (w := chunk.strip(".,!?()[]{}\"'"))
+  ]
+  is_safe_v = (
+      _CRITICAL_ERROR_MARKERS_RE.fullmatch(val_inner) is not None
+      or _is_safe_cookie_diag_str(
+          val_inner, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+      or _is_lower_cookie_diag_str(
+          val_inner, _depth=_depth, _cookie_depth=_cookie_depth
+      )
+      or (
+          val_inner.isascii()
+          and val_inner.isdigit()
+          and len(val_inner) == 3
+          and 100 <= int(val_inner) <= 599
+      )
+      or _is_safe_cookie_diag_error_code(val_inner)
+      or (
+          norm_k in _COOKIE_COLON_DIAG_EXTRA_KEYS
+          and not any(
+              c in ('"', "\\", "=", ";", "{", "[", "(") for c in val_inner
+          )
+          and (
+              "'" not in val_inner
+              or _has_only_cookie_prose_apostrophes(val_inner)
+          )
+          and bool(extra_words)
+          and all(
+              not _is_opaque_or_unclosed_quoted_cookie_tok(
+                  w, opaque_tok_cache=opaque_tok_cache
+              )
+              and not _is_opaque_nameless_cookie_token(
+                  w, opaque_tok_cache=opaque_tok_cache
+              )
+              and not is_sensitive_key(w, is_container=False)
+              for w in extra_words
+          )
+          and not _has_suspicious_cookie_diag_content(val_inner)
+          and _scrub_text_at_depth(
+              val_inner, _depth=_depth + 1, _cookie_depth=_cookie_depth + 1
+          )
+          == val_inner
+      )
+  )
+  return (kv_end, is_safe_v)
+
+
+def _glued_quote_mid_continues(
+    text: str,
+    after_q: int,
+    *,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> bool:
+  """Returns True when a glued quote at ``after_q`` continues a cookie."""
+  if not _is_glued_quote_secret_start(
+      text,
+      after_q,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+  ):
+    return False
+  glued_mid = _scan_cookie_mid_segment(
+      text,
+      after_q,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      from_semi=True,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      mid_seg_cache=mid_seg_cache,
+      edq_memo=edq_memo,
+      line_last_edq=line_last_edq,
+      opaque_tok_cache=opaque_tok_cache,
+  )
+  if glued_mid is None:
+    return False
+  return _cookie_chain_continues(
+      text,
+      after_q,
+      "D" if glued_mid[0] == "DIAG" else "B",
+      node_end=glued_mid[1],
+      is_set_cookie=is_set_cookie,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      from_semi=True,
+      allow_eol_after_cont=True,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=diag_cont_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  )
+
+
+def _scan_cookie_quoted_cont_end(
+    text: str,
+    pos: int,
+    *,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    cache: dict[tuple[int, bool], int | None] | None = None,
+    from_semi: bool = False,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> int | None:
+  """Scans a quoted cookie continuation token ending at ``;`` or ``,``."""
+  if cache is not None and (pos, from_semi) in cache:
+    return cache[(pos, from_semi)]
+  if pos >= len(text):
+    if cache is not None:
+      cache[(pos, from_semi)] = None
+    return None
+  end_q = _scan_cookie_quoted_token_end(
+      text,
+      pos,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+  )
+  if end_q is None:
+    if cache is not None:
+      cache[(pos, from_semi)] = None
+    return None
+  ok = _cookie_chain_continues(
+      text,
+      pos,
+      "Q",
+      node_end=end_q,
+      is_set_cookie=is_set_cookie,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      from_semi=from_semi,
+      allow_eol_after_cont=True,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=diag_cont_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  )
+  if not ok and _glued_quote_mid_continues(
+      text,
+      end_q,
+      is_set_cookie=is_set_cookie,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=diag_cont_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  ):
+    ok = True
+  res = end_q if ok else None
+  if cache is not None:
+    cache[(pos, from_semi)] = res
+  return res
+
+
+def _extract_quoted_cookie_inner(
+    text: str, q_start: int, q_end: int
+) -> str | None:
+  """Extracts the unquoted interior of a quoted cookie token."""
+  if q_end - q_start < 2:
+    return None
+  lbs = _odd_escaped_dq_lead_bs(text, q_start)
+  open_len = lbs + 1 if lbs > 0 else 1
+  close_bs = _count_backslashes_ending_at(text, q_end - 2)
+  close_len = close_bs + 1
+  if q_end - q_start < open_len + close_len:
+    return None
+  return text[q_start + open_len : q_end - close_len]
+
+
+def _is_single_token_quoted(text: str, q_start: int, q_end: int) -> bool:
+  """Returns True when a quoted token has non-empty interior without spaces."""
+  inner = _extract_quoted_cookie_inner(text, q_start, q_end)
+  return bool(inner) and not any(c.isspace() for c in inner)
+
+
+def _is_quoted_cookie_diag_token(
+    text: str,
+    q_start: int,
+    q_end: int,
+    *,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+) -> bool:
+  """Returns True when a quoted Cookie token is a clean diagnostic marker."""
+  inner = _extract_quoted_cookie_inner(text, q_start, q_end)
+  return inner is not None and _is_safe_cookie_diag_str(
+      inner, _depth=_depth, _cookie_depth=_cookie_depth
+  )
+
+
+def _scan_cookie_leading_quoted_end(
+    text: str,
+    pos: int,
+    *,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    cache: dict[tuple[int, bool], int | None] | None = None,
+    ext_flag_cache: dict[tuple[int, int, bool], bool] | None = None,
+    cont_cache: (
+        dict[tuple[int, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    chain_cache: CookieChainCache | None = None,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    non_prose_cache: dict[tuple[int, int, bool], bool] | None = None,
+    scrubbed_cont_cache: (
+        dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+    ) = None,
+    diag_cont_cache: (
+        dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+    ) = None,
+    line_last_edq: int | None = None,
+    edq_memo: CookieEdqMemo | None = None,
+    mid_seg_cache: CookieMidSegCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+) -> int | None:
+  """Scans a leading quoted cookie token followed by a cookie continuation."""
+  del cache, ext_flag_cache, cont_cache
+  end_q = _scan_cookie_quoted_token_end(
+      text,
+      pos,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+  )
+  if end_q is None:
+    colon_kv = _scan_cookie_quoted_colon_kv_end(
+        text,
+        pos,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+        opaque_tok_cache=opaque_tok_cache,
+    )
+    if colon_kv is None:
+      return None
+    kv_end, is_diag_kv = colon_kv
+    _, c_semi, c_comma = _advance_cookie_sep(
+        text,
+        kv_end,
+        in_escaped_json=in_escaped_json,
+        allow_comma=True,
+        allow_bs=True,
+    )
+    if not (c_semi or c_comma):
+      return None
+    if _cookie_chain_continues(
+        text,
+        pos,
+        "D" if is_diag_kv else "B",
+        node_end=kv_end,
+        is_set_cookie=is_set_cookie,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        from_semi=False,
+        allow_eol_after_cont=False,
+        chain_cache=chain_cache,
+        cont_end_fn=cont_end_fn,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        non_prose_cache=non_prose_cache,
+        scrubbed_cont_cache=scrubbed_cont_cache,
+        diag_cont_cache=diag_cont_cache,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+        mid_seg_cache=mid_seg_cache,
+        opaque_tok_cache=opaque_tok_cache,
+        opaque_tok_end_cache=opaque_tok_end_cache,
+    ):
+      return kv_end
+    return None
+  is_diag_lead_q = _is_valid_after_cookie_quote(
+      text, end_q, in_escaped_json=in_escaped_json
+  ) and _is_quoted_cookie_diag_token(
+      text, pos, end_q, _depth=_depth, _cookie_depth=_cookie_depth
+  )
+  allow_eol_lead_q = not is_diag_lead_q
+  _, saw_semi, saw_comma = _advance_cookie_sep(
+      text,
+      end_q,
+      in_escaped_json=in_escaped_json,
+      allow_comma=True,
+      allow_bs=True,
+  )
+  if not (saw_semi or saw_comma):
+    after_q = _skip_cookie_hws(text, end_q, in_escaped_json=in_escaped_json)
+    if not _has_no_sep_after_quoted_at(
+        text,
+        after_q,
+        glued_after_q=(after_q == end_q),
+        is_set_cookie=is_set_cookie,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+        allow_eol_after_cont=allow_eol_lead_q,
+        chain_cache=chain_cache,
+        cont_end_fn=cont_end_fn,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        non_prose_cache=non_prose_cache,
+        scrubbed_cont_cache=scrubbed_cont_cache,
+        diag_cont_cache=diag_cont_cache,
+        line_last_edq=line_last_edq,
+        edq_memo=edq_memo,
+        mid_seg_cache=mid_seg_cache,
+        opaque_tok_cache=opaque_tok_cache,
+        opaque_tok_end_cache=opaque_tok_end_cache,
+    ):
+      return None
+  if _cookie_chain_continues(
+      text,
+      pos,
+      "Q",
+      node_end=end_q,
+      is_set_cookie=is_set_cookie,
+      in_escaped_json=in_escaped_json,
+      has_unclosed_sq=has_unclosed_sq,
+      has_unclosed_dq=has_unclosed_dq,
+      allow_eol_after_cont=allow_eol_lead_q,
+      chain_cache=chain_cache,
+      cont_end_fn=cont_end_fn,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
+      non_prose_cache=non_prose_cache,
+      scrubbed_cont_cache=scrubbed_cont_cache,
+      diag_cont_cache=diag_cont_cache,
+      line_last_edq=line_last_edq,
+      edq_memo=edq_memo,
+      mid_seg_cache=mid_seg_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+  ):
+    return end_q
+  if (
+      not (saw_semi or saw_comma)
+      and after_q == end_q
+      and _glued_quote_mid_continues(
+          text,
+          after_q,
+          is_set_cookie=is_set_cookie,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+          chain_cache=chain_cache,
+          cont_end_fn=cont_end_fn,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          non_prose_cache=non_prose_cache,
+          scrubbed_cont_cache=scrubbed_cont_cache,
+          diag_cont_cache=diag_cont_cache,
+          line_last_edq=line_last_edq,
+          edq_memo=edq_memo,
+          mid_seg_cache=mid_seg_cache,
+          opaque_tok_cache=opaque_tok_cache,
+          opaque_tok_end_cache=opaque_tok_end_cache,
+      )
+  ):
+    return end_q
+  return None
+
+
+def _is_compact_unclosed_comma_semi(
+    text: str,
+    pos: int,
+    *,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    has_unclosed_paren: bool = False,
+    has_unclosed_sq: bool = False,
+    has_unclosed_dq: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    cont_end_fn: Callable[[int], int | None] | None = None,
+) -> bool:
+  """Returns True when unclosed quote after ``,`` reaches ``;`` compactly."""
+  del has_unclosed_sq, has_unclosed_dq
+  n = len(text)
+  p = pos
+  while p < n:
+    ch = text[p]
+    if ch == ";":
+      if p == pos:
+        return False
+      after_semi, _, _ = _advance_cookie_sep(
+          text,
+          p,
+          in_escaped_json=in_escaped_json,
+          allow_comma=False,
+          allow_bs=True,
+      )
+      if (
+          _starts_cookie_eq_pair(text, after_semi)
+          and _scan_cookie_diag_kv_end(
+              text, after_semi, in_escaped_json=in_escaped_json
+          )
+          is None
+      ):
+        return True
+      cur = after_semi
+      while cur < n:
+        diag_kv_end = _scan_cookie_diag_kv_end(
+            text, cur, in_escaped_json=in_escaped_json
+        )
+        if diag_kv_end is not None:
+          q = diag_kv_end
+        else:
+          diag_cont = _scan_cookie_diag_container_end(
+              text,
+              cur,
+              in_escaped_json=in_escaped_json,
+              cont_end_fn=cont_end_fn,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+          )
+          if diag_cont is not None:
+            q = diag_cont[0]
+          else:
+            k = _scan_cookie_bare_token(
+                text, cur, in_escaped_json=in_escaped_json
+            )
+            if k <= cur:
+              return False
+            d_end = _scan_cookie_diag_non_eq_end(text, text[cur:k], k)
+            if d_end is not None:
+              q = d_end
+            else:
+              tok_low = text[cur:k].lower()
+              if not (
+                  k < n
+                  and (
+                      text[k] in ("=", ":")
+                      or _COOKIE_KV_CONN_RE.match(text, k) is not None
+                  )
+              ) and (
+                  tok_low in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+                  or (is_set_cookie and tok_low in _SET_COOKIE_BOOL_ATTRS)
+              ):
+                q = k
+              else:
+                return False
+        nxt, saw_semi, _ = _advance_cookie_sep(
+            text,
+            q,
+            in_escaped_json=in_escaped_json,
+            allow_comma=False,
+            allow_bs=True,
+        )
+        if not saw_semi or nxt <= cur or nxt >= n:
+          return False
+        if (
+            _starts_cookie_eq_pair(text, nxt)
+            and _scan_cookie_diag_kv_end(
+                text, nxt, in_escaped_json=in_escaped_json
+            )
+            is None
+        ):
+          return True
+        cur = nxt
+      return False
+    if (
+        ch.isspace()
+        or ch in ("]", "}", '"')
+        or (ch == ")" and has_unclosed_paren)
+    ):
+      return False
+    if ch == "\\":
+      bs = 0
+      while p + bs < n and text[p + bs] == "\\":
+        bs += 1
+      if bs % 2 == 1 and p + bs < n:
+        esc_ch = text[p + bs]
+        if esc_ch in ("t", "r", "n") or (in_escaped_json and esc_ch == '"'):
+          return False
+      p += bs
+      continue
+    p += 1
+  return False
+
+
+def _cookie_header_line_context(
+    text: str, pos: int, *, in_escaped_json: bool = False
+) -> tuple[bool, bool, bool]:
+  """Returns ``(has_unclosed_paren, has_unclosed_sq, has_unclosed_dq)``."""
   colon_p = text.rfind(":", max(0, pos - 64), pos)
   if colon_p < 0:
     colon_p = pos
@@ -6567,20 +14638,54 @@ def _consume_cookie_header_value(
   )
   if nl_idx >= 0:
     lb_start = nl_idx + 1
+  if lb_start > 0 and text[lb_start - 1] not in ("\n", "\r"):
+    align_lim = max(0, lb_start - 64)
+    if nl_idx >= 0:
+      align_lim = max(align_lim, nl_idx + 1)
+    while lb_start > align_lim and text[lb_start - 1] not in (
+        " ",
+        "\t",
+        ";",
+        ",",
+    ):
+      lb_start -= 1
   paren_bal = 0
   in_sq = False
+  in_dq = False
   idx = lb_start
   while idx < colon_p:
     c = text[idx]
     if c == "\\":
+      if in_escaped_json:
+        bs = 0
+        while idx + bs < colon_p and text[idx + bs] == "\\":
+          bs += 1
+        if bs % 2 == 1 and idx + bs < colon_p:
+          esc_ch = text[idx + bs]
+          if esc_ch in ("n", "r"):
+            paren_bal = 0
+            in_sq = False
+            in_dq = False
+            idx += bs + 1
+            continue
+          if esc_ch == '"' and bs == 1 and not in_sq:
+            in_dq = not in_dq
+            idx += 2
+            continue
+        idx += bs + (1 if bs % 2 == 1 else 0)
+        continue
       idx += 2
       continue
-    if c == "(":
+    if in_escaped_json and c == '"':
+      paren_bal = 0
+      in_sq = False
+      in_dq = False
+    elif c == "(" and not in_sq and not in_dq:
       paren_bal += 1
-    elif c == ")":
+    elif c == ")" and not in_sq and not in_dq:
       if paren_bal > 0:
         paren_bal -= 1
-    elif c == "'":
+    elif c == "'" and not in_dq:
       if in_sq:
         in_sq = False
       elif not (
@@ -6590,54 +14695,2102 @@ def _consume_cookie_header_value(
           and text[idx + 1].isalnum()
       ):
         in_sq = True
+    elif c == '"' and not in_sq:
+      in_dq = not in_dq
     idx += 1
-  has_unclosed_paren = paren_bal > 0
-  has_unclosed_sq = in_sq
+  return paren_bal > 0, in_sq, in_dq
 
-  p = pos
-  while p < n and text[p] in (";", " ", "\t"):
-    p += 1
+
+def _consume_cookie_header_value(
+    text: str,
+    pos: int,
+    *,
+    is_set_cookie: bool = False,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
+    edq_memo: CookieEdqMemo | None = None,
+    shared_mid_seg_cache: CookieMidSegCache | None = None,
+    shared_chain_cache: CookieChainCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+    precomputed_lead_q_end: int | None = None,
+    shared_line_ctx: tuple[bool, bool, bool] | None = None,
+) -> tuple[int, str] | None:
+  """Consumes a single-line ``;``-separated Cookie header value in O(N)."""
+  n = len(text)
+  has_unclosed_paren, has_unclosed_sq, has_unclosed_dq = (
+      shared_line_ctx
+      if shared_line_ctx is not None
+      else _cookie_header_line_context(
+          text, pos, in_escaped_json=in_escaped_json
+      )
+  )
+
+  local_edq_memo = edq_memo if edq_memo is not None else {}
+  mid_seg_cache: CookieMidSegCache = (
+      shared_mid_seg_cache if shared_mid_seg_cache is not None else {}
+  )
+  quoted_cont_cache: dict[tuple[int, bool], int | None] = {}
+  ext_flag_cache: dict[tuple[int, int, bool], bool] = {}
+  cont_lead_cache: dict[tuple[int, bool], tuple[int, str | None] | None] = {}
+  diag_cont_cache: dict[
+      tuple[int, bool, bool], tuple[int, str | None] | None
+  ] = {}
+  chain_cache: CookieChainCache = (
+      shared_chain_cache
+      if (
+          shared_chain_cache is not None
+          and not (has_unclosed_paren or has_unclosed_sq or has_unclosed_dq)
+      )
+      else {}
+  )
+  non_prose_cache: dict[tuple[int, int, bool], bool] = {}
+  safe_crit_cache: dict[Any, bool] = {}
+  scrubbed_cont_cache: dict[
+      tuple[int, int, bool], tuple[str, str, str | None]
+  ] = {}
+  paren_bal_data: tuple[list[int], list[int]] | None = None
+  can_recurse = (
+      _cookie_depth < _MAX_COOKIE_CONT_DEPTH
+      and _depth < _MAX_EMBEDDED_JSON_DEPTH
+  )
+  no_edq_until: dict[int, int] = {}
+  no_dq_until = 0
+  no_sq_until = 0
+  cookie_line_eol: int | None = None
+
+  def _cookie_line_eol() -> int:
+    nonlocal cookie_line_eol
+    if cookie_line_eol is None:
+      eol = n
+      nl = text.find("\n", pos)
+      if nl >= 0:
+        eol = min(eol, nl)
+      cr = text.find("\r", pos)
+      if cr >= 0:
+        eol = min(eol, cr)
+      cookie_line_eol = eol
+    return cookie_line_eol
+
+  line_end = _cookie_line_eol()
+  line_len = max(1, line_end - pos)
+  failed_cont_budget = [max(16384, min(65536, 4 * line_len))]
+  bare_cont_meta_cache: dict[int, tuple[int | None, int, bool]] = {}
+  line_cont_map: dict[int, int] | None = None
+  outer_paren_after_eol: bool | None = None
+
+  def _ensure_line_cont_map() -> dict[int, int]:
+    nonlocal line_cont_map
+    if line_cont_map is None:
+      line_cont_map = _build_cookie_line_container_map(
+          text,
+          pos,
+          line_end,
+          esc_quote_mode=in_escaped_json,
+          max_len=65536,
+      )
+    return line_cont_map
+
+  def _lookup_cont_end_from_map(idx: int) -> tuple[int | None, int, bool]:
+    res = _ensure_line_cont_map().get(idx)
+    if res is not None:
+      esc_mode = in_escaped_json or _is_local_edq_cookie_container(
+          text[idx:res]
+      )
+      return (res, idx, esc_mode)
+    if idx < line_end:
+      closer = {"{": "}", "[": "]", "(": ")"}.get(text[idx])
+      if (
+          closer is not None
+          and text.find(closer, idx + 1, min(line_end, idx + 1024)) != -1
+      ):
+        return _find_cookie_diag_container_end(
+            text,
+            idx,
+            max_len=1024,
+            max_depth=8,
+            esc_quote_mode=in_escaped_json,
+            edq_memo=local_edq_memo,
+        )
+    return (None, idx, in_escaped_json)
+
+  def _ensure_paren_balance() -> tuple[list[int], list[int]]:
+    nonlocal paren_bal_data
+    if paren_bal_data is None:
+      paren_bal_data = _build_cookie_paren_balance(
+          text,
+          pos,
+          line_end,
+          esc_quote_mode=in_escaped_json,
+      )
+    return paren_bal_data
+
+  def _outer_paren_closes_after_eol() -> bool:
+    nonlocal outer_paren_after_eol
+    if outer_paren_after_eol is not None:
+      return outer_paren_after_eol
+    bal_prefix, _ = _ensure_paren_balance()
+    eol_off = pos + len(bal_prefix) - 1
+    if eol_off >= n or (in_escaped_json and text[eol_off] == '"'):
+      outer_paren_after_eol = False
+      return False
+    scan_limit = min(n, eol_off + 4096)
+    cur = eol_off
+    bal = 0
+    qch: str | None = None
+    while cur < scan_limit:
+      ch = text[cur]
+      if ch in ("\n", "\r"):
+        qch = None
+        cur += 1
+        continue
+      if ch == "\\":
+        bs = 0
+        while cur + bs < scan_limit and text[cur + bs] == "\\":
+          bs += 1
+        nxt = text[cur + bs] if cur + bs < scan_limit else ""
+        if bs % 2 == 1 and nxt in ("n", "r"):
+          qch = None
+          cur += bs + 1
+          continue
+        if bs % 2 == 1 and nxt == '"' and qch != "'":
+          if bs == 1:
+            if qch is None:
+              qch = '\\"'
+            elif qch == '\\"':
+              qch = None
+          cur += bs + 1
+          continue
+        if bs % 2 == 1 and nxt == "'":
+          cur += bs + 1
+          continue
+        cur += bs
+        continue
+      if qch is None:
+        if in_escaped_json and ch == '"':
+          break
+        if ch == '"':
+          qch = '"'
+        elif ch == "'" and not _is_cookie_apostrophe(
+            text, cur, eol_off, scan_limit, closing=False
+        ):
+          qch = "'"
+        elif ch == "(":
+          bal += 1
+        elif ch == ")":
+          bal -= 1
+          if bal < 0:
+            outer_paren_after_eol = True
+            return True
+      elif qch == '"':
+        if ch == '"':
+          qch = None
+      elif qch == "'":
+        if ch == "'" and not _is_cookie_apostrophe(
+            text, cur, eol_off, scan_limit, closing=True
+        ):
+          qch = None
+      elif qch == '\\"':
+        if in_escaped_json and ch == '"':
+          break
+      cur += 1
+    outer_paren_after_eol = False
+    return False
+
+  def _paren_c_end_safe(
+      open_pos: int,
+      c_end: int | None,
+      *,
+      require_semi: bool = False,
+  ) -> int | None:
+    if (
+        c_end is None
+        or not has_unclosed_paren
+        or open_pos >= n
+        or text[open_pos] != "("
+    ):
+      return c_end
+    _, adv_semi, adv_comma = _advance_cookie_sep(
+        text,
+        c_end,
+        in_escaped_json=in_escaped_json,
+        allow_comma=True,
+        allow_bs=True,
+    )
+    if adv_semi or adv_comma:
+      return c_end
+    if require_semi and ";" not in text[open_pos:c_end]:
+      return c_end
+    if _outer_paren_closes_after_eol():
+      return c_end
+    bal_prefix, bal_suffix_min = _ensure_paren_balance()
+    start_rel = open_pos - pos
+    end_rel = c_end - pos
+    if (
+        start_rel < 0
+        or start_rel >= len(bal_prefix)
+        or end_rel < 0
+        or end_rel >= len(bal_prefix)
+        or bal_suffix_min[end_rel] >= bal_prefix[start_rel]
+    ):
+      return None
+    return c_end
+
+  def _find_bare_cont_end_meta(idx: int) -> tuple[int | None, int, bool]:
+    if line_cont_map is not None:
+      if idx not in bare_cont_meta_cache:
+        bare_cont_meta_cache[idx] = _lookup_cont_end_from_map(idx)
+      return bare_cont_meta_cache[idx]
+    if idx not in bare_cont_meta_cache:
+      meta = _find_cookie_diag_container_end(
+          text,
+          idx,
+          max_len=65536,
+          esc_quote_mode=in_escaped_json,
+          failed_budget=failed_cont_budget,
+          edq_memo=local_edq_memo,
+      )
+      if meta[0] is None and failed_cont_budget[0] <= 0:
+        map_meta = _lookup_cont_end_from_map(idx)
+        if map_meta[0] is not None:
+          meta = map_meta
+        else:
+          meta = (None, max(meta[1], map_meta[1]), map_meta[2])
+      bare_cont_meta_cache[idx] = meta
+    return bare_cont_meta_cache[idx]
+
+  def _find_bare_cont_end(idx: int) -> int | None:
+    return _find_bare_cont_end_meta(idx)[0]
+
+  def _scan_closed_cookie_edq_end(bs_pos: int, lbs: int) -> int | None:
+    close_mod, _, _ = _escaped_quote_mod_and_period(lbs)
+    if bs_pos < no_edq_until.get(close_mod, 0):
+      return None
+    end_q = _scan_same_line_escaped_dq_end(text, bs_pos + lbs - 1, lead_bs=lbs)[
+        0
+    ]
+    if end_q is None:
+      no_edq_until[close_mod] = max(
+          no_edq_until.get(close_mod, 0), _cookie_line_eol()
+      )
+    return end_q
+
+  def _scan_closed_cookie_quote_end(q_pos: int) -> int | None:
+    nonlocal no_dq_until, no_sq_until
+    qch = text[q_pos]
+    if qch == '"' and q_pos < no_dq_until:
+      return None
+    if qch == "'" and q_pos < no_sq_until:
+      return None
+    end_q = _scan_same_line_quote_end(
+        text, q_pos, in_escaped_json=in_escaped_json
+    )
+    if end_q is None:
+      if qch == '"':
+        no_dq_until = max(no_dq_until, _cookie_line_eol())
+      elif qch == "'":
+        no_sq_until = max(no_sq_until, _cookie_line_eol())
+    return end_q
+
+  def _consume_rhs_quote_suffix(suffix_start: int) -> tuple[int, bool]:
+    cur = suffix_start
+    while (
+        cur < n
+        and not text[cur].isspace()
+        and text[cur] not in ";,)}]\r\n\"'({["
+    ):
+      if text[cur] == "\\":
+        bs = 0
+        while cur + bs < n and text[cur + bs] == "\\":
+          bs += 1
+        if cur + bs < n and text[cur + bs] in ("t", "r", "n") and bs % 2 == 1:
+          cur += bs - 1
+          break
+        if cur + bs < n and text[cur + bs] == '"':
+          if bs % 2 == 1:
+            break
+          cur += bs
+          break
+        if cur + bs < n and text[cur + bs] == "'":
+          if bs % 2 == 1 and not in_escaped_json:
+            cur += bs + 1
+            continue
+          cur += bs
+          break
+        cur += bs
+        continue
+      cur += 1
+    if cur > suffix_start and (
+        cur >= n
+        or text[cur].isspace()
+        or text[cur] in ";,)}]\r\n({["
+        or (in_escaped_json and text[cur] == '"')
+        or _is_cookie_header_end(text, cur, in_escaped_json=in_escaped_json)
+    ):
+      while cur > suffix_start and text[cur - 1] in ".!?":
+        cur -= 1
+    has_glued_q = _is_glued_quote_secret_start(
+        text,
+        cur,
+        in_escaped_json=in_escaped_json,
+        has_unclosed_sq=has_unclosed_sq,
+        has_unclosed_dq=has_unclosed_dq,
+    )
+    return cur, has_glued_q
+
+  p_start = _skip_cookie_hws(text, pos, in_escaped_json=in_escaped_json)
+  prev_sep_was_semi = False
+  if p_start < n and text[p_start] == ",":
+    probe_c, saw_semi_c, _ = _advance_cookie_sep(
+        text,
+        p_start,
+        in_escaped_json=in_escaped_json,
+        allow_comma=True,
+        allow_bs=True,
+    )
+    if saw_semi_c or "\\" in text[p_start:probe_c]:
+      p = probe_c
+      prev_sep_was_semi = saw_semi_c
+    else:
+      probe_c_bs = _skip_cookie_benign_bs_runs(
+          text, probe_c, in_escaped_json=in_escaped_json
+      )
+      if probe_c_bs > probe_c and (
+          _starts_cookie_eq_pair(text, probe_c_bs)
+          or _starts_cookie_diag_non_eq_at(
+              text, probe_c_bs, in_escaped_json=in_escaped_json
+          )
+          or _scan_cookie_leading_container(
+              text,
+              probe_c_bs,
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              cache=quoted_cont_cache,
+              ext_flag_cache=ext_flag_cache,
+              cont_cache=cont_lead_cache,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          is not None
+          or _scan_cookie_quoted_cont_end(
+              text,
+              probe_c_bs,
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              cache=quoted_cont_cache,
+              from_semi=saw_semi_c,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          is not None
+      ):
+        p = probe_c_bs
+      else:
+        p = p_start
+  else:
+    p, saw_semi_lead, _ = _advance_cookie_sep(
+        text,
+        p_start,
+        in_escaped_json=in_escaped_json,
+        allow_comma=True,
+        allow_bs=True,
+    )
+    prev_sep_was_semi = saw_semi_lead
+  cand0 = _skip_cookie_benign_bs_runs(text, p, in_escaped_json=in_escaped_json)
+  if cand0 > p and (
+      _starts_cookie_eq_pair(text, cand0)
+      or _starts_cookie_diag_non_eq_at(
+          text, cand0, in_escaped_json=in_escaped_json
+      )
+      or _scan_cookie_leading_container(
+          text,
+          cand0,
+          is_set_cookie=is_set_cookie,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+          cache=quoted_cont_cache,
+          ext_flag_cache=ext_flag_cache,
+          cont_cache=cont_lead_cache,
+          chain_cache=chain_cache,
+          cont_end_fn=_find_bare_cont_end,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          non_prose_cache=non_prose_cache,
+          scrubbed_cont_cache=scrubbed_cont_cache,
+          diag_cont_cache=diag_cont_cache,
+          edq_memo=local_edq_memo,
+          mid_seg_cache=mid_seg_cache,
+      )
+      is not None
+      or _scan_cookie_quoted_cont_end(
+          text,
+          cand0,
+          is_set_cookie=is_set_cookie,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=has_unclosed_sq,
+          has_unclosed_dq=has_unclosed_dq,
+          cache=quoted_cont_cache,
+          from_semi=prev_sep_was_semi,
+          chain_cache=chain_cache,
+          cont_end_fn=_find_bare_cont_end,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          non_prose_cache=non_prose_cache,
+          scrubbed_cont_cache=scrubbed_cont_cache,
+          diag_cont_cache=diag_cont_cache,
+          edq_memo=local_edq_memo,
+          mid_seg_cache=mid_seg_cache,
+      )
+      is not None
+  ):
+    p = cand0
+  saw_lead_sep = p > pos
   last_end = pos
   found_pair = False
   seen_eq_pair = False
+  saw_leading_diag = False
+  saw_quoted_pair = False
   no_semi_until = 0
-  while p < n:
-    stop_cookie_loop = False
-    pair_start = p
-    while (
-        p < n
-        and not text[p].isspace()
-        and text[p] not in _COOKIE_NAME_STOP_CHARS
+  spans: list[list[Any]] = []
+  cur_open = False
+  quoted_from_semi = False
+  prev_no_sep_eol = False
+  prev_glued_quote = False
+
+  def _has_cookie_next(idx: int, *, from_semi: bool = True) -> bool:
+    probe_idx, adv_semi, adv_comma = _advance_cookie_sep(
+        text,
+        idx,
+        in_escaped_json=in_escaped_json,
+        allow_comma=True,
+        allow_bs=True,
+    )
+    if probe_idx < n and _is_nested_cookie_hdr_at(text, probe_idx):
+      return False
+    effective_from_semi = (
+        from_semi
+        if (probe_idx == idx or not (adv_semi or adv_comma))
+        else adv_semi
+    )
+    probe_cand = _skip_cookie_benign_bs_runs(
+        text, probe_idx, in_escaped_json=in_escaped_json
+    )
+    if (
+        probe_cand > probe_idx
+        and probe_cand < n
+        and _is_nested_cookie_hdr_at(text, probe_cand)
     ):
-      if text[p] == "\\":
-        bs = 0
-        while p + bs < n and text[p + bs] == "\\":
-          bs += 1
-        if p + bs < n and text[p + bs] in ("t", "r", "n") and bs % 2 == 1:
-          p += bs - 1
+      return False
+    positions = (
+        (probe_idx, probe_cand) if probe_cand > probe_idx else (probe_idx,)
+    )
+    for cand_idx in positions:
+      if _is_nested_cookie_hdr_at(text, cand_idx):
+        continue
+      if (
+          _starts_cookie_eq_pair(text, cand_idx)
+          or (
+              _starts_cookie_ws_eq_pair(
+                  text, cand_idx, in_escaped_json=in_escaped_json
+              )
+              if (found_pair or saw_leading_diag)
+              else _starts_non_status_cookie_ws_eq_pair(
+                  text, cand_idx, in_escaped_json=in_escaped_json
+              )
+          )
+          or _starts_cookie_diag_non_eq_at(
+              text, cand_idx, in_escaped_json=in_escaped_json
+          )
+          or (
+              (found_pair or saw_leading_diag)
+              and _starts_nonempty_nameless_cookie_eq(
+                  text, cand_idx, in_escaped_json=in_escaped_json
+              )
+          )
+          or (
+              cand_idx < n
+              and text[cand_idx] in ("{", "[", "(")
+              and _scan_cookie_diag_container_end(
+                  text,
+                  cand_idx,
+                  in_escaped_json=in_escaped_json,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+              )
+              is not None
+          )
+          or _scan_cookie_leading_container(
+              text,
+              cand_idx,
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              cache=quoted_cont_cache,
+              ext_flag_cache=ext_flag_cache,
+              cont_cache=cont_lead_cache,
+              allow_eol=found_pair or saw_leading_diag,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          is not None
+          or (
+              (found_pair or saw_leading_diag)
+              and _scan_cookie_quoted_cont_end(
+                  text,
+                  cand_idx,
+                  is_set_cookie=is_set_cookie,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  cache=quoted_cont_cache,
+                  from_semi=(
+                      effective_from_semi or (quoted_from_semi and cur_open)
+                  ),
+                  chain_cache=chain_cache,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+                  mid_seg_cache=mid_seg_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+              )
+              is not None
+          )
+          or (
+              is_set_cookie
+              and _starts_set_cookie_ext_flag_at(
+                  text,
+                  cand_idx,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  cache=quoted_cont_cache,
+                  ext_flag_cache=ext_flag_cache,
+                  cont_cache=cont_lead_cache,
+                  allow_eol=found_pair,
+                  chain_cache=chain_cache,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+                  mid_seg_cache=mid_seg_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+              )
+          )
+          or (
+              (found_pair or saw_leading_diag)
+              and not effective_from_semi
+              and (
+                  colon_nxt := _scan_cookie_quoted_colon_kv_end(
+                      text,
+                      cand_idx,
+                      in_escaped_json=in_escaped_json,
+                      has_unclosed_sq=has_unclosed_sq,
+                      has_unclosed_dq=has_unclosed_dq,
+                      _depth=_depth,
+                      _cookie_depth=_cookie_depth,
+                      edq_memo=local_edq_memo,
+                      opaque_tok_cache=opaque_tok_cache,
+                  )
+              )
+              is not None
+              and (
+                  (
+                      colon_nxt[1]
+                      and _advance_cookie_sep(
+                          text,
+                          colon_nxt[0],
+                          in_escaped_json=in_escaped_json,
+                          allow_comma=True,
+                          allow_bs=True,
+                      )[1]
+                      and _cookie_chain_continues(
+                          text,
+                          cand_idx,
+                          "D",
+                          node_end=colon_nxt[0],
+                          is_set_cookie=is_set_cookie,
+                          in_escaped_json=in_escaped_json,
+                          has_unclosed_sq=has_unclosed_sq,
+                          has_unclosed_dq=has_unclosed_dq,
+                          from_semi=False,
+                          allow_eol_after_cont=False,
+                          chain_cache=chain_cache,
+                          cont_end_fn=_find_bare_cont_end,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          non_prose_cache=non_prose_cache,
+                          scrubbed_cont_cache=scrubbed_cont_cache,
+                          diag_cont_cache=diag_cont_cache,
+                          edq_memo=local_edq_memo,
+                          mid_seg_cache=mid_seg_cache,
+                          opaque_tok_cache=opaque_tok_cache,
+                          opaque_tok_end_cache=opaque_tok_end_cache,
+                      )
+                  )
+                  or (
+                      not colon_nxt[1]
+                      and _cookie_chain_continues(
+                          text,
+                          cand_idx,
+                          "B",
+                          node_end=colon_nxt[0],
+                          is_set_cookie=is_set_cookie,
+                          in_escaped_json=in_escaped_json,
+                          has_unclosed_sq=has_unclosed_sq,
+                          has_unclosed_dq=has_unclosed_dq,
+                          from_semi=False,
+                          allow_eol_after_cont=found_pair,
+                          chain_cache=chain_cache,
+                          cont_end_fn=_find_bare_cont_end,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          non_prose_cache=non_prose_cache,
+                          scrubbed_cont_cache=scrubbed_cont_cache,
+                          diag_cont_cache=diag_cont_cache,
+                          edq_memo=local_edq_memo,
+                          mid_seg_cache=mid_seg_cache,
+                          opaque_tok_cache=opaque_tok_cache,
+                          opaque_tok_end_cache=opaque_tok_end_cache,
+                      )
+                  )
+              )
+          )
+          or (
+              (found_pair or saw_leading_diag)
+              and _cookie_chain_continues(
+                  text,
+                  cand_idx,
+                  "D",
+                  is_set_cookie=is_set_cookie,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  from_semi=effective_from_semi,
+                  allow_eol_after_cont=found_pair,
+                  chain_cache=chain_cache,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+                  mid_seg_cache=mid_seg_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+              )
+          )
+          or (
+              (found_pair or saw_leading_diag)
+              and _cookie_chain_continues(
+                  text,
+                  cand_idx,
+                  "M",
+                  is_set_cookie=is_set_cookie,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  from_semi=effective_from_semi,
+                  allow_eol_after_cont=found_pair,
+                  chain_cache=chain_cache,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+                  mid_seg_cache=mid_seg_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+              )
+          )
+      ):
+        return True
+    return False
+
+  def _is_mid_cookie_diag_paren(inner: str) -> bool:
+    """Returns True when mid-value ``(...)`` is non-sensitive detail."""
+    return _is_cookie_diag_container_prose(
+        inner, _depth=_depth, _cookie_depth=_cookie_depth
+    )
+
+  while p < n:
+    if p > pos and _is_nested_cookie_hdr_at(text, p):
+      break
+    stop_cookie_loop = False
+    attached_diag_end: int | None = None
+    skipped_diag = False
+    bare_eq_consumed = False
+    consumed_container = False
+    consumed_diag = False
+    consumed_quoted = False
+    redacted_lead_cont = False
+    had_ws_eq = False
+    pair_start = p
+    while p < n:
+      m = _COOKIE_NAME_SCAN_RE.match(text, p)
+      if m is not None:
+        p = m.end()
+        if p >= n:
           break
-        p += bs
-      else:
-        p += 1
+      if text[p] != "\\":
+        break
+      probe_bs = _skip_cookie_benign_bs_runs(
+          text, p, in_escaped_json=in_escaped_json
+      )
+      if probe_bs > p and (
+          (probe_bs < n and text[probe_bs] in (",", ";"))
+          or _is_cookie_header_end(
+              text, probe_bs, in_escaped_json=in_escaped_json
+          )
+      ):
+        break
+      bs = 0
+      while p + bs < n and text[p + bs] == "\\":
+        bs += 1
+      if (
+          p + bs < n
+          and (
+              text[p + bs] in ("t", "r", "n")
+              or ((in_escaped_json or p == pair_start) and text[p + bs] == '"')
+          )
+          and bs % 2 == 1
+      ):
+        if p > pair_start or text[p + bs] != '"':
+          p += bs - 1
+        break
+      p += bs
     pair_name = text[pair_start:p]
     has_name = p > pair_start
     has_eq = p < n and text[p] == "="
-    if not has_name and not has_eq:
-      break
-    if not has_eq:
-      if found_pair:
-        if (
-            not is_set_cookie
-            or pair_name.lower() not in _SET_COOKIE_BOOL_ATTRS
+    if not has_eq and has_name:
+      eq_cand = _skip_cookie_hws(text, p, in_escaped_json=in_escaped_json)
+      if eq_cand > p and eq_cand < n and text[eq_cand] == "=":
+        if found_pair or saw_leading_diag:
+          p = eq_cand
+          has_eq = True
+          had_ws_eq = True
+        else:
+          rhs_cand = _skip_cookie_hws(
+              text, eq_cand + 1, in_escaped_json=in_escaped_json
+          )
+          rhs_end: int | None = None
+          rhs_is_quoted = False
+          if (
+              rhs_cand < n
+              and text[rhs_cand] not in (";", ",", ")", "]", "}", "\r", "\n")
+              and not (in_escaped_json and text[rhs_cand] == '"')
+              and not _is_cookie_header_end(
+                  text, rhs_cand, in_escaped_json=in_escaped_json
+              )
+          ):
+            if (
+                text[rhs_cand] in ('"', "'")
+                or _odd_escaped_dq_lead_bs(text, rhs_cand) > 0
+            ):
+              rhs_is_quoted = True
+              rhs_end = _scan_cookie_quoted_token_end(
+                  text,
+                  rhs_cand,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+              )
+            else:
+              rhs_end = _scan_cookie_bare_token(
+                  text, rhs_cand, in_escaped_json=in_escaped_json
+              )
+          if rhs_is_quoted and rhs_end is None:
+            p = eq_cand
+            has_eq = True
+            had_ws_eq = True
+          elif rhs_end is not None and rhs_end > rhs_cand:
+            adv_eq, adv_eq_semi, adv_eq_comma = _advance_cookie_sep(
+                text,
+                rhs_end,
+                in_escaped_json=in_escaped_json,
+                allow_comma=True,
+                allow_bs=True,
+            )
+            adv_eq_bs = _skip_cookie_benign_bs_runs(
+                text, adv_eq, in_escaped_json=in_escaped_json
+            )
+            has_next_after_ws_eq = (adv_eq_semi or adv_eq_comma) and (
+                _has_cookie_next(adv_eq, from_semi=adv_eq_semi)
+                or (
+                    adv_eq_bs > adv_eq
+                    and _has_cookie_next(adv_eq_bs, from_semi=adv_eq_semi)
+                )
+            )
+            rhs_tok = text[rhs_cand:rhs_end]
+            safe_ws_rhs_end: int | None = None
+            rhs_at_seg_end = (
+                adv_eq >= n
+                or adv_eq_semi
+                or adv_eq_comma
+                or text[adv_eq] in (")", "]", "}", "\r", "\n")
+                or (in_escaped_json and text[adv_eq] == '"')
+                or _is_cookie_header_end(
+                    text, adv_eq, in_escaped_json=in_escaped_json
+                )
+                or (
+                    adv_eq_bs > adv_eq
+                    and (
+                        adv_eq_bs >= n
+                        or text[adv_eq_bs] in (";", ",", ")", "]", "}")
+                        or _is_cookie_header_end(
+                            text, adv_eq_bs, in_escaped_json=in_escaped_json
+                        )
+                    )
+                )
+            )
+            if not rhs_is_quoted and rhs_at_seg_end:
+              if _is_safe_leading_ws_eq_status_word(rhs_tok) and (
+                  not is_sensitive_key(pair_name, is_container=False)
+                  or rhs_tok.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+                  or _CRITICAL_ERROR_MARKERS_RE.fullmatch(rhs_tok) is not None
+              ):
+                safe_ws_rhs_end = rhs_end
+            elif (
+                not rhs_is_quoted
+                and rhs_end < n
+                and text[rhs_end] in (" ", "\t")
+                and not _is_opaque_nameless_cookie_token(
+                    rhs_tok, opaque_tok_cache=opaque_tok_cache
+                )
+            ):
+              m_rhs = _scan_cookie_mid_segment(
+                  text,
+                  rhs_cand,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  mid_seg_cache=mid_seg_cache,
+                  edq_memo=local_edq_memo,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+              if m_rhs is not None and m_rhs[0] == "DIAG":
+                adv_m, adv_m_semi, adv_m_comma = _advance_cookie_sep(
+                    text,
+                    m_rhs[1],
+                    in_escaped_json=in_escaped_json,
+                    allow_comma=True,
+                    allow_bs=True,
+                )
+                if (
+                    adv_m >= n
+                    or adv_m_semi
+                    or adv_m_comma
+                    or text[adv_m] in (")", "]", "}", "\r", "\n")
+                    or (in_escaped_json and text[adv_m] == '"')
+                    or _is_cookie_header_end(
+                        text, adv_m, in_escaped_json=in_escaped_json
+                    )
+                ):
+                  safe_ws_rhs_end = m_rhs[1]
+              if (
+                  safe_ws_rhs_end is None
+                  and _CRITICAL_ERROR_MARKERS_RE.fullmatch(rhs_tok) is not None
+              ):
+                probe_end = rhs_end
+                trim_end = rhs_end
+                while probe_end < min(n, rhs_end + 64):
+                  pch = text[probe_end]
+                  if pch in (";", ",", ")", "]", "}", "\r", "\n", '"', "'") or (
+                      in_escaped_json and pch == '"'
+                  ):
+                    break
+                  if pch == "\\":
+                    break
+                  if not pch.isspace():
+                    trim_end = probe_end + 1
+                  probe_end += 1
+                rhs_tail = text[rhs_end:trim_end].strip()
+                t_words = [
+                    w for t in rhs_tail.split() if (w := t.strip(".,!?"))
+                ]
+                if (
+                    1 <= len(t_words) <= 4
+                    and all(
+                        w.isascii()
+                        and w.isalpha()
+                        and w.islower()
+                        and not is_sensitive_key(w, is_container=False)
+                        for w in t_words
+                    )
+                    and not _has_suspicious_cookie_diag_content(rhs_tail)
+                    and _scrub_text_at_depth(
+                        rhs_tail,
+                        _depth=_depth + 1,
+                        _cookie_depth=_cookie_depth + 1,
+                    )
+                    == rhs_tail
+                ):
+                  after_cp = _skip_cookie_hws(
+                      text, trim_end, in_escaped_json=in_escaped_json
+                  )
+                  after_cbs = _skip_cookie_benign_bs_runs(
+                      text, after_cp, in_escaped_json=in_escaped_json
+                  )
+                  if (
+                      after_cp >= n
+                      or text[after_cp] in (";", ",", ")", "]", "}", "\r", "\n")
+                      or (in_escaped_json and text[after_cp] == '"')
+                      or _is_cookie_header_end(
+                          text, after_cp, in_escaped_json=in_escaped_json
+                      )
+                      or (
+                          after_cbs > after_cp
+                          and (
+                              after_cbs >= n
+                              or text[after_cbs]
+                              in (";", ",", ")", "]", "}", "\r", "\n")
+                              or _is_cookie_header_end(
+                                  text,
+                                  after_cbs,
+                                  in_escaped_json=in_escaped_json,
+                              )
+                          )
+                      )
+                  ):
+                    safe_ws_rhs_end = trim_end
+            if safe_ws_rhs_end is None:
+              p = eq_cand
+              has_eq = True
+              had_ws_eq = True
+            else:
+              adv_d, adv_d_semi, adv_d_comma = _advance_cookie_sep(
+                  text,
+                  safe_ws_rhs_end,
+                  in_escaped_json=in_escaped_json,
+                  allow_comma=True,
+                  allow_bs=True,
+              )
+              adv_d_bs = _skip_cookie_benign_bs_runs(
+                  text, adv_d, in_escaped_json=in_escaped_json
+              )
+              if (adv_d_semi or adv_d_comma) and (
+                  _has_cookie_next(adv_d, from_semi=adv_d_semi)
+                  or (
+                      adv_d_bs > adv_d
+                      and _has_cookie_next(adv_d_bs, from_semi=adv_d_semi)
+                  )
+              ):
+                attached_diag_end = safe_ws_rhs_end
+    is_esc_dq_start = _odd_escaped_dq_lead_bs(text, pair_start) > 0
+    if not has_eq and (not has_name or is_esc_dq_start):
+      q_start = pair_start if is_esc_dq_start else p
+      use_glued_mid = False
+      if prev_glued_quote:
+        q_peek = _scan_cookie_quoted_token_end(
+            text,
+            q_start,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+        )
+        use_glued_mid = (
+            q_peek is not None
+            and q_peek < n
+            and (
+                text[q_peek] in ('"', "'")
+                or _odd_escaped_dq_lead_bs(text, q_peek) > 0
+            )
+        )
+      if (found_pair or saw_lead_sep or saw_leading_diag) and not use_glued_mid:
+        q_cont_end = _scan_cookie_quoted_cont_end(
+            text,
+            q_start,
+            is_set_cookie=is_set_cookie,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            cache=quoted_cont_cache,
+            from_semi=prev_sep_was_semi or (quoted_from_semi and cur_open),
+            chain_cache=chain_cache,
+            cont_end_fn=_find_bare_cont_end,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            non_prose_cache=non_prose_cache,
+            scrubbed_cont_cache=scrubbed_cont_cache,
+            diag_cont_cache=diag_cont_cache,
+            edq_memo=local_edq_memo,
+            mid_seg_cache=mid_seg_cache,
+            opaque_tok_cache=opaque_tok_cache,
+            opaque_tok_end_cache=opaque_tok_end_cache,
+        )
+      elif not spans and not saw_leading_diag:
+        q_cont_end = (
+            precomputed_lead_q_end
+            if q_start == pos and precomputed_lead_q_end is not None
+            else _scan_cookie_leading_quoted_end(
+                text,
+                q_start,
+                is_set_cookie=is_set_cookie,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                cache=quoted_cont_cache,
+                ext_flag_cache=ext_flag_cache,
+                cont_cache=cont_lead_cache,
+                chain_cache=chain_cache,
+                cont_end_fn=_find_bare_cont_end,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                non_prose_cache=non_prose_cache,
+                scrubbed_cont_cache=scrubbed_cont_cache,
+                diag_cont_cache=diag_cont_cache,
+                edq_memo=local_edq_memo,
+                mid_seg_cache=mid_seg_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+            )
+        )
+      else:
+        q_cont_end = None
+      if q_cont_end is not None:
+        q_tok_end = _scan_cookie_quoted_token_end(
+            text,
+            q_start,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+        )
+        is_single_q_tok = q_tok_end == q_cont_end
+        is_diag_tok = False
+        if is_single_q_tok:
+          is_diag_tok = _is_valid_after_cookie_quote(
+              text, q_cont_end, in_escaped_json=in_escaped_json
+          ) and _is_quoted_cookie_diag_token(
+              text,
+              q_start,
+              q_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+          )
+        else:
+          colon_res = _scan_cookie_quoted_colon_kv_end(
+              text,
+              q_start,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              edq_memo=local_edq_memo,
+              opaque_tok_cache=opaque_tok_cache,
+          )
+          is_diag_tok = colon_res is not None and colon_res[1]
+        if is_diag_tok:
+          if not found_pair:
+            saw_leading_diag = True
+          cur_open = False
+          quoted_from_semi = False
+          p = q_cont_end
+          skipped_diag = True
+          consumed_diag = True
+        else:
+          quoted_from_semi = (
+              is_single_q_tok
+              and _is_single_token_quoted(text, q_start, q_cont_end)
+              and (prev_sep_was_semi or (quoted_from_semi and cur_open))
+          )
+          if not cur_open or spans[-1][2] != "[REDACTED]":
+            spans.append(
+                [
+                    pos if (not spans and not saw_leading_diag) else q_start,
+                    q_cont_end,
+                    "[REDACTED]",
+                ]
+            )
+            cur_open = True
+          else:
+            spans[-1][1] = q_cont_end
+          found_pair = True
+          saw_quoted_pair = True
+          last_end = q_cont_end
+          p = q_cont_end
+          skipped_diag = True
+          consumed_quoted = True
+      elif (
+          not prev_sep_was_semi
+          and (found_pair or saw_leading_diag)
+          and (
+              colon_res := _scan_cookie_quoted_colon_kv_end(
+                  text,
+                  q_start,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  edq_memo=local_edq_memo,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+          )
+          is not None
+      ):
+        c_end, c_is_diag = colon_res
+        _, c_semi, _ = _advance_cookie_sep(
+            text,
+            c_end,
+            in_escaped_json=in_escaped_json,
+            allow_comma=True,
+            allow_bs=True,
+        )
+        chain_c_ok = _cookie_chain_continues(
+            text,
+            q_start,
+            "D" if c_is_diag else "B",
+            node_end=c_end,
+            is_set_cookie=is_set_cookie,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            from_semi=False,
+            allow_eol_after_cont=(found_pair and not c_is_diag),
+            chain_cache=chain_cache,
+            cont_end_fn=_find_bare_cont_end,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            non_prose_cache=non_prose_cache,
+            scrubbed_cont_cache=scrubbed_cont_cache,
+            diag_cont_cache=diag_cont_cache,
+            edq_memo=local_edq_memo,
+            mid_seg_cache=mid_seg_cache,
+            opaque_tok_cache=opaque_tok_cache,
+            opaque_tok_end_cache=opaque_tok_end_cache,
+        )
+        if c_is_diag and c_semi and chain_c_ok:
+          cur_open = False
+          quoted_from_semi = False
+          p = c_end
+          skipped_diag = True
+          consumed_diag = True
+        elif (not c_is_diag) and (
+            (c_semi and chain_c_ok)
             or (
+                chain_c_ok
+                and (
+                    _has_suspicious_cookie_diag_content(text[q_start:c_end])
+                    or _scrub_text_at_depth(
+                        text[q_start:c_end],
+                        _depth=_depth + 1,
+                        _cookie_depth=_cookie_depth + 1,
+                    )
+                    != text[q_start:c_end]
+                )
+            )
+        ):
+          if not cur_open or spans[-1][2] != "[REDACTED]":
+            spans.append([q_start, c_end, "[REDACTED]"])
+            cur_open = True
+          else:
+            spans[-1][1] = c_end
+          found_pair = True
+          saw_quoted_pair = True
+          quoted_from_semi = False
+          last_end = c_end
+          p = c_end
+          skipped_diag = True
+          consumed_quoted = True
+      elif (
+          (prev_sep_was_semi or prev_glued_quote)
+          and (found_pair or saw_leading_diag)
+          and (
+              mid_res := _scan_cookie_mid_segment(
+                  text,
+                  q_start,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  from_semi=prev_sep_was_semi or prev_glued_quote,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  mid_seg_cache=mid_seg_cache,
+                  edq_memo=local_edq_memo,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+          )
+          is not None
+          and not (
+              mid_res[1] == q_start + 1
+              and q_start < n
+              and text[q_start] in ('"', "'")
+          )
+          and _cookie_chain_continues(
+              text,
+              q_start,
+              "D" if mid_res[0] == "DIAG" else "B",
+              node_end=mid_res[1],
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              from_semi=prev_sep_was_semi or prev_glued_quote,
+              allow_eol_after_cont=found_pair or prev_glued_quote,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+      ):
+        mid_kind, mid_end = mid_res
+        if mid_kind == "DIAG":
+          cur_open = False
+          quoted_from_semi = False
+          p = mid_end
+          skipped_diag = True
+          consumed_diag = True
+        else:
+          if not cur_open or spans[-1][2] != "[REDACTED]":
+            spans.append(
+                [
+                    pos if (not spans and not saw_leading_diag) else q_start,
+                    mid_end,
+                    "[REDACTED]",
+                ]
+            )
+            cur_open = True
+          else:
+            spans[-1][1] = mid_end
+          found_pair = True
+          quoted_from_semi = False
+          last_end = mid_end
+          p = mid_end
+          skipped_diag = True
+          consumed_quoted = True
+      elif (
+          (prev_sep_was_semi or prev_glued_quote)
+          and (found_pair or saw_leading_diag)
+          and (
+              mid_r2 := _scan_cookie_mid_segment(
+                  text,
+                  q_start,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  from_semi=True,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  mid_seg_cache=mid_seg_cache,
+                  edq_memo=local_edq_memo,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+          )
+          is not None
+          and mid_r2[0] == "REDACT"
+          and mid_r2[1] < n
+          and text[mid_r2[1]] == ","
+          and _is_semi_eol_unclosed_quoted_cookie_seg(
+              text[q_start : mid_r2[1]].strip(),
+              in_escaped_json=in_escaped_json,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              opaque_tok_cache=opaque_tok_cache,
+          )
+      ):
+        mid_e2 = mid_r2[1]
+        if not cur_open or spans[-1][2] != "[REDACTED]":
+          spans.append(
+              [
+                  pos if (not spans and not saw_leading_diag) else q_start,
+                  mid_e2,
+                  "[REDACTED]",
+              ]
+          )
+          cur_open = True
+        else:
+          spans[-1][1] = mid_e2
+        found_pair = True
+        quoted_from_semi = False
+        last_end = mid_e2
+        p = mid_e2
+        skipped_diag = True
+        consumed_quoted = True
+      elif found_pair and not has_name and p < n and text[p] in ("{", "[", "("):
+        cont_res = _scan_cookie_diag_container_end(
+            text,
+            p,
+            in_escaped_json=in_escaped_json,
+            cont_end_fn=_find_bare_cont_end,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            diag_cont_cache=diag_cont_cache,
+            edq_memo=local_edq_memo,
+        )
+        if cont_res is not None:
+          consumed_container = True
+          cont_end, cont_repl = cont_res
+          if cont_repl is None:
+            cur_open = False
+            quoted_from_semi = False
+            p = cont_end
+            skipped_diag = True
+          else:
+            spans.append([p, cont_end, cont_repl])
+            cur_open = False
+            quoted_from_semi = False
+            last_end = cont_end
+            p = cont_end
+            skipped_diag = True
+        else:
+          raw_cont_end, fail_stop_pos, esc_quote_mode = (
+              _find_bare_cont_end_meta(p)
+          )
+          orig_cont_end = raw_cont_end
+          preserved_mid_cont = False
+          red_end = p
+          if raw_cont_end is not None:
+            inner = text[p + 1 : raw_cont_end - 1]
+            is_prose_cont = can_recurse and (
+                (
+                    (
+                        _is_cookie_url_paren(
+                            inner, _depth=_depth, _cookie_depth=_cookie_depth
+                        )
+                        or (
+                            '"' not in inner
+                            and (
+                                "=" not in inner
+                                or (
+                                    inner.count("=") == 1
+                                    and _COOKIE_SAMESITE_ASSIGN_RE.match(
+                                        inner.strip()
+                                    )
+                                    is not None
+                                    and _is_safe_samesite_rhs(
+                                        inner.split("=", 1)[1].strip(),
+                                        _depth=_depth,
+                                        _cookie_depth=_cookie_depth,
+                                    )
+                                )
+                            )
+                            and _has_only_cookie_prose_apostrophes(inner)
+                            and (
+                                not _has_suspicious_cookie_diag_content(inner)
+                                and not _has_unallowlisted_standalone_cookie_item(
+                                    inner
+                                )
+                                and _COOKIE_LONG_DIGITS_RE.search(inner) is None
+                                and not _has_unredacted_cookie_kv_or_repr(
+                                    "(" + inner + ")",
+                                    inner,
+                                    _depth=_depth,
+                                    _cookie_depth=_cookie_depth,
+                                )
+                            )
+                        )
+                    )
+                    or _is_cookie_diag_container_prose(
+                        inner, _depth=_depth, _cookie_depth=_cookie_depth
+                    )
+                )
+                if text[p] == "("
+                else not _is_cookie_non_prose_container(
+                    text,
+                    p,
+                    raw_cont_end,
+                    in_escaped_json=esc_quote_mode,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                    non_prose_cache=non_prose_cache,
+                    scrubbed_cont_cache=scrubbed_cont_cache,
+                )
+            )
+            is_mixed_crit_prose = (
+                can_recurse
+                and (not is_prose_cont)
+                and any(c.isspace() for c in inner)
+                and _is_safe_cookie_crit_container(
+                    text[p:raw_cont_end],
+                    esc_quote_mode=esc_quote_mode,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                    cache_key=(p + 1, raw_cont_end - 1, esc_quote_mode),
+                    safe_crit_cache=safe_crit_cache,
+                    scrubbed_cont_cache=scrubbed_cont_cache,
+                )
+                and not _is_cookie_json_dict_or_list(
+                    text[p:raw_cont_end], in_escaped_json=esc_quote_mode
+                )
+            )
+            if is_prose_cont or is_mixed_crit_prose:
+              adv_e, adv_semi, adv_comma = _advance_cookie_sep(
+                  text,
+                  raw_cont_end,
+                  in_escaped_json=in_escaped_json,
+                  allow_comma=True,
+                  allow_bs=True,
+              )
+              adv_cand = _skip_cookie_benign_bs_runs(
+                  text, adv_e, in_escaped_json=in_escaped_json
+              )
+              has_next = False
+              if adv_semi or adv_comma:
+                has_next = (
+                    (
+                        adv_cand > adv_e
+                        and _has_cookie_next(adv_cand, from_semi=adv_semi)
+                    )
+                    or (adv_semi and _has_cookie_next(adv_e, from_semi=True))
+                    or (adv_comma and _has_cookie_next(adv_e, from_semi=False))
+                )
+              else:
+                no_sep_cands = (
+                    (adv_e, adv_cand) if adv_cand > adv_e else (adv_e,)
+                )
+                adj_pos = (
+                    adv_e
+                    if adv_e < n and text[adv_e] in ("{", "[", "(")
+                    else (
+                        adv_cand
+                        if adv_cand < n and text[adv_cand] in ("{", "[", "(")
+                        else -1
+                    )
+                )
+                if adj_pos >= 0 and _has_cookie_next(adj_pos, from_semi=False):
+                  has_next = True
+                else:
+                  for ns_idx in no_sep_cands:
+                    if _is_nested_cookie_hdr_at(text, ns_idx):
+                      continue
+                    ns_opaque_end = _scan_no_sep_opaque_cookie_tok_end(
+                        text,
+                        ns_idx,
+                        in_escaped_json=in_escaped_json,
+                        opaque_tok_cache=opaque_tok_cache,
+                        opaque_tok_end_cache=opaque_tok_end_cache,
+                    )
+                    if (
+                        (
+                            _starts_cookie_ws_eq_pair(
+                                text, ns_idx, in_escaped_json=in_escaped_json
+                            )
+                            and (
+                                ns_idx == raw_cont_end
+                                or _scan_cookie_diag_kv_phrase_end(
+                                    text,
+                                    ns_idx,
+                                    in_escaped_json=in_escaped_json,
+                                    _depth=_depth,
+                                    _cookie_depth=_cookie_depth,
+                                )
+                                is None
+                            )
+                        )
+                        or _starts_nonempty_nameless_cookie_eq(
+                            text, ns_idx, in_escaped_json=in_escaped_json
+                        )
+                        or _cookie_chain_continues(
+                            text,
+                            ns_idx,
+                            "Q",
+                            is_set_cookie=is_set_cookie,
+                            in_escaped_json=in_escaped_json,
+                            has_unclosed_sq=has_unclosed_sq,
+                            has_unclosed_dq=has_unclosed_dq,
+                            from_semi=False,
+                            allow_eol_after_cont=found_pair,
+                            chain_cache=chain_cache,
+                            cont_end_fn=_find_bare_cont_end,
+                            _depth=_depth,
+                            _cookie_depth=_cookie_depth,
+                            non_prose_cache=non_prose_cache,
+                            scrubbed_cont_cache=scrubbed_cont_cache,
+                            diag_cont_cache=diag_cont_cache,
+                            edq_memo=local_edq_memo,
+                            mid_seg_cache=mid_seg_cache,
+                            opaque_tok_cache=opaque_tok_cache,
+                            opaque_tok_end_cache=opaque_tok_end_cache,
+                        )
+                        or (
+                            ns_opaque_end is not None
+                            and _cookie_chain_continues(
+                                text,
+                                ns_idx,
+                                "B",
+                                node_end=ns_opaque_end,
+                                is_set_cookie=is_set_cookie,
+                                in_escaped_json=in_escaped_json,
+                                has_unclosed_sq=has_unclosed_sq,
+                                has_unclosed_dq=has_unclosed_dq,
+                                from_semi=found_pair,
+                                allow_eol_after_cont=found_pair,
+                                chain_cache=chain_cache,
+                                cont_end_fn=_find_bare_cont_end,
+                                _depth=_depth,
+                                _cookie_depth=_cookie_depth,
+                                non_prose_cache=non_prose_cache,
+                                scrubbed_cont_cache=scrubbed_cont_cache,
+                                diag_cont_cache=diag_cont_cache,
+                                edq_memo=local_edq_memo,
+                                mid_seg_cache=mid_seg_cache,
+                                opaque_tok_cache=opaque_tok_cache,
+                                opaque_tok_end_cache=opaque_tok_end_cache,
+                            )
+                        )
+                    ):
+                      has_next = True
+                      break
+              if not has_next:
+                break
+              scrub_res = _scrub_cookie_text_once(
+                  inner,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  esc_quote_mode=esc_quote_mode,
+                  cache=scrubbed_cont_cache,
+                  cache_key=(p + 1, raw_cont_end - 1, esc_quote_mode),
+              )
+              if scrub_res is None:
+                red_end = raw_cont_end
+              else:
+                _, _, scrubbed_inner = scrub_res
+                if scrubbed_inner == inner:
+                  cur_open = False
+                  quoted_from_semi = False
+                  p = raw_cont_end
+                  skipped_diag = True
+                  preserved_mid_cont = True
+                  consumed_container = True
+                elif scrubbed_inner is not None and (
+                    _CRITICAL_ERROR_MARKERS_RE.search(inner) is not None
+                    or _is_cookie_url_paren(
+                        inner, _depth=_depth, _cookie_depth=_cookie_depth
+                    )
+                    or ("://" in inner and text[p] == "[")
+                ):
+                  spans.append(
+                      [
+                          p,
+                          raw_cont_end,
+                          text[p] + scrubbed_inner + text[raw_cont_end - 1],
+                      ]
+                  )
+                  cur_open = False
+                  quoted_from_semi = False
+                  last_end = raw_cont_end
+                  p = raw_cont_end
+                  skipped_diag = True
+                  preserved_mid_cont = True
+                  consumed_container = True
+                else:
+                  red_end = raw_cont_end
+            else:
+              safe_end = _paren_c_end_safe(p, orig_cont_end, require_semi=True)
+              if safe_end is None:
+                red_end = orig_cont_end - 1
+                stop_cookie_loop = True
+              else:
+                red_end = safe_end
+          else:
+            red_end = _scan_unclosed_cookie_container_end(
+                text,
+                max(p + 1, fail_stop_pos),
+                esc_quote_mode=esc_quote_mode,
+            )
+            stopped_at_nl = False
+            if red_end < n:
+              if text[red_end] in ("\r", "\n"):
+                stopped_at_nl = True
+              elif (
+                  esc_quote_mode
+                  and text[red_end] == "\\"
+                  and red_end + 1 < n
+                  and text[red_end + 1] in ("n", "r")
+              ):
+                stopped_at_nl = (
+                    _count_backslashes_ending_at(text, red_end) % 2 == 1
+                )
+            frag = text[p:red_end]
+            if (
+                can_recurse
+                and stopped_at_nl
+                and "=" not in frag
+                and (
+                    ":" not in frag
+                    or (
+                        len(frag) > 1
+                        and _is_clean_colon_note(
+                            frag[1:],
+                            _depth=_depth,
+                            _cookie_depth=_cookie_depth,
+                        )
+                    )
+                )
+                and not _has_suspicious_cookie_diag_content(frag[1:])
+                and not _has_unallowlisted_standalone_cookie_item(frag[1:])
+                and _scrub_text_at_depth(
+                    frag,
+                    _depth=_depth + 1,
+                    _cookie_depth=_cookie_depth + 1,
+                )
+                == frag
+                and _CRITICAL_ERROR_MARKERS_RE.search(frag) is not None
+                and any(c.isspace() for c in frag)
+            ):
+              break
+            stop_cookie_loop = True
+          if not preserved_mid_cont:
+            if not cur_open or spans[-1][2] != "[REDACTED]":
+              spans.append(
+                  [
+                      pos if (not spans and not saw_leading_diag) else p,
+                      red_end,
+                      "[REDACTED]",
+                  ]
+              )
+              cur_open = True
+            else:
+              spans[-1][1] = red_end
+            quoted_from_semi = False
+            last_end = red_end
+            p = red_end
+            consumed_container = True
+            if stop_cookie_loop:
+              break
+            skipped_diag = True
+      elif (
+          not found_pair
+          and not has_name
+          and p < n
+          and text[p] in ("{", "[", "(")
+      ):
+        lead_res = _scan_cookie_leading_container(
+            text,
+            p,
+            is_set_cookie=is_set_cookie,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            cache=quoted_cont_cache,
+            ext_flag_cache=ext_flag_cache,
+            cont_cache=cont_lead_cache,
+            chain_cache=chain_cache,
+            cont_end_fn=_find_bare_cont_end,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            non_prose_cache=non_prose_cache,
+            scrubbed_cont_cache=scrubbed_cont_cache,
+            diag_cont_cache=diag_cont_cache,
+            allow_eol=saw_leading_diag,
+            edq_memo=local_edq_memo,
+            mid_seg_cache=mid_seg_cache,
+            opaque_tok_cache=opaque_tok_cache,
+            opaque_tok_end_cache=opaque_tok_end_cache,
+        )
+        if lead_res is None:
+          break
+        cont_end, cont_repl = lead_res
+        is_redacted_lead = (
+            cont_repl == "[REDACTED]"
+            and _scan_cookie_diag_container_end(
+                text,
+                p,
+                in_escaped_json=in_escaped_json,
+                cont_end_fn=_find_bare_cont_end,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                diag_cont_cache=diag_cont_cache,
+                edq_memo=local_edq_memo,
+            )
+            is None
+        )
+        saw_leading_diag = True
+        redacted_lead_cont = is_redacted_lead
+        if is_redacted_lead and is_set_cookie:
+          found_pair = True
+          cur_open = True
+          spans.append([p, cont_end, cont_repl])
+          last_end = cont_end
+        else:
+          cur_open = False
+          if cont_repl is not None:
+            if (
+                cont_repl == "[REDACTED]"
+                and spans
+                and spans[-1][1] == p
+                and spans[-1][2] == "[REDACTED]"
+            ):
+              spans[-1][1] = cont_end
+            else:
+              spans.append([p, cont_end, cont_repl])
+            last_end = cont_end
+        p = cont_end
+        skipped_diag = True
+        consumed_container = True
+      elif not has_name:
+        if (
+            (found_pair or saw_leading_diag)
+            and not has_eq
+            and p < n
+            and text[p] in (";", ",")
+        ):
+          adv_p, adv_semi, _ = _advance_cookie_sep(
+              text,
+              p,
+              in_escaped_json=in_escaped_json,
+              allow_comma=True,
+              allow_bs=True,
+          )
+          adv_cand = _skip_cookie_benign_bs_runs(
+              text, adv_p, in_escaped_json=in_escaped_json
+          )
+          has_adv_cand = adv_cand > adv_p and _has_cookie_next(
+              adv_cand, from_semi=adv_semi
+          )
+          if has_adv_cand or _has_cookie_next(adv_p, from_semi=adv_semi):
+            cur_open = bool(
+                spans and spans[-1][1] == p and spans[-1][2] == "[REDACTED]"
+            )
+            p = adv_cand if has_adv_cand else adv_p
+            quoted_from_semi = False
+            prev_sep_was_semi = adv_semi
+            prev_no_sep_eol = False
+            prev_glued_quote = False
+            skipped_diag = True
+            continue
+          else:
+            break
+        else:
+          break
+    if not has_eq and not skipped_diag:
+      if found_pair or saw_leading_diag:
+        is_sc_flag = (
+            is_set_cookie
+            and not (
                 p < n
                 and (
                     text[p] == ":"
                     or _COOKIE_KV_CONN_RE.match(text, p) is not None
                 )
             )
-        ):
-          break
+            and _is_set_cookie_ext_flag(
+                text,
+                pair_name,
+                p,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                cache=quoted_cont_cache,
+                ext_flag_cache=ext_flag_cache,
+                cont_cache=cont_lead_cache,
+                allow_eol=found_pair,
+                chain_cache=chain_cache,
+                cont_end_fn=_find_bare_cont_end,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                non_prose_cache=non_prose_cache,
+                scrubbed_cont_cache=scrubbed_cont_cache,
+                diag_cont_cache=diag_cont_cache,
+                edq_memo=local_edq_memo,
+                mid_seg_cache=mid_seg_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+            )
+        )
+        if not is_sc_flag:
+          diag_end = _scan_cookie_diag_non_eq_end(text, pair_name, p)
+          if diag_end == p and p < n and text[p] in (" ", "\t"):
+            mid_res = _scan_cookie_mid_segment(
+                text,
+                pair_start,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                from_semi=prev_sep_was_semi,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                mid_seg_cache=mid_seg_cache,
+                edq_memo=local_edq_memo,
+                opaque_tok_cache=opaque_tok_cache,
+            )
+            if (
+                mid_res is not None
+                and mid_res[0] == "DIAG"
+                and mid_res[1] > diag_end
+                and _cookie_chain_continues(
+                    text,
+                    pair_start,
+                    "D",
+                    node_end=mid_res[1],
+                    is_set_cookie=is_set_cookie,
+                    in_escaped_json=in_escaped_json,
+                    has_unclosed_sq=has_unclosed_sq,
+                    has_unclosed_dq=has_unclosed_dq,
+                    from_semi=prev_sep_was_semi,
+                    allow_eol_after_cont=found_pair,
+                    chain_cache=chain_cache,
+                    cont_end_fn=_find_bare_cont_end,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                    non_prose_cache=non_prose_cache,
+                    scrubbed_cont_cache=scrubbed_cont_cache,
+                    diag_cont_cache=diag_cont_cache,
+                    edq_memo=local_edq_memo,
+                    mid_seg_cache=mid_seg_cache,
+                    opaque_tok_cache=opaque_tok_cache,
+                    opaque_tok_end_cache=opaque_tok_end_cache,
+                )
+            ):
+              diag_end = mid_res[1]
+          if (
+              diag_end is None
+              and pair_name.lower() in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+              and (
+                  p >= n
+                  or text[p] in (";", ",", " ", "\t", "\r", "\n")
+                  or (in_escaped_json and text[p] == '"')
+              )
+          ):
+            adv_e, adv_semi, adv_comma = _advance_cookie_sep(
+                text,
+                p,
+                in_escaped_json=in_escaped_json,
+                allow_comma=True,
+                allow_bs=True,
+            )
+            adv_cand = _skip_cookie_benign_bs_runs(
+                text, adv_e, in_escaped_json=in_escaped_json
+            )
+            if (adv_semi or adv_comma) and (
+                _has_cookie_next(adv_e, from_semi=adv_semi)
+                or (
+                    adv_cand > adv_e
+                    and _has_cookie_next(adv_cand, from_semi=adv_semi)
+                )
+            ):
+              diag_end = p
+          if diag_end is None:
+            mid_res = _scan_cookie_mid_segment(
+                text,
+                pair_start,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                from_semi=prev_sep_was_semi,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                mid_seg_cache=mid_seg_cache,
+                edq_memo=local_edq_memo,
+                opaque_tok_cache=opaque_tok_cache,
+            )
+            if mid_res is None:
+              break
+            mid_kind, mid_end = mid_res
+            chain_ok = _cookie_chain_continues(
+                text,
+                pair_start,
+                "D" if mid_kind == "DIAG" else "B",
+                node_end=mid_end,
+                is_set_cookie=is_set_cookie,
+                in_escaped_json=in_escaped_json,
+                has_unclosed_sq=has_unclosed_sq,
+                has_unclosed_dq=has_unclosed_dq,
+                from_semi=prev_sep_was_semi,
+                allow_eol_after_cont=found_pair,
+                chain_cache=chain_cache,
+                cont_end_fn=_find_bare_cont_end,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
+                non_prose_cache=non_prose_cache,
+                scrubbed_cont_cache=scrubbed_cont_cache,
+                diag_cont_cache=diag_cont_cache,
+                edq_memo=local_edq_memo,
+                mid_seg_cache=mid_seg_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+            )
+            if chain_ok:
+              if mid_kind == "DIAG":
+                cur_open = False
+                quoted_from_semi = False
+                p = mid_end
+                skipped_diag = True
+                consumed_diag = True
+              else:
+                quoted_from_semi = False
+                p = mid_end
+            elif (
+                mid_kind == "REDACT"
+                and ((found_pair and prev_sep_was_semi) or prev_no_sep_eol)
+                and has_name
+                and mid_end == p
+                and _is_opaque_nameless_cookie_token(
+                    pair_name, opaque_tok_cache=opaque_tok_cache
+                )
+            ):
+              quoted_from_semi = False
+              p = mid_end
+            else:
+              break
+          else:
+            cur_open = False
+            quoted_from_semi = False
+            p = diag_end
+            skipped_diag = True
+            consumed_diag = True
+      elif attached_diag_end is not None:
+        pass
+      elif (
+          diag_end := _scan_cookie_diag_non_eq_end(text, pair_name, p)
+      ) is not None:
+        saw_leading_diag = True
+        cur_open = False
+        p = diag_end
+        skipped_diag = True
+        consumed_diag = True
+      elif (
+          is_set_cookie
+          and has_name
+          and not (
+              p < n
+              and (
+                  text[p] == ":"
+                  or _COOKIE_KV_CONN_RE.match(text, p) is not None
+              )
+          )
+          and _is_set_cookie_ext_flag(
+              text,
+              pair_name,
+              p,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              cache=quoted_cont_cache,
+              ext_flag_cache=ext_flag_cache,
+              cont_cache=cont_lead_cache,
+              allow_eol=False,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+      ):
+        saw_leading_diag = True
+      elif (
+          has_name
+          and not (
+              p < n
+              and text[p] != ":"
+              and _COOKIE_KV_CONN_RE.match(text, p) is not None
+          )
+          and (
+              mid_res := _scan_cookie_mid_segment(
+                  text,
+                  pair_start,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  mid_seg_cache=mid_seg_cache,
+                  edq_memo=local_edq_memo,
+                  opaque_tok_cache=opaque_tok_cache,
+              )
+          )
+          is not None
+          and mid_res[0] == "DIAG"
+          and _cookie_chain_continues(
+              text,
+              pair_start,
+              "D",
+              node_end=mid_res[1],
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              from_semi=False,
+              allow_eol_after_cont=False,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+      ):
+        saw_leading_diag = True
+        cur_open = False
+        quoted_from_semi = False
+        p = mid_res[1]
+        skipped_diag = True
+        consumed_diag = True
+      elif (
+          is_set_cookie
+          and has_name
+          and pair_name.lower() in _SET_COOKIE_BOOL_ATTRS
+      ):
+        break
       elif p < n and (
           text[p] == ":" or _COOKIE_KV_CONN_RE.match(text, p) is not None
       ):
@@ -6646,9 +16799,116 @@ def _consume_cookie_header_value(
         if text[p] == ":" and p + 1 < n and not text[p + 1].isspace():
           p = _scan_bare_value_end(text, pair_start)
         stop_cookie_loop = True
+    if has_eq and not has_name:
+      rhs_after_eq = _skip_cookie_hws(
+          text, p + 1, in_escaped_json=in_escaped_json
+      )
+      is_empty_bare_eq = (
+          rhs_after_eq >= n
+          or text[rhs_after_eq] in (";", ",", ")", "]", "}", "\r", "\n")
+          or (in_escaped_json and text[rhs_after_eq] == '"')
+          or _is_cookie_header_end(
+              text, rhs_after_eq, in_escaped_json=in_escaped_json
+          )
+      )
+      if is_empty_bare_eq:
+        if _cookie_chain_continues(
+            text,
+            p,
+            "B",
+            node_end=p + 1,
+            is_set_cookie=is_set_cookie,
+            in_escaped_json=in_escaped_json,
+            has_unclosed_sq=has_unclosed_sq,
+            has_unclosed_dq=has_unclosed_dq,
+            from_semi=prev_sep_was_semi,
+            allow_eol_after_cont=found_pair,
+            chain_cache=chain_cache,
+            cont_end_fn=_find_bare_cont_end,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+            non_prose_cache=non_prose_cache,
+            scrubbed_cont_cache=scrubbed_cont_cache,
+            diag_cont_cache=diag_cont_cache,
+            edq_memo=local_edq_memo,
+            mid_seg_cache=mid_seg_cache,
+            opaque_tok_cache=opaque_tok_cache,
+            opaque_tok_end_cache=opaque_tok_end_cache,
+        ):
+          p += 1
+          bare_eq_consumed = True
+        else:
+          break
     if has_eq:
+      diag_kv_end = (
+          _scan_cookie_diag_kv_end(
+              text, pair_start, in_escaped_json=in_escaped_json
+          )
+          if found_pair
+          else None
+      )
+      if diag_kv_end is None:
+        phrase_end = _scan_cookie_diag_kv_phrase_end(
+            text,
+            pair_start,
+            in_escaped_json=in_escaped_json,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
+        )
+        if phrase_end is not None and (
+            found_pair
+            or (
+                pair_name.lower() == "samesite"
+                and _cookie_chain_continues(
+                    text,
+                    pair_start,
+                    "D",
+                    node_end=phrase_end,
+                    is_set_cookie=is_set_cookie,
+                    in_escaped_json=in_escaped_json,
+                    has_unclosed_sq=has_unclosed_sq,
+                    has_unclosed_dq=has_unclosed_dq,
+                    from_semi=prev_sep_was_semi,
+                    allow_eol_after_cont=found_pair,
+                    chain_cache=chain_cache,
+                    cont_end_fn=_find_bare_cont_end,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                    non_prose_cache=non_prose_cache,
+                    scrubbed_cont_cache=scrubbed_cont_cache,
+                    diag_cont_cache=diag_cont_cache,
+                    edq_memo=local_edq_memo,
+                    mid_seg_cache=mid_seg_cache,
+                    opaque_tok_cache=opaque_tok_cache,
+                    opaque_tok_end_cache=opaque_tok_end_cache,
+                )
+            )
+        ):
+          diag_kv_end = phrase_end
+          if not found_pair:
+            saw_leading_diag = True
+      if diag_kv_end is not None:
+        cur_open = False
+        p = diag_kv_end
+        skipped_diag = True
+        consumed_diag = True
+    glued_after_rhs_quote = False
+    if has_eq and not skipped_diag and not bare_eq_consumed:
       seen_eq_pair = True
+      quoted_from_semi = False
       p += 1
+      rhs_p = _skip_cookie_hws(text, p, in_escaped_json=in_escaped_json)
+      if (
+          rhs_p > p
+          and rhs_p < n
+          and text[rhs_p] not in (";", ",", "\r", "\n")
+          and not (in_escaped_json and text[rhs_p] == '"')
+          and not _is_cookie_header_end(
+              text, rhs_p, in_escaped_json=in_escaped_json
+          )
+      ):
+        had_ws_eq = True
+        p = rhs_p
       date_m = (
           _HTTP_COOKIE_DATE_RE.match(text, p)
           if pair_name.lower() == "expires"
@@ -6716,29 +16976,7 @@ def _consume_cookie_header_value(
               continue
             p += 1
           if not stopped_at_outer_q:
-            while p < n and not text[p].isspace() and text[p] not in ";)}]\r\n":
-              if text[p] == '"' or text[p] == q:
-                break
-              if text[p] == "\\":
-                bs = 0
-                while p + bs < n and text[p + bs] == "\\":
-                  bs += 1
-                if (
-                    p + bs < n
-                    and text[p + bs] in ("t", "r", "n")
-                    and bs % 2 == 1
-                ):
-                  p += bs - 1
-                  break
-                if p + bs < n and text[p + bs] in ('"', "'"):
-                  if bs % 2 == 1:
-                    p += bs + 1
-                    continue
-                  p += bs
-                  break
-                p += bs
-                continue
-              p += 1
+            p, glued_after_rhs_quote = _consume_rhs_quote_suffix(p)
         elif (
             lead_bs > 0
             and lead_bs % 2 == 0
@@ -6771,7 +17009,12 @@ def _consume_cookie_header_value(
               while scan + bs < n and text[scan + bs] == "\\":
                 bs += 1
               if scan + bs < n and text[scan + bs] == "'":
-                if bs % 2 == 0:
+                if in_escaped_json and bs % 2 == 1:
+                  break
+                is_close = (
+                    (bs // 2) % 2 == 0 if in_escaped_json else bs % 2 == 0
+                )
+                if is_close:
                   q_pos = scan + bs
                   if _quote_opens_kv_at(text, q_pos, escaped_dq=False):
                     stop_cookie_loop = True
@@ -6830,14 +17073,16 @@ def _consume_cookie_header_value(
                 p += 1
         elif p < n and text[p] in ('"', "'"):
           val_start = p
-          end_q = _scan_same_line_quote_end(text, p)
+          end_q = _scan_same_line_quote_end(
+              text, p, in_escaped_json=in_escaped_json
+          )
           if end_q is not None:
             if _quote_opens_kv_at(text, end_q - 1, escaped_dq=False):
               stop_cookie_loop = True
               if any(c.isalnum() for c in text[val_start + 1 : end_q - 1]):
                 p = end_q - 1
             else:
-              p = end_q
+              p, glued_after_rhs_quote = _consume_rhs_quote_suffix(end_q)
           else:
             open_q = text[val_start]
             consumed_to_semi = False
@@ -6892,12 +17137,196 @@ def _consume_cookie_header_value(
               )
         else:
           local_paren = 0
-          while (
-              p < n
-              and not text[p].isspace()
-              and text[p] not in _COOKIE_VAL_ALWAYS_STOP_CHARS
-          ):
+          local_brack = 0
+          local_brace = 0
+          val_start = p
+          just_passed_comma_sep = False
+          mid_cont_disabled = False
+          while p < n and not text[p].isspace() and text[p] not in (";", '"'):
+            was_comma_sep = just_passed_comma_sep
+            just_passed_comma_sep = False
             ch = text[p]
+            in_lead_cont = ch in ("{", "[", "(") and (
+                p == val_start
+                or was_comma_sep
+                or (
+                    ch in ("{", "[")
+                    and p > val_start
+                    and p - val_start <= 4
+                    and text[p - 1] == ":"
+                    and text[val_start : p - 1].isalpha()
+                )
+            )
+            if in_lead_cont:
+              c_end = _paren_c_end_safe(
+                  p, _find_bare_cont_end(p), require_semi=True
+              )
+              if c_end is not None and not (
+                  was_comma_sep
+                  and can_recurse
+                  and (
+                      _is_safe_cookie_crit_container(
+                          text[p:c_end],
+                          esc_quote_mode=in_escaped_json,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          cache_key=(p + 1, c_end - 1, in_escaped_json),
+                          safe_crit_cache=safe_crit_cache,
+                          scrubbed_cont_cache=scrubbed_cont_cache,
+                      )
+                      or _is_cookie_diag_container_prose(
+                          text[p + 1 : c_end - 1],
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                      )
+                      or (
+                          ch in ("[", "{")
+                          and not _is_cookie_non_prose_container(
+                              text,
+                              p,
+                              c_end,
+                              in_escaped_json=in_escaped_json,
+                              _depth=_depth,
+                              _cookie_depth=_cookie_depth,
+                              non_prose_cache=non_prose_cache,
+                              scrubbed_cont_cache=scrubbed_cont_cache,
+                          )
+                      )
+                      or (
+                          ch == "("
+                          and _is_cookie_url_paren(
+                              text[p + 1 : c_end - 1],
+                              _depth=_depth,
+                              _cookie_depth=_cookie_depth,
+                          )
+                      )
+                  )
+              ):
+                p = c_end
+                continue
+              if c_end is not None:
+                in_lead_cont = False
+            if (
+                ch in ("{", "[", "(")
+                and not in_lead_cont
+                and not mid_cont_disabled
+            ):
+              diag_res = _scan_cookie_diag_container_end(
+                  text,
+                  p,
+                  in_escaped_json=in_escaped_json,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+              )
+              if diag_res is not None and diag_res[1] is None:
+                attached_diag_end = diag_res[0]
+                break
+              c_end = _paren_c_end_safe(
+                  p, _find_bare_cont_end(p), require_semi=(p == val_start)
+              )
+              if c_end is None:
+                mid_cont_disabled = True
+              elif ch == "(":
+                if can_recurse and _is_cookie_diag_container_prose(
+                    text[p + 1 : c_end - 1],
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                ):
+                  attached_diag_end = c_end
+                  break
+                p = c_end
+                continue
+              elif (
+                  ch == "["
+                  and can_recurse
+                  and not _is_cookie_non_prose_container(
+                      text,
+                      p,
+                      c_end,
+                      in_escaped_json=in_escaped_json,
+                      _depth=_depth,
+                      _cookie_depth=_cookie_depth,
+                      non_prose_cache=non_prose_cache,
+                      scrubbed_cont_cache=scrubbed_cont_cache,
+                  )
+              ):
+                if (
+                    _scrub_text_at_depth(
+                        text[p:c_end],
+                        _depth=_depth + 1,
+                        _cookie_depth=_cookie_depth + 1,
+                    )
+                    == text[p:c_end]
+                ):
+                  attached_diag_end = c_end
+                  break
+                p = c_end
+                continue
+              elif (
+                  was_comma_sep
+                  and can_recurse
+                  and ch == "{"
+                  and _CRITICAL_ERROR_MARKERS_RE.search(text[p:c_end])
+                  is not None
+                  and not _is_cookie_json_dict_or_list(
+                      text[p:c_end], in_escaped_json=in_escaped_json
+                  )
+                  and (
+                      _is_safe_cookie_crit_container(
+                          text[p:c_end],
+                          esc_quote_mode=in_escaped_json,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          cache_key=(p + 1, c_end - 1, in_escaped_json),
+                          safe_crit_cache=safe_crit_cache,
+                          scrubbed_cont_cache=scrubbed_cont_cache,
+                      )
+                      or not _is_cookie_non_prose_container(
+                          text,
+                          p,
+                          c_end,
+                          in_escaped_json=in_escaped_json,
+                          _depth=_depth,
+                          _cookie_depth=_cookie_depth,
+                          non_prose_cache=non_prose_cache,
+                          scrubbed_cont_cache=scrubbed_cont_cache,
+                      )
+                  )
+                  and _scrub_text_at_depth(
+                      text[p:c_end],
+                      _depth=_depth + 1,
+                      _cookie_depth=_cookie_depth + 1,
+                  )
+                  == text[p:c_end]
+              ):
+                attached_diag_end = c_end
+                break
+              else:
+                p = c_end
+                continue
+            if ch == "[":
+              local_brack += 1
+              p += 1
+              continue
+            if ch == "]":
+              if local_brack > 0:
+                local_brack -= 1
+                p += 1
+                continue
+              break
+            if ch == "{":
+              local_brace += 1
+              p += 1
+              continue
+            if ch == "}":
+              if local_brace > 0:
+                local_brace -= 1
+                p += 1
+                continue
+              break
             if ch == "(":
               local_paren += 1
               p += 1
@@ -6933,12 +17362,213 @@ def _consume_cookie_header_value(
             if ch == ",":
               if p + 1 >= n or text[p + 1].isspace():
                 break
+              if in_escaped_json and text[p + 1 : p + 3] == '\\"':
+                if (
+                    not has_unclosed_dq
+                    and _scan_closed_cookie_edq_end(p + 1, 1) is None
+                    and _is_compact_unclosed_comma_semi(
+                        text,
+                        p + 3,
+                        in_escaped_json=True,
+                        has_unclosed_paren=has_unclosed_paren,
+                        has_unclosed_sq=has_unclosed_sq,
+                        has_unclosed_dq=has_unclosed_dq,
+                        is_set_cookie=is_set_cookie,
+                        _depth=_depth,
+                        _cookie_depth=_cookie_depth,
+                        cont_end_fn=_find_bare_cont_end,
+                    )
+                ):
+                  p += 3
+                  continue
+                break
+              if text[p + 1] in ("{", "[", "("):
+                _c_end = _find_bare_cont_end(p + 1)
+                if _c_end is not None and (
+                    _scan_cookie_diag_container_end(
+                        text,
+                        p + 1,
+                        in_escaped_json=in_escaped_json,
+                        cont_end_fn=_find_bare_cont_end,
+                        _depth=_depth,
+                        _cookie_depth=_cookie_depth,
+                        diag_cont_cache=diag_cont_cache,
+                        edq_memo=local_edq_memo,
+                    )
+                    is not None
+                    or _scan_cookie_leading_container(
+                        text,
+                        p + 1,
+                        is_set_cookie=is_set_cookie,
+                        in_escaped_json=in_escaped_json,
+                        has_unclosed_sq=has_unclosed_sq,
+                        has_unclosed_dq=has_unclosed_dq,
+                        cache=quoted_cont_cache,
+                        ext_flag_cache=ext_flag_cache,
+                        cont_cache=cont_lead_cache,
+                        allow_eol=found_pair,
+                        chain_cache=chain_cache,
+                        cont_end_fn=_find_bare_cont_end,
+                        _depth=_depth,
+                        _cookie_depth=_cookie_depth,
+                        non_prose_cache=non_prose_cache,
+                        scrubbed_cont_cache=scrubbed_cont_cache,
+                        diag_cont_cache=diag_cont_cache,
+                        edq_memo=local_edq_memo,
+                        mid_seg_cache=mid_seg_cache,
+                    )
+                    is not None
+                    or (
+                        can_recurse
+                        and (
+                            _is_safe_cookie_crit_container(
+                                text[p + 1 : _c_end],
+                                esc_quote_mode=in_escaped_json,
+                                _depth=_depth,
+                                _cookie_depth=_cookie_depth,
+                                cache_key=(p + 2, _c_end - 1, in_escaped_json),
+                                safe_crit_cache=safe_crit_cache,
+                                scrubbed_cont_cache=scrubbed_cont_cache,
+                            )
+                            or _is_cookie_diag_container_prose(
+                                text[p + 2 : _c_end - 1],
+                                _depth=_depth,
+                                _cookie_depth=_cookie_depth,
+                            )
+                            or (
+                                text[p + 1] in ("[", "{")
+                                and not _is_cookie_non_prose_container(
+                                    text,
+                                    p + 1,
+                                    _c_end,
+                                    in_escaped_json=in_escaped_json,
+                                    _depth=_depth,
+                                    _cookie_depth=_cookie_depth,
+                                    non_prose_cache=non_prose_cache,
+                                    scrubbed_cont_cache=scrubbed_cont_cache,
+                                )
+                            )
+                            or (
+                                text[p + 1] == "("
+                                and _is_cookie_url_paren(
+                                    text[p + 2 : _c_end - 1],
+                                    _depth=_depth,
+                                    _cookie_depth=_cookie_depth,
+                                )
+                            )
+                        )
+                    )
+                ):
+                  break
+              if text[p + 1] == "\\":
+                after_comma_bs = _skip_cookie_benign_bs_runs(
+                    text, p + 1, in_escaped_json=in_escaped_json
+                )
+                if after_comma_bs > p + 1:
+                  if (
+                      after_comma_bs >= n
+                      or any(c != "\\" for c in text[p + 1 : after_comma_bs])
+                      or text[after_comma_bs] in (",", ";", ")", "]", "}")
+                      or _is_cookie_header_end(
+                          text, after_comma_bs, in_escaped_json=in_escaped_json
+                      )
+                      or _starts_cookie_eq_pair(text, after_comma_bs)
+                      or _starts_cookie_diag_non_eq_at(
+                          text, after_comma_bs, in_escaped_json=in_escaped_json
+                      )
+                  ):
+                    break
+                  if text[after_comma_bs] in ("{", "[", "("):
+                    if (
+                        _scan_cookie_diag_container_end(
+                            text,
+                            after_comma_bs,
+                            in_escaped_json=in_escaped_json,
+                            cont_end_fn=_find_bare_cont_end,
+                            _depth=_depth,
+                            _cookie_depth=_cookie_depth,
+                            diag_cont_cache=diag_cont_cache,
+                            edq_memo=local_edq_memo,
+                        )
+                        is not None
+                        or _scan_cookie_leading_container(
+                            text,
+                            after_comma_bs,
+                            is_set_cookie=is_set_cookie,
+                            in_escaped_json=in_escaped_json,
+                            has_unclosed_sq=has_unclosed_sq,
+                            has_unclosed_dq=has_unclosed_dq,
+                            cache=quoted_cont_cache,
+                            ext_flag_cache=ext_flag_cache,
+                            cont_cache=cont_lead_cache,
+                            allow_eol=found_pair,
+                            chain_cache=chain_cache,
+                            cont_end_fn=_find_bare_cont_end,
+                            _depth=_depth,
+                            _cookie_depth=_cookie_depth,
+                            non_prose_cache=non_prose_cache,
+                            scrubbed_cont_cache=scrubbed_cont_cache,
+                            diag_cont_cache=diag_cont_cache,
+                            edq_memo=local_edq_memo,
+                            mid_seg_cache=mid_seg_cache,
+                        )
+                        is not None
+                    ):
+                      break
+                    c_end = _find_bare_cont_end(after_comma_bs)
+                    if c_end is not None:
+                      c_inner = text[after_comma_bs + 1 : c_end - 1]
+                      if (
+                          any(c.isspace() for c in c_inner)
+                          and "=" not in c_inner
+                          and ":" not in c_inner
+                      ):
+                        c_sep, c_semi, c_comma = _advance_cookie_sep(
+                            text,
+                            c_end,
+                            in_escaped_json=in_escaped_json,
+                            allow_comma=True,
+                            allow_bs=True,
+                        )
+                        if not c_comma and (
+                            c_semi
+                            or _is_cookie_header_end(
+                                text,
+                                c_sep,
+                                in_escaped_json=in_escaped_json,
+                            )
+                        ):
+                          break
+                  elif text[after_comma_bs] in ('"', "'"):
+                    if (
+                        _scan_same_line_quote_end(
+                            text,
+                            after_comma_bs,
+                            in_escaped_json=in_escaped_json,
+                        )
+                        is not None
+                    ):
+                      break
+                  else:
+                    lbs = _odd_escaped_dq_lead_bs(text, after_comma_bs)
+                    if (
+                        lbs > 0
+                        and _scan_closed_cookie_edq_end(after_comma_bs, lbs)
+                        is not None
+                    ):
+                      break
+                if _skip_cookie_hws(
+                    text, p + 1, in_escaped_json=in_escaped_json
+                ) > p + 1 or _is_cookie_header_end(
+                    text, p + 1, in_escaped_json=in_escaped_json
+                ):
+                  break
               peek = p + 1
               has_kv_sep = False
               while (
                   peek < n
                   and not text[peek].isspace()
-                  and text[peek] not in ",;)}]\"'"
+                  and text[peek] not in ",;)}]\"'{[("
               ):
                 if text[peek] in (":", "="):
                   has_kv_sep = True
@@ -6956,8 +17586,50 @@ def _consume_cookie_header_value(
                   peek += bs
                 else:
                   peek += 1
-              if has_kv_sep or (peek == p + 1 and text[p + 1] != ","):
+              if has_kv_sep or (
+                  peek == p + 1 and text[p + 1] not in (",", "{", "[", "(")
+              ):
+                if not has_kv_sep and (
+                    (
+                        text[p + 1] == '"'
+                        and not in_escaped_json
+                        and not has_unclosed_dq
+                        and _scan_closed_cookie_quote_end(p + 1) is None
+                        and _is_compact_unclosed_comma_semi(
+                            text,
+                            p + 2,
+                            in_escaped_json=False,
+                            has_unclosed_paren=has_unclosed_paren,
+                            has_unclosed_sq=has_unclosed_sq,
+                            has_unclosed_dq=has_unclosed_dq,
+                            is_set_cookie=is_set_cookie,
+                            _depth=_depth,
+                            _cookie_depth=_cookie_depth,
+                            cont_end_fn=_find_bare_cont_end,
+                        )
+                    )
+                    or (
+                        text[p + 1] == "'"
+                        and not has_unclosed_sq
+                        and _scan_closed_cookie_quote_end(p + 1) is None
+                        and _is_compact_unclosed_comma_semi(
+                            text,
+                            p + 2,
+                            in_escaped_json=in_escaped_json,
+                            has_unclosed_paren=has_unclosed_paren,
+                            has_unclosed_sq=has_unclosed_sq,
+                            has_unclosed_dq=has_unclosed_dq,
+                            is_set_cookie=is_set_cookie,
+                            _depth=_depth,
+                            _cookie_depth=_cookie_depth,
+                            cont_end_fn=_find_bare_cont_end,
+                        )
+                    )
+                ):
+                  p += 2
+                  continue
                 break
+              just_passed_comma_sep = True
               p += 1
               continue
             if ch == "\\":
@@ -6968,37 +17640,470 @@ def _consume_cookie_header_value(
                 p += bs - 1
                 break
               if p + bs < n and text[p + bs] in ('"', "'"):
+                if in_escaped_json and text[p + bs] == '"' and bs == 1:
+                  break
                 if bs % 2 == 1:
                   p += bs + 1
                   continue
                 p += bs
                 break
+              just_passed_comma_sep = was_comma_sep
               p += bs
               continue
             p += 1
-    found_pair = True
-    last_end = p
-    if stop_cookie_loop:
-      break
-    sep_p = p
-    saw_semi = False
-    while sep_p < n and text[sep_p] in (";", " ", "\t"):
-      if text[sep_p] == ";":
-        saw_semi = True
-      sep_p += 1
+          if (
+              had_ws_eq
+              and attached_diag_end is None
+              and not stop_cookie_loop
+              and p > val_start
+              and text[p - 1] not in ".!?"
+          ):
+            rhs_first_tok = text[val_start:p]
+            rhs_prev_low = rhs_first_tok.lower()
+            saw_rhs_sensitive = (
+                rhs_prev_low in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS
+                or rhs_prev_low in _COOKIE_DIAG_SENSITIVE_STEMS
+            )
+            saw_rhs_opaque = _is_opaque_nameless_cookie_token(
+                rhs_first_tok, opaque_tok_cache=opaque_tok_cache
+            )
+            ws_redact_until = -1
+            while p < n and text[p] in (" ", "\t"):
+              nxt_ws_p = _skip_cookie_hws(
+                  text, p, in_escaped_json=in_escaped_json
+              )
+              if (
+                  nxt_ws_p <= p
+                  or nxt_ws_p >= n
+                  or _is_nested_cookie_hdr_at(text, nxt_ws_p)
+                  or _starts_cookie_ws_eq_pair(
+                      text, nxt_ws_p, in_escaped_json=in_escaped_json
+                  )
+              ):
+                break
+              if (
+                  text[nxt_ws_p] in ('"', "'")
+                  or _odd_escaped_dq_lead_bs(text, nxt_ws_p) > 0
+              ):
+                q_ws_end = _scan_cookie_quoted_token_end(
+                    text,
+                    nxt_ws_p,
+                    in_escaped_json=in_escaped_json,
+                    has_unclosed_sq=has_unclosed_sq,
+                    has_unclosed_dq=has_unclosed_dq,
+                )
+                if q_ws_end is not None and not _is_quoted_cookie_diag_token(
+                    text,
+                    nxt_ws_p,
+                    q_ws_end,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                ):
+                  p = q_ws_end
+                  saw_rhs_opaque = True
+                  ws_redact_until = -1
+                  continue
+                break
+              nxt_ws_end = _scan_cookie_bare_token(
+                  text, nxt_ws_p, in_escaped_json=in_escaped_json
+              )
+              if nxt_ws_end <= nxt_ws_p or (
+                  nxt_ws_end < n
+                  and (
+                      text[nxt_ws_end] in ("=", ":")
+                      or _COOKIE_KV_CONN_RE.match(text, nxt_ws_end) is not None
+                  )
+              ):
+                break
+              nxt_ws_tok = text[nxt_ws_p:nxt_ws_end]
+              low_ws = nxt_ws_tok.lower()
+              ws_at_seg_end = (
+                  nxt_ws_end >= n
+                  or text[nxt_ws_end] in (";", ",", ")", "]", "}")
+                  or _is_cookie_header_end(
+                      text,
+                      _skip_cookie_hws(
+                          text, nxt_ws_end, in_escaped_json=in_escaped_json
+                      ),
+                      in_escaped_json=in_escaped_json,
+                  )
+              )
+              allow_sens_tail = (
+                  low_ws == "value"
+                  and (
+                      rhs_prev_low in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS
+                      or rhs_prev_low in _COOKIE_DIAG_SENSITIVE_STEMS
+                      or saw_rhs_sensitive
+                  )
+                  and ws_at_seg_end
+              ) or (
+                  low_ws == "reset"
+                  and (saw_rhs_opaque or saw_rhs_sensitive)
+                  and ws_at_seg_end
+              )
+              is_tok_opaque = _is_opaque_nameless_cookie_token(
+                  nxt_ws_tok, opaque_tok_cache=opaque_tok_cache
+              )
+              if not allow_sens_tail:
+                is_ws_prose = (
+                    nxt_ws_tok[0] == "/"
+                    or not any(c.isalnum() for c in nxt_ws_tok)
+                    or low_ws in _COOKIE_DIAG_PROSE_STOPWORDS
+                    or low_ws in _COOKIE_WS_EQ_PROSE_CONNECTORS
+                    or low_ws in _COOKIE_DIAG_SAFE_WORDS
+                    or low_ws in _COOKIE_DIAG_LOWER_FAILURE_STATUSES
+                    or low_ws in _SAFE_AUTH_STATUS_VALUES
+                    or _is_safe_cookie_diag_word(nxt_ws_tok)
+                )
+                if is_ws_prose:
+                  if (
+                      low_ws not in _COOKIE_WS_EQ_PROSE_CONNECTORS
+                      and low_ws not in _COOKIE_DIAG_PROSE_STOPWORDS
+                  ):
+                    break
+                  if nxt_ws_p >= ws_redact_until:
+                    ws_mid = _scan_cookie_mid_segment(
+                        text,
+                        nxt_ws_p,
+                        in_escaped_json=in_escaped_json,
+                        has_unclosed_sq=has_unclosed_sq,
+                        has_unclosed_dq=has_unclosed_dq,
+                        from_semi=True,
+                        _depth=_depth,
+                        _cookie_depth=_cookie_depth,
+                        mid_seg_cache=mid_seg_cache,
+                        edq_memo=local_edq_memo,
+                        opaque_tok_cache=opaque_tok_cache,
+                    )
+                    if ws_mid is None or ws_mid[0] != "REDACT":
+                      break
+                    ws_redact_until = ws_mid[1]
+                elif not is_tok_opaque and not (
+                    2 <= len(nxt_ws_tok) <= 19
+                    and nxt_ws_tok.isascii()
+                    and nxt_ws_tok.isalpha()
+                    and nxt_ws_tok.islower()
+                ):
+                  break
+                if not is_ws_prose and (
+                    is_tok_opaque
+                    or is_sensitive_key(nxt_ws_tok, is_container=False)
+                ):
+                  ws_redact_until = -1
+              else:
+                ws_redact_until = -1
+              rhs_prev_low = low_ws
+              if (
+                  low_ws in _COOKIE_DIAG_SENSITIVE_LEAD_WORDS
+                  or low_ws in _COOKIE_DIAG_SENSITIVE_STEMS
+              ):
+                saw_rhs_sensitive = True
+              if is_tok_opaque:
+                saw_rhs_opaque = True
+              p = nxt_ws_end
+              if text[p - 1] in ".!?":
+                break
+    if not skipped_diag:
+      found_pair = True
+      if not cur_open or spans[-1][2] != "[REDACTED]":
+        span_start = pos if (not spans and not saw_leading_diag) else pair_start
+        spans.append([span_start, p, "[REDACTED]"])
+        cur_open = True
+      else:
+        spans[-1][1] = p
+      last_end = p
+      if attached_diag_end is not None:
+        cur_open = False
+        p = attached_diag_end
+      if stop_cookie_loop:
+        break
+    sep_end, saw_semi, saw_comma = _advance_cookie_sep(
+        text,
+        p,
+        in_escaped_json=in_escaped_json,
+        allow_comma=(
+            seen_eq_pair
+            or saw_leading_diag
+            or saw_quoted_pair
+            or attached_diag_end is not None
+        ),
+        allow_bs=True,
+    )
+    prev_sep_was_semi = saw_semi
+    prev_no_sep_eol = False
+    prev_glued_quote = False
     if saw_semi:
-      p = sep_p
-    elif is_set_cookie and seen_eq_pair and p < n and text[p] == ",":
-      after_comma = p + 1
-      while after_comma < n and text[after_comma] in (" ", "\t"):
-        after_comma += 1
-      if _starts_cookie_eq_pair(text, after_comma):
-        p = after_comma
+      quoted_from_semi = False
+    if saw_semi or saw_comma:
+      cand = _skip_cookie_benign_bs_runs(
+          text, sep_end, in_escaped_json=in_escaped_json
+      )
+      if cand > sep_end and _has_cookie_next(cand, from_semi=saw_semi):
+        p = cand
+      elif (
+          saw_semi
+          and sep_end < n
+          and not _is_cookie_header_end(
+              text, sep_end, in_escaped_json=in_escaped_json
+          )
+          and not _is_nested_cookie_hdr_at(text, sep_end)
+      ):
+        p = sep_end
+      elif _has_cookie_next(sep_end, from_semi=saw_semi):
+        p = sep_end
       else:
         break
+    elif (
+        consumed_container
+        or consumed_diag
+        or consumed_quoted
+        or glued_after_rhs_quote
+        or attached_diag_end is not None
+        or (
+            has_eq
+            and found_pair
+            and not skipped_diag
+            and p < n
+            and text[p] in ("{", "[", "(")
+        )
+    ):
+      cand = _skip_cookie_benign_bs_runs(
+          text, sep_end, in_escaped_json=in_escaped_json
+      )
+      no_sep_cands = (sep_end, cand) if cand > sep_end else (sep_end,)
+      adj_pos = (
+          sep_end
+          if sep_end < n and text[sep_end] in ("{", "[", "(")
+          else (cand if cand < n and text[cand] in ("{", "[", "(") else -1)
+      )
+      if adj_pos >= 0 and _has_cookie_next(adj_pos, from_semi=False):
+        p = adj_pos
+      else:
+        allow_ns_eol = found_pair or saw_leading_diag or redacted_lead_cont
+        matched_ns: int | None = None
+        matched_ns_opaque = False
+        ns_q_eol = False
+        matched_ns_q_eol = False
+        for ns_idx in no_sep_cands:
+          if _is_nested_cookie_hdr_at(text, ns_idx):
+            continue
+          ns_opaque_end = _scan_no_sep_opaque_cookie_tok_end(
+              text,
+              ns_idx,
+              in_escaped_json=in_escaped_json,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          ns_match = ns_opaque_end is not None and _cookie_chain_continues(
+              text,
+              ns_idx,
+              "B",
+              node_end=ns_opaque_end,
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=has_unclosed_sq,
+              has_unclosed_dq=has_unclosed_dq,
+              from_semi=allow_ns_eol,
+              allow_eol_after_cont=allow_ns_eol,
+              chain_cache=chain_cache,
+              cont_end_fn=_find_bare_cont_end,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=non_prose_cache,
+              scrubbed_cont_cache=scrubbed_cont_cache,
+              diag_cont_cache=diag_cont_cache,
+              edq_memo=local_edq_memo,
+              mid_seg_cache=mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          if (
+              not ns_match
+              and ns_opaque_end is None
+              and ns_idx == p
+              and consumed_quoted
+          ):
+            bare_k = _scan_cookie_bare_token(
+                text, ns_idx, in_escaped_json=in_escaped_json
+            )
+            if (
+                bare_k > ns_idx
+                and any(c.isalnum() for c in text[ns_idx:bare_k])
+                and not (bare_k < n and text[bare_k] in ("=", ":"))
+                and _COOKIE_KV_CONN_RE.match(text, bare_k) is None
+                and _cookie_chain_continues(
+                    text,
+                    ns_idx,
+                    "B",
+                    node_end=bare_k,
+                    is_set_cookie=is_set_cookie,
+                    in_escaped_json=in_escaped_json,
+                    has_unclosed_sq=has_unclosed_sq,
+                    has_unclosed_dq=has_unclosed_dq,
+                    from_semi=allow_ns_eol,
+                    allow_eol_after_cont=allow_ns_eol,
+                    chain_cache=chain_cache,
+                    cont_end_fn=_find_bare_cont_end,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
+                    non_prose_cache=non_prose_cache,
+                    scrubbed_cont_cache=scrubbed_cont_cache,
+                    diag_cont_cache=diag_cont_cache,
+                    edq_memo=local_edq_memo,
+                    mid_seg_cache=mid_seg_cache,
+                    opaque_tok_cache=opaque_tok_cache,
+                    opaque_tok_end_cache=opaque_tok_end_cache,
+                )
+            ):
+              ns_match = True
+          if not ns_match and ns_opaque_end is None:
+            if (
+                _starts_cookie_ws_eq_pair(
+                    text, ns_idx, in_escaped_json=in_escaped_json
+                )
+                and (
+                    ns_idx == p
+                    or _scan_cookie_diag_kv_phrase_end(
+                        text,
+                        ns_idx,
+                        in_escaped_json=in_escaped_json,
+                        _depth=_depth,
+                        _cookie_depth=_cookie_depth,
+                    )
+                    is None
+                )
+            ) or _starts_nonempty_nameless_cookie_eq(
+                text, ns_idx, in_escaped_json=in_escaped_json
+            ):
+              ns_match = True
+            elif (
+                found_pair
+                or redacted_lead_cont
+                or (
+                    ns_idx < n
+                    and (
+                        text[ns_idx] in ('"', "'")
+                        or _odd_escaped_dq_lead_bs(text, ns_idx) > 0
+                    )
+                )
+            ):
+              ns_q_end = _scan_cookie_quoted_token_end(
+                  text,
+                  ns_idx,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+              )
+              is_q_diag = ns_q_end is not None and _is_quoted_cookie_diag_token(
+                  text,
+                  ns_idx,
+                  ns_q_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+              )
+              q_eol = (
+                  (found_pair or redacted_lead_cont)
+                  if is_q_diag
+                  else allow_ns_eol
+              )
+              ns_match = _cookie_chain_continues(
+                  text,
+                  ns_idx,
+                  "Q",
+                  is_set_cookie=is_set_cookie,
+                  in_escaped_json=in_escaped_json,
+                  has_unclosed_sq=has_unclosed_sq,
+                  has_unclosed_dq=has_unclosed_dq,
+                  from_semi=False,
+                  allow_eol_after_cont=q_eol,
+                  chain_cache=chain_cache,
+                  cont_end_fn=_find_bare_cont_end,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
+                  non_prose_cache=non_prose_cache,
+                  scrubbed_cont_cache=scrubbed_cont_cache,
+                  diag_cont_cache=diag_cont_cache,
+                  edq_memo=local_edq_memo,
+                  mid_seg_cache=mid_seg_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+              )
+              if ns_match and q_eol and not is_q_diag:
+                ns_q_eol = True
+          if ns_match:
+            matched_ns = ns_idx
+            matched_ns_opaque = ns_opaque_end is not None
+            matched_ns_q_eol = ns_q_eol
+            if (
+                not matched_ns_opaque
+                and ns_idx == p
+                and consumed_quoted
+                and not _starts_cookie_ws_eq_pair(
+                    text, ns_idx, in_escaped_json=in_escaped_json
+                )
+                and not _starts_nonempty_nameless_cookie_eq(
+                    text, ns_idx, in_escaped_json=in_escaped_json
+                )
+                and not (
+                    ns_idx < n
+                    and (
+                        text[ns_idx] in ('"', "'")
+                        or _odd_escaped_dq_lead_bs(text, ns_idx) > 0
+                    )
+                )
+            ):
+              bare_k2 = _scan_cookie_bare_token(
+                  text, ns_idx, in_escaped_json=in_escaped_json
+              )
+              if (
+                  bare_k2 > ns_idx
+                  and any(c.isalnum() for c in text[ns_idx:bare_k2])
+                  and cur_open
+                  and spans[-1][2] == "[REDACTED]"
+              ):
+                spans[-1][1] = bare_k2
+                last_end = bare_k2
+                matched_ns = bare_k2
+            break
+        prev_p = p
+        if matched_ns is not None:
+          p = matched_ns
+          prev_no_sep_eol = allow_ns_eol and (
+              matched_ns_opaque or matched_ns_q_eol
+          )
+          prev_glued_quote = (
+              (
+                  glued_after_rhs_quote
+                  or ((consumed_quoted or consumed_diag) and sep_end == prev_p)
+              )
+              and p < n
+              and (
+                  text[p] in ('"', "'") or _odd_escaped_dq_lead_bs(text, p) > 0
+              )
+          )
+        elif (
+            (
+                glued_after_rhs_quote
+                or ((consumed_quoted or consumed_diag) and sep_end == p)
+            )
+            and p < n
+            and (text[p] in ('"', "'") or _odd_escaped_dq_lead_bs(text, p) > 0)
+        ):
+          prev_glued_quote = True
+        else:
+          break
     else:
       break
-  return (last_end, "[REDACTED]") if found_pair and last_end > pos else None
+  if not spans or last_end <= pos:
+    return None
+  prefix = text[pos : spans[0][0]] if spans[0][0] > pos else ""
+  if len(spans) == 1:
+    return (last_end, prefix + str(spans[0][2]))
+  parts = [prefix, str(spans[0][2])]
+  for k in range(1, len(spans)):
+    parts.append(text[spans[k - 1][1] : spans[k][0]])
+    parts.append(str(spans[k][2]))
+  return (last_end, "".join(parts))
 
 
 def _looks_like_json_object_open(
@@ -8635,6 +19740,14 @@ def _try_redact_sensitive_kv(
         dict[tuple[bool, int], tuple[list[int], dict[int, int]]] | None
     ) = None,
     prose_memo: dict[tuple[bool, int, str], dict[int, bool]] | None = None,
+    cookie_edq_memo: CookieEdqMemo | None = None,
+    cookie_mid_seg_cache: CookieMidSegCache | None = None,
+    cookie_chain_cache: CookieChainCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
 ) -> tuple[int, str | None] | None:
   """Consumes a sensitive KV value at ``val_start``.
 
@@ -8674,9 +19787,84 @@ def _try_redact_sensitive_kv(
           or _starts_with_odd_escaped_quote(text, val_start)
       )
   )
+  is_cookie_key = (
+      "cookie" in matched_key.lower()
+      and _is_cookie_header_key_norm(_normalize_key_name(matched_key))
+  )
+  is_set_cookie = False
+  is_cookie_quoted_lead = False
+  lead_quoted_end: int | None = None
+  lead_line_ctx: tuple[bool, bool, bool] | None = None
+  lead_unclosed_sq = False
+  lead_unclosed_dq = False
+  lead_cache: dict[tuple[int, bool], int | None] | None = None
+  lead_ext_flag_cache: dict[tuple[int, int, bool], bool] | None = None
+  lead_cont_cache: (
+      dict[tuple[int, bool], tuple[int, str | None] | None] | None
+  ) = None
+  lead_chain_cache: CookieChainCache = (
+      cookie_chain_cache if cookie_chain_cache is not None else {}
+  )
+  lead_non_prose_cache: dict[tuple[int, int, bool], bool] | None = None
+  lead_scrubbed_cont_cache: (
+      dict[tuple[int, int, bool], tuple[str, str, str | None]] | None
+  ) = None
+  lead_diag_cont_cache: (
+      dict[tuple[int, bool, bool], tuple[int, str | None] | None] | None
+  ) = None
+  lead_edq_memo = cookie_edq_memo if cookie_edq_memo is not None else {}
+  lead_mid_seg_cache: CookieMidSegCache = (
+      cookie_mid_seg_cache if cookie_mid_seg_cache is not None else {}
+  )
+  if not is_quoted_key and is_cookie_key and ":" in conn_text:
+    lead_cache = {}
+    lead_ext_flag_cache = {}
+    lead_cont_cache = {}
+    lead_non_prose_cache = {}
+    lead_scrubbed_cont_cache = {}
+    lead_diag_cont_cache = {}
+    key_tail_norm = _normalize_key_name(
+        matched_key.rsplit(":", 1)[-1].rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+    )
+    is_set_cookie = key_tail_norm in (
+        "set_cookie",
+        "set_cookies",
+    ) or key_tail_norm.endswith(("_set_cookie", "_set_cookies"))
+    is_odd_esc_q = _starts_with_odd_escaped_quote(text, val_start)
+    if next_char in ("{", "[", "(", '"', "'") or is_odd_esc_q:
+      lead_line_ctx = _cookie_header_line_context(
+          text, val_start, in_escaped_json=in_escaped_json
+      )
+      _, lead_unclosed_sq, lead_unclosed_dq = lead_line_ctx
+    if next_char in ('"', "'") or is_odd_esc_q:
+      lead_quoted_end = _scan_cookie_leading_quoted_end(
+          text,
+          val_start,
+          is_set_cookie=is_set_cookie,
+          in_escaped_json=in_escaped_json,
+          has_unclosed_sq=lead_unclosed_sq,
+          has_unclosed_dq=lead_unclosed_dq,
+          cache=lead_cache,
+          ext_flag_cache=lead_ext_flag_cache,
+          cont_cache=lead_cont_cache,
+          chain_cache=lead_chain_cache,
+          _depth=_depth,
+          _cookie_depth=_cookie_depth,
+          non_prose_cache=lead_non_prose_cache,
+          scrubbed_cont_cache=lead_scrubbed_cont_cache,
+          diag_cont_cache=lead_diag_cont_cache,
+          edq_memo=lead_edq_memo,
+          mid_seg_cache=lead_mid_seg_cache,
+          opaque_tok_cache=opaque_tok_cache,
+          opaque_tok_end_cache=opaque_tok_end_cache,
+      )
+      is_cookie_quoted_lead = lead_quoted_end is not None
   enclosed_child_match: list[bool] = []
   if (
-      (nl_count > 0 or is_same_line_quoted_child)
+      (
+          nl_count > 0
+          or (is_same_line_quoted_child and not is_cookie_quoted_lead)
+      )
       and not is_container
       and _is_sensitive_header_at(
           text,
@@ -8693,10 +19881,6 @@ def _try_redact_sensitive_kv(
       )
   ):
     return None
-  is_cookie_key = (
-      "cookie" in matched_key.lower()
-      and _is_cookie_header_key_norm(_normalize_key_name(matched_key))
-  )
   if (
       not is_quoted_key
       and nl_count == 0
@@ -8711,14 +19895,22 @@ def _try_redact_sensitive_kv(
       return None
     raw_val = text[val_start:val_end].strip()
     if (
-        len(raw_val) <= 8
-        and raw_val.isascii()
-        and raw_val.isdigit()
-        and _is_numeric_count_scalar(matched_key, raw_val)
-    ) or (
-        len(raw_val) <= 24
-        and raw_val.lower() in _SAFE_AUTH_STATUS_VALUES
-        and _is_safe_auth_status_scalar(matched_key, raw_val)
+        (
+            len(raw_val) <= 8
+            and raw_val.isascii()
+            and raw_val.isdigit()
+            and _is_numeric_count_scalar(matched_key, raw_val)
+        )
+        or (
+            len(raw_val) <= 5
+            and raw_val.lower() in ("null", "true", "false", "none")
+            and _is_safe_count_bool_or_null_scalar(matched_key, raw_val)
+        )
+        or (
+            len(raw_val) <= 24
+            and raw_val.lower() in _SAFE_AUTH_STATUS_VALUES
+            and _is_safe_auth_status_scalar(matched_key, raw_val)
+        )
     ):
       return val_end, None
     return val_end, "[REDACTED]"
@@ -8726,24 +19918,58 @@ def _try_redact_sensitive_kv(
       not is_quoted_key
       and is_cookie_key
       and ":" in conn_text
-      and next_char not in ("{", "[", "(", '"', "'")
-      and not _starts_with_odd_escaped_quote(text, val_start)
+      and (
+          (
+              next_char not in ("{", "[", "(", '"', "'")
+              and not _starts_with_odd_escaped_quote(text, val_start)
+          )
+          or _scan_cookie_leading_container(
+              text,
+              val_start,
+              is_set_cookie=is_set_cookie,
+              in_escaped_json=in_escaped_json,
+              has_unclosed_sq=lead_unclosed_sq,
+              has_unclosed_dq=lead_unclosed_dq,
+              cache=lead_cache,
+              ext_flag_cache=lead_ext_flag_cache,
+              cont_cache=lead_cont_cache,
+              chain_cache=lead_chain_cache,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
+              non_prose_cache=lead_non_prose_cache,
+              scrubbed_cont_cache=lead_scrubbed_cont_cache,
+              diag_cont_cache=lead_diag_cont_cache,
+              edq_memo=lead_edq_memo,
+              mid_seg_cache=lead_mid_seg_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+          )
+          is not None
+          or is_cookie_quoted_lead
+      )
       and _PY_STR_PREFIX_RE.match(text, val_start) is None
       and _CTOR_PREFIX_RE.match(text, val_start) is None
   )
   if is_cookie_header:
-    key_tail_norm = _normalize_key_name(
-        matched_key.rsplit(":", 1)[-1].rsplit("/", 1)[-1].rsplit(".", 1)[-1]
-    )
-    is_set_cookie = key_tail_norm in (
-        "set_cookie",
-        "set_cookies",
-    ) or key_tail_norm.endswith(("_set_cookie", "_set_cookies"))
     consumed = _consume_cookie_header_value(
-        text, val_start, is_set_cookie=is_set_cookie
+        text,
+        val_start,
+        is_set_cookie=is_set_cookie,
+        in_escaped_json=in_escaped_json,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
+        edq_memo=lead_edq_memo,
+        shared_mid_seg_cache=lead_mid_seg_cache,
+        shared_chain_cache=lead_chain_cache,
+        opaque_tok_cache=opaque_tok_cache,
+        opaque_tok_end_cache=opaque_tok_end_cache,
+        precomputed_lead_q_end=lead_quoted_end,
+        shared_line_ctx=lead_line_ctx,
     )
   else:
-    consumed = _consume_sensitive_kv_value(text, val_start)
+    consumed = _consume_sensitive_kv_value(
+        text, val_start, in_escaped_json=in_escaped_json
+    )
   if consumed is None:
     return None
   val_end, replacement = consumed
@@ -8816,6 +20042,14 @@ def _try_redact_sensitive_kv(
             json_close_fail_from=json_close_fail_from,
             brace_index_cache=brace_index_cache,
             prose_memo=prose_memo,
+            cookie_edq_memo=cookie_edq_memo,
+            cookie_mid_seg_cache=cookie_mid_seg_cache,
+            cookie_chain_cache=cookie_chain_cache,
+            opaque_tok_cache=opaque_tok_cache,
+            opaque_tok_end_cache=opaque_tok_end_cache,
+            in_escaped_json=in_escaped_json,
+            _depth=_depth,
+            _cookie_depth=_cookie_depth,
         )
         if mm is not None and mm[1] <= cf and not text[mm[1] : cf].strip():
           return None
@@ -8826,9 +20060,14 @@ def _try_redact_sensitive_kv(
   if not is_container:
     raw_val = text[val_start:val_end].strip()
     unquoted_val = _strip_matching_quotes(raw_val)
-    if _is_numeric_count_scalar(
-        matched_key, unquoted_val
-    ) or _is_safe_auth_status_scalar(matched_key, unquoted_val):
+    if (
+        _is_numeric_count_scalar(matched_key, unquoted_val)
+        or _is_safe_auth_status_scalar(matched_key, unquoted_val)
+        or (
+            raw_val == unquoted_val
+            and _is_safe_count_bool_or_null_scalar(matched_key, raw_val)
+        )
+    ):
       return val_end, None
   if (
       is_quoted_key
@@ -8863,6 +20102,14 @@ def _try_mismatched_kv_redaction(
         dict[tuple[bool, int], tuple[list[int], dict[int, int]]] | None
     ) = None,
     prose_memo: dict[tuple[bool, int, str], dict[int, bool]] | None = None,
+    cookie_edq_memo: CookieEdqMemo | None = None,
+    cookie_mid_seg_cache: CookieMidSegCache | None = None,
+    cookie_chain_cache: CookieChainCache | None = None,
+    opaque_tok_cache: dict[str, bool] | None = None,
+    opaque_tok_end_cache: dict[tuple[int, bool], int | None] | None = None,
+    in_escaped_json: bool = False,
+    _depth: int = 0,
+    _cookie_depth: int = 0,
 ) -> tuple[int, int, str | None] | None:
   """Attempts bounded KV redaction when a key's opening/closing quotes mismatch."""
   found = _scan_mismatched_quote_key_kv(text, inner_start)
@@ -8892,6 +20139,14 @@ def _try_mismatched_kv_redaction(
       json_close_fail_from=json_close_fail_from,
       brace_index_cache=brace_index_cache,
       prose_memo=prose_memo,
+      cookie_edq_memo=cookie_edq_memo,
+      cookie_mid_seg_cache=cookie_mid_seg_cache,
+      cookie_chain_cache=cookie_chain_cache,
+      opaque_tok_cache=opaque_tok_cache,
+      opaque_tok_end_cache=opaque_tok_end_cache,
+      in_escaped_json=in_escaped_json,
+      _depth=_depth,
+      _cookie_depth=_cookie_depth,
   )
   if redacted is None:
     return None
@@ -8911,6 +20166,9 @@ def _scrub_multiline_nonsensitive_json_value(
     brace_index_cache: (
         dict[tuple[bool, int], tuple[list[int], dict[int, int]]] | None
     ) = None,
+    allow_nested_decode: bool = True,
+    in_escaped_json: bool = False,
+    _cookie_depth: int = 0,
 ) -> tuple[int, int, str, bool] | None:
   """Scrubs a multiline nonsensitive JSON string value if well-formed."""
   if depth >= 3:
@@ -8979,10 +20237,15 @@ def _scrub_multiline_nonsensitive_json_value(
     ml_nl_bs = 1
     if (
         text[ml_val_start] != quote_char
-        or _scan_same_line_quote_end(text, ml_val_start) is not None
+        or _scan_same_line_quote_end(
+            text, ml_val_start, in_escaped_json=in_escaped_json
+        )
+        is not None
     ):
       return None
-    ml_end = _scan_quoted_value(text, ml_val_start)
+    ml_end = _scan_quoted_value(
+        text, ml_val_start, in_escaped_json=in_escaped_json
+    )
     if ml_end is None or not _is_valid_json_member_end(
         text,
         ml_end,
@@ -9020,6 +20283,9 @@ def _scrub_multiline_nonsensitive_json_value(
       depth=depth,
       lead_bs=val_bs if is_escaped else 1,
       fallback_hops=fallback_hops,
+      allow_nested_decode=allow_nested_decode,
+      in_escaped_json=in_escaped_json,
+      _cookie_depth=_cookie_depth,
   )
   replacement = (
       text[ml_val_start:ml_inner_start]
@@ -9035,6 +20301,9 @@ def _scrub_sensitive_kv_in_text(
     _depth: int = 0,
     fallback_hops: int = 0,
     scrubbed_json_spans: Sequence[tuple[int, int]] = (),
+    allow_nested_decode: bool = True,
+    in_escaped_json: bool = False,
+    _cookie_depth: int = 0,
 ) -> str:
   """Redacts sensitive key=value / key: value / key is value pairs in O(N)."""
   token = _QUOTE_KV_FAIL_UNTIL.set({})
@@ -9047,6 +20316,9 @@ def _scrub_sensitive_kv_in_text(
         _depth=_depth,
         fallback_hops=fallback_hops,
         scrubbed_json_spans=scrubbed_json_spans,
+        allow_nested_decode=allow_nested_decode,
+        in_escaped_json=in_escaped_json,
+        _cookie_depth=_cookie_depth,
     )
   finally:
     _UNQUOTED_SENS_HDR_CACHE.reset(hdr_token)
@@ -9061,6 +20333,9 @@ def _scrub_sensitive_kv_in_text_impl(
     _depth: int = 0,
     fallback_hops: int = 0,
     scrubbed_json_spans: Sequence[tuple[int, int]] = (),
+    allow_nested_decode: bool = True,
+    in_escaped_json: bool = False,
+    _cookie_depth: int = 0,
 ) -> str:
   """Redacts sensitive key=value / key: value / key is value pairs in O(N)."""
   out: list[str] = []
@@ -9076,6 +20351,11 @@ def _scrub_sensitive_kv_in_text_impl(
       tuple[bool, int], tuple[list[int], dict[int, int]]
   ] = {}
   prose_memo: dict[tuple[bool, int, str], dict[int, bool]] = {}
+  cookie_edq_memo: CookieEdqMemo = {}
+  cookie_mid_seg_cache: CookieMidSegCache = {}
+  cookie_chain_cache: CookieChainCache = {}
+  opaque_tok_cache: dict[str, bool] = {}
+  opaque_tok_end_cache: dict[tuple[int, bool], int | None] = {}
   while scan_idx < n:
     match = _KV_SCAN_NEXT_RE.search(text, scan_idx)
     if match is None:
@@ -9104,6 +20384,14 @@ def _scrub_sensitive_kv_in_text_impl(
                 json_close_fail_from=json_close_fail_from,
                 brace_index_cache=brace_index_cache,
                 prose_memo=prose_memo,
+                cookie_edq_memo=cookie_edq_memo,
+                cookie_mid_seg_cache=cookie_mid_seg_cache,
+                cookie_chain_cache=cookie_chain_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+                in_escaped_json=in_escaped_json,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
             )
             if mismatched is not None:
               val_start, val_end, replacement = mismatched
@@ -9158,6 +20446,9 @@ def _scrub_sensitive_kv_in_text_impl(
                   lead_bs=lead_bs,
                   skip_inner_scrub=in_scrubbed_span,
                   fallback_hops=fallback_hops,
+                  allow_nested_decode=allow_nested_decode,
+                  in_escaped_json=in_escaped_json,
+                  _cookie_depth=_cookie_depth,
               )
               key_changed = emitted_key != text[start:mismatched_end]
               if is_sensitive_outer:
@@ -9173,6 +20464,14 @@ def _scrub_sensitive_kv_in_text_impl(
                     json_close_fail_from=json_close_fail_from,
                     brace_index_cache=brace_index_cache,
                     prose_memo=prose_memo,
+                    cookie_edq_memo=cookie_edq_memo,
+                    cookie_mid_seg_cache=cookie_mid_seg_cache,
+                    cookie_chain_cache=cookie_chain_cache,
+                    opaque_tok_cache=opaque_tok_cache,
+                    opaque_tok_end_cache=opaque_tok_end_cache,
+                    in_escaped_json=in_escaped_json,
+                    _depth=_depth,
+                    _cookie_depth=_cookie_depth,
                 )
                 if redacted is None:
                   if key_changed:
@@ -9230,6 +20529,14 @@ def _scrub_sensitive_kv_in_text_impl(
               json_close_fail_from=json_close_fail_from,
               brace_index_cache=brace_index_cache,
               prose_memo=prose_memo,
+              cookie_edq_memo=cookie_edq_memo,
+              cookie_mid_seg_cache=cookie_mid_seg_cache,
+              cookie_chain_cache=cookie_chain_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+              in_escaped_json=in_escaped_json,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
           )
           if mismatched is not None:
             val_start, val_end, replacement = mismatched
@@ -9263,6 +20570,9 @@ def _scrub_sensitive_kv_in_text_impl(
               lead_bs=lead_bs,
               skip_inner_scrub=in_scrubbed_span,
               fallback_hops=fallback_hops,
+              allow_nested_decode=allow_nested_decode,
+              in_escaped_json=in_escaped_json,
+              _cookie_depth=_cookie_depth,
           )
           key_changed = emitted_key != text[start:end_tok]
           if is_sensitive_outer:
@@ -9279,6 +20589,14 @@ def _scrub_sensitive_kv_in_text_impl(
                 json_close_fail_from=json_close_fail_from,
                 brace_index_cache=brace_index_cache,
                 prose_memo=prose_memo,
+                cookie_edq_memo=cookie_edq_memo,
+                cookie_mid_seg_cache=cookie_mid_seg_cache,
+                cookie_chain_cache=cookie_chain_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+                in_escaped_json=in_escaped_json,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
             )
             if redacted is None:
               if key_changed:
@@ -9324,6 +20642,9 @@ def _scrub_sensitive_kv_in_text_impl(
                 depth=_depth,
                 fallback_hops=fallback_hops,
                 brace_index_cache=brace_index_cache,
+                allow_nested_decode=allow_nested_decode,
+                in_escaped_json=in_escaped_json,
+                _cookie_depth=_cookie_depth,
             )
             if ml_res is not None:
               ml_val_start, ml_end, ml_repl, ml_changed = ml_res
@@ -9358,6 +20679,14 @@ def _scrub_sensitive_kv_in_text_impl(
               json_close_fail_from=json_close_fail_from,
               brace_index_cache=brace_index_cache,
               prose_memo=prose_memo,
+              cookie_edq_memo=cookie_edq_memo,
+              cookie_mid_seg_cache=cookie_mid_seg_cache,
+              cookie_chain_cache=cookie_chain_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+              in_escaped_json=in_escaped_json,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
           )
           if mismatched is not None:
             val_start, val_end, replacement = mismatched
@@ -9383,6 +20712,9 @@ def _scrub_sensitive_kv_in_text_impl(
                           depth=_depth,
                           lead_bs=lead_bs,
                           fallback_hops=fallback_hops,
+                          allow_nested_decode=allow_nested_decode,
+                          in_escaped_json=in_escaped_json,
+                          _cookie_depth=_cookie_depth,
                       )
                   )
                 out.append(text[outer_close_start:end_tok])
@@ -9395,6 +20727,9 @@ def _scrub_sensitive_kv_in_text_impl(
                     depth=_depth,
                     lead_bs=lead_bs,
                     fallback_hops=fallback_hops,
+                    allow_nested_decode=allow_nested_decode,
+                    in_escaped_json=in_escaped_json,
+                    _cookie_depth=_cookie_depth,
                 )
                 if scrubbed_tail != tail:
                   out.append(text[emit_idx:val_end])
@@ -9440,6 +20775,9 @@ def _scrub_sensitive_kv_in_text_impl(
             depth=_depth,
             lead_bs=lead_bs,
             fallback_hops=fallback_hops,
+            allow_nested_decode=allow_nested_decode,
+            in_escaped_json=in_escaped_json,
+            _cookie_depth=_cookie_depth,
         )
         if scrubbed != raw_inner:
           out.append(text[emit_idx:start] + '\\"' + scrubbed + closing_delim)
@@ -9453,7 +20791,9 @@ def _scrub_sensitive_kv_in_text_impl(
         if ch == "'" and start > 0 and text[start - 1].isalnum():
           scan_idx = start + 1
           continue
-        end_tok = _scan_same_line_quote_end(text, start)
+        end_tok = _scan_same_line_quote_end(
+            text, start, in_escaped_json=in_escaped_json
+        )
         if end_tok is None:
           mismatched = _try_mismatched_kv_redaction(
               text,
@@ -9464,6 +20804,14 @@ def _scrub_sensitive_kv_in_text_impl(
               json_close_fail_from=json_close_fail_from,
               brace_index_cache=brace_index_cache,
               prose_memo=prose_memo,
+              cookie_edq_memo=cookie_edq_memo,
+              cookie_mid_seg_cache=cookie_mid_seg_cache,
+              cookie_chain_cache=cookie_chain_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+              in_escaped_json=in_escaped_json,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
           )
           if mismatched is not None:
             val_start, val_end, replacement = mismatched
@@ -9494,6 +20842,9 @@ def _scrub_sensitive_kv_in_text_impl(
               depth=_depth,
               skip_inner_scrub=in_scrubbed_span,
               fallback_hops=fallback_hops,
+              allow_nested_decode=allow_nested_decode,
+              in_escaped_json=in_escaped_json,
+              _cookie_depth=_cookie_depth,
           )
           key_changed = emitted_key != text[start:end_tok]
           if is_sensitive_outer:
@@ -9509,6 +20860,14 @@ def _scrub_sensitive_kv_in_text_impl(
                 json_close_fail_from=json_close_fail_from,
                 brace_index_cache=brace_index_cache,
                 prose_memo=prose_memo,
+                cookie_edq_memo=cookie_edq_memo,
+                cookie_mid_seg_cache=cookie_mid_seg_cache,
+                cookie_chain_cache=cookie_chain_cache,
+                opaque_tok_cache=opaque_tok_cache,
+                opaque_tok_end_cache=opaque_tok_end_cache,
+                in_escaped_json=in_escaped_json,
+                _depth=_depth,
+                _cookie_depth=_cookie_depth,
             )
             if redacted is None:
               if key_changed:
@@ -9553,6 +20912,9 @@ def _scrub_sensitive_kv_in_text_impl(
                 depth=_depth,
                 fallback_hops=fallback_hops,
                 brace_index_cache=brace_index_cache,
+                allow_nested_decode=allow_nested_decode,
+                in_escaped_json=in_escaped_json,
+                _cookie_depth=_cookie_depth,
             )
             if ml_res is not None:
               ml_val_start, ml_end, ml_repl, ml_changed = ml_res
@@ -9589,6 +20951,14 @@ def _scrub_sensitive_kv_in_text_impl(
               json_close_fail_from=json_close_fail_from,
               brace_index_cache=brace_index_cache,
               prose_memo=prose_memo,
+              cookie_edq_memo=cookie_edq_memo,
+              cookie_mid_seg_cache=cookie_mid_seg_cache,
+              cookie_chain_cache=cookie_chain_cache,
+              opaque_tok_cache=opaque_tok_cache,
+              opaque_tok_end_cache=opaque_tok_end_cache,
+              in_escaped_json=in_escaped_json,
+              _depth=_depth,
+              _cookie_depth=_cookie_depth,
           )
           if mismatched is not None:
             val_start, val_end, replacement = mismatched
@@ -9616,6 +20986,9 @@ def _scrub_sensitive_kv_in_text_impl(
                           quote_kind=ch,
                           depth=_depth,
                           fallback_hops=fallback_hops,
+                          allow_nested_decode=allow_nested_decode,
+                          in_escaped_json=in_escaped_json,
+                          _cookie_depth=_cookie_depth,
                       )
                   )
                 out.append(text[outer_close_start:end_tok])
@@ -9627,6 +21000,9 @@ def _scrub_sensitive_kv_in_text_impl(
                     quote_kind=ch,
                     depth=_depth,
                     fallback_hops=fallback_hops,
+                    allow_nested_decode=allow_nested_decode,
+                    in_escaped_json=in_escaped_json,
+                    _cookie_depth=_cookie_depth,
                 )
                 if scrubbed_tail != tail:
                   out.append(text[emit_idx:val_end])
@@ -9671,6 +21047,9 @@ def _scrub_sensitive_kv_in_text_impl(
             quote_kind=ch,
             depth=_depth,
             fallback_hops=fallback_hops,
+            allow_nested_decode=allow_nested_decode,
+            in_escaped_json=in_escaped_json,
+            _cookie_depth=_cookie_depth,
         )
         if scrubbed != raw_inner:
           out.append(text[emit_idx:start] + ch + scrubbed + ch)
@@ -9719,6 +21098,14 @@ def _scrub_sensitive_kv_in_text_impl(
                   seg_nl_count,
                   is_quoted_key=False,
                   enclosing_fail_from=enclosing_fail_from,
+                  cookie_edq_memo=cookie_edq_memo,
+                  cookie_mid_seg_cache=cookie_mid_seg_cache,
+                  cookie_chain_cache=cookie_chain_cache,
+                  opaque_tok_cache=opaque_tok_cache,
+                  opaque_tok_end_cache=opaque_tok_end_cache,
+                  in_escaped_json=in_escaped_json,
+                  _depth=_depth,
+                  _cookie_depth=_cookie_depth,
               )
               if seg_redacted is not None:
                 seg_val_end, seg_replacement = seg_redacted
@@ -9742,6 +21129,14 @@ def _scrub_sensitive_kv_in_text_impl(
         nl_count,
         is_quoted_key=False,
         enclosing_fail_from=enclosing_fail_from,
+        cookie_edq_memo=cookie_edq_memo,
+        cookie_mid_seg_cache=cookie_mid_seg_cache,
+        cookie_chain_cache=cookie_chain_cache,
+        opaque_tok_cache=opaque_tok_cache,
+        opaque_tok_end_cache=opaque_tok_end_cache,
+        in_escaped_json=in_escaped_json,
+        _depth=_depth,
+        _cookie_depth=_cookie_depth,
     )
     if redacted is None:
       scan_idx = match_end
@@ -9758,13 +21153,553 @@ def _scrub_sensitive_kv_in_text_impl(
   return "".join(out)
 
 
+_PEM_RFC1421_HDR_RE = re.compile(
+    r"^(?:Proc-Type|DEK-Info|Version|Comment)\s*:\s*\S",
+    re.IGNORECASE,
+)
+_PEM_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_PEM_B64_SAFE_WORDS = frozenset({"true", "false", "null", "none", "done"})
+
+
+def _is_pem_truncated_cont_line(line: str) -> bool:
+  """Returns True if line looks like an RFC 1421 header or Base64 PEM body."""
+  s = line.strip()
+  if not s:
+    return False
+  if _PEM_RFC1421_HDR_RE.match(s) is not None:
+    return True
+  if s == "==":
+    return True
+  if not (len(s) >= 4 or (s.endswith("=") and len(s) >= 2)):
+    return False
+  if _PEM_B64_LINE_RE.fullmatch(s) is None:
+    return False
+  if _CRITICAL_ERROR_MARKERS_RE.fullmatch(s) is not None:
+    return False
+  lowered = s.lower()
+  if lowered in _SAFE_AUTH_STATUS_VALUES or lowered in _PEM_B64_SAFE_WORDS:
+    return False
+  if (
+      len(s) < 16
+      and "=" not in s
+      and "+" not in s
+      and "/" not in s
+      and not any("a" <= ch <= "z" for ch in s)
+  ):
+    return False
+  return True
+
+
+def _split_pem_truncated_inline_tail(tail: str) -> str:
+  """Returns trailing non-PEM text after a truncated BEGIN line, if any."""
+  if "\n" not in tail and "\r" not in tail:
+    return ""
+  lines = tail.splitlines(keepends=True)
+  last_consumed = 0
+  for idx in range(1, len(lines)):
+    line = lines[idx]
+    if _is_pem_truncated_cont_line(line):
+      last_consumed = idx
+      continue
+    if not line.strip():
+      continue
+    rem = "".join(lines[last_consumed + 1 :])
+    if rem and not rem.startswith(("\n", "\r")):
+      return "\n" + rem
+    return rem
+  return ""
+
+
+def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
+  """Collapses line-split PEM private key spans across sequence elements."""
+  has_begin = False
+  for item in items:
+    if (
+        isinstance(item, str)
+        and "-----BEGIN " in item
+        and _PEM_BEGIN_RE.search(item) is not None
+    ):
+      has_begin = True
+      break
+  if not has_begin:
+    return items
+
+  out: list[Any] = []
+  n = len(items)
+  i = 0
+  while i < n:
+    item = items[i]
+    if not (
+        isinstance(item, str)
+        and "-----BEGIN " in item
+        and _PEM_BEGIN_RE.search(item) is not None
+    ):
+      out.append(item)
+      i += 1
+      continue
+
+    cur = item
+    next_idx = i + 1
+    while True:
+      m_begin = _PEM_BEGIN_RE.search(cur)
+      if m_begin is None:
+        break
+      prefix = cur[: m_begin.start()]
+      m_same_end = _PEM_END_RE.search(cur, m_begin.end())
+      if m_same_end is not None:
+        cur = prefix + "[REDACTED]" + cur[m_same_end.end() :]
+        continue
+
+      matched_end = False
+      j = next_idx
+      while j < n and isinstance(items[j], str):
+        elem_j = items[j]
+        m_end = _PEM_END_RE.search(elem_j)
+        m_next_b = _PEM_BEGIN_RE.search(elem_j)
+        if m_end is not None and (
+            m_next_b is None or m_end.start() < m_next_b.start()
+        ):
+          cur = prefix + "[REDACTED]" + elem_j[m_end.end() :]
+          next_idx = j + 1
+          matched_end = True
+          break
+        if m_next_b is not None:
+          break
+        j += 1
+      if matched_end:
+        continue
+
+      inline_suffix = _split_pem_truncated_inline_tail(cur[m_begin.end() :])
+      if inline_suffix:
+        cur = prefix + "[REDACTED]" + inline_suffix
+        continue
+
+      last_consumed = next_idx - 1
+      k = next_idx
+      while k < n and isinstance(items[k], str):
+        elem_k = items[k]
+        if _PEM_BEGIN_RE.search(elem_k) is not None:
+          break
+        if _is_pem_truncated_cont_line(elem_k):
+          last_consumed = k
+          k += 1
+          continue
+        if not elem_k.strip():
+          k += 1
+          continue
+        break
+      cur = prefix + "[REDACTED]"
+      next_idx = last_consumed + 1
+      break
+
+    out.append(cur)
+    i = next_idx
+  return out
+
+
+def _scan_json_dq_end(
+    text: str, start: int, *, quote_bs: int = 0
+) -> int | None:
+  """Returns index right after closing quote of a JSON string, or None."""
+  n = len(text)
+  if quote_bs == 0:
+    i = start + 1
+    while i < n:
+      ch = text[i]
+      if ch == "\\":
+        i += 2
+        continue
+      if ch == '"':
+        return i + 1
+      if ch in ("\n", "\r"):
+        return None
+      i += 1
+    return None
+  if start + 1 >= n or text[start] != "\\" or text[start + 1] != '"':
+    return None
+  i = start + 2
+  while i < n:
+    ch = text[i]
+    if ch == "\\":
+      bs = 0
+      while i + bs < n and text[i + bs] == "\\":
+        bs += 1
+      if i + bs < n and text[i + bs] == '"':
+        if bs % 4 == 1:
+          return i + bs + 1
+        if bs % 2 == 0:
+          return None
+        i += bs + 1
+        continue
+      i += bs
+      continue
+    if ch in ('"', "\n", "\r"):
+      return None
+    i += 1
+  return None
+
+
+def _decode_json_array_elem(raw_tok: str, quote_bs: int) -> str | None:
+  """Decodes a raw JSON array string token at unescaped or escaped depth."""
+  if quote_bs == 0:
+    if "\\" not in raw_tok:
+      return raw_tok[1:-1]
+    try:
+      val = json.loads(raw_tok)
+    except ValueError:
+      return None
+    return val if isinstance(val, str) else None
+  try:
+    inner = json.loads('"' + raw_tok + '"')
+    if not isinstance(inner, str):
+      return None
+    val = json.loads(inner)
+  except ValueError:
+    return None
+  return val if isinstance(val, str) else None
+
+
+def _encode_json_array_elem(val: str, quote_bs: int) -> str:
+  """Encodes a string value as a JSON array element at the given depth."""
+  encoded = json.dumps(val, ensure_ascii=False)
+  if quote_bs == 0:
+    return encoded
+  return json.dumps(encoded, ensure_ascii=False)[1:-1]
+
+
+def _skip_json_array_ws(text: str, i: int, quote_bs: int) -> int:
+  """Skips literal or single-escaped whitespace forward in a JSON array."""
+  n = len(text)
+  while i < n:
+    ch = text[i]
+    if ch in (" ", "\t", "\r", "\n"):
+      i += 1
+    elif (
+        quote_bs == 1
+        and ch == "\\"
+        and i + 1 < n
+        and text[i + 1] in ("t", "r", "n")
+    ):
+      i += 2
+    else:
+      break
+  return i
+
+
+def _skip_json_array_ws_back(text: str, i: int, quote_bs: int) -> int:
+  """Skips literal or single-escaped whitespace backward in a JSON array."""
+  while i >= 0:
+    ch = text[i]
+    if ch in (" ", "\t", "\r", "\n"):
+      i -= 1
+    elif (
+        quote_bs == 1
+        and ch in ("t", "r", "n")
+        and i - 1 >= 0
+        and text[i - 1] == "\\"
+    ):
+      bs = 0
+      p = i - 1
+      while p >= 0 and text[p] == "\\":
+        bs += 1
+        p -= 1
+      if bs % 2 == 1:
+        i -= 2
+      else:
+        break
+    else:
+      break
+  return i
+
+
+def _next_json_array_str_elem(
+    text: str, pos: int, *, quote_bs: int = 0
+) -> tuple[int, int, str] | None:
+  """Reads the next ', \"...\"' JSON array string element starting at pos."""
+  n = len(text)
+  i = _skip_json_array_ws(text, pos, quote_bs)
+  if i >= n or text[i] != ",":
+    return None
+  i = _skip_json_array_ws(text, i + 1, quote_bs)
+  if quote_bs == 0:
+    if i >= n or text[i] != '"':
+      return None
+  else:
+    if i + 1 >= n or text[i : i + 2] != '\\"':
+      return None
+  q_end = _scan_json_dq_end(text, i, quote_bs=quote_bs)
+  if q_end is None:
+    return None
+  after = _skip_json_array_ws(text, q_end, quote_bs)
+  if after < n and text[after] not in (",", "]"):
+    return None
+  val = _decode_json_array_elem(text[i:q_end], quote_bs)
+  if val is None:
+    return None
+  return i, q_end, val
+
+
+def _scrub_json_array_pem_spans(text: str) -> str:
+  """Collapses line-split PEM spans in raw JSON array text fallbacks."""
+  if "-----BEGIN " not in text:
+    return text
+  out: list[str] = []
+  emit_idx = 0
+  search_pos = 0
+  min_scan_floor = 0
+  n = len(text)
+  while search_pos < n:
+    b_pos = text.find("-----BEGIN ", search_pos)
+    if b_pos == -1:
+      break
+    floor = max(emit_idx, min_scan_floor)
+    q_start = -1
+    quote_bs = 0
+    scan = b_pos - 1
+    while scan >= floor:
+      ch = text[scan]
+      if ch in ("\n", "\r"):
+        break
+      if ch == '"':
+        bs = 0
+        p = scan - 1
+        while p >= floor and text[p] == "\\":
+          bs += 1
+          p -= 1
+        if bs % 2 == 0:
+          q_start = scan
+          quote_bs = 0
+          break
+        if bs == 1:
+          q_start = scan - 1
+          quote_bs = 1
+          break
+        scan = p
+        continue
+      scan -= 1
+    if q_start < floor:
+      search_pos = b_pos + 11
+      min_scan_floor = max(min_scan_floor, search_pos)
+      continue
+
+    q_end = _scan_json_dq_end(text, q_start, quote_bs=quote_bs)
+    if q_end is None or q_end <= b_pos:
+      search_pos = b_pos + 11
+      min_scan_floor = max(min_scan_floor, search_pos)
+      continue
+
+    prev = _skip_json_array_ws_back(text, q_start - 1, quote_bs)
+    after = _skip_json_array_ws(text, q_end, quote_bs)
+    if (
+        prev < 0
+        or text[prev] not in ("[", ",")
+        or after >= n
+        or text[after] not in (",", "]")
+    ):
+      search_pos = max(b_pos + 11, q_end)
+      min_scan_floor = max(min_scan_floor, q_end)
+      continue
+
+    cur_val = _decode_json_array_elem(text[q_start:q_end], quote_bs)
+    if cur_val is None or _PEM_BEGIN_RE.search(cur_val) is None:
+      search_pos = max(b_pos + 11, q_end)
+      min_scan_floor = max(min_scan_floor, q_end)
+      continue
+
+    cur_end = q_end
+    while True:
+      m_begin = _PEM_BEGIN_RE.search(cur_val)
+      if m_begin is None:
+        break
+      prefix = cur_val[: m_begin.start()]
+      m_same_end = _PEM_END_RE.search(cur_val, m_begin.end())
+      if m_same_end is not None:
+        cur_val = prefix + "[REDACTED]" + cur_val[m_same_end.end() :]
+        continue
+
+      matched_end = False
+      scan_end = cur_end
+      while True:
+        nxt = _next_json_array_str_elem(text, scan_end, quote_bs=quote_bs)
+        if nxt is None:
+          break
+        _, e_end, e_val = nxt
+        m_end = _PEM_END_RE.search(e_val)
+        m_next_b = _PEM_BEGIN_RE.search(e_val)
+        if m_end is not None and (
+            m_next_b is None or m_end.start() < m_next_b.start()
+        ):
+          cur_val = prefix + "[REDACTED]" + e_val[m_end.end() :]
+          cur_end = e_end
+          matched_end = True
+          break
+        if m_next_b is not None:
+          break
+        scan_end = e_end
+      if matched_end:
+        continue
+
+      inline_suffix = _split_pem_truncated_inline_tail(cur_val[m_begin.end() :])
+      if inline_suffix:
+        cur_val = prefix + "[REDACTED]" + inline_suffix
+        continue
+
+      last_consumed_end = cur_end
+      scan_end = cur_end
+      while True:
+        nxt = _next_json_array_str_elem(text, scan_end, quote_bs=quote_bs)
+        if nxt is None:
+          break
+        _, e_end, e_val = nxt
+        if _PEM_BEGIN_RE.search(e_val) is not None:
+          break
+        if _is_pem_truncated_cont_line(e_val):
+          last_consumed_end = e_end
+          scan_end = e_end
+          continue
+        if not e_val.strip():
+          scan_end = e_end
+          continue
+        break
+      cur_val = prefix + "[REDACTED]"
+      cur_end = last_consumed_end
+      break
+
+    out.append(text[emit_idx:q_start])
+    out.append(_encode_json_array_elem(cur_val, quote_bs))
+    emit_idx = cur_end
+    search_pos = cur_end
+    min_scan_floor = cur_end
+
+  if emit_idx == 0:
+    return text
+  out.append(text[emit_idx:])
+  return "".join(out)
+
+
+def _scan_pem_fallback_line(text: str, pos: int) -> tuple[int, int, bool]:
+  """Scans one logical line in plaintext or JSON-escaped text."""
+  n = len(text)
+  i = pos
+  while i < n:
+    ch = text[i]
+    if ch == "\r":
+      nxt = i + 2 if (i + 1 < n and text[i + 1] == "\n") else i + 1
+      return i, nxt, False
+    if ch == "\n":
+      return i, i + 1, False
+    if ch == '"':
+      return i, i, True
+    if ch == "\\":
+      bs = 0
+      while i + bs < n and text[i + bs] == "\\":
+        bs += 1
+      j = i + bs
+      if j < n and text[j] == '"':
+        if bs % 2 == 0:
+          return j, j, True
+        return j - 1, j - 1, True
+      if j < n and text[j] in ("r", "n") and (bs % 2 == 1 or bs == 2):
+        line_end = i if bs == 2 else j - 1
+        nxt = j + 1
+        if text[j] == "r":
+          if bs == 2:
+            if nxt + 2 < n and text[nxt : nxt + 3] == "\\\\n":
+              nxt += 3
+          elif nxt + 1 < n and text[nxt] == "\\" and text[nxt + 1] == "n":
+            nxt += 2
+        return line_end, nxt, False
+      i = j
+      continue
+    i += 1
+  return n, n, True
+
+
+def _scrub_truncated_pem_lines_fallback(text: str) -> str:
+  """Redacts truncated PEM private key blocks in non-array fallback text."""
+  if "-----BEGIN " not in text or _PEM_BEGIN_RE.search(text) is None:
+    return text
+  out: list[str] = []
+  emit_idx = 0
+  search_pos = 0
+  n = len(text)
+  while search_pos < n:
+    m_begin = _PEM_BEGIN_RE.search(text, search_pos)
+    if m_begin is None:
+      break
+    last_end = m_begin.end()
+    line_end, next_pos, hit_quote = _scan_pem_fallback_line(text, last_end)
+    rest = text[last_end:line_end]
+    m_same_end = _PEM_END_RE.search(rest)
+    stop_pos = next_pos
+    if m_same_end is not None:
+      last_end = last_end + m_same_end.end()
+      stop_pos = last_end
+    elif rest.strip():
+      if _is_pem_truncated_cont_line(rest):
+        last_end = line_end
+      else:
+        hit_quote = True
+        stop_pos = last_end
+
+    if not hit_quote and m_same_end is None:
+      cur_pos = next_pos
+      while cur_pos < n:
+        l_end, nxt_pos, l_hit_quote = _scan_pem_fallback_line(text, cur_pos)
+        line_text = text[cur_pos:l_end]
+        m_end = _PEM_END_RE.search(line_text)
+        m_next_b = _PEM_BEGIN_RE.search(line_text)
+        if m_end is not None and (
+            m_next_b is None or m_end.start() < m_next_b.start()
+        ):
+          last_end = cur_pos + m_end.end()
+          stop_pos = last_end
+          break
+        if m_next_b is not None:
+          stop_pos = cur_pos + m_next_b.start()
+          break
+        if _is_pem_truncated_cont_line(line_text):
+          last_end = l_end
+          stop_pos = nxt_pos
+          if l_hit_quote:
+            break
+          cur_pos = nxt_pos
+          continue
+        if not line_text.strip():
+          stop_pos = nxt_pos
+          if l_hit_quote:
+            break
+          cur_pos = nxt_pos
+          continue
+        stop_pos = nxt_pos
+        break
+
+    out.append(text[emit_idx : m_begin.start()])
+    out.append("[REDACTED]")
+    emit_idx = last_end
+    search_pos = max(last_end, stop_pos)
+
+  if emit_idx == 0:
+    return text
+  out.append(text[emit_idx:])
+  return "".join(out)
+
+
 def _scrub_text_at_depth(
-    text: str, *, _depth: int = 0, _skip_outer_budget: bool = False
+    text: str,
+    *,
+    _depth: int = 0,
+    _skip_outer_budget: bool = False,
+    _allow_truncated_pem: bool = True,
+    _cookie_depth: int = 0,
 ) -> str:
   """Redacts embedded JSON, secret patterns, and KV pairs at bounded depth."""
   if _depth < _MAX_EMBEDDED_JSON_DEPTH and ("{" in text or "[" in text):
     segments = _scrub_embedded_json_segments(
-        text, _depth=_depth, _skip_outer_budget=_skip_outer_budget
+        text,
+        _depth=_depth,
+        _skip_outer_budget=_skip_outer_budget,
+        _cookie_depth=_cookie_depth,
     )
   else:
     segments = [(False, text)]
@@ -9784,18 +21719,31 @@ def _scrub_text_at_depth(
       pos = end_pos
     else:
       scrubbed_chunk = chunk
+      if "-----BEGIN " in scrubbed_chunk:
+        scrubbed_chunk = _scrub_json_array_pem_spans(scrubbed_chunk)
       for pat, repl in _SECRET_RULES:
         scrubbed_chunk = pat.sub(repl, scrubbed_chunk)
       parts.append(scrubbed_chunk)
       pos += len(scrubbed_chunk)
   out = "".join(parts)
   out = _scrub_sensitive_kv_in_text(
-      out, _depth=_depth, scrubbed_json_spans=scrubbed_json_spans
+      out,
+      _depth=_depth,
+      scrubbed_json_spans=scrubbed_json_spans,
+      _cookie_depth=_cookie_depth,
   )
+  if (
+      _allow_truncated_pem
+      and "-----BEGIN " in out
+      and _PEM_BEGIN_RE.search(out) is not None
+  ):
+    out = _scrub_truncated_pem_lines_fallback(out)
   if _depth == 0 and "\\u00" in out:
     decoded_ascii = _unescape_safe_ascii_unicode_escapes(out)
     if decoded_ascii != out:
-      rescrubbed = _scrub_sensitive_kv_in_text(decoded_ascii, _depth=1)
+      rescrubbed = _scrub_sensitive_kv_in_text(
+          decoded_ascii, _depth=1, _cookie_depth=_cookie_depth
+      )
       if rescrubbed != decoded_ascii:
         return rescrubbed
   return out
@@ -9820,11 +21768,12 @@ def _scrub_data_at_depth(
     key_name: str = "",
     _depth: int = 0,
     scrub_keys: bool = False,
-    key_collision_out: list[bool] | None = None,
+    _allow_truncated_pem: bool = True,
+    _cookie_depth: int = 0,
 ) -> Any:
   """Key-aware recursive scrubber for dicts, lists, bytes, and strings."""
   is_container = (
-      isinstance(value, Mapping)
+      isinstance(value, (Mapping, _JsonDupPairs))
       or (
           isinstance(value, Sequence)
           and not isinstance(value, (str, bytes, bytearray))
@@ -9848,41 +21797,44 @@ def _scrub_data_at_depth(
       return "[REDACTED]" if text_val.strip() else ""
     if isinstance(value, str):
       return "[REDACTED]" if value.strip() else value
-    if isinstance(value, Mapping):
+    if isinstance(value, (Mapping, _JsonDupPairs)):
       return "[REDACTED]" if value else {}
     if isinstance(value, (Sequence, set, frozenset)):
       return "[REDACTED]" if value else []
     return "[REDACTED]"
-  if isinstance(value, Mapping):
+  if isinstance(value, (Mapping, _JsonDupPairs)):
     out_map: dict[str, Any] = {}
     orig_keys: set[str] | None = None
-    for k, v in value.items():
+    next_suffix: dict[str, int] = {}
+    items_iter = value if isinstance(value, _JsonDupPairs) else value.items()
+    for k, v in items_iter:
       orig_k = str(k)
       scrubbed_v = _scrub_data_at_depth(
           v,
           key_name=orig_k,
           _depth=_depth,
           scrub_keys=scrub_keys,
-          key_collision_out=key_collision_out,
+          _cookie_depth=_cookie_depth,
       )
-      if key_collision_out is not None and key_collision_out[0]:
-        return out_map
       out_k = (
-          _scrub_text_at_depth(orig_k, _depth=_depth + 1)
+          _scrub_text_at_depth(
+              orig_k, _depth=_depth + 1, _cookie_depth=_cookie_depth
+          )
           if scrub_keys and _might_contain_secret_or_kv(orig_k)
           else orig_k
       )
       if out_k in out_map:
-        if key_collision_out is not None:
-          key_collision_out[0] = True
-          return out_map
         if orig_keys is None:
-          orig_keys = {str(ek) for ek in value}
-        suffix = 2
+          if isinstance(value, _JsonDupPairs):
+            orig_keys = {str(ek) for ek, _ in value}
+          else:
+            orig_keys = {str(ek) for ek in value}
+        suffix = next_suffix.get(out_k, 2)
         candidate = f"{out_k}#{suffix}"
         while candidate in out_map or candidate in orig_keys:
           suffix += 1
           candidate = f"{out_k}#{suffix}"
+        next_suffix[out_k] = suffix + 1
         out_k = candidate
       out_map[out_k] = scrubbed_v
     return out_map
@@ -9891,23 +21843,33 @@ def _scrub_data_at_depth(
   ):
     res_list: list[Any] = []
     for item in value:
+      allow_truncated = not isinstance(item, (str, bytes, bytearray))
       res_list.append(
           _scrub_data_at_depth(
               item,
               key_name=key_name,
               _depth=_depth,
               scrub_keys=scrub_keys,
-              key_collision_out=key_collision_out,
+              _allow_truncated_pem=allow_truncated,
+              _cookie_depth=_cookie_depth,
           )
       )
-      if key_collision_out is not None and key_collision_out[0]:
-        return res_list
-    return res_list
+    return _redact_pem_spans_in_sequence(res_list)
   if isinstance(value, (bytes, bytearray)):
     text_val = value.decode("utf-8", errors="replace")
-    return _scrub_text_at_depth(text_val, _depth=_depth)
+    return _scrub_text_at_depth(
+        text_val,
+        _depth=_depth,
+        _allow_truncated_pem=_allow_truncated_pem,
+        _cookie_depth=_cookie_depth,
+    )
   if isinstance(value, str):
-    return _scrub_text_at_depth(value, _depth=_depth)
+    return _scrub_text_at_depth(
+        value,
+        _depth=_depth,
+        _allow_truncated_pem=_allow_truncated_pem,
+        _cookie_depth=_cookie_depth,
+    )
   return value
 
 
