@@ -181,10 +181,66 @@ class TestViewManager:
     assert set(created) == set(expected)
     assert vm.bq_client.query.call_count == len(expected)
 
+  def test_plan_order_matches_create_all_query_order(self, vm):
+    plan = vm.plan_all_views()
+
+    vm.create_all_views()
+
+    issued = [call.args[0] for call in vm.bq_client.query.call_args_list]
+    assert issued == [entry["sql"] for entry in plan]
+    assert [entry["key"] for entry in plan] == [
+        *_EVENT_VIEW_DEFS,
+        *_CROSS_EVENT_VIEW_DEFS,
+    ]
+
+  def test_plan_describes_each_registered_view(self, vm):
+    plan = vm.plan_all_views()
+
+    assert [entry["key"] for entry in plan] == [
+        *_EVENT_VIEW_DEFS,
+        *_CROSS_EVENT_VIEW_DEFS,
+    ]
+    for entry in plan:
+      key = entry["key"]
+      name = vm.get_view_name(key)
+      assert entry["sql"] == vm.get_view_sql(key)
+      assert entry["name"] == name
+      assert entry["target"] == f"{PROJECT}.{DATASET}.{name}"
+
+  @mock.patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_plan_never_creates_client(self, make_bq_client):
+    make_bq_client.side_effect = AssertionError("must not create client")
+    vm = ViewManager(PROJECT, DATASET)
+
+    vm.plan_all_views()
+
+    make_bq_client.assert_not_called()
+
   def test_create_all_views_handles_errors(self, vm):
     vm.bq_client.query.side_effect = Exception("BQ error")
     created = vm.create_all_views()
     assert len(created) == 0
+
+  def test_create_all_views_continues_when_one_view_fails_to_render(self, vm):
+    failed_key = "LLM_REQUEST"
+    get_view_sql = vm.get_view_sql
+
+    def render(key):
+      if key == failed_key:
+        raise ValueError("cannot render")
+      return get_view_sql(key)
+
+    with mock.patch.object(vm, "get_view_sql", side_effect=render):
+      created = vm.create_all_views()
+
+    expected_keys = [
+        key
+        for key in [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]
+        if key != failed_key
+    ]
+    assert list(created) == expected_keys
+    assert failed_key not in created
+    assert vm.bq_client.query.call_count == len(expected_keys)
 
   def test_custom_prefix(self):
     vm = ViewManager(
@@ -431,6 +487,20 @@ class TestDeniedColumns:
     # Every cross-event view reads attributes.adk.app_name, so all of them
     # are skipped too.
     assert skipped == _ATTRIBUTE_READERS | set(_CROSS_EVENT_VIEW_DEFS)
+
+  def test_plan_marks_the_same_views_create_all_skips(self, denied_vm):
+    plan = denied_vm.plan_all_views()
+    skipped = {entry["key"] for entry in plan if entry["denied_columns"]}
+    expected = _ATTRIBUTE_READERS | set(_CROSS_EVENT_VIEW_DEFS)
+
+    assert skipped == expected
+    for key in skipped:
+      with pytest.raises(ValueError, match="reads denied column"):
+        denied_vm.create_view(key)
+
+    created = denied_vm.create_all_views()
+
+    assert skipped == expected - set(created)
 
   @pytest.mark.parametrize("event_type", _ATTRIBUTE_FREE)
   def test_denied_sql_only_drops_the_otel_columns(
