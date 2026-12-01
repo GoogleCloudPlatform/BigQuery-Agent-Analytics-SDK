@@ -31,67 +31,17 @@ import json
 import re
 import sys
 from typing import Any
-import unicodedata
 
 from analytics.table_guard import _is_bq_not_found_error
+from analytics.table_guard import ALLOWED_TABLE_ID_CATEGORIES as ALLOWED_TABLE_ID_CATEGORIES
 from analytics.table_guard import apply_demo_table_label
 from analytics.table_guard import assert_demo_table_ownership_or_absent
 from analytics.table_guard import DEMO_OWNERSHIP_LABEL_KEY
 from analytics.table_guard import DEMO_OWNERSHIP_LABEL_VALUE
+from analytics.table_guard import is_valid_bq_table_id as is_valid_bq_table_id
+from analytics.table_guard import validate_bq_identifiers as validate_bq_identifiers
 
-_PROJECT_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
-_DATASET_ID_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
 _DATASET_TABLE_ID_RE = re.compile(r"\A[A-Za-z0-9_]+\Z")
-_ALLOWED_TABLE_ID_CATEGORIES = frozenset(
-    {
-        "Lu",
-        "Ll",
-        "Lt",
-        "Lm",
-        "Lo",
-        "Mn",
-        "Mc",
-        "Me",
-        "Nd",
-        "Nl",
-        "No",
-        "Pc",
-        "Pd",
-        "Zs",
-    }
-)
-
-
-def is_valid_bq_table_id(table_id: Any) -> bool:
-  """Returns True if table_id conforms to BigQuery table naming rules."""
-  if not isinstance(table_id, str):
-    return False
-  try:
-    encoded = table_id.encode("utf-8")
-  except UnicodeEncodeError:
-    return False
-  if not 1 <= len(encoded) <= 1024 or not table_id.strip():
-    return False
-  return all(
-      unicodedata.category(ch) in _ALLOWED_TABLE_ID_CATEGORIES
-      for ch in table_id
-  )
-
-
-def validate_bq_identifiers(
-    project_id: str, dataset_id: str, table_id: str
-) -> None:
-  """Validates BigQuery project, dataset, and table identifiers."""
-  if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(
-      project_id
-  ):
-    raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
-  if not isinstance(dataset_id, str) or not _DATASET_ID_RE.fullmatch(
-      dataset_id
-  ):
-    raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
-  if not is_valid_bq_table_id(table_id):
-    raise ValueError(f"Invalid BigQuery table_id: {table_id!r}")
 
 
 _ARCHETYPES: tuple[dict[str, Any], ...] = (
