@@ -366,7 +366,8 @@ def test_never_completed_session_publishes_the_process_failure_marker() -> None:
         pytest.param("none", id="none-string"),
         pytest.param("null", id="null-string"),
         pytest.param("nan", id="nan-string"),
-        pytest.param("NULL", id="mixed-case-null-string"),
+        pytest.param("NULL", id="uppercase-null-string"),
+        pytest.param("Null", id="mixed-case-null-string"),
         pytest.param("whitespace", id="whitespace-only"),
     ],
 )
@@ -385,6 +386,7 @@ def test_native_event_row_normalizes_missing_text(missing_name) -> None:
         "null": "null",
         "nan": "nan",
         "NULL": "NULL",
+        "Null": "Null",
         "whitespace": "   ",
     }[missing_name]
   fields = (
@@ -445,6 +447,10 @@ def test_native_event_row_missing_content_parts_are_empty(missing_name) -> None:
             [{"text": "hi", "part_index": 0}],
         ),
         (
+            "[{'text': 'first'}, 'not an object']",
+            [{"text": "first"}],
+        ),
+        (
             ({"text": "first"}, "not an object", {"text": "second"}),
             [{"text": "first"}, {"text": "second"}],
         ),
@@ -453,7 +459,7 @@ def test_native_event_row_missing_content_parts_are_empty(missing_name) -> None:
             [{"text": "first"}, {"text": "second"}],
         ),
     ],
-    ids=("json-text", "tuple", "list"),
+    ids=("json-text", "python-literal-text", "tuple", "list"),
 )
 def test_native_event_row_keeps_object_content_parts(value, expected) -> None:
   assert _published(content_parts=value)["content_parts"] == expected
@@ -476,6 +482,20 @@ def test_native_event_row_ignores_zero_dimensional_numpy_content_parts() -> (
   parts = np.array({"text": "not a sequence"}, dtype=object)
 
   assert _published(content_parts=parts)["content_parts"] == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(b'[{"text":"hi"}]', id="bytes"),
+        pytest.param(bytearray(b'[{"text":"hi"}]'), id="bytearray"),
+        pytest.param({"text": "x"}, id="single-mapping"),
+        pytest.param('{"text":"hi"}', id="json-object-text"),
+        pytest.param("hello", id="plain-text"),
+    ],
+)
+def test_native_event_row_ignores_unsupported_content_parts(value) -> None:
+  assert _published(content_parts=value)["content_parts"] == []
 
 
 def test_native_event_row_ignores_generator_content_parts() -> None:
