@@ -29,6 +29,7 @@ import pytest
 from bigquery_agent_analytics import failure_taxonomy
 from bigquery_agent_analytics import span_taxonomy
 from bigquery_agent_analytics.evalbench import classify_sessions
+from bigquery_agent_analytics.native_events import native_next_action
 from bigquery_agent_analytics.native_events import NativeAgentEventsRun
 from bigquery_agent_analytics.span_taxonomy import label_failed_session_spans
 from bigquery_agent_analytics.span_taxonomy import label_native_run
@@ -37,6 +38,7 @@ from tests.test_native_events_writer import _event
 from tests.test_native_events_writer import _gold_events
 from tests.test_native_events_writer import _JOB_ID
 from tests.test_native_events_writer import _POLICY
+from tests.test_native_events_writer import _PROMPT
 from tests.test_native_events_writer import _SESSION_GOLD
 from tests.test_native_events_writer import _SESSION_STUCK
 from tests.test_native_events_writer import _SOURCE_TABLE
@@ -230,6 +232,117 @@ def test_nullable_event_type_does_not_count_as_completed_sibling() -> None:
   }["tool blockers"]
   assert "check_inventory was never called" not in blocker.evidence
   assert "no tool was ever started" in blocker.evidence
+
+
+def test_nullable_event_type_before_prompt_keeps_real_prompt_marker() -> None:
+  pd = pytest.importorskip("pandas")
+  nullable = _with_spans(
+      [
+          _event(_SESSION_STUCK, pd.NA, None, offset=-2),
+          _event(_SESSION_STUCK, None, None, offset=-1),
+      ],
+      _TRACE_STUCK,
+      ["3a20d0e0b47c8905", "4b30e1f0c58d9a06"],
+  )
+  run = NativeAgentEventsRun.from_agent_events(
+      nullable + _stuck_events_with_spans() + _gold_events_with_spans(),
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  stuck_rows = [
+      row
+      for row in run.to_agent_event_rows(import_version="v1")
+      if row["session_id"] == _SESSION_STUCK
+  ]
+  assert stuck_rows[1]["event_type"] is None
+  for row in stuck_rows[:2]:
+    assert row["status"] == "OK"
+    assert "bqaa_native_source_status" not in row["attributes"]
+  marked = [
+      row
+      for row in stuck_rows
+      if "bqaa_native_source_status" in row["attributes"]
+  ]
+  assert len(marked) == 1
+  assert marked[0]["event_type"] == "USER_MESSAGE_RECEIVED"
+  assert marked[0]["status"] == "ERROR"
+  assert marked[0]["attributes"]["bqaa_native_source_status"] == "OK"
+
+  scores = {
+      row["session_id"]: row for row in run.to_score_rows(import_version="v1")
+  }
+  assert scores[_SESSION_STUCK]["source_row"]["prompt"] == _PROMPT
+  labels = label_native_run(run, policy=_POLICY)
+  stuck_labels = [
+      label for label in labels if label.session_id == _SESSION_STUCK
+  ]
+  nullable_span_ids = {"3a20d0e0b47c8905", "4b30e1f0c58d9a06"}
+  assert {label.session_id for label in labels} == {_SESSION_STUCK}
+  assert all(label.span_id == _AGENT_STARTING_SPAN for label in stuck_labels)
+  assert not nullable_span_ids & {label.span_id for label in stuck_labels}
+  assert {label.failure_category for label in stuck_labels} == {
+      label.failure_category
+      for label in label_native_run(_acceptance_run(), policy=_POLICY)
+  }
+
+
+def test_all_nullable_event_types_are_skipped_without_affecting_sessions() -> (
+    None
+):
+  pd = pytest.importorskip("pandas")
+  missing_session = "11223344-5555-4666-8777-888899990000"
+  missing_events = [
+      _event(missing_session, pd.NA, None, offset=-2),
+      _event(
+          missing_session, pd.NA, {"text_summary": "not a prompt"}, offset=-1
+      ),
+  ]
+  run = NativeAgentEventsRun.from_agent_events(
+      missing_events + _stuck_events_with_spans() + _gold_events_with_spans(),
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert run.skipped_session_ids() == (missing_session,)
+  assert {
+      row["session_id"] for row in run.to_agent_event_rows(import_version="v1")
+  } == {_SESSION_STUCK, _SESSION_GOLD}
+  assert {
+      row["session_id"] for row in run.to_score_rows(import_version="v1")
+  } == {_SESSION_STUCK, _SESSION_GOLD}
+  assert {
+      label.session_id for label in label_native_run(run, policy=_POLICY)
+  } == {_SESSION_STUCK}
+
+
+def test_native_next_action_ignores_nullable_type_before_completion() -> None:
+  pd = pytest.importorskip("pandas")
+  events = [
+      _event(_SESSION_GOLD, pd.NA, None),
+      _event(_SESSION_GOLD, "AGENT_COMPLETED", "null", offset=1),
+  ]
+
+  assert native_next_action(events).startswith("The session completed")
+
+
+def test_native_next_action_counts_tool_after_nullable_type() -> None:
+  pd = pytest.importorskip("pandas")
+  events = [
+      _event(_SESSION_STUCK, pd.NA, None),
+      _event(
+          _SESSION_STUCK,
+          "TOOL_STARTING",
+          {"tool": "check_inventory"},
+          offset=1,
+      ),
+  ]
+
+  action = native_next_action(events, gold_events=_gold_events_with_spans())
+
+  assert "never answered" in action
+  assert "never called" not in action
+  assert "never called check_inventory" not in action
 
 
 # --- identity: joinable to the frozen eval_id rule ------------------------
