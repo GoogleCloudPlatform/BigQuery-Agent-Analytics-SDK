@@ -1853,17 +1853,19 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
         self.assertEqual(async_res.get("eval_turns_table"), eval_turns_table)
 
   def test_bq_table_id_allowlist_single_source_of_truth(self) -> None:
+    import ast  # noqa: PLC0415
     import importlib  # noqa: PLC0415
     import inspect  # noqa: PLC0415
     from typing import Any  # noqa: PLC0415
+    import unittest.mock  # noqa: PLC0415
 
     from analytics.seed_scale_benchmark import ALLOWED_TABLE_ID_CATEGORIES as SEED_CATS  # noqa: PLC0415
-    from analytics.seed_scale_benchmark import is_valid_bq_table_id as seed_is_valid
-    from analytics.seed_scale_benchmark import validate_bq_identifiers as seed_validate
+    from analytics.seed_scale_benchmark import is_valid_bq_table_id as seed_is_valid  # noqa: PLC0415
+    from analytics.seed_scale_benchmark import validate_bq_identifiers as seed_validate  # noqa: PLC0415
     from analytics.table_guard import ALLOWED_TABLE_ID_CATEGORIES  # noqa: PLC0415
-    from analytics.table_guard import is_valid_bq_table_id
-    from analytics.table_guard import MAX_BQ_TABLE_ID_UTF8_BYTES
-    from analytics.table_guard import validate_bq_identifiers
+    from analytics.table_guard import is_valid_bq_table_id  # noqa: PLC0415
+    from analytics.table_guard import MAX_BQ_TABLE_ID_UTF8_BYTES  # noqa: PLC0415
+    from analytics.table_guard import validate_bq_identifiers  # noqa: PLC0415
 
     self.assertIs(seed_is_valid, is_valid_bq_table_id)
     self.assertIs(seed_validate, validate_bq_identifiers)
@@ -1895,20 +1897,150 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
         "Could not locate module defining _validate_live_bq_identifiers",
     )
     assert live_mod is not None
+
+    seed_mod = importlib.import_module("analytics.seed_scale_benchmark")
+    try:
+      with unittest.mock.patch(
+          "analytics.table_guard.validate_bq_identifiers",
+          wraps=validate_bq_identifiers,
+      ) as spy:
+        importlib.reload(seed_mod)
+        importlib.reload(live_mod)
+        live_mod._validate_live_bq_identifiers(
+            "demo-proj", "agent_ops", "agent_events", "eval_turns"
+        )
+        self.assertEqual(
+            spy.call_count,
+            2,
+            f"{live_mod.__name__}._validate_live_bq_identifiers must delegate "
+            "both table_id and eval_turns_table to analytics.table_guard",
+        )
+        with unittest.mock.patch.dict(
+            sys.modules, {"analytics.seed_scale_benchmark": None}
+        ):
+          live_mod._validate_live_bq_identifiers(
+              "demo-proj", "agent_ops", "agent_events", "eval_turns"
+          )
+        self.assertEqual(spy.call_count, 4)
+    finally:
+      importlib.reload(seed_mod)
+      importlib.reload(live_mod)
     _validate_live_bq_identifiers = getattr(
         live_mod, "_validate_live_bq_identifiers"
     )
-    delegates_to_guard = (
-        _validate_live_bq_identifiers is validate_bq_identifiers
-        or getattr(live_mod, "validate_bq_identifiers", None)
-        is validate_bq_identifiers
-        or "table_guard" in inspect.getsource(live_mod)
+
+    _banned_defs = frozenset(
+        {
+            "ALLOWED_TABLE_ID_CATEGORIES",
+            "_ALLOWED_TABLE_ID_CATEGORIES",
+            "is_valid_bq_table_id",
+            "_is_valid_bq_table_id",
+            "PROJECT_ID_RE",
+            "_PROJECT_ID_RE",
+            "DATASET_ID_RE",
+            "_DATASET_ID_RE",
+            "validate_bq_identifiers",
+            "_validate_bq_identifiers",
+            "MAX_BQ_TABLE_ID_UTF8_BYTES",
+            "_MAX_BQ_TABLE_ID_UTF8_BYTES",
+        }
     )
-    self.assertTrue(
-        delegates_to_guard,
-        f"{live_mod.__name__}._validate_live_bq_identifiers must delegate to "
-        "analytics.table_guard",
+
+    def _find_local_bq_validator_defs(
+        source: str, *, ban_unicodedata: bool = True
+    ) -> list[str]:
+      hits: list[str] = []
+      tree = ast.parse(source)
+      for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+          if node.name in _banned_defs:
+            hits.append(f"{type(node).__name__}:{node.name}")
+        elif isinstance(node, ast.Assign):
+          for tgt in node.targets:
+            if isinstance(tgt, ast.Name) and tgt.id in _banned_defs:
+              if (
+                  tgt.id
+                  in ("validate_bq_identifiers", "_validate_bq_identifiers")
+                  and isinstance(node.value, ast.Name)
+                  and node.value.id
+                  in (
+                      "validate_bq_identifiers",
+                      "_guard_validate_bq_identifiers",
+                  )
+              ):
+                continue
+              hits.append(f"Assign:{tgt.id}")
+        elif isinstance(node, ast.AnnAssign):
+          if (
+              isinstance(node.target, ast.Name)
+              and node.target.id in _banned_defs
+          ):
+            hits.append(f"AnnAssign:{node.target.id}")
+        if ban_unicodedata:
+          if (
+              isinstance(node, ast.Attribute)
+              and node.attr == "category"
+              and isinstance(node.value, ast.Name)
+              and node.value.id == "unicodedata"
+          ):
+            hits.append("Attribute:unicodedata.category")
+          elif (
+              isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Name)
+              and node.func.id == "getattr"
+              and node.args
+              and isinstance(node.args[0], ast.Name)
+              and node.args[0].id == "unicodedata"
+          ):
+            hits.append("Call:getattr(unicodedata)")
+          elif (
+              isinstance(node, ast.ImportFrom)
+              and node.module == "unicodedata"
+              and any(alias.name in ("category", "*") for alias in node.names)
+          ):
+            hits.append("ImportFrom:unicodedata.category")
+      return hits
+
+    inspected_files: set[str] = set()
+    for subdir in ("agent", "analytics", "report"):
+      subdir_path = demo_root / subdir
+      if not subdir_path.is_dir():
+        continue
+      for py_file in sorted(subdir_path.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+          continue
+        rel = py_file.relative_to(demo_root).as_posix()
+        if rel == "analytics/table_guard.py":
+          continue
+        inspected_files.add(rel)
+        hits = _find_local_bq_validator_defs(
+            py_file.read_text(encoding="utf-8"),
+            ban_unicodedata=(rel != "analytics/trajectory_extractor.py"),
+        )
+        self.assertEqual(
+            hits,
+            [],
+            f"{rel} must not define local BQ table-ID validators or "
+            f"unicodedata allowlists: {hits}",
+        )
+    self.assertIn("agent/run_live_demo.py", inspected_files)
+    self.assertIn("analytics/seed_scale_benchmark.py", inspected_files)
+
+    live_src = (demo_root / "agent" / "run_live_demo.py").read_text(
+        encoding="utf-8"
     )
+    mutated_live_src = (
+        live_src
+        + "\n_PROJECT_ID_RE = None\n"
+        + "def _is_valid_bq_table_id(x):\n"
+        + "  return True\n"
+    )
+    self_check_hits = _find_local_bq_validator_defs(mutated_live_src)
+    self.assertEqual(len(self_check_hits), 2)
+    self.assertIn("Assign:_PROJECT_ID_RE", self_check_hits)
+    self.assertIn("FunctionDef:_is_valid_bq_table_id", self_check_hits)
 
     def _invoke_validator(
         fn: Any, project_id: str, dataset_id: str, table_id: str
