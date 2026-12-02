@@ -58,14 +58,14 @@ def test_loads_nothing_from_the_network(name):
 def _scheme_relative_urls(text):
   """Returns scheme-relative references ("//host/path") found in `text`.
 
-  These load over the network too. A dotted host counts unless a word
-  character, colon, or slash comes right before it; a dotless host counts
-  only right after a quote or template opener, so a comment such as
-  "//TODO" isn't one.
+  These load over the network too. A reference counts when it follows a
+  quote, a backtick, "=", or "(" (optionally with spaces after "=" or "("),
+  which is how a URL appears in a string, an HTML attribute, or CSS url().
+  The host can be dotted or dotless and can contain "_". A comment such as
+  "//TODO" or "//console.log(x)" follows whitespace or a line start, so it
+  isn't one.
   """
-  dotted = re.findall(r"(?<![\w:/])//[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", text)
-  dotless = re.findall(r"""(?<=["'`])//[A-Za-z0-9][\w-]*(?![\w.])""", text)
-  return dotted + dotless
+  return re.findall(r"""(?:["'`]|[=(]\s*)(//[\w-]+(?:\.[\w-]+)*)""", text)
 
 
 @pytest.mark.parametrize(
@@ -77,6 +77,10 @@ def _scheme_relative_urls(text):
         "`//cdn.example.com/x.js`",
         "'//intranet/beacon'",
         "url(//fonts.example.com/css)",
+        "<script src=//intranet/x.js>",
+        "<img src=//localhost/p.gif>",
+        "<img src=//my_cdn.example.com/p.gif>",
+        "url(//intranet/bg.png)",
     ],
 )
 def test_scheme_relative_pattern_catches(snippet):
@@ -91,6 +95,8 @@ def test_scheme_relative_pattern_catches(snippet):
         "// see the docs",
         "https://www.apache.org/licenses/LICENSE-2.0",
         "const re = /\\/\\//;",
+        "//console.log('preview');",
+        "  //app.js keeps this in sync",
     ],
 )
 def test_scheme_relative_pattern_ignores(snippet):
@@ -101,6 +107,49 @@ def test_stylesheet_imports_nothing():
   css = _read("styles.css").lower()
   assert "@import" not in css
   assert "url(" not in css
+
+
+# Elements that load a URL when written as markup.
+_LOADING_TAGS = (
+    "img|image|script|iframe|frame|audio|video|source|track|object|embed"
+    "|link|input"
+)
+
+
+def _loading_markup(script):
+  """Returns loading tags written as markup in `script`.
+
+  A tag counts only when "<" is directly followed by the tag name and then
+  whitespace, "/", or ">", so comparisons such as "i < source.length" aren't
+  markup.
+  """
+  return re.findall(rf"<({_LOADING_TAGS})(?=[\s/>])", script, re.IGNORECASE)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "'<img src=p.gif>'",
+        "`<image href=x>`",
+        "'<input type=image src=x>'",
+        "'<track src=x>'",
+        "'<frame src=x>'",
+    ],
+)
+def test_loading_markup_pattern_catches(snippet):
+  assert _loading_markup(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "for (let i = 0; i < source.length; i++) {}",
+        "// stop once kept < source.length",
+        "if (a<source.length) {}",
+    ],
+)
+def test_loading_markup_pattern_ignores(snippet):
+  assert not _loading_markup(snippet), snippet
 
 
 def test_script_uses_no_network_apis():
@@ -114,11 +163,7 @@ def test_script_uses_no_network_apis():
   assert not apis, apis
   # Markup that loads a URL isn't written into the page (such as through
   # innerHTML); the charts are inline SVG.
-  tags = re.findall(
-      r"<\s*(img|script|iframe|audio|video|source|object|embed|link)\b",
-      script,
-      re.IGNORECASE,
-  )
+  tags = _loading_markup(script)
   assert not tags, tags
   # Elements that can load a URL (img, script, iframe, ...) are never
   # created; the page only builds div and a elements.
