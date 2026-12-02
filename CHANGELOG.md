@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **LLM judge for failed sessions, and a rule that combines it with the
+  failure rules** (#435). Three modules; only the judge's backend calls a
+  model, and everything else is offline. See `docs/failure_diagnosis.md`.
+  - `session_dossier` renders one failed session as a plain-text
+    dossier: the task, the expected answer when given, how the run
+    ended, every tool call with its arguments and result, and the final
+    response. Steps are numbered like `rule_taxonomy`'s and map to real
+    `span_id`s. Untrusted text cannot add steps or close the judge's
+    `<trace_data>` tag, and long values are cut with a marker. The
+    dossier records where each session value sits (`quotable`).
+  - `failure_judge` asks a model for a label from the dossier and a
+    benchmark-agnostic rubric, and accepts it only when the category is
+    a G1-frozen name, the step is one the dossier can anchor, and the
+    `evidence_quote` is copied verbatim from one value the session or the
+    caller supplied, never from the dossier's headings or markers. A rejected
+    reply is sent back once with the reason. The model is reached
+    through a `JudgeBackend` that only sends prompts and returns text
+    and the model id. The built-in `BigQueryJudgeBackend` runs in the
+    project: `AI.GENERATE` for Gemini endpoints (a model name, a Vertex
+    AI URL or a resource name), `ML.GENERATE_TEXT` for a
+    `project.dataset.model` remote model. Endpoints and connections are
+    validated, since BigQuery takes them only as literals. `CallableJudgeBackend` wraps
+    any function for a judge outside BigQuery, with no new dependency.
+    Every label records the model that answered.
+  - `failure_diagnosis` accepts a label only when the rules' primary
+    label and the judge name the same category, and otherwise leaves
+    the session for review with both opinions (`agreed`, `disagreed`,
+    `engine_only`, `judge_only`, `excluded`, `none`). It also flags a
+    judge from the same model family as the agent (`same_family`, from
+    the agent's `LLM_REQUEST` rows).
+- **`bq-agent-sdk views create-all --dry-run` (#638)** — previews the shared
+  ordered view plan without creating a BigQuery client or changing BigQuery,
+  and lists views skipped because they read denied columns;
+  `ViewManager.plan_all_views()` returns the same plan in Python. Like
+  `create_all_views()`, the plan does not render skipped views, and a view
+  whose SQL fails to render is logged and listed under `failed` (with its
+  `error`) while the rest are still planned (#654).
 - **`Span.is_truncated`** — `Span.from_bigquery_row()` now keeps the
   events table's `is_truncated` column, which `get_trace()` and
   `list_traces()` already selected but dropped. It is the producer's
@@ -17,9 +54,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `False` when the column is false, NULL, NaN or missing. Key-based
   redaction can leave it `False`. The field is appended after the existing
   fields, so positional construction is unchanged.
+- **`gm import-dataplex-glossary` (#612)** — imports a Knowledge Catalog
+  (Dataplex) Business Glossary into an `ontology.yaml` through the
+  read-only `dataplex.googleapis.com` v1 API. The glossary becomes a SKOS
+  concept scheme and every category and term an abstract entity named
+  `category_<id>` or `term_<id>`: characters outside `[A-Za-z0-9_]`
+  become `_`, and names of one kind that still collide get a suffix of
+  the first 8 hex digits of the ID's SHA-256, longer (up to the full
+  digest, then with a `_2`, `_3`, … counter) only if that name is taken.
+  Each entity keeps its resource ID in `skos:notation`, its display name
+  in `skos:prefLabel` and its resource name in `dataplex:resource`, and
+  category nesting becomes `skos_broader` relationships. Every category
+  and term must name the glossary's own project, location and glossary
+  ID, or the import fails; a parent anywhere else is kept as
+  `dataplex:orphan_parent`. Projects must match exactly: a project ID and
+  a project number count as one project only when `GetGlossary` answers a
+  request by one form with a name in the other, or when the pair is
+  passed as `map_dataplex_glossary(..., project_alias=...)`. The glossary
+  name is checked before any API call (a project number or a lowercase
+  project ID, optionally domain-scoped, and a lowercase location), and
+  `GetGlossary` must answer with the requested glossary's resource name
+  before anything is listed. A list page that reports unreachable
+  locations, or a response page that can't be read, fails the import
+  instead of producing a partial ontology. `-o` replaces a regular file
+  atomically, resolving its directory strictly and following symlinks,
+  and writes descriptor paths (`/dev/stdout`, `/dev/fd/<n>`) and other
+  non-regular files directly.
+  Re-importing an unchanged glossary gives byte-identical YAML, whatever
+  order the API returns pages in. From Python,
+  `bigquery_ontology.dataplex_glossary_importer.import_dataplex_glossary()`
+  fetches and maps a glossary, and `map_dataplex_glossary()` maps records
+  that were already fetched, without a network call. The new `[dataplex]`
+  extra (included in `[all]`) adds `google-cloud-dataplex>=2.12.0`, which
+  is imported only when the API is called. Entry links (synonyms, related
+  terms and asset definitions) are not imported.
 
 ### Fixed
 
+- Published native text columns use the missing-text rule: `None`, `pd.NA`,
+  NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
+  structured values publish as compact JSON text. `content_parts` accepts JSON
+  text and sized sequences, keeping only object parts; nullable `is_truncated`
+  is false; and `classify_sessions()` skips missing session IDs (#631).
+- `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` preserve
+  already-decoded JSON `content` values such as booleans, numbers and lists,
+  while missing `content` (`None`, NaN or a nullable NA) still reads as `{}`.
+  A non-dict `attributes` value also still reads as `{}` (#631).
+- `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` convert NumPy
+  `content` values (for example from a DataFrame row) to Python values: arrays
+  become lists, NumPy scalars become their Python value, and NumPy dates and
+  durations become their text, including for nested values. Answers, replay and
+  `format_output` therefore read them like decoded JSON, while a top-level NumPy
+  NaN or NaT reads as missing. A nested NumPy NaN becomes `None`, so answer
+  text shows `null` instead of a bare `NaN` (#631).
+- `TraceEvent.from_bigquery_row()` reads a null or non-string `event_type` as
+  `"UNKNOWN"` and a non-string `span_id`, `parent_span_id` or `invocation_id` as
+  `None`, so `SessionTrace.extract_tool_trajectory()` no longer raises on a
+  nullable NA. `Span.from_bigquery_row()` reads those three IDs the same way,
+  which also covers the evaluator path that builds `TraceEvent`s from spans.
+  `Span.from_bigquery_row()` reads `content_parts` only from a list-like value
+  (including the NumPy array a REPEATED column gives in a DataFrame) and
+  otherwise as `[]`. `Span.has_error` on a directly built span with a
+  non-string `event_type`, `classify_sessions()`, `label_native_run()` and the
+  `NativeAgentEventsRun` completion, prompt and tool scans treat a non-string
+  event type as no event type instead of raising (#621).
+- `Span.from_bigquery_row()` treats a missing projected correlation ID (`None`,
+  a nullable NA, NaN or an empty string) as absent and falls back to the IDs in
+  `attributes`; a projected string ID still takes precedence. A null or
+  non-string `event_type` now reads `"UNKNOWN"`, the same as a row without the
+  column, instead of raising later in the rule taxonomy (#621).
+- `TraceFilter(has_error=...)`, `ERROR_SQL_PREDICATE` /
+  `NO_ERROR_SQL_PREDICATE` and the session summary queries in
+  `insights.py`, `system_evaluator.py` and `feedback.py` now use the same
+  error definition as `udf_kernels.is_error_event()`: a blank or
+  missing-text `error_message` (`""`, `null`, `nan` and so on, trimmed and
+  case-insensitive) is not an error, and a NULL `event_type` or `status`
+  no longer drops a row from both the error and the no-error filter (#623).
+- The `Span.has_error`/`is_error`, `udf_kernels.is_error_event` and
+  `tool_outcome`, `label_failed_session_spans`, and EvalBench
+  `classify_sessions` paths no longer count or raise on nullable/non-string
+  statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
+  missing-text error messages; tool outcomes, span labels, and EvalBench
+  session classification check status only. Generated BigQuery Python UDF
+  bodies match this behavior; redeploy existing UDFs to pick it up (#621).
+- **`label_failed_session_rules()` / `collect_session_facts()` error-message
+  handling (#602)** — error messages now mark terminal, model and tool rows
+  as failed even when their status does not. An error on the deciding terminal
+  row can produce `TB-ABORT`, and an unrecovered error on the final tool call of
+  a completed run can produce `TB-UNRECOVERED`. Missing DataFrame values remain
+  non-errors, and a missing nullable (`pd.NA`) status no longer raises (#619).
 - **`final_response` no longer returns a tool call, an empty turn or an
   earlier turn's answer** — the ADK plugin logs a model turn as its parts
   joined by ` | `: `text: '...'`, `call: <tool>` and others, or the bare

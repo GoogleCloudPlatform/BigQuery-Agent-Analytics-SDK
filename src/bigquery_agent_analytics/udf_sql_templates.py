@@ -62,10 +62,16 @@ _IS_ERROR_EVENT = _UdfSpec(
     body=textwrap.dedent(
         """\
         def bqaa_is_error_event(event_type, error_message, status):
+            status_error = isinstance(status, str) and status == "ERROR"
+            message_error = (
+                error_message is not None
+                and str(error_message).strip().lower()
+                not in {"", "<na>", "nan", "none", "null", "nat"}
+            )
             return (
                 event_type.endswith("_ERROR")
-                or error_message is not None
-                or status == "ERROR"
+                or status_error
+                or message_error
             )
     """
     ),
@@ -82,7 +88,8 @@ _TOOL_OUTCOME = _UdfSpec(
     body=textwrap.dedent(
         """\
         def bqaa_tool_outcome(event_type, status):
-            if event_type == "TOOL_ERROR" or status == "ERROR":
+            status_error = isinstance(status, str) and status == "ERROR"
+            if event_type == "TOOL_ERROR" or status_error:
                 return "error"
             if event_type == "TOOL_COMPLETED":
                 return "success"
