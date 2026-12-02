@@ -21,8 +21,9 @@ public demo, so these tests pin the trial's own contract:
    that BigQuery reads as data, including apostrophes, quotes, backslashes and
    a value shaped to break out of the array.
 2. Token sums read ``content.usage`` and fall back to
-   ``attributes.usage_metadata``, the direct logger's shape, counting a row
-   that carries both shapes once.
+   ``attributes.usage_metadata``, under the direct logger's key names and
+   then the Gemini API's ``*_token_count`` names, counting a row that
+   carries more than one shape once.
 3. Panels 12 and 20 reuse the merged LLM calls query through the Dashboard
    data source, and every BigQuery query stays time-bounded.
 4. Every panel and variable query runs, as Grafana would send it, in SQLite
@@ -67,6 +68,12 @@ LOGGER_USAGE = {
     "prompt_tokens": 1_000_000,
     "completion_tokens": 500_000,
     "total_tokens": 1_500_000,
+}
+# The Gemini API's name for each usage field: the last fallback.
+TOKEN_COUNT_KEYS = {
+    "prompt": "prompt_token_count",
+    "completion": "candidates_token_count",
+    "total": "total_token_count",
 }
 PLUGIN_USAGE = {
     "prompt_token_count": 1_000_000,
@@ -285,12 +292,14 @@ def test_old_sqlstring_encoding_does_not_stay_data(value):
 
 _VIEW_FALLBACK = re.compile(
     r"COALESCE\(usage_(prompt|completion|total)_tokens,\s*"
+    r"SAFE_CAST\(JSON_VALUE\(usage_metadata, '\$\.(\w+)'\) AS INT64\),\s*"
     r"SAFE_CAST\(JSON_VALUE\(usage_metadata, '\$\.(\w+)'\) AS INT64\)\)"
 )
 _RAW_FALLBACK = re.compile(
     r"COALESCE\(SAFE_CAST\(JSON_VALUE\(content, '\$\.usage\.(\w+)'\) AS"
     r" INT64\),\s*SAFE_CAST\(JSON_VALUE\(attributes,"
-    r" '\$\.usage_metadata\.(\w+)'\) AS INT64\)\)"
+    r" '\$\.usage_metadata\.(\w+)'\) AS INT64\),\s*SAFE_CAST\(JSON_VALUE\("
+    r"attributes, '\$\.usage_metadata\.(\w+)'\) AS INT64\)\)"
 )
 
 
@@ -298,8 +307,15 @@ _RAW_FALLBACK = re.compile(
 def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
   sql = _strip_comments(_sql(panel_id))
   fallbacks = _VIEW_FALLBACK.findall(sql)
-  assert {field for field, _ in fallbacks} == {"prompt", "completion", "total"}
-  assert all(key == f"{field}_tokens" for field, key in fallbacks)
+  assert {field for field, _, _ in fallbacks} == {
+      "prompt",
+      "completion",
+      "total",
+  }
+  assert all(
+      (logger, gemini) == (f"{field}_tokens", TOKEN_COUNT_KEYS[field])
+      for field, logger, gemini in fallbacks
+  )
   # Every read of a usage column is the first argument of a fallback.
   reads = re.findall(r"\busage_(?:prompt|completion|total)_tokens\b", sql)
   assert len(reads) == len(fallbacks)
@@ -309,8 +325,8 @@ def test_session_token_sums_fall_back_to_usage_metadata():
   sql = _strip_comments(_sql(18))
   fallbacks = _RAW_FALLBACK.findall(sql)
   assert sorted(fallbacks) == [
-      ("completion", "completion_tokens"),
-      ("prompt", "prompt_tokens"),
+      ("completion", "completion_tokens", "candidates_token_count"),
+      ("prompt", "prompt_tokens", "prompt_token_count"),
   ]
   assert len(re.findall(r"'\$\.usage\.", sql)) == len(fallbacks)
 
@@ -671,6 +687,15 @@ _RESPONSES = {
             "usage_metadata": PLUGIN_USAGE,
         },
     },
+    # Only the Gemini API's usage_metadata names and no content.usage. Without
+    # the last fallback these rows would add zero tokens and zero cost.
+    "token_count_only": {
+        "content": {"response": "ok"},
+        "attributes": {
+            "model_version": "gemini-2.5-flash",
+            "usage_metadata": PLUGIN_USAGE,
+        },
+    },
     # Both shapes with different numbers: content.usage wins, counted once.
     "both_shapes": {
         "content": {"response": "ok", "usage": _CONTENT_USAGE},
@@ -745,7 +770,7 @@ def test_headline_returns_calls_cost_and_tokens(shape):
 
 def test_headline_adds_up_mixed_producers():
   events = [_response(shape) for shape in sorted(_RESPONSES)]
-  assert _run(_sql(23), events)[1] == [(3, pytest.approx(11.25), 4_500_000)]
+  assert _run(_sql(23), events)[1] == [(4, pytest.approx(15.0), 6_000_000)]
 
 
 def test_headline_counts_calls_per_span():
@@ -788,16 +813,24 @@ def test_headline_filter_matches_a_quoted_agent_name():
   ]
 
 
-def test_token_usage_over_time_reads_both_usage_shapes():
-  events = [_response("direct_logger"), _response("plugin")]
+def test_token_usage_over_time_reads_every_usage_shape():
+  events = [
+      _response("direct_logger"),
+      _response("plugin"),
+      _response("token_count_only"),
+  ]
   assert _run(_sql(9), events) == (
       ["time", "prompt_tokens", "completion_tokens", "total_tokens"],
-      [("2026-01-01T01:00:00Z", 2_000_000, 1_000_000, 3_000_000)],
+      [("2026-01-01T01:00:00Z", 3_000_000, 1_500_000, 4_500_000)],
   )
 
 
-def test_tokens_by_model_reads_both_usage_shapes():
-  events = [_response("direct_logger"), _response("plugin")]
+def test_tokens_by_model_reads_every_usage_shape():
+  events = [
+      _response("direct_logger"),
+      _response("plugin"),
+      _response("token_count_only"),
+  ]
   columns, rows = _run(_sql(11), events)
   assert columns == [
       "model",
@@ -808,7 +841,7 @@ def test_tokens_by_model_reads_both_usage_shapes():
   ]
   # The logger writes attributes.model, which the view does not expose.
   assert sorted(rows) == [
-      ("gemini-2.5-flash", 1_000_000, 500_000, 1_500_000, 1),
+      ("gemini-2.5-flash", 2_000_000, 1_000_000, 3_000_000, 2),
       ("unknown", 1_000_000, 500_000, 1_500_000, 1),
   ]
 
@@ -821,9 +854,9 @@ def test_session_rollup_counts_each_response_once():
   )
   columns, (row,) = _run(_sql(18), events)
   session = dict(zip(columns, row))
-  assert session["session_events_in_window"] == 4
-  assert session["session_input_tokens_in_window"] == 3_000_000
-  assert session["session_output_tokens_in_window"] == 1_500_000
+  assert session["session_events_in_window"] == 5
+  assert session["session_input_tokens_in_window"] == 4_000_000
+  assert session["session_output_tokens_in_window"] == 2_000_000
 
 
 @pytest.mark.parametrize("name", sorted(ALL_QUERIES))
