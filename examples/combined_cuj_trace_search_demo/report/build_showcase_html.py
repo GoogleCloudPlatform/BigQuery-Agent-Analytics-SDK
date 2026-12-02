@@ -36,6 +36,7 @@ _DEMO_DIR = Path(__file__).resolve().parents[1]
 if str(_DEMO_DIR) not in sys.path:
   sys.path.insert(0, str(_DEMO_DIR))
 
+from analytics.table_guard import is_valid_bq_table_id  # noqa: E402
 from analytics.trajectory_extractor import scrub_sensitive_data  # noqa: E402
 from analytics.trajectory_extractor import write_owner_only_text  # noqa: E402
 
@@ -851,7 +852,9 @@ def _merge_inputs(
             "dataset_id", "combined_cuj_trace_search_demo"
         ),
         "table_id": meta_src.get("table_id", "agent_events"),
-        "eval_turns_table": meta_src.get("eval_turns_table") or "eval_turns",
+        "eval_turns_table": _resolve_eval_turns_table(
+            meta_src.get("eval_turns_table")
+        ),
         "location": meta_src.get("location", "US"),
         "model_name": meta_src.get("model_name", "gemini-4-hydrogen"),
         "eval_turns": [],
@@ -877,11 +880,11 @@ def _merge_inputs(
     ):
       if key in live_data and live_data[key] is not None:
         data[key] = live_data[key]
-    if live_data.get("eval_turns_table"):
+    if is_valid_bq_table_id(live_data.get("eval_turns_table")):
       data["eval_turns_table"] = live_data["eval_turns_table"]
 
   if search_data:
-    if search_data.get("eval_turns_table"):
+    if is_valid_bq_table_id(search_data.get("eval_turns_table")):
       data["eval_turns_table"] = search_data["eval_turns_table"]
     if (
         "index_status" in search_data
@@ -907,7 +910,17 @@ def _merge_inputs(
   if eval_suite_data:
     data["eval_suite"] = eval_suite_data
 
+  data["eval_turns_table"] = _resolve_eval_turns_table(
+      data.get("eval_turns_table")
+  )
   return _redact_secrets(data)
+
+
+def _resolve_eval_turns_table(val: Any) -> str:
+  """Returns val if it is a valid BigQuery table ID, else 'eval_turns'."""
+  if isinstance(val, str) and is_valid_bq_table_id(val):
+    return val
+  return "eval_turns"
 
 
 def _render_html(payload: dict[str, Any]) -> str:
@@ -1758,8 +1771,16 @@ td.mono {{ font-family: var(--mono); font-size: 12px; }}
     const code = document.getElementById('lazy-trace-code');
     if (drawer && !drawer.classList.contains('hidden') && code) {{
       const firstHit = (q.step1_hits || [])[0] || {{}};
-      const sanitizedEvalTurnsTable = String(DATA.eval_turns_table || 'eval_turns').replace(/[^\\p{{L}}\\p{{M}}\\p{{N}}\\p{{Pc}}\\p{{Pd}}\\p{{Zs}}]/gu, '');
-      const evalTurnsTable = sanitizedEvalTurnsTable.trim() ? sanitizedEvalTurnsTable : 'eval_turns';
+      const reInvalidBqTableId = /[^\\p{{L}}\\p{{M}}\\p{{N}}\\p{{Pc}}\\p{{Pd}}\\p{{Zs}}]/u;
+      function resolveEvalTurnsTable(raw) {{
+        if (typeof raw !== 'string' || raw.length > 1024 || raw.trim().length === 0) {{
+          return 'eval_turns';
+        }}
+        if (reInvalidBqTableId.test(raw)) return 'eval_turns';
+        if (new TextEncoder().encode(raw).length > 1024) return 'eval_turns';
+        return raw;
+      }}
+      const evalTurnsTable = resolveEvalTurnsTable(DATA.eval_turns_table);
       const step2Sql =
         'SELECT session_id, invocation_id, trace FROM `' + evalTurnsTable + '`\\n' +
         'WHERE session_id = ' + JSON.stringify(firstHit.session_id || '') +
