@@ -1711,6 +1711,302 @@ class TestViews:
     )
     assert result.exit_code == 2
 
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_never_creates_client(
+      self, mock_make_client
+  ):
+    from bigquery_agent_analytics.views import _CROSS_EVENT_VIEW_DEFS
+    from bigquery_agent_analytics.views import _EVENT_VIEW_DEFS
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    result = runner.invoke(
+        app,
+        [
+            "views",
+            "create-all",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    assert output["dry_run"] is True
+    assert output["created"] is False
+    assert output["action"] == "CREATE OR REPLACE VIEW"
+    assert [view["key"] for view in output["views"]] == [
+        *_EVENT_VIEW_DEFS,
+        *_CROSS_EVENT_VIEW_DEFS,
+    ]
+    expected_names = [
+        f"adk_{suffix}"
+        for suffix, _ in [
+            *_EVENT_VIEW_DEFS.values(),
+            *_CROSS_EVENT_VIEW_DEFS.values(),
+        ]
+    ]
+    assert [view["name"] for view in output["views"]] == expected_names
+    assert all(
+        view["sql"].startswith("CREATE OR REPLACE VIEW")
+        for view in output["views"]
+    )
+    assert output["skipped"] == []
+    assert output["failed"] == []
+    mock_make_client.assert_not_called()
+
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_lists_views_that_fail_to_render(
+      self, mock_make_client
+  ):
+    from bigquery_agent_analytics.views import _CROSS_EVENT_VIEW_DEFS
+    from bigquery_agent_analytics.views import _EVENT_VIEW_DEFS
+    from bigquery_agent_analytics.views import ViewManager
+
+    failed_key = "LLM_REQUEST"
+    get_view_sql = ViewManager.get_view_sql
+
+    def render(self, key):
+      if key == failed_key:
+        raise ValueError("cannot render")
+      return get_view_sql(self, key)
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    with patch.object(ViewManager, "get_view_sql", render):
+      result = runner.invoke(
+          app,
+          [
+              "views",
+              "create-all",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              "--dry-run",
+          ],
+      )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    assert output["failed"] == [
+        {
+            "key": failed_key,
+            "name": "adk_llm_requests",
+            "target": "proj.ds.adk_llm_requests",
+            "sql": None,
+            "denied_columns": [],
+            "error": "cannot render",
+        }
+    ]
+    assert [view["key"] for view in output["views"]] == [
+        key
+        for key in [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]
+        if key != failed_key
+    ]
+    assert output["skipped"] == []
+    mock_make_client.assert_not_called()
+
+  @pytest.mark.parametrize("fmt", ["json", "table"])
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_lists_failures_with_empty_messages(
+      self, mock_make_client, fmt
+  ):
+    from bigquery_agent_analytics.views import ViewManager
+
+    get_view_sql = ViewManager.get_view_sql
+
+    def render(self, key):
+      if key == "LLM_REQUEST":
+        raise ValueError()
+      return get_view_sql(self, key)
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    with patch.object(ViewManager, "get_view_sql", render):
+      result = runner.invoke(
+          app,
+          [
+              "views",
+              "create-all",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              "--dry-run",
+              f"--format={fmt}",
+          ],
+      )
+
+    assert result.exit_code == 0, result.output
+    if fmt == "json":
+      output = json.loads(result.stdout)
+      assert [view["key"] for view in output["failed"]] == ["LLM_REQUEST"]
+      assert output["failed"][0]["error"] == "ValueError()"
+      assert "LLM_REQUEST" not in [view["key"] for view in output["views"]]
+    else:
+      row = next(
+          line
+          for line in result.stdout.splitlines()[2:]
+          if line.split()[0] == "LLM_REQUEST"
+      )
+      assert "error" in row.split()
+      assert "ValueError()" in row
+    mock_make_client.assert_not_called()
+
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_table_marks_render_errors(
+      self, mock_make_client
+  ):
+    from bigquery_agent_analytics.views import ViewManager
+
+    get_view_sql = ViewManager.get_view_sql
+
+    def render(self, key):
+      if key == "LLM_REQUEST":
+        raise ValueError("cannot render")
+      return get_view_sql(self, key)
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    with patch.object(ViewManager, "get_view_sql", render):
+      result = runner.invoke(
+          app,
+          [
+              "views",
+              "create-all",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              "--dry-run",
+              "--format=table",
+          ],
+      )
+
+    assert result.exit_code == 0, result.output
+    llm_request_row = next(
+        line
+        for line in result.stdout.splitlines()[2:]
+        if line.split()[0] == "LLM_REQUEST"
+    )
+    assert "error" in llm_request_row.split()
+    assert "cannot render" in llm_request_row
+    mock_make_client.assert_not_called()
+
+  @pytest.mark.parametrize("fmt", ["json", "table"])
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_does_not_render_denied_views(
+      self, mock_make_client, fmt
+  ):
+    from bigquery_agent_analytics.views import ViewManager
+
+    get_view_sql = ViewManager.get_view_sql
+
+    def render(self, key):
+      if key == "LLM_REQUEST":
+        raise ValueError("cannot render")
+      return get_view_sql(self, key)
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    with patch.object(ViewManager, "get_view_sql", render):
+      result = runner.invoke(
+          app,
+          [
+              "views",
+              "create-all",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              "--dry-run",
+              "--denied-column=attributes",
+              f"--format={fmt}",
+          ],
+      )
+
+    assert result.exit_code == 0, result.output
+    if fmt == "json":
+      output = json.loads(result.stdout)
+      skipped = {view["key"]: view for view in output["skipped"]}
+      assert skipped["LLM_REQUEST"]["sql"] is None
+      assert skipped["LLM_REQUEST"]["error"] is None
+      assert skipped["LLM_REQUEST"]["denied_columns"] == ["attributes"]
+      assert output["failed"] == []
+    else:
+      row = next(
+          line
+          for line in result.stdout.splitlines()[2:]
+          if line.split()[0] == "LLM_REQUEST"
+      )
+      assert "skip" in row.split()
+      assert "error" not in row.split()
+    mock_make_client.assert_not_called()
+
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_table_is_one_row_per_view(
+      self, mock_make_client
+  ):
+    from bigquery_agent_analytics.views import _CROSS_EVENT_VIEW_DEFS
+    from bigquery_agent_analytics.views import _EVENT_VIEW_DEFS
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    result = runner.invoke(
+        app,
+        [
+            "views",
+            "create-all",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--dry-run",
+            "--format=table",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.rstrip().splitlines()
+    assert all(column in lines[0] for column in ("key", "name", "action"))
+    assert len(lines[2:]) == len(_EVENT_VIEW_DEFS) + len(_CROSS_EVENT_VIEW_DEFS)
+    assert [line.split()[0] for line in lines[2:]] == [
+        *_EVENT_VIEW_DEFS,
+        *_CROSS_EVENT_VIEW_DEFS,
+    ]
+    assert "CREATE OR REPLACE VIEW `" not in result.stdout
+    mock_make_client.assert_not_called()
+
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_rejects_invalid_denied_column(
+      self, mock_make_client
+  ):
+    result = runner.invoke(
+        app,
+        [
+            "views",
+            "create-all",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--dry-run",
+            "--denied-column=bogus",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Invalid --denied-column" in result.output
+    mock_make_client.assert_not_called()
+
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_reports_skipped_views(
+      self, mock_make_client
+  ):
+    result = runner.invoke(
+        app,
+        [
+            "views",
+            "create-all",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--dry-run",
+            "--denied-column=attributes",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    skipped = {view["key"]: view for view in output["skipped"]}
+    assert "LLM_REQUEST" in skipped
+    assert skipped["LLM_REQUEST"]["denied_columns"] == ["attributes"]
+    assert "TOOL_STARTING" not in skipped
+    mock_make_client.assert_not_called()
+
   @patch("bigquery_agent_analytics.cli._build_view_manager")
   def test_views_create_error_exit_2(self, mock_build_vm):
     vm = MagicMock()

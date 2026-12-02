@@ -107,6 +107,66 @@ validate_bq_ident() {
   fi
 }
 
+is_valid_bq_table_id() {
+  local val="$1"
+  local py_bin="${PYTHON_BIN:-python3}"
+  local rc=0
+  if PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 "$py_bin" -B - "$SCRIPT_DIR" "$val" <<'PY' >/dev/null 2>&1
+import importlib.util
+from pathlib import Path
+import sys
+
+guard_path = Path(sys.argv[1]) / "analytics" / "table_guard.py"
+val = sys.argv[2]
+if not guard_path.is_file():
+  raise SystemExit(2)
+try:
+  spec = importlib.util.spec_from_file_location("_demo_table_guard", guard_path)
+  if spec is None or spec.loader is None:
+    raise SystemExit(2)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  guard_fn = getattr(module, "is_valid_bq_table_id", None)
+  if not callable(guard_fn):
+    raise SystemExit(2)
+except SystemExit:
+  raise
+except Exception:
+  raise SystemExit(2)
+try:
+  is_valid = bool(guard_fn(val))
+except Exception:
+  raise SystemExit(1)
+raise SystemExit(0 if is_valid else 1)
+PY
+  then
+    rc=0
+  else
+    rc=$?
+  fi
+  return "$rc"
+}
+
+validate_bq_table_id() {
+  local name="$1"
+  local val="$2"
+  local rc=0
+  if is_valid_bq_table_id "$val"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "$rc" -eq 2 || "$rc" -gt 1 ]]; then
+    echo "ERROR: Failed to load table_guard.py validator at ${SCRIPT_DIR}/analytics/table_guard.py" >&2
+    exit 1
+  fi
+  echo "ERROR: Invalid $name in .env: $val" >&2
+  exit 1
+}
+
 # Return codes:
 #   0 = table exists and has bqaa_demo=combined_cuj_trace_search
 #   2 = table confirmed absent (404 / Not found)
@@ -129,7 +189,7 @@ check_table_owned_by_demo() {
   fi
   rm -f "$err_file"
   local parse_rc=0
-  if printf '%s' "$show_out" | PYTHONSAFEPATH=1 "$PYTHON_BIN" -c '
+  if printf '%s' "$show_out" | PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 "$PYTHON_BIN" -B -c '
 import json, sys
 try:
   data = json.load(sys.stdin)
@@ -180,7 +240,7 @@ discover_run_scoped_tables() {
   local parsed_list=""
   local parse_rc=0
   if parsed_list="$(
-    printf '%s' "$ls_out" | PYTHONSAFEPATH=1 "$PYTHON_BIN" -c '
+    printf '%s' "$ls_out" | PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 "$PYTHON_BIN" -B -c '
 import json, sys
 raw = sys.stdin.read().strip()
 if not raw:
@@ -231,8 +291,12 @@ if [[ "$DELETE_SCALE_ROWS" == "true" || "$DROP_TABLES" == "true" ]]; then
   : "${DATASET_ID:?missing in .env}"
   validate_bq_ident "PROJECT_ID" "$PROJECT_ID" '^[A-Za-z0-9_-]+$'
   validate_bq_ident "DATASET_ID" "$DATASET_ID" '^[A-Za-z0-9_]+$'
-  validate_bq_ident "TABLE_ID" "$TABLE_ID" '^[A-Za-z0-9_]+$'
-  validate_bq_ident "EVAL_TURNS_TABLE" "$EVAL_TURNS_TABLE" '^[A-Za-z0-9_]+$'
+  if [[ "${#DATASET_ID}" -gt 1024 ]]; then
+    echo "ERROR: Invalid DATASET_ID in .env: $DATASET_ID" >&2
+    exit 1
+  fi
+  validate_bq_table_id "TABLE_ID" "$TABLE_ID"
+  validate_bq_table_id "EVAL_TURNS_TABLE" "$EVAL_TURNS_TABLE"
   validate_bq_ident "BQ_LOCATION" "$BQ_LOCATION" '^[A-Za-z0-9_-]+$'
 
   FAILURES=0
@@ -243,7 +307,7 @@ if [[ "$DELETE_SCALE_ROWS" == "true" || "$DROP_TABLES" == "true" ]]; then
     SCALE_CANDIDATES=("$EVAL_TURNS_TABLE")
     if [[ "${#RUN_SCOPED_TABLES[@]}" -gt 0 ]]; then
       for run_tbl in "${RUN_SCOPED_TABLES[@]}"; do
-        if [[ "$run_tbl" == eval_turns_* && "$run_tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+        if [[ "$run_tbl" == eval_turns_* ]] && is_valid_bq_table_id "$run_tbl"; then
           SCALE_CANDIDATES+=("$run_tbl")
         fi
       done
@@ -299,7 +363,7 @@ if [[ "$DELETE_SCALE_ROWS" == "true" || "$DROP_TABLES" == "true" ]]; then
 
     if [[ "${#RUN_SCOPED_TABLES[@]}" -gt 0 ]]; then
       for run_tbl in "${RUN_SCOPED_TABLES[@]}"; do
-        if [[ ! "$run_tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+        if ! is_valid_bq_table_id "$run_tbl"; then
           continue
         fi
         set +e

@@ -156,6 +156,13 @@ def _steps(session):
   return collect_session_facts(session.rows, profile=_PROFILE).steps
 
 
+def _nullable_status_rows(session):
+  pd = pytest.importorskip("pandas")
+  frame = pd.DataFrame(session.rows)
+  frame["status"] = frame["status"].astype("string")
+  return [row._asdict() for row in frame.itertuples(index=False)]
+
+
 def _label(**overrides):
   fields = dict(
       session_id="sess-1",
@@ -594,6 +601,16 @@ class TestSessionFacts:
     session.answer("42")
     assert collect_session_facts(session.rows).completed
 
+  def test_tolerates_a_nullable_missing_event_type(self):
+    pd = pytest.importorskip("pandas")
+    session = _Session().start()
+    session.add(None)
+    session.answer("42")
+    frame = pd.DataFrame(session.rows)
+    frame["event_type"] = frame["event_type"].astype("string")
+    rows = [row._asdict() for row in frame.itertuples(index=False)]
+    assert collect_session_facts(rows).completed
+
   def test_rejects_several_sessions(self):
     rows = _Session("a").start().rows + _Session("b").start().rows
     with pytest.raises(ValueError, match="per-session"):
@@ -605,6 +622,71 @@ class TestSessionFacts:
 
 
 class TestToolBlockers:
+
+  def test_nullable_status_on_clean_agent_completion(self):
+    session = _Session().start().add("AGENT_COMPLETED", status=None)
+    session.rows = [
+        row
+        for row in session.rows
+        if not row["event_type"].startswith("INVOCATION_")
+    ]
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert facts.completed
+    label = _by_rule(label_failed_session_rules(rows, profile=_PROFILE))[
+        "TB-NO-TOOLS"
+    ]
+    assert (label.failure_category, label.target_kind) == (
+        "tool blockers",
+        "gap_after_span",
+    )
+
+  def test_nullable_status_on_clean_invocation_completion(self):
+    session = _Session().start().add("INVOCATION_COMPLETED", status=None)
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert facts.completed
+    label = _by_rule(label_failed_session_rules(rows, profile=_PROFILE))[
+        "TB-NO-TOOLS"
+    ]
+    assert (label.failure_category, label.target_kind) == (
+        "tool blockers",
+        "gap_after_span",
+    )
+
+  def test_nullable_status_on_tool_error(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "backend unavailable", error=True)
+    session.rows[-1]["status"] = None
+    session.rows[-1]["error_message"] = None
+    session.answer("unknown")
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert facts.completed
+    assert facts.steps[-1].status == "ERROR"
+    assert _ids(label_failed_session_rules(rows, profile=_PROFILE)) == [
+        "TB-UNRECOVERED"
+    ]
+
+  def test_nullable_status_with_error_message(self):
+    session = (
+        _Session()
+        .start()
+        .add(
+            "INVOCATION_COMPLETED",
+            status=None,
+            error_message="backend unavailable",
+            span_id="terminal-error",
+        )
+    )
+    rows = _nullable_status_rows(session)
+    facts = collect_session_facts(rows, profile=_PROFILE)
+    assert not facts.completed
+    label = _by_rule(label_failed_session_rules(rows, profile=_PROFILE))[
+        "TB-ABORT"
+    ]
+    assert label.span_id == "terminal-error"
+    assert "backend unavailable" in label.evidence
 
   def test_abort_anchors_to_the_first_error_outside_tool_rows(self):
     session = _Session().start()
@@ -700,6 +782,15 @@ class TestToolBlockers:
         "LLM_ERROR", status="ERROR", error_message="429", span_id="early"
     )
     session.add("LLM_RESPONSE", {"response": "x"}, status="ERROR")
+    session.add("AGENT_ERROR", status="ERROR", error_message="boom")
+    assert _by_rule(_rules(session))["TB-ABORT"].span_id == "early"
+
+  def test_a_model_response_with_an_error_message_is_not_progress(self):
+    session = _Session().start()
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="429", span_id="early"
+    )
+    session.add("LLM_RESPONSE", {"response": "x"}, error_message="failed")
     session.add("AGENT_ERROR", status="ERROR", error_message="boom")
     assert _by_rule(_rules(session))["TB-ABORT"].span_id == "early"
 
@@ -868,6 +959,36 @@ class TestToolBlockers:
     ]
     assert collect_session_facts(session.rows).completed
 
+  def test_failed_terminal_agent_completion_aborts(self):
+    session = _Session().start().tool("preview", {"path": "a.csv"}, "x")
+    session.add(
+        "AGENT_COMPLETED",
+        status="error",
+        error_message="Timed out waiting for the agent",
+        span_id="timeout",
+    )
+    facts = collect_session_facts(session.rows)
+    assert not facts.completed
+    label = _by_rule(_rules(session))["TB-ABORT"]
+    assert label.span_id == "timeout"
+
+  def test_failed_invocation_completion_does_not_complete(self):
+    session = _Session().start()
+    session.add(
+        "INVOCATION_COMPLETED",
+        error_message="Timed out waiting for the invocation",
+        span_id="timeout",
+    )
+    facts = collect_session_facts(session.rows)
+    assert not facts.completed
+    label = _by_rule(_rules(session))["TB-ABORT"]
+    assert label.span_id == "timeout"
+    assert label.evidence == (
+        "INVOCATION_COMPLETED logged an error that stopped the run after 0"
+        " tool call(s): Timed out waiting for the invocation; the run did"
+        " not complete"
+    )
+
   def test_the_answer_of_an_earlier_invocation_is_not_the_runs(self):
     session = _Session()
     session.invocation_id = "inv-1"
@@ -961,6 +1082,34 @@ class TestToolBlockers:
         "span",
     )
     assert "backend unavailable" in label.evidence
+
+  @pytest.mark.parametrize("missing", [float("nan"), "NaT"])
+  def test_unrecovered_tool_completion_with_an_error_message(self, missing):
+    session = _Session().start()
+    session.tool("run_code", {"code": "first"}, "usable result")
+    session.rows[-1]["error_message"] = missing
+    session.tool("run_code", {"code": "x"}, "partial result")
+    session.rows[-1]["error_message"] = "backend unavailable"
+    session.answer("unknown")
+    assert [step.status for step in _steps(session)] == ["OK", "ERROR"]
+    label = _by_rule(_rules(session))["TB-UNRECOVERED"]
+    assert "backend unavailable" in label.evidence
+
+  def test_unrecovered_error_status_without_message_shows_result(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "partial result")
+    session.rows[-1]["status"] = "ERROR"
+    session.answer("unknown")
+    label = _by_rule(_rules(session))["TB-UNRECOVERED"]
+    assert "partial result" in label.evidence
+
+  @pytest.mark.parametrize("missing", [float("nan"), "NaT"])
+  def test_missing_error_message_is_not_evidence(self, missing):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, missing, error=True)
+    session.answer("unknown")
+    label = _by_rule(_rules(session))["TB-UNRECOVERED"]
+    assert str(missing).lower() not in label.evidence.lower()
 
   def test_unrecovered_final_call_without_an_end_row(self):
     session = _Session().start()

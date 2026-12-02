@@ -63,6 +63,7 @@ from google.cloud import bigquery
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .failure_taxonomy import categorize_failed_session
+from .udf_kernels import has_error_signal
 
 if TYPE_CHECKING:
   from .trace import TraceFilter
@@ -1575,7 +1576,7 @@ def classify_sessions(
   sessions: dict[str, dict[str, Any]] = {}
   for row in event_rows:
     session_id = row.get("session_id")
-    if not session_id:
+    if _usable_text(session_id) is None:
       continue
     state = sessions.setdefault(
         session_id,
@@ -1589,16 +1590,17 @@ def classify_sessions(
     scenario_id = _usable_text(attributes.get("evalbench_scenario_id"))
     if state["scenario_id"] is None and scenario_id is not None:
       state["scenario_id"] = scenario_id
-    if row.get("status") == "ERROR":
+    if has_error_signal(row.get("status")):
       state["process_failed"] = True
-    if row.get("event_type") == "AGENT_COMPLETED":
+    event_type = row.get("event_type")
+    if isinstance(event_type, str) and event_type == "AGENT_COMPLETED":
       state["missing_completion"] = False
 
   scores: dict[str, dict[str, list[Optional[float]]]] = {}
   for row in score_rows:
     session_id = row.get("session_id")
     comparator = row.get("comparator")
-    if not session_id or comparator is None:
+    if _usable_text(session_id) is None or comparator is None:
       continue
     scores.setdefault(session_id, {}).setdefault(comparator, []).append(
         _score_value(row.get("score"))

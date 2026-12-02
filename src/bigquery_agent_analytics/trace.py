@@ -39,9 +39,15 @@ from datetime import timezone
 from enum import Enum
 import functools
 import json
+import math
 import re
+import sys
 from types import MappingProxyType
 from typing import Any, Optional, Sequence, Union
+
+from .event_semantics import ERROR_SQL_PREDICATE
+from .event_semantics import NO_ERROR_SQL_PREDICATE
+from .udf_kernels import has_error_signal
 
 _ANSI_RED = "\x1b[31m"
 _ANSI_YELLOW = "\x1b[33m"
@@ -286,11 +292,58 @@ def _writes_verbatim(event: Any) -> bool:
 
 def _answer_text(value: Any) -> str:
   """A non-string answer value as text (compact JSON, as BigQuery prints it)."""
-  if isinstance(value, (dict, list)):
+  if isinstance(value, (bool, int, float, dict, list)):
     return json.dumps(
         value, ensure_ascii=False, separators=(",", ":"), default=str
     )
   return str(value)
+
+
+def _from_numpy(value: Any) -> Any:
+  """Recursively converts NumPy values, preserving unchanged containers.
+
+  Arrays become lists, scalars use ``item()``, and NumPy dates and durations
+  become text (or ``None`` for NaT). Nested dict, list, and tuple values follow
+  the same rules without copying an all-Python container.
+  """
+  numpy = sys.modules.get("numpy")
+  if numpy is None:
+    return value
+  if isinstance(value, numpy.ndarray):
+    if value.ndim == 0:
+      return _from_numpy(value[()])
+    return [_from_numpy(item) for item in value]
+  if isinstance(value, numpy.generic):
+    if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
+      return None if numpy.isnat(value) else str(value)
+    return value.item()
+  if isinstance(value, dict):
+    converted = {key: _from_numpy(item) for key, item in value.items()}
+    if any(converted[key] is not item for key, item in value.items()):
+      return converted
+  elif isinstance(value, list):
+    converted = [_from_numpy(item) for item in value]
+    if any(new is not old for new, old in zip(converted, value)):
+      return converted
+  elif isinstance(value, tuple):
+    converted = tuple(_from_numpy(item) for item in value)
+    if any(new is not old for new, old in zip(converted, value)):
+      return converted
+  return value
+
+
+def _is_missing(value: Any) -> bool:
+  """Returns whether a scalar is a missing value from a loaded row."""
+  if value is None:
+    return True
+  if isinstance(value, float):
+    return math.isnan(value)
+  pandas = sys.modules.get("pandas")
+  if pandas is None:
+    return False
+  return value is getattr(pandas, "NA", None) or value is getattr(
+      pandas, "NaT", None
+  )
 
 
 def _turn_answer(event: Any) -> tuple[str, Optional[str]]:
@@ -874,7 +927,7 @@ class Span:
   event_type: str
   agent: Optional[str]
   timestamp: datetime
-  content: dict[str, Any] = field(default_factory=dict)
+  content: Any = field(default_factory=dict)
   attributes: dict[str, Any] = field(default_factory=dict)
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
@@ -896,13 +949,14 @@ class Span:
   @classmethod
   def from_bigquery_row(cls, row: dict[str, Any]) -> Span:
     """Creates a Span from a BigQuery row dictionary."""
-    content = row.get("content")
-    if isinstance(content, str):
+    row_content = row.get("content")
+    content = _from_numpy(row_content)
+    if isinstance(row_content, str):  # a NumPy str_ is a str too
       try:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
         content = {"raw": content}
-    elif content is None:
+    if _is_missing(content):
       content = {}
 
     attributes = row.get("attributes")
@@ -911,7 +965,7 @@ class Span:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
         attributes = {}
-    elif attributes is None:
+    elif not isinstance(attributes, dict):
       attributes = {}
 
     # Correlation IDs (#312). A column projected by a per-event view wins
@@ -923,17 +977,21 @@ class Span:
     adk_dict = attrs.get("adk")
     if not isinstance(adk_dict, dict):
       adk_dict = {}
-    otel_span_id = row.get("otel_span_id") or _str_or_none(
+    otel_span_id = _str_or_none(row.get("otel_span_id")) or _str_or_none(
         otel_dict.get("span_id")
     )
-    otel_trace_id = row.get("otel_trace_id") or _str_or_none(
+    otel_trace_id = _str_or_none(row.get("otel_trace_id")) or _str_or_none(
         otel_dict.get("trace_id")
     )
     source_event_id = (
-        row.get("source_event_id")
+        _str_or_none(row.get("source_event_id"))
         or _str_or_none(adk_dict.get("source_event_id"))
         or _str_or_none(attrs.get("source_event_id"))
     )
+
+    event_type = row.get("event_type", "UNKNOWN")
+    if not isinstance(event_type, str):
+      event_type = "UNKNOWN"
 
     latency_ms = row.get("latency_ms")
     time_to_first_token_ms = None
@@ -950,7 +1008,13 @@ class Span:
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
-    if parts_raw:
+    if (
+        isinstance(parts_raw, collections.abc.Iterable)
+        and isinstance(parts_raw, collections.abc.Sized)
+        and not isinstance(
+            parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
+        )
+    ):
       for p in parts_raw:
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
@@ -974,19 +1038,19 @@ class Span:
         )
 
     return cls(
-        event_type=row.get("event_type", "UNKNOWN"),
+        event_type=event_type,
         agent=row.get("agent"),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
         attributes=attributes,
-        span_id=row.get("span_id"),
-        parent_span_id=row.get("parent_span_id"),
+        span_id=_str_or_none(row.get("span_id")),
+        parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
         status=row.get("status", "OK"),
         error_message=row.get("error_message"),
         content_parts=content_parts,
         session_id=row.get("session_id"),
-        invocation_id=row.get("invocation_id"),
+        invocation_id=_str_or_none(row.get("invocation_id")),
         user_id=row.get("user_id"),
         trace_id=row.get("trace_id"),
         time_to_first_token_ms=time_to_first_token_ms,
@@ -1005,10 +1069,8 @@ class Span:
     or the ``status`` column is ``'ERROR'``.
     """
     return (
-        self.event_type.endswith("_ERROR")
-        or self.error_message is not None
-        or self.status == "ERROR"
-    )
+        isinstance(self.event_type, str) and self.event_type.endswith("_ERROR")
+    ) or has_error_signal(self.status, self.error_message)
 
   @property
   def is_error(self) -> bool:
@@ -1060,19 +1122,29 @@ class Span:
         "TOOL_ERROR",
     ) and not self.event_type.startswith("HITL_"):
       return None
-    tool = self.content.get("tool")
+    content = (
+        self.content
+        if isinstance(self.content, collections.abc.Mapping)
+        else {}
+    )
+    tool = content.get("tool")
     return tool if tool else None
 
   @property
   def label(self) -> str:
     """Returns a human-readable label for this span."""
     parts = [self.event_type]
+    content = (
+        self.content
+        if isinstance(self.content, collections.abc.Mapping)
+        else {}
+    )
     if self.agent:
       parts.append(f"[{self.agent}]")
 
     # Add contextual detail
     if self.event_type in ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR"):
-      tool = self.content.get("tool", "")
+      tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
     elif self.event_type == "LLM_REQUEST":
@@ -1080,7 +1152,7 @@ class Span:
       if model:
         parts.append(f"({model})")
     elif self.event_type.startswith("HITL_"):
-      tool = self.content.get("tool", "")
+      tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
     elif self.event_type == "STATE_DELTA":
@@ -1094,17 +1166,22 @@ class Span:
   @property
   def summary(self) -> str:
     """Returns a brief content summary for display."""
+    content = (
+        self.content
+        if isinstance(self.content, collections.abc.Mapping)
+        else {}
+    )
     if self.error_message:
       return self.error_message[:120]
 
     # HITL events: show tool name and args/result
     if self.event_type.startswith("HITL_"):
-      tool = self.content.get("tool", "")
+      tool = content.get("tool", "")
       if self.event_type.endswith("_COMPLETED"):
-        result = self.content.get("result", "")
+        result = content.get("result", "")
         text = f"{tool}: {result}" if tool else str(result)
       else:
-        args = self.content.get("args", "")
+        args = content.get("args", "")
         text = f"{tool}: {args}" if tool else str(args)
       if len(text) > 120:
         return text[:117] + "..."
@@ -1116,7 +1193,7 @@ class Span:
     if self.event_type == "STATE_DELTA":
       delta = self.attributes.get("state_delta")
       if not delta:
-        delta = self.content.get("delta")
+        delta = content.get("delta")
       if not delta:
         delta = self.content
       if isinstance(delta, dict):
@@ -1128,13 +1205,16 @@ class Span:
           return text
       return ""
 
-    text = self.content.get("text_summary") or ""
-    if not text:
-      text = self.content.get("response") or ""
-    if not text:
-      text = self.content.get("text") or ""
-    if not text:
-      text = self.content.get("raw") or ""
+    if isinstance(self.content, collections.abc.Mapping):
+      text = content.get("text_summary") or ""
+      if not text:
+        text = content.get("response") or ""
+      if not text:
+        text = content.get("text") or ""
+      if not text:
+        text = content.get("raw") or ""
+    else:
+      text = _answer_text(self.content) if not _is_missing(self.content) else ""
     text = _unwrap_text_field(text) if isinstance(text, str) else text
     if not text and self.content_parts:
       for p in self.content_parts:
@@ -1494,17 +1574,9 @@ class TraceFilter:
           )
       )
     if self.has_error is True:
-      conditions.append(
-          "(ENDS_WITH(event_type, '_ERROR')"
-          " OR error_message IS NOT NULL"
-          " OR status = 'ERROR')"
-      )
+      conditions.append(ERROR_SQL_PREDICATE)
     elif self.has_error is False:
-      conditions.append(
-          "NOT ENDS_WITH(event_type, '_ERROR')"
-          " AND error_message IS NULL"
-          " AND status != 'ERROR'"
-      )
+      conditions.append(NO_ERROR_SQL_PREDICATE)
     if self.error_type:
       conditions.append("error_message LIKE @error_type")
       params.append(
@@ -3604,19 +3676,29 @@ class Trace(_WeakrefableSlotted):
     starts: dict[str, Span] = {}
 
     for span in self.spans:
+      content = (
+          span.content
+          if isinstance(span.content, collections.abc.Mapping)
+          else {}
+      )
       if span.event_type == "TOOL_STARTING":
-        key = span.span_id or span.content.get("tool", "")
+        key = span.span_id or content.get("tool", "")
         starts[key] = span
       elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-        key = span.span_id or span.content.get("tool", "")
+        key = span.span_id or content.get("tool", "")
         start = starts.pop(key, None)
-        origin = span.content.get("tool_origin") or (
-            start.content.get("tool_origin") if start else None
+        start_content = (
+            start.content
+            if start and isinstance(start.content, collections.abc.Mapping)
+            else {}
+        )
+        origin = content.get("tool_origin") or (
+            start_content.get("tool_origin") if start else None
         )
         entry = {
-            "tool_name": span.content.get("tool", "unknown"),
-            "args": start.content.get("args", {}) if start else {},
-            "result": span.content.get("result"),
+            "tool_name": content.get("tool", "unknown"),
+            "args": start_content.get("args", {}) if start else {},
+            "result": content.get("result"),
             "status": span.status,
             "error": span.error_message,
             "latency_ms": span.latency_ms,
@@ -3676,10 +3758,15 @@ class Trace(_WeakrefableSlotted):
             "latency_ms": span.latency_ms,
             "timestamp": span.timestamp,
         }
-        tool = span.content.get("tool")
+        content = (
+            span.content
+            if isinstance(span.content, collections.abc.Mapping)
+            else {}
+        )
+        tool = content.get("tool")
         if tool:
           entry["tool"] = tool
-        origin = span.content.get("tool_origin")
+        origin = content.get("tool_origin")
         if origin:
           entry["tool_origin"] = origin
         results.append(entry)

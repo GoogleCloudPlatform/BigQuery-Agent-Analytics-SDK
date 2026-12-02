@@ -19,9 +19,13 @@ from datetime import datetime
 from datetime import timezone
 import json
 
+from google.cloud.bigquery.table import Row
 import pytest
 
 from bigquery_agent_analytics import trace as trace_module
+from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
+from bigquery_agent_analytics.event_semantics import NO_ERROR_SQL_PREDICATE
+from bigquery_agent_analytics.formatter import format_output
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ContentPart
 from bigquery_agent_analytics.trace import ObjectRef
@@ -35,6 +39,10 @@ from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 from bigquery_agent_analytics.trace import TraceSelector
 from bigquery_agent_analytics.trace import UNSET
+
+
+def _bigquery_row(**values):
+  return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
 
 
 class TestSpan:
@@ -63,6 +71,47 @@ class TestSpan:
     assert span.parent_span_id == "parent-1"
     assert span.status == "OK"
     assert span.session_id == "sess-1"
+
+  def test_from_bigquery_row_nullable_event_type_is_unknown(self):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame(
+        [
+            {
+                "event_type": "LLM_RESPONSE",
+                "agent": "agent",
+                "timestamp": datetime.now(timezone.utc),
+            }
+        ]
+    )
+    frame["event_type"] = frame["event_type"].astype("string")
+    frame.loc[0, "event_type"] = pd.NA
+    row = next(frame.itertuples(index=False))._asdict()
+
+    span = Span.from_bigquery_row(row)
+
+    assert span.event_type == "UNKNOWN"
+    assert span.has_error is False
+
+  def test_from_bigquery_row_none_event_type_is_unknown(self):
+    span = Span.from_bigquery_row({"event_type": None})
+
+    assert span.event_type == "UNKNOWN"
+    assert span.has_error is False
+
+  def test_from_bigquery_row_normalizes_nullable_correlation_ids(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row(
+        {
+            "span_id": pd.NA,
+            "parent_span_id": pd.NA,
+            "invocation_id": pd.NA,
+        }
+    )
+
+    assert span.span_id is None
+    assert span.parent_span_id is None
+    assert span.invocation_id is None
 
   def test_from_bigquery_row_json_latency(self):
     row = {
@@ -111,6 +160,201 @@ class TestSpan:
     assert len(span.content_parts) == 1
     assert span.content_parts[0].mime_type == "image/png"
     assert span.content_parts[0].uri == "gs://bucket/img.png"
+
+  @pytest.mark.parametrize(
+      "content_parts", [None, float("nan"), "not-parts", {"text": "no"}, 1]
+  )
+  def test_from_bigquery_row_ignores_non_sequence_content_parts(
+      self, content_parts
+  ):
+    span = Span.from_bigquery_row({"content_parts": content_parts})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_ignores_nullable_content_parts(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row({"content_parts": pd.NA})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_accepts_numpy_content_parts(self):
+    np = pytest.importorskip("numpy")
+    parts = np.array(
+        [
+            {"mime_type": "text/plain", "text": "first"},
+            {"mime_type": "text/plain", "text": "second"},
+        ],
+        dtype=object,
+    )
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == ["first", "second"]
+    assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
+  def test_from_bigquery_row_normalizes_nullable_content_and_attributes(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row({"content": pd.NA, "attributes": pd.NA})
+
+    assert span.content == {}
+    assert span.attributes == {}
+
+  @pytest.mark.parametrize("value", [None, float("nan")])
+  def test_from_bigquery_row_normalizes_missing_content_and_attributes(
+      self, value
+  ):
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=value, attributes=value
+        )
+    )
+
+    assert span.content == {}
+    assert span.attributes == {}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response is None
+
+  def test_from_bigquery_row_normalizes_nullable_content_and_attributes_row(
+      self,
+  ):
+    pd = pytest.importorskip("pandas")
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=pd.NA, attributes=pd.NA
+        )
+    )
+
+    assert span.content == {}
+    assert span.attributes == {}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response is None
+
+  @pytest.mark.parametrize("attributes", [["invalid"], False])
+  def test_from_bigquery_row_normalizes_non_dict_attributes(self, attributes):
+    span = Span.from_bigquery_row({"attributes": attributes})
+
+    assert span.attributes == {}
+
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (False, "false"),
+          (0, "0"),
+          ([], "[]"),
+          (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+      ],
+  )
+  def test_from_bigquery_row_keeps_decoded_json_answers(self, value, expected):
+    for content in (value, json.dumps(value)):
+      span = Span.from_bigquery_row(
+          _bigquery_row(
+              event_type="AGENT_RESPONSE", content=content, attributes={}
+          )
+      )
+
+      assert span.content == value
+      assert span.summary == expected
+      trace = Trace(trace_id="trace", session_id="session", spans=[span])
+      assert trace.final_response == expected
+
+  @pytest.mark.parametrize(
+      ("kind", "expected"),
+      [
+          ("object", ["sku-1", "sku-2"]),
+          ("nested_dict", {"response": [1, 2]}),
+          ("nested_object", [{"ids": ["a", "b"]}, 1]),
+          (
+              "datetime",
+              ["2024-01-01T00:00:00.000000000", None],
+          ),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_numpy_array_content(
+      self, kind, expected
+  ):
+    np = pytest.importorskip("numpy")
+    content = {
+        "object": np.array(["sku-1", "sku-2"], dtype=object),
+        "nested_dict": {"response": np.array([1, 2])},
+        "nested_object": np.array(
+            [{"ids": np.array(["a", "b"])}, np.int64(1)], dtype=object
+        ),
+        "datetime": np.array(["2024-01-01", "NaT"], dtype="datetime64[ns]"),
+    }[kind]
+
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content=content,
+            attributes={},
+        )
+    )
+    python_span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=expected, attributes={}
+        )
+    )
+
+    assert span.content == expected
+    if kind == "nested_dict":
+      assert type(span.content["response"][0]) is int
+    elif kind == "nested_object":
+      assert type(span.content[0]["ids"][0]) is str
+      assert type(span.content[1]) is int
+    assert span.summary == python_span.summary
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    python_trace = Trace(
+        trace_id="trace", session_id="session", spans=[python_span]
+    )
+    assert trace.final_response == python_trace.final_response
+    if kind == "object":
+      assert trace.final_response == '["sku-1","sku-2"]'
+    assert json.loads(format_output(span))["content"] == expected
+
+  @pytest.mark.parametrize(
+      ("kind", "expected", "expected_type"),
+      [
+          ("bool", False, bool),
+          ("int", 0, int),
+          (
+              "datetime",
+              "2024-01-01T00:00:00.000000000",
+              str,
+          ),
+          ("str_json", {"response": "ok"}, dict),
+          ("nan", {}, dict),
+          ("nat", {}, dict),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_numpy_scalar_content(
+      self, kind, expected, expected_type
+  ):
+    np = pytest.importorskip("numpy")
+    values = {
+        "bool": np.bool_(False),
+        "int": np.int64(0),
+        "datetime": np.datetime64("2024-01-01T00:00:00", "ns"),
+        "nan": np.float32("nan"),
+        "nat": np.datetime64("NaT"),
+        "str_json": np.str_('{"response": "ok"}'),
+    }
+
+    span = Span.from_bigquery_row({"content": values[kind]})
+
+    assert span.content == expected
+    assert type(span.content) is expected_type
+
+  def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
+    row_content = {"text": "hello"}
+    span = Span.from_bigquery_row(
+        {"content": row_content, "attributes": {"model": "test"}}
+    )
+
+    assert span.content == {"text": "hello"}
+    assert span.content is row_content
+    assert span.attributes == {"model": "test"}
 
   def test_label_tool_event(self):
     span = Span(
@@ -834,7 +1078,12 @@ class TestTraceFilter:
   def test_error_filter(self):
     filt = TraceFilter(has_error=True)
     where, _ = filt.to_sql_conditions()
-    assert "status = 'ERROR'" in where
+    assert where == ERROR_SQL_PREDICATE
+
+  def test_no_error_filter(self):
+    filt = TraceFilter(has_error=False)
+    where, _ = filt.to_sql_conditions()
+    assert where == NO_ERROR_SQL_PREDICATE
 
   def test_session_ids_filter(self):
     filt = TraceFilter(session_ids=["s1", "s2"])
@@ -881,6 +1130,25 @@ class TestSpanErrorVisibility:
   def test_is_error_false(self):
     s = self._make_span(status="OK")
     assert s.is_error is False
+
+  def test_none_event_type_uses_status_for_error_detection(self):
+    assert self._make_span(event_type=None, status="OK").has_error is False
+    assert self._make_span(event_type=None, status="ERROR").has_error is True
+
+  def test_nullable_event_type_uses_status_for_error_detection(self):
+    pd = pytest.importorskip("pandas")
+
+    assert self._make_span(event_type=pd.NA, status="OK").has_error is False
+    assert self._make_span(event_type=pd.NA, status="ERROR").has_error is True
+
+  def test_nullable_status_and_missing_messages_are_not_errors(self):
+    pd = pytest.importorskip("pandas")
+
+    for message in (None, "", "  ", pd.NA):
+      span = self._make_span(status=pd.NA, error_message=message)
+      assert span.has_error is False
+      assert span.is_error is False
+    assert self._make_span(status=pd.NA, error_message="boom").is_error is True
 
   def test_subtree_has_error_direct(self):
     s = self._make_span(status="ERROR")
@@ -1203,6 +1471,44 @@ class TestSpanOtelCorrelation:
     assert span.otel_span_id == self._OTEL_SPAN_ID
     assert span.otel_trace_id == self._OTEL_TRACE_ID
     assert span.source_event_id == "evt-123"
+
+  @pytest.mark.parametrize(
+      ("field", "expected"),
+      [
+          ("otel_span_id", _OTEL_SPAN_ID),
+          ("otel_trace_id", _OTEL_TRACE_ID),
+          ("source_event_id", "evt-123"),
+      ],
+  )
+  def test_nullable_view_column_falls_back_to_attributes(self, field, expected):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame([self._row(attributes=self._attributes())])
+    frame[field] = "projected"
+    frame[field] = frame[field].astype("string")
+    frame.loc[0, field] = pd.NA
+    row = next(frame.itertuples(index=False))._asdict()
+
+    span = Span.from_bigquery_row(row)
+
+    assert getattr(span, field) == expected
+
+  @pytest.mark.parametrize(
+      ("field", "expected"),
+      [
+          ("otel_span_id", _OTEL_SPAN_ID),
+          ("otel_trace_id", _OTEL_TRACE_ID),
+          ("source_event_id", "evt-123"),
+      ],
+  )
+  @pytest.mark.parametrize("missing", [None, float("nan"), ""])
+  def test_other_missing_view_columns_fall_back_to_attributes(
+      self, field, expected, missing
+  ):
+    row = self._row(attributes=self._attributes(), **{field: missing})
+
+    span = Span.from_bigquery_row(row)
+
+    assert getattr(span, field) == expected
 
   @pytest.mark.parametrize(
       "attributes",

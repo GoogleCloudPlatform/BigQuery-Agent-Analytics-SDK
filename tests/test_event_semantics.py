@@ -14,12 +14,16 @@
 
 """Tests for event_semantics module."""
 
+import sqlite3
+
 from bigquery_agent_analytics.event_semantics import ALL_KNOWN_EVENT_TYPES
+from bigquery_agent_analytics.event_semantics import ERROR_SQL_PREDICATE
 from bigquery_agent_analytics.event_semantics import EVENT_FAMILIES
 from bigquery_agent_analytics.event_semantics import extract_response_text
 from bigquery_agent_analytics.event_semantics import is_error_event
 from bigquery_agent_analytics.event_semantics import is_hitl_event
 from bigquery_agent_analytics.event_semantics import is_tool_event
+from bigquery_agent_analytics.event_semantics import NO_ERROR_SQL_PREDICATE
 from bigquery_agent_analytics.event_semantics import tool_outcome
 
 
@@ -44,6 +48,55 @@ class TestIsErrorEvent:
     assert (
         is_error_event("TOOL_ERROR", error_message="x", status="ERROR") is True
     )
+
+  def test_sql_predicates_match_python_kernel(self):
+    rows = [
+        ("LLM_RESPONSE", None, "OK"),
+        ("LLM_RESPONSE", "", "OK"),
+        ("LLM_RESPONSE", "  ", None),
+        ("LLM_RESPONSE", "null", "OK"),
+        ("LLM_RESPONSE", "NULL", "OK"),
+        ("LLM_RESPONSE", " NaN ", "OK"),
+        ("LLM_RESPONSE", "<NA>", "OK"),
+        ("LLM_RESPONSE", "None", "OK"),
+        ("LLM_RESPONSE", "nat", "OK"),
+        ("LLM_RESPONSE", "boom", "OK"),
+        ("TOOL_ERROR", None, "OK"),
+        ("LLM_RESPONSE", None, "ERROR"),
+    ]
+    connection = sqlite3.connect(":memory:")
+    connection.create_function(
+        "ENDS_WITH",
+        2,
+        lambda value, suffix: (
+            None if value is None or suffix is None else value.endswith(suffix)
+        ),
+    )
+    sql = (
+        f"SELECT {ERROR_SQL_PREDICATE}, {NO_ERROR_SQL_PREDICATE} "
+        "FROM (SELECT ? AS event_type, ? AS error_message, ? AS status)"
+    )
+
+    for event_type, error_message, status in rows:
+      sql_error, sql_no_error = connection.execute(
+          sql, (event_type, error_message, status)
+      ).fetchone()
+      # These cases use spaces only because SQLite TRIM does not trim all
+      # whitespace that Python str.strip and BigQuery TRIM handle.
+      assert bool(sql_error) == is_error_event(
+          event_type, error_message, status
+      )
+      assert sql_error in (0, 1)
+      assert sql_no_error in (0, 1)
+      assert sql_error + sql_no_error == 1
+
+    sql_error, sql_no_error = connection.execute(
+        sql, (None, None, None)
+    ).fetchone()
+    assert sql_error in (0, 1)
+    assert sql_no_error in (0, 1)
+    assert sql_error + sql_no_error == 1
+    connection.close()
 
 
 class TestExtractResponseText:

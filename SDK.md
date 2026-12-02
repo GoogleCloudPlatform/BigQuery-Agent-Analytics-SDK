@@ -1713,7 +1713,14 @@ vm = ViewManager(
     denied_columns=["attributes"],  # same list as payload_column_denylist
 )
 created = vm.create_all_views()
+
+# Preview the same ordered plan without creating a BigQuery client or views
+plan = vm.plan_all_views()
 ```
+
+Each plan entry has `key`, `name`, `target`, `sql`, `denied_columns` and
+`error`. `sql` is `None` for a view that `create_all_views()` skips and for a
+view whose SQL failed to render; `error` holds that render failure's message.
 
 - Denying `attributes` drops `otel_span_id` / `otel_trace_id` from every
   per-event view.
@@ -1738,6 +1745,19 @@ created = vm.create_all_views()
   ```bash
   bq-agent-sdk views create-all --project-id=my-project --dataset-id=analytics \
     --denied-column=attributes
+  ```
+
+  Add `--dry-run` to preview the ordered `CREATE OR REPLACE VIEW` plan,
+  including views skipped for denied columns, without creating a BigQuery
+  client or changing BigQuery. Like the real run, the preview does not render
+  the SQL of a skipped view. A view whose SQL fails to render is listed under
+  `failed` with its `error`, and the rest are still planned, as
+  `create_all_views()` logs the failure and creates the others; the exit code
+  stays 0 in both cases:
+
+  ```bash
+  bq-agent-sdk views create-all --project-id=my-project --dataset-id=analytics \
+    --dry-run
   ```
 
 - `Client` read methods such as `get_trace()` select `content`,
@@ -2579,6 +2599,9 @@ bq-agent-sdk views create-all --project-id=P --dataset-id=D --prefix=adk_
 # Events table the plugin created with payload_column_denylist=["attributes"]
 # (repeat --denied-column for more columns; views create takes it too)
 bq-agent-sdk views create-all --project-id=P --dataset-id=D --denied-column=attributes
+
+# Preview the exact ordered plan without creating or replacing any view
+bq-agent-sdk views create-all --project-id=P --dataset-id=D --dry-run
 ```
 
 #### `views create` — Create a Single View
