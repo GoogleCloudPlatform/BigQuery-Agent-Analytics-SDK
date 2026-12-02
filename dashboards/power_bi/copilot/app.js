@@ -694,10 +694,16 @@
 
   // A spreadsheet can split a cell at ";" or a tab, so each piece between
   // those separators (and the cell start) is checked on its own. A piece
-  // would run as a formula when, after any apostrophes, it starts with
-  // = + - @ (after spaces or line breaks, never after a tab) or with a CR.
+  // would run as a formula when, after any apostrophes and any whitespace
+  // (including no-break and ideographic spaces and a BOM), it starts with
+  // = + - @ or their full-width forms. Pieces never contain a separator, so
+  // the whitespace can't swallow a tab.
   const CELL_SEPARATORS = /([;\t])/;
-  const FORMULA_PIECE = /^'*(?:[ \n\r\f\v]*[=+\-@]|\r)/;
+  const FORMULA_PIECE = /^'*[\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/;
+  // At the start of the cell only, a CR or a tab also starts a formula in
+  // some spreadsheets. (A CR after ";" is ordinary CRLF text, so it isn't
+  // guarded there.)
+  const CELL_START_LEAD = /^'*[\r\t]/;
 
   // Formats one CSV field per RFC 4180: doubles embedded quotes and quotes any
   // field that contains a comma, quote, CR, or LF. Text that a spreadsheet
@@ -708,17 +714,26 @@
   // that already starts with apostrophes still counts, so the guard is
   // reversible: unguardText() removes exactly one apostrophe per such piece.
   function guardText(text) {
-    return text.split(CELL_SEPARATORS).map((piece, i) =>
+    const pieces = text.split(CELL_SEPARATORS).map((piece, i) =>
         (i % 2 === 0 && FORMULA_PIECE.test(piece) ? `'${piece}` : piece))
         .join('');
+    // The cell-start rule adds one more apostrophe in front of everything.
+    return CELL_START_LEAD.test(text) ? `'${pieces}` : pieces;
   }
 
-  // Reverses guardText(): the same pieces lose the apostrophe it added.
-  function unguardText(cell) {
+  function unguardPieces(cell) {
     return cell.split(CELL_SEPARATORS).map((piece, i) =>
         (i % 2 === 0 && piece.startsWith('\'') &&
          FORMULA_PIECE.test(piece.slice(1)) ? piece.slice(1) : piece))
         .join('');
+  }
+
+  // Reverses guardText(). Tries the possible originals and keeps the one that
+  // guards back to the exact cell, so the result is always consistent.
+  function unguardText(cell) {
+    const candidates = [unguardPieces(cell)];
+    if (cell.startsWith('\'')) candidates.unshift(unguardPieces(cell.slice(1)));
+    return candidates.find((c) => guardText(c) === cell) ?? cell;
   }
 
   function csvCell(v) {
@@ -730,6 +745,9 @@
   // Export CSV adds this last column to mark that its text cells carry the
   // formula guard; import removes the guard only when it's present.
   const GUARD_COLUMN = 'copilot_formula_guard';
+  // Bumped when the guard rules change; import only reverses rows written
+  // with the current rules.
+  const GUARD_VERSION = 'v2';
 
   // The data columns Export CSV writes, in order.
   const EXPORT_COLUMNS = [
@@ -1128,7 +1146,8 @@
       'SELECT',
       '  DATE(timestamp, \'UTC\') AS event_date,',
       '  timestamp,',
-      '  event_type,',
+      '  -- A missing event type is UNKNOWN, as on the page.',
+      '  COALESCE(NULLIF(event_type, \'\'), \'UNKNOWN\') AS event_type,',
       '  agent,',
       '  user_id,',
       '  session_id,',
@@ -2177,9 +2196,12 @@
       // column, so a CSV from elsewhere keeps its text even with the same
       // 21 data columns.
       const ownExport = header[header.length - 1] === GUARD_COLUMN;
-      const unguard = (c) => (ownExport ? unguardText(c) : c);
-      records = table.map((cells) => Object.fromEntries(
-          header.map((h, i) => [h, unguard(cells[i] ?? '')])));
+      records = table.map((cells) => {
+        // Only rows marked with the current guard version are reversed.
+        const guarded = ownExport && cells[header.length - 1] === GUARD_VERSION;
+        return Object.fromEntries(header.map((h, i) =>
+            [h, guarded ? unguardText(cells[i] ?? '') : (cells[i] ?? '')]));
+      });
     }
     if (!Array.isArray(records) || !records.length) throw new Error('No rows found.');
     const rows = records.map((r, i) => {
@@ -2403,7 +2425,7 @@
     const csv = [
       [...EXPORT_COLUMNS, GUARD_COLUMN].join(','),
       ...rows.map((r) =>
-          [...EXPORT_COLUMNS.map((c) => csvCell(r[c])), 'v1'].join(',')),
+          [...EXPORT_COLUMNS.map((c) => csvCell(r[c])), GUARD_VERSION].join(',')),
     ].join('\r\n');
     download('agent_events_export.csv', 'text/csv', csv);
   });
