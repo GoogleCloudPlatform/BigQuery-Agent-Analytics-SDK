@@ -206,6 +206,7 @@ class TestViewManager:
       assert entry["sql"] == vm.get_view_sql(key)
       assert entry["name"] == name
       assert entry["target"] == f"{PROJECT}.{DATASET}.{name}"
+      assert entry["error"] is None
 
   @mock.patch("bigquery_agent_analytics.views.make_bq_client")
   def test_plan_never_creates_client(self, make_bq_client):
@@ -280,6 +281,37 @@ class TestViewManager:
         for entry in plan
         if not entry["error"] and not entry["denied_columns"]
     ] == list(created)
+
+  def test_plan_continues_when_one_view_name_fails_to_render(self, vm):
+    failed_key = "LLM_REQUEST"
+    get_view_name = vm.get_view_name
+
+    def render_name(key):
+      if key == failed_key:
+        raise ValueError("cannot render name")
+      return get_view_name(key)
+
+    with mock.patch.object(vm, "get_view_name", side_effect=render_name):
+      plan = vm.plan_all_views()
+
+    expected_keys = [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]
+    assert [entry["key"] for entry in plan] == expected_keys
+    failed = next(entry for entry in plan if entry["key"] == failed_key)
+    assert failed == {
+        "key": failed_key,
+        "name": None,
+        "target": None,
+        "sql": None,
+        "denied_columns": [],
+        "error": "cannot render name",
+    }
+    for entry in plan:
+      if entry["key"] != failed_key:
+        name = get_view_name(entry["key"])
+        assert entry["name"] == name
+        assert entry["target"] == f"{PROJECT}.{DATASET}.{name}"
+        assert entry["sql"] == vm.get_view_sql(entry["key"])
+        assert entry["error"] is None
 
   def test_custom_prefix(self):
     vm = ViewManager(
