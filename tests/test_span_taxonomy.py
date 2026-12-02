@@ -277,10 +277,8 @@ def test_nullable_event_type_before_prompt_keeps_real_prompt_marker() -> None:
   stuck_labels = [
       label for label in labels if label.session_id == _SESSION_STUCK
   ]
-  nullable_span_ids = {"3a20d0e0b47c8905", "4b30e1f0c58d9a06"}
   assert {label.session_id for label in labels} == {_SESSION_STUCK}
-  assert all(label.span_id == _AGENT_STARTING_SPAN for label in stuck_labels)
-  assert not nullable_span_ids & {label.span_id for label in stuck_labels}
+  assert {label.span_id for label in stuck_labels} == {_AGENT_STARTING_SPAN}
   assert {label.failure_category for label in stuck_labels} == {
       label.failure_category
       for label in label_native_run(_acceptance_run(), policy=_POLICY)
@@ -305,15 +303,27 @@ def test_all_nullable_event_types_are_skipped_without_affecting_sessions() -> (
   )
 
   assert run.skipped_session_ids() == (missing_session,)
-  assert {
-      row["session_id"] for row in run.to_agent_event_rows(import_version="v1")
-  } == {_SESSION_STUCK, _SESSION_GOLD}
-  assert {
-      row["session_id"] for row in run.to_score_rows(import_version="v1")
-  } == {_SESSION_STUCK, _SESSION_GOLD}
-  assert {
-      label.session_id for label in label_native_run(run, policy=_POLICY)
-  } == {_SESSION_STUCK}
+  expected = _acceptance_run()
+  event_rows = run.to_agent_event_rows(import_version="v1")
+  expected_event_rows = expected.to_agent_event_rows(import_version="v1")
+  assert {row["session_id"] for row in event_rows} == {
+      _SESSION_STUCK,
+      _SESSION_GOLD,
+  }
+  assert event_rows == expected_event_rows
+  score_rows = run.to_score_rows(import_version="v1")
+  expected_score_rows = expected.to_score_rows(import_version="v1")
+  assert {row["session_id"] for row in score_rows} == {
+      _SESSION_STUCK,
+      _SESSION_GOLD,
+  }
+  assert score_rows == expected_score_rows
+  scores = {row["session_id"]: row for row in score_rows}
+  assert scores[_SESSION_STUCK]["source_row"]["prompt"] == _PROMPT
+  labels = label_native_run(run, policy=_POLICY)
+  expected_labels = label_native_run(expected, policy=_POLICY)
+  assert {label.session_id for label in labels} == {_SESSION_STUCK}
+  assert labels == expected_labels
 
 
 def test_native_next_action_ignores_nullable_type_before_completion() -> None:
@@ -340,9 +350,10 @@ def test_native_next_action_counts_tool_after_nullable_type() -> None:
 
   action = native_next_action(events, gold_events=_gold_events_with_spans())
 
-  assert "never answered" in action
-  assert "never called" not in action
-  assert "never called check_inventory" not in action
+  assert action == (
+      "The agent never answered (no AGENT_COMPLETED); find why the agent"
+      " stalled after its last event."
+  )
 
 
 # --- identity: joinable to the frozen eval_id rule ------------------------
