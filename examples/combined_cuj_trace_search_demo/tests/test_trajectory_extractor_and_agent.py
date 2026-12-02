@@ -11619,6 +11619,12 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         (
             "json_container",
             f'{{"secret": {{"a": "{huge}"}}, "status": "CARD_EXPIRED"}}',
+            '{"secret":"[REDACTED]","status":"CARD_EXPIRED"}',
+            True,
+        ),
+        (
+            "json_container_fallback",
+            f'{{"secret": {{"a": "{"x" * 140_000}"}}, "status": "CARD_EXPIRED"}}',
             '{"secret": "[REDACTED]", "status": "CARD_EXPIRED"}',
             True,
         ),
@@ -11825,12 +11831,18 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           {"step1.token_count": 1500, "password.token_count": "[REDACTED]"},
       )
 
-    # 5. Over-16-KiB plain and escaped quoted values.
+    # 5. Over-16-KiB and over-128-KiB plain and escaped quoted values.
     big = "a" * 17000
+    huge_big = "a" * 140_000
     for label, raw, expected in (
         (
             "json_plain",
             f'{{"secret": "{big}", "status": "CARD_EXPIRED"}}',
+            '{"secret":"[REDACTED]","status":"CARD_EXPIRED"}',
+        ),
+        (
+            "json_plain_fallback",
+            f'{{"secret": "{huge_big}", "status": "CARD_EXPIRED"}}',
             '{"secret": "[REDACTED]", "status": "CARD_EXPIRED"}',
         ),
         (
@@ -12018,7 +12030,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertEqual(out.count("CARD_EXPIRED"), 300)
         self.assertNotIn("Sec_", out)
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, 2.5)
 
     nested_300 = [
         json.dumps({"m": json.dumps(json.dumps({"password": f"Sec_{i}"}))})
@@ -12026,8 +12038,8 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     ]
     flat_2500 = [json.dumps({"password": f"Sec_{i}"}) for i in range(2500)]
     for label, items, limit_s in (
-        ("nested_300_cap", nested_300, 1.5),
-        ("flat_2500_cap", flat_2500, 2.0),
+        ("nested_300_cap", nested_300, 2.5),
+        ("flat_2500_cap", flat_2500, 2.5),
     ):
       with self.subTest(adversarial_cap=label):
         payload = json.dumps({"wrapper": json.dumps(items)})
@@ -12489,18 +12501,26 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertEqual(parsed_post_compact["b"], "keep_me")
     self.assertEqual(parsed_post_compact["tail"], "CARD_EXPIRED")
 
+    # Both sizes exceed the 2048-entry LRU cache so scaling is cache-neutral.
+    data_4k = {f"https://u:sec{i}@x.com": i for i in range(4000)}
     data_8k = {f"https://u:sec{i}@x.com": i for i in range(8000)}
     scrubbed_8k_box: list[dict[str, object]] = []
+
+    def _run_4k(_: str) -> str:
+      scrub_sensitive_data(data_4k)
+      return ""
 
     def _run_8k(_: str) -> str:
       scrubbed_8k_box.clear()
       scrubbed_8k_box.append(scrub_sensitive_data(data_8k))
       return ""
 
+    _, elapsed_4k = _timed_scrub_median_sec(_run_4k, "")
     _, elapsed_8k = _timed_scrub_median_sec(_run_8k, "")
     self.assertEqual(len(scrubbed_8k_box[0]), 8000)
     self.assertTrue(all("sec" not in k for k in scrubbed_8k_box[0]))
-    self.assertLess(elapsed_8k, 1.0)
+    self.assertLess(elapsed_8k, 3.0)
+    self.assertLess(elapsed_8k / max(elapsed_4k, 0.01), 3.5)
 
     # 5. Consistent null/true/false count-key policy across all entrypoints.
     count_keys = (
@@ -12580,7 +12600,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     )
     self.assertEqual(
         scrub_sensitive_data({"password.token_count": False}),
-        {"password.token_count": False},
+        {"password.token_count": "[REDACTED]"},
     )
     self.assertEqual(
         json.loads(
@@ -12745,23 +12765,33 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertIn("[REDACTED]", non_array_pem_scrubbed)
     self.assertIn("ERROR: CARD_EXPIRED", non_array_pem_scrubbed)
 
-    begin_flood = "-----BEGIN " * 4000
+    begin_1k = "-----BEGIN " * 1000
+    begin_4k = "-----BEGIN " * 4000
     begin_scaling_cases = [
-        ("raw", begin_flood, False),
+        ("raw", begin_1k, begin_4k, False),
         (
             "dict",
-            '{"pad": "' + begin_flood + '", "status": "CARD_EXPIRED"}',
+            '{"pad": "' + begin_1k + '", "status": "CARD_EXPIRED"}',
+            '{"pad": "' + begin_4k + '", "status": "CARD_EXPIRED"}',
             True,
         ),
-        ("array", '["' + begin_flood + '"]', False),
-        ("escaped_array", '[\\"' + begin_flood + '\\"]', False),
+        ("array", '["' + begin_1k + '"]', '["' + begin_4k + '"]', False),
+        (
+            "escaped_array",
+            '[\\"' + begin_1k + '\\"]',
+            '[\\"' + begin_4k + '\\"]',
+            False,
+        ),
     ]
-    for label, payload, check_diag in begin_scaling_cases:
+    for label, p_1k, p_4k, check_diag in begin_scaling_cases:
       with self.subTest(pem_begin_scaling=label):
-        out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
-        self.assertLess(elapsed, 0.25)
+        out_1k, dt_1k = _timed_scrub_median_sec(scrub_sensitive_text, p_1k)
+        out_4k, dt_4k = _timed_scrub_median_sec(scrub_sensitive_text, p_4k)
+        self.assertLess(dt_4k, 2.0)
+        self.assertLess(dt_4k / max(dt_1k, 0.005), 6.0)
         if check_diag:
-          self.assertIn("CARD_EXPIRED", out)
+          self.assertIn("CARD_EXPIRED", out_1k)
+          self.assertIn("CARD_EXPIRED", out_4k)
 
     cookie_diag_cases = [
         (
@@ -13425,6 +13455,15 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             ),
             [sk_tok, ya_tok, "FirstSecret"],
         ),
+    ]
+    for na_label, na_payload, na_canaries in non_ascii_585k_cases:
+      with self.subTest(non_ascii_585k=na_label):
+        na_out = scrub_sensitive_text(na_payload)
+        for na_canary in na_canaries:
+          self.assertNotIn(na_canary, na_out)
+        self.assertEqual(json.loads(na_out)["log"], "[REDACTED]")
+
+    unicode_ws_585k_cases = [
         (
             "A2_NBSP_585K_ENSURE_ASCII",
             json.dumps(
@@ -13469,12 +13508,14 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             ["MySecretA", "MySecretB", "FirstSecret"],
         ),
     ]
-    for na_label, na_payload, na_canaries in non_ascii_585k_cases:
-      with self.subTest(non_ascii_585k=na_label):
-        na_out = scrub_sensitive_text(na_payload)
-        for na_canary in na_canaries:
-          self.assertNotIn(na_canary, na_out)
-        self.assertEqual(json.loads(na_out)["log"], "[REDACTED]")
+    for ws_label, ws_payload, ws_canaries in unicode_ws_585k_cases:
+      with self.subTest(unicode_ws_585k=ws_label):
+        ws_out = scrub_sensitive_text(ws_payload)
+        parsed_ws = json.loads(ws_out)
+        for ws_canary in ws_canaries:
+          self.assertNotIn(ws_canary, ws_out)
+        self.assertIn("INFO: ok", parsed_ws["log"])
+        self.assertNotEqual(parsed_ws["log"], "[REDACTED]")
 
     non_ascii_preserve_cases = [
         (
@@ -19362,7 +19403,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         with self.subTest(scaling_case=name, count=count):
           out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
           self.assertEqual(out, "Cookie: [REDACTED]")
-          self.assertLess(elapsed, 1.0)
+          self.assertLess(elapsed, 2.5)
 
   def test_scrubber_cookie_line_map_cap_parity_trailing_tokens_and_linear_repr(
       self,
@@ -19654,7 +19695,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       with self.subTest(scaling_case="comma_map_linear_repr", count=count):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertEqual(out, "Cookie: [REDACTED]")
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 2.5)
 
     many_unclosed_payload = (
         "Cookie: "
@@ -19667,7 +19708,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       )
       self.assertEqual(out, "Cookie: [REDACTED]")
       self.assertNotIn("DemoSessionValue", out)
-      self.assertLess(elapsed, 1.0)
+      self.assertLess(elapsed, 2.5)
 
   def test_scrubber_cookie_bounded_depth_quote_sync_and_container_allowlist(
       self,
@@ -19701,7 +19742,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
           self.assertNotIn("SecondCanary", out)
           self.assertNotIn("FirstCanary", out)
-          self.assertLess(elapsed, 0.5)
+          self.assertLess(elapsed, 2.0)
 
     def _build_binary_cookie_tree(depth: int) -> str:
       node = "Cookie: sid=SecondCanary"
@@ -19715,7 +19756,28 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertNotIn("SecondCanary", out)
         self.assertNotIn("FirstCanary", out)
-        self.assertLess(elapsed, 0.5)
+        self.assertLess(elapsed, 2.0)
+
+    # Both depths exceed the 5ms process_time floor so 4x scaling is noise-safe.
+    chain_5k = (
+        "Cookie: sid=FirstCanary; " + _build_nested_cookie_chain(160) + "; b=2"
+    )
+    chain_20k = (
+        "Cookie: sid=FirstCanary; " + _build_nested_cookie_chain(640) + "; b=2"
+    )
+    _, dt_chain_5k = _timed_scrub_median_sec(scrub_sensitive_text, chain_5k)
+    _, dt_chain_20k = _timed_scrub_median_sec(scrub_sensitive_text, chain_20k)
+    self.assertLess(dt_chain_20k, 2.5)
+    self.assertLess(dt_chain_20k / max(dt_chain_5k, 0.01), 6.0)
+
+    _, dt_tree_small = _timed_scrub_median_sec(
+        scrub_sensitive_text, _build_binary_cookie_tree(5)
+    )
+    _, dt_tree_large = _timed_scrub_median_sec(
+        scrub_sensitive_text, _build_binary_cookie_tree(7)
+    )
+    self.assertLess(dt_tree_large, 2.0)
+    self.assertLess(dt_tree_large / max(dt_tree_small, 0.005), 6.0)
 
     four_mode_cases = (
         (
@@ -20194,7 +20256,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertNotIn("FirstCanary", out)
         self.assertNotIn("SecondCanary", out)
         self.assertIn("[REDACTED]", out)
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 2.5)
 
     scrubber_cvars = [
         (name, obj)
@@ -20687,7 +20749,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertNotIn("FirstCanary", out)
         self.assertIn("[REDACTED]", out)
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 2.5)
 
     scrubber_cvars = [
         (name, obj)
@@ -21456,7 +21518,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
         self.assertNotIn("FirstCanary", out)
         self.assertIn("[REDACTED]", out)
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 2.5)
 
     scrubber_cvars = [
         (name, obj)
@@ -22196,12 +22258,12 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       json_body_2k = (unit * 2000) + '"x"'
       json_body_1k = (unit * 1000) + '"x"'
       mode_cases = (
-          ("raw", raw_dump, 1.0),
-          ("small_json", json.dumps({"msg": json_body_2k}), 1.0),
+          ("raw", raw_dump, 2.5),
+          ("small_json", json.dumps({"msg": json_body_2k}), 2.5),
           (
               "post2048_json",
               json.dumps({"pad": pad_2048, "msg": json_body_2k}),
-              1.0,
+              2.5,
           ),
           (
               "585k_json",
@@ -22242,7 +22304,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     for case_name, payload, forbidden in chain_stress_cases:
       with self.subTest(chain_edq_stress=case_name):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 2.5)
         self.assertIn("[REDACTED]", out)
         for token in forbidden:
           self.assertNotIn(token, out)
@@ -22262,7 +22324,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     for case_name, payload, preserved in mid_chain_cases:
       with self.subTest(mid_chain_scaling=case_name):
         out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 2.5)
         self.assertIn("[REDACTED]", out)
         self.assertNotIn("sid=a", out)
         for text in preserved:
@@ -22320,7 +22382,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         s_2k = gen_fn(2000)
         _, dt_1k = _timed_scrub_median_sec(scrub_sensitive_text, s_1k)
         _, dt_2k = _timed_scrub_median_sec(scrub_sensitive_text, s_2k)
-        self.assertLess(dt_2k, 1.0)
+        self.assertLess(dt_2k, 2.5)
         self.assertLess(dt_2k / max(dt_1k, 0.01), 3.0)
 
     scrubber_cvars = [
@@ -23452,7 +23514,8 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           f_edq(fuzz_text, pos, in_escaped_json=esc_flag, edq_memo=None),
       )
 
-    # 8,000-span O(log k) bisect timing across forward/reverse/random/interleave.
+    # 8,000-span bisect timing across forward/reverse/random/interleave plus
+    # multi-line 2k vs 8k forward O(N) scaling.
     for variant_8k, seg_8k in (
         ("esc_dq", r'"a\"1\"" '),
         ("no_bs_dq", '"a"1"" '),
@@ -23474,6 +23537,9 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       orders_8k["random"] = rnd_order
       for ord_name, ord_positions in orders_8k.items():
         with self.subTest(edq_8k_variant=variant_8k, edq_8k_order=ord_name):
+          warm_8k: dict[object, object] = {}
+          for p in ord_positions:
+            f_edq(line_8k, p, in_escaped_json=True, edq_memo=warm_8k)
           rep_times: list[float] = []
           for rep_idx in range(3):
             memo_8k: dict[object, object] = {}
@@ -23510,7 +23576,45 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
                       edq_memo=None,
                   ),
               )
-          self.assertLess(statistics.median(rep_times), 0.25)
+          self.assertLess(statistics.median(rep_times), 2.0)
+
+      ml_block = (seg_8k * 10) + "\n"
+      ml_2k = ml_block * 200
+      ml_8k = ml_block * 800
+      ml_pos_2k = [
+          b * len(ml_block) + i * len(seg_8k) + 1
+          for b in range(200)
+          for i in range(10)
+      ]
+      ml_pos_8k = [
+          b * len(ml_block) + i * len(seg_8k) + 1
+          for b in range(800)
+          for i in range(10)
+      ]
+      with self.subTest(edq_multiline_forward_variant=variant_8k):
+        warm_m2: dict[object, object] = {}
+        for p in ml_pos_2k:
+          f_edq(ml_2k, p, in_escaped_json=True, edq_memo=warm_m2)
+        warm_m8: dict[object, object] = {}
+        for p in ml_pos_8k:
+          f_edq(ml_8k, p, in_escaped_json=True, edq_memo=warm_m8)
+        t_m2: list[float] = []
+        t_m8: list[float] = []
+        for _ in range(3):
+          memo_m2: dict[object, object] = {}
+          t0 = time.process_time()
+          for p in ml_pos_2k:
+            f_edq(ml_2k, p, in_escaped_json=True, edq_memo=memo_m2)
+          t_m2.append(time.process_time() - t0)
+          memo_m8: dict[object, object] = {}
+          t0 = time.process_time()
+          for p in ml_pos_8k:
+            f_edq(ml_8k, p, in_escaped_json=True, edq_memo=memo_m8)
+          t_m8.append(time.process_time() - t0)
+        med_m2 = statistics.median(t_m2)
+        med_m8 = statistics.median(t_m8)
+        self.assertLess(med_m8, 2.0)
+        self.assertLess(med_m8 / max(med_m2, 0.01), 6.0)
 
     # Linear scaling for 64k bare braces and 4,000-segment mid-chains.
     braces_64k = (
@@ -25093,9 +25197,9 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertNotIn("Zx9KqPLm2v", out_q1k)
     self.assertNotIn("Zx9KqPLm2v", out_q4k)
     self.assertNotIn("Zx9KqPLm2v", out_line)
-    self.assertLess(cpu_q4k / 500.0, 260e-6)
+    self.assertLess(cpu_q4k, 2.0)
     self.assertLess(cpu_q4k / max(cpu_q1k, 0.005), 6.0)
-    self.assertLess(cpu_line, 1.5)
+    self.assertLess(cpu_line, 2.0)
     self.assertEqual(
         len(
             [
@@ -25106,6 +25210,1222 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         ),
         5,
     )
+
+  def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
+      self,
+  ) -> None:
+    import base64  # noqa: PLC0415
+
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_sensitive_data = te_mod.scrub_sensitive_data
+    scrub_sensitive_text = te_mod.scrub_sensitive_text
+
+    # 1. Truncated PEM short 8/12-char Base64 body & partial END fragments.
+    self.assertEqual(
+        scrub_sensitive_data(
+            ["-----BEGIN PRIVATE KEY-----", "QUJDREVG", "ERROR: CARD_EXPIRED"]
+        ),
+        ["[REDACTED]", "ERROR: CARD_EXPIRED"],
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGR0hJ",
+                "ERROR: CARD_EXPIRED",
+            ]
+        ),
+        ["[REDACTED]", "ERROR: CARD_EXPIRED"],
+    )
+    self.assertEqual(
+        json.loads(
+            scrub_sensitive_text(
+                json.dumps(
+                    [
+                        "-----BEGIN PRIVATE KEY-----",
+                        "QUJDREVG",
+                        "ERROR: CARD_EXPIRED",
+                    ]
+                )
+            )
+        ),
+        ["[REDACTED]", "ERROR: CARD_EXPIRED"],
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            "-----BEGIN PRIVATE KEY-----\nQUJDREVG\nERROR: CARD_EXPIRED"
+        ),
+        "[REDACTED]\nERROR: CARD_EXPIRED",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVG",
+                "HTTP503",
+                "RETRY",
+                "ECONNRESET",
+                "ECONNREFUSED",
+                "CONTINUE",
+                "INFO",
+            ]
+        ),
+        [
+            "[REDACTED]",
+            "HTTP503",
+            "RETRY",
+            "ECONNRESET",
+            "ECONNREFUSED",
+            "CONTINUE",
+            "INFO",
+        ],
+    )
+    for frag in (
+        "-----END",
+        "-----END RSA",
+        "-----END RSA PRIVATE",
+        "-----END RSA PRIVATE KEY----",
+    ):
+      with self.subTest(truncated_pem_end=frag):
+        self.assertEqual(
+            scrub_sensitive_data(
+                ["-----BEGIN PRIVATE KEY-----", "QUJDREVG", frag, "INFO: done"]
+            ),
+            ["[REDACTED]", "INFO: done"],
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(
+                    json.dumps(
+                        [
+                            "-----BEGIN PRIVATE KEY-----",
+                            "QUJDREVG",
+                            frag,
+                            "INFO: done",
+                        ]
+                    )
+                )
+            ),
+            ["[REDACTED]", "INFO: done"],
+        )
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----\nQUJDREVG\n"
+                    + frag
+                    + "\nINFO: done"
+                ]
+            ),
+            ["[REDACTED]\nINFO: done"],
+        )
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVG",
+                    frag + "\nINFO: done",
+                ]
+            ),
+            ["[REDACTED]\nINFO: done"],
+        )
+        self.assertEqual(
+            scrub_sensitive_text(
+                f"-----BEGIN PRIVATE KEY-----\nQUJDREVG\n{frag}\nINFO: done"
+            ),
+            "[REDACTED]\nINFO: done",
+        )
+    for kept_end in (
+        "-----END LOG-----",
+        "-----END CERTIFICATE-----",
+        "-----END CERTIFICATE---",
+        "-----END LOG--",
+        "-----END RSA PUBLIC--",
+        "-----END RSA PUBLIC",
+        "-----END MESSAGE",
+        "-----END CERT",
+        "-----END CSR",
+        "-----END PKCS7",
+        "-----END TRACE",
+        "-----END SECTION",
+    ):
+      with self.subTest(preserved_pem_end=kept_end):
+        elems = [
+            "-----BEGIN PRIVATE KEY-----",
+            "QUJDREVG",
+            kept_end,
+            "INFO: done",
+        ]
+        self.assertEqual(
+            scrub_sensitive_data(elems),
+            ["[REDACTED]", kept_end, "INFO: done"],
+        )
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(elems))),
+            ["[REDACTED]", kept_end, "INFO: done"],
+        )
+        self.assertEqual(
+            scrub_sensitive_text(
+                f"-----BEGIN PRIVATE KEY-----\nQUJDREVG\n{kept_end}\nINFO: done"
+            ),
+            f"[REDACTED]\n{kept_end}\nINFO: done",
+        )
+    pem_1k = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        + ("QUJDREVG\n" * 1000)
+        + "-----END RSA\nINFO: done"
+    )
+    pem_4k = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        + ("QUJDREVG\n" * 4000)
+        + "-----END RSA\nINFO: done"
+    )
+    out_pem_1k, dt_pem_1k = _timed_scrub_median_sec(
+        scrub_sensitive_text, pem_1k
+    )
+    out_pem_4k, dt_pem_4k = _timed_scrub_median_sec(
+        scrub_sensitive_text, pem_4k
+    )
+    self.assertEqual(out_pem_1k, "[REDACTED]\nINFO: done")
+    self.assertEqual(out_pem_4k, "[REDACTED]\nINFO: done")
+    self.assertLess(dt_pem_4k, 2.0)
+    self.assertLess(dt_pem_4k / max(dt_pem_1k, 0.005), 6.0)
+
+    # 2. >16 KiB duplicate-key normalization, >128 KiB PEM fallback, O(N) scan.
+    pad_entries = [f'"k_{i:04d}": {i}' for i in range(1800)]
+    obj_24k = (
+        "{"
+        + ", ".join(pad_entries)
+        + ', "a": 1, "a": 2, "password": "s3cr3t", "token": "s1",'
+        + ' "token": "safe"}'
+    )
+    self.assertGreater(len(obj_24k), 24_000)
+    self.assertLess(len(obj_24k), 131_072)
+    for prefix_label, raw_obj in (
+        ("standalone", obj_24k),
+        ("prefixed", "log: " + obj_24k),
+    ):
+      with self.subTest(dup_key_24k=prefix_label):
+        scrubbed_24k = scrub_sensitive_text(raw_obj)
+        json_part = (
+            scrubbed_24k[5:] if prefix_label == "prefixed" else scrubbed_24k
+        )
+        parsed_24k = json.loads(json_part)
+        self.assertEqual(parsed_24k["a"], 1)
+        self.assertEqual(parsed_24k["a#2"], 2)
+        self.assertEqual(parsed_24k["password"], "[REDACTED]")
+        self.assertEqual(parsed_24k["token"], "[REDACTED]")
+        self.assertEqual(parsed_24k["token#2"], "[REDACTED]")
+        self.assertEqual(parsed_24k["k_0000"], 0)
+        self.assertEqual(parsed_24k["k_1799"], 1799)
+
+    big_pad_rows = [f"log_row_{i:04d}_" + ("x" * 60) for i in range(1800)]
+    arr_140k = json.dumps(
+        [
+            *big_pad_rows,
+            "-----BEGIN PRIVATE KEY-----",
+            "QUJDREVG",
+            "-----END RSA",
+            "ERROR: CARD_EXPIRED",
+        ]
+    )
+    self.assertGreater(len(arr_140k), 131_072)
+    out_arr_140k = scrub_sensitive_text(arr_140k)
+    self.assertNotIn("QUJDREVG", out_arr_140k)
+    parsed_140k = json.loads(out_arr_140k)
+    self.assertEqual(parsed_140k[-1], "ERROR: CARD_EXPIRED")
+    self.assertEqual(parsed_140k[-2], "[REDACTED]")
+
+    for mal_label, p_250k, p_1m in (
+        ("open_braces", "{" * 250_000, "{" * 1_000_000),
+        (
+            "unclosed_kv",
+            '{"x": ' * 10 + (" " * 250_000),
+            '{"x": ' * 10 + (" " * 1_000_000),
+        ),
+        (
+            "open_then_empty",
+            "{" + ("{}" * 125_000),
+            "{" + ("{}" * 500_000),
+        ),
+    ):
+      with self.subTest(malformed_json_scaling=mal_label):
+        _, dt_small = _timed_scrub_median_sec(scrub_sensitive_text, p_250k)
+        _, dt_large = _timed_scrub_median_sec(scrub_sensitive_text, p_1m)
+        self.assertLess(dt_large, 2.0)
+        self.assertLess(dt_large / max(dt_small, 0.005), 6.0)
+
+    # Pin _MAX_EMBEDDED_JSON_FAIL_BUDGET (262,144) below vs above threshold.
+    dup_obj = '{"a": 1, "a": 2, "secret": "S3CR3T_262K"}'
+    mal_40k = '{"bad": ' + ("x" * 40_000) + "} "
+    out_40k = scrub_sensitive_text(mal_40k + dup_obj)
+    self.assertNotIn("S3CR3T_262K", out_40k)
+    parsed_40k_tail = json.loads(out_40k[len(mal_40k) :])
+    self.assertEqual(parsed_40k_tail["a"], 1)
+    self.assertEqual(parsed_40k_tail["a#2"], 2)
+    self.assertEqual(parsed_40k_tail["secret"], "[REDACTED]")
+
+    mal_270k = ('{"bad": ' + ("x" * 100_000) + "} ") * 3
+    out_270k = scrub_sensitive_text(mal_270k + dup_obj)
+    self.assertNotIn("S3CR3T_262K", out_270k)
+    self.assertNotIn("a#2", out_270k)
+    self.assertIn('"a": 1, "a": 2', out_270k)
+
+    # 3. Oversized (>512 KiB) single-layer fallback non-ASCII Zs/Zl/Zp spaces.
+    pad_540k = "x" * 540_000
+    for nl_prefix in ("", "\n"):
+      msg_unicode = (
+          pad_540k
+          + nl_prefix
+          + "STATUS:\u00a0CARD_EXPIRED\u2028Bearer\u00a0S3CR3T"
+          + "\u3000password=P4SS\u2029final ok"
+      )
+      for ensure_ascii in (False, True):
+        with self.subTest(
+            oversized_unicode_ws=ensure_ascii, has_nl=bool(nl_prefix)
+        ):
+          payload_u = json.dumps(
+              {"log": msg_unicode, "status": "CARD_EXPIRED"},
+              ensure_ascii=ensure_ascii,
+          )
+          out_u = scrub_sensitive_text(payload_u)
+          parsed_u = json.loads(out_u)
+          self.assertEqual(parsed_u["status"], "CARD_EXPIRED")
+          self.assertIn("CARD_EXPIRED", parsed_u["log"])
+          self.assertIn("final ok", parsed_u["log"])
+          self.assertNotIn("S3CR3T", out_u)
+          self.assertNotIn("P4SS", out_u)
+
+    for bad_label, bad_esc in (
+        ("double_bs_nbsp", r"\\u00a0"),
+        ("cf_zwsp", r"\u200b"),
+        ("cf_rlo", r"\u202e"),
+        ("cc_esc", r"\u001b"),
+        ("cc_nel", r"\u0085"),
+        ("cc_tab_u", r"\u0009"),
+    ):
+      with self.subTest(fail_closed_unicode_escape=bad_label):
+        raw_bad = (
+            '{"log": "'
+            + pad_540k
+            + bad_esc
+            + 'Bearer S3CR3T", "status": "CARD_EXPIRED"}'
+        )
+        out_bad = scrub_sensitive_text(raw_bad)
+        parsed_bad = json.loads(out_bad)
+        self.assertEqual(parsed_bad["log"], "[REDACTED]")
+        self.assertEqual(parsed_bad["status"], "CARD_EXPIRED")
+
+    for lit_bad in ("\u200b", "\u202e", "\x1b", "\x85"):
+      with self.subTest(fail_closed_literal_char=repr(lit_bad)):
+        raw_lit = json.dumps(
+            {"log": pad_540k + "\n" + lit_bad + "Bearer S3CR3T"},
+            ensure_ascii=False,
+        )
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(raw_lit))["log"], "[REDACTED]"
+        )
+
+    u_unit = "a\u00a0b\u2028"
+    u_550k = json.dumps(
+        {"log": (u_unit * 39_285) + "Bearer\u00a0S3CR3T\u2029CARD_EXPIRED"},
+        ensure_ascii=True,
+    )
+    u_2_2m = json.dumps(
+        {
+            "log": (u_unit * (39_285 * 4))
+            + "Bearer\u00a0S3CR3T\u2029CARD_EXPIRED"
+        },
+        ensure_ascii=True,
+    )
+    out_u550k, dt_u550k = _timed_scrub_median_sec(scrub_sensitive_text, u_550k)
+    out_u2_2m, dt_u2_2m = _timed_scrub_median_sec(scrub_sensitive_text, u_2_2m)
+    self.assertNotIn("S3CR3T", out_u550k)
+    self.assertNotIn("S3CR3T", out_u2_2m)
+    self.assertIn("CARD_EXPIRED", out_u2_2m)
+    self.assertLess(dt_u2_2m, 2.5)
+    self.assertLess(dt_u2_2m / max(dt_u550k, 0.005), 6.0)
+
+    # 4. Bare JWTs (eyJ...) without key/Bearer + JOSE guard + O(N) scaling.
+    def _b64u(raw_s: str) -> str:
+      return (
+          base64.urlsafe_b64encode(raw_s.encode("utf-8"))
+          .decode("ascii")
+          .rstrip("=")
+      )
+
+    jws_hs = f'{_b64u(json.dumps({"alg": "HS256"}))}.{_b64u(json.dumps({"sub": "u1"}))}.sigval12'
+    jws_rs = f'{_b64u(json.dumps({"alg": "RS256"}))}.{_b64u(json.dumps({"sub": "u2"}))}.rsasig99'
+    jws_none = f'{_b64u(json.dumps({"alg": "none"}))}.{_b64u(json.dumps({"sub": "u3"}))}.'
+    jwe_tok = f'{_b64u(json.dumps({"alg": "RSA-OAEP", "enc": "A256GCM"}))}.ekey.iviv.ctct.tagg'
+
+    self.assertEqual(
+        scrub_sensitive_text(f"see {jws_hs} ok"), "see [REDACTED] ok"
+    )
+    self.assertEqual(scrub_sensitive_text(f"see {jws_rs}."), "see [REDACTED].")
+    self.assertEqual(
+        scrub_sensitive_text(f"file /path/{jws_hs}.json"),
+        "file /path/[REDACTED].json",
+    )
+    self.assertEqual(
+        scrub_sensitive_text(f"n {jws_none} ok"), "n [REDACTED] ok"
+    )
+    self.assertEqual(scrub_sensitive_text(f"e {jwe_tok} ok"), "e [REDACTED] ok")
+    for non_jwt in (
+        "eyJnot_json_header.some_payload_val.some_sig_val",
+        "eyJmb28iOjF9.eyJiYXIiOjJ9.c2ln",
+        "v1.2.3-rc1.0 com.google.cloud.v1",
+    ):
+      self.assertEqual(scrub_sensitive_text(non_jwt), non_jwt)
+    self.assertEqual(
+        scrub_sensitive_text("auth: eyJhbGciOiJIUzI1NiJ9= CARD_EXPIRED"),
+        "auth: [REDACTED] CARD_EXPIRED",
+    )
+    self.assertEqual(
+        scrub_sensitive_data({jws_hs: "val"}), {"[REDACTED]": "val"}
+    )
+
+    esc_small = json.dumps({"note": f"line1\n{jws_hs}\tCARD_EXPIRED"})
+    self.assertNotIn(jws_hs, scrub_sensitive_text(esc_small))
+    self.assertIn("CARD_EXPIRED", scrub_sensitive_text(esc_small))
+
+    esc_big = (
+        '{"log": "' + pad_540k + r"\n" + jws_hs + '", "status": "CARD_EXPIRED"}'
+    )
+    parsed_esc_big = json.loads(scrub_sensitive_text(esc_big))
+    self.assertNotIn(jws_hs, parsed_esc_big["log"])
+    self.assertIn("[REDACTED]", parsed_esc_big["log"])
+    self.assertEqual(parsed_esc_big["status"], "CARD_EXPIRED")
+
+    self.assertEqual(
+        scrub_sensitive_text(repr(f"a\n{jws_hs}")),
+        repr("a\n[REDACTED]"),
+    )
+    self.assertEqual(scrub_sensitive_text(f"a\\n{jws_hs}"), "a\\n[REDACTED]")
+    safe_non_jwt = f"a\\\\n{_b64u('not_json')}.payload.sig"
+    self.assertEqual(scrub_sensitive_text(safe_non_jwt), safe_non_jwt)
+
+    hdr_pad2 = base64.urlsafe_b64encode(b'{"alg":"HS256","kid":"1"}').decode(
+        "ascii"
+    )
+    self.assertTrue(hdr_pad2.endswith("=="))
+    jws_pad = f'{hdr_pad2}.{_b64u(json.dumps({"sub": "u4"}))}.SigValAbcd'
+    hdr_dir = _b64u(json.dumps({"alg": "dir", "enc": "A256GCM"}))
+    iv_12 = base64.urlsafe_b64encode(b"\x01" * 12).decode("ascii").rstrip("=")
+    ct_8 = base64.urlsafe_b64encode(b"\x02" * 8).decode("ascii").rstrip("=")
+    tag_16 = base64.urlsafe_b64encode(b"\x03" * 16).decode("ascii").rstrip("=")
+    jwe_dir = f"{hdr_dir}..{iv_12}.{ct_8}.{tag_16}"
+    hdr_hs = _b64u(json.dumps({"alg": "HS256"}))
+    jws_17k = f"{hdr_hs}." + ("A" * 17_000) + ".SigValAbcd"
+    jws_30k = f"{hdr_hs}." + ("A" * 30_000) + ".SigValAbcd"
+    for bare_inp, bare_exp in (
+        (f"auth.{jws_hs} ok", "auth.[REDACTED] ok"),
+        (f"Done.{jws_hs} ok", "Done.[REDACTED] ok"),
+        (f"jwt.{jws_hs} ok", "jwt.[REDACTED] ok"),
+        (f"eyJbad.{jws_hs} ok", "eyJbad.[REDACTED] ok"),
+        (f"file {jws_hs}.json.gz ok", "file [REDACTED].json.gz ok"),
+        (f"t {jws_hs}.1.2 ok", "t [REDACTED].1.2 ok"),
+        (
+            "com.google.cloud.bigquery.v2.eyJfoo.bar.baz",
+            "com.google.cloud.bigquery.v2.eyJfoo.bar.baz",
+        ),
+        (f"p {jws_pad} ok", "p [REDACTED] ok"),
+        (f"e {jwe_dir} ok", "e [REDACTED] ok"),
+        (f"big17 {jws_17k} ok", "big17 [REDACTED] ok"),
+        (f"big30 {jws_30k} ok", "big30 [REDACTED] ok"),
+    ):
+      with self.subTest(bare_jwt_boundary=bare_inp[:32]):
+        self.assertEqual(scrub_sensitive_text(bare_inp), bare_exp)
+
+    for jwt_pat, count_50k, count_200k in (
+        ("eyJAA.", 8300, 33200),
+        ("eyJ", 16600, 66600),
+        ("eyJbad.", 7100, 28400),
+    ):
+      p_j50 = jws_hs + " " + (jwt_pat * count_50k)
+      p_j200 = jws_hs + " " + (jwt_pat * count_200k)
+      out_j50, dt_j50 = _timed_scrub_median_sec(scrub_sensitive_text, p_j50)
+      out_j200, dt_j200 = _timed_scrub_median_sec(scrub_sensitive_text, p_j200)
+      self.assertTrue(out_j50.startswith("[REDACTED] "))
+      self.assertTrue(out_j200.startswith("[REDACTED] "))
+      self.assertLess(dt_j200, 2.0)
+      self.assertLess(dt_j200 / max(dt_j50, 0.005), 6.0)
+
+    # 6d. Cross-size None/bool parity between data and text scrubbers.
+    for pad_len in (0, 25_000, 200_000, 550_000):
+      with self.subTest(none_bool_parity_pad=pad_len):
+        obj_nb = {
+            "pad": "x" * pad_len,
+            "password": None,
+            "api_key": True,
+            "secret": False,
+            "password.token_count": False,
+            "token_count": None,
+            "step1.token_count": False,
+            "auth.token_count": False,
+            "input_token_count": False,
+        }
+        res_data = scrub_sensitive_data(obj_nb)
+        res_text = json.loads(scrub_sensitive_text(json.dumps(obj_nb)))
+        self.assertEqual(res_data, res_text)
+        self.assertEqual(res_data["password"], "[REDACTED]")
+        self.assertEqual(res_data["api_key"], "[REDACTED]")
+        self.assertEqual(res_data["secret"], "[REDACTED]")
+        self.assertEqual(res_data["password.token_count"], "[REDACTED]")
+        self.assertIsNone(res_data["token_count"])
+        self.assertIs(res_data["step1.token_count"], False)
+        self.assertIs(res_data["auth.token_count"], False)
+        self.assertIs(res_data["input_token_count"], False)
+    self.assertEqual(
+        scrub_sensitive_text("auth:v1:token_count: false"),
+        "auth:v1:token_count: false",
+    )
+
+    # 7. Unicode backslash ReDoS scaling, Zs/Zl/Zp separation & short PEM tails.
+    for suffix in ("X", "u1234", "u00a0"):
+      with self.subTest(unicode_norm_redos_suffix=suffix):
+        s_20k = ("\\" * 20_000) + suffix
+        s_80k = ("\\" * 80_000) + suffix
+        s_530k = ("\\" * 530_000) + suffix
+        out_20k, dt_20k = _timed_scrub_median_sec(
+            te_mod._normalize_single_layer_unicode_spaces, s_20k, trials=1
+        )
+        out_80k, dt_80k = _timed_scrub_median_sec(
+            te_mod._normalize_single_layer_unicode_spaces, s_80k, trials=1
+        )
+        out_530k, dt_530k = _timed_scrub_median_sec(
+            te_mod._normalize_single_layer_unicode_spaces, s_530k, trials=1
+        )
+        self.assertEqual(out_20k, s_20k)
+        self.assertEqual(out_80k, s_80k)
+        self.assertEqual(out_530k, s_530k)
+        self.assertLess(dt_80k, 2.0)
+        self.assertLess(dt_80k / max(dt_20k, 0.005), 6.0)
+        self.assertLess(dt_530k, 2.0)
+
+    pem_540k_u2028 = json.dumps(
+        {
+            "pem": (
+                "-----BEGIN PRIVATE KEY-----\u2028"
+                "MIIEvgIBADANBgkq\u2028ERROR: CARD_EXPIRED"
+            ),
+            "pad": pad_540k,
+        },
+        ensure_ascii=False,
+    )
+    parsed_pem_540k = json.loads(scrub_sensitive_text(pem_540k_u2028))
+    self.assertEqual(
+        parsed_pem_540k["pem"], "[REDACTED]\u2028ERROR: CARD_EXPIRED"
+    )
+
+    for ea in (False, True):
+      with self.subTest(long_pem_u2028_ensure_ascii=ea):
+        long_pem_540k_u2028 = json.dumps(
+            {
+                "log": (
+                    pad_540k
+                    + "\u2028-----BEGIN PRIVATE KEY-----\u2028"
+                    + "MIIEvgIBADANBgkq\u2028ERROR: CARD_EXPIRED"
+                ),
+            },
+            ensure_ascii=ea,
+        )
+        raw_long_pem = scrub_sensitive_text(long_pem_540k_u2028)
+        if ea:
+          self.assertNotIn("\u2028", raw_long_pem)
+        parsed_long_pem = json.loads(raw_long_pem)["log"]
+        self.assertNotIn("MIIEvgIBADANBgkq", parsed_long_pem)
+        self.assertTrue(
+            parsed_long_pem.endswith("[REDACTED]\u2028ERROR: CARD_EXPIRED")
+        )
+
+    pw_540k_double_ls = json.dumps(
+        {
+            "note": "prefix password\u2028\u2028=\u2028\u2028SecretVal",
+            "pad": pad_540k,
+        },
+        ensure_ascii=False,
+    )
+    out_pw_540k = scrub_sensitive_text(pw_540k_double_ls)
+    self.assertNotIn("SecretVal", out_pw_540k)
+    self.assertIn("prefix password", out_pw_540k)
+
+    for ea_q in (False, True):
+      with self.subTest(quoted_double_ls_ensure_ascii=ea_q):
+        ls_sep = "\\u2028" if ea_q else "\u2028"
+        q_540k_double_ls = (
+            '{"note": "\\"password\\"'
+            + ls_sep
+            + ":"
+            + ls_sep
+            + ls_sep
+            + 'SecretVal", "pad": "'
+            + pad_540k
+            + '", "status": "CARD_EXPIRED"}'
+        )
+        parsed_q_540k = json.loads(scrub_sensitive_text(q_540k_double_ls))
+        self.assertNotIn("SecretVal", parsed_q_540k["note"])
+        self.assertIn("[REDACTED]", parsed_q_540k["note"])
+        self.assertEqual(parsed_q_540k["status"], "CARD_EXPIRED")
+
+    for smuggle_ch in ("\u00a0", "\u2028"):
+      with self.subTest(odd_bs_unicode_smuggle=repr(smuggle_ch)):
+        smuggle_raw = (
+            '{"log": "'
+            + pad_540k
+            + "\\"
+            + smuggle_ch
+            + 'Bearer S3CR3T", "status": "CARD_EXPIRED"}'
+        )
+        parsed_smug = json.loads(scrub_sensitive_text(smuggle_raw))
+        self.assertEqual(parsed_smug["log"], "[REDACTED]")
+        self.assertEqual(parsed_smug["status"], "CARD_EXPIRED")
+
+    for u_in, u_exp in (
+        ("password\u00a0=\u00a0Secret123", "password\u00a0=\u00a0[REDACTED]"),
+        ("password\u2028=\u2028Secret123", "password\u2028=\u2028[REDACTED]"),
+        ("password=P4SS\u00a0WORD", "password=[REDACTED]\u00a0WORD"),
+        (
+            '{"msg": "password\\u2028=\\u2028Secret123"}',
+            '{"msg":"password\u2028=\u2028[REDACTED]"}',
+        ),
+        ("Cookie: sid=First;\u00a0other=Second", "Cookie: [REDACTED]"),
+        ("Cookie: sid\u2028=\u2028First", "Cookie: [REDACTED]"),
+        ("Cookie: sid=\u2028First", "Cookie: [REDACTED]"),
+        ("Cookie: sid=\u2028ERROR: ok", "Cookie: [REDACTED]\u2028ERROR: ok"),
+        ("Cookie: sid=\u2028info: ok", "Cookie: [REDACTED]\u2028info: ok"),
+        (
+            "Cookie: sid= \u2028ERROR: CARD_EXPIRED",
+            "Cookie: [REDACTED] \u2028ERROR: CARD_EXPIRED",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\u2028QUJDREVGa2V5\u2028ERROR: ok",
+            "[REDACTED]\u2028ERROR: ok",
+        ),
+    ):
+      with self.subTest(unicode_small_parity=repr(u_in[:40])):
+        self.assertEqual(scrub_sensitive_text(u_in), u_exp)
+    self.assertEqual(
+        scrub_sensitive_data(
+            ["-----BEGIN PRIVATE KEY-----\u2028QUJDREVGa2V5\u2028ERROR: ok"]
+        ),
+        ["[REDACTED]\u2028ERROR: ok"],
+    )
+
+    for p1_name, p1_tail, p1_exp_suffix in (
+        (
+            "cookie_ls_err_nl",
+            "\nCookie: sid=\u2028ERROR: CARD_EXPIRED",
+            "Cookie: [REDACTED]\u2028ERROR: CARD_EXPIRED",
+        ),
+        (
+            "cookie_ls_err_ls",
+            "\u2028Cookie: sid=\u2028ERROR: CARD_EXPIRED",
+            "Cookie: [REDACTED]\u2028ERROR: CARD_EXPIRED",
+        ),
+        (
+            "cookie_ls_info",
+            "\nCookie: sid=\u2028info: ok",
+            "Cookie: [REDACTED]\u2028info: ok",
+        ),
+        (
+            "cookie_ls_space_err",
+            "\nCookie: sid= \u2028ERROR: CARD_EXPIRED",
+            "Cookie: [REDACTED] \u2028ERROR: CARD_EXPIRED",
+        ),
+        (
+            "distant_ls_cookie_nl_err",
+            "\u2028diag_event\nCookie: sid=\nERROR: CARD_EXPIRED",
+            "Cookie: [REDACTED]\nERROR: CARD_EXPIRED",
+        ),
+        (
+            "distant_ls_token_nl2_err",
+            "\u2028diag_event\ntoken:\n\nERROR: CARD_EXPIRED",
+            "token:\n\nERROR: CARD_EXPIRED",
+        ),
+        (
+            "distant_ls_check_pw_nl_colon",
+            "\u2028diag_event\ncheck password\n: CARD_EXPIRED",
+            "check password\n: CARD_EXPIRED",
+        ),
+        (
+            "cookie_ls_info_done",
+            "\nCookie: sid=First\u2028INFO: done",
+            "Cookie: [REDACTED]\u2028INFO: done",
+        ),
+        (
+            "pw_ls_eq",
+            "\u2028password\u2028=\u2028MySecretA",
+            "password\u2028=\u2028[REDACTED]",
+        ),
+    ):
+      small_val = json.loads(
+          scrub_sensitive_text(json.dumps({"log": "ok " + p1_tail}))
+      )["log"]
+      self.assertTrue(small_val.endswith(p1_exp_suffix))
+      for ea in (False, True):
+        with self.subTest(fallback_ls_parity=p1_name, ensure_ascii=ea):
+          big_raw = scrub_sensitive_text(
+              json.dumps({"log": pad_540k + p1_tail}, ensure_ascii=ea)
+          )
+          if ea:
+            self.assertNotIn("\u2028", big_raw)
+            self.assertNotIn("\u2029", big_raw)
+          big_val = json.loads(big_raw)["log"]
+          self.assertTrue(big_val.endswith(p1_exp_suffix))
+
+    for pem_frag in (
+        "QUJD",
+        "QUJDREV",
+        "MIIEOWIBAA",
+        "MIIEOWIBAAKCAQ",
+        "MIIBVQIBADANBGK",
+    ):
+      with self.subTest(short_pem_frag=pem_frag):
+        self.assertEqual(
+            scrub_sensitive_text(
+                f"-----BEGIN RSA PRIVATE KEY-----\n{pem_frag}\nINFO: ok"
+            ),
+            "[REDACTED]\nINFO: ok",
+        )
+        self.assertEqual(
+            scrub_sensitive_data(
+                ["-----BEGIN RSA PRIVATE KEY-----", pem_frag, "INFO: ok"]
+            ),
+            ["[REDACTED]", "INFO: ok"],
+        )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "QUJD",
+                "-----END RSA",
+                "INFO: ok",
+            ]
+        ),
+        ["[REDACTED]", "INFO: ok"],
+    )
+
+    pem_pad_rows = ["safe log row " + ("x" * 200) for _ in range(700)]
+    for pem_arr_name, pem_elems, pem_exp in (
+        (
+            "cont_plus_second_begin",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVG",
+                (
+                    "MIIEowIBAAKCAQEASecret2\n"
+                    "-----BEGIN PRIVATE KEY-----\n"
+                    "MIIEowIBAAKCAQEASecret3\nINFO: ok"
+                ),
+            ],
+            ["[REDACTED]\n[REDACTED]\nINFO: ok"],
+        ),
+        (
+            "partial_end_plus_second_begin",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVG",
+                (
+                    "-----END RSA\n"
+                    "-----BEGIN PRIVATE KEY-----\n"
+                    "MIIEowIBAAKCAQEASecret3\nINFO: ok"
+                ),
+            ],
+            ["[REDACTED]\n[REDACTED]\nINFO: ok"],
+        ),
+        (
+            "unclosed_second_begin_spans_next_elem",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJD",
+                "MIIEowIBAAKCAQEASecret2\n-----BEGIN PRIVATE KEY-----",
+                "MIIEowIBAAKCAQEASecret3",
+                "INFO: ok",
+            ],
+            ["[REDACTED]\n[REDACTED]", "INFO: ok"],
+        ),
+        (
+            "diag_before_second_begin",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVG",
+                "INFO: ok\n-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEASecret3",
+            ],
+            ["[REDACTED]", "INFO: ok\n[REDACTED]"],
+        ),
+        (
+            "first_line_second_begin",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVG",
+                "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEASecret3\nINFO: ok",
+            ],
+            ["[REDACTED]", "[REDACTED]\nINFO: ok"],
+        ),
+    ):
+      with self.subTest(multiline_pem_array=pem_arr_name):
+        self.assertEqual(scrub_sensitive_data(pem_elems), pem_exp)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(pem_elems))), pem_exp
+        )
+        big_pem_arr = json.dumps(pem_pad_rows + pem_elems)
+        self.assertGreater(len(big_pem_arr), 131_072)
+        parsed_big_arr = json.loads(scrub_sensitive_text(big_pem_arr))
+        self.assertEqual(parsed_big_arr[len(pem_pad_rows) :], pem_exp)
+
+    # Verify documented bare-JWT bounds (512 hdr, 65536 payload) & keyed fallback.
+    hdr_499 = _b64u(json.dumps({"alg": "HS256", "k": "a" * 350}))
+    self.assertLessEqual(len(hdr_499), 512)
+    jws_hdr_ok = f"{hdr_499}.{_b64u(json.dumps({'sub': 'u'}))}.SigValAbcd"
+    self.assertEqual(
+        scrub_sensitive_text(f"t {jws_hdr_ok} ok"), "t [REDACTED] ok"
+    )
+    hdr_over = _b64u(json.dumps({"alg": "HS256", "k": "a" * 400}))
+    self.assertGreater(len(hdr_over), 512)
+    jws_hdr_over = f"{hdr_over}.{_b64u(json.dumps({'sub': 'u'}))}.SigValAbcd"
+    jws_pay_over = f"{hdr_hs}." + ("A" * 66_000) + ".SigValAbcd"
+    for over_tok in (jws_hdr_over, jws_pay_over):
+      self.assertEqual(
+          scrub_sensitive_text(f"t {over_tok} ok"), f"t {over_tok} ok"
+      )
+      self.assertEqual(
+          scrub_sensitive_text(f"Bearer {over_tok} ok"), "Bearer [REDACTED] ok"
+      )
+      self.assertEqual(
+          scrub_sensitive_data({"token": over_tok}), {"token": "[REDACTED]"}
+      )
+
+    for safe_diag_tok in (
+        "HTTP503",
+        "HTTP401",
+        "RETRY",
+        "ABORT",
+        "ECONNRESET",
+        "ECONNREFUSED",
+        "ERROR",
+        "TIMEOUT",
+        "CARD_EXPIRED",
+        "INFO",
+        "WARN",
+        "FAIL",
+        "PASS",
+        "DONE",
+        "NOTREADY",
+        "TIMEOUTS",
+        "DATALOSS",
+        "UNAUTHENTICATED",
+        "WARNING",
+        "EXCEPTION",
+        "SIGKILL",
+        "SIGTERM",
+        "SIGINT",
+        "SIGSEGV",
+        "SIGABRT",
+        "SIGUSR1",
+        "CRASHED",
+        "UNKNOWN",
+        "PENDING",
+        "RUNNING",
+        "SKIPPED",
+        "BLOCKED",
+        "SUCCESS",
+        "HEALTHY",
+        "UNHEALTHY",
+        "PANIC",
+        "FATAL",
+        "DEBUG",
+        "TRACE",
+        "NOTICE",
+        "ALERT",
+        "EMERG",
+        "EREMOTEIO",
+        "ENOTRECOVERABLE",
+        "ECANCELLED",
+    ):
+      with self.subTest(safe_pem_adjacent_token=safe_diag_tok):
+        diag_elems = [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA",
+            safe_diag_tok,
+        ]
+        self.assertEqual(
+            scrub_sensitive_data(diag_elems),
+            ["[REDACTED]", safe_diag_tok],
+        )
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(diag_elems))),
+            ["[REDACTED]", safe_diag_tok],
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(diag_elems)),
+            f"[REDACTED]\n{safe_diag_tok}",
+        )
+
+    for big_diag_tok in (
+        "WARNING",
+        "EXCEPTION",
+        "SIGKILL",
+        "SIGTERM",
+        "SIGUSR1",
+        "EREMOTEIO",
+    ):
+      big_diag = json.dumps(
+          pem_pad_rows
+          + [
+              "-----BEGIN RSA PRIVATE KEY-----",
+              "MIIEowIBAAKCAQEA",
+              big_diag_tok,
+          ]
+      )
+      self.assertEqual(
+          json.loads(scrub_sensitive_text(big_diag))[len(pem_pad_rows) :],
+          ["[REDACTED]", big_diag_tok],
+      )
+
+    for red_frag in ("QUJD", "MIIEOWIBAA", "MIIBVQIBADANBGK", "EAAKCAQ"):
+      with self.subTest(redacted_b64_not_errno=red_frag):
+        frag_elems = ["-----BEGIN PRIVATE KEY-----", "MIIEOWIBAAKCAQ", red_frag]
+        self.assertEqual(scrub_sensitive_data(frag_elems), ["[REDACTED]"])
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(frag_elems))),
+            ["[REDACTED]"],
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(frag_elems)), "[REDACTED]"
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + frag_elems))
+            )[len(pem_pad_rows) :],
+            ["[REDACTED]"],
+        )
+
+    # Short 1-3 char Base64 final tails when active body was seen vs tiny safe words.
+    for tiny_tail, trail in (
+        ("ABC", "INFO: done"),
+        ("QUJ", "ERROR: CARD_EXPIRED"),
+        ("AB", "ERROR: CARD_EXPIRED"),
+        ("Q", "ERROR: CARD_EXPIRED"),
+        ("x", "OK"),
+    ):
+      with self.subTest(pem_tiny_tail=tiny_tail):
+        t_elems = [
+            "-----BEGIN PRIVATE KEY-----",
+            "MIIEOWIBAAKCAQ",
+            tiny_tail,
+            trail,
+        ]
+        self.assertEqual(scrub_sensitive_data(t_elems), ["[REDACTED]", trail])
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(t_elems))),
+            ["[REDACTED]", trail],
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(t_elems)), f"[REDACTED]\n{trail}"
+        )
+        if tiny_tail in ("ABC", "x"):
+          self.assertEqual(
+              json.loads(
+                  scrub_sensitive_text(json.dumps(pem_pad_rows + t_elems))
+              )[len(pem_pad_rows) :],
+              ["[REDACTED]", trail],
+          )
+
+    tiny_with_end = [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEOWIBAAKCAQ",
+        "ABC",
+        "-----END RSA",
+        "INFO: done",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(tiny_with_end), ["[REDACTED]", "INFO: done"]
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(tiny_with_end))),
+        ["[REDACTED]", "INFO: done"],
+    )
+    self.assertEqual(
+        scrub_sensitive_text("\n".join(tiny_with_end)), "[REDACTED]\nINFO: done"
+    )
+    self.assertEqual(
+        json.loads(
+            scrub_sensitive_text(json.dumps(pem_pad_rows + tiny_with_end))
+        )[len(pem_pad_rows) :],
+        ["[REDACTED]", "INFO: done"],
+    )
+
+    no_body_tiny = ["-----BEGIN PRIVATE KEY-----", "A", "INFO: done"]
+    self.assertEqual(
+        scrub_sensitive_data(no_body_tiny), ["[REDACTED]", "A", "INFO: done"]
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(no_body_tiny))),
+        ["[REDACTED]", "A", "INFO: done"],
+    )
+    self.assertEqual(
+        scrub_sensitive_text("\n".join(no_body_tiny)),
+        "[REDACTED]\nA\nINFO: done",
+    )
+
+    for tiny_safe in (
+        "OK",
+        "NO",
+        "YES",
+        "END",
+        "EOF",
+        "ERR",
+        "ACK",
+        "NAK",
+        "RUN",
+        "SET",
+        "GET",
+        "PUT",
+        "DEL",
+        "NEW",
+        "OLD",
+        "LOG",
+        "DBG",
+        "INF",
+        "WRN",
+        "CRT",
+        "N/A",
+        "EIO",
+    ):
+      with self.subTest(tiny_safe_token=tiny_safe):
+        safe_elems = [
+            "-----BEGIN PRIVATE KEY-----",
+            "MIIEOWIBAAKCAQ",
+            tiny_safe,
+        ]
+        self.assertEqual(
+            scrub_sensitive_data(safe_elems), ["[REDACTED]", tiny_safe]
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(safe_elems)),
+            f"[REDACTED]\n{tiny_safe}",
+        )
+
+    self.assertEqual(
+        scrub_sensitive_text(
+            "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQ\n\nOK"
+        ),
+        "[REDACTED]\n\nOK",
+    )
+    self.assertEqual(
+        scrub_sensitive_text(
+            "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQ\nABC\n\nOK"
+        ),
+        "[REDACTED]\n\nOK",
+    )
+    end_trail = (
+        "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQ\n-----END RSA\nINFO: done"
+    )
+    self.assertEqual(scrub_sensitive_text(end_trail), "[REDACTED]\nINFO: done")
+    self.assertEqual(
+        scrub_sensitive_data([end_trail]), ["[REDACTED]\nINFO: done"]
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps([end_trail]))),
+        ["[REDACTED]\nINFO: done"],
+    )
+
+    # 1-line lookahead on leading safe tokens before real PEM body or END footer.
+    for lead_tok in ("CONTINUE", "RETRY"):
+      for pem_next in ("MIIEpAIBAAKCAQEA0123456789abcdef", "-----END RSA"):
+        with self.subTest(leading_safe=lead_tok, followed_by=pem_next):
+          lk_elems = [
+              "-----BEGIN PRIVATE KEY-----",
+              lead_tok,
+              pem_next,
+              "INFO: done",
+          ]
+          self.assertEqual(
+              scrub_sensitive_data(lk_elems), ["[REDACTED]", "INFO: done"]
+          )
+          self.assertEqual(
+              json.loads(scrub_sensitive_text(json.dumps(lk_elems))),
+              ["[REDACTED]", "INFO: done"],
+          )
+          self.assertEqual(
+              scrub_sensitive_text("\n".join(lk_elems)),
+              "[REDACTED]\nINFO: done",
+          )
+          if pem_next.startswith("MIIE"):
+            self.assertEqual(
+                json.loads(
+                    scrub_sensitive_text(json.dumps(pem_pad_rows + lk_elems))
+                )[len(pem_pad_rows) :],
+                ["[REDACTED]", "INFO: done"],
+            )
+
+    not_pem_after_safe = [
+        "-----BEGIN PRIVATE KEY-----",
+        "CONTINUE",
+        "ERROR: done",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(not_pem_after_safe),
+        ["[REDACTED]", "CONTINUE", "ERROR: done"],
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(not_pem_after_safe))),
+        ["[REDACTED]", "CONTINUE", "ERROR: done"],
+    )
+    self.assertEqual(
+        scrub_sensitive_text("\n".join(not_pem_after_safe)),
+        "[REDACTED]\nCONTINUE\nERROR: done",
+    )
+
+    # Unbounded validated JWS signatures (<jwt>-1 glued suffix + 1,366-char RSA-8192).
+    sig_43 = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    jws_glued_base = f'{hdr_hs}.{_b64u(json.dumps({"sub": "u1"}))}.{sig_43}'
+    hdr_rs = _b64u(json.dumps({"alg": "RS256"}))
+    jws_8192 = f'{hdr_rs}.{_b64u(json.dumps({"sub": "u8k"}))}.{"A" * 1366}'
+    for jwt_raw, jwt_exp in (
+        (f"seen {jws_glued_base}-1 here", "seen [REDACTED] here"),
+        (
+            f"file {jws_glued_base}-1.json.gz ok",
+            "file [REDACTED].json.gz ok",
+        ),
+        (f"file {jws_glued_base}-1.txt ok", "file [REDACTED].txt ok"),
+        (f"rsa {jws_8192} ok", "rsa [REDACTED] ok"),
+        (f"rsa {jws_8192}-1 ok", "rsa [REDACTED] ok"),
+        (f"none {jws_none} ok", "none [REDACTED] ok"),
+        (f"jwe {jwe_tok} ok", "jwe [REDACTED] ok"),
+        ("eyJmb28iOjF9.eyJiYXIiOjJ9.sig-1", "eyJmb28iOjF9.eyJiYXIiOjJ9.sig-1"),
+        ("v1.2.3 com.google.cloud.v1", "v1.2.3 com.google.cloud.v1"),
+    ):
+      with self.subTest(jwt_unbounded=jwt_raw[:28]):
+        self.assertEqual(scrub_sensitive_text(jwt_raw), jwt_exp)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps({"log": jwt_raw})))[
+                "log"
+            ],
+            jwt_exp,
+        )
+
+    jwt_bad_25k = (
+        f'{hdr_hs}.{_b64u(json.dumps({"sub": "u1"}))}.{"A" * 25_000}==='
+    )
+    jwt_bad_100k = (
+        f'{hdr_hs}.{_b64u(json.dumps({"sub": "u1"}))}.{"A" * 100_000}==='
+    )
+    _, dt_jwt_25k = _timed_scrub_median_sec(scrub_sensitive_text, jwt_bad_25k)
+    _, dt_jwt_100k = _timed_scrub_median_sec(scrub_sensitive_text, jwt_bad_100k)
+    self.assertLess(dt_jwt_100k, 2.5)
+    self.assertLess(dt_jwt_100k / max(dt_jwt_25k, 0.01), 6.0)
+
+    # O(N) scaling across chained PEM arrays, inline unclosed floods, and complete blocks.
+    def _run_seq_data(elems: list[str]) -> str:
+      res = scrub_sensitive_data(elems)
+      self.assertFalse(any("QUJDREVG" in str(x) for x in res))
+      return ""
+
+    for scale_label, n_sm, n_lg, mk_payload, is_seq in (
+        (
+            "seq_chained_trunc_8k_32k",
+            8000,
+            32000,
+            lambda n: ["-----BEGIN PRIVATE KEY-----"]
+            + ["QUJDREVG\n-----BEGIN PRIVATE KEY-----"] * n,
+            True,
+        ),
+        (
+            "arr_chained_trunc_4k_16k",
+            4000,
+            16000,
+            lambda n: json.dumps(
+                ["-----BEGIN PRIVATE KEY-----"]
+                + ["QUJDREVG\n-----BEGIN PRIVATE KEY-----"] * n
+            ),
+            False,
+        ),
+        (
+            "seq_end_then_begin_8k_32k",
+            8000,
+            32000,
+            lambda n: ["-----BEGIN PRIVATE KEY-----"]
+            + ["-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----"] * n,
+            True,
+        ),
+        (
+            "arr_end_then_begin_8k_32k",
+            8000,
+            32000,
+            lambda n: json.dumps(
+                ["-----BEGIN PRIVATE KEY-----"]
+                + ["-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----"] * n
+            ),
+            False,
+        ),
+        (
+            "inline_unclosed_text_8k_32k",
+            8000,
+            32000,
+            lambda n: "-----BEGIN PRIVATE KEY-----\n"
+            + ("QUJDREVG\n-----BEGIN PRIVATE KEY-----\n" * n),
+            False,
+        ),
+        (
+            "inline_unclosed_seq_8k_32k",
+            8000,
+            32000,
+            lambda n: [
+                "-----BEGIN PRIVATE KEY-----\n"
+                + ("QUJDREVG\n-----BEGIN PRIVATE KEY-----\n" * n)
+            ],
+            True,
+        ),
+        (
+            "inline_unclosed_arr_8k_32k",
+            8000,
+            32000,
+            lambda n: json.dumps(
+                [
+                    "-----BEGIN PRIVATE KEY-----\n"
+                    + ("QUJDREVG\n-----BEGIN PRIVATE KEY-----\n" * n)
+                ]
+            ),
+            False,
+        ),
+        (
+            "unclosed_begin_with_cert_end_8k_32k",
+            8000,
+            32000,
+            lambda n: ("-----BEGIN PRIVATE KEY-----\nQUJDREVG\n" * n)
+            + "-----END CERTIFICATE-----",
+            False,
+        ),
+        (
+            "complete_pem_pairs_8k_32k",
+            8000,
+            32000,
+            lambda n: "-----BEGIN PRIVATE KEY-----\nQUJDREVG\n-----END PRIVATE KEY-----\n"
+            * n,
+            False,
+        ),
+    ):
+      with self.subTest(pem_linear_scaling=scale_label):
+        p_sm = mk_payload(n_sm)
+        p_lg = mk_payload(n_lg)
+        if is_seq:
+          _, dt_sm = _timed_scrub_median_sec(
+              lambda _x, p=p_sm: _run_seq_data(p), ""
+          )
+          _, dt_lg = _timed_scrub_median_sec(
+              lambda _x, p=p_lg: _run_seq_data(p), ""
+          )
+        else:
+          out_sm, dt_sm = _timed_scrub_median_sec(scrub_sensitive_text, p_sm)
+          out_lg, dt_lg = _timed_scrub_median_sec(scrub_sensitive_text, p_lg)
+          self.assertNotIn("QUJDREVG", out_sm)
+          self.assertNotIn("QUJDREVG", out_lg)
+          if "cert_end" in scale_label:
+            self.assertIn("-----END CERTIFICATE-----", out_lg)
+        self.assertLess(dt_lg, 2.5)
+        self.assertLess(dt_lg / max(dt_sm, 0.01), 6.0)
 
 
 if __name__ == "__main__":

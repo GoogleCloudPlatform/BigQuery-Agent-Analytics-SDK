@@ -763,12 +763,25 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
         args: list[str],
         dotenv_text: str,
         bq_script: str,
+        copy_table_guard: bool = True,
+        table_guard_override: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
       with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         fake_demo = tmp_path / "repo" / "examples" / "demo"
         fake_demo.mkdir(parents=True)
         shutil.copy2(DEMO_DIR / "reset.sh", fake_demo / "reset.sh")
+        if table_guard_override is not None:
+          (fake_demo / "analytics").mkdir(parents=True, exist_ok=True)
+          (fake_demo / "analytics" / "table_guard.py").write_text(
+              table_guard_override, encoding="utf-8"
+          )
+        elif copy_table_guard:
+          (fake_demo / "analytics").mkdir(parents=True, exist_ok=True)
+          shutil.copy2(
+              DEMO_DIR / "analytics" / "table_guard.py",
+              fake_demo / "analytics" / "table_guard.py",
+          )
         (fake_demo / ".env").write_text(dotenv_text, encoding="utf-8")
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
@@ -789,6 +802,7 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
             text=True,
             check=False,
         )
+        self.assertFalse((fake_demo / "analytics" / "__pycache__").exists())
         calls = (
             log_file.read_text(encoding="utf-8").splitlines()
             if log_file.is_file()
@@ -997,7 +1011,13 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
     bq_noop_script = (
         "#!/usr/bin/env bash\n" 'echo "$*" >> "$BQ_LOG_FILE"\n' "exit 0\n"
     )
-    for bad_eval in ("bad; DROP TABLE x", "bad`table", "   ", "あ" * 342):
+    for bad_eval in (
+        "bad; DROP TABLE x",
+        "bad`table",
+        "bad.table",
+        "   ",
+        "あ" * 342,
+    ):
       bad_env = f"{base_env.rstrip()}\n" f"EVAL_TURNS_TABLE='{bad_eval}'\n"
       for reset_flag in ("--drop-demo-tables", "--delete-scale-rows"):
         with self.subTest(bad_eval=bad_eval, flag=reset_flag):
@@ -1008,6 +1028,47 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
           )
           self.assertNotEqual(proc_bad.returncode, 0)
           self.assertEqual(calls_bad, [])
+          self.assertIn("Invalid EVAL_TURNS_TABLE in .env", proc_bad.stderr)
+          self.assertNotIn(
+              "Failed to load table_guard.py validator", proc_bad.stderr
+          )
+
+    # 8. Missing analytics/table_guard.py fails closed with zero bq calls.
+    valid_env = f"{base_env.rstrip()}\nEVAL_TURNS_TABLE='eval_turns'\n"
+    for reset_flag in ("--drop-demo-tables", "--delete-scale-rows"):
+      with self.subTest(missing_table_guard=True, flag=reset_flag):
+        proc_missing, calls_missing = _run_reset(
+            args=[reset_flag],
+            dotenv_text=valid_env,
+            bq_script=bq_noop_script,
+            copy_table_guard=False,
+        )
+        self.assertNotEqual(proc_missing.returncode, 0)
+        self.assertEqual(calls_missing, [])
+        self.assertIn(
+            "Failed to load table_guard.py validator", proc_missing.stderr
+        )
+        self.assertNotIn("Invalid ", proc_missing.stderr)
+
+    # 9. Broken analytics/table_guard.py fails closed with zero bq calls.
+    for broken_kind, broken_src in (
+        ("missing_callable", "def other_helper(val):\n  return True\n"),
+        ("syntax_error", "def is_valid_bq_table_id(:\n"),
+    ):
+      for reset_flag in ("--drop-demo-tables", "--delete-scale-rows"):
+        with self.subTest(broken_table_guard=broken_kind, flag=reset_flag):
+          proc_broken, calls_broken = _run_reset(
+              args=[reset_flag],
+              dotenv_text=valid_env,
+              bq_script=bq_noop_script,
+              table_guard_override=broken_src,
+          )
+          self.assertNotEqual(proc_broken.returncode, 0)
+          self.assertEqual(calls_broken, [])
+          self.assertIn(
+              "Failed to load table_guard.py validator", proc_broken.stderr
+          )
+          self.assertNotIn("Invalid ", proc_broken.stderr)
 
   def test_issue608_readme_safepath_setup_notebook_and_html_redaction(
       self,
@@ -1791,23 +1852,315 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
         self.assertEqual(async_res.get("table_id"), table_id)
         self.assertEqual(async_res.get("eval_turns_table"), eval_turns_table)
 
+  def test_bq_table_id_allowlist_single_source_of_truth(self) -> None:
+    import ast  # noqa: PLC0415
+    import importlib  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+    from typing import Any  # noqa: PLC0415
+    import unittest.mock  # noqa: PLC0415
+
+    from analytics.seed_scale_benchmark import ALLOWED_TABLE_ID_CATEGORIES as SEED_CATS  # noqa: PLC0415
+    from analytics.seed_scale_benchmark import is_valid_bq_table_id as seed_is_valid  # noqa: PLC0415
+    from analytics.seed_scale_benchmark import validate_bq_identifiers as seed_validate  # noqa: PLC0415
+    from analytics.table_guard import ALLOWED_TABLE_ID_CATEGORIES  # noqa: PLC0415
+    from analytics.table_guard import is_valid_bq_table_id  # noqa: PLC0415
+    from analytics.table_guard import MAX_BQ_TABLE_ID_UTF8_BYTES  # noqa: PLC0415
+    from analytics.table_guard import validate_bq_identifiers  # noqa: PLC0415
+
+    self.assertIs(seed_is_valid, is_valid_bq_table_id)
+    self.assertIs(seed_validate, validate_bq_identifiers)
+    self.assertIs(SEED_CATS, ALLOWED_TABLE_ID_CATEGORIES)
+    self.assertEqual(MAX_BQ_TABLE_ID_UTF8_BYTES, 1024)
+    self.assertEqual(len(("あ" * 341).encode("utf-8")), 1023)
+    self.assertEqual(len(("あ" * 342).encode("utf-8")), 1026)
+
+    demo_root = Path(__file__).resolve().parents[1]
+    live_mod = None
+    for py_file in sorted(demo_root.rglob("*.py")):
+      rel_parts = py_file.relative_to(demo_root).parts
+      if "tests" in rel_parts or "__pycache__" in rel_parts:
+        continue
+      src = py_file.read_text(encoding="utf-8")
+      if re.search(
+          r"^(?:def\s+_validate_live_bq_identifiers\b|"
+          r"_validate_live_bq_identifiers\s*=)",
+          src,
+          flags=re.MULTILINE,
+      ):
+        mod_name = ".".join(
+            py_file.relative_to(demo_root).with_suffix("").parts
+        )
+        live_mod = importlib.import_module(mod_name)
+        break
+    self.assertIsNotNone(
+        live_mod,
+        "Could not locate module defining _validate_live_bq_identifiers",
+    )
+    assert live_mod is not None
+
+    seed_mod = importlib.import_module("analytics.seed_scale_benchmark")
+    try:
+      with unittest.mock.patch(
+          "analytics.table_guard.validate_bq_identifiers",
+          wraps=validate_bq_identifiers,
+      ) as spy:
+        importlib.reload(seed_mod)
+        importlib.reload(live_mod)
+        live_mod._validate_live_bq_identifiers(
+            "demo-proj", "agent_ops", "agent_events", "eval_turns"
+        )
+        self.assertEqual(
+            spy.call_count,
+            2,
+            f"{live_mod.__name__}._validate_live_bq_identifiers must delegate "
+            "both table_id and eval_turns_table to analytics.table_guard",
+        )
+        with unittest.mock.patch.dict(
+            sys.modules, {"analytics.seed_scale_benchmark": None}
+        ):
+          live_mod._validate_live_bq_identifiers(
+              "demo-proj", "agent_ops", "agent_events", "eval_turns"
+          )
+        self.assertEqual(spy.call_count, 4)
+    finally:
+      importlib.reload(seed_mod)
+      importlib.reload(live_mod)
+    _validate_live_bq_identifiers = getattr(
+        live_mod, "_validate_live_bq_identifiers"
+    )
+
+    _banned_defs = frozenset(
+        {
+            "ALLOWED_TABLE_ID_CATEGORIES",
+            "_ALLOWED_TABLE_ID_CATEGORIES",
+            "is_valid_bq_table_id",
+            "_is_valid_bq_table_id",
+            "PROJECT_ID_RE",
+            "_PROJECT_ID_RE",
+            "DATASET_ID_RE",
+            "_DATASET_ID_RE",
+            "validate_bq_identifiers",
+            "_validate_bq_identifiers",
+            "MAX_BQ_TABLE_ID_UTF8_BYTES",
+            "_MAX_BQ_TABLE_ID_UTF8_BYTES",
+        }
+    )
+
+    def _find_local_bq_validator_defs(
+        source: str, *, ban_unicodedata: bool = True
+    ) -> list[str]:
+      hits: list[str] = []
+      tree = ast.parse(source)
+      for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+          if node.name in _banned_defs:
+            hits.append(f"{type(node).__name__}:{node.name}")
+        elif isinstance(node, ast.Assign):
+          for tgt in node.targets:
+            if isinstance(tgt, ast.Name) and tgt.id in _banned_defs:
+              if (
+                  tgt.id
+                  in ("validate_bq_identifiers", "_validate_bq_identifiers")
+                  and isinstance(node.value, ast.Name)
+                  and node.value.id
+                  in (
+                      "validate_bq_identifiers",
+                      "_guard_validate_bq_identifiers",
+                  )
+              ):
+                continue
+              hits.append(f"Assign:{tgt.id}")
+        elif isinstance(node, ast.AnnAssign):
+          if (
+              isinstance(node.target, ast.Name)
+              and node.target.id in _banned_defs
+          ):
+            hits.append(f"AnnAssign:{node.target.id}")
+        if ban_unicodedata:
+          if (
+              isinstance(node, ast.Attribute)
+              and node.attr == "category"
+              and isinstance(node.value, ast.Name)
+              and node.value.id == "unicodedata"
+          ):
+            hits.append("Attribute:unicodedata.category")
+          elif (
+              isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Name)
+              and node.func.id == "getattr"
+              and node.args
+              and isinstance(node.args[0], ast.Name)
+              and node.args[0].id == "unicodedata"
+          ):
+            hits.append("Call:getattr(unicodedata)")
+          elif (
+              isinstance(node, ast.ImportFrom)
+              and node.module == "unicodedata"
+              and any(alias.name in ("category", "*") for alias in node.names)
+          ):
+            hits.append("ImportFrom:unicodedata.category")
+      return hits
+
+    inspected_files: set[str] = set()
+    for subdir in ("agent", "analytics", "report"):
+      subdir_path = demo_root / subdir
+      if not subdir_path.is_dir():
+        continue
+      for py_file in sorted(subdir_path.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+          continue
+        rel = py_file.relative_to(demo_root).as_posix()
+        if rel == "analytics/table_guard.py":
+          continue
+        inspected_files.add(rel)
+        hits = _find_local_bq_validator_defs(
+            py_file.read_text(encoding="utf-8"),
+            ban_unicodedata=(rel != "analytics/trajectory_extractor.py"),
+        )
+        self.assertEqual(
+            hits,
+            [],
+            f"{rel} must not define local BQ table-ID validators or "
+            f"unicodedata allowlists: {hits}",
+        )
+    self.assertIn("agent/run_live_demo.py", inspected_files)
+    self.assertIn("analytics/seed_scale_benchmark.py", inspected_files)
+
+    live_src = (demo_root / "agent" / "run_live_demo.py").read_text(
+        encoding="utf-8"
+    )
+    mutated_live_src = (
+        live_src
+        + "\n_PROJECT_ID_RE = None\n"
+        + "def _is_valid_bq_table_id(x):\n"
+        + "  return True\n"
+    )
+    self_check_hits = _find_local_bq_validator_defs(mutated_live_src)
+    self.assertEqual(len(self_check_hits), 2)
+    self.assertIn("Assign:_PROJECT_ID_RE", self_check_hits)
+    self.assertIn("FunctionDef:_is_valid_bq_table_id", self_check_hits)
+
+    def _invoke_validator(
+        fn: Any, project_id: str, dataset_id: str, table_id: str
+    ) -> None:
+      sig = inspect.signature(fn)
+      pos_args: list[Any] = []
+      kw_args: dict[str, Any] = {}
+      for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+          continue
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+          pos_args.append(table_id)
+          continue
+        lname = name.lower()
+        if "project" in lname:
+          val: Any = project_id
+        elif "dataset" in lname:
+          val = dataset_id
+        elif "eval" in lname:
+          if param.default is not inspect.Parameter.empty:
+            continue
+          val = "eval_turns"
+        elif "tables" in lname or "table_ids" in lname:
+          if param.default is not inspect.Parameter.empty:
+            continue
+          val = (table_id,)
+        elif "table" in lname:
+          val = table_id
+        elif param.default is not inspect.Parameter.empty:
+          continue
+        else:
+          val = table_id
+        if param.kind == inspect.Parameter.KEYWORD_ONLY:
+          kw_args[name] = val
+        else:
+          pos_args.append(val)
+      fn(*pos_args, **kw_args)
+
+    valid_table_ids = (
+        "agent_events",
+        "eval-turns-2026",
+        "table with spaces",
+        "tablé_unicode",
+        "日本語_テーブル-1",
+        "t" * 1024,
+        "あ" * 341,
+    )
+    for table_id in valid_table_ids:
+      with self.subTest(valid_table_id=table_id[:32]):
+        self.assertTrue(is_valid_bq_table_id(table_id))
+        _invoke_validator(
+            validate_bq_identifiers, "demo-proj", "agent_ops", table_id
+        )
+        _invoke_validator(
+            _validate_live_bq_identifiers, "demo-proj", "agent_ops", table_id
+        )
+
+    invalid_table_ids: tuple[Any, ...] = (
+        "t" * 1025,
+        "あ" * 342,
+        "bad.table",
+        "...",
+        "bad`table",
+        "bad`table;<>",
+        "   ",
+        "",
+        "```;;;",
+        "\ud800",
+        "table\nname",
+        None,
+        123,
+    )
+    for bad_id in invalid_table_ids:
+      with self.subTest(invalid_table_id=repr(bad_id)[:32]):
+        self.assertFalse(is_valid_bq_table_id(bad_id))
+        if isinstance(bad_id, str):
+          with self.assertRaises(ValueError):
+            _invoke_validator(
+                validate_bq_identifiers, "demo-proj", "agent_ops", bad_id
+            )
+          with self.assertRaises(ValueError):
+            _invoke_validator(
+                _validate_live_bq_identifiers,
+                "demo-proj",
+                "agent_ops",
+                bad_id,
+            )
+
   def test_showcase_html_sanitizes_unicode_and_legal_bq_eval_turns_table(
       self,
   ) -> None:
     import shutil  # noqa: PLC0415
+    from typing import Any  # noqa: PLC0415
 
-    from report.build_showcase_html import build_showcase_html  # noqa: PLC0415
+    from report.build_showcase_html import _merge_inputs  # noqa: PLC0415
+    from report.build_showcase_html import build_showcase_html
 
     legal_names = (
         "eval-turns-2026",
         "table with spaces",
         "tablé_unicode",
         "日本語_テーブル-1",
+        "あ" * 341,
+    )
+    invalid_names: tuple[Any, ...] = (
+        "bad.table",
+        "...",
+        "bad`table;<>",
+        "   ",
+        "```;;;",
+        "t" * 1025,
+        "あ" * 342,
+        "",
+        123,
+        None,
     )
     with tempfile.TemporaryDirectory() as tmpdir:
       tmp_root = Path(tmpdir)
       for idx, legal_name in enumerate(legal_names):
-        with self.subTest(eval_turns_table=legal_name):
+        with self.subTest(legal_eval_turns_table=legal_name[:32]):
           json_path = tmp_root / f"live_{idx}.json"
           out_html = tmp_root / f"showcase_{idx}.html"
           json_path.write_text(
@@ -1823,24 +2176,90 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
               ),
               encoding="utf-8",
           )
+          merged = _merge_inputs(
+              live_json=json_path,
+              search_json=None,
+              pattern_json=None,
+              eval_suite_json=None,
+              demo_fixture=False,
+          )
+          self.assertEqual(merged["eval_turns_table"], legal_name)
+
           build_showcase_html(
               live_json=json_path,
               search_json=None,
               output_path=out_html,
           )
           html_text = out_html.read_text(encoding="utf-8")
+          self.assertIn("resolveEvalTurnsTable", html_text)
           self.assertIn(
-              "const sanitizedEvalTurnsTable = String(DATA.eval_turns_table || 'eval_turns')"
-              ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}]/gu, '');",
+              "const reInvalidBqTableId = "
+              "/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}]/u;",
+              html_text,
+          )
+          self.assertIn(
+              "if (typeof raw !== 'string' || raw.length > 1024 || "
+              "raw.trim().length === 0) {",
+              html_text,
+          )
+          self.assertIn(
+              "if (reInvalidBqTableId.test(raw)) return 'eval_turns';",
+              html_text,
+          )
+          self.assertIn(
+              "if (new TextEncoder().encode(raw).length > 1024) "
+              "return 'eval_turns';",
+              html_text,
+          )
+          self.assertIn(
+              "const evalTurnsTable = "
+              "resolveEvalTurnsTable(DATA.eval_turns_table);",
               html_text,
           )
           self.assertNotIn(
-              ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}.]/gu, '');",
+              ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}]/gu, '')",
               html_text,
           )
-          self.assertIn(
-              "sanitizedEvalTurnsTable.trim() ? sanitizedEvalTurnsTable : 'eval_turns';",
+          self.assertNotIn(
+              ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}.]/gu, '')",
               html_text,
+          )
+          js_guard_match = re.search(
+              r"(const reInvalidBqTableId\s*=\s*/\[\^([^\]]+)\]/u;\s*"
+              r"function resolveEvalTurnsTable\(raw\)\s*\{.*?\n\s*\})\s*"
+              r"const evalTurnsTable\s*=",
+              html_text,
+              flags=re.DOTALL,
+          )
+          self.assertIsNotNone(
+              js_guard_match,
+              "Missing emitted resolveEvalTurnsTable JS guard block",
+          )
+          assert js_guard_match is not None
+          emitted_js_guard = js_guard_match.group(1)
+          emitted_char_class = js_guard_match.group(2)
+          prop_classes = re.findall(r"\\p\{([^}]+)\}", emitted_char_class)
+          self.assertEqual(prop_classes, ["L", "M", "N", "Pc", "Pd", "Zs"])
+          self.assertEqual(
+              "".join(f"\\p{{{prop}}}" for prop in prop_classes),
+              emitted_char_class,
+          )
+          js_cat_expansion = {
+              "L": ("Lu", "Ll", "Lt", "Lm", "Lo"),
+              "M": ("Mn", "Mc", "Me"),
+              "N": ("Nd", "Nl", "No"),
+              "Pc": ("Pc",),
+              "Pd": ("Pd",),
+              "Zs": ("Zs",),
+          }
+          expanded_js_categories = frozenset(
+              cat for prop in prop_classes for cat in js_cat_expansion[prop]
+          )
+          from analytics.table_guard import ALLOWED_TABLE_ID_CATEGORIES  # noqa: PLC0415
+
+          self.assertEqual(len(expanded_js_categories), 14)
+          self.assertEqual(
+              expanded_js_categories, frozenset(ALLOWED_TABLE_ID_CATEGORIES)
           )
           match = re.search(
               r'<script[^>]*\bid=["\']showcase-data["\'][^>]*>(.*?)</script>',
@@ -1852,55 +2271,98 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
           embedded = json.loads(match.group(1))
           self.assertEqual(embedded["eval_turns_table"], legal_name)
 
-    import unicodedata  # noqa: PLC0415
+      for idx, invalid_name in enumerate(invalid_names):
+        with self.subTest(invalid_eval_turns_table=repr(invalid_name)[:32]):
+          bad_live_path = tmp_root / f"bad_live_{idx}.json"
+          bad_live_path.write_text(
+              json.dumps(
+                  {
+                      "mode": "mock_live",
+                      "project_id": "demo-proj",
+                      "dataset_id": "agent_ops",
+                      "table_id": "agent_events",
+                      "eval_turns_table": invalid_name,
+                      "turns": [],
+                  }
+              ),
+              encoding="utf-8",
+          )
+          merged_live = _merge_inputs(
+              live_json=bad_live_path,
+              search_json=None,
+              pattern_json=None,
+              eval_suite_json=None,
+              demo_fixture=False,
+          )
+          self.assertEqual(merged_live["eval_turns_table"], "eval_turns")
+          self.assertNotEqual(merged_live["eval_turns_table"], "badtable")
 
-    allowed_cats = {
-        "Lu",
-        "Ll",
-        "Lt",
-        "Lm",
-        "Lo",
-        "Mn",
-        "Mc",
-        "Me",
-        "Nd",
-        "Nl",
-        "No",
-        "Pc",
-        "Pd",
-        "Zs",
-    }
-    for raw_val, expected_val in (
-        ("...", "eval_turns"),
-        ("bad.table", "badtable"),
-    ):
-      sanitized = "".join(
-          ch for ch in raw_val if unicodedata.category(ch) in allowed_cats
-      )
-      self.assertEqual(
-          sanitized if sanitized.strip() else "eval_turns", expected_val
-      )
+          bad_search_path = tmp_root / f"bad_search_{idx}.json"
+          bad_search_path.write_text(
+              json.dumps(
+                  {
+                      "mode": "mock_search",
+                      "project_id": "demo-proj",
+                      "dataset_id": "agent_ops",
+                      "table_id": "agent_events",
+                      "eval_turns_table": invalid_name,
+                  }
+              ),
+              encoding="utf-8",
+          )
+          merged_search = _merge_inputs(
+              live_json=None,
+              search_json=bad_search_path,
+              pattern_json=None,
+              eval_suite_json=None,
+              demo_fixture=False,
+          )
+          self.assertEqual(merged_search["eval_turns_table"], "eval_turns")
+          self.assertNotEqual(merged_search["eval_turns_table"], "badtable")
+
+          if isinstance(invalid_name, str) and invalid_name:
+            bad_out_html = tmp_root / f"bad_showcase_{idx}.html"
+            build_showcase_html(
+                live_json=bad_live_path,
+                search_json=None,
+                output_path=bad_out_html,
+            )
+            bad_html_text = bad_out_html.read_text(encoding="utf-8")
+            match = re.search(
+                r'<script[^>]*\bid=["\']showcase-data["\'][^>]*>(.*?)</script>',
+                bad_html_text,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(match, "Missing showcase-data JSON script tag")
+            assert match is not None
+            embedded = json.loads(match.group(1))
+            self.assertEqual(embedded["eval_turns_table"], "eval_turns")
+            self.assertNotEqual(embedded["eval_turns_table"], "badtable")
 
     node_bin = shutil.which("node")
     if node_bin:
-      js_inputs = [
+      js_inputs: list[Any] = [
           "eval-turns-2026",
           "table with spaces",
           "tablé_unicode",
           "日本語_テーブル-1",
+          "あ" * 341,
+          "t" * 1024,
+          "t" * 1025,
+          "あ" * 342,
           "bad`table;<>",
           "   ",
           "```;;;",
           "...",
           "bad.table",
+          "",
+          123,
+          None,
       ]
       js_code = (
           "const inputs = JSON.parse(process.argv[1]);\n"
-          "const out = inputs.map((val) => {\n"
-          "  const sanitizedEvalTurnsTable = String(val || 'eval_turns')"
-          ".replace(/[^\\p{L}\\p{M}\\p{N}\\p{Pc}\\p{Pd}\\p{Zs}]/gu, '');\n"
-          "  return sanitizedEvalTurnsTable.trim() ? sanitizedEvalTurnsTable : 'eval_turns';\n"
-          "});\n"
+          f"{emitted_js_guard}\n"
+          "const out = inputs.map((val) => resolveEvalTurnsTable(val));\n"
           "process.stdout.write(JSON.stringify(out));\n"
       )
       proc = subprocess.run(
@@ -1916,13 +2378,136 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
               "table with spaces",
               "tablé_unicode",
               "日本語_テーブル-1",
-              "badtable",
+              "あ" * 341,
+              "t" * 1024,
               "eval_turns",
               "eval_turns",
               "eval_turns",
-              "badtable",
+              "eval_turns",
+              "eval_turns",
+              "eval_turns",
+              "eval_turns",
+              "eval_turns",
+              "eval_turns",
+              "eval_turns",
           ],
       )
+
+  def test_merge_inputs_preserves_valid_live_eval_turns_table_over_invalid_search(
+      self,
+  ) -> None:
+    from typing import Any  # noqa: PLC0415
+
+    from report.build_showcase_html import _merge_inputs  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_root = Path(tmp)
+
+      def _write_json(name: str, payload: dict[str, Any]) -> Path:
+        path = tmp_root / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+      live_valid = _write_json(
+          "live_valid.json",
+          {
+              "mode": "mock_live",
+              "project_id": "demo-proj",
+              "dataset_id": "agent_ops",
+              "table_id": "agent_events",
+              "eval_turns_table": "eval_turns_custom_live",
+              "turns": [],
+          },
+      )
+      live_invalid = _write_json(
+          "live_invalid.json",
+          {
+              "mode": "mock_live",
+              "project_id": "demo-proj",
+              "dataset_id": "agent_ops",
+              "table_id": "agent_events",
+              "eval_turns_table": "bad.table",
+              "turns": [],
+          },
+      )
+      search_valid = _write_json(
+          "search_valid.json",
+          {
+              "mode": "mock_search",
+              "project_id": "demo-proj",
+              "dataset_id": "agent_ops",
+              "table_id": "agent_events",
+              "eval_turns_table": "eval_turns_custom_search",
+          },
+      )
+
+      for idx, bad_search_val in enumerate(("", "   ", "bad.table", None)):
+        with self.subTest(
+            case="valid_live_invalid_search",
+            search_eval_turns_table=bad_search_val,
+        ):
+          search_bad = _write_json(
+              f"search_bad_{idx}.json",
+              {
+                  "mode": "mock_search",
+                  "project_id": "demo-proj",
+                  "dataset_id": "agent_ops",
+                  "table_id": "agent_events",
+                  "eval_turns_table": bad_search_val,
+              },
+          )
+          merged = _merge_inputs(
+              live_json=live_valid,
+              search_json=search_bad,
+              pattern_json=None,
+              eval_suite_json=None,
+              demo_fixture=False,
+          )
+          self.assertEqual(merged["eval_turns_table"], "eval_turns_custom_live")
+
+      for idx, bad_search_val in enumerate(("", "...")):
+        with self.subTest(
+            case="invalid_live_invalid_search",
+            search_eval_turns_table=bad_search_val,
+        ):
+          search_bad = _write_json(
+              f"search_both_bad_{idx}.json",
+              {
+                  "mode": "mock_search",
+                  "project_id": "demo-proj",
+                  "dataset_id": "agent_ops",
+                  "table_id": "agent_events",
+                  "eval_turns_table": bad_search_val,
+              },
+          )
+          merged = _merge_inputs(
+              live_json=live_invalid,
+              search_json=search_bad,
+              pattern_json=None,
+              eval_suite_json=None,
+              demo_fixture=False,
+          )
+          self.assertEqual(merged["eval_turns_table"], "eval_turns")
+
+      with self.subTest(case="invalid_live_valid_search"):
+        merged = _merge_inputs(
+            live_json=live_invalid,
+            search_json=search_valid,
+            pattern_json=None,
+            eval_suite_json=None,
+            demo_fixture=False,
+        )
+        self.assertEqual(merged["eval_turns_table"], "eval_turns_custom_search")
+
+      with self.subTest(case="valid_live_valid_search"):
+        merged = _merge_inputs(
+            live_json=live_valid,
+            search_json=search_valid,
+            pattern_json=None,
+            eval_suite_json=None,
+            demo_fixture=False,
+        )
+        self.assertEqual(merged["eval_turns_table"], "eval_turns_custom_search")
 
 
 if __name__ == "__main__":
