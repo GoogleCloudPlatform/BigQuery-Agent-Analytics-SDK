@@ -17,10 +17,66 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Any
+import unicodedata
 
 DEMO_OWNERSHIP_LABEL_KEY = "bqaa_demo"
 DEMO_OWNERSHIP_LABEL_VALUE = "combined_cuj_trace_search"
+MAX_BQ_TABLE_ID_UTF8_BYTES = 1024
+PROJECT_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+DATASET_ID_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
+ALLOWED_TABLE_ID_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "Lu",
+        "Ll",
+        "Lt",
+        "Lm",
+        "Lo",
+        "Mn",
+        "Mc",
+        "Me",
+        "Nd",
+        "Nl",
+        "No",
+        "Pc",
+        "Pd",
+        "Zs",
+    }
+)
+
+
+def is_valid_bq_table_id(table_id: Any) -> bool:
+  """Returns True if table_id conforms to BigQuery table naming rules."""
+  if (
+      not isinstance(table_id, str)
+      or len(table_id) > MAX_BQ_TABLE_ID_UTF8_BYTES
+  ):
+    return False
+  try:
+    encoded = table_id.encode("utf-8")
+  except UnicodeEncodeError:
+    return False
+  if (
+      not 1 <= len(encoded) <= MAX_BQ_TABLE_ID_UTF8_BYTES
+      or not table_id.strip()
+  ):
+    return False
+  return all(
+      unicodedata.category(ch) in ALLOWED_TABLE_ID_CATEGORIES for ch in table_id
+  )
+
+
+def validate_bq_identifiers(
+    project_id: str, dataset_id: str, table_id: str
+) -> None:
+  """Validates BigQuery project, dataset, and table identifiers."""
+  if not isinstance(project_id, str) or not PROJECT_ID_RE.fullmatch(project_id):
+    raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
+  if not isinstance(dataset_id, str) or not DATASET_ID_RE.fullmatch(dataset_id):
+    raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
+  if not is_valid_bq_table_id(table_id):
+    raise ValueError(f"Invalid BigQuery table_id: {table_id!r}")
 
 
 def _extract_http_status_codes(exc: Exception) -> list[int]:
