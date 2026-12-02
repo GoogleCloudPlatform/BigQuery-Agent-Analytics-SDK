@@ -73,6 +73,7 @@ Everything except the optional BigQuery read is pure and offline
 
 from __future__ import annotations
 
+import collections.abc
 from collections.abc import Mapping, Sequence
 import dataclasses
 from datetime import datetime
@@ -126,6 +127,7 @@ from .evalbench import EvalScorePolicy
 from .evalbench import LOCK_TABLE
 from .evalbench import MANIFEST_TABLE
 from .failure_taxonomy import TAXONOMY_VERSION
+from .trace import _flag
 
 # The one deterministic native comparator: completion, not correctness.
 NATIVE_COMPARATOR = "goal_completion"
@@ -1554,13 +1556,13 @@ class NativeAgentEventsRun(EvalBenchRun):
     for session_id in sorted(kept):
       events = kept[session_id]
       completed = any(
-          event.get("event_type") == _COMPLETION_EVENT for event in events
+          _event_type(event) == _COMPLETION_EVENT for event in events
       )
       marker_index = next(
           (
               index
               for index, event in enumerate(events)
-              if event.get("event_type") == _PROMPT_EVENT
+              if _event_type(event) == _PROMPT_EVENT
           ),
           0,
       )
@@ -1636,7 +1638,7 @@ class NativeAgentEventsRun(EvalBenchRun):
     for session_id in sorted(kept):
       events = kept[session_id]
       completed = any(
-          event.get("event_type") == _COMPLETION_EVENT for event in events
+          _event_type(event) == _COMPLETION_EVENT for event in events
       )
       fact = {
           "session_id": session_id,
@@ -1674,7 +1676,7 @@ class NativeAgentEventsRun(EvalBenchRun):
     skipped: list[str] = []
     for session_id, entries in sessions.items():
       ordered = [row for _, _, row in sorted(entries, key=lambda e: e[:2])]
-      if any(row.get("event_type") == _PROMPT_EVENT for row in ordered):
+      if any(_event_type(row) == _PROMPT_EVENT for row in ordered):
         kept[session_id] = ordered
       else:
         skipped.append(session_id)
@@ -1692,23 +1694,23 @@ class NativeAgentEventsRun(EvalBenchRun):
     assert timestamp is not None  # _kept_and_skipped validated it.
     return {
         "timestamp": timestamp.isoformat(),
-        "event_type": _text_or_none(source.get("event_type")),
-        "agent": _text_or_none(source.get("agent")),
+        "event_type": _usable_text(source.get("event_type")),
+        "agent": _usable_text(source.get("agent")),
         "session_id": _usable_text(source.get("session_id")),
-        "invocation_id": _text_or_none(source.get("invocation_id")),
-        "user_id": _text_or_none(source.get("user_id")),
-        "trace_id": _text_or_none(source.get("trace_id")),
-        "span_id": _text_or_none(source.get("span_id")),
-        "parent_span_id": _text_or_none(source.get("parent_span_id")),
+        "invocation_id": _usable_text(source.get("invocation_id")),
+        "user_id": _usable_text(source.get("user_id")),
+        "trace_id": _usable_text(source.get("trace_id")),
+        "span_id": _usable_text(source.get("span_id")),
+        "parent_span_id": _usable_text(source.get("parent_span_id")),
         "content": _json_safe(_structured(source.get("content"))),
-        "content_parts": _json_safe(source.get("content_parts") or []),
+        "content_parts": _content_parts(source.get("content_parts")),
         "attributes": _json_safe(attributes),
         "latency_ms": _json_safe(
             _as_mapping(_structured(source.get("latency_ms")))
         ),
-        "status": _text_or_none(source.get("status")),
-        "error_message": _text_or_none(source.get("error_message")),
-        "is_truncated": bool(source.get("is_truncated") or False),
+        "status": _usable_text(source.get("status")),
+        "error_message": _usable_text(source.get("error_message")),
+        "is_truncated": _flag(source.get("is_truncated")),
     }
 
 
@@ -1733,7 +1735,7 @@ def _native_scenario_ids(session_ids: tuple[str, ...]) -> dict[str, str]:
 def _prompt_text(events: list[dict[str, Any]]) -> Optional[str]:
   """The session's real prompt: first ``USER_MESSAGE_RECEIVED`` text."""
   for event in events:
-    if event.get("event_type") != _PROMPT_EVENT:
+    if _event_type(event) != _PROMPT_EVENT:
       continue
     content = _structured(event.get("content"))
     if isinstance(content, Mapping):
@@ -1746,8 +1748,29 @@ def _prompt_text(events: list[dict[str, Any]]) -> Optional[str]:
   return None
 
 
-def _text_or_none(value: Any) -> Optional[str]:
-  return None if value is None else str(value)
+def _content_parts(value: Any) -> list[Any]:
+  """Return mapping parts from JSON text or a sized iterable.
+
+  JSON (or Python-literal) text is decoded first. Only sized iterables are read:
+  text that does not decode, one-shot iterables (such as generators),
+  zero-dimensional arrays, bytes or bytearray, and a single mapping give an
+  empty list. Elements that are not objects (mappings) are dropped.
+  """
+  value = _structured(value)
+  if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
+    return []
+  if not isinstance(value, collections.abc.Sized):
+    return []
+  try:
+    return [_json_safe(part) for part in value if isinstance(part, Mapping)]
+  except TypeError:
+    return []
+
+
+def _event_type(row: Mapping[str, Any]) -> Optional[str]:
+  """Return a raw row's event type only when it is an exact string."""
+  value = row.get("event_type")
+  return value if isinstance(value, str) else None
 
 
 def native_next_action(
@@ -1763,7 +1786,7 @@ def native_next_action(
   "the agent never answered ... never called check_inventory".
   """
   completed = any(
-      event.get("event_type") == _COMPLETION_EVENT for event in session_events
+      _event_type(event) == _COMPLETION_EVENT for event in session_events
   )
   if completed:
     return (
@@ -1793,7 +1816,7 @@ def native_next_action(
 def _tool_names(events: Sequence[Mapping[str, Any]]) -> set[str]:
   names: set[str] = set()
   for event in events:
-    if event.get("event_type") != _TOOL_START_EVENT:
+    if _event_type(event) != _TOOL_START_EVENT:
       continue
     content = _structured(event.get("content"))
     if isinstance(content, Mapping):

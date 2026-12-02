@@ -140,6 +140,7 @@ _STOPWORD_ANSWERS = frozenset(
 )
 _TOOL_END_EVENTS = ("TOOL_COMPLETED", "TOOL_ERROR")
 _TOOL_EVENTS = ("TOOL_STARTING",) + _TOOL_END_EVENTS
+_MISSING_ERROR_TEXT = frozenset({"nat"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -251,9 +252,9 @@ class ToolProfile:
 class ToolStep:
   """One tool call: a TOOL_STARTING row and its TOOL_COMPLETED/TOOL_ERROR.
 
-  ``status`` is ``"OK"``, ``"ERROR"`` (a TOOL_ERROR row or an ERROR
-  status), or ``"MISSING"`` when no end row was logged. An end row with no
-  start row is a call with empty ``args``. ``args`` excludes
+  ``status`` is ``"OK"``, ``"ERROR"`` (an error event, status or message),
+  or ``"MISSING"`` when no end row was logged. An end row with no start row
+  is a call with empty ``args``. ``args`` excludes
   ``ToolProfile.purpose_arg``, which is in ``purpose``. ``row`` and
   ``end_row`` index ``SessionFacts.rows``: the TOOL_STARTING row (the end
   row when there is none), and the end row (None when none was logged).
@@ -291,8 +292,9 @@ class SessionFacts:
 
   * ``final_response`` is ``Trace.final_response`` over the run's rows.
   * ``completed``: the run's last INVOCATION_COMPLETED/INVOCATION_ERROR
-    row is INVOCATION_COMPLETED, or, when it has neither, an
-    AGENT_COMPLETED row is not followed by an error row.
+    row is not an error, or, when it has neither, an AGENT_COMPLETED row
+    and every row from it onward are not errors. An error has ERROR status,
+    an event type ending in _ERROR or a populated error message.
   * ``call_limit_hit``: the run did not complete and a run row reports
     the LLM call limit.
   * ``abort_row``: the row of the error that stopped a run that neither
@@ -555,7 +557,7 @@ def collect_session_facts(
     progress = [
         i
         for i in run_rows
-        if spans[i].event_type == "LLM_RESPONSE" and spans[i].status != "ERROR"
+        if spans[i].event_type == "LLM_RESPONSE" and not _is_error(spans[i])
     ]
     progress += [
         s.end_row
@@ -643,31 +645,37 @@ def collect_session_facts(
 
 
 def _is_error(span: Span) -> bool:
-  return span.status == "ERROR" or str(span.event_type or "").endswith("_ERROR")
+  return (
+      isinstance(span.status, str)
+      and span.status == "ERROR"
+      or str(span.event_type or "").endswith("_ERROR")
+      or _error_text(span.error_message) is not None
+  )
 
 
 def _run_completed(run: Sequence[Span]) -> bool:
   """Whether the run finished on its own, not on an error.
 
-  The run's last INVOCATION_COMPLETED or INVOCATION_ERROR decides: an
-  invocation that was resumed after an error and then completed counted
-  as completed. Without either row (some writers log no invocation
-  events), an AGENT_COMPLETED that no error row follows counts. Which
-  agent completed does not matter: after ``transfer_to_agent`` only the
-  agent that took over logs AGENT_COMPLETED.
+  The run's last INVOCATION_COMPLETED or INVOCATION_ERROR decides, including
+  whether that terminal row is itself an error. An invocation that was
+  resumed after an error and then completed counts as completed. Without
+  either row (some writers log no invocation events), an AGENT_COMPLETED
+  counts only when it and every following row are not errors. Which agent
+  completed does not matter: after ``transfer_to_agent`` only the agent that
+  took over logs AGENT_COMPLETED.
   """
   ends = [
-      s.event_type
+      s
       for s in run
       if s.event_type in ("INVOCATION_COMPLETED", "INVOCATION_ERROR")
   ]
   if ends:
-    return ends[-1] == "INVOCATION_COMPLETED"
+    return not _is_error(ends[-1])
   last = max(
       (i for i, s in enumerate(run) if s.event_type == "AGENT_COMPLETED"),
       default=None,
   )
-  return last is not None and not any(_is_error(s) for s in run[last + 1 :])
+  return last is not None and not any(_is_error(s) for s in run[last:])
 
 
 # ---------------------------------------------------------------------------
@@ -707,15 +715,22 @@ def _rule_tool_blockers(facts: SessionFacts) -> Optional[RuleFailureLabel]:
           f"the {row.event_type} row of session {facts.session_id!r} has no"
           " span_id; refusing to invent a synthetic span identifier"
       )
+    if str(row.event_type or "").endswith("_ERROR"):
+      evidence = (
+          f"{row.event_type} aborted the run after {before} tool"
+          f" call(s): {summary}; the run did not complete"
+      )
+    else:
+      evidence = (
+          f"{row.event_type} logged an error that stopped the run after"
+          f" {before} tool call(s): {summary}; the run did not complete"
+      )
     return RuleFailureLabel(
         session_id=facts.session_id,
         trace_id=_usable_text(row.trace_id),
         span_id=span_id,
         failure_category=TOOL_BLOCKERS,
-        evidence=(
-            f"{row.event_type} aborted the run after {before} tool"
-            f" call(s): {summary}; the run did not complete"
-        ),
+        evidence=evidence,
         confidence=0.95,
         target_kind=TARGET_SPAN,
         rule_id="TB-ABORT",
@@ -731,11 +746,12 @@ def _rule_tool_blockers(facts: SessionFacts) -> Optional[RuleFailureLabel]:
   if run_steps and facts.completed:
     final = run_steps[-1]
     if final.status == "MISSING" or _tool_failed(final, profile):
-      detail = (
-          "no TOOL_COMPLETED was logged"
-          if final.status == "MISSING"
-          else _short(final.result or final.error_message or final.status, 70)
-      )
+      if final.status == "MISSING":
+        detail = "no TOOL_COMPLETED was logged"
+      elif final.status == "ERROR" and final.error_message:
+        detail = _short(final.error_message, 70)
+      else:
+        detail = _short(final.result or final.error_message or final.status, 70)
       return facts.label(
           TOOL_BLOCKERS,
           "TB-UNRECOVERED",
@@ -1054,15 +1070,11 @@ def _pair_tool_calls(
       paired.add(start)
     result = content.get("result")
     if result is None and span.event_type == "TOOL_ERROR":
-      result = span.error_message
+      result = _error_text(span.error_message)
     call["tool"] = call["tool"] or tool
     call["result"] = _text(result)
-    call["status"] = (
-        "ERROR"
-        if span.event_type == "TOOL_ERROR" or span.status == "ERROR"
-        else "OK"
-    )
-    call["error_message"] = span.error_message
+    call["status"] = "ERROR" if _is_error(span) else "OK"
+    call["error_message"] = _error_text(span.error_message)
     call["span_id"] = call["span_id"] or span_id
     call["trace_id"] = call["trace_id"] or _usable_text(span.trace_id)
     call["invocation_id"] = call["invocation_id"] or _usable_text(
@@ -1099,7 +1111,11 @@ def _drop_repeated_events(
 
 
 def _message(span: Span) -> str:
-  return "" if span.error_message is None else str(span.error_message)
+  return _error_text(span.error_message) or ""
+
+
+def _error_text(value: Any) -> Optional[str]:
+  return _usable_text(value, rejected=_MISSING_ERROR_TEXT)
 
 
 def _text(value: Any) -> str:
@@ -1134,7 +1150,8 @@ def _output(step: ToolStep, profile: ToolProfile) -> str:
 
 def _summarize_error(text: Optional[str]) -> Optional[str]:
   """A one-line, URL-free summary of an error message."""
-  if not text:
+  text = _error_text(text)
+  if text is None:
     return None
   if "RESOURCE_EXHAUSTED" in text or re.search(r"\b429\b", text):
     return "429 RESOURCE_EXHAUSTED (model API rate limit)"

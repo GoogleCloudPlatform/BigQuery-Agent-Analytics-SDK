@@ -38,6 +38,7 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from ._ci_log import escape_log_text
+from .event_semantics import ERROR_SQL_PREDICATE
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
@@ -665,7 +666,8 @@ CodeEvaluator = SystemEvaluator
 # SQL Templates for BigQuery-native evaluation                         #
 # ------------------------------------------------------------------ #
 
-SESSION_SUMMARY_QUERY = """\
+SESSION_SUMMARY_QUERY = (
+    """\
 SELECT
   session_id,
   COUNT(*) AS total_events,
@@ -695,9 +697,9 @@ SELECT
   ) AS avg_ttft_ms,
   COUNTIF(event_type LIKE 'HITL_%') AS hitl_events,
   COUNTIF(
-    ENDS_WITH(event_type, '_ERROR')
-    OR error_message IS NOT NULL
-    OR status = 'ERROR'
+    """
+    + ERROR_SQL_PREDICATE
+    + """
   ) > 0 AS has_error,
   SUM(COALESCE(
     CAST(JSON_VALUE(
@@ -820,3 +822,4 @@ WHERE {where}
 GROUP BY session_id
 LIMIT @trace_limit
 """
+)

@@ -78,11 +78,13 @@ from .failure_taxonomy import categorize_failed_session
 from .failure_taxonomy import FLAG_TO_CATEGORY
 from .failure_taxonomy import FROZEN_CATEGORY_NAMES
 from .native_events import _COMPLETION_EVENT
+from .native_events import _event_type
 from .native_events import _native_scenario_ids
 from .native_events import _prompt_text
 from .native_events import _tool_names
 from .native_events import _TOOL_START_EVENT
 from .native_events import NativeAgentEventsRun
+from .udf_kernels import has_error_signal
 
 # Deterministic labels carry full confidence: the evidence is a checkable
 # fact of the event stream (an ERROR status, an absent event), not a judged
@@ -224,7 +226,7 @@ def label_failed_session_spans(
       (
           index
           for index, event in enumerate(ordered)
-          if event.get("status") == "ERROR"
+          if has_error_signal(event.get("status"))
       ),
       None,
   )
@@ -305,7 +307,7 @@ def label_native_run(
   gold_by_prompt: dict[str, Optional[list[dict[str, Any]]]] = {}
   for session_id in sorted(kept):
     events = kept[session_id]
-    if not any(e.get("event_type") == _COMPLETION_EVENT for e in events):
+    if not any(_event_type(event) == _COMPLETION_EVENT for event in events):
       continue
     prompt = _prompt_text(events)
     if prompt is None:

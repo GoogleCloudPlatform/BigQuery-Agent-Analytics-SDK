@@ -41,6 +41,7 @@ from pydantic import Field
 
 from ._telemetry import with_sdk_labels
 from .evaluators import _escape_sql_quoted
+from .event_semantics import ERROR_SQL_PREDICATE
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
@@ -282,7 +283,8 @@ LIMIT @top_k
 """
 
 # SQL: frequently unanswered questions
-_FREQUENTLY_UNANSWERED_QUERY = """\
+_FREQUENTLY_UNANSWERED_QUERY = (
+    """\
 WITH user_msgs AS (
   SELECT
     session_id,
@@ -299,11 +301,9 @@ WITH user_msgs AS (
 errors AS (
   SELECT DISTINCT session_id
   FROM `{project}.{dataset}.{table}`
-  WHERE (
-    ENDS_WITH(event_type, '_ERROR')
-    OR error_message IS NOT NULL
-    OR status = 'ERROR'
-  )
+  WHERE """
+    + ERROR_SQL_PREDICATE
+    + """
     AND {where}
 )
 SELECT
@@ -315,6 +315,7 @@ GROUP BY u.question
 ORDER BY frequency DESC
 LIMIT @top_k
 """
+)
 
 # SQL: semantic clustering via AI.GENERATE with typed output
 _AI_GENERATE_SEMANTIC_GROUPING_QUERY = """\

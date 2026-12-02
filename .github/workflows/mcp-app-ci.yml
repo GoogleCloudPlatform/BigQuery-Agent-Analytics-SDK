@@ -1,0 +1,65 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: MCP App CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'dashboards/mcp_app/**'
+      - '.github/workflows/mcp-app-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'dashboards/mcp_app/**'
+      - '.github/workflows/mcp-app-ci.yml'
+
+# Least privilege: build and test only, with no GCP credentials.
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-app-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: dashboards/mcp_app
+
+jobs:
+  build-and-test:
+    name: MCP App build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: dashboards/mcp_app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build UI bundle and server
+        run: |
+          npm run build
+          npm run build:server
+
+      - name: Run unit tests (no GCP credentials)
+        run: npm test
