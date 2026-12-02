@@ -29,7 +29,6 @@ import re
 import secrets
 import sys
 from typing import Any
-import unicodedata
 
 _DEMO_DIR = Path(__file__).resolve().parents[1]
 if str(_DEMO_DIR) not in sys.path:
@@ -44,6 +43,7 @@ from agent.prompts_and_scenarios import TOOL_FUNCTIONS  # noqa: E402
 from agent.tools import sanitized_tool_classifier  # noqa: E402
 from analytics.table_guard import assert_demo_table_ownership_or_absent  # noqa: E402
 from analytics.table_guard import ensure_demo_table_created_with_label  # noqa: E402
+from analytics.table_guard import validate_bq_identifiers as _guard_validate_bq_identifiers  # noqa: E402
 from analytics.trajectory_extractor import compute_ablation_metrics  # noqa: E402
 from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: E402
 from analytics.trajectory_extractor import summarize_ablation  # noqa: E402
@@ -55,44 +55,6 @@ _CONTRADICTION_FAIL_RE = re.compile(
     r"dispatched|rejected)\b",
     re.IGNORECASE,
 )
-
-
-_PROJECT_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
-_DATASET_ID_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z")
-_ALLOWED_TABLE_ID_CATEGORIES = frozenset(
-    {
-        "Lu",
-        "Ll",
-        "Lt",
-        "Lm",
-        "Lo",
-        "Mn",
-        "Mc",
-        "Me",
-        "Nd",
-        "Nl",
-        "No",
-        "Pc",
-        "Pd",
-        "Zs",
-    }
-)
-
-
-def _is_valid_bq_table_id(table_id: Any) -> bool:
-  """Returns True if table_id conforms to BigQuery table naming rules."""
-  if not isinstance(table_id, str):
-    return False
-  try:
-    encoded = table_id.encode("utf-8")
-  except UnicodeEncodeError:
-    return False
-  if not 1 <= len(encoded) <= 1024 or not table_id.strip():
-    return False
-  return all(
-      unicodedata.category(ch) in _ALLOWED_TABLE_ID_CATEGORIES
-      for ch in table_id
-  )
 
 
 def _validate_live_bq_identifiers(
@@ -112,17 +74,10 @@ def _validate_live_bq_identifiers(
       raise ValueError(f"Invalid BigQuery {ident_name}: {ident_val!r}")
   try:
     from analytics.seed_scale_benchmark import validate_bq_identifiers  # noqa: PLC0415
-
-    validate_bq_identifiers(project_id, dataset_id, table_id)
-    validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
   except ImportError:
-    if not _PROJECT_ID_RE.fullmatch(project_id):
-      raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
-    if not _DATASET_ID_RE.fullmatch(dataset_id):
-      raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
-    for tbl in (table_id, eval_turns_table):
-      if not _is_valid_bq_table_id(tbl):
-        raise ValueError(f"Invalid BigQuery table_id: {tbl!r}")
+    validate_bq_identifiers = _guard_validate_bq_identifiers
+  validate_bq_identifiers(project_id, dataset_id, table_id)
+  validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
 
 
 async def _shutdown_bqaa_plugin(plugin: Any) -> None:
