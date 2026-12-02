@@ -58,14 +58,27 @@ def test_loads_nothing_from_the_network(name):
 def _scheme_relative_urls(text):
   """Returns scheme-relative references ("//host/path") found in `text`.
 
-  These load over the network too. A reference counts when it follows a
-  quote, a backtick, "=", or "(" (optionally with spaces after "=" or "("),
-  which is how a URL appears in a string, an HTML attribute, or CSS url().
-  The host can be dotted or dotless and can contain "_". A comment such as
-  "//TODO" or "//console.log(x)" follows whitespace or a line start, so it
-  isn't one.
+  These load over the network too. A reference counts:
+
+  - after a quote or backtick, with any host;
+  - directly after "=" or "(", with any host (as in `src=//intranet/x.js` or
+    `url(//intranet/bg.png)`);
+  - after whitespace, a comma, "=", or "(", when the host is dotted and is
+    followed by a path, port, quote, or ")" (as in the second candidate of
+    `srcset="a.png 1x, //cdn.example.com/b.png 2x"`).
+
+  A comment such as "//TODO", "const x = //TODO", or "//console.log(x)" isn't
+  one, and the pattern never reads across a line break.
   """
-  return re.findall(r"""(?:["'`]|[=(]\s*)(//[\w-]+(?:\.[\w-]+)*)""", text)
+  host = r"[\w-]+(?:\.[\w-]+)*"
+  dotted = r"[\w-]+(?:\.[\w-]+)+"
+  found = re.findall(
+      rf"""(?:["'`]|[=(])(//{host})"""
+      rf"""|(?:^|[ \t,=(])(//{dotted})(?=[/:"'`)])""",
+      text,
+      re.MULTILINE,
+  )
+  return [first or second for first, second in found]
 
 
 @pytest.mark.parametrize(
@@ -81,6 +94,9 @@ def _scheme_relative_urls(text):
         "<img src=//localhost/p.gif>",
         "<img src=//my_cdn.example.com/p.gif>",
         "url(//intranet/bg.png)",
+        'srcset="a.png 1x, //cdn.example.com/b.png 2x"',
+        'src=" //cdn.example.com/x.js"',
+        "const u = //cdn.example.com/x.js;",
     ],
 )
 def test_scheme_relative_pattern_catches(snippet):
@@ -97,6 +113,9 @@ def test_scheme_relative_pattern_catches(snippet):
         "const re = /\\/\\//;",
         "//console.log('preview');",
         "  //app.js keeps this in sync",
+        "const x = //TODO",
+        "f( //TODO",
+        "foo(\n//TODO later",
     ],
 )
 def test_scheme_relative_pattern_ignores(snippet):
@@ -109,10 +128,10 @@ def test_stylesheet_imports_nothing():
   assert "url(" not in css
 
 
-# Elements that load a URL when written as markup.
+# Elements that load a URL when written as markup. An input loads one only
+# as type=image, so it's matched separately.
 _LOADING_TAGS = (
-    "img|image|script|iframe|frame|audio|video|source|track|object|embed"
-    "|link|input"
+    "img|image|script|iframe|frame|audio|video|source|track|object|embed|link"
 )
 
 
@@ -120,10 +139,16 @@ def _loading_markup(script):
   """Returns loading tags written as markup in `script`.
 
   A tag counts only when "<" is directly followed by the tag name and then
-  whitespace, "/", or ">", so comparisons such as "i < source.length" aren't
+  whitespace, "/", ">", the end of a string, an escape such as "\\n", or a
+  template placeholder, so comparisons such as "i < source.length" aren't
   markup.
   """
-  return re.findall(rf"<({_LOADING_TAGS})(?=[\s/>])", script, re.IGNORECASE)
+  end = r"""(?=[\s/>"'`\\]|\$\{)"""
+  tags = re.findall(rf"<({_LOADING_TAGS}){end}", script, re.IGNORECASE)
+  inputs = re.findall(
+      r"""<input\b[^>]*\btype\s*=\s*["']?image""", script, re.IGNORECASE
+  )
+  return tags + ["input type=image"] * len(inputs)
 
 
 @pytest.mark.parametrize(
@@ -134,6 +159,9 @@ def _loading_markup(script):
         "'<input type=image src=x>'",
         "'<track src=x>'",
         "'<frame src=x>'",
+        "'<img'",
+        "'<img\\n src=x>'",
+        "`<img${attrs}>`",
     ],
 )
 def test_loading_markup_pattern_catches(snippet):
@@ -146,6 +174,8 @@ def test_loading_markup_pattern_catches(snippet):
         "for (let i = 0; i < source.length; i++) {}",
         "// stop once kept < source.length",
         "if (a<source.length) {}",
+        "'<input type=\"search\">'",
+        "if (used<input && input < limit) {}",
     ],
 )
 def test_loading_markup_pattern_ignores(snippet):

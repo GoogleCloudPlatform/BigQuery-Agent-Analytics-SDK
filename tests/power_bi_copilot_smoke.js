@@ -791,7 +791,7 @@ els.btnExportCsv.fire('click');
 check(downloads[downloads.length - 1] === shapeCsv2, 'whitespace shapes round-trip');
 
 // The export marker is versioned (see the #682 cases for older versions).
-check(/,v3\r\n/.test(shapeCsv2 + '\r\n'), 'export rows carry guard version v3');
+check(/,v4\r\n/.test(shapeCsv2 + '\r\n'), 'export rows carry guard version v4');
 
 // A missing event type is UNKNOWN in the copied SQL, as on the page.
 els.promptInput.value = 'Compare events by event type as a pie';
@@ -868,9 +868,10 @@ check(searchCount('\'--timeout') === 0 && searchCount('--timeout requires') === 
 check(searchCount('\'@literal') === 1, 'a literal leading apostrophe in v1 data stays');
 els.btnExportCsv.fire('click');
 const v1AsV3 = parseCsvRows(downloads[downloads.length - 1]);
-check(v1AsV3.find((r) => r.event_type === 'TOOL_ERROR').user_id === '\'@ops' &&
-    v1AsV3.every((r) => r.copilot_formula_guard === 'v3'),
-    'v1 data exports again as v3');
+const v1ToolRow = v1AsV3.find((r) => r.event_type === 'TOOL_ERROR');
+check(v1ToolRow !== undefined && v1ToolRow.user_id === '\'@ops' &&
+    v1AsV3.every((r) => r.copilot_formula_guard === 'v4'),
+    'v1 data exports again as the current version');
 
 // An unknown guard version is kept as written.
 importRows(V1_EXPORT.replace(/,v1(?=\r\n|$)/g, ',v9'));
@@ -898,6 +899,53 @@ for (const [i, [raw, guarded]] of shapes3.entries()) {
 check(/Loaded 10 rows\./.test(importRows(shapeCsv3)), 'all v3 shapes re-import');
 els.btnExportCsv.fire('click');
 check(downloads[downloads.length - 1] === shapeCsv3, 'v3 shapes round-trip');
+
+// ===== Follow-ups from issue #686 =====
+
+// Real exports from the v2 (262def4) and v3 (0528a67) exporters, with values
+// on which the rule sets disagree. Decoding each with its own rules must
+// give back exactly the original values: importing the fixture and exporting
+// again has to match importing the original values as JSON and exporting.
+const FIXTURE_VALUES = ['a;\rb', '\'"=1+1', '\'\nplain', '\u00a0=1', 'x\n=1+1;y',
+  'x; "=1+1;', '\'@literal', '@ops'];
+const exportOf = (text) => {
+  importRows(text);
+  els.tableSearch.value = '';
+  els.btnExportCsv.fire('click');
+  return downloads[downloads.length - 1];
+};
+const fromValues = exportOf(JSON.stringify(FIXTURE_VALUES.map((v, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE',
+  agent: `fx${i}`, error_message: v}))));
+const V2_EXPORT = "timestamp,event_date,event_type,agent,model,tool,user_id,session_id,invocation_id,trace_id,span_id,status,error_message,is_truncated,total_ms,ttft_ms,prompt_tokens,cached_tokens,candidates_tokens,thoughts_tokens,total_tokens,copilot_formula_guard\r\n2026-07-16T10:00:07.000Z,2026-07-16,LLM_RESPONSE,fx7,,,,,,,row-7,OK,'@ops,false,,,,,,,,v2\r\n2026-07-16T10:00:06.000Z,2026-07-16,LLM_RESPONSE,fx6,,,,,,,row-6,OK,''@literal,false,,,,,,,,v2\r\n2026-07-16T10:00:05.000Z,2026-07-16,LLM_RESPONSE,fx5,,,,,,,row-5,OK,\"x; \"\"=1+1;\",false,,,,,,,,v2\r\n2026-07-16T10:00:04.000Z,2026-07-16,LLM_RESPONSE,fx4,,,,,,,row-4,OK,\"x\n=1+1;y\",false,,,,,,,,v2\r\n2026-07-16T10:00:03.000Z,2026-07-16,LLM_RESPONSE,fx3,,,,,,,row-3,OK,'\u00a0=1,false,,,,,,,,v2\r\n2026-07-16T10:00:02.000Z,2026-07-16,LLM_RESPONSE,fx2,,,,,,,row-2,OK,\"'\nplain\",false,,,,,,,,v2\r\n2026-07-16T10:00:01.000Z,2026-07-16,LLM_RESPONSE,fx1,,,,,,,row-1,OK,\"'\"\"=1+1\",false,,,,,,,,v2\r\n2026-07-16T10:00:00.000Z,2026-07-16,LLM_RESPONSE,fx0,,,,,,,row-0,OK,\"a;\rb\",false,,,,,,,,v2";
+const V3_EXPORT = "timestamp,event_date,event_type,agent,model,tool,user_id,session_id,invocation_id,trace_id,span_id,status,error_message,is_truncated,total_ms,ttft_ms,prompt_tokens,cached_tokens,candidates_tokens,thoughts_tokens,total_tokens,copilot_formula_guard\r\n2026-07-16T10:00:07.000Z,2026-07-16,LLM_RESPONSE,fx7,,,,,,,row-7,OK,'@ops,false,,,,,,,,v3\r\n2026-07-16T10:00:06.000Z,2026-07-16,LLM_RESPONSE,fx6,,,,,,,row-6,OK,''@literal,false,,,,,,,,v3\r\n2026-07-16T10:00:05.000Z,2026-07-16,LLM_RESPONSE,fx5,,,,,,,row-5,OK,\"x; \"\"=1+1;\",false,,,,,,,,v3\r\n2026-07-16T10:00:04.000Z,2026-07-16,LLM_RESPONSE,fx4,,,,,,,row-4,OK,\"x\n=1+1;y\",false,,,,,,,,v3\r\n2026-07-16T10:00:03.000Z,2026-07-16,LLM_RESPONSE,fx3,,,,,,,row-3,OK,'\u00a0=1,false,,,,,,,,v3\r\n2026-07-16T10:00:02.000Z,2026-07-16,LLM_RESPONSE,fx2,,,,,,,row-2,OK,\"''\nplain\",false,,,,,,,,v3\r\n2026-07-16T10:00:01.000Z,2026-07-16,LLM_RESPONSE,fx1,,,,,,,row-1,OK,\"''\"\"=1+1\",false,,,,,,,,v3\r\n2026-07-16T10:00:00.000Z,2026-07-16,LLM_RESPONSE,fx0,,,,,,,row-0,OK,\"a;\rb\",false,,,,,,,,v3";
+check(exportOf(V2_EXPORT) === fromValues, 'a v2 export decodes exactly with the v2 rules');
+check(exportOf(V3_EXPORT) === fromValues, 'a v3 export decodes exactly with the v3 rules');
+// Decoding with the wrong rules would change some values.
+check(exportOf(V2_EXPORT.replace(/,v2(?=\r\n|$)/g, ',v3')) !== fromValues,
+    'the fixture values tell the v2 and v3 rules apart');
+
+// The current version guards a formula after a line break inside a cell and
+// after a space and a quote.
+const fromValuesRows = parseCsvRows(fromValues);
+const fxRow = (i) => fromValuesRows.find((r) => r.agent === `fx${i}`) || {};
+check(fxRow(4).error_message === 'x\n\'=1+1;y', `a formula after a line break is guarded: ${
+    JSON.stringify(fxRow(4).error_message)}`);
+check(fxRow(5).error_message === 'x;\' "=1+1;', `a formula after a space and a quote is guarded: ${
+    JSON.stringify(fxRow(5).error_message)}`);
+
+// v1 was written by three exporters with different rules; a cell they
+// would decode differently is kept as written. This one is a tab-indented
+// SQL literal from the earliest exporters.
+const ambiguous = 'SELECT\n\t\'@ops\' AS owner';
+const v1Header = V1_EXPORT.slice(0, V1_EXPORT.indexOf('\r\n'));
+const ambiguousCsv = v1Header + '\r\n' + [
+  '2026-07-16T10:00:00.000Z', '2026-07-16', 'LLM_RESPONSE', 'amb', '', '', '',
+  '', '', '', 'row-0', 'OK', `"${ambiguous}"`, 'false', '', '', '', '', '', '',
+  '', 'v1'].join(',');
+check(exportOf(ambiguousCsv) === exportOf(JSON.stringify([{
+  timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'amb',
+  error_message: ambiguous}])), 'an ambiguous v1 cell is kept as written');
 
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);
