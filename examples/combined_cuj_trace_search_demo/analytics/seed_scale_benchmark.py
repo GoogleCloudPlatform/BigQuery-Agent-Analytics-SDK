@@ -33,25 +33,15 @@ import sys
 from typing import Any
 
 from analytics.table_guard import _is_bq_not_found_error
+from analytics.table_guard import ALLOWED_TABLE_ID_CATEGORIES as ALLOWED_TABLE_ID_CATEGORIES
 from analytics.table_guard import apply_demo_table_label
 from analytics.table_guard import assert_demo_table_ownership_or_absent
 from analytics.table_guard import DEMO_OWNERSHIP_LABEL_KEY
 from analytics.table_guard import DEMO_OWNERSHIP_LABEL_VALUE
+from analytics.table_guard import is_valid_bq_table_id as is_valid_bq_table_id
+from analytics.table_guard import validate_bq_identifiers as validate_bq_identifiers
 
-_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_DATASET_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
-
-
-def validate_bq_identifiers(
-    project_id: str, dataset_id: str, table_id: str
-) -> None:
-  """Validates BigQuery project, dataset, and table identifiers."""
-  if not _PROJECT_ID_RE.match(project_id):
-    raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
-  if not _DATASET_TABLE_ID_RE.match(dataset_id):
-    raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
-  if not _DATASET_TABLE_ID_RE.match(table_id):
-    raise ValueError(f"Invalid BigQuery table_id: {table_id!r}")
+_DATASET_TABLE_ID_RE = re.compile(r"\A[A-Za-z0-9_]+\Z")
 
 
 _ARCHETYPES: tuple[dict[str, Any], ...] = (
@@ -258,7 +248,11 @@ def seed_scale_rows_to_bigquery(
   validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
   if isinstance(count, bool) or count < 0:
     raise ValueError("count must be non-negative")
-  if not prefix or not _DATASET_TABLE_ID_RE.match(prefix):
+  if (
+      not isinstance(prefix, str)
+      or not prefix
+      or not _DATASET_TABLE_ID_RE.fullmatch(prefix)
+  ):
     raise ValueError(f"Invalid synthetic row prefix: {prefix!r}")
   _ = location  # Caller initializes BigQuery client in the target location.
   existed_owned = assert_demo_table_ownership_or_absent(

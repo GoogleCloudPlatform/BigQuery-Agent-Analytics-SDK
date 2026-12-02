@@ -568,7 +568,7 @@ bqca_evaluator = BQCAPerformanceEvaluator(
 
 - **Symptom:** `client.evaluate(SystemEvaluator.error_rate())` reports `0` errors on sessions that failed with `429 RESOURCE_EXHAUSTED` or SQL errors.
 - **Root Cause:** Stock `SystemEvaluator.error_rate()` in v0.5.4 only counts `event_type = 'TOOL_ERROR'`. Because BQCA logs `INVOCATION_ERROR`, `AGENT_ERROR`, and `LLM_ERROR` (with `status = 'ERROR'` and `content IS NULL`) rather than `TOOL_ERROR`, `SystemEvaluator.error_rate()` does not count BQCA error events.
-- **Copy-Paste Fix:** Query `bqaa.ERROR_SQL_PREDICATE` (`status = 'ERROR' OR error_message IS NOT NULL OR ENDS_WITH(event_type, '_ERROR')`) and check `LLM_RESPONSE.attributes.finish_reason != 'STOP'` as implemented in Cell `8.1` (`Cell [28]`):
+- **Copy-Paste Fix:** Query `bqaa.ERROR_SQL_PREDICATE` (matches rows whose `event_type` ends with `_ERROR`, whose `status` is `'ERROR'`, or whose `error_message` is not blank or a missing-value placeholder such as `null` or `nan`) and check `LLM_RESPONSE.attributes.finish_reason != 'STOP'` as implemented in Cell `8.1` (`Cell [28]`):
 
 ```python
 errors_df = run_sql(f"""

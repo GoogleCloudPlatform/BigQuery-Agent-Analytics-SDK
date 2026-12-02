@@ -72,6 +72,15 @@ class TestIsErrorEvent:
         is_error_event("TOOL_ERROR", error_message="x", status="ERROR") is True
     )
 
+  def test_nullable_status_and_missing_messages_are_not_errors(self):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+
+    for message in (None, "", "  ", np.nan, pd.NA):
+      assert is_error_event("LLM_REQUEST", message, pd.NA) is False
+    assert is_error_event("LLM_REQUEST", status=np.str_("ERROR")) is True
+    assert is_error_event("LLM_REQUEST", "oops", pd.NA) is True
+
 
 # ------------------------------------------------------------------ #
 # Event Semantics: tool_outcome                                        #
@@ -94,6 +103,11 @@ class TestToolOutcome:
 
   def test_unknown_type(self):
     assert tool_outcome("OTHER") == "in_progress"
+
+  def test_nullable_status_is_not_an_error(self):
+    pd = pytest.importorskip("pandas")
+
+    assert tool_outcome("TOOL_COMPLETED", pd.NA) == "success"
 
 
 # ------------------------------------------------------------------ #

@@ -41,9 +41,9 @@ from agent.prompts_and_scenarios import DemoScenario  # noqa: E402
 from agent.prompts_and_scenarios import ROOT_AGENT_NAME  # noqa: E402
 from agent.prompts_and_scenarios import TOOL_FUNCTIONS  # noqa: E402
 from agent.tools import sanitized_tool_classifier  # noqa: E402
-from analytics.table_guard import _is_bq_not_found_error  # noqa: E402
-from analytics.table_guard import apply_demo_table_label  # noqa: E402
 from analytics.table_guard import assert_demo_table_ownership_or_absent  # noqa: E402
+from analytics.table_guard import ensure_demo_table_created_with_label  # noqa: E402
+from analytics.table_guard import validate_bq_identifiers as _guard_validate_bq_identifiers  # noqa: E402
 from analytics.trajectory_extractor import compute_ablation_metrics  # noqa: E402
 from analytics.trajectory_extractor import scrub_sensitive_text  # noqa: E402
 from analytics.trajectory_extractor import summarize_ablation  # noqa: E402
@@ -57,10 +57,6 @@ _CONTRADICTION_FAIL_RE = re.compile(
 )
 
 
-_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_DATASET_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
-
-
 def _validate_live_bq_identifiers(
     project_id: str,
     dataset_id: str,
@@ -68,19 +64,20 @@ def _validate_live_bq_identifiers(
     eval_turns_table: str,
 ) -> None:
   """Validates BigQuery identifiers before DDL/SQL interpolation."""
+  for ident_name, ident_val in (
+      ("project_id", project_id),
+      ("dataset_id", dataset_id),
+      ("table_id", table_id),
+      ("table_id", eval_turns_table),
+  ):
+    if not isinstance(ident_val, str):
+      raise ValueError(f"Invalid BigQuery {ident_name}: {ident_val!r}")
   try:
     from analytics.seed_scale_benchmark import validate_bq_identifiers  # noqa: PLC0415
-
-    validate_bq_identifiers(project_id, dataset_id, table_id)
-    validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
   except ImportError:
-    if not _PROJECT_ID_RE.match(project_id):
-      raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
-    if not _DATASET_TABLE_ID_RE.match(dataset_id):
-      raise ValueError(f"Invalid BigQuery dataset_id: {dataset_id!r}")
-    for tbl in (table_id, eval_turns_table):
-      if not _DATASET_TABLE_ID_RE.match(tbl):
-        raise ValueError(f"Invalid BigQuery table_id: {tbl!r}")
+    validate_bq_identifiers = _guard_validate_bq_identifiers
+  validate_bq_identifiers(project_id, dataset_id, table_id)
+  validate_bq_identifiers(project_id, dataset_id, eval_turns_table)
 
 
 async def _shutdown_bqaa_plugin(plugin: Any) -> None:
@@ -340,21 +337,16 @@ async def _run_live_scenarios(
 
   _configure_vertex_env(project_id, agent_location)
   bq_probe_client = bigquery.Client(project=project_id, location=location)
-  # Fail fast before loading ADK or spending LLM calls if eval_turns_table is
-  # pre-existing and unowned, or if the events_fqn probe fails with non-404.
+  # Fail fast before loading ADK or spending LLM calls if either table is
+  # pre-existing and unowned, or if either probe fails with non-404.
   assert_demo_table_ownership_or_absent(
       bq_probe_client, project_id, dataset_id, eval_turns_table
   )
-  events_fqn = f"{project_id}.{dataset_id}.{table_id}"
-  try:
-    bq_probe_client.get_table(events_fqn)
-    events_pre_existed = True
-  except Exception as exc:
-    if _is_bq_not_found_error(exc):
-      events_pre_existed = False
-    else:
-      raise
+  events_existed_owned = assert_demo_table_ownership_or_absent(
+      bq_probe_client, project_id, dataset_id, table_id
+  )
 
+  from google.adk.plugins import bigquery_agent_analytics_plugin as bqaa_plugin_mod  # noqa: PLC0415
   from google.adk.plugins.bigquery_agent_analytics_plugin import BigQueryAgentAnalyticsPlugin  # noqa: PLC0415
   from google.adk.plugins.bigquery_agent_analytics_plugin import BigQueryLoggerConfig  # noqa: PLC0415
 
@@ -368,6 +360,31 @@ async def _run_live_scenarios(
       flush_on_run_end=True,
       tool_result_classifier=sanitized_tool_classifier,
   )
+  if not events_existed_owned:
+    events_fqn = f"{project_id}.{dataset_id}.{table_id}"
+    schema_fn = getattr(bqaa_plugin_mod, "get_events_schema", None)
+    if not callable(schema_fn):
+      schema_fn = getattr(bqaa_plugin_mod, "_get_events_schema", None)
+    schema = schema_fn() if callable(schema_fn) else None
+    if not schema or not any(
+        getattr(field, "name", None) == "timestamp" for field in schema
+    ):
+      raise RuntimeError(
+          "Unable to resolve BigQueryAgentAnalyticsPlugin events schema with"
+          " timestamp field; refusing to create an unpartitioned agent_events"
+          " table."
+      )
+    events_table_obj = bigquery.Table(events_fqn, schema=schema)
+    events_table_obj.time_partitioning = bigquery.TimePartitioning(
+        type_=bigquery.TimePartitioningType.DAY,
+        field="timestamp",
+    )
+    clustering_fields = getattr(config, "clustering_fields", None)
+    if clustering_fields:
+      events_table_obj.clustering_fields = list(clustering_fields)
+    ensure_demo_table_created_with_label(
+        bq_probe_client, events_table_obj, project_id, dataset_id, table_id
+    )
   plugin = BigQueryAgentAnalyticsPlugin(
       project_id=project_id,
       dataset_id=dataset_id,
@@ -420,9 +437,6 @@ async def _run_live_scenarios(
   finally:
     await _shutdown_bqaa_plugin(plugin)
 
-  if not events_pre_existed:
-    apply_demo_table_label(bq_probe_client, project_id, dataset_id, table_id)
-
   eval_turns = _materialize_and_fetch_live_eval_turns(
       project_id=project_id,
       dataset_id=dataset_id,
@@ -464,6 +478,7 @@ def _assemble_run_payload(
     project_id: str,
     dataset_id: str,
     table_id: str,
+    eval_turns_table: str = "eval_turns",
     location: str,
     agent_location: str,
     model_name: str,
@@ -480,6 +495,7 @@ def _assemble_run_payload(
       "project_id": project_id,
       "dataset_id": dataset_id,
       "table_id": table_id,
+      "eval_turns_table": eval_turns_table,
       "location": location,
       "agent_location": agent_location,
       "model_name": model_name,
@@ -511,6 +527,9 @@ async def run_demo_async(
     output_json: str | Path | None = None,
 ) -> dict[str, Any]:
   """Async entrypoint executing the 8 scenarios in live or mock-live mode."""
+  _validate_live_bq_identifiers(
+      project_id, dataset_id, table_id, eval_turns_table
+  )
   if mock_live:
     session_ids, eval_turns, scenario_runs, mock_events_count = (
         _prepare_mock_live_runs(user_id=user_id, model_name=model_name)
@@ -533,6 +552,7 @@ async def run_demo_async(
       project_id=project_id,
       dataset_id=dataset_id,
       table_id=table_id,
+      eval_turns_table=eval_turns_table,
       location=location,
       agent_location=agent_location,
       model_name=model_name,
@@ -560,14 +580,14 @@ def run_demo(
     output_json: str | Path | None = None,
 ) -> dict[str, Any]:
   """Executes the 8 scenarios in live BigQuery mode or --mock-live mode."""
+  _validate_live_bq_identifiers(
+      project_id, dataset_id, table_id, eval_turns_table
+  )
   if mock_live:
     session_ids, eval_turns, scenario_runs, mock_events_count = (
         _prepare_mock_live_runs(user_id=user_id, model_name=model_name)
     )
   else:
-    _validate_live_bq_identifiers(
-        project_id, dataset_id, table_id, eval_turns_table
-    )
     live_coro = _run_live_scenarios(
         project_id=project_id,
         dataset_id=dataset_id,
@@ -599,6 +619,7 @@ def run_demo(
       project_id=project_id,
       dataset_id=dataset_id,
       table_id=table_id,
+      eval_turns_table=eval_turns_table,
       location=location,
       agent_location=agent_location,
       model_name=model_name,

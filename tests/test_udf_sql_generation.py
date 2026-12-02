@@ -245,6 +245,20 @@ class TestBodyParity:
     for et, em, st in cases:
       assert fn(et, em, st) == is_error_event(et, em, st)
 
+  def test_is_error_event_parity_pandas_values(self):
+    from bigquery_agent_analytics.udf_kernels import is_error_event
+
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    fn = self._exec_udf("bqaa_is_error_event")
+    cases = [
+        ("LLM_REQUEST", pd.NA, pd.NA),
+        ("LLM_REQUEST", "", pd.NA),
+        ("LLM_REQUEST", None, np.str_("ERROR")),
+    ]
+    for et, em, st in cases:
+      assert fn(et, em, st) == is_error_event(et, em, st)
+
   def test_tool_outcome_parity(self):
     from bigquery_agent_analytics.udf_kernels import tool_outcome
 
@@ -257,6 +271,13 @@ class TestBodyParity:
     ]
     for et, st in cases:
       assert fn(et, st) == tool_outcome(et, st)
+
+  def test_tool_outcome_parity_pandas_values(self):
+    from bigquery_agent_analytics.udf_kernels import tool_outcome
+
+    pd = pytest.importorskip("pandas")
+    fn = self._exec_udf("bqaa_tool_outcome")
+    assert fn("TOOL_COMPLETED", pd.NA) == tool_outcome("TOOL_COMPLETED", pd.NA)
 
   def test_extract_response_text_parity(self):
     from bigquery_agent_analytics.udf_kernels import extract_response_text
