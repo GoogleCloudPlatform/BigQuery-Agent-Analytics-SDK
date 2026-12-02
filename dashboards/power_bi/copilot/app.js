@@ -693,17 +693,34 @@
   }
 
   // A spreadsheet can split a cell at ";" or a tab, so each piece between
-  // those separators (and the cell start) is checked on its own. A piece
-  // would run as a formula when, after any apostrophes and any whitespace
-  // (including no-break and ideographic spaces and a BOM), it starts with
-  // = + - @ or their full-width forms. Pieces never contain a separator, so
-  // the whitespace can't swallow a tab.
+  // those separators (and the cell start) is checked on its own. Pieces never
+  // contain a separator, so leading whitespace can't swallow a tab.
   const CELL_SEPARATORS = /([;\t])/;
-  const FORMULA_PIECE = /^'*[\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/;
-  // At the start of the cell only, a CR or a tab also starts a formula in
-  // some spreadsheets. (A CR after ";" is ordinary CRLF text, so it isn't
-  // guarded there.)
-  const CELL_START_LEAD = /^'*[\r\t]/;
+
+  // Guard rules by export version. Export always writes GUARD_VERSION; import
+  // reverses each row with the rules of the version it was written with, so
+  // files from earlier revisions keep decoding correctly.
+  //   piece: a piece that would run as a formula and gets one more leading
+  //          apostrophe.
+  //   start: a cell start that would run as a formula; the whole cell gets
+  //          one more leading apostrophe.
+  const GUARD_RULES = {
+    // = + - @ after ASCII spaces or line breaks, or a CR.
+    v1: {piece: /^'*(?:[ \n\r\f\v]*[=+\-@]|\r)/, start: null},
+    // Any ECMAScript whitespace or a BOM, full-width triggers too; a CR or tab
+    // only at the cell start.
+    v2: {
+      piece: /^'*[\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/,
+      start: /^'*[\r\t]/,
+    },
+    // As v2, plus a leading double quote before the trigger (some
+    // spreadsheets may drop it once the cell is split), U+0085 as
+    // whitespace, and an LF at the cell start.
+    v3: {
+      piece: /^['"]*[\s\uFEFF\u0085]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/,
+      start: /^'*[\r\n\t]/,
+    },
+  };
 
   // Formats one CSV field per RFC 4180: doubles embedded quotes and quotes any
   // field that contains a comma, quote, CR, or LF. Text that a spreadsheet
@@ -713,27 +730,30 @@
   // leading apostrophe, right after the last separator before it. A piece
   // that already starts with apostrophes still counts, so the guard is
   // reversible: unguardText() removes exactly one apostrophe per such piece.
-  function guardText(text) {
+  function guardText(text, rules = GUARD_RULES[GUARD_VERSION]) {
     const pieces = text.split(CELL_SEPARATORS).map((piece, i) =>
-        (i % 2 === 0 && FORMULA_PIECE.test(piece) ? `'${piece}` : piece))
+        (i % 2 === 0 && rules.piece.test(piece) ? `'${piece}` : piece))
         .join('');
     // The cell-start rule adds one more apostrophe in front of everything.
-    return CELL_START_LEAD.test(text) ? `'${pieces}` : pieces;
+    return rules.start && rules.start.test(text) ? `'${pieces}` : pieces;
   }
 
-  function unguardPieces(cell) {
+  function unguardPieces(cell, rules) {
     return cell.split(CELL_SEPARATORS).map((piece, i) =>
         (i % 2 === 0 && piece.startsWith('\'') &&
-         FORMULA_PIECE.test(piece.slice(1)) ? piece.slice(1) : piece))
+         rules.piece.test(piece.slice(1)) ? piece.slice(1) : piece))
         .join('');
   }
 
-  // Reverses guardText(). Tries the possible originals and keeps the one that
-  // guards back to the exact cell, so the result is always consistent.
-  function unguardText(cell) {
-    const candidates = [unguardPieces(cell)];
-    if (cell.startsWith('\'')) candidates.unshift(unguardPieces(cell.slice(1)));
-    return candidates.find((c) => guardText(c) === cell) ?? cell;
+  // Reverses guardText() for the given rules. Tries the possible originals
+  // and keeps the one that guards back to the exact cell, so the result is
+  // always consistent.
+  function unguardText(cell, rules = GUARD_RULES[GUARD_VERSION]) {
+    const candidates = [unguardPieces(cell, rules)];
+    if (cell.startsWith('\'')) {
+      candidates.unshift(unguardPieces(cell.slice(1), rules));
+    }
+    return candidates.find((c) => guardText(c, rules) === cell) ?? cell;
   }
 
   function csvCell(v) {
@@ -745,9 +765,8 @@
   // Export CSV adds this last column to mark that its text cells carry the
   // formula guard; import removes the guard only when it's present.
   const GUARD_COLUMN = 'copilot_formula_guard';
-  // Bumped when the guard rules change; import only reverses rows written
-  // with the current rules.
-  const GUARD_VERSION = 'v2';
+  // The version Export CSV writes; see GUARD_RULES.
+  const GUARD_VERSION = 'v3';
 
   // The data columns Export CSV writes, in order.
   const EXPORT_COLUMNS = [
@@ -2197,10 +2216,13 @@
       // 21 data columns.
       const ownExport = header[header.length - 1] === GUARD_COLUMN;
       records = table.map((cells) => {
-        // Only rows marked with the current guard version are reversed.
-        const guarded = ownExport && cells[header.length - 1] === GUARD_VERSION;
-        return Object.fromEntries(header.map((h, i) =>
-            [h, guarded ? unguardText(cells[i] ?? '') : (cells[i] ?? '')]));
+        // Each row is reversed with the rules of the version it was written
+        // with; a row with an unknown version is kept as written.
+        const marker = cells[header.length - 1];
+        const rules = ownExport && Object.hasOwn(GUARD_RULES, marker) ?
+            GUARD_RULES[marker] : null;
+        return Object.fromEntries(header.map((h, i) => [h, rules ?
+            unguardText(cells[i] ?? '', rules) : (cells[i] ?? '')]));
       });
     }
     if (!Array.isArray(records) || !records.length) throw new Error('No rows found.');
