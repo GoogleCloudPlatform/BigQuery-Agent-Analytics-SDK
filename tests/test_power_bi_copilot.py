@@ -51,12 +51,50 @@ def test_loads_nothing_from_the_network(name):
   text = _read(name)
   urls = re.findall(r"https?://[^\s\"'<>)]+", text)
   assert set(urls) <= {"https://www.apache.org/licenses/LICENSE-2.0"}, urls
-  # Scheme-relative references ("//host/path") load over the network too,
-  # including in template literals and for hosts without a dot.
-  relative = re.findall(
-      r"""(?<=["'`(=,\s])//[A-Za-z0-9][\w.-]*(?=[/:"'`)\s]|$)""", text
-  )
+  relative = _scheme_relative_urls(text)
   assert not relative, relative
+
+
+def _scheme_relative_urls(text):
+  """Returns scheme-relative references ("//host/path") found in `text`.
+
+  These load over the network too. A dotted host counts unless a word
+  character, colon, or slash comes right before it; a dotless host counts
+  only right after a quote or template opener, so a comment such as
+  "//TODO" isn't one.
+  """
+  dotted = re.findall(r"(?<![\w:/])//[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", text)
+  dotless = re.findall(r"""(?<=["'`])//[A-Za-z0-9][\w-]*(?![\w.])""", text)
+  return dotted + dotless
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "<img src=//cdn.example.com>",
+        "'//cdn.example.com?v=1'",
+        "'//cdn.example.com#x'",
+        "`//cdn.example.com/x.js`",
+        "'//intranet/beacon'",
+        "url(//fonts.example.com/css)",
+    ],
+)
+def test_scheme_relative_pattern_catches(snippet):
+  assert _scheme_relative_urls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "  //TODO: tidy this up",
+        "x = 1; //FIXME later",
+        "// see the docs",
+        "https://www.apache.org/licenses/LICENSE-2.0",
+        "const re = /\\/\\//;",
+    ],
+)
+def test_scheme_relative_pattern_ignores(snippet):
+  assert not _scheme_relative_urls(snippet), snippet
 
 
 def test_stylesheet_imports_nothing():
@@ -69,16 +107,26 @@ def test_script_uses_no_network_apis():
   script = _read("app.js")
   apis = re.findall(
       r"\b(fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon"
-      r"|importScripts|import\s*\(|new\s+Image\b|Worker\s*\()",
+      r"|importScripts|import\s*\(|new\s+Image\b|new\s+Audio\b"
+      r"|(?:Shared)?Worker\s*\(|serviceWorker)",
       script,
   )
   assert not apis, apis
+  # Markup that loads a URL isn't written into the page (such as through
+  # innerHTML); the charts are inline SVG.
+  tags = re.findall(
+      r"<\s*(img|script|iframe|audio|video|source|object|embed|link)\b",
+      script,
+      re.IGNORECASE,
+  )
+  assert not tags, tags
   # Elements that can load a URL (img, script, iframe, ...) are never
   # created; the page only builds div and a elements.
-  created = set(re.findall(r"createElement\(\s*['\"`](\w+)['\"`]", script))
+  created = set(re.findall(r"createElement\s*\(\s*['\"`](\w+)['\"`]", script))
   assert created <= {"div", "a"}, created
-  assert "createElement(" not in re.sub(
-      r"createElement\(\s*['\"`]\w+['\"`]\s*\)", "", script
+  assert not re.search(
+      r"createElement\s*\(",
+      re.sub(r"createElement\s*\(\s*['\"`]\w+['\"`]\s*\)", "", script),
   ), "createElement with a computed tag"
 
 
