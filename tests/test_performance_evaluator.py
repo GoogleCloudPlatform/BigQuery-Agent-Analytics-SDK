@@ -242,6 +242,17 @@ class TestTraceEvent:
     assert event.content == expected
     assert type(event.content) is expected_type
 
+  def test_from_bigquery_row_normalizes_nested_numpy_nan_content(self):
+    np = pytest.importorskip("numpy")
+    event = TraceEvent.from_bigquery_row(
+        {"content": {"response": {"score": np.float32("nan")}}}
+    )
+
+    assert event.content == {"response": {"score": None}}
+    assert json.loads(json.dumps(event.content, allow_nan=False)) == {
+        "response": {"score": None}
+    }
+
   def test_from_bigquery_row_keeps_plain_python_content_object(self):
     row_content = {"text": "hello"}
 
