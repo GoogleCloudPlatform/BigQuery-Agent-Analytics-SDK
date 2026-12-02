@@ -49,8 +49,8 @@ bumps ten of its npm packages (#642–#645, #647–#651, #653) and
 `react-router` in `dashboards/web/` (#640); the Grafana efficiency trial
 gets a grafana.com gallery export and two rounds of follow-ups (#592,
 #598, #634); a Combined CUJ trace search and eval cost-cascade demo joins
-`examples/` (#606), with three hardening follow-ups (#610, #615, #657);
-PyPI publishing moves to the OSS Exit Gate, and CI checks package
+`examples/` (#606), with four hardening follow-ups (#610, #615, #657,
+#671); PyPI publishing moves to the OSS Exit Gate, and CI checks package
 metadata with Twine (#590); and new tests pin the nullable-value and
 error rules (#628, #629, #632, #639) and more of #655's missing-value
 cases, alongside a clearer `_content_parts` docstring and no behavior
@@ -334,7 +334,8 @@ change (#663).
   failure patterns in SQL into a balanced `EvalSuite`, and renders an HTML
   showcase. Its notebook runs offline or against live BigQuery, and
   `setup.sh`, `run_e2e_demo.sh` and `reset.sh` drive it.
-- **Combined CUJ demo hardening (#608 / #610, #614 / #615, #616 / #657)** —
+- **Combined CUJ demo hardening (#608 / #610, #614 / #615, #616 / #657,
+  #660 / #671)** —
   the demo redacts secrets in trace text (key-value pairs, embedded
   JSON, credential URLs, cookies and PEM blocks) before it indexes,
   renders or sends that text to a model, and fails closed when input
@@ -345,7 +346,14 @@ change (#663).
   reservation fails instead of being recreated. Runs are scoped to the
   given sessions or manifest and fail before any query when that scope is
   empty, and table IDs may contain hyphens, spaces and Unicode characters
-  (up to 1,024 UTF-8 bytes).
+  (up to 1,024 UTF-8 bytes). #671 adds truncated PEM keys (short tail
+  lines and partial `-----END` footers) and bare JWTs to the redaction,
+  and normalizes duplicate keys in embedded JSON objects up to 128 KiB
+  (from 16 KiB). The table-ID check now lives in
+  `analytics/table_guard.py`, shared by `run_live_demo.py`,
+  `seed_scale_benchmark.py` and `reset.sh` (which fails closed if it
+  cannot load it), and the showcase falls back to `eval_turns` when
+  `eval_turns_table` is not a valid table ID.
 
 ### CI, tests and build locks (repo side, not in the wheel)
 
