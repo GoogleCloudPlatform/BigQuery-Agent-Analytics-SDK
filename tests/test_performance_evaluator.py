@@ -253,6 +253,41 @@ class TestTraceEvent:
         "response": {"score": None}
     }
 
+  @pytest.mark.parametrize(
+      ("earlier_response", "expected"),
+      [(None, None), ("first answer", "first answer")],
+      ids=("no-earlier-response", "earlier-response"),
+  )
+  @pytest.mark.parametrize("dtype", ("float32", "float64"), ids=str)
+  def test_from_bigquery_row_numpy_nan_response_is_empty(
+      self, earlier_response, expected, dtype
+  ):
+    np = pytest.importorskip("numpy")
+    events = []
+    if earlier_response is not None:
+      events.append(
+          TraceEvent.from_bigquery_row(
+              _bigquery_row(
+                  event_type="AGENT_RESPONSE",
+                  content={"response": earlier_response},
+                  attributes={},
+              )
+          )
+      )
+    event = TraceEvent.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content={"response": getattr(np, dtype)("nan")},
+            attributes={},
+        )
+    )
+
+    assert event.content == {"response": None}
+    trace = SessionTrace(
+        session_id="session", user_id="user", events=[*events, event]
+    )
+    assert trace.extract_final_response() == expected
+
   def test_from_bigquery_row_keeps_plain_python_content_object(self):
     row_content = {"text": "hello"}
 
