@@ -1,5 +1,8 @@
 # Failure diagnosis: rules, an LLM judge, and when to trust them
 
+**Notebook:** [examples/failure_diagnosis_demo.ipynb](../examples/failure_diagnosis_demo.ipynb)
+walks through every step on synthetic sessions, offline.
+
 RFC #435 asks which of the eight G1-frozen categories explains a failed
 session, and at which span. Four modules answer it. Only the judge's
 backend calls a model; everything else is offline and deterministic.
@@ -157,21 +160,48 @@ is for review and does not change `accepted`.
 
 Measured on 44 failed KramaBench runs with human gold labels (#435),
 through these modules with the built-in rules and a deepseek-flash judge
-through `CallableJudgeBackend`:
+through `CallableJudgeBackend`. Each of the first three rows is one run
+of the judge with the #607 code from before its last review changes (a
+stricter quote rule, plus small changes to the dossier and the repair
+message), on the same sessions; the dossiers differ only in `context`.
+The human row is how often the two people who labeled a run agreed with
+each other before adjudication, on the 13 runs two of the three labelers
+both scored:
 
 | Judge rubric and dossier `context` | Judge category | First error step | `agreed` |
 | --- | --- | --- | --- |
 | `DEFAULT_RUBRIC`, no context | 66% | 80% | 9 runs, 8 right |
-| `DEFAULT_RUBRIC`, scoring rule and reference data sources | 75% | 75% | 8 runs, 7 right |
-| Full labeling guide, same context | 77% | 77% | 9 runs, 8 right |
-| Two human labelers (13 runs) | 85% | 92% | |
+| `DEFAULT_RUBRIC`, context: the scoring rule and the reference solution (data sources, subtask answers, audit verdict) | 75% | 75% | 8 runs, 7 right |
+| Full labeling guide and its `exclusions`, same context | 77% (75% strictly) | 77% | 9 runs, 8 right |
+| Two human labelers per run, with each other (13 runs) | 85% | 92% | |
 
-- Tell the judge how the run was scored and what the reference solution
-  used, through `context`. Without the data sources, a wrong file often
-  reads as a planning or code defect.
+- In the labeling-guide row, 77% counts as a match the one run where the
+  judge answered `unknown` and the gold label is also `unknown`.
+- Rerunning the labeling-guide row once with the merged #607 code gave
+  86% category (84% strictly) and 82% step; `agreed` covered 8 runs, 8
+  right, with the built-in rules. Nine runs changed category, all among
+  the 30 of 44 runs whose gold label is marked a judgement call: six
+  became right, two became wrong, and one changed from one
+  wrong category to another. With n = 44 and one judge run per setting,
+  gaps up to about 10 points (four or five runs) can be noise. Measure on
+  your own labeled sessions before relying on the percentages or on
+  `agreed`.
+- Pass the scoring rule and what the reference solution used through
+  `context`. On the 10 runs the gold labels call wrong source, the
+  `DEFAULT_RUBRIC` judge named it on 5 without context (4 of the others
+  it called a planning or code defect) and on 9 with it, losing none of
+  the 5. Four runs is at the edge of the noise above, and overall rows 1
+  and 2 differ by no more than that.
 - `agreed` is precise but rare with the four built-in rule categories.
-  With the contributors' benchmark rules added as `checks` (the built-in
-  rules still come first), it covered 27 runs, 23 right. Add `checks`
-  for your benchmark to raise coverage.
-- n = 44, so differences of a few points are within noise. Measure on
-  your own labeled sessions before relying on `agreed`.
+  With the labeling-guide judge (row 3, pre-review #607 code) and the
+  contributors' benchmark rules added after the built-in rules, it went
+  from 9 runs, 8 right, to 24 runs, 22 right. Their engine alone, without
+  the built-in rules, gives 24 runs, 21 right (the figure in #435). Both
+  contributor figures were simulated from their engine's saved labels,
+  not run through `checks=`; on the merged-code rerun they were 23 runs,
+  23 right, and 22 runs, 22 right. Add `checks` for your benchmark to
+  raise coverage. A check is a function of `SessionFacts` that returns
+  `None` or `RuleFailureLabel`s built with `facts.label(...)`. Checks run
+  after the built-in rules and never replace their primary label; among
+  checks, list order is precedence. The notebook's section 5 shows two,
+  and a common pitfall.

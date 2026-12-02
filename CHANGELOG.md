@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Failure diagnosis walkthrough notebook** (#435):
+  `examples/failure_diagnosis_demo.ipynb` runs the rules, two example
+  benchmark checks, a scripted judge and the agreement rule on twelve
+  synthetic sessions, offline. Section 7 runs it on your own rows with
+  `BigQueryJudgeBackend` or an OpenAI-compatible judge; it is off by
+  default. A test executes the notebook without network access.
 - **LLM judge for failed sessions, and a rule that combines it with the
   failure rules** (#435). Three modules; only the judge's backend calls a
   model, and everything else is offline. See `docs/failure_diagnosis.md`.
