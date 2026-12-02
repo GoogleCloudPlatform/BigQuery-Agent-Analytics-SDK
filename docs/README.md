@@ -16,6 +16,7 @@ architecture, rationale, and implementation plans behind key SDK features.
 |----------|-------------|
 | [hatteras_evaluation.md](hatteras_evaluation.md) | Hatteras-style categorical evaluation design |
 | [evalbench.md](evalbench.md) | EvalBench BigQuery run reader and synthetic BQAA event mapping (issue #97, reader phase) |
+| [failure_diagnosis.md](failure_diagnosis.md) | Why failed sessions failed: rules, checks, an LLM judge and when they agree (#435) |
 
 ## Skill Evolution
 
