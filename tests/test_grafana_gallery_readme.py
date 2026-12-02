@@ -1,0 +1,105 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Keeps the grafana.com listing README in step with the gallery export.
+
+dashboards/grafana/gallery/GALLERY_README.md is the text pasted into the
+listing's README on grafana.com. grafana.com stores &, < and > as HTML escapes
+and then shows those escapes literally inside code spans, so the file avoids
+the three characters. These tests also pin the standard disclaimer and keep
+the constants, tested versions and query counts in step with the export.
+"""
+
+import json
+import pathlib
+import re
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+GALLERY_DIRECTORY = ROOT / "dashboards" / "grafana" / "gallery"
+README_TEXT = (GALLERY_DIRECTORY / "GALLERY_README.md").read_text(
+    encoding="utf-8"
+)
+# Line breaks in the Markdown source don't matter for the checks below.
+README_WORDS = " ".join(README_TEXT.split())
+GALLERY = json.loads(
+    (
+        GALLERY_DIRECTORY / "bqaa-dashboard-efficiency-trial.gallery.json"
+    ).read_text(encoding="utf-8")
+)
+DISCLAIMER = "not an officially supported Google product"
+
+
+def _walk(panels):
+  for panel in panels:
+    yield panel
+    yield from _walk(panel.get("panels", []))
+
+
+def test_readme_avoids_characters_grafana_com_escapes():
+  assert re.findall(r"[&<>]", README_TEXT) == []
+
+
+def test_readme_carries_the_standard_disclaimer():
+  assert DISCLAIMER in README_WORDS
+  # The first listing paired "Published by Google." with a disclaimer that
+  # Google endorses it; the experiment name stays out of public copy too.
+  for phrase in ("published by", "endorse", "efficiency trial"):
+    assert phrase not in README_WORDS.lower()
+
+
+def test_readme_constants_match_the_gallery_inputs():
+  rows = dict(re.findall(r"^ *\| `(\w+)` \| `([^`]*)` \|", README_TEXT, re.M))
+  inputs = {
+      item["name"].removeprefix("VAR_").lower(): item["value"]
+      for item in GALLERY["__inputs"]
+      if item["type"] == "constant"
+  }
+  assert rows == inputs
+
+
+def test_readme_names_the_tested_versions():
+  versions = {item["id"]: item["version"] for item in GALLERY["__requires"]}
+  assert (
+      f"Tested with Grafana {versions['grafana']} and"
+      f" grafana-bigquery-datasource {versions['grafana-bigquery-datasource']}."
+      in README_WORDS
+  )
+
+
+def test_readme_counts_the_queries_a_load_runs():
+  panels = [
+      panel
+      for panel in _walk(GALLERY["panels"])
+      if any(target.get("rawSql") for target in panel.get("targets", []))
+  ]
+  dropdowns = [
+      variable
+      for variable in GALLERY["templating"]["list"]
+      if variable["type"] == "query"
+  ]
+  assert (
+      f"runs {len(panels)} panel queries and {len(dropdowns)} dropdown queries"
+      in README_WORDS
+  )
+
+
+def test_readme_covers_cost_and_access_setup():
+  for needle in (
+      "Max bytes billed",
+      "partitioned on `timestamp`",
+      "BigQuery API enabled",
+      "`roles/bigquery.jobUser`",
+      "`roles/bigquery.dataViewer`",
+  ):
+    assert needle in README_WORDS
