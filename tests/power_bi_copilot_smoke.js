@@ -757,6 +757,51 @@ els.btnShowSql.fire('click');
 check(/NULLIF\(event_type, ''\) IS NOT NULL/.test(els.sqlModalCode.textContent),
     'copied SQL drops empty dimension members');
 
+// ===== Follow-ups from issue #679 =====
+
+// Guard shapes with leading spaces, no-break / ideographic spaces, a BOM,
+// full-width triggers, a CR or tab at the cell start, and CRLF text after
+// ";" (which must stay unguarded). All neutralize and round-trip.
+const shapes2 = [' =1', 'a; =1', '\u00a0=1', '\u3000+1', '\ufeff@x', '\uff1dcmd',
+  '\rplain', '\tplain', 'line1;\r\nline2'];
+els.importText.value = JSON.stringify(shapes2.map((agent, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent})));
+els.btnApplyImport.fire('click');
+els.btnExportCsv.fire('click');
+const shapeCsv2 = downloads[downloads.length - 1];
+// Cells with CR/LF are quoted, so check the guarded text directly.
+const guardedForms = ['\' =1', 'a;\' =1', '\'\u00a0=1', '\'\u3000+1', '\'\ufeff@x',
+  '\'\uff1dcmd'];
+check(guardedForms.every((g) => shapeCsv2.includes(g)),
+    `whitespace and full-width formula pieces are guarded: ${JSON.stringify(
+        guardedForms.filter((g) => !shapeCsv2.includes(g)))}`);
+check(shapeCsv2.includes('\'\rplain') && shapeCsv2.includes('\'\tplain'),
+    'a CR or tab at the cell start is guarded');
+check(shapeCsv2.includes('line1;\r\nline2'), 'CRLF text after ";" is not guarded');
+els.importText.value = shapeCsv2;
+els.btnApplyImport.fire('click');
+check(new RegExp(`Loaded ${shapes2.length} rows\\.`).test(els.importStatus.textContent),
+    `all whitespace shapes re-import: ${els.importStatus.textContent}`);
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1] === shapeCsv2, 'whitespace shapes round-trip');
+
+// The export marker is versioned; rows from the older format aren't unguarded
+// with the newer rules.
+check(/,v2\r\n/.test(shapeCsv2 + '\r\n'), 'export rows carry guard version v2');
+const v1Csv = shapeCsv2.replace(/,v2(?=\r\n|$)/g, ',v1');
+els.importText.value = v1Csv;
+els.btnApplyImport.fire('click');
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1].includes('\'\'\tplain'),
+    'v1 rows are imported as written, not unguarded with v2 rules');
+
+// A missing event type is UNKNOWN in the copied SQL, as on the page.
+els.promptInput.value = 'Compare events by event type as a pie';
+els.promptForm.fire('submit');
+els.btnShowSql.fire('click');
+check(/COALESCE\(NULLIF\(event_type, ''\), 'UNKNOWN'\) AS event_type/.test(
+    els.sqlModalCode.textContent), 'SQL treats a missing event type as UNKNOWN');
+
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);
   process.exit(1);
