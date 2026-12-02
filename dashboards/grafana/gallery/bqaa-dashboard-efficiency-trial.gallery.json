@@ -82,7 +82,7 @@
       }
     ]
   },
-  "description": "Efficiency trial of the BigQuery Agent Analytics dashboard; see \"Efficiency trial\" in dashboards/grafana/README.md. Panels query the raw agent_events table and the typed ViewManager views (adk_* by default). This file's panel SQL is embedded here and is not synced with dashboards/grafana/queries/*.sql: the LLM calls query also returns the estimated cost and total tokens, filters are interpolated as JSON arrays, and token sums read both usage shapes. tests/test_grafana_efficiency_trial.py checks these queries.",
+  "description": "Sessions, events and errors, LLM token usage, estimated cost and latency, tool calls, and per-session traces for agents instrumented with the BigQuery Agent Analytics SDK. Reads the agent_events table and its typed views (adk_* by default) in your BigQuery dataset.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -238,7 +238,7 @@
         "type": "datasource",
         "uid": "-- Dashboard --"
       },
-      "description": "Error events divided by all event rows, not failed calls or failed sessions. An event counts as an error when its event_type ends in _ERROR, it has a non-NULL error_message, or UPPER(status) = 'ERROR'. The 1% (yellow) and 5% (red) thresholds are examples to tune for your traffic. See dashboards/grafana/queries/README.md. Ignores the Event Type filter: the four Overview stats share one query that stays unfiltered so the error rate keeps its global context.",
+      "description": "Error events divided by all event rows, not failed calls or failed sessions. An event counts as an error when its event_type ends in _ERROR, it has a non-NULL error_message, or UPPER(status) = 'ERROR'. The 1% (yellow) and 5% (red) thresholds are examples to tune for your traffic. Ignores the Event Type filter: the four Overview stats share one query that stays unfiltered so the error rate keeps its global context.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -378,7 +378,7 @@
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
       },
-      "description": "Event volume per event_type. Honors the Event Type filter — the only panel in this row that does.",
+      "description": "Event volume per event_type. Honors the Event Type filter, as Events by agent does; the four stats, Errors over time and Top error messages ignore it.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -479,7 +479,7 @@
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
       },
-      "description": "Error events per event_type. An event counts as an error when event_type ends in _ERROR, error_message is non-NULL, or UPPER(status) = 'ERROR'. An empty panel reads \"No errors in range\": the query returns no rows, which is not a broken panel. It cannot tell \"no errors\" apart from \"no events matched the filters\" — check the Overview stat panels, which read \"No matching data\" when the filter combination matches nothing at all.",
+      "description": "Error events per event_type, as stacked bars: a time bucket without errors draws nothing, so errors hours or days apart are not joined into one plateau. An event counts as an error when event_type ends in _ERROR, error_message is non-NULL, or UPPER(status) = 'ERROR'. An empty panel reads \"No errors in range\": the query returns no rows, which is not a broken panel. It cannot tell \"no errors\" apart from \"no events matched the filters\" — check the Overview stat panels, which read \"No matching data\" when the filter combination matches nothing at all.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -491,11 +491,12 @@
             "axisColorMode": "text",
             "axisLabel": "",
             "axisPlacement": "auto",
-            "barAlignment": 0,
+            "axisSoftMin": 0,
+            "barAlignment": 1,
             "barWidthFactor": 0.6,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "opacity",
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
             "hideFrom": {
               "legend": false,
               "tooltip": false,
@@ -503,7 +504,7 @@
             },
             "insertNulls": false,
             "lineInterpolation": "linear",
-            "lineWidth": 2,
+            "lineWidth": 1,
             "pointSize": 5,
             "scaleDistribution": {
               "type": "linear"
@@ -694,7 +695,8 @@
             "footer": {
               "reducers": []
             },
-            "inspect": false
+            "inspect": false,
+            "minWidth": 80
           },
           "mappings": [],
           "noValue": "No errors in range",
@@ -1296,7 +1298,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1379,7 +1382,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1421,7 +1425,7 @@
           "format": 1,
           "location": "",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Combines the dedicated TOOL_ERROR view with any error-status completions.\n-- UNION ALL intentionally preserves both telemetry records when one logical\n-- failure emits a TOOL_ERROR and an error-status TOOL_COMPLETED event.\n-- No event_type filter: both views are already scoped to a single event\n-- type each, so filtering them would blank the panel for every non-tool\n-- selection.\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `${project}.${dataset}.${view_prefix}tool_errors`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\n\nUNION ALL\n\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `${project}.${dataset}.${view_prefix}tool_completions`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nORDER BY timestamp DESC\nLIMIT 100\n",
+          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Combines the dedicated TOOL_ERROR view with any error-status completions.\n-- UNION ALL intentionally preserves both telemetry records when one logical\n-- failure emits a TOOL_ERROR and an error-status TOOL_COMPLETED event.\n-- No event_type filter: both views are already scoped to a single event\n-- type each, so filtering them would blank the panel for every non-tool\n-- selection.\n-- tool_name and error_message follow the timestamp so a narrow panel shows\n-- them before agent and session_id.\nSELECT\n  timestamp,\n  tool_name,\n  error_message,\n  agent,\n  session_id\nFROM `${project}.${dataset}.${view_prefix}tool_errors`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\n\nUNION ALL\n\nSELECT\n  timestamp,\n  tool_name,\n  error_message,\n  agent,\n  session_id\nFROM `${project}.${dataset}.${view_prefix}tool_completions`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nORDER BY timestamp DESC\nLIMIT 100\n",
           "refId": "A"
         }
       ],
@@ -1457,7 +1461,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1484,6 +1489,18 @@
                     "url": "${__url.path}?orgId=${__org.id}&from=${__from}&to=${__to}&timezone=${__timezone:percentencode}&${datasource:queryparam}&var-agent=%24__all&var-user_id=%24__all&var-event_type=%24__all&var-session_id=${__data.fields.session_id:percentencode}&viewPanel=19"
                   }
                 ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "duration_in_window_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
               }
             ]
           }
@@ -1546,7 +1563,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1601,7 +1619,7 @@
           "format": 1,
           "location": "",
           "rawQuery": true,
-          "rawSql": "-- Panel: Trace detail for the selected session (Sessions & Traces row).\n-- Queries the raw table so every event type appears in one timeline.\n-- - Filter variables are interpolated with the json formatter below: each value\n--   becomes a double-quoted JSON string, which is also a valid BigQuery string\n--   literal, so quotes and backslashes in a value stay data.\n-- - session_id is selected explicitly: when the session filter is left on All,\n--   or several sessions are picked, the timeline interleaves events from\n--   different sessions and the column is the only way to tell them apart.\n-- - trace_id, and otel_trace_id when the producer writes attributes.otel,\n--   lead from a session to a specific trace.\n-- - COALESCE(model, model_version): `model` exists on LLM_REQUEST attributes,\n--   `model_version` on LLM_RESPONSE attributes — one column covers both.\n-- - ORDER BY ... DESC decides *which* 500 rows survive the LIMIT, and that is\n--   the part a user cannot recover from. With the session filter on All the\n--   ascending order returned the oldest 500 events in the range, so a busy\n--   window showed the first few minutes and nothing since. Reading one pinned\n--   session as a chronological timeline is still available: the panel is a\n--   Grafana table, so clicking the `timestamp` header re-sorts the returned\n--   rows client-side.\nSELECT\n  timestamp,\n  session_id,\n  event_type,\n  agent,\n  invocation_id,\n  trace_id,\n  span_id,\n  parent_span_id,\n  JSON_VALUE(attributes, '$.otel.trace_id') AS otel_trace_id,\n  status,\n  COALESCE(\n    JSON_VALUE(attributes, '$.model'),\n    JSON_VALUE(attributes, '$.model_version')\n  ) AS model,\n  JSON_VALUE(content, '$.tool') AS tool_name,\n  SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,\n  error_message\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nORDER BY timestamp DESC\nLIMIT 500\n",
+          "rawSql": "-- Panel: Trace detail for the selected session (Sessions & Traces row).\n-- Queries the raw table so every event type appears in one timeline.\n-- - Filter variables are interpolated with the json formatter below: each value\n--   becomes a double-quoted JSON string, which is also a valid BigQuery string\n--   literal, so quotes and backslashes in a value stay data.\n-- - session_id is selected explicitly: when the session filter is left on All,\n--   or several sessions are picked, the timeline interleaves events from\n--   different sessions and the column is the only way to tell them apart.\n-- - trace_id, and otel_trace_id when the producer writes attributes.otel,\n--   lead from a session to a specific trace.\n-- - Columns run from what a reader scans first (event, agent, status, model,\n--   tool, latency, error) to the identifiers, which are long and often empty\n--   (otel_trace_id), so the readable ones stay in view when the table is\n--   wider than the panel.\n-- - COALESCE(model, model_version): `model` exists on LLM_REQUEST attributes,\n--   `model_version` on LLM_RESPONSE attributes — one column covers both.\n-- - ORDER BY ... DESC decides *which* 500 rows survive the LIMIT, and that is\n--   the part a user cannot recover from. With the session filter on All the\n--   ascending order returned the oldest 500 events in the range, so a busy\n--   window showed the first few minutes and nothing since. Reading one pinned\n--   session as a chronological timeline is still available: the panel is a\n--   Grafana table, so clicking the `timestamp` header re-sorts the returned\n--   rows client-side.\nSELECT\n  timestamp,\n  session_id,\n  event_type,\n  agent,\n  status,\n  COALESCE(\n    JSON_VALUE(attributes, '$.model'),\n    JSON_VALUE(attributes, '$.model_version')\n  ) AS model,\n  JSON_VALUE(content, '$.tool') AS tool_name,\n  SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,\n  error_message,\n  trace_id,\n  span_id,\n  parent_span_id,\n  invocation_id,\n  JSON_VALUE(attributes, '$.otel.trace_id') AS otel_trace_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nORDER BY timestamp DESC\nLIMIT 500\n",
           "refId": "A"
         }
       ],

@@ -961,11 +961,23 @@ def test_every_bigquery_query_is_time_bounded():
     assert tables and len(bounds) >= len(tables), code[:80]
 
 
-def test_description_points_at_the_embedded_sql():
+def test_description_is_written_for_dashboard_users():
+  # grafana.com shows this under the listing title, so it describes the
+  # dashboard, not the repository: no file paths, tests or trial wording.
   description = DASHBOARD["description"]
-  assert "Efficiency trial" in description
-  assert "not synced" in description
-  assert "source of truth" not in description
+  assert "BigQuery Agent Analytics SDK" in description
+  assert not re.search(
+      r"\.(?:py|sql|md)\b|dashboards/|tests/|trial|synced",
+      description,
+      re.IGNORECASE,
+  )
+
+
+def test_panel_descriptions_carry_no_repository_paths():
+  # A path means nothing to someone who imported the dashboard.
+  for panel_id, panel in PANELS.items():
+    description = panel.get("description", "")
+    assert not re.search(r"dashboards/|queries/README", description), panel_id
 
 
 # --------------------------------------------------------------------------- #
@@ -984,8 +996,11 @@ _SESSION_IDS = [
 
 
 def _session_link():
-  (override,) = PANELS[18]["fieldConfig"]["overrides"]
-  assert override["matcher"] == {"id": "byName", "options": "session_id"}
+  (override,) = [
+      override
+      for override in PANELS[18]["fieldConfig"]["overrides"]
+      if override["matcher"] == {"id": "byName", "options": "session_id"}
+  ]
   (link,) = override["properties"][0]["value"]
   return link
 
@@ -1073,3 +1088,62 @@ def test_latency_legend_names_real_query_columns():
   aliases = set(re.findall(r"\bAS (\w+)", _strip_comments(_sql(10))))
   assert named == {"p50_total_ms", "p95_total_ms", "p50_ttft_ms"}
   assert named <= aliases
+
+
+def test_errors_over_time_draws_stacked_bars():
+  # Stacked lines joined error buckets hours or days apart into one plateau.
+  # A bar per bucket that had errors leaves the quiet buckets empty, and the
+  # axis starts at zero: with only 1s and 2s the automatic range began at 1,
+  # which drew a single error as no bar at all.
+  custom = PANELS[7]["fieldConfig"]["defaults"]["custom"]
+  assert (custom["drawStyle"], custom["stacking"]["mode"]) == ("bars", "normal")
+  assert custom["axisSoftMin"] == 0
+
+
+def test_recent_sessions_shows_duration_in_seconds():
+  units = {
+      override["matcher"]["options"]: prop["value"]
+      for override in PANELS[18]["fieldConfig"]["overrides"]
+      for prop in override["properties"]
+      if prop["id"] == "unit"
+  }
+  assert units == {"duration_in_window_s": "s"}
+
+
+@pytest.mark.parametrize("panel_id", [15, 16, 18, 19, 22])
+def test_wide_tables_let_columns_shrink(panel_id):
+  # Grafana's default 150 px minimum pushed columns out of view at 1600x900.
+  custom = PANELS[panel_id]["fieldConfig"]["defaults"]["custom"]
+  assert custom["minWidth"] == 80
+
+
+@pytest.mark.parametrize(
+    "panel_id,columns",
+    [
+        (
+            16,
+            ["timestamp", "tool_name", "error_message", "agent", "session_id"],
+        ),
+        (
+            19,
+            [
+                "timestamp",
+                "session_id",
+                "event_type",
+                "agent",
+                "status",
+                "model",
+                "tool_name",
+                "total_ms",
+                "error_message",
+                "trace_id",
+                "span_id",
+                "parent_span_id",
+                "invocation_id",
+                "otel_trace_id",
+            ],
+        ),
+    ],
+)
+def test_tables_list_readable_columns_before_identifiers(panel_id, columns):
+  assert _run(_sql(panel_id), _SAMPLE_EVENTS)[0] == columns
