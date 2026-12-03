@@ -532,10 +532,17 @@ def test_native_event_row_ignores_zero_dimensional_numpy_content_parts() -> (
         pytest.param({"text": "x"}, id="single-mapping"),
         pytest.param('{"text":"hi"}', id="json-object-text"),
         pytest.param("hello", id="plain-text"),
+        pytest.param("[1 2]", id="malformed-bracket-text"),
     ],
 )
 def test_native_event_row_ignores_unsupported_content_parts(value) -> None:
   assert _published(content_parts=value)["content_parts"] == []
+
+
+def test_native_event_row_ignores_deeply_nested_content_parts() -> None:
+  assert (
+      _published(content_parts="[" * 2000 + "]" * 2000)["content_parts"] == []
+  )
 
 
 def test_native_event_row_ignores_generator_content_parts() -> None:
