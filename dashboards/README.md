@@ -2,13 +2,15 @@
 
 Self-hosted observability and analytics dashboards for BigQuery Agent Analytics (BQAA).
 
+> **Using a coding agent (Antigravity, Claude Code, Codex)?** Copy or symlink [`skills/bqaa-dashboard-setup/`](../skills/bqaa-dashboard-setup/SKILL.md) into your agent's skills directory (e.g., `.claude/skills/`, `.agents/skills/`, or Antigravity's skills folder) for a guided, read-only-by-default walkthrough covering dashboard selection, prerequisites, `bq-agent-sdk doctor`, `--dry-run` view planning, and verification.
+
 ## Available Dashboards
 
 | Dashboard                   | Primary Use Case                                                                            | Documentation                                               |
 | :-------------------------- | :------------------------------------------------------------------------------------------ | :---------------------------------------------------------- |
 | **Streamlit**               | Interactive Python-native telemetry inspection, latency distributions, token analytics      | [Streamlit Guide](streamlit/README.md)                      |
 | **Grafana**                 | Time-series metrics, customizable SQL panels, public demo sharing, one-command local runner | [Grafana Guide](grafana/README.md)                          |
-| **Looker Studio**           | Published 37-chart template over BQAA views, zero-install, team-wide reporting              | [Looker Studio Guide](looker_studio/README.md)              |
+| **Looker Studio**           | Published 37-chart ADK template and 7-page BQCA template (`--profile bqca`) over the base events table (no typed views required), zero-install, team-wide reporting | [Looker Studio Guide](looker_studio/README.md)              |
 | **Power BI**                | Generated PBIP (TMDL + PBIR) port of the 37-chart Looker Studio dashboard; 1-click Web Configurator (`.zip` download + 8-page preview), Fabric REST, or Git deploy | [Power BI Guide](power_bi/README.md) · [Web Configurator](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/power-bi/) (live after merge to `main`; until then, serve `dashboards/power_bi` over local HTTP as the guide shows) |
 | **Web (React/Vite)**        | Full-stack React + TypeScript dashboard with Vercel API backend (formerly `dashboard_v2/`)  | [Web App Guide](web/README.md)                              |
 | **MCP App (TypeScript)**    | Interactive Langfuse/Arize-style observability dashboard rendered inside MCP hosts via the MCP Apps extension (also serves as a standalone web app) | [MCP App Guide](mcp_app/README.md)                          |
