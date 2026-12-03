@@ -63,6 +63,7 @@ from google.cloud import bigquery
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .failure_taxonomy import categorize_failed_session
+from .trace import _is_missing
 from .udf_kernels import has_error_signal
 
 if TYPE_CHECKING:
@@ -3587,6 +3588,8 @@ def _first_run_time(
 
 
 def _parse_timestamp(value: Any) -> Optional[datetime]:
+  if _is_missing(value):
+    return None
   if isinstance(value, datetime):
     return (
         value
@@ -3894,11 +3897,13 @@ def _structured(value: Any) -> Any:
     return value
   try:
     return _plain_value(json.loads(text))
+  except RecursionError:
+    return value
   except (json.JSONDecodeError, TypeError):
     pass
   try:
     return _plain_value(ast.literal_eval(text))
-  except (SyntaxError, ValueError, TypeError):
+  except (SyntaxError, ValueError, TypeError, RecursionError):
     return value
 
 
@@ -3911,7 +3916,7 @@ def _as_mapping(value: Any) -> dict[str, Any]:
 def _usable_text(
     value: Any, *, rejected: frozenset[str] = frozenset()
 ) -> Optional[str]:
-  if value is None:
+  if _is_missing(value):
     return None
   if isinstance(value, str):
     if value.strip().lower() in _MISSING_TEXT | rejected:
@@ -3926,6 +3931,8 @@ def _usable_text(
 
 
 def _json_safe(value: Any) -> Any:
+  if not isinstance(value, float) and _is_missing(value):
+    return None
   if isinstance(value, Mapping):
     return {str(key): _json_safe(item) for key, item in value.items()}
   if isinstance(value, (list, tuple)):
