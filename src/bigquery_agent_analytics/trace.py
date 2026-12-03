@@ -302,9 +302,10 @@ def _answer_text(value: Any) -> str:
 def _from_numpy(value: Any) -> Any:
   """Recursively converts NumPy values, preserving unchanged containers.
 
-  Arrays become lists, scalars use ``item()``, and NumPy dates and durations
-  become text (or ``None`` for NaT). Nested dict, list, and tuple values follow
-  the same rules without copying an all-Python container.
+  Arrays become lists, scalars use ``item()``, NumPy floating NaNs become
+  ``None``, and NumPy dates and durations become text (or ``None`` for NaT).
+  Nested dict, list, and tuple values follow the same rules without copying an
+  all-Python container.
   """
   numpy = sys.modules.get("numpy")
   if numpy is None:
@@ -316,6 +317,8 @@ def _from_numpy(value: Any) -> Any:
   if isinstance(value, numpy.generic):
     if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
       return None if numpy.isnat(value) else str(value)
+    if isinstance(value, numpy.floating) and numpy.isnan(value):
+      return None
     return value.item()
   if isinstance(value, dict):
     converted = {key: _from_numpy(item) for key, item in value.items()}

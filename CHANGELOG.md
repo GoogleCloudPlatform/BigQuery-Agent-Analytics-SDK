@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Failure diagnosis walkthrough notebook** (#435):
+  `examples/failure_diagnosis_demo.ipynb` runs the rules, two example
+  benchmark checks, a scripted judge and the agreement rule on twelve
+  synthetic sessions, offline. Section 7 runs it on your own rows with
+  `BigQueryJudgeBackend` or an OpenAI-compatible judge; it is off by
+  default. A test executes the notebook without network access.
 - **LLM judge for failed sessions, and a rule that combines it with the
   failure rules** (#435). Three modules; only the judge's backend calls a
   model, and everything else is offline. See `docs/failure_diagnosis.md`.
@@ -105,7 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   become lists, NumPy scalars become their Python value, and NumPy dates and
   durations become their text, including for nested values. Answers, replay and
   `format_output` therefore read them like decoded JSON, while a top-level NumPy
-  NaN or NaT reads as missing (#631).
+  NaN or NaT reads as missing. A nested NumPy NaN becomes `None`, so answer
+  text shows `null` instead of a bare `NaN` (#631).
 - `TraceEvent.from_bigquery_row()` reads a null or non-string `event_type` as
   `"UNKNOWN"` and a non-string `span_id`, `parent_span_id` or `invocation_id` as
   `None`, so `SessionTrace.extract_tool_trajectory()` no longer raises on a
