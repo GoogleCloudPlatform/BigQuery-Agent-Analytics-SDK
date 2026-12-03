@@ -3897,11 +3897,13 @@ def _structured(value: Any) -> Any:
     return value
   try:
     return _plain_value(json.loads(text))
+  except RecursionError:
+    return value
   except (json.JSONDecodeError, TypeError):
     pass
   try:
     return _plain_value(ast.literal_eval(text))
-  except (SyntaxError, ValueError, TypeError):
+  except (SyntaxError, ValueError, TypeError, RecursionError):
     return value
 
 
