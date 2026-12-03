@@ -346,6 +346,93 @@ class TestSpan:
     assert span.content == expected
     assert type(span.content) is expected_type
 
+  def test_from_bigquery_row_normalizes_nested_numpy_nan_content(self):
+    np = pytest.importorskip("numpy")
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content={"response": {"score": np.float32("nan")}},
+            attributes={},
+        )
+    )
+
+    assert span.content == {"response": {"score": None}}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response == '{"score":null}'
+
+    def reject_constant(value):
+      raise ValueError(f"Unexpected JSON constant: {value}")
+
+    output = json.loads(format_output(span), parse_constant=reject_constant)
+    assert output["content"]["response"]["score"] is None
+
+  def test_from_bigquery_row_normalizes_numpy_float_array_nan_content(self):
+    np = pytest.importorskip("numpy")
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content={"response": np.array([0.5, np.nan], dtype=np.float32)},
+            attributes={},
+        )
+    )
+
+    assert span.content == {"response": [0.5, None]}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response == "[0.5,null]"
+
+  def test_from_bigquery_row_normalizes_nested_numpy_float64_nan_content(self):
+    np = pytest.importorskip("numpy")
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content={"response": {"score": np.float64("nan")}},
+            attributes={},
+        )
+    )
+
+    assert span.content == {"response": {"score": None}}
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response == '{"score":null}'
+
+    def reject_constant(value):
+      raise ValueError(f"Unexpected JSON constant: {value}")
+
+    output = json.loads(format_output(span), parse_constant=reject_constant)
+    assert output["content"]["response"]["score"] is None
+
+  @pytest.mark.parametrize(
+      ("earlier_response", "expected"),
+      [(None, None), ("first answer", "first answer")],
+      ids=("no-earlier-response", "earlier-response"),
+  )
+  @pytest.mark.parametrize("dtype", ("float32", "float64"), ids=str)
+  def test_from_bigquery_row_numpy_nan_response_is_empty(
+      self, earlier_response, expected, dtype
+  ):
+    np = pytest.importorskip("numpy")
+    spans = []
+    if earlier_response is not None:
+      spans.append(
+          Span.from_bigquery_row(
+              _bigquery_row(
+                  event_type="AGENT_RESPONSE",
+                  content={"response": earlier_response},
+                  attributes={},
+              )
+          )
+      )
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE",
+            content={"response": getattr(np, dtype)("nan")},
+            attributes={},
+        )
+    )
+
+    assert span.content == {"response": None}
+    trace = Trace(trace_id="trace", session_id="session", spans=[*spans, span])
+    assert trace.final_response == expected
+
   def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
     row_content = {"text": "hello"}
     span = Span.from_bigquery_row(

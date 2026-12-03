@@ -58,30 +58,12 @@ change (#663).
 
 ### Added
 
-- **Rule-based span attribution (`rule_taxonomy`, #435 / #594)** —
-  `label_failed_session_rules()` reads the `agent_events` rows of one
-  failed session, the same rows `span_taxonomy` reads, and runs
-  deterministic rules for four G1-frozen categories: two the mechanical
-  verdict never emits, turn-waste (`TW-CALL-CAP`, `TW-THRASH`) and
-  incomplete evidence (`IE-PREVIEW-ONLY`, `IE-PASTED-PREVIEW`), and finer
-  diagnoses for two it does, tool blockers (`TB-ABORT`, `TB-NO-TOOLS`,
-  `TB-UNRECOVERED`) and finalization (`FIN-IN-ANSWER`,
-  `FIN-SEEN-NOT-REPORTED`, `FIN-NO-ANSWER`). Each label is a new
-  `RuleFailureLabel`. It has the same `as_tuple()` shape as
-  `SpanFailureLabel`, plus the `rule_id` that fired and a confidence in
-  (0, 1]. `SpanFailureLabel` and its mechanical-only contract are
-  unchanged. `primary_label()` picks the session's diagnosis and skips
-  `TW-THRASH`, which is supporting evidence only. Agent-specific tool
-  names and output formats come from a `ToolProfile`. An optional
-  `reference_answer` enables the two rules that compare against the
-  expected answer. Benchmark-specific checks plug in as `checks`
-  callables that read the same `SessionFacts` (built by
-  `collect_session_facts()`) and return labels. Rows that repeat an
-  `event_id` are counted once, and tool calls pair in any row order, as
-  in `extract_tool_trajectory`. In a multi-turn session, how the run
-  ended is read from the last invocation and its own
-  `INVOCATION_COMPLETED` or `INVOCATION_ERROR` row. Pure and offline: no
-  BigQuery, LLM or network.
+- **Failure diagnosis walkthrough notebook** (#435):
+  `examples/failure_diagnosis_demo.ipynb` runs the rules, two example
+  benchmark checks, a scripted judge and the agreement rule on twelve
+  synthetic sessions, offline. Section 7 runs it on your own rows with
+  `BigQueryJudgeBackend` or an OpenAI-compatible judge; it is off by
+  default. A test executes the notebook without network access.
 - **LLM judge for failed sessions, and a rule that combines it with the
   failure rules** (#435 / #607). Three modules; only the judge's backend calls a
   model, and everything else is offline. See `docs/failure_diagnosis.md`.
@@ -169,6 +151,19 @@ change (#663).
 
 ### Fixed
 
+- Pandas `NaT`, and `NA` or `NaT` nested in JSON values, are treated as
+  missing (#658). Native published rows: text columns publish NULL instead of
+  `"NaT"`, and a native source row whose timestamp or session ID is `NaT` now
+  fails validation like any other missing value instead of publishing
+  `"NaT"`. `classify_sessions()` skips a `NaT` session ID instead of raising
+  when it sorts string IDs. The shared JSON helper now writes JSON null
+  instead of `"<NA>"` / `"NaT"` for these values, so `content`, content
+  parts, attributes and `to_dict()` output change the same way in the native
+  writer and the EvalBench adapter. Rows that contain these values serialize
+  differently, so their fingerprints change: re-importing the same pandas
+  data under an existing explicit `import_version` reports a fingerprint
+  conflict (use a new version), and an import without one derives a new
+  `import_version` instead of reporting it unchanged.
 - Published native text columns use the missing-text rule: `None`, `pd.NA`,
   NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
   structured values publish as compact JSON text. `content_parts` accepts JSON
@@ -185,7 +180,8 @@ change (#663).
   become lists, NumPy scalars become their Python value, and NumPy dates and
   durations become their text, including for nested values. Answers, replay and
   `format_output` therefore read them like decoded JSON, while a top-level NumPy
-  NaN or NaT reads as missing (#631 / #637).
+  NaN or NaT reads as missing. A nested NumPy NaN becomes `None`, so answer
+  text shows `null` instead of a bare `NaN` (#631).
 - `TraceEvent.from_bigquery_row()` reads a null or non-string `event_type` as
   `"UNKNOWN"` and a non-string `span_id`, `parent_span_id` or `invocation_id` as
   `None`, so `SessionTrace.extract_tool_trajectory()` no longer raises on a

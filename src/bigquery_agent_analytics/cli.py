@@ -1924,17 +1924,17 @@ def views_create_all(
         result = [
             {
                 "key": view["key"],
-                "name": view["name"],
-                "target": view["target"],
+                "name": view.get("name") or "",
+                "target": view.get("target") or "",
                 "action": (
                     "skip"
                     if view["denied_columns"]
                     else "error"
-                    if view["error"] is not None
+                    if view.get("error") is not None
                     else "CREATE OR REPLACE VIEW"
                 ),
                 "denied_columns": ",".join(view["denied_columns"]),
-                "error": view["error"] or "",
+                "error": view.get("error") or "",
             }
             for view in plan
         ]
@@ -1946,10 +1946,14 @@ def views_create_all(
             "views": [
                 view
                 for view in plan
-                if not view["denied_columns"] and view["error"] is None
+                if not view["denied_columns"] and view.get("error") is None
             ],
             "skipped": [view for view in plan if view["denied_columns"]],
-            "failed": [view for view in plan if view["error"] is not None],
+            "failed": [
+                view
+                for view in plan
+                if not view["denied_columns"] and view.get("error") is not None
+            ],
         }
     else:
       result = vm.create_all_views()

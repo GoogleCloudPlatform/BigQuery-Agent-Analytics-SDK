@@ -145,12 +145,13 @@ def _materialize(run, fake, *, import_version="v1", imported_at=_IMPORTED_AT):
 
 
 def _published(**extra):
+  content = extra.pop("content", None)
   events = [
       _stuck_events()[0],
       _event(
           _SESSION_STUCK,
           "AGENT_COMPLETED",
-          None,
+          content,
           offset=1,
           **extra,
       ),
@@ -362,18 +363,20 @@ def test_never_completed_session_publishes_the_process_failure_marker() -> None:
         "empty",
         "<NA>",
         "pd.NA",
+        "pd.NaT",
         "NaN",
         pytest.param("none", id="none-string"),
         pytest.param("null", id="null-string"),
         pytest.param("nan", id="nan-string"),
-        pytest.param("NULL", id="mixed-case-null-string"),
+        pytest.param("NULL", id="uppercase-null-string"),
+        pytest.param("Null", id="mixed-case-null-string"),
         pytest.param("whitespace", id="whitespace-only"),
     ],
 )
 def test_native_event_row_normalizes_missing_text(missing_name) -> None:
-  if missing_name == "pd.NA":
+  if missing_name in ("pd.NA", "pd.NaT"):
     pd = pytest.importorskip("pandas")
-    missing = pd.NA
+    missing = {"pd.NA": pd.NA, "pd.NaT": pd.NaT}[missing_name]
   elif missing_name == "NaN":
     missing = float("nan")
   else:
@@ -385,6 +388,7 @@ def test_native_event_row_normalizes_missing_text(missing_name) -> None:
         "null": "null",
         "nan": "nan",
         "NULL": "NULL",
+        "Null": "Null",
         "whitespace": "   ",
     }[missing_name]
   fields = (
@@ -407,6 +411,44 @@ def test_native_event_row_normalizes_missing_text(missing_name) -> None:
   ).to_agent_event_rows(import_version="v1")
 
   assert all(rows[1][field] is None for field in fields)
+
+
+def test_native_event_row_normalizes_missing_content_values() -> None:
+  pd = pytest.importorskip("pandas")
+
+  row = _published(
+      content={"text": pd.NA, "n": 1, "timestamp": pd.NaT},
+      content_parts=[{"text": pd.NA}],
+  )
+
+  assert row["content"] == {"text": None, "n": 1, "timestamp": None}
+  assert row["content_parts"] == [{"text": None}]
+
+
+def test_native_event_row_rejects_nat_timestamp() -> None:
+  pd = pytest.importorskip("pandas")
+  source = _stuck_events()[0]
+  source["timestamp"] = pd.NaT
+
+  run = NativeAgentEventsRun.from_agent_events(
+      [source], source_table=_SOURCE_TABLE, job_id=_JOB_ID
+  )
+
+  with pytest.raises(ValueError, match="row 0.*has no parseable timestamp"):
+    run.to_agent_event_rows(import_version="v1")
+
+
+def test_native_event_row_rejects_nat_session_id() -> None:
+  pd = pytest.importorskip("pandas")
+  source = _stuck_events()[0]
+  source["session_id"] = pd.NaT
+
+  run = NativeAgentEventsRun.from_agent_events(
+      [source], source_table=_SOURCE_TABLE, job_id=_JOB_ID
+  )
+
+  with pytest.raises(ValueError, match="row 0 is missing session_id"):
+    run.to_agent_event_rows(import_version="v1")
 
 
 def test_native_event_row_keeps_numeric_text_fallback() -> None:
@@ -445,6 +487,10 @@ def test_native_event_row_missing_content_parts_are_empty(missing_name) -> None:
             [{"text": "hi", "part_index": 0}],
         ),
         (
+            "[{'text': 'first'}, 'not an object']",
+            [{"text": "first"}],
+        ),
+        (
             ({"text": "first"}, "not an object", {"text": "second"}),
             [{"text": "first"}, {"text": "second"}],
         ),
@@ -453,7 +499,7 @@ def test_native_event_row_missing_content_parts_are_empty(missing_name) -> None:
             [{"text": "first"}, {"text": "second"}],
         ),
     ],
-    ids=("json-text", "tuple", "list"),
+    ids=("json-text", "python-literal-text", "tuple", "list"),
 )
 def test_native_event_row_keeps_object_content_parts(value, expected) -> None:
   assert _published(content_parts=value)["content_parts"] == expected
@@ -476,6 +522,20 @@ def test_native_event_row_ignores_zero_dimensional_numpy_content_parts() -> (
   parts = np.array({"text": "not a sequence"}, dtype=object)
 
   assert _published(content_parts=parts)["content_parts"] == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(b'[{"text":"hi"}]', id="bytes"),
+        pytest.param(bytearray(b'[{"text":"hi"}]'), id="bytearray"),
+        pytest.param({"text": "x"}, id="single-mapping"),
+        pytest.param('{"text":"hi"}', id="json-object-text"),
+        pytest.param("hello", id="plain-text"),
+    ],
+)
+def test_native_event_row_ignores_unsupported_content_parts(value) -> None:
+  assert _published(content_parts=value)["content_parts"] == []
 
 
 def test_native_event_row_ignores_generator_content_parts() -> None:

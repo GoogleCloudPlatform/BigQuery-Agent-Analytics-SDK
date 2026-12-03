@@ -1,0 +1,438 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Runs examples/failure_diagnosis_demo.ipynb offline and checks its results.
+
+CI does not execute notebooks, so this test does: it joins the code cells
+(dropping ``!pip`` lines), executes them with sockets disabled, and checks
+the outcomes the notebook prints. The notebook uses synthetic sessions and
+a scripted judge, so nothing here touches BigQuery or a model.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import re
+import socket
+
+import pytest
+
+_NOTEBOOK = (
+    Path(__file__).resolve().parents[2]
+    / "examples"
+    / "failure_diagnosis_demo.ipynb"
+)
+
+
+def _cells(kind):
+  nb = json.loads(_NOTEBOOK.read_text(encoding="utf-8"))
+  return [c for c in nb["cells"] if c["cell_type"] == kind]
+
+
+def _code():
+  lines = []
+  for cell in _cells("code"):
+    for line in "".join(cell["source"]).splitlines():
+      if not line.lstrip().startswith(("!", "%")):
+        lines.append(line)
+    lines.append("")
+  return "\n".join(lines)
+
+
+@pytest.fixture(scope="module")
+def ns():
+  namespace = {"__name__": "__notebook__"}
+  out = io.StringIO()
+
+  def no_network(*args, **kwargs):
+    raise OSError("network disabled in this test")
+
+  with pytest.MonkeyPatch.context() as mp:
+    mp.setattr(socket.socket, "connect", no_network)
+    mp.setattr(socket.socket, "connect_ex", no_network)
+    mp.setattr(socket, "getaddrinfo", no_network)
+    mp.setattr(socket, "create_connection", no_network)
+    with contextlib.redirect_stdout(out):
+      # dont_inherit: compile without this module's __future__ flags, so
+      # annotations are evaluated eagerly, as in Colab.
+      code = compile(_code(), str(_NOTEBOOK), "exec", dont_inherit=True)
+      exec(code, namespace)
+  namespace["__stdout__"] = out.getvalue()
+  return namespace
+
+
+def test_notebook_shape():
+  nb = json.loads(_NOTEBOOK.read_text(encoding="utf-8"))
+  assert nb["nbformat"] == 4
+  code = _cells("code")
+  assert "Licensed under the Apache License" in "".join(code[0]["source"])
+  for cell in code:
+    assert cell["outputs"] == [] and cell["execution_count"] is None
+  text = _NOTEBOOK.read_text(encoding="utf-8")
+  assert "USE_LIVE_JUDGE = False" in text
+  for link in ("colab.research.google.com/github/", "github.com/"):
+    for line in text.splitlines():
+      if link in line and "href" in line:
+        assert "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK" in line
+
+
+def test_synthetic_data_only(ns):
+  assert all(sid.startswith("syn-") for sid in ns["CASES"])
+  files = set(ns["FILES"].split("\n"))
+  for rows in ns["CASES"].values():
+    for row in rows:
+      for path in re.findall(r"/data/([\w.]+)", row["content"] or ""):
+        assert path in files or path == "rain_2024.csv", path
+
+
+def test_outcome_counts(ns):
+  assert ns["outcomes_without_checks"] == {
+      "excluded": 1,
+      "agreed": 4,
+      "disagreed": 2,
+      "engine_only": 0,
+      "judge_only": 4,
+      "none": 1,
+  }
+  assert ns["outcomes_with_checks"] == {
+      "excluded": 1,
+      "agreed": 6,
+      "disagreed": 2,
+      "engine_only": 0,
+      "judge_only": 2,
+      "none": 1,
+  }
+
+
+def test_primary_rule_per_session(ns):
+  primary = ns["primary_label"]
+  expected = {
+      "syn-abort": "TB-ABORT",
+      "syn-in-answer": "FIN-IN-ANSWER",
+      "syn-call-cap": "TW-CALL-CAP",
+      "syn-preview-only": "IE-PREVIEW-ONLY",
+      "syn-wrong-year": "CHK-REFERENCE-SOURCE",
+      "syn-units": "CHK-SIGN-SCALE",
+      "syn-median": None,
+      "syn-planning": None,
+      "syn-cap-after-wrong-file": "TW-CALL-CAP",
+      "syn-no-answer": "FIN-NO-ANSWER",
+      "syn-reference-doubt": None,
+      "syn-unclear": None,
+  }
+  got = {}
+  for sid, labels in ns["RULE_LABELS_WITH_CHECKS"].items():
+    label = primary(labels)
+    got[sid] = label.rule_id if label else None
+  assert got == expected
+  without = {
+      sid: (primary(labels).rule_id if primary(labels) else None)
+      for sid, labels in ns["RULE_LABELS"].items()
+  }
+  assert without["syn-wrong-year"] is None and without["syn-units"] is None
+  capped = {d.session_id: d for d in ns["diagnoses_with_checks"]}[
+      "syn-cap-after-wrong-file"
+  ]
+  assert capped.engine_secondary == ("wrong source",)
+
+
+def test_judge_statuses(ns):
+  statuses = {d.session_id: d.judge.status for d in ns["diagnoses_with_checks"]}
+  assert statuses.pop("syn-reference-doubt") == "excluded"
+  assert statuses.pop("syn-unclear") == "unknown"
+  assert set(statuses.values()) == {"labeled"}
+
+
+def test_scripted_replies_validate(ns):
+  for sid in ns["CASES"]:
+    dossier = ns["build_dossier"](
+        sid,
+        ns["CASES"][sid],
+        profile=ns["PROFILE"],
+        tasks=ns["TASKS"],
+        references=ns["REFERENCES"],
+        context=ns["CONTEXT"],
+    )
+    fields, why = ns["validate_judge_reply"](
+        ns["REPLIES"][sid], dossier, exclusions=ns["EXCLUSIONS"]
+    )
+    assert why is None, (sid, why)
+
+
+def test_accepted_labels_match_intent(ns):
+  accepted = {
+      d.session_id: d.failure_category
+      for d in ns["diagnoses_with_checks"]
+      if d.accepted
+  }
+  assert accepted == {
+      "syn-abort": "tool blockers",
+      "syn-in-answer": "finalization",
+      "syn-call-cap": "turn-waste",
+      "syn-preview-only": "incomplete evidence",
+      "syn-wrong-year": "wrong source",
+      "syn-units": "execution/computation",
+  }
+
+
+def test_judge_runs_once(ns):
+  assert ns["judge_batches"] == 1
+
+
+def test_single_session_example(ns):
+  one = ns["one"]
+  assert (
+      one.outcome,
+      one.accepted,
+      one.failure_category,
+      one.engine.rule_id,
+      one.judge.status,
+      one.anchors_agree,
+  ) == ("agreed", True, "tool blockers", "TB-ABORT", "labeled", False)
+
+
+def test_paraphrased_quote_rejected(ns):
+  _, why = ns["validate_judge_reply"](
+      ns["paraphrased"], ns["dossier"], exclusions=ns["EXCLUSIONS"]
+  )
+  assert why is not None and why.startswith("evidence_quote must be")
+  assert "rejected: evidence_quote must be" in ns["__stdout__"]
+
+
+def test_live_pipeline_without_references_or_checks(ns):
+  # Section 7's pipeline with the LIVE_* defaults and a scripted judge,
+  # plus a check that must stay silent without a reference answer.
+  sessions = {sid: ns["CASES"][sid] for sid in ("syn-units", "syn-wrong-year")}
+  diagnoses = ns["diagnose_sessions"](
+      sessions,
+      ns["ScriptedJudge"](ns["REPLIES"]),
+      profile=ns["LIVE_PROFILE"],
+      tasks=ns["LIVE_TASKS"],
+      references=ns["LIVE_REFERENCES"],
+      context=ns["LIVE_CONTEXT"],
+      checks=[ns["sign_or_scale_check"]] + list(ns["LIVE_CHECKS"]),
+      exclusions=ns["LIVE_EXCLUSIONS"],
+  )
+  assert [d.outcome for d in diagnoses] == ["judge_only", "judge_only"]
+
+
+def test_raising_check_stops_before_the_judge(ns):
+  def boom(facts):
+    raise RuntimeError("bad check")
+
+  judge = ns["ScriptedJudge"](ns["REPLIES"])
+  with pytest.raises(RuntimeError, match="bad check"):
+    ns["diagnose_sessions"](
+        {"syn-units": ns["CASES"]["syn-units"]},
+        judge,
+        profile=ns["PROFILE"],
+        tasks=ns["TASKS"],
+        references=ns["REFERENCES"],
+        context=ns["CONTEXT"],
+        checks=[boom],
+        exclusions=ns["EXCLUSIONS"],
+    )
+  assert judge.calls == 0
+
+
+def test_sign_scale_check_tiny_reference(ns):
+  facts = ns["collect_session_facts"](
+      ns["CASES"]["syn-units"],
+      profile=ns["PROFILE"],
+      reference_answer="1e-320",
+  )
+  assert ns["sign_or_scale_check"](facts) is None
+
+
+@pytest.mark.parametrize(
+    "reference", [None, "ST2", "4.5 mm", "[4.5, 3.0]", [4.5], True]
+)
+def test_sign_scale_check_ignores_non_numbers(ns, reference):
+  facts = ns["collect_session_facts"](
+      ns["CASES"]["syn-units"],
+      profile=ns["PROFILE"],
+      reference_answer=reference,
+  )
+  assert ns["sign_or_scale_check"](facts) is None
+
+
+@pytest.mark.parametrize("reference", ["4.5", 4.5])
+def test_sign_scale_check_on_numbers(ns, reference):
+  facts = ns["collect_session_facts"](
+      ns["CASES"]["syn-units"],
+      profile=ns["PROFILE"],
+      reference_answer=reference,
+  )
+  label = ns["sign_or_scale_check"](facts)
+  assert label is not None and label.rule_id == "CHK-SIGN-SCALE"
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("df = pd.read_csv('/data/x.csv')", ["x.csv"]),
+        ("df = pd.read_csv('/d/A.CSV')", ["a.csv"]),
+        ("df = pd.read_csv('/d/a.csv.gz')", ["a.csv.gz"]),
+        ("df = pd.read_csv(p)  # was 'b.csv'", []),
+        ("df.to_csv('/tmp/out.csv')", []),
+        ("df = pd.read_csv(f'/d/{y}.csv')", []),
+        ("this is not python ((", []),
+    ],
+)
+def test_files_read(ns, code, expected):
+  builder = ns["SessionBuilder"]("probe", ns["T0"]).start("q")
+  builder.tool("run_python", {"code": code}, "exit code 0\nok")
+  facts = ns["collect_session_facts"](builder.rows, profile=ns["PROFILE"])
+  assert [name for _, name in ns["files_read"](facts)] == expected
+
+
+def test_reference_files_compared_by_name(ns):
+  check = ns["reference_source_check"](["data/RAINFALL_2024.csv"])
+  facts = ns["collect_session_facts"](
+      ns["CASES"]["syn-unclear"], profile=ns["PROFILE"]
+  )
+  assert check(facts) is None
+
+
+def test_check_pitfall(ns):
+  assert ns["naive_fires_on_call_cap"] is True
+  assert ns["fixed_fires_on_call_cap"] is False
+
+
+def test_same_family(ns):
+  assert ns["same_family_gemini"] is True
+  assert ns["same_family_gpt"] is False
+
+
+def test_openai_adapter_request_shape(ns):
+  calls = []
+
+  def post(url, headers, body):
+    calls.append((url, headers, body))
+    return {"model": "m-1", "choices": [{"message": {"content": "{}"}}]}
+
+  fn = ns["openai_compatible_judge"](
+      "https://example.test/v1/", "m", "k", post=post
+  )
+  assert fn("SYS", "PROMPT", {"type": "object"}) == ("{}", "m-1")
+  ((url, headers, body),) = calls
+  assert url == "https://example.test/v1/chat/completions"
+  assert headers["Authorization"] == "Bearer k"
+  assert body["model"] == "m"
+  assert [m["role"] for m in body["messages"]] == ["system", "user"]
+  assert [m["content"] for m in body["messages"]] == ["SYS", "PROMPT"]
+  assert body["response_format"] == {"type": "json_object"}
+  assert body["temperature"] == 0
+  plain = ns["openai_compatible_judge"](
+      "u", "m", "k", json_mode=False, temperature=None, post=post
+  )
+  plain("S", "P", {})
+  assert "response_format" not in calls[-1][2]
+  assert "temperature" not in calls[-1][2]
+
+
+class _FakeClient:
+  project_id, dataset_id, table_id = "p", "d", "agent_events"
+
+  def __init__(self, rows):
+    self.rows = rows
+    self.calls = []
+    self.bq_client = self
+
+  def query(self, sql, job_config=None):
+    self.calls.append((sql, job_config))
+    return self
+
+  def result(self):
+    return [dict(row) for row in self.rows]
+
+
+def _row(session_id, event_id, user_id="u", root_agent="agent"):
+  return {
+      "session_id": session_id,
+      "event_id": event_id,
+      "user_id": user_id,
+      "_root_agent": root_agent,
+  }
+
+
+def test_fetch_session_rows_query(ns):
+  client = _FakeClient([_row("a", "1"), _row("b", "2"), _row("a", "3")])
+  start = ns["datetime"](2026, 1, 1, tzinfo=ns["timezone"].utc)
+  rows = ns["fetch_session_rows"](client, ["a", "b"], start=start)
+  assert [r["event_id"] for r in rows["a"]] == ["1", "3"]
+  assert [r["event_id"] for r in rows["b"]] == ["2"]
+  assert all("_root_agent" not in r for r in rows["a"] + rows["b"])
+  ((sql, config),) = client.calls
+  assert "FROM `p.d.agent_events`" in sql
+  assert "UNNEST(@session_ids)" in sql and "timestamp >= @start" in sql
+  assert "@end" not in sql and "@user_id" not in sql
+  assert "COALESCE(JSON_TYPE(attributes), 'null') IN ('object', 'null')" in sql
+  assert "@job_id" not in sql and "@import_version" not in sql
+  assert sql.endswith(
+      "ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
+  )
+  ids, since = config.query_parameters
+  assert ids.name == "session_ids" and ids.values == ["a", "b"]
+  assert since.name == "start" and since.value == start
+
+
+def test_fetch_session_rows_user_filter(ns):
+  client = _FakeClient([_row("a", "1")])
+  ns["fetch_session_rows"](client, ["a"], user_id="u")
+  ((sql, config),) = client.calls
+  assert "user_id = @user_id" in sql and "@root_agent_name" not in sql
+  assert [p.name for p in config.query_parameters] == ["session_ids", "user_id"]
+
+
+def test_fetch_session_rows_root_agent_filter(ns):
+  client = _FakeClient([_row("a", "1")])
+  ns["fetch_session_rows"](client, ["a"], root_agent_name="agent")
+  ((sql, config),) = client.calls
+  assert "JSON_VALUE(attributes, '$.root_agent_name') = @root_agent_name" in sql
+  assert "@user_id" not in sql
+  assert [p.name for p in config.query_parameters] == [
+      "session_ids",
+      "root_agent_name",
+  ]
+  assert config.query_parameters[1].value == "agent"
+
+
+def test_fetch_session_rows_import_filter(ns):
+  client = _FakeClient([_row("a", "1")])
+  ns["fetch_session_rows"](client, ["a"], job_id="j", import_version="v1")
+  ((sql, config),) = client.calls
+  assert "job_id = @job_id" in sql and "import_version = @import_version" in sql
+  assert [(p.name, p.value) for p in config.query_parameters[1:]] == [
+      ("job_id", "j"),
+      ("import_version", "v1"),
+  ]
+
+
+@pytest.mark.parametrize(
+    "other", [{"user_id": "v"}, {"root_agent": "other_agent"}]
+)
+def test_fetch_session_rows_refuses_shared_ids(ns, other):
+  client = _FakeClient(
+      [_row("a", "1"), _row("a", "2", **other), _row("b", "3")]
+  )
+  with pytest.raises(ValueError, match=r"\['a'\]"):
+    ns["fetch_session_rows"](client, ["a", "b"])
+
+
+def test_notebook_completes(ns):
+  assert "Notebook complete!" in ns["__stdout__"]
