@@ -2216,6 +2216,8 @@ class TestViews:
     skipped = {view["key"]: view for view in output["skipped"]}
     assert "LLM_REQUEST" in skipped
     assert skipped["LLM_REQUEST"]["denied_columns"] == ["attributes"]
+    assert skipped["LLM_REQUEST"]["name"] == "adk_llm_requests"
+    assert skipped["LLM_REQUEST"]["target"] == "proj.ds.adk_llm_requests"
     assert "TOOL_STARTING" not in skipped
     mock_make_client.assert_not_called()
 

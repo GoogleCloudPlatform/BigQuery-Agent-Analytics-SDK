@@ -286,13 +286,13 @@ class TestViewManager:
     failed_key = "LLM_REQUEST"
     get_view_name = vm.get_view_name
 
-    def render_name(key):
+    def name_lookup(key):
       if key == failed_key:
-        raise ValueError("cannot render name")
+        raise ValueError("cannot look up name")
       return get_view_name(key)
 
     with caplog.at_level(logging.ERROR):
-      with mock.patch.object(vm, "get_view_name", side_effect=render_name):
+      with mock.patch.object(vm, "get_view_name", side_effect=name_lookup):
         plan = vm.plan_all_views()
 
     expected_keys = [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]
@@ -304,7 +304,7 @@ class TestViewManager:
         "target": None,
         "sql": None,
         "denied_columns": [],
-        "error": "cannot render name",
+        "error": "cannot look up name",
     }
     for entry in plan:
       if entry["key"] != failed_key:
@@ -578,6 +578,10 @@ class TestDeniedColumns:
     expected = _ATTRIBUTE_READERS | set(_CROSS_EVENT_VIEW_DEFS)
 
     assert skipped == expected
+    for entry in plan:
+      if entry["denied_columns"]:
+        assert entry["name"] == denied_vm.get_view_name(entry["key"])
+        assert entry["target"] == f"{PROJECT}.{DATASET}.{entry['name']}"
     for key in skipped:
       with pytest.raises(ValueError, match="reads denied column"):
         denied_vm.create_view(key)
@@ -640,6 +644,12 @@ class TestDeniedColumns:
     ]
     assert len(debug_records) == 1
     assert debug_records[0].args[0] == failed_key
+    assert debug_records[0].exc_info is not None
+    assert isinstance(debug_records[0].exc_info[1], ValueError)
+    for entry in plan:
+      if entry["key"] != failed_key and entry["denied_columns"]:
+        assert entry["name"] == get_view_name(entry["key"])
+        assert entry["target"] == f"{PROJECT}.{DATASET}.{entry['name']}"
     assert [entry for entry in plan if entry["key"] != failed_key] == [
         entry for entry in expected if entry["key"] != failed_key
     ]
