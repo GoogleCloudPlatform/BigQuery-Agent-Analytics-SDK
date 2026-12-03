@@ -1,0 +1,130 @@
+---
+name: bqaa-dashboard-setup
+description: >-
+  Guides BQAA dashboard setup with the bq-agent-sdk CLI: choosing among all 6
+  shipped dashboards (Streamlit, Grafana, Looker Studio, Power BI, Web, MCP
+  App), checking agent_events health with doctor, previewing and creating
+  adk_* views with views create-all --dry-run, and completing the full
+  Streamlit walkthrough. Use when a user wants to set up or troubleshoot a BQAA
+  dashboard or run onboarding CLI checks (doctor, views create-all,
+  list-traces, seed-events). Not for enterprise OTLP receiver rollouts
+  (bqaa-otel CLI) or local Claude Code hook checks (/bqaa-setup).
+---
+
+# BQAA Dashboard Setup
+
+Central entry point for choosing among the 6 BQAA observability dashboards,
+running onboarding CLI checks (`bq-agent-sdk` / `bqaa`), and walking through
+setup without crawling nested READMEs.
+
+## Prerequisites & Hard Version Gate
+
+- **Repo checkout required:** `views create-all --dry-run` is unreleased after
+  `0.7.0`, and the PyPI wheel does not bundle `dashboards/`. Install from a
+  local checkout of `main` (`pip install -e .`, or `pip install -e '.[streamlit]'`
+  for Streamlit) or the first release after `0.7.0`.
+- **Hard gate (run before any mutating command):**
+  ```bash
+  bq-agent-sdk views create-all --help | grep -q -- --dry-run
+  ```
+  `bq-agent-sdk` has no `--version` flag, and `pip show bigquery-agent-analytics`
+  cannot distinguish PyPI `0.7.0` from unreleased `main`. **If `--dry-run` is
+  absent, STOP** and ask the user to update/install from `main` — never run
+  `views create-all` unpreviewed.
+
+## Local Agent Discovery (Install)
+
+Top-level `skills/` is not auto-discovered by every agent host. Copy or symlink
+`skills/bqaa-dashboard-setup` into your host's skills directory (for example,
+`.claude/skills/` for Claude Code, `.agents/skills/` for Codex, or your
+Antigravity skills directory).
+
+---
+
+## Core Rules & Safety Rails
+
+1. **Skill orchestrates, CLI executes.**
+   Run `bq-agent-sdk` (and each dashboard's own runner/scripts) for all checks
+   and setup steps. Never author ad-hoc BigQuery `CREATE VIEW` DDL or bespoke
+   deployment scripts in bash.
+2. **Read-only by default.**
+   Run discovery, credential/IAM checks, `bq-agent-sdk doctor`, and `--dry-run`
+   previews first. Any command that creates or mutates BigQuery resources
+   (`bq-agent-sdk views create-all`, `bqaa seed-events`, dataset creation) or
+   grants IAM roles **must** show a plan/dry-run preview and obtain **explicit
+   user approval** before executing.
+3. **Never echo secrets into chat.**
+   Never print service-account JSON key contents, private keys, or bearer tokens
+   in terminal output or chat responses.
+4. **Respect human-in-UI boundaries.**
+   For steps requiring a cloud/SaaS console (Grafana Cloud JWT upload/import,
+   Looker Studio link hydration, Power BI service publish, Vercel env vars),
+   stop at the boundary and hand the user exact click/upload instructions.
+5. **Verify by proof of work, not exit codes.**
+   - `bq-agent-sdk doctor` exits `0` even when checks report warnings or errors
+     — always parse its JSON output (`schema.status`, `event_coverage`,
+     `warnings`).
+   - `bq-agent-sdk views create-all` builds its BigQuery client lazily per view,
+     catches per-view errors (logging tracebacks to `stderr`), omits failed
+     views from stdout JSON (returning `{}` if all fail), and still exits `0`.
+     Always capture `stderr`, compare returned keys against the `--dry-run`
+     plan, and verify the created views are queryable with BigQuery dry-run
+     checks.
+
+---
+
+## Step 1: Discover User Goal & Present Dashboard Options
+
+If the user has **not** already chosen a dashboard, present the 6 shipped
+dashboards below and ask which one fits their environment before installing any
+dependencies or creating views.
+
+| Dashboard | Best For | Runtime Dependencies | Needs `views create-all`? | Auth Model | Setup Reference |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **Streamlit** | Python-native telemetry inspection; supports **ADK Agents** and **BQCA Prompt & Response Logging** (`?profile=bqca`) | Python 3.10+ (repo clone: `pip install -e '.[streamlit]'`) | **ADK surface: Yes** (`adk_*` views)<br>**BQCA surface: No** (base table) | ADC (local) or SA JSON key (`.env`) | [references/streamlit.md](references/streamlit.md) *(full walkthrough)* |
+| **Grafana** | Time-series panels, customizable SQL, public demos, one-command local runner | Local: Python (`run_local.py` downloads pinned Grafana + BQ plugin); Cloud: Grafana + `grafana-bigquery-datasource` | **Yes** (`adk_*` views). **Guardrail:** `run_local.py` auto-creates views unless `--skip-views` is passed — run `views create-all --dry-run` → approve → `create-all`, then pass `--skip-views` to `run_local.py` | Local: ADC (or `--sa-key`); Cloud: SA JSON key | [dashboards/grafana/README.md](../../dashboards/grafana/README.md) |
+| **Looker Studio** | Zero-install team reporting (37-chart ADK template + 7-page BQCA template) | None (web configurator) or Python (`tools/hydrate_dashboard.py`) | **No** (single `CUSTOM_QUERY` over base table) | Viewer's Google account | [dashboards/looker_studio/USER_MANUAL.md](../../dashboards/looker_studio/USER_MANUAL.md) |
+| **Power BI** | Power BI / Fabric teams (PBIP project with 37 parity charts & DAX measures) | Power BI PPU/Fabric + Web Configurator (or Python 3.10–3.14 for `tools/generate_pbip.py`) | **No** (single `events_v1` query over base table) | Google account in Power BI | [dashboards/power_bi/USER_MANUAL.md](../../dashboards/power_bi/USER_MANUAL.md) |
+| **Web (React/Vite)** | Self-hosted React + TypeScript web app / Vercel deployment | Node.js ≥ 22.22 + npm/pnpm | **No** (queries base table via API) | Local dev: SA key or ADC fallback; Hosted: Vercel env vars | [dashboards/web/README.md](../../dashboards/web/README.md) |
+| **MCP App (TypeScript)** | Interactive Langfuse/Arize-style dashboard rendered inside MCP hosts (Streamable HTTP + standalone web UI) | Node.js 22 + npm | **No** (queries `agent_events` directly) | ADC (local) or Cloud Run runtime SA. **Note:** defaults to mock data if `BQAA_PROJECT` is unset (`BQAA_MOCK=1` forces mock); verify `BQAA_PROJECT` is set before trusting live checks | [dashboards/mcp_app/README.md](../../dashboards/mcp_app/README.md) |
+
+> **Do not create `adk_*` views** unless the user chooses **Streamlit (ADK surface)** or **Grafana** (or explicitly asks for typed SQL views).
+
+---
+
+## Onboarding CLI Quick-Map
+
+| Command | Mutates BQ? | Purpose |
+| :--- | :---: | :--- |
+| `bq-agent-sdk doctor --project-id P --dataset-id D [--table-id agent_events] [--location L] --format json` | No | Inspects table schema (required columns), event-type coverage, and configured AI endpoint/connection. Always inspect JSON fields (`schema.status`, `warnings`); exit code is `0` even on warnings. |
+| `bq-agent-sdk views create-all --project-id P --dataset-id D [--table-id agent_events] [--prefix adk_] [--denied-column COL] --dry-run --format table` | No | Previews the ordered `CREATE OR REPLACE VIEW` plan without instantiating a BigQuery client (does not verify auth, dataset, or table). Shows `action` (`CREATE OR REPLACE VIEW` / `skip` / `error`), `denied_columns`, and `error`. |
+| `bq-agent-sdk views create-all --project-id P --dataset-id D [--table-id agent_events] [--prefix adk_] [--denied-column COL] --format json` | **Yes** | Creates/replaces all per-event and cross-event views (`CREATE OR REPLACE VIEW`). **Requires `--dry-run` preview + explicit user approval first.** Capture `stderr` and verify returned keys match the plan. |
+| `bq-agent-sdk list-traces --project-id P --dataset-id D [--location L] --last 24h --limit 5 --format table` | No | Lists recent traces from `agent_events`. Exits `2` on BigQuery/auth errors, making it a crisp read-only smoke check. |
+| `bq-agent-sdk get-trace --project-id P --dataset-id D --trace-id T [--location L] --format json` | No | Reconstructs a single trace for debugging (exits `2` on errors). |
+| `bqaa seed-events --project-id P --dataset-id D [--events-table agent_events] --scenario retail-returns --sessions 20 --dry-run` | No | Previews synthetic ADK `agent_events` rows to be seeded (ADK surface only; does not seed BQCA logs). |
+| `bqaa seed-events --project-id P --dataset-id D [--events-table agent_events] --scenario retail-returns --sessions 20` | **Yes** | Seeds synthetic ADK `agent_events` rows (creates table if absent, **not** dataset; re-runs append sessions without deduplicating). **Requires `--dry-run` preview + explicit user approval first.** |
+
+---
+
+## Shared Failure → Remediation Map
+
+When preflight or setup hits an error, emit the concrete remediation rather than dumping raw tracebacks:
+
+| Symptom | Likely Cause | Remediation |
+| :--- | :--- | :--- |
+| `gcloud auth application-default print-access-token` fails or `DefaultCredentialsError` | ADC is missing or expired | Ask the user to run `gcloud auth application-default login` (and `gcloud auth application-default set-quota-project <PROJECT_ID>` if needed). |
+| Error contains `bigquery.jobs.create permission` | Missing project-level job role | Ask the user or project admin to grant `roles/bigquery.jobUser` on `<PROJECT_ID>`. If asked to grant it, preview the exact `gcloud projects add-iam-policy-binding` command and wait for explicit approval. |
+| `Access Denied` on dataset/table read or view creation | Missing dataset-level data role | Ask the user or dataset admin to grant `roles/bigquery.dataViewer` on `<DATASET_ID>` (read-only dashboards) or `roles/bigquery.dataEditor` on `<DATASET_ID>` (creating views). Preview any IAM command and wait for explicit approval before running. |
+| `404 Not found: Dataset ...` (check `schema.error` when `doctor` returns `schema.status == "error"`, which also covers auth/IAM errors) | Target dataset does not exist (`bqaa seed-events` and `views create-all` do not create datasets) | Confirm `<PROJECT_ID>`, `<DATASET_ID>`, and `<LOCATION>`. Hand dataset creation to the user (human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>` and wait for explicit approval. |
+| `doctor` returns `schema.status == "warning"` with all columns missing and `event_coverage` has `"error"` (`Not found: Table`) | Events table does not exist yet | Confirm `--project-id`, `--dataset-id`, and `--table-id`. For ADK testing without live traffic, run `bqaa seed-events --dry-run` and obtain explicit approval before seeding. |
+| `doctor` returns `schema.status == "warning"` with `missing: ["content_parts"]` on a seeded table | `bqaa seed-events` omits `content_parts`, which no view or Streamlit query reads | Expected and non-blocking on seeded tables. For other optional missing columns (`content`, `attributes`, `latency_ms`), pass the matching `--denied-column` flag to `views create-all`. |
+| `views create-all` returns `{}` or fewer keys than `--dry-run` with exit code `0` | Lazy per-view BigQuery error (auth, dataset, table, or IAM) caught and logged to `stderr` | Inspect `stderr`, fix the root cause from this map, and re-run after confirmation. |
+| Streamlit / Grafana fails with `Not found: Table ...adk_*` | Typed views not created, or prefix mismatch | Run `bq-agent-sdk views create-all --dry-run` → approve → `create-all`, and verify `BQ_VIEW_PREFIX` (`.env`) matches `--prefix` (default `adk_`). |
+| `GOOGLE_APPLICATION_CREDENTIALS` file-not-found error when using ADC | Default `GOOGLE_APPLICATION_CREDENTIALS=dashboards/streamlit/sa-key.json` left uncommented in `.env` | Remove or comment out `GOOGLE_APPLICATION_CREDENTIALS` in `dashboards/streamlit/.env` so BigQuery uses ADC. |
+
+---
+
+## Walkthroughs
+
+- **Streamlit (MVP end-to-end walkthrough):** Follow [references/streamlit.md](references/streamlit.md).
+- **Other dashboards:** Use the selector table above to route the user to the relevant dashboard guide, keeping the same safety rails (read-only preflight first, `--dry-run` + explicit approval before mutations, no secrets in chat, concrete end-to-end verification).
