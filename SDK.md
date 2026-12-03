@@ -1720,7 +1720,9 @@ plan = vm.plan_all_views()
 
 Each plan entry has `key`, `name`, `target`, `sql`, `denied_columns` and
 `error`. `sql` is `None` for a view that `create_all_views()` skips and for a
-view whose SQL failed to render; `error` holds that render failure's message.
+view whose name lookup or SQL rendering failed; `error` holds that failure's
+message. `name` and `target` are also `None` when the view-name lookup fails. A
+skipped (denied) view never gets an `error`.
 
 - Denying `attributes` drops `otel_span_id` / `otel_trace_id` from every
   per-event view.

@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-01
+
+### Release highlights
+
+A minor release: it adds public API, and some existing calls now pick
+final answers, count errors and read nullable values differently (see
+Added and Fixed). In the wheel: `rule_taxonomy` labels a failed session
+with offline rules (#594), and `session_dossier`, `failure_judge` and
+`failure_diagnosis` add an LLM judge whose evidence must be quoted from
+the session and a rule that accepts a label only when the judge and the
+rules agree (#607); `bq-agent-sdk views create-all --dry-run` and
+`ViewManager.plan_all_views()` preview the view plan without changing
+BigQuery and keep planning the other views when one fails to render
+(#641, #664); `Span` keeps the events table's `is_truncated` flag
+(#593); and `gm import-dataplex-glossary` imports a Knowledge Catalog
+(Dataplex) Business Glossary into an ontology (#613).
+`Trace.final_response`, `SessionTrace.extract_final_response()` and the
+SQL judge no longer take a tool call, an empty turn or an earlier
+invocation's answer as the final answer, and `PerformanceEvaluator` now
+fetches `AGENT_RESPONSE` rows by default (#593, #601), so judge and
+response-match results can change for those sessions. The Python error
+checks no longer count a blank or placeholder `error_message` as an
+error or raise on a nullable status (#622), and the SQL error filters
+and session summary queries now match them and no longer drop rows
+whose `event_type` or `status` is NULL (#624), so error counts and
+`has_error` filters can change; redeploy generated Python UDFs to pick
+this up. `rule_taxonomy` gets the same error-message and nullable-status
+handling before its first release (#618, #620), and trace loading and
+native-event publishing handle missing, nullable and NumPy values (#626,
+#630, #633, #637, #655). No exported name, signature or serialized field
+is removed or renamed; `Span` gains `is_truncated` and `TraceEvent` gains
+`invocation_id`, each as its last field. The wheel's runtime
+dependencies, console scripts and embedded README are unchanged; a new
+`dataplex` extra, also included in `all`, adds
+`google-cloud-dataplex>=2.12.0` (#613). Around the wheel: the checked-in
+UDF and continuous query SQL under `deploy/` follows the same error rule
+(#625, #627); a TypeScript MCP App dashboard prototype lands in
+`dashboards/mcp_app/` with its own CI workflow (#635), and Dependabot
+bumps ten of its npm packages (#642–#645, #647–#651, #653) and
+`react-router` in `dashboards/web/` (#640); the Grafana efficiency trial
+gets a grafana.com gallery export and two rounds of follow-ups (#592,
+#598, #634); a Combined CUJ trace search and eval cost-cascade demo joins
+`examples/` (#606), with four hardening follow-ups (#610, #615, #657,
+#671); PyPI publishing moves to the OSS Exit Gate, and CI checks package
+metadata with Twine (#590); and new tests pin the nullable-value and
+error rules (#628, #629, #632, #639) and more of #655's missing-value
+cases, alongside a clearer `_content_parts` docstring and no behavior
+change (#663).
+
 ### Added
 
 - **Failure diagnosis walkthrough notebook** (#435):
@@ -16,14 +65,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BigQueryJudgeBackend` or an OpenAI-compatible judge; it is off by
   default. A test executes the notebook without network access.
 - **LLM judge for failed sessions, and a rule that combines it with the
-  failure rules** (#435). Three modules; only the judge's backend calls a
+  failure rules** (#435 / #607). Three modules; only the judge's backend calls a
   model, and everything else is offline. See `docs/failure_diagnosis.md`.
   - `session_dossier` renders one failed session as a plain-text
     dossier: the task, the expected answer when given, how the run
     ended, every tool call with its arguments and result, and the final
     response. Steps are numbered like `rule_taxonomy`'s and map to real
     `span_id`s. Untrusted text cannot add steps or close the judge's
-    `<trace_data>` tag, and long values are cut with a marker. The
+    `<trace_data>` tag, and long values are cut with a marker. Over
+    `max_total_chars` (200,000 by default), the bodies of middle steps
+    are dropped first, and every step keeps its header. The
     dossier records where each session value sits (`quotable`).
   - `failure_judge` asks a model for a label from the dossier and a
     benchmark-agnostic rubric, and accepts it only when the category is
@@ -45,14 +96,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `engine_only`, `judge_only`, `excluded`, `none`). It also flags a
     judge from the same model family as the agent (`same_family`, from
     the agent's `LLM_REQUEST` rows).
-- **`bq-agent-sdk views create-all --dry-run` (#638)** — previews the shared
-  ordered view plan without creating a BigQuery client or changing BigQuery,
-  and lists views skipped because they read denied columns;
-  `ViewManager.plan_all_views()` returns the same plan in Python. Like
-  `create_all_views()`, the plan does not render skipped views, and a view
-  whose SQL fails to render is logged and listed under `failed` (with its
-  `error`) while the rest are still planned (#654).
-- **`Span.is_truncated`** — `Span.from_bigquery_row()` now keeps the
+- **`bq-agent-sdk views create-all --dry-run` (#638 / #641, #654 / #664)** —
+  previews the shared ordered view plan without creating a BigQuery
+  client or changing BigQuery, and lists views skipped because they read
+  denied columns; `ViewManager.plan_all_views()` returns the same plan in
+  Python. Like `create_all_views()`, the plan does not render skipped
+  views, and a view whose SQL fails to render is logged while the rest are
+  still planned: its plan entry keeps `sql` as `None` with the failure in
+  `error`, and the command lists it under `failed` (action `error` in
+  `--format table`) and still exits 0.
+- **`Span.is_truncated` (#593)** — `Span.from_bigquery_row()` now keeps the
   events table's `is_truncated` column, which `get_trace()` and
   `list_traces()` already selected but dropped. It is the producer's
   row-level flag: `True` when the producer marked the row as clipped (for
@@ -60,14 +113,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `False` when the column is false, NULL, NaN or missing. Key-based
   redaction can leave it `False`. The field is appended after the existing
   fields, so positional construction is unchanged.
-- **`gm import-dataplex-glossary` (#612)** — imports a Knowledge Catalog
-  (Dataplex) Business Glossary into an `ontology.yaml` through the
+- **`gm import-dataplex-glossary` (#612 / #613)** — imports a Knowledge
+  Catalog (Dataplex) Business Glossary into an `ontology.yaml` through the
   read-only `dataplex.googleapis.com` v1 API. The glossary becomes a SKOS
   concept scheme and every category and term an abstract entity named
   `category_<id>` or `term_<id>`: characters outside `[A-Za-z0-9_]`
   become `_`, and names of one kind that still collide get a suffix of
-  the first 8 hex digits of the ID's SHA-256, longer (up to the full
-  digest, then with a `_2`, `_3`, … counter) only if that name is taken.
+  the first 8 hex digits of the ID's SHA-256, longer for the whole group
+  (up to the full digest, then with a `_2`, `_3`, … counter) only if one
+  of those names is taken or two of them coincide.
   Each entity keeps its resource ID in `skos:notation`, its display name
   in `skos:prefLabel` and its resource name in `dataplex:resource`, and
   category nesting becomes `skos_broader` relationships. Every category
@@ -97,15 +151,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pandas `NaT`, and `NA` or `NaT` nested in JSON values, are treated as
+  missing (#658). Native published rows: text columns publish NULL instead of
+  `"NaT"`, and a native source row whose timestamp or session ID is `NaT` now
+  fails validation like any other missing value instead of publishing
+  `"NaT"`. `classify_sessions()` skips a `NaT` session ID instead of raising
+  when it sorts string IDs. The shared JSON helper now writes JSON null
+  instead of `"<NA>"` / `"NaT"` for these values, so `content`, content
+  parts, attributes and `to_dict()` output change the same way in the native
+  writer and the EvalBench adapter. Rows that contain these values serialize
+  differently, so their fingerprints change: re-importing the same pandas
+  data under an existing explicit `import_version` reports a fingerprint
+  conflict (use a new version), and an import without one derives a new
+  `import_version` instead of reporting it unchanged.
 - Published native text columns use the missing-text rule: `None`, `pd.NA`,
   NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
   structured values publish as compact JSON text. `content_parts` accepts JSON
   text and sized sequences, keeping only object parts; nullable `is_truncated`
-  is false; and `classify_sessions()` skips missing session IDs (#631).
-- `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` preserve
-  already-decoded JSON `content` values such as booleans, numbers and lists,
-  while missing `content` (`None`, NaN or a nullable NA) still reads as `{}`.
-  A non-dict `attributes` value also still reads as `{}` (#631).
+  is false; and `classify_sessions()` skips missing session IDs
+  (#631 / #655).
+- `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` read
+  missing `content` (NaN or a nullable NA, as well as `None`) as `{}`, and
+  an `attributes` value that is neither a string nor a dict as `{}`, while
+  already-decoded JSON `content` values such as booleans, numbers and
+  lists are kept as before (#621 / #630, #631 / #633).
 - `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` convert NumPy
   `content` values (for example from a DataFrame row) to Python values: arrays
   become lists, NumPy scalars become their Python value, and NumPy dates and
@@ -123,46 +192,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   otherwise as `[]`. `Span.has_error` on a directly built span with a
   non-string `event_type`, `classify_sessions()`, `label_native_run()` and the
   `NativeAgentEventsRun` completion, prompt and tool scans treat a non-string
-  event type as no event type instead of raising (#621).
+  event type as no event type instead of raising (#621 / #630).
 - `Span.from_bigquery_row()` treats a missing projected correlation ID (`None`,
   a nullable NA, NaN or an empty string) as absent and falls back to the IDs in
   `attributes`; a projected string ID still takes precedence. A null or
   non-string `event_type` now reads `"UNKNOWN"`, the same as a row without the
-  column, instead of raising later in the rule taxonomy (#621).
+  column, instead of raising later in the rule taxonomy (#621 / #626).
 - `TraceFilter(has_error=...)`, `ERROR_SQL_PREDICATE` /
-  `NO_ERROR_SQL_PREDICATE` and the session summary queries in
-  `insights.py`, `system_evaluator.py` and `feedback.py` now use the same
-  error definition as `udf_kernels.is_error_event()`: a blank or
-  missing-text `error_message` (`""`, `null`, `nan` and so on, trimmed and
-  case-insensitive) is not an error, and a NULL `event_type` or `status`
-  no longer drops a row from both the error and the no-error filter (#623).
+  `NO_ERROR_SQL_PREDICATE`, the session summary queries in `insights.py`
+  and `system_evaluator.py`, and the unanswered-questions query in
+  `feedback.py` now use the same error definition as
+  `udf_kernels.is_error_event()`: a blank or missing-text `error_message`
+  (`""`, `null`, `nan` and so on, trimmed and case-insensitive) is not an
+  error, and a NULL `event_type` or `status` no longer drops a row from
+  both the error and the no-error filter (#623 / #624).
 - The `Span.has_error`/`is_error`, `udf_kernels.is_error_event` and
   `tool_outcome`, `label_failed_session_spans`, and EvalBench
   `classify_sessions` paths no longer count or raise on nullable/non-string
   statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
-  missing-text error messages; tool outcomes, span labels, and EvalBench
-  session classification check status only. Generated BigQuery Python UDF
-  bodies match this behavior; redeploy existing UDFs to pick it up (#621).
+  missing-text error messages; tool outcomes, `label_failed_session_spans()`
+  labels, and EvalBench session classification check status only.
+  Generated BigQuery Python UDF bodies match this behavior; redeploy
+  existing UDFs to pick it up (#621 / #622).
 - **`label_failed_session_rules()` / `collect_session_facts()` error-message
-  handling (#602)** — error messages now mark terminal, model and tool rows
-  as failed even when their status does not. An error on the deciding terminal
-  row can produce `TB-ABORT`, and an unrecovered error on the final tool call of
-  a completed run can produce `TB-UNRECOVERED`. Missing DataFrame values remain
-  non-errors, and a missing nullable (`pd.NA`) status no longer raises (#619).
+  handling (#602 / #618)** — error messages now mark terminal, model and
+  tool rows as failed even when their status does not. An error on the
+  deciding terminal row can produce `TB-ABORT`, and an unrecovered error on
+  the final tool call of a completed run can produce `TB-UNRECOVERED`.
+  Missing DataFrame values remain non-errors, and a missing nullable
+  (`pd.NA`) status no longer raises (#619 / #620).
 - **`final_response` no longer returns a tool call, an empty turn or an
-  earlier turn's answer** — the ADK plugin logs a model turn as its parts
-  joined by ` | `: `text: '...'`, `call: <tool>` and others, or the bare
-  string `None` when the turn has no parts. When a run stopped on a tool
-  call or an empty turn, for example at a step or call limit or after a
-  malformed function call, `Trace.final_response` and
+  earlier invocation's answer (#593, #601)** — the ADK plugin logs a model
+  turn as its parts joined by ` | `: `text: '...'`, `call: <tool>` and
+  others, or the bare string `None` when the turn has no parts. When a run
+  stopped on a tool call or an empty turn, for example at a step or call
+  limit or after a malformed function call, `Trace.final_response` and
   `SessionTrace.extract_final_response()` returned that string, so
   response matching and LLM judges scored `call: run_python` or `None` as
-  the agent's answer. Both accessors now share one implementation (#595):
-  - Only the session's latest invocation is read, so a turn that never
-    answered no longer returns the previous turn's answer. A nested
-    invocation (an agent called as a tool) is part of the run, but its
-    turns are not the run's answer; an AgentTool session read on its own
-    (without the caller's rows) is a run of its own.
+  the agent's answer. Both accessors now share one implementation
+  (#595 / #601):
+  - Only the session's latest invocation is read, so an invocation that
+    never answered no longer returns the previous invocation's answer. A
+    nested invocation (an agent called as a tool) is part of the run, but
+    its turns are not the run's answer; an AgentTool session read on its
+    own (without the caller's rows) is a run of its own.
   - `AGENT_RESPONSE` rows are read as model turns too: the plugin writes
     them for a final response (its text without thoughts, or the
     arguments of a tool in `final_response_tool_names`), and BQCA
@@ -181,17 +254,155 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `text: '...'` wrapper: rows of the bundled tracing writer, and
     AGENT_COMPLETED rows without `attributes.adk` (the plugin never fills
     AGENT_COMPLETED; EvalBench imports do). `call: <x>` counts as a tool
-    call only when `<x>` is a function name.
+    call only when `<x>` is a function name or empty.
   - The result is always a string or `None`: a structured response or
     completion becomes its `text_summary`, or JSON text.
   - `SessionTrace.extract_final_response()` now also unwraps
     `text: '...'`, skips usage-only turns, and reads only the
     AGENT_COMPLETED rows of that invocation, like `Trace.final_response`.
+  - `TraceEvent` gains an `invocation_id` field (last, `None` by default)
+    that `TraceEvent.from_bigquery_row()` fills from the row's
+    `invocation_id`; `SessionTrace` reads it to find the latest
+    invocation.
   - The SQL judge (`AI.GENERATE` and `ML.GENERATE_TEXT`) picks the
-    final answer with the same rules. Its regexes look one part ahead,
-    so it can still split model text that itself contains `' | ` and a
-    part prefix differently. The insights transcript query no longer
-    computes a `final_response` column that no caller read.
+    final answer with the same rules, except that it reads a row whose
+    whole `content` is a JSON array as holding no answer. Its regexes look
+    one part ahead, so it can still split model text that itself contains
+    `' | ` and a part prefix differently. The insights transcript query no
+    longer computes a `final_response` column that no caller read.
+
+### Deploy (repo side, not in the wheel)
+
+- **Deploy SQL follows the error kernel (#623 / #625, #627)** — the
+  `bqaa_is_error_event` and `bqaa_tool_outcome` bodies in
+  `deploy/python_udf/register.sql` now match the UDFs that
+  `udf_sql_templates.py` generates (see Fixed), so a blank or placeholder
+  `error_message` is not an error and a `pd.NA` status no longer raises.
+  Under `deploy/continuous_queries/`, `bigtable_dashboard.sql` and
+  `session_scoring.sql` compute `is_error` with the same missing-text
+  test on `error_message`, wrapped so `is_error` is never NULL, and
+  `pubsub_alerting.sql` and `realtime_error_analysis.sql` select rows
+  with any `_ERROR` event type (not only `TOOL_ERROR`), `status = 'ERROR'`
+  or a message that is not blank or a placeholder.
+  `examples/continuous_query_alerting.sql` follows, and its `medium`
+  severity also covers the other `_ERROR` types.
+  `tests/test_deploy_sql_parity.py` checks `register.sql` against the
+  generator and runs the SQL conditions against the Python kernel.
+  Deployed UDFs and continuous queries change only when they are
+  redeployed from these files.
+
+### Dashboards (repo side, not in the wheel)
+
+- **MCP App dashboard prototype (#396 / #635)** — `dashboards/mcp_app/`
+  holds a TypeScript MCP App, the first step of #396, that renders an
+  interactive dashboard over the `agent_events` table inside MCP hosts
+  through the MCP Apps extension, or in a browser. Its server exposes
+  tools such as `show_agent_dashboard`, `query_agent_metrics`, `get_trace`
+  and `list_traces` and runs its own SQL; nothing in the Python package
+  changes. `.github/workflows/mcp-app-ci.yml` runs `npm ci`,
+  `npm run build`, `npm run build:server` and `npm test` on pull requests
+  and pushes to `main` that touch it, with no Google Cloud credentials.
+  `pyproject.toml` keeps its `node_modules/` out of pyink and isort, and
+  `dashboards/README.md` lists it.
+- **Grafana gallery export of the efficiency trial (#592, #598, #634)** —
+  `dashboards/grafana/gallery/bqaa-dashboard-efficiency-trial.gallery.json`
+  is the trial dashboard exported for the grafana.com dashboard gallery
+  (#566), with the BigQuery data source as an import input and no saved
+  selections, hosts or credentials. `tests/test_grafana_gallery_export.py`
+  diffs it against the trial and checks the sanitization, and the README
+  says how to regenerate it with Grafana 12.3.4 or later. In both files,
+  clicking a Recent sessions row opens that session's Trace detail in a
+  new tab that keeps the org, the absolute time range and the
+  percent-encoded time zone, and the agent, user, event type and session
+  dropdowns leave out blank values, so a first load starts on All
+  (#596 / #598, #599 / #634). `.gitignore` keeps raw exports in
+  `gallery/` untracked.
+
+### Examples (repo side, not in the wheel)
+
+- **Combined CUJ trace search and eval cost-cascade demo (#606)** —
+  `examples/combined_cuj_trace_search_demo/` runs an ADK agent whose
+  events the BigQuery Agent Analytics plugin logs, compresses each turn's
+  trajectory without an LLM call before indexing, builds a BigQuery
+  search index and `AI.EMBED` embeddings for `AI.SEARCH`, routes each
+  query by cost (rules first, then a model) to keyword, semantic or hybrid
+  search, checks candidate contradictions with `AI.GENERATE`, groups
+  failure patterns in SQL into a balanced `EvalSuite`, and renders an HTML
+  showcase. Its notebook runs offline or against live BigQuery, and
+  `setup.sh`, `run_e2e_demo.sh` and `reset.sh` drive it.
+- **Combined CUJ demo hardening (#608 / #610, #614 / #615, #616 / #657,
+  #660 / #671)** —
+  the demo redacts secrets in trace text (key-value pairs, embedded
+  JSON, credential URLs, cookies and PEM blocks) before it indexes,
+  renders or sends that text to a model, and fails closed when input
+  exceeds its parsing limits. It checks that it owns `agent_events`
+  before the plugin writes to it, creates missing tables atomically with
+  its `bqaa_demo` label, cleans up only staging tables it reserved, and
+  loads them with `CREATE_NEVER` and `WRITE_EMPTY`, so an expired
+  reservation fails instead of being recreated. Runs are scoped to the
+  given sessions or manifest and fail before any query when that scope is
+  empty, and table IDs may contain hyphens, spaces and Unicode characters
+  (up to 1,024 UTF-8 bytes). #671 adds truncated PEM keys (short tail
+  lines and partial `-----END` footers) and bare JWTs to the redaction,
+  and normalizes duplicate keys in embedded JSON objects up to 128 KiB
+  (from 16 KiB). The table-ID check now lives in
+  `analytics/table_guard.py`, shared by `run_live_demo.py`,
+  `seed_scale_benchmark.py` and `reset.sh` (which fails closed if it
+  cannot load it), and the showcase falls back to `eval_turns` when
+  `eval_turns_table` is not a valid table ID.
+
+### CI, tests and build locks (repo side, not in the wheel)
+
+- **PyPI publishing through the OSS Exit Gate (#590)** — `release.yml` no
+  longer uploads to PyPI from GitHub Actions. On a published `v*` release,
+  its `pypi`-environment job checks PyPI for the version (an identical
+  upload is skipped, a different one fails), stages the built
+  distributions in the OSS Exit Gate's Artifact Registry repository with
+  keyless Workload Identity Federation, and uploads a manifest that names
+  `bigquery-agent-analytics` and the version; the Exit Gate then
+  publishes to PyPI. TestPyPI still gets a direct upload, on release
+  events only. Twine comes from the hash-pinned
+  `.github/workflows/twine-requirements.lock` and is installed before any
+  credential is minted, and the Cloud SDK version is pinned. A manual
+  `workflow_dispatch` run is a dry run unless `dry_run` is turned off: it
+  builds, checks the version against `tag` (by default `v` plus the
+  `pyproject.toml` version), authenticates, and looks the version up on
+  PyPI and in staging without staging or uploading anything. CI's build
+  job and the release workflow's build and PyPI jobs run
+  `twine check --strict`, and `tests/test_release_workflow.py` covers the
+  workflow offline.
+- **Tests for the nullable-value and error rules (#628, #629, #632,
+  #639)** — `tests/test_span_taxonomy.py` pins the direct error anchor
+  past a nullable-status row (#628) and covers nullable event types
+  before the first prompt in the native-event scans (#639);
+  `tests/test_udf_sql_generation.py` runs the plain UDF parity cases
+  without pandas or NumPy, with the `pd.NA` and NumPy cases in their own
+  tests (#629); and `tests/test_deploy_sql_parity.py` checks the `_ERROR`
+  suffix rule with more error types and that `register.sql` declares each
+  UDF once (#632). No library code changes.
+- **More tests for #655's missing-value rules (#658 / #663)** —
+  `tests/test_native_events_writer.py` adds the missing-text values
+  `"none"`, `"null"`, `"nan"`, `"NULL"` and whitespace-only text,
+  `content_parts` given as JSON text, a tuple or a list (non-object
+  elements are dropped), and `is_truncated` text (`"true"` and `"TRUE"`
+  read as true, `"1"` and `"yes"` as false); and
+  `tests/test_evalbench_importer.py` runs the `classify_sessions()`
+  missing-session-ID test over `pd.NA`, NaN, `None`, `"null"`, `"<NA>"`
+  and whitespace. The only library change is the `_content_parts`
+  docstring in `native_events.py`, which now says that JSON (or
+  Python-literal) text is decoded first, that only sized iterables are
+  read (a generator or a zero-dimensional array gives `[]`) and that
+  non-object elements are dropped. No behavior changes.
+- **MCP App dashboard lock bumps (#642–#645, #647–#651, #653)** — in
+  `dashboards/mcp_app/package.json` and `package-lock.json`,
+  `@modelcontextprotocol/sdk` 1.30.0 → 1.32.2, `zod` 3.25.76 → 4.6.7 (a
+  major version) and the dev dependency `vite` 8.2.0 → 8.4.0; in
+  `package-lock.json` only, the indirect `body-parser` 2.3.0 → 2.4.0,
+  `cross-spawn` 7.0.6 → 7.1.2, `fast-uri` 3.1.5 → 3.1.9, `ip-address`
+  10.4.0 → 10.7.7, `@hono/node-server` 2.1.0 → 2.1.11, `hono` 4.13.0 →
+  4.13.23 and `proxy-addr` 2.0.7 → 2.0.8.
+- **Web dashboard lock bump (#640)** — `react-router` 8.3.0 → 8.5.1 in
+  `dashboards/web/package.json` and `package-lock.json`.
 
 ## [0.7.0] - 2026-11-13
 
