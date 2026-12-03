@@ -2327,6 +2327,33 @@ def test_classify_sessions_skips_nullable_session_ids(
   assert verdicts["failed"].failed is True
 
 
+def test_classify_sessions_skips_nat_session_ids() -> None:
+  pd = pytest.importorskip("pandas")
+  events = [
+      {"session_id": "passed", "event_type": "AGENT_COMPLETED", "status": "OK"},
+      {"session_id": "failed", "event_type": "AGENT_STARTING", "status": "OK"},
+      {"session_id": pd.NaT, "event_type": "AGENT_COMPLETED", "status": "OK"},
+  ]
+  scores = [
+      {"session_id": "passed", "comparator": "quality", "score": 1.0},
+      {"session_id": "failed", "comparator": "quality", "score": 0.0},
+      {"session_id": pd.NaT, "comparator": "quality", "score": 1.0},
+  ]
+
+  verdicts = {
+      verdict.session_id: verdict
+      for verdict in classify_sessions(
+          events,
+          scores,
+          EvalScorePolicy({"quality": 0.5}),
+      )
+  }
+
+  assert set(verdicts) == {"passed", "failed"}
+  assert verdicts["passed"].failed is False
+  assert verdicts["failed"].failed is True
+
+
 def test_classify_sessions_preserves_id_type_while_skipping_missing() -> None:
   pd = pytest.importorskip("pandas")
   verdicts = classify_sessions(
