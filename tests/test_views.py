@@ -282,7 +282,7 @@ class TestViewManager:
         if not entry["error"] and not entry["denied_columns"]
     ] == list(created)
 
-  def test_plan_continues_when_one_view_name_fails_to_render(self, vm):
+  def test_plan_continues_when_one_view_name_lookup_fails(self, vm, caplog):
     failed_key = "LLM_REQUEST"
     get_view_name = vm.get_view_name
 
@@ -291,8 +291,9 @@ class TestViewManager:
         raise ValueError("cannot render name")
       return get_view_name(key)
 
-    with mock.patch.object(vm, "get_view_name", side_effect=render_name):
-      plan = vm.plan_all_views()
+    with caplog.at_level(logging.ERROR):
+      with mock.patch.object(vm, "get_view_name", side_effect=render_name):
+        plan = vm.plan_all_views()
 
     expected_keys = [*_EVENT_VIEW_DEFS, *_CROSS_EVENT_VIEW_DEFS]
     assert [entry["key"] for entry in plan] == expected_keys
@@ -312,6 +313,18 @@ class TestViewManager:
         assert entry["target"] == f"{PROJECT}.{DATASET}.{name}"
         assert entry["sql"] == vm.get_view_sql(entry["key"])
         assert entry["error"] is None
+    assert [
+        record.args[0]
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and record.msg.startswith("Failed to look up view name")
+    ] == [failed_key]
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and record.msg.startswith("Failed to render view")
+    ]
 
   def test_custom_prefix(self):
     vm = ViewManager(
@@ -592,6 +605,44 @@ class TestDeniedColumns:
         assert entry["error"] is None
       else:
         assert entry["sql"] == get_view_sql(entry["key"])
+
+  def test_plan_ignores_denied_view_name_lookup_failures(
+      self, denied_vm, caplog
+  ):
+    failed_key = "LLM_REQUEST"
+    expected = denied_vm.plan_all_views()
+    get_view_name = denied_vm.get_view_name
+
+    def name_lookup(key):
+      if key == failed_key:
+        raise ValueError("cannot look up name")
+      return get_view_name(key)
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+      with mock.patch.object(
+          denied_vm, "get_view_name", side_effect=name_lookup
+      ):
+        plan = denied_vm.plan_all_views()
+
+    failed = next(entry for entry in plan if entry["key"] == failed_key)
+    assert failed["name"] is None
+    assert failed["target"] is None
+    assert failed["sql"] is None
+    assert failed["error"] is None
+    assert failed["denied_columns"]
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+    debug_records = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.DEBUG
+        and r.msg.startswith("Could not look up view name for skipped view")
+    ]
+    assert len(debug_records) == 1
+    assert debug_records[0].args[0] == failed_key
+    assert [entry for entry in plan if entry["key"] != failed_key] == [
+        entry for entry in expected if entry["key"] != failed_key
+    ]
 
   @pytest.mark.parametrize("event_type", _ATTRIBUTE_FREE)
   def test_denied_sql_only_drops_the_otel_columns(

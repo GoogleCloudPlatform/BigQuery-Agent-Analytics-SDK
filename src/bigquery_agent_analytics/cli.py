@@ -1924,8 +1924,8 @@ def views_create_all(
         result = [
             {
                 "key": view["key"],
-                "name": view["name"] or "",
-                "target": view["target"] or "",
+                "name": view.get("name") or "",
+                "target": view.get("target") or "",
                 "action": (
                     "skip"
                     if view["denied_columns"]
