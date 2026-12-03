@@ -67,18 +67,19 @@ that are malformed or have no parseable timestamp are skipped and counted.
 The data stays in the browser tab.
 
 **Export CSV** writes the rows shown in the table view, after slicers,
-cross-filters, and the search box. A spreadsheet can split a cell at `;`
-or a tab, so each piece between those (and the cell start) is checked on its
-own: a piece that starts with `=`, `+`, `-`, or `@`, or their full-width forms,
-after any apostrophes or double quotes and any ECMAScript whitespace (which
-includes no-break and ideographic spaces), a BOM, or U+0085, gets one more `'`
-right before it. A cell that starts with a CR, an LF, or a tab also gets a
-leading `'`; a CR later in the cell, such as CRLF text after a `;`, doesn't.
-The export ends with a `copilot_formula_guard` column holding the guard
-version (`v3`). On import, each row is reversed with the rules of the version
-it was written with (`v1`, `v2`, or `v3`), so files exported by earlier
-revisions decode correctly; a row with an unknown version, and any CSV without
-that column, keeps its text as written.
+cross-filters, and the search box. A spreadsheet can split a cell at `;`,
+a tab, or a line break (CR or LF), so each piece between those (and the cell start) is
+checked on its own: a piece that starts with `=`, `+`, `-`, or `@`, or their
+full-width forms, after any mix of apostrophes, double quotes, and ECMAScript
+whitespace (which includes no-break and ideographic spaces), a BOM, or U+0085,
+gets one more `'` right before it. A cell that starts with a CR, an LF, or a
+tab also gets a leading `'`. The export ends with a `copilot_formula_guard`
+column holding the guard version (`v4`). On import, each row is reversed with
+the rules of the version it was written with (`v2`, `v3`, or `v4`). `v1` was
+written by three earlier preview revisions with different rules, so a `v1`
+cell is decoded only when all three agree on the original text and is kept as
+written otherwise. A row with an unknown version, and any CSV without the
+guard column, keeps its text as written.
 
 ## Metrics
 
