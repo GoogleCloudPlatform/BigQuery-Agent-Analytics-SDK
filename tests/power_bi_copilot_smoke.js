@@ -947,6 +947,22 @@ check(exportOf(ambiguousCsv) === exportOf(JSON.stringify([{
   timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'amb',
   error_message: ambiguous}])), 'an ambiguous v1 cell is kept as written');
 
+// BigQuery scripts reject a DECLARE after any other statement, so every
+// DECLARE in the copied SQL must come before the first IF, SET, or EXECUTE.
+els.promptInput.value = 'Show p95 LLM latency and time to first token by model';
+els.promptForm.fire('submit');
+els.btnShowSql.fire('click');
+{
+  // Top-level statements start in column 0; subqueries are indented.
+  const statements = els.sqlModalCode.textContent.split('\n')
+      .filter((l) => /^(DECLARE|IF|SET|EXECUTE|CREATE|SELECT|WITH)\b/.test(l))
+      .map((l) => l.split(/\s/)[0]);
+  const firstOther = statements.findIndex((w) => w !== 'DECLARE');
+  const lastDeclare = statements.lastIndexOf('DECLARE');
+  check(lastDeclare >= 0 && lastDeclare < firstOther,
+      `every DECLARE precedes other statements: ${statements.slice(0, 6).join(', ')}`);
+}
+
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);
   process.exit(1);
