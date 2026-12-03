@@ -1922,6 +1922,85 @@ class TestViews:
     assert "error" in llm_request_row.split()
     mock_make_client.assert_not_called()
 
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_json_reports_failed_name_lookup(
+      self, mock_make_client
+  ):
+    from bigquery_agent_analytics.views import ViewManager
+
+    get_view_name = ViewManager.get_view_name
+
+    def name_lookup(self, key):
+      if key == "LLM_REQUEST":
+        raise ValueError("cannot look up name")
+      return get_view_name(self, key)
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    with patch.object(ViewManager, "get_view_name", name_lookup):
+      result = runner.invoke(
+          app,
+          [
+              "views",
+              "create-all",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              "--dry-run",
+              "--format=json",
+          ],
+      )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    failed = next(
+        view for view in output["failed"] if view["key"] == "LLM_REQUEST"
+    )
+    assert failed["name"] is None
+    assert failed["target"] is None
+    assert failed["sql"] is None
+    assert failed["error"] == "cannot look up name"
+    assert "LLM_REQUEST" not in [view["key"] for view in output["views"]]
+    assert "LLM_REQUEST" not in [view["key"] for view in output["skipped"]]
+    mock_make_client.assert_not_called()
+
+  @patch("bigquery_agent_analytics.views.make_bq_client")
+  def test_views_create_all_dry_run_json_skips_denied_name_lookup_failure(
+      self, mock_make_client
+  ):
+    from bigquery_agent_analytics.views import ViewManager
+
+    get_view_name = ViewManager.get_view_name
+
+    def name_lookup(self, key):
+      if key == "LLM_REQUEST":
+        raise ValueError("cannot look up name")
+      return get_view_name(self, key)
+
+    mock_make_client.side_effect = AssertionError("must not create client")
+    with patch.object(ViewManager, "get_view_name", name_lookup):
+      result = runner.invoke(
+          app,
+          [
+              "views",
+              "create-all",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              "--dry-run",
+              "--denied-column=attributes",
+              "--format=json",
+          ],
+      )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    skipped = next(
+        view for view in output["skipped"] if view["key"] == "LLM_REQUEST"
+    )
+    assert skipped["name"] is None
+    assert skipped["target"] is None
+    assert skipped["error"] is None
+    assert "LLM_REQUEST" not in [view["key"] for view in output["failed"]]
+    mock_make_client.assert_not_called()
+
   @pytest.mark.parametrize("fmt", ["json", "table"])
   @patch("bigquery_agent_analytics.views.make_bq_client")
   def test_views_create_all_dry_run_does_not_render_denied_views(
@@ -2023,6 +2102,47 @@ class TestViews:
       assert "None" not in legacy_row
       assert "skip" in denied_row.split()
       assert "cannot render" in denied_row
+
+  @patch("bigquery_agent_analytics.cli._build_view_manager")
+  def test_views_create_all_dry_run_table_blanks_missing_name_and_target(
+      self, mock_build_view_manager
+  ):
+    mock_build_view_manager.return_value.plan_all_views.return_value = [
+        {
+            "key": "MISSING",
+            "sql": None,
+            "denied_columns": [],
+            "error": "cannot look up name",
+        }
+    ]
+
+    result = runner.invoke(
+        app,
+        [
+            "views",
+            "create-all",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--dry-run",
+            "--format=table",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    header = result.stdout.splitlines()[0]
+    row = next(
+        line
+        for line in result.stdout.splitlines()[2:]
+        if line.split()[0] == "MISSING"
+    )
+    name_start = header.index("name")
+    target_start = header.index("target")
+    action_start = header.index("action")
+    assert not row[name_start:target_start].strip()
+    assert not row[target_start:action_start].strip()
+    assert "None" not in row
+    assert "error" in row.split()
+    assert "cannot look up name" in row
 
   @patch("bigquery_agent_analytics.views.make_bq_client")
   def test_views_create_all_dry_run_table_is_one_row_per_view(
