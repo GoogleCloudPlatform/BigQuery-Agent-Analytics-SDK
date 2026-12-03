@@ -929,18 +929,19 @@ class ViewManager:
     views in registry order. A non-empty ``denied_columns`` list marks a
     view that ``create_all_views()`` will skip; like the real run, the plan
     does not render its SQL, so its ``sql`` is ``None`` (``get_view_sql()``
-    still returns it for inspection). If a view's name lookup or SQL rendering
-    fails, the failure is logged, the entry keeps ``sql`` as ``None`` with the
-    message in ``error``, and the remaining views are still planned, as
-    ``create_all_views()`` logs the failure and creates the rest. A failed name
-    lookup also leaves ``name`` and ``target`` as ``None``.
+    still returns it for inspection). Denied views never get an error. For
+    other views, if the name lookup or SQL rendering fails, the failure is
+    logged, the entry keeps ``sql`` as ``None`` with the message in ``error``,
+    and the remaining views are still planned, as ``create_all_views()`` logs
+    the failure and creates the rest. A failed name lookup also leaves ``name``
+    and ``target`` as ``None``.
 
     Returns:
         JSON-friendly plan entries containing the registry key, view name,
         fully-qualified target, rendered SQL (``None`` for a skipped view or
-        one that failed to render), denied columns read and the render
-        error (``None`` unless rendering failed). The name and target are
-        ``None`` only when the view name lookup fails.
+        one whose name lookup or rendering failed), denied columns read and
+        the error (``None`` unless the name lookup or rendering failed). The
+        name and target are ``None`` only when the view name lookup fails.
 
     Raises:
         ValueError: If the two view registries collide.
@@ -954,11 +955,24 @@ class ViewManager:
       try:
         view_name = self.get_view_name(key)
         target = f"{self.project_id}.{self.dataset_id}.{view_name}"
-        if not denied:
-          sql = self.get_view_sql(key)
       except Exception as e:
-        logger.error("Failed to render view for %s: %s", key, e, exc_info=True)
-        error = str(e) or repr(e)
+        if denied:
+          logger.debug(
+              "Could not look up view name for skipped view %s: %s", key, e
+          )
+        else:
+          logger.error(
+              "Failed to look up view name for %s: %s", key, e, exc_info=True
+          )
+          error = str(e) or repr(e)
+      if not denied and error is None:
+        try:
+          sql = self.get_view_sql(key)
+        except Exception as e:
+          logger.error(
+              "Failed to render view for %s: %s", key, e, exc_info=True
+          )
+          error = str(e) or repr(e)
       plan.append(
           {
               "key": key,
