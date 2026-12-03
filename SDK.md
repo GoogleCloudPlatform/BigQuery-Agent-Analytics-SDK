@@ -1752,10 +1752,10 @@ skipped (denied) view never gets an `error`.
   Add `--dry-run` to preview the ordered `CREATE OR REPLACE VIEW` plan,
   including views skipped for denied columns, without creating a BigQuery
   client or changing BigQuery. Like the real run, the preview does not render
-  the SQL of a skipped view. A view whose SQL fails to render is listed under
-  `failed` with its `error`, and the rest are still planned, as
-  `create_all_views()` logs the failure and creates the others; the exit code
-  stays 0 in both cases:
+  the SQL of a skipped view. Any other view whose name lookup or SQL rendering
+  fails is listed under `failed` with its `error`, and the rest are still
+  planned, as `create_all_views()` logs the failure and creates the others;
+  the exit code stays 0 in both cases:
 
   ```bash
   bq-agent-sdk views create-all --project-id=my-project --dataset-id=analytics \
