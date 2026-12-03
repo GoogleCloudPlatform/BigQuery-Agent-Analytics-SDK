@@ -264,6 +264,11 @@
       fmt: 'count',
       sql: 'COUNTIF(event_type IN (\'TOOL_COMPLETED\', \'TOOL_ERROR\'))',
     },
+    tool_completions: {
+      label: 'Tool Completions',
+      fmt: 'count',
+      sql: 'COUNTIF(event_type = \'TOOL_COMPLETED\')',
+    },
     tool_errors: {
       label: 'Tool Errors',
       fmt: 'count',
@@ -388,6 +393,7 @@
     traces: (s) => `${fmtCount(s.sessions)} sessions`,
     llm_calls: (s) => `${fmtCount(s.llm_errors)} LLM errors`,
     tool_calls: (s) => `${fmtCount(s.tool_errors)} tool errors`,
+    tool_completions: (s) => `of ${fmtCount(s.tool_calls)} tool calls`,
     tool_errors: (s) => `of ${fmtCount(s.tool_calls)} tool calls`,
     error_rate: (s) =>
         `${fmtCount(s.llm_errors + s.tool_errors)} failed LLM and tool calls`,
@@ -463,7 +469,7 @@
         visual(uid + '-2', 'Tool Invocations', type || 'donut', 'tool',
             'tool_calls', 5),
         visual(uid + '-3', 'Tool Completions by Agent', 'hbar', 'agent',
-            'tool_calls', 6),
+            'tool_completions', 6),
         visual(uid + '-4', 'Average Tool Latency (ms) by Tool', 'bar', 'tool',
             'avg_tool_latency', 6),
       ],
@@ -495,30 +501,34 @@
         visual(uid + '-1', 'User Growth Over Time', 'line', 'event_date',
             'users', 7, {secondaryMetric: 'sessions'}),
         visual(uid + '-2', 'Top 5 Users by Token Consumption', 'donut',
-            'user_id', 'total_tokens', 5),
+            'user_id', 'total_tokens', 5, {limit: 5}),
         visual(uid + '-3', 'Top 5 Users by Sessions', type || 'hbar', 'user_id',
             'sessions', 6, {limit: 5}),
         visual(uid + '-4', 'Top 5 Users by Events', 'bar', 'user_id',
             'events', 6, {limit: 5}),
       ],
     }),
-    latency: (uid, prompt, type) => ({
-      id: uid,
-      title: 'Latency',
-      subtitle: 'LLM and tool latency averages, percentiles, and slowest calls.',
-      prompt,
-      kpis: ['p95_llm_latency', 'avg_ttft', 'p95_tool_latency', 'avg_llm_latency'],
-      visuals: [
-        visual(uid + '-1', 'LLM Latency Over Time', 'line', 'event_date',
-            'avg_llm_latency', 7, {secondaryMetric: 'avg_ttft'}),
-        visual(uid + '-2', 'P95 LLM Latency by Model', type || 'bar', 'model',
-            'p95_llm_latency', 5),
-        visual(uid + '-3', 'Tool Latency Over Time', 'line', 'event_date',
-            'avg_tool_latency', 6),
-        visual(uid + '-4', 'Slowest LLM and Tool Calls', 'table', 'span_id',
-            'total_ms', 6),
-      ],
-    }),
+    latency: (uid, prompt, type, opts) => {
+      const p = (opts && opts.percentile) || 95;
+      return {
+        id: uid,
+        title: 'Latency',
+        subtitle: 'LLM and tool latency averages, percentiles, and slowest calls.',
+        prompt,
+        kpis: [`p${p}_llm_latency`, 'avg_ttft', `p${p}_tool_latency`,
+          'avg_llm_latency'],
+        visuals: [
+          visual(uid + '-1', 'LLM Latency Over Time', 'line', 'event_date',
+              'avg_llm_latency', 7, {secondaryMetric: 'avg_ttft'}),
+          visual(uid + '-2', `P${p} LLM Latency by Model`, type || 'bar',
+              'model', `p${p}_llm_latency`, 5),
+          visual(uid + '-3', 'Tool Latency Over Time', 'line', 'event_date',
+              'avg_tool_latency', 6),
+          visual(uid + '-4', 'Slowest LLM and Tool Calls', 'table', 'span_id',
+              'total_ms', 6),
+        ],
+      };
+    },
     errors: (uid, prompt, type) => ({
       id: uid,
       title: 'Errors',
@@ -657,6 +667,7 @@
     let llmCalls = 0;
     let llmErrors = 0;
     let toolCalls = 0;
+    let toolCompletions = 0;
     let toolErrors = 0;
     // Token sums stay null when no row has the field, as SUM does in SQL.
     let promptTokens = null;
@@ -681,6 +692,7 @@
           break;
         case 'TOOL_COMPLETED':
           toolCalls++;
+          toolCompletions++;
           if (isErrorRow(r)) toolErrors++;
           if (isNum(r.total_ms)) toolLatency.push(r.total_ms);
           break;
@@ -707,6 +719,7 @@
       llm_calls: llmCalls,
       llm_errors: llmErrors,
       tool_calls: toolCalls,
+      tool_completions: toolCompletions,
       tool_errors: toolErrors,
       error_rate: operations ? ((llmErrors + toolErrors) / operations) * 100 : null,
       avg_llm_latency: mean(llmLatency),
@@ -957,9 +970,13 @@
     }
     const user = ql.match(/\buser[-_ ]?(\d{1,6})\b/);
     if (user) {
-      const wanted = distinctValues('user_id').find(
-          (u) => u.toLowerCase().replace(/[^0-9]/g, '').replace(/^0+/, '') ===
-              user[1].replace(/^0+/, ''));
+      // Compare the numbers without leading zeros; an id with no digits
+      // ("alice") never matches, even for "user 0".
+      const wanted = distinctValues('user_id').find((u) => {
+        const digits = u.replace(/[^0-9]/g, '');
+        return digits !== '' &&
+            digits.replace(/^0+/, '') === user[1].replace(/^0+/, '');
+      });
       if (wanted) filters.user_id = wanted;
     }
     if (/\b(only errors|errors only|failed calls only|status error)\b/.test(ql)) {
@@ -1019,11 +1036,16 @@
     if (/\bsessions?\b/.test(ql)) return 'sessions';
     if (/\btraces?\b/.test(ql)) return 'traces';
     if (/\bllm calls?\b/.test(ql)) return 'llm_calls';
-    if (/\btool (?:calls?|invocations?|completions?)\b/.test(ql)) {
-      return 'tool_calls';
-    }
+    if (/\btool completions?\b/.test(ql)) return 'tool_completions';
+    if (/\btool (?:calls?|invocations?)\b/.test(ql)) return 'tool_calls';
     if (/\busers?\b/.test(ql)) return 'users';
     return 'events';
+  }
+
+  // The latency percentile a prompt asks for ("p99 latency"), or 95.
+  function detectPercentile(ql) {
+    const m = ql.match(/\bp(50|75|90|95|99)\b/);
+    return m ? Number(m[1]) : 95;
   }
 
   function detectTheme(ql) {
@@ -1082,8 +1104,11 @@
     }
 
     const wantsNewPage = /\b(new|another)\s+(page|dashboard|tab)\b/.test(ql);
-    if (!wantsNewPage && /\b(switch|change|convert|make)\b/.test(ql) &&
-        chartType) {
+    // "Make" switches charts only when it names what is already on the page
+    // ("make it a pie", "make the charts tables"); "make a bar chart of tool
+    // usage" asks for a new chart.
+    const switchWords = /\b(switch|change|convert)\b|\bmake\s+(?:it|them|this|these|all|the\s+charts?|charts?|visuals?)\b/;
+    if (!wantsNewPage && switchWords.test(ql) && chartType) {
       steps.push(`Chart type: ${chartType}`);
       return {
         action: 'switch_chart', chartType, days, filters, steps,
@@ -1113,12 +1138,19 @@
 
     const uid = newId('page');
     const theme = detectTheme(ql);
+    // Every page already has its own per-day chart, so a time cue such as
+    // "over time" or "daily" doesn't turn the per-agent or per-model charts
+    // into lines; only asking for a line or area chart does.
+    const categoricalType = chartType === 'line' && !/\b(line|area)\b/.test(ql) ?
+        null : chartType;
     let page;
     if (theme) {
-      page = PAGE_BUILDERS[theme](uid, prompt, chartType);
+      page = PAGE_BUILDERS[theme](uid, prompt, categoricalType,
+          {percentile: detectPercentile(ql)});
       steps.push(`Matched the ${theme} Looker Studio page`);
     } else {
-      const type = chartType || (dim === 'event_date' ? 'line' : 'bar');
+      const type = dim === 'event_date' ? (chartType || 'line') :
+                                          (categoricalType || 'bar');
       const altDim = dim === 'agent' ? 'model' : 'agent';
       const kpis = [...new Set([
         KPI_SUBTITLES[metric] ? metric : 'events', 'sessions', 'llm_calls',
@@ -1232,6 +1264,14 @@
       `-- the newest day with data and covers ${days} days; scorecards also return`,
       '-- the window before it for the deltas.',
       '',
+      '-- BigQuery needs every DECLARE at the start of the script.',
+      '-- Payload columns can be missing from the table, so the temp table is',
+      '-- built with EXECUTE IMMEDIATE and reads only the ones that exist.',
+      'DECLARE present ARRAY<STRING> DEFAULT (',
+      `  SELECT ARRAY_AGG(column_name) FROM \`${tableParts[0]}.${
+          tableParts[1]}\`.INFORMATION_SCHEMA.COLUMNS`,
+      `  WHERE table_name = ${sqlString(tableParts[2])});`,
+      '',
       '-- Look for the newest day in recent partitions first, and fall back',
       '-- to the whole table when it has no recent data.',
       'DECLARE window_end DATE DEFAULT (',
@@ -1243,13 +1283,6 @@
       `    SELECT MAX(DATE(timestamp, 'UTC')) FROM \`${table}\``,
       '    WHERE timestamp >= TIMESTAMP \'0001-01-01\');',
       'END IF;',
-      '',
-      '-- Payload columns can be missing from the table, so the temp table is',
-      '-- built with EXECUTE IMMEDIATE and reads only the ones that exist.',
-      'DECLARE present ARRAY<STRING> DEFAULT (',
-      `  SELECT ARRAY_AGG(column_name) FROM \`${tableParts[0]}.${
-          tableParts[1]}\`.INFORMATION_SCHEMA.COLUMNS`,
-      `  WHERE table_name = ${sqlString(tableParts[2])});`,
       '',
       'EXECUTE IMMEDIATE REPLACE(REPLACE(REPLACE("""',
       'CREATE TEMP TABLE events AS',
@@ -1371,7 +1404,7 @@
           lines.push('SELECT', select.join(',\n'), from, 'GROUP BY event_date',
               having, 'ORDER BY event_date;');
         }
-      } else if (v.type === 'donut' && isAdditiveMetric(v.metric)) {
+      } else if (v.type === 'donut' && foldsOther(v)) {
         const slices = limit || DONUT_SLICES;
         lines.push(
             'WITH grouped AS (',
@@ -1660,6 +1693,14 @@
     return Boolean(m && /^(COUNT\(\*\)|COUNTIF\(|SUM\()/.test(m.sql));
   }
 
+  // A donut with its own limit is a top-N chart ("Top 5 Users"): it shows
+  // exactly that many members and no "Other" slice, as
+  // group_remaining_as_others: false in spec/product_contract.yaml asks.
+  // Other donuts of an additive metric fold the tail into "Other".
+  function foldsOther(vis) {
+    return !vis.limit && vis.dim !== 'event_date' && isAdditiveMetric(vis.metric);
+  }
+
   function renderDonutChart(container, series, vis) {
     const MAX_SLICES = visualLimit(vis) || DONUT_SLICES;
     const additive = isAdditiveMetric(vis.metric);
@@ -1669,7 +1710,7 @@
       return;
     }
     let items = topItems(positive, vis, MAX_SLICES);
-    if (additive && vis.dim !== 'event_date' && positive.length > MAX_SLICES) {
+    if (foldsOther(vis) && positive.length > MAX_SLICES) {
       const rest = positive.slice(MAX_SLICES - 1);
       items = positive.slice(0, MAX_SLICES - 1);
       items.push({
@@ -1678,8 +1719,9 @@
         isOther: true,
       });
     }
-    const total = (additive ? positive : items)
-        .reduce((a, d) => a + d.value, 0) || 1;
+    // Shares are of the slices drawn, so the ring is always full and the
+    // centre total matches the legend.
+    const total = items.reduce((a, d) => a + d.value, 0) || 1;
     const active = state.crossFilters[vis.dim];
     const R = 64, r = 40, cx = 82, cy = 82;
     let angle = -Math.PI / 2;
@@ -1742,7 +1784,8 @@
   }
 
   function renderSeriesTable(container, series, vis) {
-    const items = topItems(series, vis, ROW_LIST_LIMIT);
+    // The same row count as the SQL's LIMIT.
+    const items = topItems(series, vis, visualLimit(vis) || ROW_LIST_LIMIT);
     if (!items.length) {
       container.innerHTML = emptyStateHtml();
       return;
@@ -1766,6 +1809,21 @@
     bindSeriesEvents(container.querySelectorAll('tr[data-idx]'), items, vis);
   }
 
+  // Rows with an agent cross-filter to it. A row with no agent isn't
+  // clickable: filtering on '' would show a blank pill and emit
+  // WHERE agent = '', which misses NULL agents.
+  function agentRowAttrs(r) {
+    return r.agent ? ` style="cursor:pointer;" data-agent="${escAttr(r.agent)}"` : '';
+  }
+
+  function bindAgentRows(container) {
+    container.querySelectorAll('tr[data-agent]').forEach((tr) => {
+      if (tr.dataset.agent) {
+        tr.addEventListener('click', () => toggleCrossFilter('agent', tr.dataset.agent));
+      }
+    });
+  }
+
   function renderTableVisual(container, rows, vis) {
     if (vis.traceInspector) {
       const slice = [...rows].sort((a, b) => tsKey(b) - tsKey(a))
@@ -1779,8 +1837,7 @@
           '<th>Event type</th><th>Agent</th><th>User</th>' +
           '<th>Trace ID</th><th>Span ID</th><th>Status</th>' +
           '<th class="text-right">Latency</th></tr></thead><tbody>' +
-          slice.map((r) => `<tr style="cursor:pointer;" data-agent="${
-              escAttr(r.agent)}">` +
+          slice.map((r) => `<tr${agentRowAttrs(r)}>` +
               `<td class="mono" style="white-space:nowrap;">${
                   escHtml(r.timestamp.slice(0, 19).replace('T', ' '))}</td>` +
               `<td>${escHtml(r.event_type)}</td>` +
@@ -1796,12 +1853,7 @@
               `<td class="text-right mono tabular">${
                   escHtml(fmtMs(r.total_ms))}</td></tr>`).join('') +
           '</tbody></table></div>';
-      container.querySelectorAll('tr[data-agent]').forEach((tr) => {
-        if (tr.dataset.agent) {
-          tr.addEventListener('click',
-              () => toggleCrossFilter('agent', tr.dataset.agent));
-        }
-      });
+      bindAgentRows(container);
       return;
     }
 
@@ -1827,7 +1879,7 @@
         '<tbody>' +
         slice.map((r) => {
           const info = vis.errorsOnly ? r.error_message : (r.tool || r.model);
-          return `<tr style="cursor:pointer;" data-agent="${escAttr(r.agent)}">` +
+          return `<tr${agentRowAttrs(r)}>` +
               `<td class="mono truncate" style="max-width:130px;" title="${
                   escAttr(r.agent)}">${escHtml(r.agent)}</td>` +
               `<td>${escHtml(r.event_type)}</td>` +
@@ -1837,9 +1889,7 @@
               '</tr>';
         }).join('') +
         '</tbody></table></div>';
-    container.querySelectorAll('tr[data-agent]').forEach((tr) => {
-      tr.addEventListener('click', () => toggleCrossFilter('agent', tr.dataset.agent));
-    });
+    bindAgentRows(container);
   }
 
   function renderVisualInto(container, vis) {
@@ -1915,6 +1965,20 @@
                         '.';
     }
     return text;
+  }
+
+  let focusedVis = null;
+
+  function renderFocus() {
+    document.getElementById('focusTitle').textContent = focusedVis.title;
+    const body = document.getElementById('focusBody');
+    body.innerHTML = '';
+    renderVisualInto(body, focusedVis);
+  }
+
+  function closeModal(id) {
+    document.getElementById(id).classList.add('hidden');
+    if (id === 'focusModal') focusedVis = null;
   }
 
   function renderAll() {
@@ -1996,25 +2060,29 @@
         renderAll();
       });
       card.querySelector('[data-focus]').addEventListener('click', () => {
-        document.getElementById('focusTitle').textContent = vis.title;
-        const body = document.getElementById('focusBody');
-        body.innerHTML = '';
-        renderVisualInto(body, vis);
+        focusedVis = vis;
+        renderFocus();
         document.getElementById('focusModal').classList.remove('hidden');
       });
     });
+    // A cross-filter clicked inside the focus dialog redraws it too.
+    if (focusedVis) {
+      if (page.visuals.includes(focusedVis)) renderFocus();
+      else closeModal('focusModal');
+    }
 
     const tabs = document.getElementById('pageTabs');
+    // Each tab is a button, so it can be reached and opened from the keyboard.
     tabs.innerHTML = state.pages.map((p) =>
-        `<div class="page-tab${p.id === page.id ? ' active' : ''}" data-tab="${
-            escAttr(p.id)}"><span class="truncate" style="max-width:170px;">${
-            escHtml(p.title)}</span>${state.pages.length > 1 ?
+        `<div class="page-tab${p.id === page.id ? ' active' : ''}">` +
+        `<button type="button" class="page-tab-label truncate" data-tab="${
+            escAttr(p.id)}"${p.id === page.id ? ' aria-current="page"' : ''}>${
+            escHtml(p.title)}</button>${state.pages.length > 1 ?
             `<button type="button" class="page-tab-close" data-close-tab="${
-                escAttr(p.id)}" aria-label="Close page">×</button>` :
+                escAttr(p.id)}" aria-label="Close page ${escAttr(p.title)}">×</button>` :
             ''}</div>`).join('');
     tabs.querySelectorAll('[data-tab]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        if (e.target.dataset.closeTab) return;
+      el.addEventListener('click', () => {
         state.activePageId = el.dataset.tab;
         renderAll();
       });
@@ -2216,24 +2284,36 @@
     return r.ts_us ?? Date.parse(r.timestamp) * 1000;
   }
 
-  const MAX_DATE_MS = 8.64e15;
+  // Years 0000 to 9999, so event_date (the first 10 characters of the ISO
+  // string) is always YYYY-MM-DD.
+  const MIN_DATE_MS = -62167219200000;
+  const MAX_DATE_MS = 253402300799999;
+
+  function inDateRange(ms) {
+    return ms >= MIN_DATE_MS && ms <= MAX_DATE_MS ? ms : NaN;
+  }
 
   function parseTimestamp(value) {
     const t = String(value).trim();
     if (/^[+-]?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(t)) {
+      // Epoch seconds, milliseconds, microseconds, or nanoseconds, by size.
       const n = Number(t);
       const abs = Math.abs(n);
-      const ms = abs >= 1e14 ? n / 1000 : abs >= 1e11 ? n : n * 1000;
-      return Math.abs(ms) <= MAX_DATE_MS ? ms : NaN;
+      if (abs >= 1e19) return NaN;
+      const ms = abs >= 1e17 ? n / 1e6 : abs >= 1e14 ? n / 1000 :
+          abs >= 1e11 ? n : n * 1000;
+      return inDateRange(ms);
     }
     const m = t.match(
         /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:\s*(?:UTC|Z))?$/i);
-    if (m) return Date.parse(`${m[1]}T${m[2]}Z`);
+    if (m) return inDateRange(Date.parse(`${m[1]}T${m[2]}Z`));
     const o = t.match(
         /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s*([+-])(\d{2}):?(\d{2})?$/);
-    if (o) return Date.parse(`${o[1]}T${o[2]}${o[3]}${o[4]}:${o[5] || '00'}`);
-    const ms = Date.parse(t.replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T'));
-    return Math.abs(ms) <= MAX_DATE_MS ? ms : NaN;
+    if (o) {
+      return inDateRange(
+          Date.parse(`${o[1]}T${o[2]}${o[3]}${o[4]}:${o[5] || '00'}`));
+    }
+    return inDateRange(Date.parse(t.replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T')));
   }
 
   function normalizeRow(r, index) {
@@ -2253,6 +2333,10 @@
     const contentUsage =
         content.usage && typeof content.usage === 'object' ? content.usage : {};
     const text = (v) => (v === null || v === undefined ? '' : String(v));
+    // The first value that is present: an empty top-level column (as a CSV
+    // writes it) doesn't hide a nested latency_ms or usage_metadata value.
+    const first = (...values) =>
+        values.find((v) => v !== null && v !== undefined && v !== '');
     return {
       timestamp: iso,
       ts_us: Math.floor(ms) * 1000 + micros,
@@ -2269,19 +2353,21 @@
       status: (text(r.status) || 'OK').toUpperCase(),
       error_message: text(r.error_message),
       is_truncated: r.is_truncated === true || r.is_truncated === 'true',
-      total_ms: toNumber(r.total_ms ?? latency.total_ms),
-      ttft_ms: toNumber(r.ttft_ms ?? latency.time_to_first_token_ms),
-      prompt_tokens: toNumber(r.prompt_tokens ?? usage.prompt_token_count ??
-          usage.prompt_tokens ?? contentUsage.prompt),
-      cached_tokens: toNumber(r.cached_tokens ?? usage.cached_content_token_count ??
-          usage.cached_tokens ?? contentUsage.cached_tokens ??
-          (contentUsage.prompt_tokens_details || {}).cached_tokens),
-      candidates_tokens: toNumber(r.candidates_tokens ??
-          usage.candidates_token_count ?? usage.completion_tokens ??
-          contentUsage.completion),
-      thoughts_tokens: toNumber(r.thoughts_tokens ?? usage.thoughts_token_count),
-      total_tokens: toNumber(r.total_tokens ?? usage.total_token_count ??
-          usage.total_tokens ?? contentUsage.total),
+      total_ms: toNumber(first(r.total_ms, latency.total_ms)),
+      ttft_ms: toNumber(first(r.ttft_ms, latency.time_to_first_token_ms)),
+      prompt_tokens: toNumber(first(r.prompt_tokens, usage.prompt_token_count,
+          usage.prompt_tokens, contentUsage.prompt)),
+      cached_tokens: toNumber(first(r.cached_tokens,
+          usage.cached_content_token_count, usage.cached_tokens,
+          contentUsage.cached_tokens,
+          (contentUsage.prompt_tokens_details || {}).cached_tokens)),
+      candidates_tokens: toNumber(first(r.candidates_tokens,
+          usage.candidates_token_count, usage.completion_tokens,
+          contentUsage.completion)),
+      thoughts_tokens: toNumber(first(r.thoughts_tokens,
+          usage.thoughts_token_count)),
+      total_tokens: toNumber(first(r.total_tokens, usage.total_token_count,
+          usage.total_tokens, contentUsage.total)),
     };
   }
 
@@ -2456,7 +2542,7 @@
     $('sqlModal').classList.remove('hidden');
   });
   $('tableIdInput').addEventListener('input', refreshSql);
-  $('btnCloseSql').addEventListener('click', () => $('sqlModal').classList.add('hidden'));
+  $('btnCloseSql').addEventListener('click', () => closeModal('sqlModal'));
   $('btnCopySql').addEventListener('click', async () => {
     const code = $('sqlModalCode');
     if ($('btnCopySql').disabled || !code.textContent) return;
@@ -2488,7 +2574,7 @@
   });
 
   $('btnImport').addEventListener('click', () => $('importModal').classList.remove('hidden'));
-  $('btnCloseImport').addEventListener('click', () => $('importModal').classList.add('hidden'));
+  $('btnCloseImport').addEventListener('click', () => closeModal('importModal'));
   $('importFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
@@ -2524,7 +2610,14 @@
     $('importStatus').textContent = 'Restored the synthetic sample.';
     renderAll();
   });
-  $('btnCloseFocus').addEventListener('click', () => $('focusModal').classList.add('hidden'));
+  $('btnCloseFocus').addEventListener('click', () => closeModal('focusModal'));
+  // Escape closes whichever dialog is open.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    for (const id of ['sqlModal', 'importModal', 'focusModal']) {
+      if (!$(id).classList.contains('hidden')) closeModal(id);
+    }
+  });
 
   $('tableSearch').addEventListener('input', renderExplorer);
   $('btnExportCsv').addEventListener('click', () => {

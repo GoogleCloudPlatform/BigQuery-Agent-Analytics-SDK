@@ -335,6 +335,16 @@ body {
   font-weight: 600;
 }
 
+.page-tab-label {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+  max-width: 170px;
+}
+
 .page-tab-close {
   background: none;
   border: none;
@@ -688,6 +698,8 @@ body {
   gap: 8px; font-size: 12px; cursor: pointer;
 }
 .donut-legend-row:hover { color: var(--primary); }
+.donut-legend-row-other { cursor: default; }
+.donut-legend-row-other:hover { color: inherit; }
 .legend-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; display: inline-block; }
 
 .line-legend {

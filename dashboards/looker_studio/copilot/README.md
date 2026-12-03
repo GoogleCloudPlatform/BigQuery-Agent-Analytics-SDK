@@ -20,14 +20,23 @@ integration (no Linking API calls, no connectors, and no network requests).
   language model behind the Copilot pane, and nothing is sent to a server.
   Prompts that match one of the 8 Looker Studio page themes get that theme's
   page; anything else gets a page built from the metric and dimension the
-  prompt names.
+  prompt names. Time words such as "over time" or "daily" don't turn a page's
+  per-agent or per-model charts into lines (each page already has a per-day
+  chart); asking for a line or area chart does. A latency prompt that names a
+  percentile ("p99 LLM latency by model") gets that percentile's scorecards
+  and chart; otherwise the Latency page shows P95.
+- **Chart types change on request.** "Switch to table", "change to bar", or
+  "make it a pie" changes the charts on the current page. "Make a bar chart of
+  tool usage" builds a new page instead.
 - **It doesn't connect to BigQuery or Looker Studio.** It starts with a
   synthetic sample of `agent_events` rows. Use **Import data** to load your own
   rows, and **BigQuery SQL** to copy the queries for a page and run them
   yourself. As on the page, the SQL window ends on the newest day with data
   (looking at recent partitions first, then the whole table), the scorecard
   query also returns the previous window for the deltas, and each chart query
-  returns the same members the chart shows.
+  returns the same members the chart shows. A "Top 5" chart shows 5 members
+  as any chart type, with no "Other" slice; other pie charts fold the rest
+  into "Other".
 - **Numbers are close to, not identical to, BigQuery.** Percentile values
   (P50, P75, P90, P95, P99) use a nearest-rank percentile, while the generated
   SQL uses `APPROX_QUANTILES`.
@@ -65,10 +74,12 @@ rather than a misleading change.
 The importer reads `latency_ms`, `attributes.usage_metadata`, and
 `content.tool` whether they arrive as JSON objects or JSON strings. Token
 counts are read from the ADK fields (`total_token_count`), the SDK logger
-fields (`total_tokens`), or `content.usage`. `timestamp` can be ISO 8601,
-epoch seconds, or the zone-less UTC form that `bq --format=json` prints
-(`2026-11-19 20:30:00`), which is read as UTC rather than local time. Rows
-that are malformed or have no parseable timestamp are skipped and counted.
+fields (`total_tokens`), or `content.usage`; an empty top-level column (as a
+CSV writes it) doesn't hide a nested value. `timestamp` can be ISO 8601, epoch
+seconds, milliseconds, microseconds, or nanoseconds, or the zone-less UTC form
+that `bq --format=json` prints (`2026-11-19 20:30:00`), which is read as UTC
+rather than local time. Rows that are malformed, have no parseable timestamp,
+or fall outside the years 0000 to 9999 are skipped and counted.
 The data stays in the browser tab.
 
 **Export CSV** writes the rows shown in the Data explorer view, after report
@@ -94,6 +105,7 @@ metric definitions** view lists them all. The main ones:
 | :-- | :-- |
 | LLM calls | `LLM_RESPONSE` events |
 | Tool invocations | `TOOL_COMPLETED` and `TOOL_ERROR` events |
+| Tool completions | `TOOL_COMPLETED` events (the Tool Completions by Agent chart) |
 | Error rate | Failed calls (`LLM_ERROR`, `TOOL_ERROR`, or `LLM_RESPONSE` / `TOOL_COMPLETED` with an `ERROR` status) as a share of all LLM and tool calls |
 | LLM latency, time to first token | `latency_ms.total_ms` and `latency_ms.time_to_first_token_ms` on `LLM_RESPONSE` (avg and P50/P75/P90/P95/P99) |
 | Tool latency | `latency_ms.total_ms` on `TOOL_COMPLETED` (avg and P50/P75/P90/P95/P99) |

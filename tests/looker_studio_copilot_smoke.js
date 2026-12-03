@@ -115,8 +115,12 @@ els.slicerDate.value = '30';
 const missing = new Set();
 const downloads = [];
 
+const docListeners = {};
 global.document = {
   documentElement: {setAttribute() {}},
+  addEventListener(type, fn) {
+    (docListeners[type] = docListeners[type] || []).push(fn);
+  },
   getElementById(id) {
     if (!els[id]) {
       missing.add(id);
@@ -592,6 +596,383 @@ for (const [i, [raw, guarded]] of shapes3.entries()) {
 check(/Loaded 10 rows\./.test(importRows(shapeCsv3)), 'all v3 shapes re-import');
 els.btnExportCsv.fire('click');
 check(downloads[downloads.length - 1] === shapeCsv3, 'v3 shapes round-trip');
+
+// ===== Follow-ups from the #695 review =====
+
+const STARTERS = [
+  'Token consumption and cache hit rate by agent',
+  'Agent and sessions overview with traces for the last 7 days',
+  'Tool usage: tool calls by agent and the tool mix',
+  'LLM interactions and model usage over time',
+  'User analytics: top users by sessions and events',
+  'Show p95 LLM latency and time to first token by model',
+  'Which tools fail most, with recent error messages',
+  'Open trace inspector for recent events',
+];
+const ask = (prompt) => {
+  els.promptInput.value = prompt;
+  els.promptForm.fire('submit');
+};
+const showSql = () => {
+  els.tableIdInput.value = 'my-project.my_dataset.agent_events';
+  els.btnShowSql.fire('click');
+  return els.sqlModalCode.textContent;
+};
+// The SQL statement under a visual's "-- <title>" comment.
+const visualSql = (sqlText, title) => {
+  const start = sqlText.indexOf(`\n-- ${title}\n`);
+  if (start < 0) return '';
+  const end = sqlText.indexOf('\n\n--', start + 1);
+  return sqlText.slice(start, end < 0 ? undefined : end);
+};
+const activeVisuals = () => {
+  els.btnExportSpec.fire('click');
+  const spec = JSON.parse(downloads[downloads.length - 1]);
+  return spec.pages[spec.pages.length - 1].visuals;
+};
+// The newest card for a visual title, and its chart body.
+const cardFor = (title) => [...created].reverse().find((e) =>
+  /class="vis-header"/.test(e.innerHTML) && e.innerHTML.includes(`title="${title}"`));
+const bodyOf = (title) => {
+  const card = cardFor(title);
+  return card ? card.querySelector('.vis-body').innerHTML : '';
+};
+const setType = (title, type) =>
+  cardFor(title).querySelector('select').fire('change', {target: {value: type}});
+const count = (text, re) => (text.match(re) || []).length;
+
+els.btnResetSample.fire('click');
+els.btnResetPage.fire('click');
+els.modeNewPage.fire('click');
+
+// 1. Every DECLARE comes before the first statement of the script.
+const declareOrderOk = (sqlText) => {
+  const lines = sqlText.split('\n');
+  const firstStatement =
+      lines.findIndex((l) => /^(IF|SET|EXECUTE|CREATE|SELECT|WITH)\b/.test(l));
+  const declares = lines.flatMap((l, i) => (/^DECLARE\b/.test(l) ? [i] : []));
+  return declares.length === 2 && firstStatement > Math.max(...declares);
+};
+for (const prompt of STARTERS) {
+  ask(prompt);
+  check(declareOrderOk(showSql()),
+      `"${prompt}": every DECLARE comes before IF, SET, EXECUTE IMMEDIATE, and SELECT`);
+}
+
+// 2. Starter prompts keep categorical charts categorical; only per-day
+// charts are lines, even for "over time".
+for (const prompt of STARTERS) {
+  ask(prompt);
+  const wrong = activeVisuals().filter((v) =>
+    v.dim !== 'span_id' && (v.type === 'line') !== (v.dim === 'event_date'));
+  check(!wrong.length, `"${prompt}": wrong chart types ${
+      JSON.stringify(wrong.map((v) => [v.title, v.type]))}`);
+}
+ask('LLM interactions and model usage over time');
+check(activeVisuals().find((v) => v.title === 'Top 5 Agents by LLM Calls').type === 'hbar',
+    '"over time" leaves Top 5 Agents by LLM Calls as a bar chart');
+ask('Token consumption over time as a line chart');
+check(activeVisuals().find((v) => v.title === 'Token Usage by Agent').type === 'line',
+    'asking for a line chart still changes the template chart');
+
+// 3. A per-day donut's shares add up to 100% and its total is of the slices.
+ask('Token consumption and cache hit rate by agent');
+setType('Token Consumption Over Time', 'donut');
+const dayDonut = bodyOf('Token Consumption Over Time');
+const dayShares = [...dayDonut.matchAll(/>(\d+\.\d)%</g)].map((m) => Number(m[1]));
+const dayShareSum = dayShares.reduce((a, b) => a + b, 0);
+check(dayShares.length === 6 && Math.abs(dayShareSum - 100) < 0.5,
+    `per-day donut shares add up to 100%: ${dayShares.length} slices, ${dayShareSum.toFixed(1)}%`);
+
+// 4. Top-N charts show N members, with the same LIMIT as the SQL.
+ask('User analytics: top users by sessions and events');
+const fiveUserDonut = bodyOf('Top 5 Users by Token Consumption');
+check(count(fiveUserDonut, /class="donut-legend-row[" ]/g) === 5 && !/Other \(/.test(fiveUserDonut),
+    `Top 5 Users by Token Consumption shows 5 users and no Other: ${
+        count(fiveUserDonut, /class="donut-legend-row[" ]/g)}`);
+const usersSql = showSql();
+const fiveUserSql = visualSql(usersSql, 'Top 5 Users by Token Consumption');
+check(/LIMIT 5;/.test(fiveUserSql) && !/Other/.test(fiveUserSql),
+    'Top 5 Users by Token Consumption SQL has LIMIT 5 and no Other');
+const shownUsers = [...bodyOf('Top 5 Users by Token Consumption')
+    .matchAll(/<span class="truncate" title="([^"]+)"/g)].map((m) => m[1]);
+check(shownUsers.length === 5, `the Top 5 Users donut lists 5 users: ${shownUsers}`);
+setType('Top 5 Users by Sessions', 'donut');
+const sessDonut = bodyOf('Top 5 Users by Sessions');
+check(count(sessDonut, /class="donut-legend-row[" ]/g) === 5 && !/Other \(/.test(sessDonut),
+    'a top-5 chart switched to a donut shows 5 members, not 4 and Other');
+ask('Token consumption and cache hit rate by agent');
+setType('Token Usage by Agent', 'table');
+check(count(bodyOf('Token Usage by Agent'), /<tr[^>]*data-idx=/g) === 5,
+    `a limit-5 chart switched to a table shows 5 rows: ${
+        count(bodyOf('Token Usage by Agent'), /<tr[^>]*data-idx=/g)}`);
+check(/LIMIT 5;/.test(visualSql(showSql(), 'Token Usage by Agent')),
+    'the table SQL has the same LIMIT 5');
+ask('Token consumption and cache hit rate by agent');
+const modelDonut = bodyOf('Token Share by Model');
+check(count(modelDonut, /class="donut-legend-row[" ]/g) <= 6,
+    'a donut without a limit still caps its slices');
+
+// 5. A call with no agent isn't clickable and never sets an empty filter.
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'TOOL_ERROR', agent: '',
+    status: 'ERROR', error_message: 'no agent', content: {tool: 't'},
+    latency_ms: {total_ms: 50}},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'LLM_RESPONSE', agent: 'named',
+    latency_ms: {total_ms: 70}},
+  {timestamp: '2026-07-16T10:02:00Z', event_type: 'TOOL_ERROR', agent: 'named',
+    status: 'ERROR', error_message: 'named failure', content: {tool: 't'},
+    latency_ms: {total_ms: 60}},
+]));
+for (const [prompt, title] of [
+  ['Which tools fail most, with recent error messages', 'Recent Errors'],
+  ['Show p95 LLM latency and time to first token by model', 'Slowest LLM and Tool Calls'],
+  ['Open trace inspector for recent events', 'Event-Level Trace Inspector'],
+]) {
+  ask(prompt);
+  const body = bodyOf(title);
+  check(!/data-agent=""/.test(body) && /<tr>/.test(body),
+      `${title}: a row with no agent has no click target or pointer`);
+  const card = cardFor(title).querySelector('.vis-body');
+  let blankPill = false;
+  let blankSql = false;
+  // The rows the page bound handlers to (querySelectorAll records them).
+  const rows = (card.matched || []).filter((e) => e.dataset.agent !== undefined);
+  check(rows.length > 0, `${title}: the row list was bound`);
+  for (const tr of rows) {
+    tr.fire('click');
+    blankPill = blankPill ||
+        /Agent:<\/span><span style="font-weight:500;"><\/span>/.test(els.filterPills.innerHTML);
+    blankSql = blankSql || /agent = ''/.test(showSql());
+    els.btnClearFilters.fire('click');
+  }
+  check(!blankPill, `${title}: clicking a row never sets an empty agent filter`);
+  check(!blankSql, `${title}: SQL never filters on agent = ''`);
+}
+
+// 6. "Make a <type> chart of ..." builds a page; "make it ..." switches charts.
+els.btnResetSample.fire('click');
+ask('Token consumption and cache hit rate by agent');
+const pagesBefore = count(els.pageTabs.innerHTML, /data-tab=/g);
+ask('Make a bar chart of tool usage');
+check(count(els.pageTabs.innerHTML, /data-tab=/g) === pagesBefore + 1 &&
+    els.pageTitle.textContent === 'Tool Usage',
+    `"make a bar chart of tool usage" builds a page: ${els.pageTitle.textContent}`);
+ask('Make it a pie');
+check(activeVisuals().filter((v) => v.dim !== 'span_id').every((v) => v.type === 'donut'),
+    '"make it a pie" switches the charts on the page');
+
+// 7. Ported from the Power BI preview's checks.
+// SQL normalization, like the page: status, event type, empty members.
+ask('Compare events by event type as a pie');
+const normSql = showSql();
+check(/COALESCE\(NULLIF\(UPPER\(status\), ''\), 'OK'\) AS status/.test(normSql),
+    'SQL upper-cases status and treats a missing one as OK');
+check(/COALESCE\(NULLIF\(event_type, ''\), 'UNKNOWN'\) AS event_type/.test(normSql),
+    'SQL treats a missing event type as UNKNOWN');
+check(/NULLIF\(event_type, ''\) IS NOT NULL/.test(normSql),
+    'SQL drops empty dimension members');
+check(/COALESCE\(NULLIF\(JSON_VALUE\(@@ATTRIBUTES@@, '\$\.model'\), ''\)/.test(normSql),
+    'an empty attributes.model falls back to model_version in SQL');
+
+// A failed LLM_RESPONSE counts in the error rate, on the page and in SQL.
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    status: 'ERROR', error_message: 'quota'},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'LLM_RESPONSE', agent: 'a', status: 'OK'},
+]));
+ask('Which tools fail most, with recent error messages');
+check(/50\.0%/.test(els.kpiGrid.innerHTML), 'an error-status LLM_RESPONSE counts as failed');
+check(/<td[^>]*title="quota"/.test(bodyOf('Recent Errors')),
+    'an error-status LLM_RESPONSE is listed in Recent Errors');
+check(/100 \* SAFE_DIVIDE\(COUNTIF\(\(event_type IN \('LLM_ERROR', 'TOOL_ERROR'\) OR \(event_type IN \('LLM_RESPONSE', 'TOOL_COMPLETED'\) AND status = 'ERROR'\)\)\), COUNTIF\(event_type IN \('LLM_RESPONSE', 'LLM_ERROR', 'TOOL_COMPLETED', 'TOOL_ERROR'\)\)\) AS error_rate/
+    .test(kpiSql(showSql())), 'the KPI error rate uses the failed-call rule');
+
+// No cached-token telemetry is unknown; an explicit zero is a real 0%.
+importRows(JSON.stringify([{timestamp: '2026-07-16T10:00:00Z',
+  event_type: 'LLM_RESPONSE', agent: 'a',
+  attributes: {usage_metadata: {prompt_token_count: 100, total_token_count: 120}}}]));
+ask('Token usage and cache hit rate by agent');
+check(!/>0\.0%</.test(els.kpiGrid.innerHTML), 'missing cache telemetry is not a 0% hit rate');
+importRows(JSON.stringify([{timestamp: '2026-07-16T10:00:00Z',
+  event_type: 'LLM_RESPONSE', agent: 'a', attributes: {usage_metadata: {
+    prompt_token_count: 100, cached_content_token_count: 0, total_token_count: 120}}}]));
+check(/>0\.0%</.test(els.kpiGrid.innerHTML), 'an explicit zero cached count is 0%');
+
+// prompt_tokens_details.cached_tokens counts toward the hit rate.
+importRows(JSON.stringify([{timestamp: '2026-07-16T10:00:00Z',
+  event_type: 'LLM_RESPONSE', agent: 'a',
+  content: {usage: {prompt: 100, total: 120, prompt_tokens_details: {cached_tokens: 25}}}}]));
+check(/>25\.0%</.test(els.kpiGrid.innerHTML),
+    'prompt_tokens_details.cached_tokens counts toward the cache hit rate');
+
+// Microseconds keep the order of same-millisecond rows.
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16 10:00:00.123400 UTC', event_type: 'TOOL_ERROR', agent: 'first',
+    status: 'ERROR'},
+  {timestamp: '2026-07-16 10:00:00.123900 UTC', event_type: 'TOOL_ERROR', agent: 'second',
+    status: 'ERROR'},
+]));
+els.btnExportCsv.fire('click');
+const usRows = parseCsvRows(downloads[downloads.length - 1]);
+check(usRows.length === 2 && usRows[0].agent === 'second' &&
+    usRows[0].timestamp === '2026-07-16T10:00:00.123900Z',
+    `microseconds are kept for order and export: ${usRows.map((r) => r.timestamp)}`);
+ask('Open trace inspector for recent events');
+check(/^[\s\S]*?second[\s\S]*first/.test(bodyOf('Event-Level Trace Inspector')),
+    'the Trace Inspector lists the later microsecond first');
+
+// A damaged first JSON Lines record doesn't send the paste to the CSV parser.
+const goodLine = JSON.stringify({timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE'});
+check(/Loaded 2 rows; skipped 1/.test(importRows(
+    ['"timestamp": "2026-07-16T10:00"}', goodLine, goodLine].join('\n'))),
+    `a damaged first JSON Lines record is skipped: ${els.importStatus.textContent}`);
+
+// Timestamps: microsecond and nanosecond epochs; out-of-range values are skipped.
+check(/Loaded 3 rows; skipped 2/.test(importRows(JSON.stringify([
+  {timestamp: '1784196000000000', event_type: 'LLM_RESPONSE', agent: 'us'},
+  {timestamp: '1784196000000000000', event_type: 'LLM_RESPONSE', agent: 'ns'},
+  {timestamp: '1.784196E9', event_type: 'LLM_RESPONSE', agent: 'exp'},
+  {timestamp: '99999999999999999999', event_type: 'LLM_RESPONSE', agent: 'huge'},
+  {timestamp: '+100000-01-01T00:00:00Z', event_type: 'LLM_RESPONSE', agent: 'far'},
+]))), `epoch forms import: ${els.importStatus.textContent}`);
+els.btnExportCsv.fire('click');
+const epochRows = parseCsvRows(downloads[downloads.length - 1]);
+check(epochRows.every((r) => r.timestamp === '2026-07-16T10:00:00.000Z' &&
+    r.event_date === '2026-07-16'),
+    `second, microsecond, and nanosecond epochs agree: ${
+        epochRows.map((r) => `${r.agent}=${r.timestamp}`)}`);
+
+// An empty top-level column doesn't hide a nested value.
+importRows('timestamp,event_type,agent,total_ms,total_tokens,latency_ms,attributes\r\n' +
+    '2026-07-16T10:00:00Z,LLM_RESPONSE,a,,,"{""total_ms"": 900}",' +
+    '"{""usage_metadata"": {""total_token_count"": 42}}"\r\n');
+els.btnExportCsv.fire('click');
+const nested = parseCsvRows(downloads[downloads.length - 1])[0];
+check(nested.total_ms === '900' && nested.total_tokens === '42',
+    `empty top-level columns fall back to nested values: ${nested.total_ms}, ${nested.total_tokens}`);
+
+// Whitespace, full-width, CR/tab, and CRLF shapes are guarded and round-trip.
+const shapes2 = [' =1', 'a; =1', '\u00a0=1', '\u3000+1', '\ufeff@x', '\uff1dcmd',
+  '\rplain', '\tplain', 'line1;\r\nline2'];
+importRows(JSON.stringify(shapes2.map((agent, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent,
+  session_id: `ws-${i}`}))));
+els.btnExportCsv.fire('click');
+const shapeCsv2 = downloads[downloads.length - 1];
+const wsRows = parseCsvRows(shapeCsv2);
+const wsWant = ['\' =1', 'a;\' =1', '\'\u00a0=1', '\'\u3000+1', '\'\ufeff@x',
+  '\'\uff1dcmd', '\'\rplain', '\'\tplain', 'line1;\r\nline2'];
+for (const [i, want] of wsWant.entries()) {
+  const row = wsRows.find((r) => r.session_id === `ws-${i}`);
+  check(row && row.agent === want, `shape ${JSON.stringify(shapes2[i])} exports as ${
+      JSON.stringify(want)}, got ${JSON.stringify(row && row.agent)}`);
+}
+check(new RegExp(`Loaded ${shapes2.length} rows\\.`).test(importRows(shapeCsv2)),
+    `all whitespace shapes re-import: ${els.importStatus.textContent}`);
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1] === shapeCsv2, 'whitespace shapes round-trip');
+
+// A v2 export is decoded with the v2 rules. These values decode differently
+// under v3 (which would drop the apostrophe), so reading v2 as v3 fails.
+const V2_HEADER = 'timestamp,event_date,event_type,agent,model,tool,user_id,session_id,' +
+    'invocation_id,trace_id,span_id,status,error_message,is_truncated,total_ms,ttft_ms,' +
+    'prompt_tokens,cached_tokens,candidates_tokens,thoughts_tokens,total_tokens,' +
+    'copilot_formula_guard';
+const V2_EXPORT = V2_HEADER + '\r\n' +
+    '2026-07-16T10:00:01.000Z,2026-07-16,LLM_RESPONSE,"\'""=1",,,u1,,,,row-1,OK,' +
+    '"\'\nplain",false,,,,,,,,v2\r\n' +
+    '2026-07-16T10:00:00.000Z,2026-07-16,TOOL_ERROR,a,,,\'@ops,,,,row-0,ERROR,' +
+    '\'--flag,false,,,,,,,,v2';
+check(/Loaded 2 rows\./.test(importRows(V2_EXPORT)),
+    `the v2 fixture imports: ${els.importStatus.textContent}`);
+els.btnExportCsv.fire('click');
+const fromV2 = downloads[downloads.length - 1];
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:01.000Z', event_type: 'LLM_RESPONSE', agent: '\'"=1',
+    user_id: 'u1', span_id: 'row-1', status: 'OK', error_message: '\'\nplain'},
+  {timestamp: '2026-07-16T10:00:00.000Z', event_type: 'TOOL_ERROR', agent: 'a',
+    user_id: '@ops', span_id: 'row-0', status: 'ERROR', error_message: '--flag'},
+]));
+els.btnExportCsv.fire('click');
+check(fromV2 === downloads[downloads.length - 1],
+    'importing the v2 fixture restores the values it was written from');
+importRows(V2_EXPORT.replace(/,v2(?=\r\n|$)/g, ',v3'));
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1] !== fromV2,
+    'the v2 fixture decoded with v3 rules differs, so the v2 rules are needed');
+
+// 8. Percentiles, Trace Inspector, tool completions, and "user 0".
+importRows(JSON.stringify(Array.from({length: 20}, (_, i) => ({
+  timestamp: `2026-07-16T10:00:${String(i).padStart(2, '0')}Z`,
+  event_type: 'LLM_RESPONSE', agent: 'p', attributes: {model: 'm'},
+  latency_ms: {total_ms: (i + 1) * 10}}))));
+for (const [p, want] of [[50, 100], [75, 150], [90, 180], [95, 190], [99, 200]]) {
+  ask(`Show p${p} LLM latency by model`);
+  check(els.kpiGrid.innerHTML.includes(`>P${p} LLM Latency (ms)<`) &&
+      els.kpiGrid.innerHTML.includes(`>${want} ms<`),
+      `"p${p} latency" shows a P${p} scorecard of ${want} ms`);
+  check(activeVisuals().some((v) => v.metric === `p${p}_llm_latency` && v.dim === 'model'),
+      `"p${p} latency" charts P${p} by model`);
+  check(new RegExp(`\\[OFFSET\\(${p}\\)\\] AS p${p}_llm_latency`).test(showSql()),
+      `"p${p} latency" SQL uses OFFSET(${p})`);
+}
+
+importRows(JSON.stringify(Array.from({length: 15}, (_, i) => ({
+  timestamp: `2026-07-16T10:${String(i).padStart(2, '0')}:00Z`,
+  event_type: 'LLM_RESPONSE', agent: `agent-${i}`, trace_id: `t${i}`,
+  span_id: `s${i}`}))));
+ask('Open trace inspector for recent events');
+const inspector = bodyOf('Event-Level Trace Inspector');
+const spans = [...inspector.matchAll(/title="(s\d+)"/g)].map((m) => m[1]);
+check(spans.length === 12 && spans[0] === 's14' && spans[11] === 's3',
+    `the Trace Inspector lists the newest 12 events first: ${spans}`);
+check(/ORDER BY timestamp DESC\nLIMIT 12;/.test(
+    visualSql(showSql(), 'Event-Level Trace Inspector')),
+    'the Trace Inspector SQL orders by timestamp DESC with LIMIT 12');
+
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    content: {tool: 't'}},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    content: {tool: 't'}},
+  {timestamp: '2026-07-16T10:02:00Z', event_type: 'TOOL_ERROR', agent: 'a',
+    status: 'ERROR', content: {tool: 't'}},
+]));
+ask('Tool usage: tool calls by agent and the tool mix');
+check(/>2<\/span>/.test(bodyOf('Tool Completions by Agent')),
+    'Tool Completions by Agent counts TOOL_COMPLETED rows only');
+check(/COUNTIF\(event_type = 'TOOL_COMPLETED'\) AS tool_completions/.test(
+    visualSql(showSql(), 'Tool Completions by Agent')),
+    'Tool Completions by Agent SQL counts TOOL_COMPLETED only');
+
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', user_id: 'alice'},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'LLM_RESPONSE', user_id: 'user-007'},
+]));
+ask('Show events for user 0');
+check(!/alice/.test(els.filterPills.innerHTML), '"user 0" does not filter to a user with no digits');
+ask('Show events for user 7');
+check(/user-007/.test(els.filterPills.innerHTML), '"user 7" filters to user-007');
+els.btnClearFilters.fire('click');
+
+// Escape closes dialogs; the focus dialog follows cross-filters.
+els.btnResetSample.fire('click');
+ask('Token consumption and cache hit rate by agent');
+cardFor('Token Usage by Agent').querySelector('[data-focus]').fire('click');
+check(!els.focusModal.classList.contains('hidden'), 'Focus opens the dialog');
+const focusBefore = els.focusBody.innerHTML;
+const firstAgent = (focusBefore.match(/title="([^"]+)"/) || [])[1];
+els.slicerAgent.fire('change', {target: {value: firstAgent}});
+check(els.focusBody.innerHTML !== focusBefore,
+    'the open focus dialog redraws when the filters change');
+els.slicerAgent.fire('change', {target: {value: 'ALL'}});
+els.btnShowSql.fire('click');
+(docListeners.keydown || []).forEach((fn) => fn({key: 'Escape'}));
+check(els.focusModal.classList.contains('hidden') && els.sqlModal.classList.contains('hidden'),
+    'Escape closes the open dialogs');
+check(/<button type="button" class="page-tab-label[^"]*" data-tab=/.test(els.pageTabs.innerHTML),
+    'page tabs are buttons');
 
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);
