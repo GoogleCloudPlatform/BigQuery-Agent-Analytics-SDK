@@ -54,7 +54,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # (`:---`), and the bare `--` end-of-options marker; a trailing sentence
 # period is not part of the flag.
 _ANY_DOC_FLAG_RE = re.compile(
-    r"(?<![\w-])--[A-Za-z][A-Za-z0-9]*(?:[.-][A-Za-z0-9]+)*(?![\w-])"
+    r"(?<![\w-])--[A-Za-z][A-Za-z0-9_]*(?:[._-][A-Za-z0-9_]+)*(?![\w-])"
 )
 
 _EXPECTED_CLI_GROUPS = (
@@ -183,7 +183,7 @@ def _extract_doc_cli_flags(
           rest = args[1:]
         flags = extracted.setdefault((cmd, subcmd), set())
         for tok in rest:
-          if tok.startswith("--") and tok != "--help":
+          if tok.startswith("--") and tok not in ("--help", "--"):
             flags.add(tok.split("=", 1)[0])
   return extracted
 

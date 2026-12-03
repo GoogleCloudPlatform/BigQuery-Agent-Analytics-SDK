@@ -19,18 +19,18 @@ setup without crawling nested READMEs.
 
 ## Prerequisites & Hard Version Gate
 
-- **Repo checkout required:** `views create-all --dry-run` is unreleased after
-  `0.7.0`, and the PyPI wheel does not bundle `dashboards/`. Install from a
-  local checkout of `main` (`pip install -e .`, or `pip install -e '.[streamlit]'`
-  for Streamlit) or the first release after `0.7.0`.
+- **Repo checkout & SDK `>= 0.8.0` required:** `views create-all --dry-run`
+  shipped in `0.8.0` (absent in `0.7.0` and earlier), and the PyPI wheel does
+  not bundle `dashboards/`. Install from a local checkout at `v0.8.0` or newer
+  (`pip install -e .`, or `pip install -e '.[streamlit]'` for Streamlit).
 - **Hard gate (run before any mutating command):**
   ```bash
   bq-agent-sdk views create-all --help | grep -q -- --dry-run
   ```
-  `bq-agent-sdk` has no `--version` flag, and `pip show bigquery-agent-analytics`
-  cannot distinguish PyPI `0.7.0` from unreleased `main`. **If `--dry-run` is
-  absent, STOP** and ask the user to update/install from `main` — never run
-  `views create-all` unpreviewed.
+  `bq-agent-sdk` has no `--version` flag to distinguish `<= 0.7.0` from
+  `>= 0.8.0` directly (and older editable checkouts may predate `0.8.0`). **If
+  `--dry-run` is absent, STOP** and ask the user to update their checkout to
+  `v0.8.0` or newer and reinstall — never run `views create-all` unpreviewed.
 
 ## Local Agent Discovery (Install)
 
@@ -136,7 +136,7 @@ When preflight or setup hits an error, emit the concrete remediation rather than
 | `404 Not found: Dataset ...` (check `schema.error` when `doctor` returns `schema.status == "error"`, which also covers auth/IAM errors) | Target dataset does not exist (`bqaa seed-events` and `views create-all` do not create datasets) | Confirm `<PROJECT_ID>`, `<DATASET_ID>`, and `<LOCATION>`. Hand dataset creation to the user (human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>` and wait for explicit approval. |
 | `doctor` returns `schema.status == "warning"` with all columns missing and `event_coverage` has `"error"` (`Not found: Table`) | Events table does not exist yet | Confirm `--project-id`, `--dataset-id`, and `--table-id`. For ADK testing without live traffic, run `bqaa seed-events --dry-run` and obtain explicit approval before seeding. |
 | `doctor` returns `schema.status == "ok"` (or only `content_parts` missing) but `event_coverage` has a `400` `"error"` (`Cannot query over table ... without a filter over column(s) 'timestamp'`) | Table has `require_partition_filter=True`; `doctor` has no time-window flag and queries event coverage unbounded (`WHERE TRUE`) | Expected and **non-blocking** when `schema.status` is OK. Confirm queryability with the bounded-`timestamp` dry-run in [Step 4b](references/streamlit.md#4b-streamlit-env-auth--0-byte-queryability-check), or (with explicit approval, since it is billed) the bounded `GROUP BY event_type` query in [Step 4a](references/streamlit.md#4a-table-health-doctor) run in the dataset's location. |
-| `doctor` returns `schema.status == "warning"` with `missing: ["content_parts"]` on a seeded ADK or BQCA table | Both `bqaa seed-events` tables and the documented 15-column BQCA schema omit `content_parts`, which neither Streamlit ADK views nor BQCA read | Expected and non-blocking on seeded ADK and BQCA tables. For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms` by 3/4, and `attributes` by 2/4 — passing `--denied-column` for those skips required views, so recommend a base-table dashboard (Looker Studio, Power BI, Web, MCP App, or BQCA) if any of those three columns are absent. |
+| `doctor` returns `schema.status == "warning"` with `missing: ["content_parts"]` on a seeded ADK or BQCA table | Both `bqaa seed-events` tables and the documented 15-column BQCA schema omit `content_parts`, which neither Streamlit ADK views nor BQCA read | Expected and non-blocking on seeded ADK and BQCA tables. For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms` by 3/4, and `attributes` by 2/4 — passing `--denied-column` for those skips required views (and Looker Studio, Power BI, MCP App, and BQCA also reference those columns in SQL), so if any of those three columns are absent or denied, recommend restoring/granting access to those payload columns or querying only the permitted columns of `agent_events` with custom SQL. |
 | `views create-all` returns `{}` or fewer keys than `--dry-run` with exit code `0` | Lazy per-view BigQuery error (auth, dataset, table, or IAM) caught and logged to `stderr` | Inspect `stderr`, fix the root cause from this map, and re-run after confirmation. |
 | Streamlit / Grafana fails with `Not found: Table ...adk_*` | Typed views not created, or prefix mismatch | Run `bq-agent-sdk views create-all --dry-run` → approve → `create-all`, and verify `BQ_VIEW_PREFIX` (`.env`) matches `--prefix` (default `adk_`). |
 | `GOOGLE_APPLICATION_CREDENTIALS` file-not-found error when using ADC | Default `GOOGLE_APPLICATION_CREDENTIALS=dashboards/streamlit/sa-key.json` left uncommented in `.env` | Remove or comment out `GOOGLE_APPLICATION_CREDENTIALS` in `dashboards/streamlit/.env` so BigQuery uses ADC. |

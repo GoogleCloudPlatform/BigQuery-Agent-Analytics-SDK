@@ -32,7 +32,7 @@ First resolve `<REPO_ROOT>`, the absolute path of the checkout that contains
 this skill. If the current directory is not that checkout (for example, the
 skill was loaded via a `~/.claude/skills/` symlink), resolve it from the real
 path of the loaded skill directory `<SKILL_DIR>` (the folder containing
-`SKILL.md`, e.g. `~/.claude/skills/bqaa-dashboard-setup`):
+`SKILL.md`, e.g. `$HOME/.claude/skills/bqaa-dashboard-setup`):
 ```bash
 cd "$(dirname "$(readlink -f "<SKILL_DIR>/SKILL.md")")/../.." && test -f dashboards/streamlit/app.py && pwd
 ```
@@ -101,9 +101,10 @@ Finally, enforce the `--dry-run` **hard gate**:
 .venv/bin/bq-agent-sdk views create-all --help | grep -q -- --dry-run && echo "DRY_RUN_OK"
 ```
 **If `DRY_RUN_OK` does not print, STOP** — the installed SDK predates
-`--dry-run` (unreleased after `0.7.0`). Ask the user to update the checkout to
-`main` and reinstall with `.venv/bin/pip install -e '.[streamlit]'`; never run
-`views create-all` unpreviewed.
+`--dry-run` (shipped in `0.8.0`; absent in `0.7.0` and earlier). Ask the user to
+update the checkout to `v0.8.0` or newer (e.g. `main`) and reinstall with
+`.venv/bin/pip install -e '.[streamlit]'`; never run `views create-all`
+unpreviewed.
 
 ### 1c. Read-Only BigQuery Probe & `bq-agent-sdk doctor`
 First run a 0-byte probe to confirm `<DATASET_ID>` exists and the active
@@ -146,8 +147,10 @@ Next run `bq-agent-sdk doctor`:
   - For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms`
     by 3/4, and `attributes` by 2/4 — only `content_parts` is safely missing.
     If `content`, `attributes`, or `latency_ms` are absent, Streamlit's 4 ADK
-    views cannot all be created; recommend a base-table dashboard (Looker
-    Studio, Power BI, Web, MCP App, or BQCA) instead.
+    views cannot all be created (and Looker Studio, Power BI, MCP App, and BQCA
+    also reference those columns in SQL); recommend restoring/granting access to
+    those payload columns or querying only the permitted columns of
+    `agent_events` with custom SQL instead.
   - `event_coverage` should show non-zero counts (if the table does not exist,
     `schema.status` is `"warning"` with all columns missing and
     `event_coverage` contains `"error": "...Not found: Table..."`).
@@ -230,7 +233,7 @@ for v in adk_views:
   if tbl.table_type != "VIEW":
     not_views.append((ref, tbl.table_type))
     continue
-  m = re.search(r"FROM\s+`?([^`\s;]+)`?", tbl.view_query or "", re.IGNORECASE)
+  m = re.search(r"\bFROM\s+`?([^`\s;]+)`?", tbl.view_query or "", re.IGNORECASE)
   src = m.group(1) if m else "<unknown>"
   if src != expected_src:
     mismatched.append((ref, src))
@@ -282,9 +285,11 @@ else:
      `<VIEW_PREFIX>tool_completions`, `<VIEW_PREFIX>tool_errors`) appears with
      `action == "CREATE OR REPLACE VIEW"`. If any of the 4 is `skip` or
      `error` (for instance because `--denied-column` excluded `content`,
-     `latency_ms`, or `attributes`), **STOP** and recommend a base-table
-     dashboard (Looker Studio, Power BI, Web, MCP App, or BQCA) instead of
-     applying an incomplete set.
+     `latency_ms`, or `attributes`), **STOP** instead of applying an incomplete
+     set — Looker Studio, Power BI, MCP App, and BQCA also reference those
+     columns in SQL, so recommend restoring/granting access to those payload
+     columns or querying only the permitted columns of `agent_events` with
+     custom SQL.
 
   Note that `--dry-run` performs zero BigQuery calls and applying runs
   `CREATE OR REPLACE VIEW` (replacing any existing views with the same names in
