@@ -2,7 +2,7 @@
 
 Self-hosted observability and analytics dashboards for BigQuery Agent Analytics (BQAA).
 
-> **Using a coding agent (Antigravity, Claude Code, Codex)?** Copy or symlink [`skills/bqaa-dashboard-setup/`](../skills/bqaa-dashboard-setup/SKILL.md) into your agent's skills directory (e.g., `.claude/skills/`, `.agents/skills/`, or Antigravity's skills folder) for a guided, read-only-by-default walkthrough covering dashboard selection, prerequisites, `bq-agent-sdk doctor`, `--dry-run` view planning, and verification.
+> **Using a coding agent (Antigravity, Claude Code, Codex)?** Symlink [`skills/bqaa-dashboard-setup/`](../skills/bqaa-dashboard-setup/SKILL.md) from a local clone into your agent's skills directory (e.g., `.claude/skills/`, `.agents/skills/`, or Antigravity's skills folder) for a guided, read-only-by-default walkthrough covering dashboard selection, prerequisites, `bq-agent-sdk doctor`, `--dry-run` view planning, and verification.
 
 ## Available Dashboards
 
