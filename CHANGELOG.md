@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /
   #698).
+- A tool call whose error is `None`, pandas `NaT` or `NA` and whose status is
+  not OK now publishes `TOOL_ERROR` with the status as its error; previously,
+  a `NaT` or `NA` error published `TOOL_COMPLETED`. Adapter fingerprints hash
+  the source rows, which this does not change, so an affected job re-imported
+  under the same `import_version` reports unchanged; use a new
+  `import_version` or `replace=True` to republish it. Native `content_parts`
+  given as a NumPy array (or another non-list sequence) holding pandas `NA` or
+  `NaT` now include the normalized parts in the results fingerprint, so an
+  import made before this change is no longer reported unchanged. Under an
+  existing explicit `import_version` it reports a fingerprint conflict (use a
+  new version), while an import without one derives a new `import_version`.
+  Fingerprints of all other rows are unchanged. (#692)
 
 ## [0.8.0] - 2026-12-01
 
@@ -171,6 +183,8 @@ change (#663).
   data under an existing explicit `import_version` reports a fingerprint
   conflict (use a new version), and an import without one derives a new
   `import_version` instead of reporting it unchanged.
+  The EvalBench adapter's `run_time` and tool timestamps, and the span and rule
+  labelers, also read `NaT` as missing.
 - Published native text columns use the missing-text rule: `None`, `pd.NA`,
   NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
   structured values publish as compact JSON text. `content_parts` accepts JSON
