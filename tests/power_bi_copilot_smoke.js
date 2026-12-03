@@ -660,6 +660,8 @@ els.btnApplyImport.fire('click');
 els.slicerDate.fire('change', {target: {value: '7'}});
 els.promptInput.value = 'Overview of sessions and users';
 els.promptForm.fire('submit');
+// The "pts" alternative was added in #659 (characterization: a partial
+// window already showed no delta).
 check(!/[+-]\d+(\.\d+)?(%| pts)/.test(
     els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
     'deltas need a fully covered previous window');
@@ -714,6 +716,7 @@ check(/agent = 'root_agent'/.test(els.sqlModalCode.textContent),
     '"by root_agent" still filters to that agent');
 els.btnResetPage.fire('click');
 // 5. "agent = agent" filters to the agent named agent (explicit form).
+// Characterization: this already worked before #659.
 els.promptInput.value = 'LLM calls where agent = agent';
 els.promptForm.fire('submit');
 els.btnShowSql.fire('click');
@@ -722,6 +725,7 @@ check(/agent = 'agent'/.test(els.sqlModalCode.textContent),
 els.btnResetPage.fire('click');
 
 // 5. prompt_tokens_details.cached_tokens counts on the page.
+// Characterization: this already worked before #659.
 els.importText.value = JSON.stringify([{timestamp: '2026-07-16T10:00:00Z',
   event_type: 'LLM_RESPONSE', agent: 'a',
   content: {usage: {prompt: 100, total: 120, prompt_tokens_details: {cached_tokens: 25}}}}]);
@@ -732,6 +736,7 @@ check(/>25\.0%</.test(els.kpiGrid.innerHTML),
     'prompt_tokens_details.cached_tokens counts toward the cache hit rate');
 
 // 5. A covered previous window shows a signed delta (% or pts).
+// Characterization: this already worked before #659.
 els.importText.value = JSON.stringify(Array.from({length: 14}, (_, i) => ({
   timestamp: `2026-07-${String(3 + i).padStart(2, '0')}T10:00:00Z`,
   event_type: i % 2 ? 'LLM_ERROR' : 'LLM_RESPONSE', agent: 'a',
@@ -785,15 +790,8 @@ check(new RegExp(`Loaded ${shapes2.length} rows\\.`).test(els.importStatus.textC
 els.btnExportCsv.fire('click');
 check(downloads[downloads.length - 1] === shapeCsv2, 'whitespace shapes round-trip');
 
-// The export marker is versioned; rows from the older format aren't unguarded
-// with the newer rules.
-check(/,v2\r\n/.test(shapeCsv2 + '\r\n'), 'export rows carry guard version v2');
-const v1Csv = shapeCsv2.replace(/,v2(?=\r\n|$)/g, ',v1');
-els.importText.value = v1Csv;
-els.btnApplyImport.fire('click');
-els.btnExportCsv.fire('click');
-check(downloads[downloads.length - 1].includes('\'\'\tplain'),
-    'v1 rows are imported as written, not unguarded with v2 rules');
+// The export marker is versioned (see the #682 cases for older versions).
+check(/,v3\r\n/.test(shapeCsv2 + '\r\n'), 'export rows carry guard version v3');
 
 // A missing event type is UNKNOWN in the copied SQL, as on the page.
 els.promptInput.value = 'Compare events by event type as a pie';
@@ -801,6 +799,105 @@ els.promptForm.fire('submit');
 els.btnShowSql.fire('click');
 check(/COALESCE\(NULLIF\(event_type, ''\), 'UNKNOWN'\) AS event_type/.test(
     els.sqlModalCode.textContent), 'SQL treats a missing event type as UNKNOWN');
+
+// ===== Follow-ups from issue #682 =====
+
+// A small RFC 4180 reader, so checks compare whole fields per row rather
+// than substrings of the file.
+const parseCsvRows = (text) => {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (c === '"') {
+        quoted = false;
+      } else {
+        field += c;
+      }
+    } else if (c === '"') {
+      quoted = true;
+    } else if (c === ',') {
+      row.push(field);
+      field = '';
+    } else if (c === '\r' && text[i + 1] === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+      i++;
+    } else {
+      field += c;
+    }
+  }
+  if (field || row.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  const [header, ...body] = rows;
+  return body.map((r) => Object.fromEntries(header.map((h, i) => [h, r[i]])));
+};
+const importRows = (csvText) => {
+  els.importText.value = csvText;
+  els.btnApplyImport.fire('click');
+  return els.importStatus.textContent;
+};
+// Rows the explorer search finds (Export writes nothing when none match).
+const searchCount = (query) => {
+  const before = downloads.length;
+  els.tableSearch.value = query;
+  els.btnExportCsv.fire('click');
+  els.tableSearch.value = '';
+  return downloads.length === before ? 0 :
+      parseCsvRows(downloads[downloads.length - 1]).length;
+};
+
+// 1. A v1 export, written by the v1 exporter, decodes with the v1 rules: the
+// guard apostrophes go, and a literal leading apostrophe stays.
+const V1_EXPORT = "timestamp,event_date,event_type,agent,model,tool,user_id,session_id,invocation_id,trace_id,span_id,status,error_message,is_truncated,total_ms,ttft_ms,prompt_tokens,cached_tokens,candidates_tokens,thoughts_tokens,total_tokens,copilot_formula_guard\r\n2026-07-16T10:00:01.000Z,2026-07-16,LLM_RESPONSE,x;'=1+1,,,u1,,,,row-1,OK,''@literal,false,,,,,,,,v1\r\n2026-07-16T10:00:00.000Z,2026-07-16,TOOL_ERROR,a,,,'@ops,,,,row-0,ERROR,'--timeout requires a value,false,,,,,,,,v1";
+check(/Loaded 2 rows\./.test(importRows(V1_EXPORT)), 'the v1 fixture imports');
+check(searchCount('\'@ops') === 0 && searchCount('@ops') === 1,
+    'a v1 guard apostrophe is removed on import (@ops)');
+check(searchCount('\'--timeout') === 0 && searchCount('--timeout requires') === 1,
+    'a v1 guard apostrophe is removed on import (--timeout ...)');
+check(searchCount('\'@literal') === 1, 'a literal leading apostrophe in v1 data stays');
+els.btnExportCsv.fire('click');
+const v1AsV3 = parseCsvRows(downloads[downloads.length - 1]);
+check(v1AsV3.find((r) => r.event_type === 'TOOL_ERROR').user_id === '\'@ops' &&
+    v1AsV3.every((r) => r.copilot_formula_guard === 'v3'),
+    'v1 data exports again as v3');
+
+// An unknown guard version is kept as written.
+importRows(V1_EXPORT.replace(/,v1(?=\r\n|$)/g, ',v9'));
+check(searchCount('\'@ops') === 1, 'a row with an unknown guard version is kept as written');
+
+// 3 + smaller: per-row expectations for each shape, including a quote after
+// ";", U+0085, an LF at the start, and each full-width trigger.
+const shapes3 = [
+  [' =1', '\' =1'], ['a; =1', 'a;\' =1'], ['x;"=1+1;', 'x;\'"=1+1;'],
+  ['\u0085=1', '\'\u0085=1'], ['\nplain', '\'\nplain'],
+  ['\uff1d1', '\'\uff1d1'], ['\uff0b1', '\'\uff0b1'], ['\uff0d1', '\'\uff0d1'],
+  ['\uff20x', '\'\uff20x'], ['plain', 'plain'],
+];
+importRows(JSON.stringify(shapes3.map(([agent], i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent,
+  session_id: `shape-${i}`}))));
+els.btnExportCsv.fire('click');
+const shapeCsv3 = downloads[downloads.length - 1];
+const shapeRows = parseCsvRows(shapeCsv3);
+for (const [i, [raw, guarded]] of shapes3.entries()) {
+  const row = shapeRows.find((r) => r.session_id === `shape-${i}`);
+  check(row && row.agent === guarded, `shape ${JSON.stringify(raw)} exports as ${
+      JSON.stringify(guarded)}, got ${JSON.stringify(row && row.agent)}`);
+}
+check(/Loaded 10 rows\./.test(importRows(shapeCsv3)), 'all v3 shapes re-import');
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1] === shapeCsv3, 'v3 shapes round-trip');
 
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);

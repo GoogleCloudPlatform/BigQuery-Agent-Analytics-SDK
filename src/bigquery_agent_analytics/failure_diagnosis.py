@@ -35,10 +35,13 @@ none           neither did                                 no
 An accepted diagnosis takes the judge's anchor (span and target kind);
 ``anchors_agree`` says whether the rules' label is on the same span of
 the same trace, or whether both are gaps after the last step. On
-44 human-labeled KramaBench runs (#435), with the built-in rules,
-agreement covered 8 or 9 runs and was right on all but one. With the
-contributors' benchmark rules added as ``checks`` it covered 27 runs,
-23 right. See ``docs/failure_diagnosis.md``.
+44 human-labeled KramaBench runs (#435), with the built-in rules and a
+deepseek-flash judge on the pre-review #607 code, agreement covered 8
+or 9 runs and was right on all but one, in each of the three judge
+settings in the docs. With the labeling-guide judge on that code and the
+contributors' benchmark rules after the built-in rules (simulated from
+their engine's saved labels, not run through ``checks``), it covered
+24 runs, 22 right. See ``docs/failure_diagnosis.md``.
 
 Pure and deterministic; the only model call is the backend's.
 """

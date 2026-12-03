@@ -18,6 +18,7 @@ and `LLMAsJudge` silently fall back to the SDK default (`gemini-2.5-flash`).
 | [e2e_notebook_demo.ipynb](e2e_notebook_demo.ipynb) | End-to-end SDK workflow |
 | [ai_ml_integration_demo.ipynb](ai_ml_integration_demo.ipynb) | AI.GENERATE, AI.EMBED, anomaly detection |
 | [categorical_evaluation_demo.ipynb](categorical_evaluation_demo.ipynb) | Hatteras categorical evaluation |
+| [failure_diagnosis_demo.ipynb](failure_diagnosis_demo.ipynb) | Why failed sessions failed: built-in rules, writing benchmark checks, a scripted judge, and the agreement rule, on synthetic sessions (runs offline; the section for your own data and judge is off by default) |
 | [context_graph_adcp_demo.ipynb](context_graph_adcp_demo.ipynb) | Agent Context Graph decision-trace use cases |
 | [ontology_graph_v5_demo.ipynb](ontology_graph_v5_demo.ipynb) | OWL import, mixed extraction, temporal lineage, GQL |
 | [_archive/context_graph_historical_notebook.ipynb](_archive/context_graph_historical_notebook.ipynb) | Archived: the original MAKO context-graph pipeline (explicit ontology + binding), kept as frozen evidence |
