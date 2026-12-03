@@ -694,8 +694,11 @@
 
   // A spreadsheet can split a cell at ";" or a tab, so each piece between
   // those separators (and the cell start) is checked on its own. Pieces never
-  // contain a separator, so leading whitespace can't swallow a tab.
-  const CELL_SEPARATORS = /([;\t])/;
+  // contain a separator, so leading whitespace can't swallow a tab. From v4,
+  // a line break (CR or LF) also starts a new piece; parseCsv() ends a record
+  // at a lone CR too.
+  const CELL_SEPARATORS_V3 = /([;\t])/;
+  const CELL_SEPARATORS_V4 = /([;\t\r\n])/;
 
   // Guard rules by export version. Export always writes GUARD_VERSION; import
   // reverses each row with the rules of the version it was written with, so
@@ -705,22 +708,61 @@
   //   start: a cell start that would run as a formula; the whole cell gets
   //          one more leading apostrophe.
   const GUARD_RULES = {
-    // = + - @ after ASCII spaces or line breaks, or a CR.
-    v1: {piece: /^'*(?:[ \n\r\f\v]*[=+\-@]|\r)/, start: null},
+    // v1 here means the last v1 exporter (18dd37d): = + - @ after ASCII
+    // spaces or line breaks, or a CR. Earlier exporters also wrote v1 with
+    // other rules; see decodeV1().
+    v1: {
+      piece: /^'*(?:[ \n\r\f\v]*[=+\-@]|\r)/, start: null,
+      separators: CELL_SEPARATORS_V3,
+    },
     // Any ECMAScript whitespace or a BOM, full-width triggers too; a CR or tab
     // only at the cell start.
     v2: {
       piece: /^'*[\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/,
-      start: /^'*[\r\t]/,
+      start: /^'*[\r\t]/, separators: CELL_SEPARATORS_V3,
     },
-    // As v2, plus a leading double quote before the trigger (some
-    // spreadsheets may drop it once the cell is split), U+0085 as
+    // As v2, plus a leading double quote before the trigger, U+0085 as
     // whitespace, and an LF at the cell start.
     v3: {
       piece: /^['"]*[\s\uFEFF\u0085]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/,
-      start: /^'*[\r\n\t]/,
+      start: /^'*[\r\n\t]/, separators: CELL_SEPARATORS_V3,
+    },
+    // As v3, plus a line break as a separator, and quotes and whitespace in
+    // any order before the trigger (so `x; "=1+1` is guarded).
+    v4: {
+      piece: /^['"\s\uFEFF\u0085]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/,
+      start: /^'*[\r\n\t]/, separators: CELL_SEPARATORS_V4,
     },
   };
+
+  // The two v1 exporters before 18dd37d. 3f5a4cb guarded only the cell start;
+  // 3393d9f also guarded a trigger right after ";" or a tab.
+  const V1_EARLY_LEAD = /^[\t\r]|^\s*[=+\-@]/;
+  const v1EarlyNeedsGuard = (t) => V1_EARLY_LEAD.test(t.replace(/^'+/, ''));
+  const unguardV1a = (c) =>
+      (c.startsWith('\'') && v1EarlyNeedsGuard(c) ? c.slice(1) : c);
+  // 3393d9f guarded like 3f5a4cb and also added an apostrophe after any ";"
+  // or tab (past the first character) followed by apostrophes, whitespace,
+  // and a trigger. Not tabs in the whitespace: a tab there is itself a
+  // separator, so the test still finds it, without backtracking over runs of
+  // tabs.
+  const V1_MID_TRIGGER = /[;\t]'*(?:(?!\t)\s)*[=+\-@]/;
+
+  // Three exporter revisions wrote "v1" with different rules. A v1 cell is
+  // decoded only when all three agree on the original text; otherwise it's
+  // ambiguous and kept as written.
+  //   a: 3f5a4cb, which only removes a leading apostrophe.
+  //   b: 3393d9f. When a decodes, the cell is "'" + a, and 3393d9f would have
+  //      written the same cell from a exactly when a has no mid-cell trigger
+  //      (and then it reads the cell back as a).
+  //   c: 18dd37d, the v1 rules in GUARD_RULES.
+  function decodeV1(cell) {
+    const a = unguardV1a(cell);
+    if (a === cell) return cell;  // a keeps the cell: agree on it or disagree.
+    const c = unguardText(cell, GUARD_RULES.v1);
+    if (c !== a) return cell;
+    return V1_MID_TRIGGER.test(a.slice(1)) ? cell : a;
+  }
 
   // Formats one CSV field per RFC 4180: doubles embedded quotes and quotes any
   // field that contains a comma, quote, CR, or LF. Text that a spreadsheet
@@ -731,7 +773,7 @@
   // that already starts with apostrophes still counts, so the guard is
   // reversible: unguardText() removes exactly one apostrophe per such piece.
   function guardText(text, rules = GUARD_RULES[GUARD_VERSION]) {
-    const pieces = text.split(CELL_SEPARATORS).map((piece, i) =>
+    const pieces = text.split(rules.separators).map((piece, i) =>
         (i % 2 === 0 && rules.piece.test(piece) ? `'${piece}` : piece))
         .join('');
     // The cell-start rule adds one more apostrophe in front of everything.
@@ -739,7 +781,7 @@
   }
 
   function unguardPieces(cell, rules) {
-    return cell.split(CELL_SEPARATORS).map((piece, i) =>
+    return cell.split(rules.separators).map((piece, i) =>
         (i % 2 === 0 && piece.startsWith('\'') &&
          rules.piece.test(piece.slice(1)) ? piece.slice(1) : piece))
         .join('');
@@ -766,7 +808,7 @@
   // formula guard; import removes the guard only when it's present.
   const GUARD_COLUMN = 'copilot_formula_guard';
   // The version Export CSV writes; see GUARD_RULES.
-  const GUARD_VERSION = 'v3';
+  const GUARD_VERSION = 'v4';
 
   // The data columns Export CSV writes, in order.
   const EXPORT_COLUMNS = [
@@ -1141,6 +1183,14 @@
       `-- the newest day with data and covers ${days} days; KPIs also return the`,
       '-- window before it for the deltas.',
       '',
+      '-- BigQuery scripts need every DECLARE before the first other statement.',
+      '-- Payload columns can be missing from the table, so the temp table is',
+      '-- built with EXECUTE IMMEDIATE and reads only the ones that exist.',
+      'DECLARE present ARRAY<STRING> DEFAULT (',
+      `  SELECT ARRAY_AGG(column_name) FROM \`${tableParts[0]}.${
+          tableParts[1]}\`.INFORMATION_SCHEMA.COLUMNS`,
+      `  WHERE table_name = ${sqlString(tableParts[2])});`,
+      '',
       '-- Look for the newest day in recent partitions first, and fall back',
       '-- to the whole table when it has no recent data.',
       'DECLARE window_end DATE DEFAULT (',
@@ -1152,13 +1202,6 @@
       `    SELECT MAX(DATE(timestamp, 'UTC')) FROM \`${table}\``,
       '    WHERE timestamp >= TIMESTAMP \'0001-01-01\');',
       'END IF;',
-      '',
-      '-- Payload columns can be missing from the table, so the temp table is',
-      '-- built with EXECUTE IMMEDIATE and reads only the ones that exist.',
-      'DECLARE present ARRAY<STRING> DEFAULT (',
-      `  SELECT ARRAY_AGG(column_name) FROM \`${tableParts[0]}.${
-          tableParts[1]}\`.INFORMATION_SCHEMA.COLUMNS`,
-      `  WHERE table_name = ${sqlString(tableParts[2])});`,
       '',
       'EXECUTE IMMEDIATE REPLACE(REPLACE(REPLACE("""',
       'CREATE TEMP TABLE events AS',
@@ -2219,10 +2262,13 @@
         // Each row is reversed with the rules of the version it was written
         // with; a row with an unknown version is kept as written.
         const marker = cells[header.length - 1];
-        const rules = ownExport && Object.hasOwn(GUARD_RULES, marker) ?
-            GUARD_RULES[marker] : null;
-        return Object.fromEntries(header.map((h, i) => [h, rules ?
-            unguardText(cells[i] ?? '', rules) : (cells[i] ?? '')]));
+        const known = ownExport &&
+            Object.prototype.hasOwnProperty.call(GUARD_RULES, marker);
+        const decode = !known ? (c) => c :
+            marker === 'v1'   ? decodeV1 :
+                                (c) => unguardText(c, GUARD_RULES[marker]);
+        return Object.fromEntries(
+            header.map((h, i) => [h, decode(cells[i] ?? '')]));
       });
     }
     if (!Array.isArray(records) || !records.length) throw new Error('No rows found.');
