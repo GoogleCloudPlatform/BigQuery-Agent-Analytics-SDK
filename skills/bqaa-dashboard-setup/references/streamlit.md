@@ -8,7 +8,7 @@ Streamlit exposes two surfaces — confirm which one the user wants before runni
 `views create-all`:
 - **ADK Agents (default):** Queries 4 typed analytical views
   (`{prefix}llm_responses`, `{prefix}tool_starts`, `{prefix}tool_completions`,
-  `{prefix}tool_errors`) plus the base `agent_events` table. **Requires Step 2 (`views create-all`).**
+  `{prefix}tool_errors`) plus the base `agent_events` table. **Requires Step 2 (`views create-all`, unless the 4 views already exist).**
 - **BQCA Prompt & Response Logging (`BQAA_PROFILE=bqca` or `?profile=bqca`):**
   Reads the raw logging table directly. **Skip Step 2** — no typed views needed.
   *(Note: the BQCA manual logs to `agent_events`, `.env.sample` sets
@@ -33,7 +33,7 @@ Confirm with the user:
 4. `LOCATION` (optional; set if dataset is outside `US`, e.g. `EU` or `us-central1`)
 5. Surface: `adk` (default) or `bqca`
 6. `VIEW_PREFIX` (ADK surface only; default `adk_`)
-7. Auth mode: **ADC** (recommended for local use) or **Service Account JSON key**
+7. Auth mode: **ADC** (default for local dev; works with `gcloud` ADC or GCE/Cloud Run metadata) or **Service Account / WIF JSON key** (`GOOGLE_APPLICATION_CREDENTIALS`)
 
 ---
 
@@ -41,7 +41,22 @@ Confirm with the user:
 
 Run these read-only checks from the repository root before mutating anything:
 
-### 1a. Verify Python, Virtualenv, Dependencies, & `--dry-run` Hard Gate
+### 1a. Check Credentials First (Read-Only, Fails Fast Before Installing Packages)
+`bq-agent-sdk doctor` does **not** check general ADC/IAM setup on its own.
+Verify credentials before asking to create a virtualenv or install packages:
+- **ADC (default):** If `gcloud` is installed, verify an ADC token can be minted
+  (on GCE/Cloud Run without `gcloud`, Step 1c verifies metadata-server ADC directly):
+  ```bash
+  gcloud auth application-default print-access-token >/dev/null && echo "ADC_OK"
+  ```
+- **Service Account / WIF JSON key (no `gcloud` required):** Verify the file
+  exists without printing its contents (pass
+  `GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>"` inline on each CLI command below):
+  ```bash
+  test -f "<KEY_PATH>" && echo "SA_KEY_OK"
+  ```
+
+### 1b. Verify Python, Virtualenv, Dependencies, & `--dry-run` Hard Gate
 Check Python ≥ 3.10 and whether `.venv` already exists:
 ```bash
 python3 --version
@@ -54,7 +69,8 @@ PEP 668 `externally-managed-environment` errors on Debian 12+ / Ubuntu 24.04):
 python3 -m venv .venv
 .venv/bin/pip install -e '.[streamlit]'
 ```
-Then verify imports and enforce the `--dry-run` **hard gate**:
+Then verify imports (including `db_dtypes`, required by BigQuery
+`.to_dataframe()`) and enforce the `--dry-run` **hard gate**:
 ```bash
 .venv/bin/python -c "import streamlit, plotly, pandas, dotenv, db_dtypes; print('STREAMLIT_DEPS_OK')"
 .venv/bin/bq-agent-sdk views create-all --help | grep -q -- --dry-run && echo "DRY_RUN_OK"
@@ -64,41 +80,29 @@ Then verify imports and enforce the `--dry-run` **hard gate**:
 `main` and reinstall with `.venv/bin/pip install -e '.[streamlit]'`; never run
 `views create-all` unpreviewed.
 
-### 1b. Check Credentials, IAM, & Dataset Existence (Separately from `doctor`)
-`bq-agent-sdk doctor` does **not** check general ADC/IAM setup on its own.
-Verify credentials and dataset reachability first:
-- **ADC:**
-  ```bash
-  gcloud auth application-default print-access-token >/dev/null && echo "ADC_OK"
-  ```
-- **Service Account JSON key:** Verify the file exists without printing its
-  contents (pass `GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>"` inline on each
-  CLI command below):
-  ```bash
-  test -f "<KEY_PATH>" && echo "SA_KEY_OK"
-  ```
-- **Read-only BigQuery dataset & job probe:** Confirm `roles/bigquery.jobUser`
-  on `<PROJECT_ID>`, `roles/bigquery.dataViewer` on `<DATASET_ID>` (plus
-  `roles/bigquery.dataEditor` on `<DATASET_ID>` if Step 2 will create views),
-  and that `<DATASET_ID>` exists:
-  ```bash
-  # Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA key
-  .venv/bin/python -c '
-  from google.cloud import bigquery
-  c = bigquery.Client(project="<PROJECT_ID>")
-  ds = c.get_dataset("<PROJECT_ID>.<DATASET_ID>")
-  c.query("SELECT 1", job_config=bigquery.QueryJobConfig(dry_run=True))
-  print("BQ_PREFLIGHT_OK", ds.location)
-  '
-  ```
-  If this raises `404 Not found: Dataset`, note that neither `bqaa seed-events`
-  nor `views create-all` creates datasets. Hand dataset creation to the user
-  (human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>`
-  and obtain **explicit user approval** before running it.
-
-### 1c. Run `bq-agent-sdk doctor` (Read-Only)
+### 1c. Read-Only BigQuery Probe & `bq-agent-sdk doctor`
+First confirm `roles/bigquery.jobUser` on `<PROJECT_ID>`,
+`roles/bigquery.dataViewer` on `<DATASET_ID>` (plus `roles/bigquery.dataEditor`
+on `<DATASET_ID>` if Step 2 will create views), and that `<DATASET_ID>` exists
+(0 bytes billed):
 ```bash
-# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA key
+# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
+.venv/bin/python -c '
+from google.cloud import bigquery
+c = bigquery.Client(project="<PROJECT_ID>")
+ds = c.get_dataset("<PROJECT_ID>.<DATASET_ID>")
+c.query("SELECT 1", job_config=bigquery.QueryJobConfig(dry_run=True))
+print("BQ_PREFLIGHT_OK", ds.location)
+'
+```
+If this raises `404 Not found: Dataset`, note that neither `bqaa seed-events`
+nor `views create-all` creates datasets. Hand dataset creation to the user
+(human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>`
+and obtain **explicit user approval** before running it.
+
+Next run `bq-agent-sdk doctor`:
+```bash
+# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
 .venv/bin/bq-agent-sdk doctor \
   --project-id "<PROJECT_ID>" \
   --dataset-id "<DATASET_ID>" \
@@ -124,9 +128,9 @@ Verify credentials and dataset reachability first:
     event types (`USER_MESSAGE_RECEIVED`, `AGENT_RESPONSE`, `LLM_RESPONSE`,
     `INVOCATION_COMPLETED`).
 - **Seeding sample data (ADK surface only):** If the ADK table is missing or
-  empty and the user wants sample data, run `--dry-run` first and obtain
-  **explicit user approval** before seeding (do **not** use `seed-events` for
-  BQCA tables; note to the user that re-runs append sessions without
+  empty and the user wants sample data, run `--dry-run` first (read-only) and
+  obtain **explicit user approval** before seeding (do **not** use `seed-events`
+  for BQCA tables; note to the user that re-runs append sessions without
   deduplicating):
   ```bash
   # 1. Read-only preview:
@@ -153,30 +157,57 @@ Verify credentials and dataset reachability first:
 
 ---
 
-## Step 2: Preview & Create Typed Views (ADK Surface Only)
+## Step 2: Check Existing Views, Preview & Create Typed Views (ADK Surface Only)
 
 > **Skip Step 2** if using the **BQCA** surface (`BQAA_PROFILE=bqca`).
 
-### 2a. Dry-Run Preview (Read-Only, Zero BigQuery Calls)
+### 2a. Check Whether the 4 Required Views Already Exist (Metadata-Only, \$0)
+Before proposing `CREATE OR REPLACE VIEW`, check whether all 4 Streamlit ADK
+views already exist under `<VIEW_PREFIX>` (`get_table` is metadata-only and
+free):
 ```bash
-.venv/bin/bq-agent-sdk views create-all \
-  --project-id "<PROJECT_ID>" \
-  --dataset-id "<DATASET_ID>" \
-  --table-id "<TABLE_ID>" \
-  --prefix "<VIEW_PREFIX>" \
-  --dry-run \
-  --format table
+# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
+.venv/bin/python -c '
+from google.cloud import bigquery
+from google.api_core.exceptions import NotFound
+c = bigquery.Client(project="<PROJECT_ID>")
+views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
+missing = []
+for v in views:
+  ref = f"<PROJECT_ID>.<DATASET_ID>.<VIEW_PREFIX>{v}"
+  try:
+    c.get_table(ref)
+  except NotFound:
+    missing.append(ref)
+print("EXISTING_VIEWS_OK" if not missing else f"MISSING_VIEWS {missing}")
+'
 ```
-- Inspect the output table (`key`, `name`, `target`, `action`,
-  `denied_columns`, `error`) and confirm no unexpected `error` rows exist.
-- Note that `--dry-run` performs zero BigQuery calls (it does not verify auth,
-  dataset, or table) and applying runs `CREATE OR REPLACE VIEW` (replacing any
-  existing views with the same names in `<DATASET_ID>`).
+- **If `EXISTING_VIEWS_OK`:** Tell the user all 4 `<VIEW_PREFIX>*` views
+  already exist and ask whether to **skip straight to Step 3** (preserving
+  existing views) or run `--dry-run` → `views create-all` to refresh/replace
+  them.
+- **If any view is missing (or the user asks to refresh):** Run the read-only
+  `--dry-run` preview directly (no approval needed to preview; zero BigQuery
+  calls):
+  ```bash
+  .venv/bin/bq-agent-sdk views create-all \
+    --project-id "<PROJECT_ID>" \
+    --dataset-id "<DATASET_ID>" \
+    --table-id "<TABLE_ID>" \
+    --prefix "<VIEW_PREFIX>" \
+    --dry-run \
+    --format table
+  ```
+  Inspect the output table (`key`, `name`, `target`, `action`, `denied_columns`,
+  `error`) and confirm no unexpected `error` rows exist. Note that `--dry-run`
+  performs zero BigQuery calls and applying runs `CREATE OR REPLACE VIEW`
+  (replacing any existing views with the same names in `<DATASET_ID>`).
 
 ### 2b. Obtain Explicit User Approval, Then Apply
-Pause and ask the user to confirm before running (capturing `stderr` cleanly):
+Pause and show the dry-run plan to the user for explicit approval before running
+(capturing `stderr` cleanly):
 ```bash
-# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA key
+# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
 .venv/bin/bq-agent-sdk views create-all \
   --project-id "<PROJECT_ID>" \
   --dataset-id "<DATASET_ID>" \
@@ -194,39 +225,47 @@ Pause and ask the user to confirm before running (capturing `stderr` cleanly):
 
 ## Step 3: Configure `.env` & Launch Streamlit
 
-### 3a. Create `dashboards/streamlit/.env`
-Copy the sample file (do not commit `.env` — it is gitignored):
-```bash
-cp dashboards/streamlit/.env.sample dashboards/streamlit/.env
+### 3a. Write `dashboards/streamlit/.env`
+Write `dashboards/streamlit/.env` directly using this exact layout (gitignored —
+never commit `.env`, and never echo SA key contents into chat):
+```dotenv
+# Leave commented out when using ADC; uncomment and set an external path for a SA/WIF key
+# GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa-key.json
+
+BQ_PROJECT_ID=<PROJECT_ID>
+BQ_DATASET_ID=<DATASET_ID>
+BQ_TABLE_ID=<TABLE_ID>
+BQ_VIEW_PREFIX=<VIEW_PREFIX>
+STREAMLIT_LAZY_TABS=true
 ```
-Update `dashboards/streamlit/.env`:
-- Set `BQ_PROJECT_ID=<PROJECT_ID>`
-- Set `BQ_DATASET_ID=<DATASET_ID>`
-- Set `BQ_TABLE_ID=<TABLE_ID>`
-- Set `BQ_VIEW_PREFIX=<VIEW_PREFIX>` (ADK surface; default `adk_`)
-- Keep `STREAMLIT_LAZY_TABS=true` (reduces BigQuery scan cost)
-- If using the **BQCA** surface, add `BQAA_PROFILE=bqca` (and `BQCA_TABLE_ID`
-  if different from `BQ_TABLE_ID`).
-- **ADC trap:** `dashboards/streamlit/.env.sample` ships with an active
-  `GOOGLE_APPLICATION_CREDENTIALS=dashboards/streamlit/sa-key.json` line.
-  **Remove or comment out that line when using ADC** (an unset or empty value
-  falls back to ADC; an invalid path breaks BigQuery auth).
-- If using a service account JSON key, point `GOOGLE_APPLICATION_CREDENTIALS`
-  to the key path outside the repo (never echo its contents into chat).
+- For the **BQCA** surface, also add `BQAA_PROFILE=bqca` (and `BQCA_TABLE_ID=<TABLE_ID>` if different from `BQ_TABLE_ID`).
+- **ADC trap:** If copying from `.env.sample` instead of writing directly,
+  remember `.env.sample` ships with an active
+  `GOOGLE_APPLICATION_CREDENTIALS=dashboards/streamlit/sa-key.json` line —
+  comment it out or remove it when using ADC.
 
 ### 3b. Launch on Loopback (`127.0.0.1:8501`) in the Background
 First verify port `8501` is free (if `curl -fsS http://127.0.0.1:8501/_stcore/health`
 already succeeds, pick another port or stop the existing process first so Step 4
-does not probe the wrong server). Then run from `dashboards/streamlit/` so
-`.streamlit/config.toml` applies loopback binding (`127.0.0.1`), headless mode,
-and disabled telemetry, pinning `--server.port 8501`:
+does not probe the wrong server):
 ```bash
-if curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null 2>&1; then
-  echo "PORT_8501_IN_USE — stop existing server or pick another port"
-else
-  (cd dashboards/streamlit && nohup ../../.venv/bin/streamlit run app.py --server.port 8501 >/tmp/bqaa-streamlit.log 2>&1 & echo $! > /tmp/bqaa-streamlit.pid)
-fi
+curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null 2>&1 \
+  && echo "PORT_8501_IN_USE — stop existing server or pick another port" \
+  || echo "PORT_8501_FREE"
 ```
+Then launch Streamlit from `dashboards/streamlit/` (so `.streamlit/config.toml`
+applies loopback `127.0.0.1`, headless mode, and disabled telemetry) pinning
+`--server.port 8501`:
+- **Preferred (agent hosts):** Use your host's built-in background/daemon task
+  runner (regular non-background shell commands often reap `nohup ... &` child
+  process groups on exit):
+  ```bash
+  cd dashboards/streamlit && ../../.venv/bin/streamlit run app.py --server.port 8501
+  ```
+- **Fallback (persistent interactive shell only):**
+  ```bash
+  (cd dashboards/streamlit && nohup ../../.venv/bin/streamlit run app.py --server.port 8501 >/tmp/bqaa-streamlit.log 2>&1 & echo $! > /tmp/bqaa-streamlit.pid)
+  ```
 *(If launching from the repo root instead, pass `--server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false`.)*
 
 ---
@@ -280,7 +319,7 @@ does not execute `app.py` or load `.env`). Complete all three checks:
      print("QUERYABLE_OK", t)
    '
    ```
-3. **Dashboard server healthy (PID alive + retry loop + log check):**
+3. **Dashboard server healthy (retry loop + process & log check):**
    ```bash
    for i in $(seq 1 15); do
      if curl -fsS http://127.0.0.1:8501/_stcore/health; then
@@ -289,12 +328,10 @@ does not execute `app.py` or load `.env`). Complete all three checks:
      fi
      sleep 1
    done
-   kill -0 "$(cat /tmp/bqaa-streamlit.pid)" && echo "STREAMLIT_PID_ALIVE"
-   grep -E "URL: http|Error|Traceback|already in use" /tmp/bqaa-streamlit.log | tail -n 10
    ```
-   Expect `ok`, `STREAMLIT_PID_ALIVE`, and `URL: http://127.0.0.1:8501` with no
-   tracebacks (Streamlit prints `URL:` rather than `Local URL:` when
-   `server.address` is pinned to `127.0.0.1`). Share the local URL
-   (`http://127.0.0.1:8501`, or `http://127.0.0.1:8501/?profile=bqca` for BQCA)
-   along with the PID (`/tmp/bqaa-streamlit.pid`) and log path
-   (`/tmp/bqaa-streamlit.log`) so the user can stop it cleanly later.
+   Confirm the background task is still running (or `kill -0 "$(cat /tmp/bqaa-streamlit.pid)"`
+   if using the `nohup` fallback) and its output contains
+   `URL: http://127.0.0.1:8501` with no `Error`, `Traceback`, or `already in use`
+   lines (Streamlit prints `URL:` rather than `Local URL:` when `server.address`
+   is pinned to `127.0.0.1`). Share the local URL (`http://127.0.0.1:8501`, or
+   `http://127.0.0.1:8501/?profile=bqca` for BQCA) and how to stop the process.
