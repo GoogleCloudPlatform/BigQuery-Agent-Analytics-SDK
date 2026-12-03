@@ -1752,9 +1752,10 @@ def _content_parts(value: Any) -> list[Any]:
   """Return mapping parts from JSON text or a sized iterable.
 
   JSON (or Python-literal) text is decoded first. Only sized iterables are read:
-  text that does not decode, one-shot iterables (such as generators),
-  zero-dimensional arrays, bytes or bytearray, and a single mapping give an
-  empty list. Elements that are not objects (mappings) are dropped.
+  text that does not decode, including text nested too deeply to decode,
+  one-shot iterables (such as generators), zero-dimensional arrays, bytes or
+  bytearray, and a single mapping give an empty list. Elements that are not
+  objects (mappings) are dropped.
   """
   value = _structured(value)
   if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
