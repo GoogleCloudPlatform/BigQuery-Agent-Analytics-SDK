@@ -37,12 +37,23 @@ setup without crawling nested READMEs.
 Top-level `skills/` is not auto-discovered by every agent host. **Symlink** (do
 not copy) `skills/bqaa-dashboard-setup` from a local checkout into your host's
 skills directory — copying the folder out of the repository breaks the relative
-`../../dashboards/` links:
+`../../dashboards/` links and the repo-relative `.venv/` / `dashboards/` paths:
 
 ```bash
-# Example for Claude Code (or use ~/.agents/skills/ or ~/.gemini/antigravity-cli/skills/)
-ln -s "$PWD/skills/bqaa-dashboard-setup" ~/.claude/skills/bqaa-dashboard-setup
+# Run from the root of your local checkout. Example for Claude Code
+# (or use ~/.agents/skills/ or ~/.gemini/antigravity-cli/skills/).
+mkdir -p ~/.claude/skills && ln -sfn "$PWD/skills/bqaa-dashboard-setup" ~/.claude/skills/bqaa-dashboard-setup
 ```
+
+If an older **copied** (non-symlink) `~/.claude/skills/bqaa-dashboard-setup`
+directory exists, move or delete it first — otherwise `ln` creates a nested
+link inside it instead of replacing it.
+
+**Loaded via symlink, outside a checkout?** Resolve `<REPO_ROOT>` from the
+skill's real path (`readlink -f`) and run every repo-relative command from
+there — see [Step 0 of references/streamlit.md](references/streamlit.md#step-0-collect-target-parameters-read-only).
+If your host resolves relative links textually against the symlink location,
+resolve `../../dashboards/...` links against `<REPO_ROOT>/skills/bqaa-dashboard-setup/` instead.
 
 ---
 
@@ -124,6 +135,7 @@ When preflight or setup hits an error, emit the concrete remediation rather than
 | `Access Denied` on dataset/table read or view creation | Missing dataset-level data role | Ask the user or dataset admin to grant `roles/bigquery.dataViewer` on `<DATASET_ID>` (read-only dashboards) or `roles/bigquery.dataEditor` on `<DATASET_ID>` (creating views). Preview any IAM command and wait for explicit approval before running. |
 | `404 Not found: Dataset ...` (check `schema.error` when `doctor` returns `schema.status == "error"`, which also covers auth/IAM errors) | Target dataset does not exist (`bqaa seed-events` and `views create-all` do not create datasets) | Confirm `<PROJECT_ID>`, `<DATASET_ID>`, and `<LOCATION>`. Hand dataset creation to the user (human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>` and wait for explicit approval. |
 | `doctor` returns `schema.status == "warning"` with all columns missing and `event_coverage` has `"error"` (`Not found: Table`) | Events table does not exist yet | Confirm `--project-id`, `--dataset-id`, and `--table-id`. For ADK testing without live traffic, run `bqaa seed-events --dry-run` and obtain explicit approval before seeding. |
+| `doctor` returns `schema.status == "ok"` (or only `content_parts` missing) but `event_coverage` has a `400` `"error"` (`Cannot query over table ... without a filter over column(s) 'timestamp'`) | Table has `require_partition_filter=True`; `doctor` has no time-window flag and queries event coverage unbounded (`WHERE TRUE`) | Expected and **non-blocking** when `schema.status` is OK. Confirm queryability with the bounded-`timestamp` dry-run in [Step 4b](references/streamlit.md#4b-streamlit-env-auth--0-byte-queryability-check), or (with explicit approval, since it is billed) the bounded `GROUP BY event_type` query in [Step 4a](references/streamlit.md#4a-table-health-doctor) run in the dataset's location. |
 | `doctor` returns `schema.status == "warning"` with `missing: ["content_parts"]` on a seeded ADK or BQCA table | Both `bqaa seed-events` tables and the documented 15-column BQCA schema omit `content_parts`, which neither Streamlit ADK views nor BQCA read | Expected and non-blocking on seeded ADK and BQCA tables. For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms` by 3/4, and `attributes` by 2/4 — passing `--denied-column` for those skips required views, so recommend a base-table dashboard (Looker Studio, Power BI, Web, MCP App, or BQCA) if any of those three columns are absent. |
 | `views create-all` returns `{}` or fewer keys than `--dry-run` with exit code `0` | Lazy per-view BigQuery error (auth, dataset, table, or IAM) caught and logged to `stderr` | Inspect `stderr`, fix the root cause from this map, and re-run after confirmation. |
 | Streamlit / Grafana fails with `Not found: Table ...adk_*` | Typed views not created, or prefix mismatch | Run `bq-agent-sdk views create-all --dry-run` → approve → `create-all`, and verify `BQ_VIEW_PREFIX` (`.env`) matches `--prefix` (default `adk_`). |

@@ -18,6 +18,7 @@ import pathlib
 import re
 import shlex
 
+import typer
 from typer.testing import CliRunner
 import yaml
 
@@ -33,15 +34,28 @@ ROOT_README = ROOT / "README.md"
 LEGACY_DEMO_README = ROOT / "dashboards" / "legacy_demo" / "README.md"
 STREAMLIT_QUERIES = ROOT / "dashboards" / "streamlit" / "queries.py"
 
+_CLI_APPS = {"bq-agent-sdk": sdk_app, "bqaa": bqaa_app}
+
 _FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-_FENCED_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*\n(.*?)```", re.DOTALL)
+_FENCED_BLOCK_RE = re.compile(
+    r"^[ \t]*(`{3,}|~{3,})[a-zA-Z0-9_-]*\n(.*?)^[ \t]*\1", re.DOTALL | re.M
+)
+_FENCE_MARKER_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _VIEW_CALL_RE = re.compile(r"""refs\.view\(\s*(['"])([a-z0-9_]+)\1\s*\)""")
 _ADK_VIEWS_LIST_RE = re.compile(r"adk_views\s*=\s*\[([^\]]+)\]")
 _STRING_LITERAL_RE = re.compile(r'"([a-z0-9_]+)"')
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# Any `--flag` token anywhere in the docs (prose, inline code, or fences).
+# The lookbehind/lookahead skip Markdown rules (`---`), table alignment
+# (`:---`), and the bare `--` end-of-options marker; a trailing sentence
+# period is not part of the flag.
+_ANY_DOC_FLAG_RE = re.compile(
+    r"(?<![\w-])--[A-Za-z][A-Za-z0-9]*(?:[.-][A-Za-z0-9]+)*(?![\w-])"
+)
 
 _EXPECTED_CLI_GROUPS = (
     ("bq-agent-sdk", ("doctor",)),
@@ -49,6 +63,31 @@ _EXPECTED_CLI_GROUPS = (
     ("bq-agent-sdk", ("list-traces",)),
     ("bq-agent-sdk", ("get-trace",)),
     ("bqaa", ("seed-events",)),
+)
+
+# Flags the skill docs cite in prose that must exist on these exact commands.
+_REQUIRED_SUBCOMMAND_FLAGS = {
+    ("bq-agent-sdk", ("doctor",)): {"--location"},
+    ("bq-agent-sdk", ("list-traces",)): {"--location"},
+    ("bq-agent-sdk", ("get-trace",)): {"--location"},
+    ("bq-agent-sdk", ("views", "create-all")): {"--denied-column", "--dry-run"},
+}
+
+# Non-SDK flags the skill docs may cite: `bq-agent-sdk` has no `--version`,
+# `bq mk --dataset`, Grafana `run_local.py --sa-key/--skip-views`, and
+# Streamlit server/browser options.
+_NON_SDK_DOC_FLAGS = frozenset(
+    {
+        "--help",
+        "--version",
+        "--dataset",
+        "--sa-key",
+        "--skip-views",
+        "--server.port",
+        "--server.address",
+        "--server.headless",
+        "--browser.gatherUsageStats",
+    }
 )
 
 
@@ -62,15 +101,20 @@ def _parse_frontmatter(path: pathlib.Path) -> dict:
 
 
 def _github_heading_slugs(path: pathlib.Path) -> set[str]:
-  slugs: set[str] = set()
-  counts: dict[str, int] = {}
-  in_fence = False
+  # Mirrors github-slugger: strip punctuation, whitespace -> "-", and on
+  # collision append the next free "-N" suffix (so "## Foo-1" + 2x "## Foo"
+  # yields foo-1, foo, foo-2).
+  occurrences: dict[str, int] = {}
+  fence = ""
   for line in path.read_text(encoding="utf-8").splitlines():
-    stripped = line.strip()
-    if stripped.startswith("```"):
-      in_fence = not in_fence
+    marker = _FENCE_MARKER_RE.match(line)
+    if marker:
+      if not fence:
+        fence = marker.group(1)
+      elif marker.group(1).startswith(fence):
+        fence = ""
       continue
-    if in_fence:
+    if fence:
       continue
     match = _HEADING_RE.match(line)
     if not match:
@@ -78,11 +122,13 @@ def _github_heading_slugs(path: pathlib.Path) -> set[str]:
     heading = re.sub(r"\s+#+\s*$", "", match.group(2))
     heading = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
     heading = heading.replace("`", "").strip().lower()
-    slug = re.sub(r"[^a-z0-9_\s-]", "", heading).replace(" ", "-")
-    idx = counts.get(slug, 0)
-    counts[slug] = idx + 1
-    slugs.add(slug if idx == 0 else f"{slug}-{idx}")
-  return slugs
+    original = re.sub(r"\s", "-", re.sub(r"[^a-z0-9_\s-]", "", heading))
+    slug = original
+    while slug in occurrences:
+      occurrences[original] += 1
+      slug = f"{original}-{occurrences[original]}"
+    occurrences[slug] = 0
+  return set(occurrences)
 
 
 def _extract_doc_cli_flags(
@@ -91,8 +137,8 @@ def _extract_doc_cli_flags(
   snippets: list[str] = []
   for doc in docs:
     text = doc.read_text(encoding="utf-8")
-    for block in _FENCED_BLOCK_RE.findall(text):
-      snippets.append(block)
+    for block in _FENCED_BLOCK_RE.finditer(text):
+      snippets.append(block.group(2))
     no_fences = _FENCED_BLOCK_RE.sub("", text)
     for inline in _INLINE_CODE_RE.findall(no_fences):
       snippets.append(inline)
@@ -112,6 +158,8 @@ def _extract_doc_cli_flags(
           tokens = shlex.split(seg)
         except ValueError:
           tokens = seg.split()
+        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+          tokens.pop(0)
         if not tokens:
           continue
         cmd = pathlib.Path(tokens[0]).name
@@ -181,10 +229,8 @@ def test_relative_markdown_links_and_anchors_resolve():
 def test_dashboard_selector_covers_all_six_shipped_dashboards():
   text = SKILL_MD.read_text(encoding="utf-8")
   expected_views_col = {
-      "**Streamlit**": lambda c: "ADK" in c
-      and "Yes" in c
-      and "BQCA" in c
-      and "No" in c,
+      "**Streamlit**": lambda c: "**ADK surface: Yes**" in c
+      and "**BQCA surface: No**" in c,
       "**Grafana**": lambda c: "**Yes**" in c,
       "**Looker Studio**": lambda c: "**No**" in c,
       "**Power BI**": lambda c: "**No**" in c,
@@ -224,11 +270,41 @@ def test_streamlit_verification_views_match_queries_py():
     assert documented_views == expected_views
 
 
+def _declared_options(cmd: str, subcmd: tuple[str, ...]) -> set[str]:
+  """Long options Click actually declares (source of truth, not help text).
+
+  Duck-typed because newer Typer releases ship their own Click-compatible
+  classes that are not subclasses of the installed ``click`` package.
+  """
+  command = typer.main.get_command(_CLI_APPS[cmd])
+  for name in subcmd:
+    children = getattr(command, "commands", None)
+    assert isinstance(children, dict), f"{cmd} has no group for {subcmd}"
+    command = children.get(name)
+    assert command is not None, f"Unknown subcommand: {cmd} {' '.join(subcmd)}"
+  return {
+      opt
+      for param in command.params
+      if getattr(param, "param_type_name", "") == "option"
+      and not getattr(param, "hidden", False)
+      for opt in (*param.opts, *param.secondary_opts)
+      if opt.startswith("--")
+  }
+
+
+def _scan_all_doc_flags(docs: list[pathlib.Path]) -> dict[str, set[str]]:
+  """Every `--flag` token in prose, inline code, and fences -> citing docs."""
+  found: dict[str, set[str]] = {}
+  for doc in docs:
+    for match in _ANY_DOC_FLAG_RE.finditer(doc.read_text(encoding="utf-8")):
+      found.setdefault(match.group(0), set()).add(doc.name)
+  return found
+
+
 def test_cited_cli_flags_exist_in_help():
   doc_flags = _extract_doc_cli_flags([SKILL_MD, STREAMLIT_REF])
   runner = CliRunner()
   env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"}
-  cli_map = {"bq-agent-sdk": sdk_app, "bqaa": bqaa_app}
 
   for key in _EXPECTED_CLI_GROUPS:
     assert (
@@ -236,17 +312,43 @@ def test_cited_cli_flags_exist_in_help():
     ), f"Expected documented CLI flags for {key} in skill docs"
 
   for (cmd, subcmd), flags in sorted(doc_flags.items()):
-    cli_app = cli_map[cmd]
-    res = runner.invoke(cli_app, [*subcmd, "--help"], env=env)
+    res = runner.invoke(_CLI_APPS[cmd], [*subcmd, "--help"], env=env)
     assert res.exit_code == 0, f"{cmd} {subcmd} failed: {res.output}"
     plain = _ANSI_RE.sub("", res.output)
+    declared = _declared_options(cmd, subcmd)
     for flag in sorted(flags):
-      pat = re.compile(
-          rf"^\s*[│|]?\s*(?:\*\s*)?(?:-[a-zA-Z],\s*)?"
-          rf"{re.escape(flag)}(?=$|[\s,\[=│|])",
-          re.MULTILINE,
+      assert flag in declared, (
+          f"Documented flag {flag} not declared by {cmd} {' '.join(subcmd)}"
+          f" (declared: {sorted(declared)})"
       )
-      assert pat.search(plain), (
-          f"Documented flag {flag} not declared in {cmd} {' '.join(subcmd)}"
-          " --help"
+      assert flag in plain, (
+          f"Documented flag {flag} missing from {cmd} {' '.join(subcmd)}"
+          " --help output"
       )
+
+
+def test_prose_cli_flags_declared_by_documented_subcommands():
+  docs = [SKILL_MD, STREAMLIT_REF]
+  cited = _scan_all_doc_flags(docs)
+  subcommands = set(_EXPECTED_CLI_GROUPS) | set(_extract_doc_cli_flags(docs))
+  declared_any: set[str] = set()
+  for cmd, subcmd in subcommands:
+    declared_any |= _declared_options(cmd, subcmd)
+
+  undeclared = {
+      flag: sorted(where)
+      for flag, where in cited.items()
+      if flag not in _NON_SDK_DOC_FLAGS and flag not in declared_any
+  }
+  assert not undeclared, (
+      "Flags cited in skill docs are neither declared by a documented"
+      f" bq-agent-sdk/bqaa subcommand nor allowlisted: {undeclared}"
+  )
+
+  for (cmd, subcmd), flags in _REQUIRED_SUBCOMMAND_FLAGS.items():
+    declared = _declared_options(cmd, subcmd)
+    for flag in sorted(flags):
+      assert flag in cited, f"Expected skill docs to cite {flag}"
+      assert (
+          flag in declared
+      ), f"{flag} cited in skill docs but not declared by {cmd} {subcmd}"
