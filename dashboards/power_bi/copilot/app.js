@@ -695,9 +695,10 @@
   // A spreadsheet can split a cell at ";" or a tab, so each piece between
   // those separators (and the cell start) is checked on its own. Pieces never
   // contain a separator, so leading whitespace can't swallow a tab. From v4,
-  // a line break also starts a new piece.
+  // a line break (CR or LF) also starts a new piece; parseCsv() ends a record
+  // at a lone CR too.
   const CELL_SEPARATORS_V3 = /([;\t])/;
-  const CELL_SEPARATORS_V4 = /([;\t\n])/;
+  const CELL_SEPARATORS_V4 = /([;\t\r\n])/;
 
   // Guard rules by export version. Export always writes GUARD_VERSION; import
   // reverses each row with the rules of the version it was written with, so
@@ -740,25 +741,27 @@
   const v1EarlyNeedsGuard = (t) => V1_EARLY_LEAD.test(t.replace(/^'+/, ''));
   const unguardV1a = (c) =>
       (c.startsWith('\'') && v1EarlyNeedsGuard(c) ? c.slice(1) : c);
-  const guardV1b = (t) => {
-    const inner = t.replace(/(?<=[\s\S])([;\t])('*\s*[=+\-@])/g, '$1\'$2');
-    return v1EarlyNeedsGuard(t) ? `'${inner}` : inner;
-  };
-  const unguardV1b = (c) => {
-    const unInner = (t) => t.replace(/([;\t])'('*\s*[=+\-@])/g, '$1$2');
-    const candidates = [unInner(c)];
-    if (c.startsWith('\'')) candidates.unshift(unInner(c.slice(1)));
-    return candidates.find((x) => guardV1b(x) === c) ?? c;
-  };
+  // 3393d9f guarded like 3f5a4cb and also added an apostrophe after any ";"
+  // or tab (past the first character) followed by apostrophes, whitespace,
+  // and a trigger. Not tabs in the whitespace: a tab there is itself a
+  // separator, so the test still finds it, without backtracking over runs of
+  // tabs.
+  const V1_MID_TRIGGER = /[;\t]'*(?:(?!\t)\s)*[=+\-@]/;
 
   // Three exporter revisions wrote "v1" with different rules. A v1 cell is
   // decoded only when all three agree on the original text; otherwise it's
   // ambiguous and kept as written.
+  //   a: 3f5a4cb, which only removes a leading apostrophe.
+  //   b: 3393d9f. When a decodes, the cell is "'" + a, and 3393d9f would have
+  //      written the same cell from a exactly when a has no mid-cell trigger
+  //      (and then it reads the cell back as a).
+  //   c: 18dd37d, the v1 rules in GUARD_RULES.
   function decodeV1(cell) {
     const a = unguardV1a(cell);
-    const b = unguardV1b(cell);
+    if (a === cell) return cell;  // a keeps the cell: agree on it or disagree.
     const c = unguardText(cell, GUARD_RULES.v1);
-    return a === b && b === c ? c : cell;
+    if (c !== a) return cell;
+    return V1_MID_TRIGGER.test(a.slice(1)) ? cell : a;
   }
 
   // Formats one CSV field per RFC 4180: doubles embedded quotes and quotes any

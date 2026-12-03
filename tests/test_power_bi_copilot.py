@@ -64,8 +64,8 @@ def _scheme_relative_urls(text):
   - directly after "=" or "(", with any host (as in `src=//intranet/x.js` or
     `url(//intranet/bg.png)`);
   - after whitespace, a comma, "=", or "(", when the host is dotted and is
-    followed by a path, port, quote, or ")" (as in the second candidate of
-    `srcset="a.png 1x, //cdn.example.com/b.png 2x"`).
+    followed by a path, port, query, fragment, quote, ")", or ">" (as in the
+    second candidate of `srcset="a.png 1x, //cdn.example.com/b.png 2x"`).
 
   A comment such as "//TODO", "const x = //TODO", or "//console.log(x)" isn't
   one, and the pattern never reads across a line break.
@@ -74,7 +74,7 @@ def _scheme_relative_urls(text):
   dotted = r"[\w-]+(?:\.[\w-]+)+"
   found = re.findall(
       rf"""(?:["'`]|[=(])(//{host})"""
-      rf"""|(?:^|[ \t,=(])(//{dotted})(?=[/:"'`)])""",
+      rf"""|(?:^|[ \t,=(])(//{dotted})(?=[/:?#>"'`)])""",
       text,
       re.MULTILINE,
   )
@@ -97,6 +97,9 @@ def _scheme_relative_urls(text):
         'srcset="a.png 1x, //cdn.example.com/b.png 2x"',
         'src=" //cdn.example.com/x.js"',
         "const u = //cdn.example.com/x.js;",
+        'src=" //cdn.example.com?v=1"',
+        'src=" //cdn.example.com#x"',
+        "<img src= //cdn.example.com>",
     ],
 )
 def test_scheme_relative_pattern_catches(snippet):
@@ -145,8 +148,15 @@ def _loading_markup(script):
   """
   end = r"""(?=[\s/>"'`\\]|\$\{)"""
   tags = re.findall(rf"<({_LOADING_TAGS}){end}", script, re.IGNORECASE)
+  # An <input> counts with type=image, also when the quotes are escaped
+  # (type=\"image\") or an escape such as "\n" comes before "type". It
+  # doesn't count right after a name or a closing bracket, where "<" is a
+  # comparison, as in `used<input`.
   inputs = re.findall(
-      r"""<input\b[^>]*\btype\s*=\s*["']?image""", script, re.IGNORECASE
+      r"""(?<![\w$.)\]])<input\b[^>]*?(?:\b|(?<=\\[nrt]))type\s*=\s*"""
+      r"""\\?["']?image""",
+      script,
+      re.IGNORECASE,
   )
   return tags + ["input type=image"] * len(inputs)
 
@@ -162,6 +172,9 @@ def _loading_markup(script):
         "'<img'",
         "'<img\\n src=x>'",
         "`<img${attrs}>`",
+        '"<input type=\\"image\\" src=x>"',
+        "'<input\\ntype=image src=x>'",
+        '`<input\n  type="image" src=x>`',
     ],
 )
 def test_loading_markup_pattern_catches(snippet):
@@ -176,6 +189,8 @@ def test_loading_markup_pattern_catches(snippet):
         "if (a<source.length) {}",
         "'<input type=\"search\">'",
         "if (used<input && input < limit) {}",
+        "if (used<input && ok) {\n  const type = 'image';\n}",
+        "if (items[0]<input && ok) { type = 'image'; }",
     ],
 )
 def test_loading_markup_pattern_ignores(snippet):

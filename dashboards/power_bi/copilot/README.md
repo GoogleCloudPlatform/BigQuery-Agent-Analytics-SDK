@@ -68,7 +68,7 @@ The data stays in the browser tab.
 
 **Export CSV** writes the rows shown in the table view, after slicers,
 cross-filters, and the search box. A spreadsheet can split a cell at `;`,
-a tab, or a line break, so each piece between those (and the cell start) is
+a tab, or a line break (CR or LF), so each piece between those (and the cell start) is
 checked on its own: a piece that starts with `=`, `+`, `-`, or `@`, or their
 full-width forms, after any mix of apostrophes, double quotes, and ECMAScript
 whitespace (which includes no-break and ideographic spaces), a BOM, or U+0085,

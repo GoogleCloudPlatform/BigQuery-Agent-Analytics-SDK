@@ -857,8 +857,11 @@ const searchCount = (query) => {
       parseCsvRows(downloads[downloads.length - 1]).length;
 };
 
-// 1. A v1 export, written by the v1 exporter, decodes with the v1 rules: the
-// guard apostrophes go, and a literal leading apostrophe stays.
+// 1. A v1 export decodes where all three v1 exporters agree: the guard
+// apostrophes on '@ops and '--timeout go, and a literal leading apostrophe
+// stays. x;'=1+1 is kept as written: the earliest exporter didn't guard after
+// ";", so it can't tell a guard apostrophe from a literal one there (before
+// #686 this decoded to x;=1+1).
 const V1_EXPORT = "timestamp,event_date,event_type,agent,model,tool,user_id,session_id,invocation_id,trace_id,span_id,status,error_message,is_truncated,total_ms,ttft_ms,prompt_tokens,cached_tokens,candidates_tokens,thoughts_tokens,total_tokens,copilot_formula_guard\r\n2026-07-16T10:00:01.000Z,2026-07-16,LLM_RESPONSE,x;'=1+1,,,u1,,,,row-1,OK,''@literal,false,,,,,,,,v1\r\n2026-07-16T10:00:00.000Z,2026-07-16,TOOL_ERROR,a,,,'@ops,,,,row-0,ERROR,'--timeout requires a value,false,,,,,,,,v1";
 check(/Loaded 2 rows\./.test(importRows(V1_EXPORT)), 'the v1 fixture imports');
 check(searchCount('\'@ops') === 0 && searchCount('@ops') === 1,
@@ -867,10 +870,13 @@ check(searchCount('\'--timeout') === 0 && searchCount('--timeout requires') === 
     'a v1 guard apostrophe is removed on import (--timeout ...)');
 check(searchCount('\'@literal') === 1, 'a literal leading apostrophe in v1 data stays');
 els.btnExportCsv.fire('click');
-const v1AsV3 = parseCsvRows(downloads[downloads.length - 1]);
-const v1ToolRow = v1AsV3.find((r) => r.event_type === 'TOOL_ERROR');
+const v1Reexported = parseCsvRows(downloads[downloads.length - 1]);
+const v1ToolRow = v1Reexported.find((r) => r.event_type === 'TOOL_ERROR');
+const v1LlmRow = v1Reexported.find((r) => r.event_type === 'LLM_RESPONSE');
+check(v1LlmRow !== undefined && v1LlmRow.agent === 'x;\'\'=1+1',
+    `an ambiguous mid-cell v1 guard is kept as written: ${JSON.stringify(v1LlmRow && v1LlmRow.agent)}`);
 check(v1ToolRow !== undefined && v1ToolRow.user_id === '\'@ops' &&
-    v1AsV3.every((r) => r.copilot_formula_guard === 'v4'),
+    v1Reexported.every((r) => r.copilot_formula_guard === 'v4'),
     'v1 data exports again as the current version');
 
 // An unknown guard version is kept as written.
@@ -925,6 +931,38 @@ check(exportOf(V3_EXPORT) === fromValues, 'a v3 export decodes exactly with the 
 check(exportOf(V2_EXPORT.replace(/,v2(?=\r\n|$)/g, ',v3')) !== fromValues,
     'the fixture values tell the v2 and v3 rules apart');
 
+// A real v3 export (0528a67) of values that v3 leaves alone but v4 would
+// read as guarded: an apostrophe and a trigger after a line break (CRLF or a
+// lone CR), and an apostrophe, a space, and a quote before a trigger.
+const V3_ONLY_VALUES = ['x\r\n\'=1+1', 'x;\' "=1+1', 'x\r\'=1+1'];
+const fromV3OnlyValues = exportOf(JSON.stringify(V3_ONLY_VALUES.map((v, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent: `v3x${i}`,
+  error_message: v}))));
+const V3_ONLY_EXPORT = "timestamp,event_date,event_type,agent,model,tool,user_id,session_id,invocation_id,trace_id,span_id,status,error_message,is_truncated,total_ms,ttft_ms,prompt_tokens,cached_tokens,candidates_tokens,thoughts_tokens,total_tokens,copilot_formula_guard\r\n2026-07-16T10:00:02.000Z,2026-07-16,LLM_RESPONSE,v3x2,,,,,,,row-2,OK,\"x\r'=1+1\",false,,,,,,,,v3\r\n2026-07-16T10:00:01.000Z,2026-07-16,LLM_RESPONSE,v3x1,,,,,,,row-1,OK,\"x;' \"\"=1+1\",false,,,,,,,,v3\r\n2026-07-16T10:00:00.000Z,2026-07-16,LLM_RESPONSE,v3x0,,,,,,,row-0,OK,\"x\r\n'=1+1\",false,,,,,,,,v3";
+check(exportOf(V3_ONLY_EXPORT) === fromV3OnlyValues,
+    'the v3-only values decode exactly with the v3 rules');
+check(exportOf(V3_ONLY_EXPORT.replace(/,v3(?=\r\n|$)/g, ',v4')) !== fromV3OnlyValues,
+    'the v3-only values tell the v3 and v4 rules apart');
+
+// v4 treats a lone CR as a separator, as a CSV reader that ends a record
+// there would: a formula after it is guarded after the CR, and text without
+// a trigger is unchanged.
+importRows(JSON.stringify(['x\r=1+1;y', 'a;\r=1+1;y', '\r=1+1;y', 'a;\rb'].map((v, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent: `cr${i}`,
+  error_message: v}))));
+els.btnExportCsv.fire('click');
+const crCsv = downloads[downloads.length - 1];
+const crRows = parseCsvRows(crCsv);
+const crWant = ['x\r\'=1+1;y', 'a;\r\'=1+1;y', '\'\r\'=1+1;y', 'a;\rb'];
+for (const [i, want] of crWant.entries()) {
+  const row = crRows.find((r) => r.agent === `cr${i}`);
+  check(row && row.error_message === want, `lone CR shape ${i} exports as ${
+      JSON.stringify(want)}, got ${JSON.stringify(row && row.error_message)}`);
+}
+check(/Loaded 4 rows\./.test(importRows(crCsv)), 'lone CR shapes re-import');
+els.btnExportCsv.fire('click');
+check(downloads[downloads.length - 1] === crCsv, 'lone CR shapes round-trip');
+
 // The current version guards a formula after a line break inside a cell and
 // after a space and a quote.
 const fromValuesRows = parseCsvRows(fromValues);
@@ -946,6 +984,34 @@ const ambiguousCsv = v1Header + '\r\n' + [
 check(exportOf(ambiguousCsv) === exportOf(JSON.stringify([{
   timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'amb',
   error_message: ambiguous}])), 'an ambiguous v1 cell is kept as written');
+
+// One cell per exporter that disagrees, so dropping any of the three from
+// decodeV1() fails. The SQL literal above: only the earliest (3f5a4cb)
+// reads it differently. '\t=cmd: only the last (18dd37d) does, since it
+// guarded the trigger after the tab. '=1;\u00a0=2: only the middle one
+// (3393d9f) does, since it counted a no-break space before a mid-cell
+// trigger.
+for (const cell of ['\'\t=cmd', '\'=1;\u00a0=2']) {
+  const csvText = v1Header + '\r\n' + [
+    '2026-07-16T10:00:00.000Z', '2026-07-16', 'LLM_RESPONSE', 'amb', '', '', '',
+    '', '', '', 'row-0', 'OK', `"${cell}"`, 'false', '', '', '', '', '', '',
+    '', 'v1'].join(',');
+  check(exportOf(csvText) === exportOf(JSON.stringify([{
+    timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'amb',
+    error_message: cell}])), `the ambiguous v1 cell ${JSON.stringify(cell)} is kept as written`);
+}
+
+// A long run of tabs in a v1 cell decodes quickly.
+{
+  const tabs = '\'=x' + '\t'.repeat(80000);
+  const started = Date.now();
+  importRows(v1Header + '\r\n' + [
+    '2026-07-16T10:00:00.000Z', '2026-07-16', 'LLM_RESPONSE', 'tabs', '', '', '',
+    '', '', '', 'row-0', 'OK', `"${tabs}"`, 'false', '', '', '', '', '', '',
+    '', 'v1'].join(','));
+  const took = Date.now() - started;
+  check(took < 2000, `an 80,000-tab v1 cell imports in ${took} ms`);
+}
 
 // BigQuery scripts reject a DECLARE after any other statement, so every
 // DECLARE in the copied SQL must come before the first IF, SET, or EXECUTE.
