@@ -285,11 +285,19 @@ def test_nullable_event_type_before_prompt_keeps_real_prompt_marker() -> None:
   }
 
 
-def test_all_nullable_event_types_are_skipped_without_affecting_sessions() -> (
-    None
-):
+@pytest.mark.parametrize(
+    "missing_session",
+    [
+        "11223344-5555-4666-8777-888899990000",
+        "9abcdef0-5555-4666-8777-888899990000",
+        "7e352c34-0000-4000-8000-000000000000",
+    ],
+    ids=["sorts_first", "sorts_between", "shares_stuck_prefix"],
+)
+def test_all_nullable_event_types_are_skipped_without_affecting_sessions(
+    missing_session,
+) -> None:
   pd = pytest.importorskip("pandas")
-  missing_session = "11223344-5555-4666-8777-888899990000"
   missing_events = [
       _event(missing_session, pd.NA, None, offset=-2),
       _event(
