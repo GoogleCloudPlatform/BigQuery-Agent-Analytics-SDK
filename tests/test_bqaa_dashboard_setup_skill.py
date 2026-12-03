@@ -93,10 +93,14 @@ def test_streamlit_verification_views_match_queries_py():
   assert expected_views, "Expected refs.view(...) calls in queries.py"
 
   ref_src = STREAMLIT_REF.read_text(encoding="utf-8")
-  match = _ADK_VIEWS_LIST_RE.search(ref_src)
-  assert match, "Expected adk_views list in Step 4 of references/streamlit.md"
-  documented_views = set(_STRING_LITERAL_RE.findall(match.group(1)))
-  assert documented_views == expected_views
+  matches = _ADK_VIEWS_LIST_RE.findall(ref_src)
+  assert len(matches) == 2, (
+      "Expected adk_views list in both Step 2a and Step 4 of"
+      " references/streamlit.md"
+  )
+  for raw_list in matches:
+    documented_views = set(_STRING_LITERAL_RE.findall(raw_list))
+    assert documented_views == expected_views
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")

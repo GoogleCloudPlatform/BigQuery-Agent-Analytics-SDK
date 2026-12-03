@@ -62,17 +62,26 @@ Check Python ≥ 3.10 and whether `.venv` already exists:
 python3 --version
 test -x .venv/bin/python && echo "VENV_PRESENT" || echo "NO_VENV"
 ```
-If `.venv` is missing or dependencies are not installed, ask for **explicit user
-approval** before creating `.venv` and installing from the repo checkout (avoids
-PEP 668 `externally-managed-environment` errors on Debian 12+ / Ubuntu 24.04):
+- **If `VENV_PRESENT`:** Run the dependency import check first (including
+  `db_dtypes`, required by BigQuery `.to_dataframe()`):
+  ```bash
+  .venv/bin/python -c "import streamlit, plotly, pandas, dotenv, db_dtypes; print('STREAMLIT_DEPS_OK')"
+  ```
+  If imports fail, ask for **explicit user approval** before running
+  `.venv/bin/pip install -e '.[streamlit]'`.
+- **If `NO_VENV`:** Ask for **explicit user approval** before creating `.venv`
+  and installing from the repo checkout (avoids Debian 12+ / Ubuntu 24.04
+  PEP 668 `externally-managed-environment` errors):
+  ```bash
+  python3 -m venv .venv
+  .venv/bin/pip install -e '.[streamlit]'
+  ```
+  *(If `python3 -m venv` fails with `ensurepip is not available` on Debian/Ubuntu,
+  hand `sudo apt-get install -y python3-venv` to the user.)*
+  Then run the import check above.
+
+Finally, enforce the `--dry-run` **hard gate**:
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -e '.[streamlit]'
-```
-Then verify imports (including `db_dtypes`, required by BigQuery
-`.to_dataframe()`) and enforce the `--dry-run` **hard gate**:
-```bash
-.venv/bin/python -c "import streamlit, plotly, pandas, dotenv, db_dtypes; print('STREAMLIT_DEPS_OK')"
 .venv/bin/bq-agent-sdk views create-all --help | grep -q -- --dry-run && echo "DRY_RUN_OK"
 ```
 **If `DRY_RUN_OK` does not print, STOP** — the installed SDK predates
@@ -143,6 +152,7 @@ Next run `bq-agent-sdk doctor`:
     --dry-run
 
   # 2. After explicit user approval:
+  # Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
   .venv/bin/bqaa seed-events \
     --project-id "<PROJECT_ID>" \
     --dataset-id "<DATASET_ID>" \
@@ -171,9 +181,9 @@ free):
 from google.cloud import bigquery
 from google.api_core.exceptions import NotFound
 c = bigquery.Client(project="<PROJECT_ID>")
-views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
+adk_views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
 missing = []
-for v in views:
+for v in adk_views:
   ref = f"<PROJECT_ID>.<DATASET_ID>.<VIEW_PREFIX>{v}"
   try:
     c.get_table(ref)
@@ -195,6 +205,7 @@ print("EXISTING_VIEWS_OK" if not missing else f"MISSING_VIEWS {missing}")
     --dataset-id "<DATASET_ID>" \
     --table-id "<TABLE_ID>" \
     --prefix "<VIEW_PREFIX>" \
+    [--denied-column "<COL>"] \
     --dry-run \
     --format table
   ```
@@ -213,6 +224,7 @@ Pause and show the dry-run plan to the user for explicit approval before running
   --dataset-id "<DATASET_ID>" \
   --table-id "<TABLE_ID>" \
   --prefix "<VIEW_PREFIX>" \
+  [--denied-column "<COL>"] \
   --format json 2>/tmp/bqaa-views-create.stderr
 ```
 - **Important:** `views create-all` catches per-view errors, logs tracebacks to
@@ -226,8 +238,13 @@ Pause and show the dry-run plan to the user for explicit approval before running
 ## Step 3: Configure `.env` & Launch Streamlit
 
 ### 3a. Write `dashboards/streamlit/.env`
-Write `dashboards/streamlit/.env` directly using this exact layout (gitignored —
-never commit `.env`, and never echo SA key contents into chat):
+If `dashboards/streamlit/.env` already exists, do **not** overwrite it silently
+and do **not** print its existing values into chat — list only the key names
+that would be added or changed (redacting values) and obtain **explicit user
+approval** before updating it.
+
+When creating or updating `dashboards/streamlit/.env`, use this exact layout
+(gitignored — never commit `.env`, and never echo SA key contents into chat):
 ```dotenv
 # Leave commented out when using ADC; uncomment and set an external path for a SA/WIF key
 # GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa-key.json
@@ -235,10 +252,10 @@ never commit `.env`, and never echo SA key contents into chat):
 BQ_PROJECT_ID=<PROJECT_ID>
 BQ_DATASET_ID=<DATASET_ID>
 BQ_TABLE_ID=<TABLE_ID>
-BQ_VIEW_PREFIX=<VIEW_PREFIX>
+BQ_VIEW_PREFIX=<VIEW_PREFIX>  # ADK surface only; omit or leave adk_ for BQCA
 STREAMLIT_LAZY_TABS=true
 ```
-- For the **BQCA** surface, also add `BQAA_PROFILE=bqca` (and `BQCA_TABLE_ID=<TABLE_ID>` if different from `BQ_TABLE_ID`).
+- For the **BQCA** surface, also add `BQAA_PROFILE=bqca` (and optional `BQCA_TABLE_ID=<BQCA_TABLE_ID>` if keeping a separate table from `BQ_TABLE_ID`).
 - **ADC trap:** If copying from `.env.sample` instead of writing directly,
   remember `.env.sample` ships with an active
   `GOOGLE_APPLICATION_CREDENTIALS=dashboards/streamlit/sa-key.json` line —
@@ -246,8 +263,8 @@ STREAMLIT_LAZY_TABS=true
 
 ### 3b. Launch on Loopback (`127.0.0.1:8501`) in the Background
 First verify port `8501` is free (if `curl -fsS http://127.0.0.1:8501/_stcore/health`
-already succeeds, pick another port or stop the existing process first so Step 4
-does not probe the wrong server):
+already succeeds, ask before stopping the existing process or pick another port
+so Step 4 does not probe the wrong server):
 ```bash
 curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null 2>&1 \
   && echo "PORT_8501_IN_USE — stop existing server or pick another port" \
@@ -256,9 +273,9 @@ curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null 2>&1 \
 Then launch Streamlit from `dashboards/streamlit/` (so `.streamlit/config.toml`
 applies loopback `127.0.0.1`, headless mode, and disabled telemetry) pinning
 `--server.port 8501`:
-- **Preferred (agent hosts):** Use your host's built-in background/daemon task
-  runner (regular non-background shell commands often reap `nohup ... &` child
-  process groups on exit):
+- **Preferred (agent hosts with a daemon runner):** Use your host's built-in
+  background/daemon task runner (regular non-background shell commands often
+  reap `nohup ... &` child process groups on exit):
   ```bash
   cd dashboards/streamlit && ../../.venv/bin/streamlit run app.py --server.port 8501
   ```
@@ -266,6 +283,9 @@ applies loopback `127.0.0.1`, headless mode, and disabled telemetry) pinning
   ```bash
   (cd dashboards/streamlit && nohup ../../.venv/bin/streamlit run app.py --server.port 8501 >/tmp/bqaa-streamlit.log 2>&1 & echo $! > /tmp/bqaa-streamlit.pid)
   ```
+- **If your host has neither a daemon runner nor a persistent shell:** Hand the
+  launch command (`cd dashboards/streamlit && ../../.venv/bin/streamlit run app.py --server.port 8501`)
+  to the user to run in their terminal before continuing to Step 4.
 *(If launching from the repo root instead, pass `--server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false`.)*
 
 ---
@@ -308,7 +328,7 @@ does not execute `app.py` or load `.env`). Complete all three checks:
      targets = [f"{proj}.{ds}.{tbl}"]
    else:
      tbl = os.environ.get("BQ_TABLE_ID") or "agent_events"
-     prefix = os.environ.get("BQ_VIEW_PREFIX") or "adk_"
+     prefix = os.environ.get("BQ_VIEW_PREFIX", "adk_")
      adk_views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
      targets = [f"{proj}.{ds}.{tbl}"] + [f"{proj}.{ds}.{prefix}{v}" for v in adk_views]
 
@@ -334,4 +354,6 @@ does not execute `app.py` or load `.env`). Complete all three checks:
    `URL: http://127.0.0.1:8501` with no `Error`, `Traceback`, or `already in use`
    lines (Streamlit prints `URL:` rather than `Local URL:` when `server.address`
    is pinned to `127.0.0.1`). Share the local URL (`http://127.0.0.1:8501`, or
-   `http://127.0.0.1:8501/?profile=bqca` for BQCA) and how to stop the process.
+   `http://127.0.0.1:8501/?profile=bqca` for BQCA) along with the exact stop
+   command (stop the host background task, run `kill "$(cat /tmp/bqaa-streamlit.pid)"`
+   for `nohup`, or press `Ctrl-C` if user-launched).
