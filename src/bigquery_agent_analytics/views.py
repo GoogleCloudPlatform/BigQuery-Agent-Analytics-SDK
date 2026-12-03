@@ -958,7 +958,10 @@ class ViewManager:
       except Exception as e:
         if denied:
           logger.debug(
-              "Could not look up view name for skipped view %s: %s", key, e
+              "Could not look up view name for skipped view %s: %s",
+              key,
+              e,
+              exc_info=True,
           )
         else:
           logger.error(
