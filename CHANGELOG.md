@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Published native `content_parts` text nested too deeply to decode now
+  reads as no parts instead of raising `RecursionError` and stopping the
+  publish; the shared EvalBench importer keeps such text as text (#668 /
+  #698).
+
 ## [0.8.0] - 2026-12-01
 
 ### Release highlights
@@ -167,9 +174,9 @@ change (#663).
 - Published native text columns use the missing-text rule: `None`, `pd.NA`,
   NaN, blank text, `"none"`, `"null"`, `"nan"` and `"<NA>"` publish as NULL;
   structured values publish as compact JSON text. `content_parts` accepts JSON
-  text and sized sequences, keeping only object parts; nullable `is_truncated`
-  is false; and `classify_sessions()` skips missing session IDs
-  (#631 / #655).
+  text and sized iterables (such as lists, NumPy arrays and pandas Series),
+  keeping only object parts; nullable `is_truncated` is false; and
+  `classify_sessions()` skips missing session IDs (#631 / #655).
 - `TraceEvent.from_bigquery_row()` and `Span.from_bigquery_row()` read
   missing `content` (NaN or a nullable NA, as well as `None`) as `{}`, and
   an `attributes` value that is neither a string nor a dict as `{}`, while
