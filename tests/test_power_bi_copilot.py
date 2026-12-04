@@ -61,8 +61,9 @@ def _scheme_relative_urls(text):
   These load over the network too. A reference counts:
 
   - after a quote or backtick, with any host;
-  - directly after "=" or "(", with any host (as in `src=//intranet/x.js` or
-    `url(//intranet/bg.png)`);
+  - after "=" or "(", with any host, directly (as in `src=//intranet/x.js`
+    or `url(//intranet/bg.png)`) or after spaces when a path, port, query,
+    fragment, quote, ")", or ">" follows (as in `url( //intranet/bg.png)`);
   - after whitespace, a comma, "=", or "(", when the host is dotted and is
     followed by a path, port, query, fragment, quote, ")", or ">" (as in the
     second candidate of `srcset="a.png 1x, //cdn.example.com/b.png 2x"`).
@@ -74,11 +75,12 @@ def _scheme_relative_urls(text):
   dotted = r"[\w-]+(?:\.[\w-]+)+"
   found = re.findall(
       rf"""(?:["'`]|[=(])(//{host})"""
+      rf"""|[=(][ \t]+(//{host})(?=[/:?#>"'`)])"""
       rf"""|(?:^|[ \t,=(])(//{dotted})(?=[/:?#>"'`)])""",
       text,
       re.MULTILINE,
   )
-  return [first or second for first, second in found]
+  return [next(g for g in groups if g) for groups in found]
 
 
 @pytest.mark.parametrize(
@@ -100,6 +102,8 @@ def _scheme_relative_urls(text):
         'src=" //cdn.example.com?v=1"',
         'src=" //cdn.example.com#x"',
         "<img src= //cdn.example.com>",
+        "url( //intranet/bg.png)",
+        "<img src= //localhost/p.gif>",
     ],
 )
 def test_scheme_relative_pattern_catches(snippet):
@@ -148,17 +152,38 @@ def _loading_markup(script):
   """
   end = r"""(?=[\s/>"'`\\]|\$\{)"""
   tags = re.findall(rf"<({_LOADING_TAGS}){end}", script, re.IGNORECASE)
-  # An <input> counts with type=image, also when the quotes are escaped
-  # (type=\"image\") or an escape such as "\n" comes before "type". It
-  # doesn't count right after a name or a closing bracket, where "<" is a
-  # comparison, as in `used<input`.
-  inputs = re.findall(
-      r"""(?<![\w$.)\]])<input\b[^>]*?(?:\b|(?<=\\[nrt]))type\s*=\s*"""
-      r"""\\?["']?image""",
-      script,
-      re.IGNORECASE,
-  )
+  inputs = [
+      m
+      for m in re.finditer(r"<input\b", script, re.IGNORECASE)
+      if _input_type(script, m.end()) == "image"
+  ]
   return tags + ["input type=image"] * len(inputs)
+
+
+# One attribute of a tag in script text: separated by whitespace or an
+# escape such as "\n", with an optional value that is quoted (the quotes may
+# be escaped, as in a JavaScript string) or bare. A template placeholder
+# stands in for attributes.
+_TAG_ATTR = re.compile(
+    r"""(?:\s|\\[nrt])+(?:\$\{[^}]*\}|([A-Za-z_:][-\w:.]*)"""
+    r"""(?:\s*=\s*(\\?"(?:[^"\\]|\\(?!"))*\\?"|\\?'(?:[^'\\]|\\(?!'))*\\?'"""
+    r"""|[^\s"'`>\\]+))?)"""
+)
+
+
+def _input_type(script, pos):
+  """Returns the type attribute of the <input> tag whose name ends at `pos`.
+
+  Attributes are read one by one, so the result is the tag's own "type" (not
+  "data-type"), and text that isn't attributes, such as `used<input && ok`,
+  ends the tag. Returns None when the tag has no type.
+  """
+  while (m := _TAG_ATTR.match(script, pos)) is not None:
+    name, value = m.group(1), m.group(2)
+    if name and name.lower() == "type":
+      return re.sub(r"""^\\?["']|\\?["']$""", "", value or "").lower()
+    pos = m.end()
+  return None
 
 
 @pytest.mark.parametrize(
@@ -175,6 +200,10 @@ def _loading_markup(script):
         '"<input type=\\"image\\" src=x>"',
         "'<input\\ntype=image src=x>'",
         '`<input\n  type="image" src=x>`',
+        "'Search<input type=image src=/pixel>'",
+        '\'<label>Search<input type="image" src="search.png"></label>\'',
+        "`<input ${attrs} type=image>`",
+        "'<input name=q TYPE=Image>'",
     ],
 )
 def test_loading_markup_pattern_catches(snippet):
@@ -191,10 +220,19 @@ def test_loading_markup_pattern_catches(snippet):
         "if (used<input && input < limit) {}",
         "if (used<input && ok) {\n  const type = 'image';\n}",
         "if (items[0]<input && ok) { type = 'image'; }",
+        '\'<input type="file" data-type="image">\'',
+        "'<input data-type=image>'",
     ],
 )
 def test_loading_markup_pattern_ignores(snippet):
   assert not _loading_markup(snippet), snippet
+
+
+def test_script_has_no_regexp_lookbehind():
+  # A RegExp lookbehind doesn't parse on Safari before 16.4, and a literal
+  # one fails the whole script there.
+  script = _read("app.js")
+  assert "(?<=" not in script and "(?<!" not in script
 
 
 def test_script_uses_no_network_apis():

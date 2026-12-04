@@ -138,6 +138,30 @@ global.document = {
   },
 };
 global.window = {matchMedia: () => ({matches: false}), innerWidth: 1280, innerHeight: 800};
+
+// Like a browser textarea, the import box reports CR and CRLF as LF.
+{
+  let raw = '';
+  Object.defineProperty(els.importText, 'value', {
+    get: () => raw.replace(/\r\n?/g, '\n'),
+    set: (v) => {
+      raw = String(v);
+    },
+  });
+}
+// Reads a "file" synchronously; the app's change handler gets its text.
+global.FileReader = class {
+  readAsText(file) {
+    this.result = file.text;
+    this.onload();
+  }
+};
+// Imports text as a chosen file, the way exports are loaded back.
+const importFile = (text) => {
+  els.importFile.fire('change', {target: {files: [{text}]}});
+  els.btnApplyImport.fire('click');
+  return els.importStatus.textContent;
+};
 global.Blob = class {
   constructor(parts) {
     downloads.push(parts.join(''));
@@ -783,8 +807,7 @@ check(guardedForms.every((g) => shapeCsv2.includes(g)),
 check(shapeCsv2.includes('\'\rplain') && shapeCsv2.includes('\'\tplain'),
     'a CR or tab at the cell start is guarded');
 check(shapeCsv2.includes('line1;\r\nline2'), 'CRLF text after ";" is not guarded');
-els.importText.value = shapeCsv2;
-els.btnApplyImport.fire('click');
+importFile(shapeCsv2);
 check(new RegExp(`Loaded ${shapes2.length} rows\\.`).test(els.importStatus.textContent),
     `all whitespace shapes re-import: ${els.importStatus.textContent}`);
 els.btnExportCsv.fire('click');
@@ -842,11 +865,7 @@ const parseCsvRows = (text) => {
   const [header, ...body] = rows;
   return body.map((r) => Object.fromEntries(header.map((h, i) => [h, r[i]])));
 };
-const importRows = (csvText) => {
-  els.importText.value = csvText;
-  els.btnApplyImport.fire('click');
-  return els.importStatus.textContent;
-};
+const importRows = (csvText) => importFile(csvText);
 // Rows the explorer search finds (Export writes nothing when none match).
 const searchCount = (query) => {
   const before = downloads.length;
@@ -914,11 +933,25 @@ check(downloads[downloads.length - 1] === shapeCsv3, 'v3 shapes round-trip');
 // again has to match importing the original values as JSON and exporting.
 const FIXTURE_VALUES = ['a;\rb', '\'"=1+1', '\'\nplain', '\u00a0=1', 'x\n=1+1;y',
   'x; "=1+1;', '\'@literal', '@ops'];
+// Imports `text` as a file and returns the export of what loaded. It first
+// loads a different one-row seed, and requires that every row of `text`
+// loads and that the export is a new download, so a rejected import (which
+// keeps the earlier rows) or a skipped export can't pass as a match.
+const SEED = JSON.stringify([{timestamp: '2026-07-01T00:00:00Z',
+  event_type: 'LLM_RESPONSE', agent: 'seed'}]);
 const exportOf = (text) => {
-  importRows(text);
+  importFile(SEED);
+  const want = text.trim().startsWith('[') ? JSON.parse(text).length :
+      parseCsvRows(text).length;
+  const status = importFile(text);
+  check(status === `Loaded ${want} rows.`,
+      `a fixture loads all ${want} rows: ${status}`);
+  const before = downloads.length;
   els.tableSearch.value = '';
   els.btnExportCsv.fire('click');
-  return downloads[downloads.length - 1];
+  check(downloads.length === before + 1, 'a fixture export writes a new file');
+  return downloads.length === before + 1 ? downloads[downloads.length - 1] :
+      `<no export: ${status}>`;
 };
 const fromValues = exportOf(JSON.stringify(FIXTURE_VALUES.map((v, i) => ({
   timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE',
@@ -1015,18 +1048,52 @@ for (const cell of ['\'\t=cmd', '\'=1;\u00a0=2']) {
 
 // BigQuery scripts reject a DECLARE after any other statement, so every
 // DECLARE in the copied SQL must come before the first IF, SET, or EXECUTE.
+// The script is split into statements at ";" (after dropping "--" comments),
+// and each statement's first word is compared in any case and indentation.
+const statementWords = (sqlText) => sqlText.replace(/--[^\n]*/g, '').split(';')
+    .map((st) => st.trim().split(/\s+/)[0].toUpperCase()).filter(Boolean);
+const declaresFirst = (sqlText) => {
+  const words = statementWords(sqlText);
+  const declares = words.filter((w) => w === 'DECLARE').length;
+  return declares === 2 && words.slice(0, declares).every((w) => w === 'DECLARE');
+};
 els.promptInput.value = 'Show p95 LLM latency and time to first token by model';
 els.promptForm.fire('submit');
 els.btnShowSql.fire('click');
+check(declaresFirst(els.sqlModalCode.textContent),
+    `every DECLARE precedes other statements: ${
+        statementWords(els.sqlModalCode.textContent).slice(0, 6).join(', ')}`);
+// The check itself catches the old order, also when indented or lower-case.
 {
-  // Top-level statements start in column 0; subqueries are indented.
-  const statements = els.sqlModalCode.textContent.split('\n')
-      .filter((l) => /^(DECLARE|IF|SET|EXECUTE|CREATE|SELECT|WITH)\b/.test(l))
-      .map((l) => l.split(/\s/)[0]);
-  const firstOther = statements.findIndex((w) => w !== 'DECLARE');
-  const lastDeclare = statements.lastIndexOf('DECLARE');
-  check(lastDeclare >= 0 && lastDeclare < firstOther,
-      `every DECLARE precedes other statements: ${statements.slice(0, 6).join(', ')}`);
+  const oldOrder = [
+    'DECLARE window_end DATE DEFAULT (SELECT 1);',
+    'IF window_end IS NULL THEN', '  SET window_end = (SELECT 2);', 'END IF;',
+    '  declare present ARRAY<STRING> DEFAULT (SELECT 3);', 'SELECT 4;',
+  ].join('\n');
+  check(!declaresFirst(oldOrder), 'an indented, lower-case late DECLARE is caught');
+}
+
+// ===== Follow-ups from issue #701 =====
+
+// 1. A file keeps its CRs: the box shows LF, as a browser textarea does, but
+// the import reads the file's own text. Editing the box uses the edit, and
+// pasted text is read as shown.
+{
+  const crRow = (agent, msg) => ({timestamp: '2026-07-16T10:00:00Z',
+    event_type: 'LLM_RESPONSE', agent, error_message: msg});
+  // A CSV from elsewhere (no guard column) with a CR inside a quoted cell.
+  importFile('timestamp,event_type,agent,error_message\r\n' +
+      '2026-07-16T10:00:00Z,LLM_RESPONSE,file,"a;\rb"\r\n');
+  els.btnExportCsv.fire('click');
+  const fileRow = parseCsvRows(downloads[downloads.length - 1])[0];
+  check(fileRow && fileRow.error_message === 'a;\rb',
+      `a file import keeps a lone CR: ${JSON.stringify(fileRow && fileRow.error_message)}`);
+  els.importFile.fire('change', {target: {files: [{text: JSON.stringify([crRow('x', 'y')])}]}});
+  els.importText.value = JSON.stringify([crRow('edited', 'z')]);
+  els.btnApplyImport.fire('click');
+  els.btnExportCsv.fire('click');
+  const editedRow = parseCsvRows(downloads[downloads.length - 1])[0];
+  check(editedRow && editedRow.agent === 'edited', 'an edited box is imported as edited');
 }
 
 if (failures.length) {
