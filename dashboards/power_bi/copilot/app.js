@@ -2449,19 +2449,30 @@
 
   $('btnImport').addEventListener('click', () => $('importModal').classList.remove('hidden'));
   $('btnCloseImport').addEventListener('click', () => $('importModal').classList.add('hidden'));
+  // A textarea reports its value with every CR and CRLF turned into LF, which
+  // would change cells that hold a CR. The file's own text is kept and used
+  // as long as the box still shows it unedited.
+  let importedFileText = null;
+  const asTextarea = (text) => text.replace(/\r\n?/g, '\n');
+  function importSource() {
+    const shown = $('importText').value;
+    return importedFileText !== null && shown === asTextarea(importedFileText) ?
+        importedFileText : shown;
+  }
   $('importFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      $('importText').value = reader.result;
+      importedFileText = String(reader.result);
+      $('importText').value = importedFileText;
     };
     reader.readAsText(file);
   });
   $('btnApplyImport').addEventListener('click', () => {
     const status = $('importStatus');
     try {
-      const {rows, skipped} = parseImport($('importText').value);
+      const {rows, skipped} = parseImport(importSource());
       state.rows = rows;
       state.crossFilters = {};
       refreshSlicerOptions();
