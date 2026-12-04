@@ -646,6 +646,7 @@ class TestDeniedColumns:
     assert debug_records[0].args[0] == failed_key
     assert debug_records[0].exc_info is not None
     assert isinstance(debug_records[0].exc_info[1], ValueError)
+    assert debug_records[0].exc_info[2] is not None
     for entry in plan:
       if entry["key"] != failed_key and entry["denied_columns"]:
         assert entry["name"] == get_view_name(entry["key"])
