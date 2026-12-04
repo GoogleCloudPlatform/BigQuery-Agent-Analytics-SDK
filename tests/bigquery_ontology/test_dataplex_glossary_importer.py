@@ -43,6 +43,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
+import itertools
 import pathlib
 import random
 import sys
@@ -1754,6 +1755,37 @@ class _SharedPagesPager:
       yield from page
 
 
+class _OnePassPagesWrapperPager:
+  """An item-iterable list result whose ``pages`` returns a new iterator on
+  each ``iter()`` call but draws every one from a single stored stream, so
+  it can be walked only once (#617)."""
+
+  class _Pages:
+
+    def __init__(self, pages):
+      self._stream = iter(pages)
+
+    def __iter__(self):
+      yield from self._stream
+
+  def __init__(self, pages):
+    self.pages = self._Pages(pages)
+
+  def __iter__(self):
+    return itertools.chain.from_iterable(self.pages)
+
+
+class _ReusablePagesPager:
+  """An item-iterable list result whose ``pages`` is a plain list of pages,
+  so both can be read again."""
+
+  def __init__(self, pages):
+    self.pages = list(pages)
+
+  def __iter__(self):
+    return itertools.chain.from_iterable(self.pages)
+
+
 class _SingleUsePager:
   """An item-iterable list result that can be started only once, as
   ``google.api_core`` page iterators are: reading ``pages`` and iterating
@@ -1780,8 +1812,18 @@ class _SingleUsePager:
 
 @pytest.mark.parametrize(
     "pager_class",
-    [_SharedPagesPager, _SingleUsePager],
-    ids=["shared_pages_iterator", "single_use_iterator"],
+    [
+        _SharedPagesPager,
+        _OnePassPagesWrapperPager,
+        _ReusablePagesPager,
+        _SingleUsePager,
+    ],
+    ids=[
+        "shared_pages_iterator",
+        "one_pass_pages_wrapper",
+        "reusable_pages",
+        "single_use_iterator",
+    ],
 )
 @pytest.mark.parametrize(
     "pages, expected",
@@ -1809,7 +1851,7 @@ class _SingleUsePager:
         "no_pages",
     ],
 )
-def test_single_use_item_pages_are_read_once_without_losing_items(
+def test_item_pages_are_read_once_without_losing_items(
     pager_class, pages, expected
 ):
   client = FakeGlossaryClient(terms=[_term("churn")])
@@ -1887,6 +1929,138 @@ def test_api_core_page_iterators_are_read_once():
   ]
 
 
+@pytest.mark.parametrize(
+    "list_method, items_field, item_factory, operation, entity_prefix",
+    [
+        (
+            "list_glossary_categories",
+            "categories",
+            _category,
+            "ListGlossaryCategories",
+            "category",
+        ),
+        (
+            "list_glossary_terms",
+            "terms",
+            _term,
+            "ListGlossaryTerms",
+            "term",
+        ),
+    ],
+    ids=["categories", "terms"],
+)
+@pytest.mark.parametrize(
+    "unreachable_page", [0, 1, None], ids=["first", "second", "empty"]
+)
+def test_api_core_page_raw_page_unreachable_locations(
+    list_method,
+    items_field,
+    item_factory,
+    operation,
+    entity_prefix,
+    unreachable_page,
+):
+  page_iterator = pytest.importorskip("google.api_core.page_iterator")
+  responses = iter(
+      [
+          types.SimpleNamespace(
+              **{
+                  items_field: [item_factory("first")],
+                  "next_page_token": "more",
+                  "unreachable_locations": (
+                      ["us-east1"] if unreachable_page == 0 else []
+                  ),
+              }
+          ),
+          types.SimpleNamespace(
+              **{
+                  items_field: [item_factory("second")],
+                  "next_page_token": "",
+                  "unreachable_locations": (
+                      ["us-east1"] if unreachable_page == 1 else []
+                  ),
+              }
+          ),
+      ]
+  )
+  pager = page_iterator.GRPCIterator(
+      client=None,
+      method=lambda request, **kwargs: next(responses),
+      request=types.SimpleNamespace(page_token=""),
+      items_field=items_field,
+  )
+  client = FakeGlossaryClient()
+  setattr(client, list_method, lambda request=None, **kw: pager)
+
+  if unreachable_page is None:
+    ontology = load_ontology_from_string(
+        import_dataplex_glossary(_GLOSSARY, glossary_client=client)[0]
+    )
+    assert f"{entity_prefix}_first" in {
+        entity.name for entity in ontology.entities
+    }
+    assert f"{entity_prefix}_second" in {
+        entity.name for entity in ontology.entities
+    }
+  else:
+    with pytest.raises(DataplexImportError) as info:
+      import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+    assert str(info.value) == (
+        f"Dataplex {operation} could not reach location(s) us-east1, so its "
+        "result is incomplete; refusing to emit a partial ontology. Retry "
+        "the import later."
+    )
+
+
+@pytest.mark.parametrize(
+    "list_method, items_key, item_factory, operation",
+    [
+        (
+            "list_glossary_categories",
+            "categories",
+            _category,
+            "ListGlossaryCategories",
+        ),
+        ("list_glossary_terms", "terms", _term, "ListGlossaryTerms"),
+    ],
+    ids=["categories", "terms"],
+)
+def test_api_core_http_page_raw_page_unreachable_locations(
+    list_method, items_key, item_factory, operation
+):
+  page_iterator = pytest.importorskip("google.api_core.page_iterator")
+  responses = iter(
+      [
+          {
+              items_key: [item_factory("first")],
+              "nextPageToken": "more",
+          },
+          {
+              items_key: [item_factory("second")],
+              "unreachableLocations": ["us-east1"],
+          },
+      ]
+  )
+  pager = page_iterator.HTTPIterator(
+      client=None,
+      api_request=lambda **kwargs: next(responses),
+      path="/x",
+      item_to_value=lambda iterator, item: item,
+      items_key=items_key,
+      page_token="",
+  )
+  client = FakeGlossaryClient()
+  setattr(client, list_method, lambda request=None, **kw: pager)
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+  assert str(info.value) == (
+      f"Dataplex {operation} could not reach location(s) us-east1, so its "
+      "result is incomplete; refusing to emit a partial ontology. Retry "
+      "the import later."
+  )
+
+
 def test_mock_list_results_are_read_item_by_item():
   pager = mock.MagicMock()
   pager.__iter__.return_value = iter(
@@ -1952,11 +2126,16 @@ class _UnreachableItems(list):
   unreachable_locations = ("eu",)
 
 
-def test_a_later_plain_page_with_unreachable_locations_fails():
+@pytest.mark.parametrize(
+    "pager_class",
+    [_SharedPagesPager, _OnePassPagesWrapperPager, _ReusablePagesPager],
+    ids=["shared_pages_iterator", "one_pass_pages_wrapper", "reusable_pages"],
+)
+def test_a_later_plain_page_with_unreachable_locations_fails(pager_class):
   pages = [[_category("customer")], _UnreachableItems([_category("party")])]
   client = FakeGlossaryClient(terms=[_term("churn")])
-  client.list_glossary_categories = lambda request=None, **kw: (
-      _SharedPagesPager(pages)
+  client.list_glossary_categories = lambda request=None, **kw: pager_class(
+      pages
   )
 
   with pytest.raises(DataplexImportError) as info:
