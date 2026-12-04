@@ -101,8 +101,10 @@ Finally, enforce the `--dry-run` **hard gate**:
 .venv/bin/bq-agent-sdk views create-all --help | grep -q -- --dry-run && echo "DRY_RUN_OK"
 ```
 **If `DRY_RUN_OK` does not print, STOP** — the installed SDK predates
-`--dry-run` (shipped in `0.8.0`; absent in `0.7.0` and earlier). Ask the user to
-update the checkout to `v0.8.0` or newer (e.g. `main`) and reinstall with
+`--dry-run` (which requires SDK `>= 0.8.0`; absent in `0.7.0` and earlier). Ask
+the user to update the checkout to a revision containing both SDK `>= 0.8.0`
+and `skills/bqaa-dashboard-setup/SKILL.md` (for example, current `main`, since
+the skill landed after the `v0.8.0` tag) and reinstall with
 `.venv/bin/pip install -e '.[streamlit]'`; never run `views create-all`
 unpreviewed.
 
@@ -125,7 +127,8 @@ print("BQ_PREFLIGHT_OK", ds.location)
 If this raises `404 Not found: Dataset`, note that neither `bqaa seed-events`
 nor `views create-all` creates datasets. Hand dataset creation to the user
 (human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>`
-and obtain **explicit user approval** before running it.
+(defaulting `<LOCATION>` to `US` if omitted) and obtain **explicit user
+approval** before running it.
 
 Next run `bq-agent-sdk doctor`:
 ```bash
@@ -147,10 +150,10 @@ Next run `bq-agent-sdk doctor`:
   - For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms`
     by 3/4, and `attributes` by 2/4 — only `content_parts` is safely missing.
     If `content`, `attributes`, or `latency_ms` are absent, Streamlit's 4 ADK
-    views cannot all be created (and Looker Studio, Power BI, MCP App, and BQCA
-    also reference those columns in SQL); recommend restoring/granting access to
-    those payload columns or querying only the permitted columns of
-    `agent_events` with custom SQL instead.
+    views cannot all be created (and Grafana, Looker Studio, Power BI, Web via
+    `SELECT *`, MCP App, and BQCA also read those columns in SQL); recommend
+    restoring/granting access to those payload columns or querying only the
+    permitted columns of `agent_events` with custom SQL instead.
   - `event_coverage` should show non-zero counts (if the table does not exist,
     `schema.status` is `"warning"` with all columns missing and
     `event_coverage` contains `"error": "...Not found: Table..."`).
@@ -219,7 +222,7 @@ from google.api_core.exceptions import GoogleAPIError, NotFound
 c = bigquery.Client(project="<PROJECT_ID>")
 expected_src = "<PROJECT_ID>.<DATASET_ID>.<TABLE_ID>"
 adk_views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
-missing, mismatched, not_views, errors = [], [], [], []
+missing, mismatched, unverified, not_views, errors = [], [], [], [], []
 for v in adk_views:
   ref = f"<PROJECT_ID>.<DATASET_ID>.<VIEW_PREFIX>{v}"
   try:
@@ -233,11 +236,25 @@ for v in adk_views:
   if tbl.table_type != "VIEW":
     not_views.append((ref, tbl.table_type))
     continue
-  m = re.search(r"\bFROM\s+`?([^`\s;]+)`?", tbl.view_query or "", re.IGNORECASE)
-  src = m.group(1) if m else "<unknown>"
-  if src != expected_src:
-    mismatched.append((ref, src))
-diff = {"missing": missing, "mismatched": mismatched, "not_views": not_views, "errors": errors}
+  sql = re.sub(r"/\*.*?\*/", " ", tbl.view_query or "", flags=re.S)
+  sql = re.sub(r"--[^\n]*", " ", sql)
+  sql = re.sub(r"\bEXTRACT\s*\([^)]*\)", " ", sql, flags=re.IGNORECASE)
+  ctes = {m.group(1).lower() for m in re.finditer(r"(?:\bWITH|,)\s*`?([A-Za-z_][A-Za-z0-9_]*)`?\s+AS\s*\(", sql, re.IGNORECASE)}
+  srcs = {
+      (f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
+      for m in re.finditer(
+          r"\b(?:FROM|JOIN)\s+((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\.(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()",
+          sql,
+          re.IGNORECASE,
+      )
+      for s in (m.group(1).replace("`", ""),)
+      if s.lower() not in ctes
+  }
+  if not srcs:
+    unverified.append(ref)
+  elif srcs != {expected_src}:
+    mismatched.append((ref, sorted(srcs)))
+diff = {"missing": missing, "mismatched": mismatched, "unverified": unverified, "not_views": not_views, "errors": errors}
 if any(diff.values()):
   print("VIEW_CHECK_DIFF", diff)
 else:
@@ -263,6 +280,10 @@ else:
   `<TABLE_ID>`). Do **not** reuse them blindly — ask the user whether to
   replace them via `--dry-run` → `views create-all` or choose a fresh
   `<VIEW_PREFIX>`.
+- **If `unverified` is non-empty:** One or more views' `view_query` could not
+  be parsed statically (for example, a hand-tuned view with unusual SQL).
+  Inspect the view definition with the user before deciding whether to reuse
+  or replace it.
 - **If any view is missing (or the user asks to refresh):** Run the read-only
   `--dry-run` preview directly (no approval needed to preview; zero BigQuery
   calls):
@@ -286,10 +307,10 @@ else:
      `action == "CREATE OR REPLACE VIEW"`. If any of the 4 is `skip` or
      `error` (for instance because `--denied-column` excluded `content`,
      `latency_ms`, or `attributes`), **STOP** instead of applying an incomplete
-     set — Looker Studio, Power BI, MCP App, and BQCA also reference those
-     columns in SQL, so recommend restoring/granting access to those payload
-     columns or querying only the permitted columns of `agent_events` with
-     custom SQL.
+     set — Grafana, Looker Studio, Power BI, Web via `SELECT *`, MCP App, and
+     BQCA also read those columns in SQL, so recommend restoring/granting access
+     to those payload columns or querying only the permitted columns of
+     `agent_events` with custom SQL.
 
   Note that `--dry-run` performs zero BigQuery calls and applying runs
   `CREATE OR REPLACE VIEW` (replacing any existing views with the same names in
@@ -351,12 +372,19 @@ the existing process or pick another `<PORT>` and re-check, so Step 4 does not
 probe the wrong server):
 ```bash
 .venv/bin/python -c '
-import socket, sys
+import errno, socket, sys
 port = int("<PORT>")
 with socket.socket() as s:
-  in_use = s.connect_ex(("127.0.0.1", port)) == 0
-print(f"PORT_{port}_IN_USE — ask before stopping existing listener or pick another port" if in_use else f"PORT_{port}_FREE")
-sys.exit(1 if in_use else 0)
+  s.settimeout(1.0)
+  err = s.connect_ex(("127.0.0.1", port))
+if err == 0:
+  print(f"PORT_{port}_IN_USE — ask before stopping existing listener or pick another port")
+  sys.exit(1)
+if err == errno.ECONNREFUSED:
+  print(f"PORT_{port}_FREE")
+  sys.exit(0)
+print(f"PORT_{port}_PROBE_ERROR ({errno.errorcode.get(err, err)}) — cannot confirm port is free")
+sys.exit(1)
 '
 ```
 Then launch Streamlit from `dashboards/streamlit/` (so `.streamlit/config.toml`
