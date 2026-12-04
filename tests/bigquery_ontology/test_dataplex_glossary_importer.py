@@ -43,6 +43,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
+import itertools
 import pathlib
 import random
 import sys
@@ -1754,6 +1755,37 @@ class _SharedPagesPager:
       yield from page
 
 
+class _OnePassPagesWrapperPager:
+  """An item-iterable list result whose ``pages`` returns a new iterator on
+  each ``iter()`` call but draws every one from a single stored stream, so
+  it can be walked only once (#617)."""
+
+  class _Pages:
+
+    def __init__(self, pages):
+      self._stream = iter(pages)
+
+    def __iter__(self):
+      yield from self._stream
+
+  def __init__(self, pages):
+    self.pages = self._Pages(pages)
+
+  def __iter__(self):
+    return itertools.chain.from_iterable(self.pages)
+
+
+class _ReusablePagesPager:
+  """An item-iterable list result whose ``pages`` is a plain list of pages,
+  so both can be read again."""
+
+  def __init__(self, pages):
+    self.pages = list(pages)
+
+  def __iter__(self):
+    return itertools.chain.from_iterable(self.pages)
+
+
 class _SingleUsePager:
   """An item-iterable list result that can be started only once, as
   ``google.api_core`` page iterators are: reading ``pages`` and iterating
@@ -1780,8 +1812,18 @@ class _SingleUsePager:
 
 @pytest.mark.parametrize(
     "pager_class",
-    [_SharedPagesPager, _SingleUsePager],
-    ids=["shared_pages_iterator", "single_use_iterator"],
+    [
+        _SharedPagesPager,
+        _OnePassPagesWrapperPager,
+        _ReusablePagesPager,
+        _SingleUsePager,
+    ],
+    ids=[
+        "shared_pages_iterator",
+        "one_pass_pages_wrapper",
+        "reusable_pages",
+        "single_use_iterator",
+    ],
 )
 @pytest.mark.parametrize(
     "pages, expected",
@@ -1809,7 +1851,7 @@ class _SingleUsePager:
         "no_pages",
     ],
 )
-def test_single_use_item_pages_are_read_once_without_losing_items(
+def test_item_pages_are_read_once_without_losing_items(
     pager_class, pages, expected
 ):
   client = FakeGlossaryClient(terms=[_term("churn")])
@@ -1952,11 +1994,16 @@ class _UnreachableItems(list):
   unreachable_locations = ("eu",)
 
 
-def test_a_later_plain_page_with_unreachable_locations_fails():
+@pytest.mark.parametrize(
+    "pager_class",
+    [_SharedPagesPager, _OnePassPagesWrapperPager, _ReusablePagesPager],
+    ids=["shared_pages_iterator", "one_pass_pages_wrapper", "reusable_pages"],
+)
+def test_a_later_plain_page_with_unreachable_locations_fails(pager_class):
   pages = [[_category("customer")], _UnreachableItems([_category("party")])]
   client = FakeGlossaryClient(terms=[_term("churn")])
-  client.list_glossary_categories = lambda request=None, **kw: (
-      _SharedPagesPager(pages)
+  client.list_glossary_categories = lambda request=None, **kw: pager_class(
+      pages
   )
 
   with pytest.raises(DataplexImportError) as info:
