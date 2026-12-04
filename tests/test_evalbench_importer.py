@@ -4384,3 +4384,19 @@ def test_session_trace_selector_pins_the_versioned_identity() -> None:
   assert selector["session_id"] != evalbench._session_identity(
       "job-123", "crash-1", import_version="v2"
   )
+
+
+def test_structured_returns_original_text_when_literal_eval_recurses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  received = []
+
+  def recurse(text):
+    received.append(text)
+    raise RecursionError
+
+  monkeypatch.setattr(evalbench.ast, "literal_eval", recurse)
+  value = "  \n(1, 2)\t "
+
+  assert evalbench._structured(value) is value
+  assert received == ["(1, 2)"]
