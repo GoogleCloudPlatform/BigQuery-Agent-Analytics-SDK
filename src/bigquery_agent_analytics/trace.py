@@ -1011,7 +1011,7 @@ class Span:
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
-    if isinstance(parts_raw, collections.abc.Iterable) and not isinstance(
+    if not isinstance(
         parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
     ):
       try:
@@ -1019,6 +1019,8 @@ class Span:
       except TypeError:
         parts_iter = iter(())
       for p in parts_iter:
+        if not isinstance(p, collections.abc.Mapping):
+          continue
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
         if obj_ref_raw and isinstance(obj_ref_raw, dict):

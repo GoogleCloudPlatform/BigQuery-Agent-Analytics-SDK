@@ -231,6 +231,46 @@ class TestSpan:
     assert [part.text for part in span.content_parts] == ["first", "second"]
     assert all(isinstance(part, ContentPart) for part in span.content_parts)
 
+  def test_from_bigquery_row_accepts_old_sequence_content_parts(self):
+    class OldSequence:
+
+      def __getitem__(self, index):
+        parts = (
+            {"mime_type": "text/plain", "text": "first"},
+            {"mime_type": "text/plain", "text": "second"},
+        )
+        return parts[index]
+
+    span = Span.from_bigquery_row({"content_parts": OldSequence()})
+
+    assert [part.text for part in span.content_parts] == ["first", "second"]
+    assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
+  def test_from_bigquery_row_ignores_bigquery_row_content_parts(self):
+    parts = Row(
+        ("text/plain", "x"),
+        {"mime_type": 0, "text": 1},
+    )
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_ignores_non_mapping_content_part_elements(self):
+    parts = [
+        "text",
+        {"mime_type": "text/plain", "text": "kept"},
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == ["kept"]
+
+  def test_from_bigquery_row_ignores_non_iterable_content_parts(self):
+    span = Span.from_bigquery_row({"content_parts": object()})
+
+    assert span.content_parts == []
+
   def test_from_bigquery_row_normalizes_nullable_content_and_attributes(self):
     pd = pytest.importorskip("pandas")
 
