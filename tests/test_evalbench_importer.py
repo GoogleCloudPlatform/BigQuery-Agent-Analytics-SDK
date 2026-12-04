@@ -301,7 +301,7 @@ def test_failed_tool_emits_tool_error_for_session_summary() -> None:
 
 @pytest.mark.parametrize(
     "missing_error",
-    [None, "pd.NaT", "pd.NA"],
+    [None, "pd.NaT", "pd.NA", float("nan"), "np.nan", "", "  ", "null"],
 )
 def test_failed_tool_falls_back_to_status_when_error_is_missing(
     missing_error,
@@ -309,6 +309,9 @@ def test_failed_tool_falls_back_to_status_when_error_is_missing(
   if missing_error in ("pd.NaT", "pd.NA"):
     pd = pytest.importorskip("pandas")
     missing_error = pd.NaT if missing_error == "pd.NaT" else pd.NA
+  elif missing_error == "np.nan":
+    np = pytest.importorskip("numpy")
+    missing_error = np.float64("nan")
   rows = _run(
       {
           "eval_id": "tool-error-missing",
@@ -378,6 +381,70 @@ def test_ok_tool_with_nat_error_stays_completed() -> None:
   tool_row = next(row for row in rows if row["event_type"] == "TOOL_COMPLETED")
   assert tool_row["status"] == "OK"
   assert tool_row["error_message"] is None
+
+
+@pytest.mark.parametrize("status", ["OK ", " completed", "Success\n"])
+@pytest.mark.parametrize(
+    "missing_error", [None, "pd.NaT", "pd.NA", float("nan"), ""]
+)
+def test_padded_ok_tool_with_missing_error_stays_completed(
+    status, missing_error
+) -> None:
+  if missing_error in ("pd.NaT", "pd.NA"):
+    pd = pytest.importorskip("pandas")
+    missing_error = pd.NaT if missing_error == "pd.NaT" else pd.NA
+  tool_call = {
+      "name": "lookup",
+      "status": status,
+      "error": missing_error,
+  }
+  rows = _run(
+      {
+          "eval_id": "tool-padded-ok-missing-error",
+          "prompt": "Find the order",
+          "response": "The order was found.",
+          "tool_calls": [tool_call],
+      }
+  ).to_agent_event_rows()
+
+  tool_row = next(row for row in rows if row["event_type"] == "TOOL_COMPLETED")
+  assert tool_call["status"] == status
+  assert tool_row["status"] == "OK"
+  assert tool_row["error_message"] is None
+  assert not any(row["event_type"] == "TOOL_ERROR" for row in rows)
+
+  verdicts = classify_sessions(rows, [], EvalScorePolicy())
+
+  assert len(verdicts) == 1
+  assert verdicts[0].process_failed is False
+
+
+@pytest.mark.parametrize("status", [" ERROR ", "failed\n"])
+@pytest.mark.parametrize("missing_error", [None, "pd.NaT", "pd.NA"])
+def test_padded_failed_tool_with_missing_error_stays_failed(
+    status, missing_error
+) -> None:
+  if missing_error in ("pd.NaT", "pd.NA"):
+    pd = pytest.importorskip("pandas")
+    missing_error = pd.NaT if missing_error == "pd.NaT" else pd.NA
+  rows = _run(
+      {
+          "eval_id": "tool-padded-failed-missing-error",
+          "prompt": "Find the order",
+          "tool_calls": [
+              {"name": "lookup", "status": status, "error": missing_error}
+          ],
+      }
+  ).to_agent_event_rows()
+
+  tool_row = next(row for row in rows if row["event_type"] == "TOOL_ERROR")
+  assert tool_row["error_message"] == status
+  assert not any(row["event_type"] == "TOOL_COMPLETED" for row in rows)
+
+  verdicts = classify_sessions(rows, [], EvalScorePolicy())
+
+  assert len(verdicts) == 1
+  assert verdicts[0].process_failed is True
 
 
 def test_nat_run_time_and_tool_timestamp_use_run_fallback() -> None:

@@ -21,6 +21,7 @@ Nothing here reaches BigQuery, and nothing starts the six-week clock.
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -38,6 +39,7 @@ from bigquery_agent_analytics.evalbench import EvalScorePolicy
 from bigquery_agent_analytics.evalbench import failed_sessions
 from bigquery_agent_analytics.native_events import native_next_action
 from bigquery_agent_analytics.native_events import NativeAgentEventsRun
+from bigquery_agent_analytics.span_taxonomy import label_native_run
 from tests.test_evalbench_importer import _FakeQueryJob
 from tests.test_evalbench_importer import _FakeWriteClient
 
@@ -554,6 +556,123 @@ def test_nested_nat_in_numpy_content_parts_changes_legacy_fingerprint() -> None:
   )
 
 
+def _run_with_flat_numpy_content_parts() -> NativeAgentEventsRun:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  parts = np.array([{"text": pd.NA}], dtype=object).flat
+  return NativeAgentEventsRun.from_agent_events(
+      [
+          _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+          _event(
+              "parts-flat",
+              "AGENT_COMPLETED",
+              None,
+              offset=1,
+              content_parts=parts,
+          ),
+      ],
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+
+def test_equal_flat_numpy_content_parts_have_equal_fingerprints() -> None:
+  left = _run_with_flat_numpy_content_parts()
+  right = _run_with_flat_numpy_content_parts()
+
+  assert (
+      left.fingerprints()["results_fingerprint"]
+      == right.fingerprints()["results_fingerprint"]
+  )
+
+
+def test_flat_numpy_content_parts_survive_every_reader() -> None:
+  run = _run_with_flat_numpy_content_parts()
+
+  run.fingerprints()
+  label_native_run(run)
+  for _ in range(2):
+    published = run.to_agent_event_rows(import_version="v1")
+    row = next(
+        row
+        for row in published
+        if row["session_id"] == "parts-flat"
+        and row["event_type"] == "AGENT_COMPLETED"
+    )
+    assert row["content_parts"] == [{"text": None}]
+
+
+def test_direct_constructor_materializes_flat_numpy_content_parts() -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  events = [
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=np.array([{"text": pd.NA}], dtype=object).flat,
+      ),
+  ]
+  run = NativeAgentEventsRun(
+      project_id=_SOURCE_PROJECT,
+      evalbench_dataset="bqaa_e2e_real",
+      job_id=_JOB_ID,
+      source_table=_SOURCE_TABLE,
+      source_events=tuple(dict(event) for event in events),
+  )
+
+  run.fingerprints()
+  rows = run.to_agent_event_rows(import_version="v1")
+
+  assert rows[1]["content_parts"] == [{"text": None}]
+
+
+def test_flat_numpy_content_parts_do_not_mutate_callers_row() -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  parts = np.array([{"text": pd.NA}], dtype=object).flat
+  event = _event(
+      "parts-flat",
+      "AGENT_COMPLETED",
+      None,
+      content_parts=parts,
+  )
+
+  run = _acceptance_run([event])
+
+  assert event["content_parts"] is parts
+  assert run.source_events[-1]["content_parts"] is not parts
+  (stored_part,) = run.source_events[-1]["content_parts"]
+  assert stored_part["text"] is pd.NA
+
+
+def test_abbreviated_numpy_parts_hash_the_complete_normalized_values() -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  left_parts = np.array(
+      [{"text": pd.NA}] + [{"text": "same"} for _ in range(1000)],
+      dtype=object,
+  )
+  right_parts = left_parts.copy()
+  left_parts[500] = {"text": "left"}
+  right_parts[500] = {"text": "right"}
+  left = _acceptance_run(
+      [_event("parts-long", "AGENT_COMPLETED", None, content_parts=left_parts)]
+  )
+  right = _acceptance_run(
+      [_event("parts-long", "AGENT_COMPLETED", None, content_parts=right_parts)]
+  )
+
+  with np.printoptions(threshold=1000):
+    assert repr(left_parts) == repr(right_parts)
+  assert (
+      left.fingerprints()["results_fingerprint"]
+      != right.fingerprints()["results_fingerprint"]
+  )
+
+
 @pytest.mark.parametrize("parts_kind", ["numpy", "list"])
 def test_sentinel_free_content_parts_keep_legacy_fingerprint(
     parts_kind,
@@ -562,13 +681,21 @@ def test_sentinel_free_content_parts_keep_legacy_fingerprint(
   if parts_kind == "numpy":
     np = pytest.importorskip("numpy")
     parts = np.array(parts, dtype=object)
-  run = _acceptance_run(
-      [_event("parts-clean", "AGENT_COMPLETED", None, content_parts=parts)]
+  events = (
+      _stuck_events()
+      + _gold_events()
+      + [_event("parts-clean", "AGENT_COMPLETED", None, content_parts=parts)]
+  )
+  expected = _fingerprint_rows(
+      tuple(dict(event) for event in copy.deepcopy(events))
+  )
+  run = NativeAgentEventsRun.from_agent_events(
+      events,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
   )
 
-  assert run.fingerprints()["results_fingerprint"] == _fingerprint_rows(
-      run.source_events
-  )
+  assert run.fingerprints()["results_fingerprint"] == expected
 
 
 def test_native_event_row_ignores_zero_dimensional_numpy_content_parts() -> (
