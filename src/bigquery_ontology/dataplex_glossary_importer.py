@@ -955,12 +955,14 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   when the result exposes response fields itself, as a GAPIC pager does,
   or its first page has ``items_attr`` or ``unreachable_locations``: then
   a page without ``items_attr`` is an error, never an empty page. A
-  result without ``pages``, or whose pages are plain collections of
-  items, is read item by item.
+  result without ``pages`` is read item by item, and one whose pages are
+  plain collections of items is read page by page.
 
-  ``pages`` is read once. When it is an iterator, which can be consumed
-  only once, its plain pages are read as the items, and the result is
-  never iterated again, so no item is lost or read twice.
+  ``pages`` is iterated once. The first page, read to tell the two shapes
+  apart, is kept and read with the rest of the same iterator, so no page
+  is lost or read twice even when ``pages`` can be walked only once. Only
+  a restartable ``pages`` with no first page falls back to iterating the
+  result.
 
   Raises:
       DataplexImportError: A page reports unreachable locations, or can't
@@ -993,10 +995,6 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
       and not hasattr(page, items_attr)
       and not hasattr(page, "unreachable_locations")
   )
-  if plain and not single_use:
-    # Plain pages of items, not responses, that can be read again: iterate
-    # the items instead.
-    return list(pager)
   items: list[Any] = []
   while page is not _NO_PAGE:
     # First, so a page that reports unreachable locations always fails as
