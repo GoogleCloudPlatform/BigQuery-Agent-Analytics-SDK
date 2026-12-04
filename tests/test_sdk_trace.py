@@ -193,6 +193,44 @@ class TestSpan:
     assert [part.text for part in span.content_parts] == ["first", "second"]
     assert all(isinstance(part, ContentPart) for part in span.content_parts)
 
+  def test_from_bigquery_row_ignores_zero_dimensional_numpy_content_parts(self):
+    np = pytest.importorskip("numpy")
+
+    span = Span.from_bigquery_row({"content_parts": np.array(5)})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_ignores_zero_dimensional_numpy_object_parts(self):
+    np = pytest.importorskip("numpy")
+    object_array = np.empty((), dtype=object)
+    object_array[()] = {"text": "x"}
+
+    span = Span.from_bigquery_row({"content_parts": object_array})
+
+    assert span.content_parts == []
+
+  def test_from_bigquery_row_accepts_generator_content_parts(self):
+    parts = (
+        {"mime_type": "text/plain", "text": text}
+        for text in ("first", "second")
+    )
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == ["first", "second"]
+    assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
+  def test_from_bigquery_row_accepts_tuple_content_parts(self):
+    parts = (
+        {"mime_type": "text/plain", "text": "first"},
+        {"mime_type": "text/plain", "text": "second"},
+    )
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == ["first", "second"]
+    assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
   def test_from_bigquery_row_normalizes_nullable_content_and_attributes(self):
     pd = pytest.importorskip("pandas")
 

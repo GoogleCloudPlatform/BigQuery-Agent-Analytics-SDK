@@ -33,6 +33,7 @@ import pytest
 
 from bigquery_agent_analytics import evalbench
 from bigquery_agent_analytics.evalbench import classify_sessions
+from bigquery_agent_analytics.evalbench import EvalBenchImportResult
 from bigquery_agent_analytics.evalbench import EvalBenchRun
 from bigquery_agent_analytics.evalbench import EvalBenchSession
 from bigquery_agent_analytics.evalbench import EvalScorePolicy
@@ -296,6 +297,128 @@ def test_failed_tool_emits_tool_error_for_session_summary() -> None:
   tool_error = rows[2]
   assert tool_error["status"] == "ERROR"
   assert tool_error["error_message"] == "order not found"
+
+
+@pytest.mark.parametrize(
+    "missing_error",
+    [None, "pd.NaT", "pd.NA"],
+)
+def test_failed_tool_falls_back_to_status_when_error_is_missing(
+    missing_error,
+) -> None:
+  if missing_error in ("pd.NaT", "pd.NA"):
+    pd = pytest.importorskip("pandas")
+    missing_error = pd.NaT if missing_error == "pd.NaT" else pd.NA
+  rows = _run(
+      {
+          "eval_id": "tool-error-missing",
+          "prompt": "Find the order",
+          "tool_calls": [
+              {
+                  "name": "lookup",
+                  "status": "ERROR",
+                  "error": missing_error,
+              }
+          ],
+      }
+  ).to_agent_event_rows()
+
+  tool_row = next(row for row in rows if row["event_type"] == "TOOL_ERROR")
+  assert tool_row["event_type"] == "TOOL_ERROR"
+  assert tool_row["status"] == "ERROR"
+  assert tool_row["error_message"] == "ERROR"
+
+
+def test_dataframe_tool_error_marks_session_failed() -> None:
+  pd = pytest.importorskip("pandas")
+  tool_calls = pd.DataFrame(
+      [{"name": "lookup", "status": "ERROR", "error": pd.NaT}]
+  ).to_dict("records")
+  assert tool_calls[0]["error"] is pd.NaT
+  rows = _run(
+      {
+          "eval_id": "dataframe-tool-error",
+          "prompt": "Find the order",
+          "tool_calls": tool_calls,
+      }
+  ).to_agent_event_rows()
+
+  verdicts = classify_sessions(rows, [], EvalScorePolicy())
+
+  assert len(verdicts) == 1
+  assert verdicts[0].failed is True
+  assert verdicts[0].process_failed is True
+
+
+def test_failed_tool_keeps_real_error_text() -> None:
+  rows = _run(
+      {
+          "eval_id": "tool-real-error",
+          "prompt": "Find the order",
+          "tool_calls": [
+              {"name": "lookup", "status": "ERROR", "error": "not found"}
+          ],
+      }
+  ).to_agent_event_rows()
+
+  tool_row = next(row for row in rows if row["event_type"] == "TOOL_ERROR")
+  assert tool_row["error_message"] == "not found"
+
+
+def test_ok_tool_with_nat_error_stays_completed() -> None:
+  pd = pytest.importorskip("pandas")
+  rows = _run(
+      {
+          "eval_id": "tool-ok-nat",
+          "prompt": "Find the order",
+          "tool_calls": [{"name": "lookup", "status": "OK", "error": pd.NaT}],
+      }
+  ).to_agent_event_rows()
+
+  tool_row = next(row for row in rows if row["event_type"] == "TOOL_COMPLETED")
+  assert tool_row["status"] == "OK"
+  assert tool_row["error_message"] is None
+
+
+def test_nat_run_time_and_tool_timestamp_use_run_fallback() -> None:
+  pd = pytest.importorskip("pandas")
+  rows = _run(
+      {
+          "eval_id": "nat-timestamps",
+          "prompt": "Find the order",
+          "run_time": pd.NaT,
+          "tool_calls": [
+              {
+                  "name": "lookup",
+                  "status": "OK",
+                  "timestamp": pd.NaT,
+                  "result_timestamp": "2026-04-29T12:30:00Z",
+              }
+          ],
+      }
+  ).to_agent_event_rows()
+
+  assert rows[0]["timestamp"] == _RUN_TIME.isoformat()
+  assert rows[1]["timestamp"] == "2026-04-29T12:30:00.000001+00:00"
+  assert rows[2]["timestamp"] == "2026-04-29T12:30:00.000002+00:00"
+  assert rows[2]["latency_ms"] == {}
+
+
+def test_to_dict_normalizes_nested_pandas_missing_values() -> None:
+  pd = pytest.importorskip("pandas")
+  result = EvalBenchImportResult(
+      job_id="job-123",
+      import_version="v1",
+      status="imported",
+      events_table="events",
+      scores_table="scores",
+      manifest_table="manifest",
+      event_row_count=1,
+      score_row_count=0,
+      manifest={"na": pd.NA, "nat": pd.NaT},
+  )
+
+  assert result.to_dict()["manifest"] == {"na": None, "nat": None}
 
 
 def test_synthetic_rows_satisfy_judge_text_and_response_contracts() -> None:
@@ -2337,6 +2460,7 @@ def test_classify_sessions_skips_nat_session_ids() -> None:
   scores = [
       {"session_id": "passed", "comparator": "quality", "score": 1.0},
       {"session_id": "failed", "comparator": "quality", "score": 0.0},
+      # The event row catches the old failure; retain score coverage too.
       {"session_id": pd.NaT, "comparator": "quality", "score": 1.0},
   ]
 

@@ -31,6 +31,7 @@ import pytest
 
 from bigquery_agent_analytics import failure_taxonomy
 from bigquery_agent_analytics.client import Client
+from bigquery_agent_analytics.evalbench import _fingerprint_rows
 from bigquery_agent_analytics.evalbench import classify_sessions
 from bigquery_agent_analytics.evalbench import EvalBenchImportSessions
 from bigquery_agent_analytics.evalbench import EvalScorePolicy
@@ -425,6 +426,18 @@ def test_native_event_row_normalizes_missing_content_values() -> None:
   assert row["content_parts"] == [{"text": None}]
 
 
+def test_native_event_row_normalizes_deep_missing_content_value() -> None:
+  pd = pytest.importorskip("pandas")
+
+  row = _published(content={"a": {"b": [pd.NA]}})
+
+  assert row["content"] == {"a": {"b": [None]}}
+
+
+def test_native_event_row_keeps_literal_nat_content_text() -> None:
+  assert _published(content={"text": "NaT"})["content"] == {"text": "NaT"}
+
+
 def test_native_event_row_rejects_nat_timestamp() -> None:
   pd = pytest.importorskip("pandas")
   source = _stuck_events()[0]
@@ -513,6 +526,49 @@ def test_native_event_row_materializes_numpy_content_parts() -> None:
       {"text": "first"},
       {"text": "second"},
   ]
+
+
+def test_numpy_content_parts_with_na_changes_legacy_fingerprint() -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  parts = np.array([{"text": pd.NA}], dtype=object)
+  run = _acceptance_run(
+      [_event("parts-na", "AGENT_COMPLETED", None, content_parts=parts)]
+  )
+
+  assert run.fingerprints()["results_fingerprint"] != _fingerprint_rows(
+      run.source_events
+  )
+
+
+def test_nested_nat_in_numpy_content_parts_changes_legacy_fingerprint() -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  parts = np.array([{"inline_data": {"mime": pd.NaT}}], dtype=object)
+  run = _acceptance_run(
+      [_event("parts-nat", "AGENT_COMPLETED", None, content_parts=parts)]
+  )
+
+  assert run.fingerprints()["results_fingerprint"] != _fingerprint_rows(
+      run.source_events
+  )
+
+
+@pytest.mark.parametrize("parts_kind", ["numpy", "list"])
+def test_sentinel_free_content_parts_keep_legacy_fingerprint(
+    parts_kind,
+) -> None:
+  parts = [{"text": "first"}]
+  if parts_kind == "numpy":
+    np = pytest.importorskip("numpy")
+    parts = np.array(parts, dtype=object)
+  run = _acceptance_run(
+      [_event("parts-clean", "AGENT_COMPLETED", None, content_parts=parts)]
+  )
+
+  assert run.fingerprints()["results_fingerprint"] == _fingerprint_rows(
+      run.source_events
+  )
 
 
 def test_native_event_row_ignores_zero_dimensional_numpy_content_parts() -> (

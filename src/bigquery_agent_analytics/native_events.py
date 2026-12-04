@@ -128,6 +128,7 @@ from .evalbench import LOCK_TABLE
 from .evalbench import MANIFEST_TABLE
 from .failure_taxonomy import TAXONOMY_VERSION
 from .trace import _flag
+from .trace import _is_missing
 
 # The one deterministic native comparator: completion, not correctness.
 NATIVE_COMPARATOR = "goal_completion"
@@ -147,6 +148,9 @@ _MISSING_COMPLETION_ERROR = (
     "native snapshot: session never logged AGENT_COMPLETED"
     " (slice-5 returncode=1 equivalent)"
 )
+# NUL cannot occur in a BigQuery source column name, so this fingerprint-only
+# key cannot clash with a source row field.
+_NORMALIZED_CONTENT_PARTS_FINGERPRINT_KEY = "\x00bqaa_normalized_content_parts"
 
 # Span-level G1 publication (#469): the BQAA-owned table that persists the
 # #466 localization library's labels as pinned snapshot rows. Off by
@@ -1619,7 +1623,9 @@ class NativeAgentEventsRun(EvalBenchRun):
     different version, matching the adapter's provenance rule.
     """
     return {
-        "results_fingerprint": _fingerprint_rows(self.source_events),
+        "results_fingerprint": _fingerprint_rows(
+            tuple(_fingerprint_source_row(row) for row in self.source_events)
+        ),
         "scores_fingerprint": _fingerprint_rows(
             tuple(fact for fact, _ in self._score_facts_with_prompts())
         ),
@@ -1766,6 +1772,39 @@ def _content_parts(value: Any) -> list[Any]:
     return [_json_safe(part) for part in value if isinstance(part, Mapping)]
   except TypeError:
     return []
+
+
+def _contains_pandas_sentinel(value: Any) -> bool:
+  """Return whether dict/list/tuple nesting contains pandas NA or NaT."""
+  if value is not None and not isinstance(value, float) and _is_missing(value):
+    return True
+  if isinstance(value, Mapping):
+    return any(_contains_pandas_sentinel(item) for item in value.values())
+  if isinstance(value, (list, tuple)):
+    return any(_contains_pandas_sentinel(item) for item in value)
+  return False
+
+
+def _fingerprint_source_row(row: dict[str, Any]) -> dict[str, Any]:
+  """Add normalized non-list parts only when pandas sentinels require it."""
+  raw = row.get("content_parts")
+  if isinstance(raw, (list, tuple, str, bytes, Mapping)):
+    return row
+  if not isinstance(raw, collections.abc.Sized):
+    return row
+  try:
+    has_sentinel = any(
+        isinstance(part, Mapping) and _contains_pandas_sentinel(part)
+        for part in raw
+    )
+  except TypeError:
+    return row
+  if not has_sentinel:
+    return row
+  return {
+      **row,
+      _NORMALIZED_CONTENT_PARTS_FINGERPRINT_KEY: _content_parts(raw),
+  }
 
 
 def _event_type(row: Mapping[str, Any]) -> Optional[str]:
