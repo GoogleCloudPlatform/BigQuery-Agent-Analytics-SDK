@@ -358,7 +358,19 @@ class _FakeClient:
     return self
 
   def result(self):
-    return [dict(row) for row in self.rows]
+    select_list = self.calls[-1][0].split(" FROM ", 1)[0]
+    projected_root_agent = (
+        "JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent"
+        in select_list
+    )
+    rows = []
+    for source in self.rows:
+      row = dict(source)
+      root_agent = row.pop("_fixture_root_agent")
+      if projected_root_agent:
+        row["_root_agent"] = root_agent
+      rows.append(row)
+    return rows
 
 
 def _row(session_id, event_id, user_id="u", root_agent="agent"):
@@ -366,8 +378,76 @@ def _row(session_id, event_id, user_id="u", root_agent="agent"):
       "session_id": session_id,
       "event_id": event_id,
       "user_id": user_id,
-      "_root_agent": root_agent,
+      "_fixture_root_agent": root_agent,
   }
+
+
+def _query_parameters(config):
+  values = []
+  for parameter in config.query_parameters:
+    if hasattr(parameter, "array_type"):
+      values.append((parameter.name, parameter.array_type, parameter.values))
+    else:
+      values.append((parameter.name, parameter.type_, parameter.value))
+  return values
+
+
+def test_fetch_session_rows_full_sql_without_filters(ns):
+  client = _FakeClient([_row("a", "1"), _row("b", "2")])
+  rows = ns["fetch_session_rows"](client, ["a", "b"])
+  assert rows == {
+      "a": [{"session_id": "a", "event_id": "1", "user_id": "u"}],
+      "b": [{"session_id": "b", "event_id": "2", "user_id": "u"}],
+  }
+  ((sql, config),) = client.calls
+  assert sql == (
+      "SELECT *, JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent"
+      " FROM `p.d.agent_events` WHERE session_id IN UNNEST(@session_ids)"
+      " AND COALESCE(JSON_TYPE(attributes), 'null') IN ('object', 'null')"
+      " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
+  )
+  assert _query_parameters(config) == [
+      ("session_ids", "STRING", ["a", "b"]),
+  ]
+
+
+def test_fetch_session_rows_full_sql_with_all_filters(ns):
+  client = _FakeClient([_row("a", "1", user_id="user-1", root_agent="root-1")])
+  start = ns["datetime"](2026, 1, 2, 3, 4, tzinfo=ns["timezone"].utc)
+  end = ns["datetime"](2026, 2, 3, 4, 5, tzinfo=ns["timezone"].utc)
+  rows = ns["fetch_session_rows"](
+      client,
+      ["a", "b"],
+      start=start,
+      end=end,
+      user_id="user-1",
+      root_agent_name="root-1",
+      job_id="job-1",
+      import_version="import-1",
+  )
+  assert rows == {
+      "a": [{"session_id": "a", "event_id": "1", "user_id": "user-1"}]
+  }
+  ((sql, config),) = client.calls
+  assert sql == (
+      "SELECT *, JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent"
+      " FROM `p.d.agent_events` WHERE session_id IN UNNEST(@session_ids)"
+      " AND COALESCE(JSON_TYPE(attributes), 'null') IN ('object', 'null')"
+      " AND timestamp >= @start AND timestamp < @end"
+      " AND user_id = @user_id"
+      " AND JSON_VALUE(attributes, '$.root_agent_name') = @root_agent_name"
+      " AND job_id = @job_id AND import_version = @import_version"
+      " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
+  )
+  assert _query_parameters(config) == [
+      ("session_ids", "STRING", ["a", "b"]),
+      ("start", "TIMESTAMP", start),
+      ("end", "TIMESTAMP", end),
+      ("user_id", "STRING", "user-1"),
+      ("root_agent_name", "STRING", "root-1"),
+      ("job_id", "STRING", "job-1"),
+      ("import_version", "STRING", "import-1"),
+  ]
 
 
 def test_fetch_session_rows_query(ns):
