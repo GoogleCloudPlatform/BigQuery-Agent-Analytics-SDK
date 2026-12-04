@@ -2025,8 +2025,17 @@ def test_api_core_page_raw_page_unreachable_locations(
     ],
     ids=["categories", "terms"],
 )
+@pytest.mark.parametrize(
+    "unreachable_locations_key",
+    ["unreachableLocations", "unreachable_locations"],
+    ids=["camel", "snake"],
+)
 def test_api_core_http_page_raw_page_unreachable_locations(
-    list_method, items_key, item_factory, operation
+    list_method,
+    items_key,
+    item_factory,
+    operation,
+    unreachable_locations_key,
 ):
   page_iterator = pytest.importorskip("google.api_core.page_iterator")
   responses = iter(
@@ -2037,7 +2046,7 @@ def test_api_core_http_page_raw_page_unreachable_locations(
           },
           {
               items_key: [item_factory("second")],
-              "unreachableLocations": ["us-east1"],
+              unreachable_locations_key: ["us-east1"],
           },
       ]
   )
