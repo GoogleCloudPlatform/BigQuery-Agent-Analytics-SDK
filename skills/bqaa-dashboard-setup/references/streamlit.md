@@ -236,21 +236,40 @@ for v in adk_views:
   if tbl.table_type != "VIEW":
     not_views.append((ref, tbl.table_type))
     continue
-  sql = re.sub(r"/\*.*?\*/", " ", tbl.view_query or "", flags=re.S)
-  sql = re.sub(r"--[^\n]*", " ", sql)
-  sql = re.sub(r"\bEXTRACT\s*\([^)]*\)", " ", sql, flags=re.IGNORECASE)
-  ctes = {m.group(1).lower() for m in re.finditer(r"(?:\bWITH|,)\s*`?([A-Za-z_][A-Za-z0-9_]*)`?\s+AS\s*\(", sql, re.IGNORECASE)}
-  srcs = {
-      (f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
+  sql = re.sub(
+      r"/\*.*?\*/|--[^\n]*|#[^\n]*|\x27(?:\\.|[^\x27\\])*\x27|\"(?:\\.|[^\"\\])*\"|(`[^`]+`)",
+      lambda m: m.group(1) or " ",
+      tbl.view_query or "",
+      flags=re.S,
+  )
+  sql = re.sub(
+      r"\b(?:EXTRACT|TRIM)\s*\([^()]*?(?:\([^()]*\)[^()]*?)*\bFROM\b",
+      "FN(",
+      sql,
+      flags=re.IGNORECASE,
+  )
+  ctes = {
+      m.group(1).lower()
       for m in re.finditer(
-          r"\b(?:FROM|JOIN)\s+((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\.(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()",
+          r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s*`?([A-Za-z0-9_-]+)`?\s+AS\s*\(",
           sql,
           re.IGNORECASE,
       )
-      for s in (m.group(1).replace("`", ""),)
-      if s.lower() not in ctes
   }
-  if not srcs:
+  tbl_pat = r"((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()"
+  srcs = set()
+  for m in re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", sql, re.IGNORECASE):
+    s = re.sub(r"\s*\.\s*", ".", m.group(1).replace("`", ""))
+    if s.lower() not in ctes:
+      srcs.add(f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
+  comma_join = bool(
+      re.search(
+          rf"\bFROM\s+{tbl_pat}(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?\s*,\s*(?!UNNEST\s*\(){tbl_pat}",
+          sql,
+          re.IGNORECASE,
+      )
+  )
+  if not srcs or comma_join:
     unverified.append(ref)
   elif srcs != {expected_src}:
     mismatched.append((ref, sorted(srcs)))

@@ -73,21 +73,27 @@ _SUBCMD_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
 _SUBCMD_ALT = "|".join(
     re.escape(k).replace(r"\ ", r"\s+") for k in _SUBCMD_ALIASES
 )
+_FLAG_TOKEN_OPT_VAL = (
+    r"`?(?:--[A-Za-z][A-Za-z0-9_.-]*)(?:=[^\s`]+)?`?"
+    r"""(?:\s+"?<[^>\n]+>"?)?"""
+)
+_FLAG_LIST_PAT = (
+    rf"((?:{_FLAG_TOKEN_OPT_VAL}"
+    r"(?:\s*(?:,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+))?)+)"
+)
 _TOP_LEVEL_CMD_FLAG_RE = re.compile(
-    r"(?<![\w-])(bq-agent-sdk|bqaa)\s+`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
+    r"(?<![\w-])(bq-agent-sdk|bqaa)`?\s+`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
 )
 _BARE_SUBCMD_FLAG_RE = re.compile(
-    rf"\b({_SUBCMD_ALT})\s+`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
+    rf"\b({_SUBCMD_ALT})`?\s+`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
 )
 _FORWARD_ATTR_RE = re.compile(
-    r"`?(--[A-Za-z][A-Za-z0-9_.-]*)`?"
-    r"""(?:\s+"?<[^>\n]+>"?)?"""
-    r"\s+(?:to|for|on)\b(.*)"
+    rf"{_FLAG_LIST_PAT}\s+(?:to|for|on)\b(.*?)"
+    r"(?=(?:\s+(?:pass|add|give|use|override)\b|\s*,?\s*(?:and\s+)?`?--[A-Za-z]|$))"
 )
 _REVERSE_ATTR_RE = re.compile(
-    rf"\b({_SUBCMD_ALT})\b[^,;|\n]{{0,45}}?"
-    r"\b(?:add|pass|passing|with)\s+(?:repeatable\s+)?"
-    r"`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
+    rf"\b({_SUBCMD_ALT})\b`?([^;|\n]{{0,45}}?)"
+    rf"\b(?:add|pass|passing|with)\s+(?:repeatable\s+)?{_FLAG_LIST_PAT}"
 )
 _SUBCMD_NAME_RE = re.compile(rf"\b({_SUBCMD_ALT})\b")
 
@@ -266,6 +272,7 @@ def _extract_prose_subcommand_flags(
         tokens = shlex.split(inline, comments=True)
       except ValueError:
         tokens = inline.split()
+      tokens = _strip_env_prefix(tokens)
       if not tokens:
         continue
       if len(tokens) >= 2 and f"{tokens[0]} {tokens[1]}" in _SUBCMD_ALIASES:
@@ -290,24 +297,35 @@ def _extract_prose_subcommand_flags(
             flag
         )
 
-    # 4. Clause-level forward (`--flag to <subcmds>`) and reverse
-    #    (`<subcmd> ... (add|pass|with) --flag`) attributions.
-    for clause in re.split(r"(?:[.;|\n]|,\s*(?:and\s+)?(?=`?--))", no_fences):
-      fwd = _FORWARD_ATTR_RE.search(clause)
-      if fwd:
-        flag = _normalize_flag(fwd.group(1))
-        if flag != "--help":
-          for sm in _SUBCMD_NAME_RE.finditer(fwd.group(2)):
-            attributed.setdefault(
-                _resolve_subcmd_alias(sm.group(1)), set()
-            ).add(flag)
+    # 4. Clause-level forward (`--flag... to <subcmds>`) and reverse
+    #    (`<subcmd> ... (add|pass|with) --flag...`) attributions.
+    for clause in re.split(r"[.;|\n]", no_fences):
+      for fwd in _FORWARD_ATTR_RE.finditer(clause):
+        flags = [
+            _normalize_flag(fm.group(0))
+            for fm in _ANY_DOC_FLAG_RE.finditer(fwd.group(1))
+            if _normalize_flag(fm.group(0)) != "--help"
+        ]
+        for sm in _SUBCMD_NAME_RE.finditer(fwd.group(2)):
+          attributed.setdefault(
+              _resolve_subcmd_alias(sm.group(1)), set()
+          ).update(flags)
       for rev in _REVERSE_ATTR_RE.finditer(clause):
-        flag = _normalize_flag(rev.group(2))
+        between = rev.group(2)
+        if _SUBCMD_NAME_RE.search(between):
+          continue
         tail = clause[rev.end() :]
-        if flag != "--help" and not re.match(r"\s+(?:to|for|on)\b", tail):
-          attributed.setdefault(_resolve_subcmd_alias(rev.group(1)), set()).add(
-              flag
-          )
+        if re.match(r"\s+(?:to|for|on)\b", tail):
+          continue
+        flags = [
+            _normalize_flag(fm.group(0))
+            for fm in _ANY_DOC_FLAG_RE.finditer(rev.group(3))
+            if _normalize_flag(fm.group(0)) != "--help"
+        ]
+        if flags:
+          attributed.setdefault(
+              _resolve_subcmd_alias(rev.group(1)), set()
+          ).update(flags)
   return attributed
 
 
