@@ -916,12 +916,18 @@ _NO_PAGES = object()
 
 
 def _check_reachable(operation: str, page: Any) -> None:
-  """Raise when a list page reports locations the service couldn't read.
+  """Raise when a list page or its raw service response is incomplete.
 
   Any entry counts, even a blank one: an empty or whitespace-only marker
   still says the result is partial, so it is shown by its ``repr``.
   """
   unreachable = list(getattr(page, "unreachable_locations", None) or ())
+  raw_page = getattr(page, "raw_page", None)
+  if isinstance(raw_page, Mapping):
+    unreachable.extend(raw_page.get("unreachableLocations") or ())
+    unreachable.extend(raw_page.get("unreachable_locations") or ())
+  else:
+    unreachable.extend(getattr(raw_page, "unreachable_locations", None) or ())
   if unreachable:
     shown = sorted({str(loc).strip() or repr(loc) for loc in unreachable})
     raise DataplexImportError(
@@ -951,16 +957,20 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   each holding its items in ``items_attr`` and, in
   ``unreachable_locations``, the locations the service could not read.
   Any such location, on any page, means the result is incomplete, so this
-  raises instead of returning it. The pages are read as such responses
-  when the result exposes response fields itself, as a GAPIC pager does,
-  or its first page has ``items_attr`` or ``unreachable_locations``: then
+  raises instead of returning it. A page's ``raw_page`` service response,
+  kept by google.api_core as an object or decoded JSON mapping, is checked
+  too. The pages are read as such responses when the result exposes
+  response fields itself, as a GAPIC pager does, or its first page has
+  ``items_attr`` or ``unreachable_locations``: then
   a page without ``items_attr`` is an error, never an empty page. A
-  result without ``pages``, or whose pages are plain collections of
-  items, is read item by item.
+  result without ``pages`` is read item by item, and one whose pages are
+  plain collections of items is read page by page.
 
-  ``pages`` is read once. When it is an iterator, which can be consumed
-  only once, its plain pages are read as the items, and the result is
-  never iterated again, so no item is lost or read twice.
+  ``pages`` is iterated once. The first page, read to tell the two shapes
+  apart, is kept and read with the rest of the same iterator, so no page
+  is lost or read twice even when ``pages`` can be walked only once. Only
+  a restartable ``pages`` with no first page falls back to iterating the
+  result.
 
   Raises:
       DataplexImportError: A page reports unreachable locations, or can't
@@ -993,10 +1003,6 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
       and not hasattr(page, items_attr)
       and not hasattr(page, "unreachable_locations")
   )
-  if plain and not single_use:
-    # Plain pages of items, not responses, that can be read again: iterate
-    # the items instead.
-    return list(pager)
   items: list[Any] = []
   while page is not _NO_PAGE:
     # First, so a page that reports unreachable locations always fails as
