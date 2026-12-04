@@ -927,7 +927,14 @@ def _check_reachable(operation: str, page: Any) -> None:
     unreachable.extend(raw_page.get("unreachableLocations") or ())
     unreachable.extend(raw_page.get("unreachable_locations") or ())
   else:
-    unreachable.extend(getattr(raw_page, "unreachable_locations", None) or ())
+    try:
+      raw_unreachable = iter(
+          getattr(raw_page, "unreachable_locations", None) or ()
+      )
+    except TypeError:
+      pass
+    else:
+      unreachable.extend(raw_unreachable)
   if unreachable:
     shown = sorted({str(loc).strip() or repr(loc) for loc in unreachable})
     raise DataplexImportError(

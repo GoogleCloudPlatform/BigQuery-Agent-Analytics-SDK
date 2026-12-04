@@ -2013,6 +2013,36 @@ def test_api_core_page_raw_page_unreachable_locations(
 
 
 @pytest.mark.parametrize(
+    "list_method, items_field, item_factory, expected_entity",
+    [
+        (
+            "list_glossary_categories",
+            "categories",
+            _category,
+            "category_first",
+        ),
+        ("list_glossary_terms", "terms", _term, "term_first"),
+    ],
+    ids=["categories", "terms"],
+)
+def test_plain_mock_pages_ignore_undeclared_raw_page(
+    list_method, items_field, item_factory, expected_entity
+):
+  page = mock.Mock(
+      **{items_field: [item_factory("first")], "unreachable_locations": []}
+  )
+  pager = FakePager([page], items_field)
+  client = FakeGlossaryClient()
+  setattr(client, list_method, lambda request=None, **kw: pager)
+
+  ontology = load_ontology_from_string(
+      import_dataplex_glossary(_GLOSSARY, glossary_client=client)[0]
+  )
+
+  assert [entity.name for entity in ontology.entities] == [expected_entity]
+
+
+@pytest.mark.parametrize(
     "list_method, items_key, item_factory, operation",
     [
         (
