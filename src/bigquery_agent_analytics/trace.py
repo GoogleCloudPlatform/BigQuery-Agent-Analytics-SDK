@@ -1011,14 +1011,14 @@ class Span:
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
-    if (
-        isinstance(parts_raw, collections.abc.Iterable)
-        and isinstance(parts_raw, collections.abc.Sized)
-        and not isinstance(
-            parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
-        )
+    if isinstance(parts_raw, collections.abc.Iterable) and not isinstance(
+        parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
     ):
-      for p in parts_raw:
+      try:
+        parts_iter = iter(parts_raw)
+      except TypeError:
+        parts_iter = iter(())
+      for p in parts_iter:
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
         if obj_ref_raw and isinstance(obj_ref_raw, dict):
