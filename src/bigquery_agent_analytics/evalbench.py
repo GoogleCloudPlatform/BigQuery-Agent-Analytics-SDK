@@ -52,7 +52,7 @@ import json
 import logging
 import math
 import re
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, Optional
 import uuid
 
 from google.api_core.exceptions import Conflict
@@ -64,10 +64,8 @@ from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .failure_taxonomy import categorize_failed_session
 from .trace import _is_missing
+from .trace import TraceFilter
 from .udf_kernels import has_error_signal
-
-if TYPE_CHECKING:
-  from .trace import TraceFilter
 
 _SOURCE_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _MISSING_TEXT = frozenset({"", "<na>", "nan", "none", "null"})
@@ -2666,8 +2664,6 @@ class EvalBenchImportSessions:
     ``TraceFilter`` treats no ``session_ids`` as "unfiltered", which would
     silently widen the evaluation to every retained version of the job.
     """
-    from .trace import TraceFilter  # local: keep evalbench import-light
-
     if not self.session_ids:
       raise ValueError(
           f"EvalBench job {self.job_id!r} import_version"
@@ -3541,7 +3537,7 @@ def _normalize_tool_calls(value: Any) -> list[dict[str, Any]]:
       continue
     args = call.get("parameters", call.get("args", call.get("arguments", {})))
     result = call.get("response", call.get("result", call.get("output")))
-    error = call.get("error")
+    error = _json_safe(_structured(call.get("error")))
     status = _usable_text(call.get("status"))
     if (
         error is None
@@ -3553,13 +3549,13 @@ def _normalize_tool_calls(value: Any) -> list[dict[str, Any]]:
             "success",
         }
     ):
-      error = status
+      error = _json_safe(_structured(status))
     calls.append(
         {
             "tool_name": name,
             "args": _json_safe(_structured(args)) or {},
             "result": _json_safe(_structured(result)),
-            "error": _json_safe(_structured(error)),
+            "error": error,
             "timestamp": call.get("timestamp"),
             "result_timestamp": call.get("result_timestamp"),
             "duration_ms": call.get("duration_ms", call.get("latency_ms")),
