@@ -76,10 +76,17 @@ gets one more `'` right before it. A cell that starts with a CR, an LF, or a
 tab also gets a leading `'`. The export ends with a `copilot_formula_guard`
 column holding the guard version (`v4`). On import, each row is reversed with
 the rules of the version it was written with (`v2`, `v3`, or `v4`). `v1` was
-written by three earlier preview revisions with different rules, so a `v1`
-cell is decoded only when all three agree on the original text and is kept as
-written otherwise. A row with an unknown version, and any CSV without the
+written by three earlier preview revisions with different rules: 3f5a4cb
+guarded only the cell start, 3393d9f also guarded a trigger after `;` or a
+tab, and 18dd37d guarded each piece (`=`, `+`, `-`, or `@` after ASCII spaces
+or line breaks, or a CR). A `v1` cell is decoded only when all three agree on
+the original text and is kept as written otherwise. A row with an unknown version, and any CSV without the
 guard column, keeps its text as written.
+
+Load an exported CSV back with **Choose a .json, .jsonl, or .csv file** rather
+than pasting it. The text box, like any browser text box, turns a CR inside a
+cell into a line feed, while a chosen file is read as written (unless you edit
+it in the box first).
 
 ## Metrics
 
