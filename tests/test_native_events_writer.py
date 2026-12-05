@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from bigquery_agent_analytics import failure_taxonomy
+from bigquery_agent_analytics import native_events
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.evalbench import _fingerprint_rows
 from bigquery_agent_analytics.evalbench import classify_sessions
@@ -648,6 +649,76 @@ def test_flat_numpy_content_parts_do_not_mutate_callers_row() -> None:
   assert stored_part["text"] is pd.NA
 
 
+@pytest.mark.parametrize(
+    "invalid_kwargs",
+    [
+        {"project_id": "wrong-project"},
+        {"evalbench_dataset": "wrong_dataset"},
+        {"results": ({"x": 1},)},
+    ],
+)
+def test_rejected_constructor_leaves_single_pass_content_parts_unread(
+    invalid_kwargs,
+) -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=np.array(
+              [{"text": pd.NA}, {"text": "tail"}], dtype=object
+          ).flat,
+      ),
+  )
+  valid_kwargs = {
+      "project_id": _SOURCE_PROJECT,
+      "evalbench_dataset": "bqaa_e2e_real",
+      "job_id": _JOB_ID,
+      "source_table": _SOURCE_TABLE,
+      "source_events": rows,
+  }
+  rejected_kwargs = {**valid_kwargs, **invalid_kwargs}
+
+  with pytest.raises(ValueError):
+    NativeAgentEventsRun(**rejected_kwargs)
+
+  run = NativeAgentEventsRun(**valid_kwargs)
+  published = run.to_agent_event_rows(import_version="v1")
+
+  assert published[1]["content_parts"] == [
+      {"text": None},
+      {"text": "tail"},
+  ]
+
+
+def test_from_agent_events_copies_each_row_once(monkeypatch) -> None:
+  events = _stuck_events() + _gold_events()
+  copied_inputs = []
+  original = native_events._copy_source_event
+
+  def recording_copy(event):
+    copied_inputs.append(event)
+    return original(event)
+
+  monkeypatch.setattr(native_events, "_copy_source_event", recording_copy)
+
+  run = NativeAgentEventsRun.from_agent_events(
+      events,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert len(copied_inputs) == len(events)
+  for copied_input, event in zip(copied_inputs, events):
+    assert copied_input is event
+  for stored, event in zip(run.source_events, events):
+    assert stored is not event
+
+
 def test_abbreviated_numpy_parts_hash_the_complete_normalized_values() -> None:
   np = pytest.importorskip("numpy")
   pd = pytest.importorskip("pandas")
@@ -665,12 +736,11 @@ def test_abbreviated_numpy_parts_hash_the_complete_normalized_values() -> None:
       [_event("parts-long", "AGENT_COMPLETED", None, content_parts=right_parts)]
   )
 
-  with np.printoptions(threshold=1000):
+  with np.printoptions(threshold=1000, edgeitems=3):
     assert repr(left_parts) == repr(right_parts)
-  assert (
-      left.fingerprints()["results_fingerprint"]
-      != right.fingerprints()["results_fingerprint"]
-  )
+    left_fingerprint = left.fingerprints()["results_fingerprint"]
+    right_fingerprint = right.fingerprints()["results_fingerprint"]
+  assert left_fingerprint != right_fingerprint
 
 
 @pytest.mark.parametrize("parts_kind", ["numpy", "list"])

@@ -20,23 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /
   #698).
-- A tool call whose error is missing (`None`, `NaN`, pandas `NaT` or `NA`, or
-  blank text) and whose status is not OK, ignoring case and surrounding
-  whitespace, now publishes `TOOL_ERROR` with the status as its error;
-  previously, any of these but `None` published `TOOL_COMPLETED`. A padded OK,
-  completed or success status (for example, `OK `) with a missing error now
-  publishes `TOOL_COMPLETED` instead of `TOOL_ERROR`. Adapter fingerprints hash
-  the source rows, which this does not change, so an affected job re-imported
-  under the same `import_version` reports unchanged; use a new `import_version`
-  or `replace=True` to republish it. Native `content_parts` given as a NumPy
-  array or pandas Series holding pandas `NA` or `NaT` now include the normalized
-  parts in the results fingerprint, so an import made before this change is no
-  longer reported unchanged. Under an existing explicit `import_version` it
-  reports a fingerprint conflict (use a new version), while an import without
-  one derives a new `import_version`. A sized single-pass iterator such as NumPy
+- A tool call whose error is missing (`None`, float or NumPy `NaN`, pandas `NaT`
+  or `NA`, blank text, or the text `null`, `none`, `nan` or `<NA>` in any case)
+  and whose status is not OK, completed or success, ignoring case and
+  surrounding whitespace, now publishes `TOOL_ERROR` with the status as its
+  error; in 0.8.0, any of these but `None` published `TOOL_COMPLETED`. With a
+  padded OK, completed or success status (for example, `OK `), only a `None`
+  error changes, from `TOOL_ERROR` to `TOOL_COMPLETED`; the other missing forms
+  already published `TOOL_COMPLETED` in 0.8.0. Adapter fingerprints hash the
+  source rows, which this does not change, so an affected job re-imported under
+  the same `import_version` reports unchanged; use a new `import_version` or
+  `replace=True` to republish it. Native `content_parts` given as a sized
+  container of parts other than a list or tuple (for example, a NumPy array, a
+  pandas Series or its `.array`, or a `collections.deque`) whose mapping parts
+  hold pandas `NA` or `NaT` now include the normalized parts in the results
+  fingerprint, so an import made before this change is no longer reported
+  unchanged. Under an existing explicit `import_version` it reports a
+  fingerprint conflict (use a new version), while an import without one derives
+  a new `import_version`. A sized single-pass iterator such as NumPy
   `ndarray.flat` is read once into a list at ingestion, so it hashes like a list
   and fingerprinting and every publish see the same parts. Fingerprints of all
-  other rows are unchanged. (#692 / #711)
+  other rows are unchanged. (#692 / #711 / #726)
 
 ## [0.8.0] - 2026-12-01
 
