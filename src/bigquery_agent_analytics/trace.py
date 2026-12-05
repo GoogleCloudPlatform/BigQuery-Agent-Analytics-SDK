@@ -838,6 +838,15 @@ def _str_or_none(value: Any) -> Optional[str]:
   return value if isinstance(value, str) else None
 
 
+def _is_bigquery_row(value: Any) -> bool:
+  """Returns whether value is a BigQuery Row without importing BigQuery."""
+  table_module = sys.modules.get("google.cloud.bigquery.table")
+  if table_module is None:
+    return False
+  row_type = getattr(table_module, "Row", None)
+  return isinstance(row_type, type) and isinstance(value, row_type)
+
+
 class EventType(Enum):
   """Standard event types logged by the analytics plugin."""
 
@@ -1011,14 +1020,18 @@ class Span:
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
-    if isinstance(parts_raw, collections.abc.Iterable) and not isinstance(
+    if not isinstance(
         parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
-    ):
+    ) and not _is_bigquery_row(parts_raw):
       try:
         parts_iter = iter(parts_raw)
       except TypeError:
         parts_iter = iter(())
       for p in parts_iter:
+        if not isinstance(p, collections.abc.Mapping) and not _is_bigquery_row(
+            p
+        ):
+          continue
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
         if obj_ref_raw and isinstance(obj_ref_raw, dict):
