@@ -31,14 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   #698).
 - A tool call whose error is missing (`None`, float or NumPy `NaN`, pandas `NaT`
   or `NA`, blank text, or the text `null`, `none`, `nan` or `<NA>` in any case)
-  and whose status is not OK, completed or success, ignoring case and
-  surrounding whitespace, now publishes `TOOL_ERROR` with the status as its
-  error; in 0.8.0, any of these but `None` published `TOOL_COMPLETED`. With a
-  padded OK, completed or success status (for example, `OK `), only a `None`
-  error changes, from `TOOL_ERROR` to `TOOL_COMPLETED`; the other missing forms
-  already published `TOOL_COMPLETED` in 0.8.0. Adapter fingerprints hash the
-  source rows, which this does not change, so an affected job re-imported under
-  the same `import_version` reports unchanged; use a new `import_version` or
+  and whose status is present and is not OK, completed or success, ignoring case
+  and surrounding whitespace, now publishes `TOOL_ERROR` with the status as its
+  error; in 0.8.0, any of these but `None` published `TOOL_COMPLETED`. A tool
+  call whose status is omitted or missing in any of the same forms, and whose
+  error is missing, still publishes `TOOL_COMPLETED`. With a padded OK,
+  completed or success status (for example, `OK `), only a `None` error changes,
+  from `TOOL_ERROR` to `TOOL_COMPLETED`; the other missing forms already
+  published `TOOL_COMPLETED` in 0.8.0. Adapter fingerprints hash the source
+  rows, which this does not change, so an affected job re-imported under the
+  same `import_version` reports unchanged; use a new `import_version` or
   `replace=True` to republish it. Native `content_parts` given as a sized
   container of parts other than a list or tuple (for example, a NumPy array, a
   pandas Series or its `.array`, or a `collections.deque`) whose mapping parts
@@ -49,7 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new `import_version`. A sized single-pass iterator such as NumPy
   `ndarray.flat` is read once into a list at ingestion, so it hashes like a list
   and fingerprinting and every publish see the same parts. Fingerprints of all
-  other rows are unchanged. (#692 / #711 / #726)
+  other rows are unchanged. (#692 / #711)
+- `NativeAgentEventsRun` checks its arguments before reading `source_events` and
+  copies each row once, so `from_agent_events` and `from_bigquery` construction
+  peak memory returns to the 0.8.0 level. It reads single-pass `content_parts`
+  such as `ndarray.flat` only after every row has been copied, so a rejected or
+  failed construction (a wrong source project or dataset, an iterable that
+  raises part-way, or a malformed row) leaves them unread for a retry.
+  Subclasses that override `__post_init__` must call the base hook before
+  reading `source_events`. (#726 / #732)
 
 ## [0.8.0] - 2026-12-01
 

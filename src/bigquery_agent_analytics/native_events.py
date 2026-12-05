@@ -741,6 +741,10 @@ class NativeAgentEventsRun(EvalBenchRun):
   *source* project and dataset of ``source_table`` (they land in the
   manifest as ``source_project`` / ``source_dataset``, so equal rows read
   from another source are a different version, exactly as for the adapter).
+
+  Subclasses overriding ``__post_init__`` must call ``super().__post_init__()``
+  before reading ``source_events``. Until then it is the caller's iterable as
+  passed; afterwards it is a tuple of copied rows.
   """
 
   source_table: str = ""
@@ -761,11 +765,10 @@ class NativeAgentEventsRun(EvalBenchRun):
           f" source project/dataset {self.project_id!r}."
           f"{self.evalbench_dataset!r}"
       )
-    object.__setattr__(
-        self,
-        "source_events",
-        tuple(_copy_source_event(row) for row in self.source_events),
-    )
+    source_events = tuple(_copy_source_event(row) for row in self.source_events)
+    for row in source_events:
+      _materialize_single_pass_parts(row)
+    object.__setattr__(self, "source_events", source_events)
 
   @property
   def source_project(self) -> str:
@@ -1780,17 +1783,20 @@ def _content_parts(value: Any) -> list[Any]:
 
 
 def _copy_source_event(event: Mapping[str, Any]) -> dict[str, Any]:
-  """Copy one source row, materializing sized single-pass parts once."""
-  row = dict(event)
+  """Shallow-copy one source row before advancing its caller iterable."""
+  return dict(event)
+
+
+def _materialize_single_pass_parts(row: dict[str, Any]) -> None:
+  """Materialize sized single-pass parts in an already copied source row."""
   raw = row.get("content_parts")
   if not isinstance(raw, collections.abc.Sized):
-    return row
+    return
   try:
     if iter(raw) is raw:
       row["content_parts"] = list(raw)
   except TypeError:
     pass
-  return row
 
 
 def _contains_pandas_sentinel(value: Any) -> bool:
