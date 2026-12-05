@@ -345,6 +345,41 @@ def test_openai_adapter_request_shape(ns):
   assert "temperature" not in calls[-1][2]
 
 
+def _outer_select_list(sql: str) -> str | None:
+  depth = 0
+  for token in re.finditer(r"[()]|\bfrom\b", sql, re.IGNORECASE):
+    if token.group() == "(":
+      depth += 1
+    elif token.group() == ")":
+      depth -= 1
+    elif depth == 0:
+      select_list = sql[: token.start()]
+      break
+  else:
+    return None
+  return select_list
+
+
+def _projected_root_agent_alias(sql: str) -> str | None:
+  """Reads only an AS identifier at depth zero of the outer select list.
+
+  This limited test fake does not understand string literals or comments, so
+  quoted parentheses or ``from`` can confuse it.
+  """
+  select_list = _outer_select_list(sql)
+  if select_list is None:
+    return None
+  pattern = (
+      r"JSON_VALUE\(attributes,\s*'\$\.root_agent_name'\)\s+AS\s+"
+      r"([A-Za-z_][A-Za-z0-9_]*)"
+  )
+  for match in re.finditer(pattern, select_list, re.IGNORECASE):
+    prefix = select_list[: match.start()]
+    if prefix.count("(") == prefix.count(")"):
+      return match.group(1)
+  return None
+
+
 class _FakeClient:
   project_id, dataset_id, table_id = "p", "d", "agent_events"
 
@@ -358,17 +393,23 @@ class _FakeClient:
     return self
 
   def result(self):
-    select_list = self.calls[-1][0].split(" FROM ", 1)[0]
-    projected_root_agent = (
-        "JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent"
-        in select_list
-    )
+    sql = self.calls[-1][0]
+    projected_root_agent_alias = _projected_root_agent_alias(sql)
+    select_list = _outer_select_list(sql)
+    if (
+        projected_root_agent_alias is None
+        and select_list is not None
+        and re.search(r"\broot_agent_name\b", select_list, re.IGNORECASE)
+    ):
+      raise AssertionError(
+          f"unsupported root_agent_name projection: {select_list.strip()}"
+      )
     rows = []
     for source in self.rows:
       row = dict(source)
       root_agent = row.pop("_fixture_root_agent")
-      if projected_root_agent:
-        row["_root_agent"] = root_agent
+      if projected_root_agent_alias:
+        row[projected_root_agent_alias] = root_agent
       rows.append(row)
     return rows
 
@@ -386,10 +427,78 @@ def _query_parameters(config):
   values = []
   for parameter in config.query_parameters:
     if hasattr(parameter, "array_type"):
-      values.append((parameter.name, parameter.array_type, parameter.values))
+      values.append(
+          (
+              parameter.name,
+              f"ARRAY<{parameter.array_type}>",
+              parameter.values,
+          )
+      )
     else:
       values.append((parameter.name, parameter.type_, parameter.value))
   return values
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        (
+            "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+            "AS _root_agent FROM events",
+            "_root_agent",
+        ),
+        (
+            "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+            "AS _root_agent_name FROM events",
+            "_root_agent_name",
+        ),
+        (
+            "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+            "as _root_agent\nfrom events",
+            "_root_agent",
+        ),
+        (
+            "SELECT session_id\nfrom events WHERE EXISTS "
+            "(SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+            "AS _root_agent FROM nested)",
+            None,
+        ),
+        (
+            "SELECT (SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+            "AS _x FROM t LIMIT 1) AS y FROM events",
+            None,
+        ),
+        ("SELECT session_id FROM events", None),
+    ],
+)
+def test_projected_root_agent_alias(sql, expected):
+  assert _projected_root_agent_alias(sql) == expected
+
+
+def test_fake_client_uses_projected_root_agent_alias():
+  client = _FakeClient([_row("a", "1", root_agent="root-1")])
+  client.query(
+      "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+      "AS _root_agent_name FROM events"
+  )
+  assert client.result() == [
+      {
+          "session_id": "a",
+          "event_id": "1",
+          "user_id": "u",
+          "_root_agent_name": "root-1",
+      }
+  ]
+
+
+def test_fake_client_rejects_unsupported_root_agent_projection():
+  client = _FakeClient([_row("a", "1")])
+  client.query(
+      "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+      "_root_agent FROM events"
+  )
+  with pytest.raises(AssertionError, match="unsupported root_agent_name"):
+    client.result()
 
 
 def test_fetch_session_rows_full_sql_without_filters(ns):
@@ -407,7 +516,7 @@ def test_fetch_session_rows_full_sql_without_filters(ns):
       " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
   )
   assert _query_parameters(config) == [
-      ("session_ids", "STRING", ["a", "b"]),
+      ("session_ids", "ARRAY<STRING>", ["a", "b"]),
   ]
 
 
@@ -440,7 +549,7 @@ def test_fetch_session_rows_full_sql_with_all_filters(ns):
       " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
   )
   assert _query_parameters(config) == [
-      ("session_ids", "STRING", ["a", "b"]),
+      ("session_ids", "ARRAY<STRING>", ["a", "b"]),
       ("start", "TIMESTAMP", start),
       ("end", "TIMESTAMP", end),
       ("user_id", "STRING", "user-1"),
@@ -456,7 +565,10 @@ def test_fetch_session_rows_query(ns):
   rows = ns["fetch_session_rows"](client, ["a", "b"], start=start)
   assert [r["event_id"] for r in rows["a"]] == ["1", "3"]
   assert [r["event_id"] for r in rows["b"]] == ["2"]
-  assert all("_root_agent" not in r for r in rows["a"] + rows["b"])
+  assert all(
+      not any(key.startswith("_root_agent") for key in r)
+      for r in rows["a"] + rows["b"]
+  )
   ((sql, config),) = client.calls
   assert "FROM `p.d.agent_events`" in sql
   assert "UNNEST(@session_ids)" in sql and "timestamp >= @start" in sql
