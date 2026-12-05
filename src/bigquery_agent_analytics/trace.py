@@ -838,6 +838,15 @@ def _str_or_none(value: Any) -> Optional[str]:
   return value if isinstance(value, str) else None
 
 
+def _is_bigquery_row(value: Any) -> bool:
+  """Returns whether value is a BigQuery Row without importing BigQuery."""
+  table_module = sys.modules.get("google.cloud.bigquery.table")
+  if table_module is None:
+    return False
+  row_type = getattr(table_module, "Row", None)
+  return isinstance(row_type, type) and isinstance(value, row_type)
+
+
 class EventType(Enum):
   """Standard event types logged by the analytics plugin."""
 
@@ -951,7 +960,19 @@ class Span:
 
   @classmethod
   def from_bigquery_row(cls, row: dict[str, Any]) -> Span:
-    """Creates a Span from a BigQuery row dictionary."""
+    """Creates a Span from a BigQuery row dictionary.
+
+    ``content_parts`` accepts an iterable such as a list, tuple, NumPy array,
+    or old-style sequence with integer ``__getitem__``. A string, bytes,
+    bytearray, mapping, or single BigQuery ``Row`` yields no parts. Each element
+    of ``content_parts`` must be a mapping or BigQuery ``Row`` to become a part.
+    Other elements, including custom records, pandas Series, and strings, are
+    skipped silently; convert them first with ``dict(...)`` or ``.to_dict()``.
+    A part's ``object_ref`` may be a mapping or BigQuery ``Row``. For an
+    old-style sequence, ``IndexError`` or ``StopIteration`` from
+    ``__getitem__`` ends iteration, while other errors such as ``KeyError``
+    propagate.
+    """
     row_content = row.get("content")
     content = _from_numpy(row_content)
     if isinstance(row_content, str):  # a NumPy str_ is a str too
@@ -1011,17 +1032,24 @@ class Span:
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
-    if isinstance(parts_raw, collections.abc.Iterable) and not isinstance(
+    if not isinstance(
         parts_raw, (str, bytes, bytearray, collections.abc.Mapping)
-    ):
+    ) and not _is_bigquery_row(parts_raw):
       try:
         parts_iter = iter(parts_raw)
       except TypeError:
         parts_iter = iter(())
       for p in parts_iter:
+        if not isinstance(p, collections.abc.Mapping) and not _is_bigquery_row(
+            p
+        ):
+          continue
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
-        if obj_ref_raw and isinstance(obj_ref_raw, dict):
+        if (
+            isinstance(obj_ref_raw, collections.abc.Mapping)
+            or _is_bigquery_row(obj_ref_raw)
+        ) and obj_ref_raw:
           obj_ref = ObjectRef(
               uri=obj_ref_raw.get("uri"),
               version=obj_ref_raw.get("version"),

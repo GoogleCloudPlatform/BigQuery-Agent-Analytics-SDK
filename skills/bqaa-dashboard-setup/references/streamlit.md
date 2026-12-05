@@ -2,13 +2,15 @@
 
 End-to-end setup and verification for `dashboards/streamlit/` (requires a local
 checkout of this repository). For deep dashboard architecture, panel semantics,
-and troubleshooting, see [dashboards/streamlit/README.md](../../../dashboards/streamlit/README.md).
+and troubleshooting, see [dashboards/streamlit/README.md](../../../dashboards/streamlit/README.md)
+(if this skill is loaded through a symlink and your host resolves that link
+textually, open `<REPO_ROOT>/dashboards/streamlit/README.md` instead — see Step 0).
 
 Streamlit exposes two surfaces — confirm which one the user wants before running
 `views create-all`:
 - **ADK Agents (default):** Queries 4 typed analytical views
   (`{prefix}llm_responses`, `{prefix}tool_starts`, `{prefix}tool_completions`,
-  `{prefix}tool_errors`) plus the base `agent_events` table. **Requires Step 2 (`views create-all`, unless the 4 views already exist).**
+  `{prefix}tool_errors`) plus the base `agent_events` table. **Requires Step 2 (`views create-all`, unless the 4 views already exist and point at `<TABLE_ID>`).**
 - **BQCA Prompt & Response Logging (`BQAA_PROFILE=bqca` or `?profile=bqca`):**
   Reads the raw logging table directly. **Skip Step 2** — no typed views needed.
   *(Note: the BQCA manual logs to `agent_events`, `.env.sample` sets
@@ -26,7 +28,21 @@ Streamlit exposes two surfaces — confirm which one the user wants before runni
 
 ## Step 0: Collect Target Parameters (Read-Only)
 
-Confirm with the user:
+First resolve `<REPO_ROOT>`, the absolute path of the checkout that contains
+this skill. If the current directory is not that checkout (for example, the
+skill was loaded via a `~/.claude/skills/` symlink), resolve it from the real
+path of the loaded skill directory `<SKILL_DIR>` (the folder containing
+`SKILL.md`, e.g. `$HOME/.claude/skills/bqaa-dashboard-setup`):
+```bash
+cd "$(dirname "$(readlink -f "<SKILL_DIR>/SKILL.md")")/../.." && test -f dashboards/streamlit/app.py && pwd
+```
+Substitute the printed absolute path literally for `<REPO_ROOT>` (shell
+variables do not persist across agent commands). **Every command in Steps 1–4
+uses repo-relative paths (`.venv/`, `dashboards/`) and must run from
+`<REPO_ROOT>`** — prefix each with `cd "<REPO_ROOT>" &&` when your host starts
+commands in another directory.
+
+Then confirm with the user:
 1. `PROJECT_ID` (GCP project ID)
 2. `DATASET_ID` (BigQuery dataset ID)
 3. `TABLE_ID` (confirm actual table name; typically `agent_events` for ADK, and either `agent_events` or `bqca_prompt_response_logs` for BQCA)
@@ -39,7 +55,7 @@ Confirm with the user:
 
 ## Step 1: Preflight Checks (Read-Only)
 
-Run these read-only checks from the repository root before mutating anything:
+Run these read-only checks from `<REPO_ROOT>` before mutating anything:
 
 ### 1a. Check Credentials First (Read-Only, Fails Fast Before Installing Packages)
 `bq-agent-sdk doctor` does **not** check general ADC/IAM setup on its own.
@@ -85,29 +101,34 @@ Finally, enforce the `--dry-run` **hard gate**:
 .venv/bin/bq-agent-sdk views create-all --help | grep -q -- --dry-run && echo "DRY_RUN_OK"
 ```
 **If `DRY_RUN_OK` does not print, STOP** — the installed SDK predates
-`--dry-run` (unreleased after `0.7.0`). Ask the user to update the checkout to
-`main` and reinstall with `.venv/bin/pip install -e '.[streamlit]'`; never run
-`views create-all` unpreviewed.
+`--dry-run` (which requires SDK `>= 0.8.0`; absent in `0.7.0` and earlier). Ask
+the user to update the checkout to a revision containing both SDK `>= 0.8.0`
+and `skills/bqaa-dashboard-setup/SKILL.md` (for example, current `main`, since
+the skill landed after the `v0.8.0` tag) and reinstall with
+`.venv/bin/pip install -e '.[streamlit]'`; never run `views create-all`
+unpreviewed.
 
 ### 1c. Read-Only BigQuery Probe & `bq-agent-sdk doctor`
-First confirm `roles/bigquery.jobUser` on `<PROJECT_ID>`,
-`roles/bigquery.dataViewer` on `<DATASET_ID>` (plus `roles/bigquery.dataEditor`
-on `<DATASET_ID>` if Step 2 will create views), and that `<DATASET_ID>` exists
-(0 bytes billed):
+First run a 0-byte probe to confirm `<DATASET_ID>` exists and the active
+identity can read dataset metadata and submit BigQuery jobs
+(`bigquery.jobs.create` — `roles/bigquery.jobUser`). Table read access
+(`roles/bigquery.dataViewer`) and view write access (`roles/bigquery.dataEditor`)
+are confirmed when `doctor` and `views create-all` run:
 ```bash
 # Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
 .venv/bin/python -c '
 from google.cloud import bigquery
 c = bigquery.Client(project="<PROJECT_ID>")
 ds = c.get_dataset("<PROJECT_ID>.<DATASET_ID>")
-c.query("SELECT 1", job_config=bigquery.QueryJobConfig(dry_run=True))
+c.query("SELECT 1", job_config=bigquery.QueryJobConfig(dry_run=True), location=ds.location)
 print("BQ_PREFLIGHT_OK", ds.location)
 '
 ```
 If this raises `404 Not found: Dataset`, note that neither `bqaa seed-events`
 nor `views create-all` creates datasets. Hand dataset creation to the user
 (human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>`
-and obtain **explicit user approval** before running it.
+(defaulting `<LOCATION>` to `US` if omitted) and obtain **explicit user
+approval** before running it.
 
 Next run `bq-agent-sdk doctor`:
 ```bash
@@ -116,33 +137,47 @@ Next run `bq-agent-sdk doctor`:
   --project-id "<PROJECT_ID>" \
   --dataset-id "<DATASET_ID>" \
   --table-id "<TABLE_ID>" \
-  [--location "<LOCATION>"] \
   --format json
 ```
+*(Add `--location "<LOCATION>"` if the dataset is outside `US`.)*
+
 - **Important:** `bq-agent-sdk doctor` exits `0` even when checks report
   warnings or errors. Inspect the JSON output explicitly:
-  - `schema.status` should be `"ok"` (or `"warning"` with only
-    `missing: ["content_parts"]` on a `bqaa seed-events` table — no view or
-    Streamlit query reads `content_parts`). If other `--denied-column`-eligible
-    columns (`content`, `attributes`, `latency_ms`) are missing, note them for
-    `--denied-column` in Step 2 rather than treating them as a dead end.
+  - `schema.status` should be `"ok"`, or `"warning"` with only
+    `missing: ["content_parts"]` on **either** a `bqaa seed-events` ADK table
+    **or** a documented 15-column BQCA table (neither Streamlit ADK views nor
+    BQCA read `content_parts`).
+  - For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms`
+    by 3/4, and `attributes` by 2/4 — only `content_parts` is safely missing.
+    If `content`, `attributes`, or `latency_ms` are absent, Streamlit's 4 ADK
+    views cannot all be created (and Grafana, Looker Studio, Power BI, Web via
+    `SELECT *`, MCP App, and BQCA also read those columns in SQL); recommend
+    restoring/granting access to those payload columns or querying only the
+    permitted columns of `agent_events` with custom SQL instead.
   - `event_coverage` should show non-zero counts (if the table does not exist,
     `schema.status` is `"warning"` with all columns missing and
     `event_coverage` contains `"error": "...Not found: Table..."`).
+  - **Partition-filtered tables:** `doctor` has no time-window flag and queries
+    `event_coverage` unbounded (`WHERE TRUE`), so on a table with
+    `require_partition_filter=True` `schema.status` succeeds while
+    `event_coverage` contains a `400` `"error"` like `Cannot query over table
+    ... without a filter over column(s) 'timestamp'`. This is **expected and
+    non-blocking** when `schema.status` is `"ok"` (or only `content_parts` is
+    missing) — confirm queryability with Step 4b's bounded-`timestamp` dry-run
+    (0 bytes), and use the optional bounded `GROUP BY event_type` query in
+    Step 4a if the user wants actual event-type counts.
   - **BQCA surface note:** `doctor` checks 9 ADK-oriented expected event types;
     5 of them (`AGENT_STARTING`, `AGENT_COMPLETED`, `LLM_REQUEST`,
     `TOOL_STARTING`, `TOOL_COMPLETED`) do not appear in BQCA logs. Missing-event
     warnings for those 5 ADK-only types are **expected and non-blocking** on a
-    healthy BQCA table — confirm `schema.status == "ok"` and presence of BQCA
-    event types (`USER_MESSAGE_RECEIVED`, `AGENT_RESPONSE`, `LLM_RESPONSE`,
+    healthy BQCA table — confirm `schema.status` is `"ok"` (or `"warning"` with
+    only `missing: ["content_parts"]`) and presence of BQCA event types
+    (`USER_MESSAGE_RECEIVED`, `AGENT_RESPONSE`, `LLM_RESPONSE`,
     `INVOCATION_COMPLETED`).
 - **Seeding sample data (ADK surface only):** If the ADK table is missing or
-  empty and the user wants sample data, run `--dry-run` first (read-only) and
-  obtain **explicit user approval** before seeding (do **not** use `seed-events`
-  for BQCA tables; note to the user that re-runs append sessions without
-  deduplicating):
+  empty and the user wants sample data, run `--dry-run` first (read-only; do
+  **not** use `seed-events` for BQCA tables):
   ```bash
-  # 1. Read-only preview:
   .venv/bin/bqaa seed-events \
     --project-id "<PROJECT_ID>" \
     --dataset-id "<DATASET_ID>" \
@@ -150,8 +185,11 @@ Next run `bq-agent-sdk doctor`:
     --scenario retail-returns \
     --sessions 20 \
     --dry-run
-
-  # 2. After explicit user approval:
+  ```
+  Review the preview counts with the user and obtain **explicit user approval**
+  before running the write command below (re-runs append sessions without
+  deduplicating):
+  ```bash
   # Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
   .venv/bin/bqaa seed-events \
     --project-id "<PROJECT_ID>" \
@@ -171,31 +209,100 @@ Next run `bq-agent-sdk doctor`:
 
 > **Skip Step 2** if using the **BQCA** surface (`BQAA_PROFILE=bqca`).
 
-### 2a. Check Whether the 4 Required Views Already Exist (Metadata-Only, \$0)
-Before proposing `CREATE OR REPLACE VIEW`, check whether all 4 Streamlit ADK
-views already exist under `<VIEW_PREFIX>` (`get_table` is metadata-only and
-free):
+### 2a. Check Whether the 4 Required Views Already Exist & Point at `<TABLE_ID>` (Metadata-Only, \$0)
+Before proposing `CREATE OR REPLACE VIEW`, check that all 4 Streamlit ADK views
+exist under `<VIEW_PREFIX>` **and** that each view's `view_query` actually reads
+`<PROJECT_ID>.<DATASET_ID>.<TABLE_ID>` (`get_table` is metadata-only and free):
 ```bash
 # Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
 .venv/bin/python -c '
+import re
 from google.cloud import bigquery
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import GoogleAPIError, NotFound
 c = bigquery.Client(project="<PROJECT_ID>")
+expected_src = "<PROJECT_ID>.<DATASET_ID>.<TABLE_ID>"
 adk_views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
-missing = []
+missing, mismatched, unverified, not_views, errors = [], [], [], [], []
 for v in adk_views:
   ref = f"<PROJECT_ID>.<DATASET_ID>.<VIEW_PREFIX>{v}"
   try:
-    c.get_table(ref)
+    tbl = c.get_table(ref)
   except NotFound:
     missing.append(ref)
-print("EXISTING_VIEWS_OK" if not missing else f"MISSING_VIEWS {missing}")
+    continue
+  except GoogleAPIError as e:
+    errors.append((ref, type(e).__name__, str(getattr(e, "message", e))))
+    continue
+  if tbl.table_type != "VIEW":
+    not_views.append((ref, tbl.table_type))
+    continue
+  sql = re.sub(
+      r"/\*.*?\*/|--[^\n]*|#[^\n]*|\x27(?:\\.|[^\x27\\])*\x27|\"(?:\\.|[^\"\\])*\"|(`[^`]+`)",
+      lambda m: m.group(1) or " ",
+      tbl.view_query or "",
+      flags=re.S,
+  )
+  sql = re.sub(
+      r"\b(?:EXTRACT|TRIM)\s*\([^()]*?(?:\([^()]*\)[^()]*?)*\bFROM\b",
+      "FN(",
+      sql,
+      flags=re.IGNORECASE,
+  )
+  ctes = {
+      m.group(1).lower()
+      for m in re.finditer(
+          r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s*`?([A-Za-z0-9_-]+)`?\s+AS\s*\(",
+          sql,
+          re.IGNORECASE,
+      )
+  }
+  tbl_pat = r"((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()"
+  srcs = set()
+  for m in re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", sql, re.IGNORECASE):
+    s = re.sub(r"\s*\.\s*", ".", m.group(1).replace("`", ""))
+    if s.lower() not in ctes:
+      srcs.add(f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
+  comma_join = bool(
+      re.search(
+          rf"\bFROM\s+{tbl_pat}(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?\s*,\s*(?!UNNEST\s*\(){tbl_pat}",
+          sql,
+          re.IGNORECASE,
+      )
+  )
+  if not srcs or comma_join:
+    unverified.append(ref)
+  elif srcs != {expected_src}:
+    mismatched.append((ref, sorted(srcs)))
+diff = {"missing": missing, "mismatched": mismatched, "unverified": unverified, "not_views": not_views, "errors": errors}
+if any(diff.values()):
+  print("VIEW_CHECK_DIFF", diff)
+else:
+  print("EXISTING_VIEWS_OK")
 '
 ```
 - **If `EXISTING_VIEWS_OK`:** Tell the user all 4 `<VIEW_PREFIX>*` views
-  already exist and ask whether to **skip straight to Step 3** (preserving
-  existing views) or run `--dry-run` → `views create-all` to refresh/replace
-  them.
+  already exist and read `<TABLE_ID>`, and ask whether to **skip straight to
+  Step 3** (preserving existing views) or run `--dry-run` → `views create-all`
+  to refresh/replace them.
+- **If `errors` is non-empty** (e.g. `Forbidden`): do not guess — map the
+  error through the SKILL.md remediation map (usually missing dataset metadata
+  or `roles/bigquery.dataViewer` access on `<DATASET_ID>`), resolve it, and
+  re-run this check before proposing any write.
+- **If `not_views` is non-empty:** A plain table or materialized view already
+  occupies a `<VIEW_PREFIX>*` name. `CREATE OR REPLACE VIEW` cannot replace it
+  (`views create-all` would log the failure to `stderr` and still exit `0`), so
+  do **not** propose replacing it — recommend a fresh `<VIEW_PREFIX>` (e.g.
+  `adk_v2_`), re-run this check with it, and carry it into `--prefix` and
+  `BQ_VIEW_PREFIX`.
+- **If `mismatched` is non-empty:** Existing views under `<VIEW_PREFIX>` point
+  to a different source table (for example, `agent_events` instead of
+  `<TABLE_ID>`). Do **not** reuse them blindly — ask the user whether to
+  replace them via `--dry-run` → `views create-all` or choose a fresh
+  `<VIEW_PREFIX>`.
+- **If `unverified` is non-empty:** One or more views' `view_query` could not
+  be parsed statically (for example, a hand-tuned view with unusual SQL).
+  Inspect the view definition with the user before deciding whether to reuse
+  or replace it.
 - **If any view is missing (or the user asks to refresh):** Run the read-only
   `--dry-run` preview directly (no approval needed to preview; zero BigQuery
   calls):
@@ -205,14 +312,28 @@ print("EXISTING_VIEWS_OK" if not missing else f"MISSING_VIEWS {missing}")
     --dataset-id "<DATASET_ID>" \
     --table-id "<TABLE_ID>" \
     --prefix "<VIEW_PREFIX>" \
-    [--denied-column "<COL>"] \
     --dry-run \
     --format table
   ```
+  *(Pass repeatable `--denied-column "<COL>"` if hiding restricted columns.)*
+
   Inspect the output table (`key`, `name`, `target`, `action`, `denied_columns`,
-  `error`) and confirm no unexpected `error` rows exist. Note that `--dry-run`
-  performs zero BigQuery calls and applying runs `CREATE OR REPLACE VIEW`
-  (replacing any existing views with the same names in `<DATASET_ID>`).
+  `error`) and verify:
+  1. No unexpected `error` rows exist.
+  2. Every one of the 4 required Streamlit ADK views
+     (`<VIEW_PREFIX>llm_responses`, `<VIEW_PREFIX>tool_starts`,
+     `<VIEW_PREFIX>tool_completions`, `<VIEW_PREFIX>tool_errors`) appears with
+     `action == "CREATE OR REPLACE VIEW"`. If any of the 4 is `skip` or
+     `error` (for instance because `--denied-column` excluded `content`,
+     `latency_ms`, or `attributes`), **STOP** instead of applying an incomplete
+     set — Grafana, Looker Studio, Power BI, Web via `SELECT *`, MCP App, and
+     BQCA also read those columns in SQL, so recommend restoring/granting access
+     to those payload columns or querying only the permitted columns of
+     `agent_events` with custom SQL.
+
+  Note that `--dry-run` performs zero BigQuery calls and applying runs
+  `CREATE OR REPLACE VIEW` (replacing any existing views with the same names in
+  `<DATASET_ID>`).
 
 ### 2b. Obtain Explicit User Approval, Then Apply
 Pause and show the dry-run plan to the user for explicit approval before running
@@ -224,9 +345,10 @@ Pause and show the dry-run plan to the user for explicit approval before running
   --dataset-id "<DATASET_ID>" \
   --table-id "<TABLE_ID>" \
   --prefix "<VIEW_PREFIX>" \
-  [--denied-column "<COL>"] \
   --format json 2>/tmp/bqaa-views-create.stderr
 ```
+*(Include the same `--denied-column` flags if used in Step 2a.)*
+
 - **Important:** `views create-all` catches per-view errors, logs tracebacks to
   `stderr`, omits failed views from stdout JSON (returning `{}` if every view
   fails), and still exits `0`. Compare the returned JSON keys against the
@@ -261,32 +383,46 @@ STREAMLIT_LAZY_TABS=true
   `GOOGLE_APPLICATION_CREDENTIALS=dashboards/streamlit/sa-key.json` line —
   comment it out or remove it when using ADC.
 
-### 3b. Launch on Loopback (`127.0.0.1:8501`) in the Background
-First verify port `8501` is free (if `curl -fsS http://127.0.0.1:8501/_stcore/health`
-already succeeds, ask before stopping the existing process or pick another port
-so Step 4 does not probe the wrong server):
+### 3b. Launch on Loopback (`127.0.0.1:<PORT>`) in the Background
+Pick `<PORT>` (default `8501`) and use the **same** value in the launch
+command, Step 4c, and the handoff/stop instructions. First verify TCP port
+`<PORT>` is free (if any listener accepts a TCP connection, ask before stopping
+the existing process or pick another `<PORT>` and re-check, so Step 4 does not
+probe the wrong server):
 ```bash
-curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null 2>&1 \
-  && echo "PORT_8501_IN_USE — stop existing server or pick another port" \
-  || echo "PORT_8501_FREE"
+.venv/bin/python -c '
+import errno, socket, sys
+port = int("<PORT>")
+with socket.socket() as s:
+  s.settimeout(1.0)
+  err = s.connect_ex(("127.0.0.1", port))
+if err == 0:
+  print(f"PORT_{port}_IN_USE — ask before stopping existing listener or pick another port")
+  sys.exit(1)
+if err == errno.ECONNREFUSED:
+  print(f"PORT_{port}_FREE")
+  sys.exit(0)
+print(f"PORT_{port}_PROBE_ERROR ({errno.errorcode.get(err, err)}) — cannot confirm port is free")
+sys.exit(1)
+'
 ```
 Then launch Streamlit from `dashboards/streamlit/` (so `.streamlit/config.toml`
 applies loopback `127.0.0.1`, headless mode, and disabled telemetry) pinning
-`--server.port 8501`:
+`--server.port "<PORT>"`:
 - **Preferred (agent hosts with a daemon runner):** Use your host's built-in
   background/daemon task runner (regular non-background shell commands often
   reap `nohup ... &` child process groups on exit):
   ```bash
-  cd dashboards/streamlit && ../../.venv/bin/streamlit run app.py --server.port 8501
+  cd dashboards/streamlit && ../../.venv/bin/streamlit run app.py --server.port "<PORT>"
   ```
 - **Fallback (persistent interactive shell only):**
   ```bash
-  (cd dashboards/streamlit && nohup ../../.venv/bin/streamlit run app.py --server.port 8501 >/tmp/bqaa-streamlit.log 2>&1 & echo $! > /tmp/bqaa-streamlit.pid)
+  (cd dashboards/streamlit && nohup ../../.venv/bin/streamlit run app.py --server.port "<PORT>" >/tmp/bqaa-streamlit.log 2>&1 & echo $! > /tmp/bqaa-streamlit.pid)
   ```
 - **If your host has neither a daemon runner nor a persistent shell:** Hand the
-  launch command (`cd dashboards/streamlit && ../../.venv/bin/streamlit run app.py --server.port 8501`)
+  launch command (`cd "<REPO_ROOT>/dashboards/streamlit" && ../../.venv/bin/streamlit run app.py --server.port "<PORT>"`)
   to the user to run in their terminal before continuing to Step 4.
-*(If launching from the repo root instead, pass `--server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false`.)*
+*(If launching from the repo root instead, pass `--server.address 127.0.0.1 --server.port "<PORT>" --server.headless true --browser.gatherUsageStats false`.)*
 
 ---
 
@@ -295,65 +431,121 @@ applies loopback `127.0.0.1`, headless mode, and disabled telemetry) pinning
 Do **not** stop at "command exited 0" or `/_stcore/health` alone (`/_stcore/health`
 does not execute `app.py` or load `.env`). Complete all three checks:
 
-1. **Table health (`doctor`):** `bq-agent-sdk doctor --format json` reports
-   `schema.status == "ok"` (or `"warning"` with only `missing: ["content_parts"]`
-   on a seeded ADK table) with expected `event_coverage` (on BQCA, missing-event
-   warnings for the 5 ADK-only types are expected/non-blocking).
-2. **Streamlit `.env` auth & 0-byte queryability check across all required views/tables (mirrors `app.py` env precedence):**
-   Loads `dashboards/streamlit/.env` with `override=False` and the same
-   relative `GOOGLE_APPLICATION_CREDENTIALS` path resolution as `app.py`, then
-   dry-runs every BigQuery view/table Streamlit queries (0 bytes billed; proves
-   existence, SQL validity, and permissions under the active credentials):
-   ```bash
-   .venv/bin/python -c '
-   import os
-   from pathlib import Path
-   from dotenv import load_dotenv
-   from google.cloud import bigquery
+### 4a. Table Health (`doctor`)
+Re-run `doctor` exactly as in Step 1c (add `--location "<LOCATION>"` if the
+dataset is outside `US`):
+```bash
+# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
+.venv/bin/bq-agent-sdk doctor \
+  --project-id "<PROJECT_ID>" \
+  --dataset-id "<DATASET_ID>" \
+  --table-id "<TABLE_ID>" \
+  --format json
+```
+Confirm it reports `schema.status == "ok"` (or `"warning"` with only
+`missing: ["content_parts"]` on either a seeded ADK table or a BQCA 15-column
+table) with expected `event_coverage` (on BQCA, missing-event warnings for the
+5 ADK-only types are expected/non-blocking). On a
+`require_partition_filter=True` table, an `event_coverage` `400` error about a
+missing `timestamp` filter is **expected and non-blocking** when `schema.status`
+is OK (`doctor` queries coverage with `WHERE TRUE`); Step 4b's bounded
+dry-run confirms queryability. If the user wants actual event-type counts on
+such a table, preview this bounded query (prints estimated bytes while
+`dry = True`) and set `dry = False` only after **explicit user approval**
+(it is billed):
+```bash
+# Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
+.venv/bin/python -c '
+from google.cloud import bigquery
+dry = True  # set to False only after explicit user approval (billed query)
+c = bigquery.Client(project="<PROJECT_ID>")
+ds = c.get_dataset("<PROJECT_ID>.<DATASET_ID>")
+sql = (
+    "SELECT event_type, COUNT(*) AS n FROM `<PROJECT_ID>.<DATASET_ID>.<TABLE_ID>`"
+    " WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)"
+    " GROUP BY event_type ORDER BY n DESC"
+)
+cfg = bigquery.QueryJobConfig(dry_run=dry)
+job = c.query(sql, job_config=cfg, location=ds.location)
+if dry:
+  print("ESTIMATED_BYTES", job.total_bytes_processed)
+else:
+  for row in job.result():
+    print(row.event_type, row.n)
+'
+```
 
-   dash_dir = Path("dashboards/streamlit").resolve()
-   load_dotenv(dash_dir / ".env")
-   sa = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-   if sa and not os.path.isabs(sa):
-     for base in (dash_dir, dash_dir.parent.parent):
-       if (base / sa).exists():
-         os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(base / sa)
-         break
+### 4b. Streamlit `.env` Auth & 0-Byte Queryability Check
+Matches the default `.env` + shell precedence (`app.py` also honors
+`?profile=` URL overrides, `BQAA_DASHBOARD_SKIP_DOTENV`, and a second
+`load_dotenv()`). Resolves relative `GOOGLE_APPLICATION_CREDENTIALS` paths the
+same way as `app.py`, then dry-runs every BigQuery view/table Streamlit
+queries with a bounded `timestamp` predicate (0 bytes billed; supports tables
+with `require_partition_filter=True` and non-`US` dataset locations). If the
+user will open `?profile=bqca` while `.env` defaults to the ADK surface, prefix
+this command with `BQAA_PROFILE=bqca` so it checks the BQCA table
+(`load_dotenv` does not override variables already set in the shell):
+```bash
+.venv/bin/python -c '
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+from google.cloud import bigquery
 
-   proj = os.environ["BQ_PROJECT_ID"]
-   ds = os.environ["BQ_DATASET_ID"]
-   profile = (os.environ.get("BQAA_PROFILE") or "adk").lower()
-   if profile == "bqca":
-     tbl = os.environ.get("BQCA_TABLE_ID") or os.environ.get("BQ_TABLE_ID") or "bqca_prompt_response_logs"
-     targets = [f"{proj}.{ds}.{tbl}"]
-   else:
-     tbl = os.environ.get("BQ_TABLE_ID") or "agent_events"
-     prefix = os.environ.get("BQ_VIEW_PREFIX", "adk_")
-     adk_views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
-     targets = [f"{proj}.{ds}.{tbl}"] + [f"{proj}.{ds}.{prefix}{v}" for v in adk_views]
+dash_dir = Path("dashboards/streamlit").resolve()
+load_dotenv(dash_dir / ".env")
+sa = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+if sa and not os.path.isabs(sa):
+  for base in (dash_dir, dash_dir.parent.parent):
+    if (base / sa).exists():
+      os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(base / sa)
+      break
 
-   client = bigquery.Client(project=proj)
-   cfg = bigquery.QueryJobConfig(dry_run=True)
-   for t in targets:
-     client.query(f"SELECT 1 FROM `{t}` LIMIT 1", job_config=cfg)
-     print("QUERYABLE_OK", t)
-   '
-   ```
-3. **Dashboard server healthy (retry loop + process & log check):**
-   ```bash
-   for i in $(seq 1 15); do
-     if curl -fsS http://127.0.0.1:8501/_stcore/health; then
-       echo ""
-       break
-     fi
-     sleep 1
-   done
-   ```
-   Confirm the background task is still running (or `kill -0 "$(cat /tmp/bqaa-streamlit.pid)"`
-   if using the `nohup` fallback) and its output contains
-   `URL: http://127.0.0.1:8501` with no `Error`, `Traceback`, or `already in use`
-   lines (Streamlit prints `URL:` rather than `Local URL:` when `server.address`
-   is pinned to `127.0.0.1`). Share the local URL (`http://127.0.0.1:8501`, or
-   `http://127.0.0.1:8501/?profile=bqca` for BQCA) along with the exact stop
-   command (stop the host background task, run `kill "$(cat /tmp/bqaa-streamlit.pid)"`
-   for `nohup`, or press `Ctrl-C` if user-launched).
+proj = os.environ["BQ_PROJECT_ID"]
+ds = os.environ["BQ_DATASET_ID"]
+profile = (os.environ.get("BQAA_PROFILE") or "adk").strip().lower()
+if profile == "bqca":
+  tbl = os.environ.get("BQCA_TABLE_ID") or os.environ.get("BQ_TABLE_ID") or "bqca_prompt_response_logs"
+  targets = [f"{proj}.{ds}.{tbl}"]
+else:
+  tbl = os.environ.get("BQ_TABLE_ID") or "agent_events"
+  prefix = os.environ.get("BQ_VIEW_PREFIX", "adk_")
+  adk_views = ["llm_responses", "tool_starts", "tool_completions", "tool_errors"]
+  targets = [f"{proj}.{ds}.{tbl}"] + [f"{proj}.{ds}.{prefix}{v}" for v in adk_views]
+
+client = bigquery.Client(project=proj)
+ds_loc = client.get_dataset(f"{proj}.{ds}").location
+cfg = bigquery.QueryJobConfig(dry_run=True)
+for t in targets:
+  client.query(
+      f"SELECT 1 FROM `{t}` WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) LIMIT 1",
+      job_config=cfg,
+      location=ds_loc,
+  )
+  print("QUERYABLE_OK", t)
+'
+```
+
+### 4c. Dashboard Server Health (Retry Loop + Process & Log Check)
+Use the same `<PORT>` chosen in Step 3b:
+```bash
+healthy=0
+for i in $(seq 1 15); do
+  if curl -fsS "http://127.0.0.1:<PORT>/_stcore/health"; then
+    echo ""
+    healthy=1
+    break
+  fi
+  sleep 1
+done
+test "$healthy" -eq 1
+```
+Confirm the background task is still running (or `kill -0 "$(cat /tmp/bqaa-streamlit.pid)"`
+if using the `nohup` fallback) and its output (or `tail -n 50 /tmp/bqaa-streamlit.log`
+for `nohup`) contains
+`URL: http://127.0.0.1:<PORT>` with no `Error`, `Traceback`, or `already in use`
+lines (Streamlit prints `URL:` rather than `Local URL:` when `server.address`
+is pinned to `127.0.0.1`). Share the local URL (`http://127.0.0.1:<PORT>`, or
+`http://127.0.0.1:<PORT>/?profile=bqca` for BQCA) along with the exact stop
+command (stop the host background task, run `kill "$(cat /tmp/bqaa-streamlit.pid)"`
+for `nohup`, or press `Ctrl-C` if user-launched).

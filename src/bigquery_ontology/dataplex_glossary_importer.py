@@ -915,22 +915,36 @@ _NO_PAGE = object()
 _NO_PAGES = object()
 
 
+def _location_values(value: Any) -> Any:
+  """Return one unreachable-locations field as an iterable of locations."""
+  if not value:
+    return ()
+  if isinstance(value, (bytes, bytearray)):
+    return (bytes(value).decode("utf-8", "replace"),)
+  if isinstance(value, str):
+    return (value,)
+  return value
+
+
 def _check_reachable(operation: str, page: Any) -> None:
   """Raise when a list page or its raw service response is incomplete.
 
   Any entry counts, even a blank one: an empty or whitespace-only marker
   still says the result is partial, so it is shown by its ``repr``.
   """
-  unreachable = list(getattr(page, "unreachable_locations", None) or ())
+  unreachable = list(
+      _location_values(getattr(page, "unreachable_locations", None))
+  )
   raw_page = getattr(page, "raw_page", None)
   if isinstance(raw_page, Mapping):
-    unreachable.extend(raw_page.get("unreachableLocations") or ())
-    unreachable.extend(raw_page.get("unreachable_locations") or ())
+    unreachable.extend(_location_values(raw_page.get("unreachableLocations")))
+    unreachable.extend(_location_values(raw_page.get("unreachable_locations")))
   else:
+    raw_unreachable = _location_values(
+        getattr(raw_page, "unreachable_locations", None)
+    )
     try:
-      raw_unreachable = iter(
-          getattr(raw_page, "unreachable_locations", None) or ()
-      )
+      raw_unreachable = iter(raw_unreachable)
     except TypeError:
       pass
     else:

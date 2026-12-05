@@ -18,6 +18,7 @@ import dataclasses
 from datetime import datetime
 from datetime import timezone
 import json
+import types
 
 from google.cloud.bigquery.table import Row
 import pytest
@@ -230,6 +231,154 @@ class TestSpan:
 
     assert [part.text for part in span.content_parts] == ["first", "second"]
     assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
+  def test_from_bigquery_row_accepts_old_sequence_content_parts(self):
+    class OldSequence:
+
+      def __getitem__(self, index):
+        parts = (
+            {"mime_type": "text/plain", "text": "first"},
+            {"mime_type": "text/plain", "text": "second"},
+        )
+        return parts[index]
+
+    span = Span.from_bigquery_row({"content_parts": OldSequence()})
+
+    assert [part.text for part in span.content_parts] == ["first", "second"]
+    assert all(isinstance(part, ContentPart) for part in span.content_parts)
+
+  def test_from_bigquery_row_ignores_bigquery_row_content_parts(self):
+    parts = Row(
+        ("text/plain", "x"),
+        {"mime_type": 0, "text": 1},
+    )
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert span.content_parts == []
+
+    nested_parts = Row(
+        ("text/plain", "x", {"uri": "gs://bucket/obj"}, {"k": "v"}),
+        {
+            "mime_type": 0,
+            "text": 1,
+            "object_ref": 2,
+            "part_attributes": 3,
+        },
+    )
+
+    nested_span = Span.from_bigquery_row({"content_parts": nested_parts})
+
+    assert nested_span.content_parts == []
+
+  def test_from_bigquery_row_reads_bigquery_row_content_part_elements(self):
+    parts = [
+        Row(
+            ("text/plain", "x"),
+            {"mime_type": 0, "text": 1},
+        ),
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert len(span.content_parts) == 1
+    assert span.content_parts[0].text == "x"
+    assert span.content_parts[0].mime_type == "text/plain"
+
+  def test_from_bigquery_row_reads_bigquery_row_object_ref(self):
+    row_object_ref = Row(
+        ("gs://bucket/obj", "v1", "auth", {"k": "v"}),
+        {"uri": 0, "version": 1, "authorizer": 2, "details": 3},
+    )
+    parts = [
+        Row(
+            ("row with row", row_object_ref),
+            {"text": 0, "object_ref": 1},
+        ),
+        {"text": "dict with row", "object_ref": row_object_ref},
+        Row(
+            (
+                "row with dict",
+                {
+                    "uri": "gs://bucket/obj",
+                    "version": "v1",
+                    "authorizer": "auth",
+                    "details": {"k": "v"},
+                },
+            ),
+            {"text": 0, "object_ref": 1},
+        ),
+        {
+            "text": "dict with mapping",
+            "object_ref": types.MappingProxyType(
+                {
+                    "uri": "gs://bucket/obj",
+                    "version": "v1",
+                    "authorizer": "auth",
+                    "details": {"k": "v"},
+                }
+            ),
+        },
+        {
+            "text": "dict with partial row",
+            "object_ref": Row(("gs://bucket/obj",), {"uri": 0}),
+        },
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == [
+        "row with row",
+        "dict with row",
+        "row with dict",
+        "dict with mapping",
+        "dict with partial row",
+    ]
+    for part in span.content_parts[:4]:
+      assert part.object_ref == ObjectRef(
+          uri="gs://bucket/obj",
+          version="v1",
+          authorizer="auth",
+          details={"k": "v"},
+      )
+    assert span.content_parts[4].object_ref == ObjectRef(uri="gs://bucket/obj")
+
+  @pytest.mark.parametrize(
+      "object_ref",
+      [None, "gs://x", [], {}, Row((), {})],
+  )
+  def test_from_bigquery_row_ignores_missing_or_non_mapping_object_ref(
+      self, object_ref
+  ):
+    span = Span.from_bigquery_row(
+        {"content_parts": [{"text": "kept", "object_ref": object_ref}]}
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_ignores_pandas_na_object_ref(self):
+    pd = pytest.importorskip("pandas")
+
+    span = Span.from_bigquery_row(
+        {"content_parts": [{"text": "kept", "object_ref": pd.NA}]}
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_ignores_non_mapping_content_part_elements(self):
+    parts = [
+        "text",
+        {"mime_type": "text/plain", "text": "kept"},
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == ["kept"]
+
+  def test_from_bigquery_row_ignores_non_iterable_content_parts(self):
+    span = Span.from_bigquery_row({"content_parts": object()})
+
+    assert span.content_parts == []
 
   def test_from_bigquery_row_normalizes_nullable_content_and_attributes(self):
     pd = pytest.importorskip("pandas")
