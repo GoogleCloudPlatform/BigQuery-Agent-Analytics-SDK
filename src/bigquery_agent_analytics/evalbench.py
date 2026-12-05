@@ -3540,9 +3540,9 @@ def _normalize_tool_calls(value: Any) -> list[dict[str, Any]]:
     error = _json_safe(_structured(call.get("error")))
     status = _usable_text(call.get("status"))
     if (
-        error is None
+        _usable_text(error) is None
         and status is not None
-        and status.lower()
+        and status.strip().lower()
         not in {
             "completed",
             "ok",

@@ -2043,6 +2043,164 @@ def test_plain_mock_pages_ignore_undeclared_raw_page(
 
 
 @pytest.mark.parametrize(
+    "list_method, items_field, item_factory, operation",
+    [
+        (
+            "list_glossary_categories",
+            "categories",
+            _category,
+            "ListGlossaryCategories",
+        ),
+        (
+            "list_glossary_terms",
+            "terms",
+            _term,
+            "ListGlossaryTerms",
+        ),
+    ],
+    ids=["categories", "terms"],
+)
+def test_raw_page_unreachable_locations_property_type_error_propagates(
+    list_method, items_field, item_factory, operation
+):
+  class RawPage:
+
+    @property
+    def unreachable_locations(self):
+      raise TypeError("raw unreachable property failed")
+
+  page = types.SimpleNamespace(
+      **{
+          items_field: [item_factory("first")],
+          "unreachable_locations": [],
+          "raw_page": RawPage(),
+      }
+  )
+  pager = FakePager([page], items_field)
+  client = FakeGlossaryClient()
+  setattr(client, list_method, lambda request=None, **kw: pager)
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      f"Dataplex {operation} failed: TypeError: "
+      "raw unreachable property failed"
+  )
+  assert isinstance(info.value.__cause__, TypeError)
+  assert str(info.value.__cause__) == "raw unreachable property failed"
+
+
+@pytest.mark.parametrize(
+    "list_method, items_field, item_factory, operation",
+    [
+        (
+            "list_glossary_categories",
+            "categories",
+            _category,
+            "ListGlossaryCategories",
+        ),
+        (
+            "list_glossary_terms",
+            "terms",
+            _term,
+            "ListGlossaryTerms",
+        ),
+    ],
+    ids=["categories", "terms"],
+)
+def test_raw_page_unreachable_locations_bool_type_error_propagates(
+    list_method, items_field, item_factory, operation
+):
+  class BoolRaisingLocations:
+
+    def __bool__(self):
+      raise TypeError("raw unreachable truth test failed")
+
+    def __iter__(self):
+      return iter(["us-east1"])
+
+  page = types.SimpleNamespace(
+      **{
+          items_field: [item_factory("first")],
+          "unreachable_locations": [],
+          "raw_page": types.SimpleNamespace(
+              unreachable_locations=BoolRaisingLocations()
+          ),
+      }
+  )
+  pager = FakePager([page], items_field)
+  client = FakeGlossaryClient()
+  setattr(client, list_method, lambda request=None, **kw: pager)
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      f"Dataplex {operation} failed: TypeError: "
+      "raw unreachable truth test failed"
+  )
+  assert isinstance(info.value.__cause__, TypeError)
+  assert str(info.value.__cause__) == "raw unreachable truth test failed"
+
+
+@pytest.mark.parametrize(
+    "list_method, items_field, item_factory, operation",
+    [
+        (
+            "list_glossary_categories",
+            "categories",
+            _category,
+            "ListGlossaryCategories",
+        ),
+        (
+            "list_glossary_terms",
+            "terms",
+            _term,
+            "ListGlossaryTerms",
+        ),
+    ],
+    ids=["categories", "terms"],
+)
+@pytest.mark.parametrize(
+    "source",
+    ["page", "mapping_camel", "mapping_snake", "attribute_raw_page"],
+    ids=["page", "mapping-camel", "mapping-snake", "attribute-raw-page"],
+)
+@pytest.mark.parametrize(
+    "value",
+    ["us-east1", b"us-east1", bytearray(b"us-east1")],
+    ids=["str", "bytes", "bytearray"],
+)
+def test_unreachable_location_scalar_is_one_decoded_location(
+    list_method, items_field, item_factory, operation, source, value
+):
+  page_values = {
+      items_field: [item_factory("first")],
+      "unreachable_locations": value if source == "page" else [],
+  }
+  if source == "mapping_camel":
+    page_values["raw_page"] = {"unreachableLocations": value}
+  elif source == "mapping_snake":
+    page_values["raw_page"] = {"unreachable_locations": value}
+  elif source == "attribute_raw_page":
+    page_values["raw_page"] = types.SimpleNamespace(unreachable_locations=value)
+  page = types.SimpleNamespace(**page_values)
+  pager = FakePager([page], items_field)
+  client = FakeGlossaryClient()
+  setattr(client, list_method, lambda request=None, **kw: pager)
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      f"Dataplex {operation} could not reach location(s) us-east1, so its "
+      "result is incomplete; refusing to emit a partial ontology. Retry "
+      "the import later."
+  )
+
+
+@pytest.mark.parametrize(
     "list_method, items_key, item_factory, operation",
     [
         (
