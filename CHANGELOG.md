@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raising `AttributeError`. It also reads a part's `object_ref` when it arrives
   as a BigQuery `Row` or another non-dict mapping instead of leaving
   `object_ref` as `None`; a pandas `NA` `object_ref` now reads as no reference
-  instead of raising `TypeError`. (#729 / #735)
+  instead of raising `TypeError`. (#729, #735 / #738)
 - Published native `content_parts` text nested too deeply to decode now
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /

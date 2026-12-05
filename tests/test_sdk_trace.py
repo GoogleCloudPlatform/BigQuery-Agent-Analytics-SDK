@@ -73,6 +73,45 @@ class _UnconvertibleMapping:
 collections.abc.Mapping.register(_UnconvertibleMapping)
 
 
+class _RegisteredMapping:
+
+  def __init__(self, values):
+    self._values = values
+
+  def __getitem__(self, key):
+    return self._values[key]
+
+  def __iter__(self):
+    return iter(self._values)
+
+  def __len__(self):
+    return len(self._values)
+
+
+collections.abc.Mapping.register(_RegisteredMapping)
+
+
+class _BrokenRegisteredMapping:
+
+  def __iter__(self):
+    return iter(("ab",))
+
+
+collections.abc.Mapping.register(_BrokenRegisteredMapping)
+
+
+class _EmptyRegisteredMapping:
+
+  def __getitem__(self, key):
+    raise KeyError(key)
+
+  def __iter__(self):
+    return iter(())
+
+
+collections.abc.Mapping.register(_EmptyRegisteredMapping)
+
+
 class TestSpan:
   """Tests for Span class."""
 
@@ -370,7 +409,7 @@ class TestSpan:
       )
     assert span.content_parts[4].object_ref == ObjectRef(uri="gs://bucket/obj")
 
-  def test_from_bigquery_row_reads_object_ref_mapping_without_get(self):
+  def test_from_bigquery_row_reads_protobuf_struct(self):
     struct_pb2 = pytest.importorskip("google.protobuf.struct_pb2")
     struct_object_ref = struct_pb2.Struct()
     struct_object_ref.update(
@@ -386,6 +425,23 @@ class TestSpan:
     parts = [
         {"text": "dict with struct", "object_ref": struct_object_ref},
         struct_part,
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == [
+        "dict with struct",
+        "struct part",
+    ]
+    assert span.content_parts[0].object_ref == ObjectRef(
+        uri="gs://bucket/struct", version="v1", authorizer="auth"
+    )
+    assert span.content_parts[1].object_ref == ObjectRef(
+        uri="gs://bucket/nested-struct"
+    )
+
+  def test_from_bigquery_row_reads_mapping_without_get(self):
+    parts = [
         {
             "text": "dict with get-less mapping",
             "object_ref": _MappingWithoutGet(
@@ -409,23 +465,57 @@ class TestSpan:
     span = Span.from_bigquery_row({"content_parts": parts})
 
     assert [part.text for part in span.content_parts] == [
-        "dict with struct",
-        "struct part",
         "dict with get-less mapping",
         "get-less mapping part",
     ]
     assert span.content_parts[0].object_ref == ObjectRef(
-        uri="gs://bucket/struct", version="v1", authorizer="auth"
-    )
-    assert span.content_parts[1].object_ref == ObjectRef(
-        uri="gs://bucket/nested-struct"
-    )
-    assert span.content_parts[2].object_ref == ObjectRef(
         uri="gs://bucket/get-less", version="v2", authorizer="other-auth"
     )
-    assert span.content_parts[3].object_ref == ObjectRef(
+    assert span.content_parts[1].object_ref == ObjectRef(
         uri="gs://bucket/nested-get-less"
     )
+
+  def test_from_bigquery_row_reads_registered_mapping_without_get(self):
+    part = _RegisteredMapping(
+        {
+            "text": "registered mapping part",
+            "object_ref": _RegisteredMapping({"uri": "gs://bucket/registered"}),
+        }
+    )
+
+    span = Span.from_bigquery_row({"content_parts": [part]})
+
+    assert span.content_parts == [
+        ContentPart(
+            text="registered mapping part",
+            object_ref=ObjectRef(uri="gs://bucket/registered"),
+        )
+    ]
+
+  def test_from_bigquery_row_skips_broken_registered_mapping(self):
+    broken = _BrokenRegisteredMapping()
+
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                broken,
+                {"text": "kept", "object_ref": broken},
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_ignores_empty_registered_object_ref(self):
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                {"text": "kept", "object_ref": _EmptyRegisteredMapping()}
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
 
   def test_from_bigquery_row_skips_unconvertible_mappings(self):
     unconvertible = _UnconvertibleMapping()

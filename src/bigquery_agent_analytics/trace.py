@@ -852,7 +852,9 @@ def _as_get_mapping(value: Any) -> Any:
   if callable(getattr(value, "get", None)):
     return value
   try:
-    return dict(value)
+    if callable(getattr(value, "keys", None)):
+      return dict(value)
+    return {key: value[key] for key in value}
   except (TypeError, ValueError, KeyError):
     return None
 
@@ -1069,7 +1071,7 @@ class Span:
             or _is_bigquery_row(obj_ref_raw)
         ) and obj_ref_raw:
           obj_ref_mapping = _as_get_mapping(obj_ref_raw)
-          if obj_ref_mapping is not None:
+          if obj_ref_mapping:
             obj_ref = ObjectRef(
                 uri=obj_ref_mapping.get("uri"),
                 version=obj_ref_mapping.get("version"),
