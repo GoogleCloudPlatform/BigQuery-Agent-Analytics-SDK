@@ -13,9 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   iterable, including lists, tuples, one-dimensional NumPy arrays, pandas
   Series, generators and objects iterable through `__getitem__`. A
   zero-dimensional NumPy array reads as no parts instead of raising; strings,
-  bytes, bytearrays, mappings and BigQuery Row (STRUCT) values are still not
-  read as parts, and non-mapping elements, such as a stray string in a list,
-  are skipped instead of failing the row. (#631 / #707, #712 / #728)
+  bytes, bytearrays, mappings and a single top-level BigQuery `Row` (STRUCT)
+  value are still not read as collections of parts. Elements that are neither
+  mappings nor BigQuery `Row`s, such as a stray string, a custom record object
+  or a pandas Series used as an individual part, are skipped instead of failing
+  the row; `Row` elements in a list are read as parts. Direct callers with
+  such `.get`-only records should convert them with `dict(...)` or
+  `.to_dict()` first; before #728 they were read through `.get`. (#631 / #707,
+  #712 / #728)
+- `Span.from_bigquery_row()` now reads a content part's `object_ref` when it
+  is a BigQuery `Row` (as inside a `Row` part) or another non-dict mapping,
+  instead of leaving `object_ref` as `None`; a pandas `NA` `object_ref` now
+  reads as no reference instead of raising `TypeError`. (#729)
 - Published native `content_parts` text nested too deeply to decode now
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /
