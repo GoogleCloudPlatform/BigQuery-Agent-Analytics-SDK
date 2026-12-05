@@ -207,8 +207,8 @@ change (#663).
   durations become their text, including for nested values. Answers, replay and
   `format_output` therefore read them like decoded JSON, while a top-level NumPy
   NaN or NaT reads as missing. A nested NumPy NaN becomes `None`, so inside an
-  answer it prints `null` instead of a bare `NaN`, and a NumPy floating scalar
-  such as `np.float64('nan')` in `response` is treated as JSON `null` so
+  answer it prints `null` instead of a bare `NaN`, and a NumPy floating NaN
+  scalar such as `np.float64('nan')` in `response` is treated as JSON `null` so
   `final_response` can fall back to an earlier answer instead of returning `"NaN"`
   (#631 / #675).
 - `TraceEvent.from_bigquery_row()` reads a null or non-string `event_type` as
