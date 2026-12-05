@@ -719,6 +719,32 @@ def test_from_agent_events_copies_each_row_once(monkeypatch) -> None:
     assert stored is not event
 
 
+def test_from_agent_events_copies_reused_row_buffer_before_advancing() -> None:
+  def gen():
+    row = {}
+    for event in (
+        _event("reused-row", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+        _event("reused-row", "AGENT_COMPLETED", None, offset=1),
+    ):
+      row.clear()
+      row.update(event)
+      yield row
+
+  run = NativeAgentEventsRun.from_agent_events(
+      gen(), source_table=_SOURCE_TABLE, job_id=_JOB_ID
+  )
+
+  assert [row["event_type"] for row in run.source_events] == [
+      "USER_MESSAGE_RECEIVED",
+      "AGENT_COMPLETED",
+  ]
+  published = run.to_agent_event_rows(import_version="v1")
+  assert [row["event_type"] for row in published] == [
+      "USER_MESSAGE_RECEIVED",
+      "AGENT_COMPLETED",
+  ]
+
+
 def test_abbreviated_numpy_parts_hash_the_complete_normalized_values() -> None:
   np = pytest.importorskip("numpy")
   pd = pytest.importorskip("pandas")

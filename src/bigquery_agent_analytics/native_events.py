@@ -1460,7 +1460,7 @@ class NativeAgentEventsRun(EvalBenchRun):
         location=location,
         snapshot_at=snapshot_at,
         source_table=source_table,
-        source_events=tuple(events),
+        source_events=events,
     )
 
   # Replaces (does not extend) the EvalBench-source reader: the native path
