@@ -695,6 +695,56 @@ def test_rejected_constructor_leaves_single_pass_content_parts_unread(
   ]
 
 
+@pytest.mark.parametrize("failure", ["page_timeout", "malformed_row"])
+def test_failed_construction_leaves_single_pass_content_parts_unread(
+    failure,
+) -> None:
+  np = pytest.importorskip("numpy")
+  pd = pytest.importorskip("pandas")
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=np.array(
+              [{"text": pd.NA}, {"text": "tail"}], dtype=object
+          ).flat,
+      ),
+  )
+  if failure == "page_timeout":
+
+    def failed_rows():
+      yield from rows
+      raise RuntimeError("page timeout")
+
+    events = failed_rows()
+    expected_error = RuntimeError
+  else:
+    events = [*rows, ("one",)]
+    expected_error = ValueError
+
+  with pytest.raises(expected_error):
+    NativeAgentEventsRun.from_agent_events(
+        events,
+        source_table=_SOURCE_TABLE,
+        job_id=_JOB_ID,
+    )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      rows,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+  published = run.to_agent_event_rows(import_version="v1")
+
+  assert published[1]["content_parts"] == [
+      {"text": None},
+      {"text": "tail"},
+  ]
+
+
 def test_from_agent_events_copies_each_row_once(monkeypatch) -> None:
   events = _stuck_events() + _gold_events()
   copied_inputs = []
