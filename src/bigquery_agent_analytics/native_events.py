@@ -749,6 +749,11 @@ class NativeAgentEventsRun(EvalBenchRun):
   )
 
   def __post_init__(self) -> None:
+    object.__setattr__(
+        self,
+        "source_events",
+        tuple(_copy_source_event(row) for row in self.source_events),
+    )
     if self.results or self.scores or self.config_rows:
       raise ValueError(
           "NativeAgentEventsRun reads no EvalBench source tables; results,"
@@ -1772,6 +1777,20 @@ def _content_parts(value: Any) -> list[Any]:
     return [_json_safe(part) for part in value if isinstance(part, Mapping)]
   except TypeError:
     return []
+
+
+def _copy_source_event(event: Mapping[str, Any]) -> dict[str, Any]:
+  """Copy one source row, materializing sized single-pass parts once."""
+  row = dict(event)
+  raw = row.get("content_parts")
+  if not isinstance(raw, collections.abc.Sized):
+    return row
+  try:
+    if iter(raw) is raw:
+      row["content_parts"] = list(raw)
+  except TypeError:
+    pass
+  return row
 
 
 def _contains_pandas_sentinel(value: Any) -> bool:
