@@ -749,11 +749,6 @@ class NativeAgentEventsRun(EvalBenchRun):
   )
 
   def __post_init__(self) -> None:
-    object.__setattr__(
-        self,
-        "source_events",
-        tuple(_copy_source_event(row) for row in self.source_events),
-    )
     if self.results or self.scores or self.config_rows:
       raise ValueError(
           "NativeAgentEventsRun reads no EvalBench source tables; results,"
@@ -766,6 +761,11 @@ class NativeAgentEventsRun(EvalBenchRun):
           f" source project/dataset {self.project_id!r}."
           f"{self.evalbench_dataset!r}"
       )
+    object.__setattr__(
+        self,
+        "source_events",
+        tuple(_copy_source_event(row) for row in self.source_events),
+    )
 
   @property
   def source_project(self) -> str:
@@ -1460,7 +1460,7 @@ class NativeAgentEventsRun(EvalBenchRun):
         location=location,
         snapshot_at=snapshot_at,
         source_table=source_table,
-        source_events=tuple(dict(event) for event in events),
+        source_events=events,
     )
 
   # Replaces (does not extend) the EvalBench-source reader: the native path
