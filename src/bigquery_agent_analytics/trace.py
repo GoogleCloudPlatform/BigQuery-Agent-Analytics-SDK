@@ -847,6 +847,16 @@ def _is_bigquery_row(value: Any) -> bool:
   return isinstance(row_type, type) and isinstance(value, row_type)
 
 
+def _as_get_mapping(value: Any) -> Any:
+  """Returns a mapping that supports ``get``."""
+  if callable(getattr(value, "get", None)):
+    return value
+  try:
+    return dict(value)
+  except (TypeError, ValueError, KeyError):
+    return None
+
+
 class EventType(Enum):
   """Standard event types logged by the analytics plugin."""
 
@@ -967,8 +977,13 @@ class Span:
     bytearray, mapping, or single BigQuery ``Row`` yields no parts. Each element
     of ``content_parts`` must be a mapping or BigQuery ``Row`` to become a part.
     Other elements, including custom records, pandas Series, and strings, are
-    skipped silently; convert them first with ``dict(...)`` or ``.to_dict()``.
-    A part's ``object_ref`` may be a mapping or BigQuery ``Row``. For an
+    skipped silently. For a get-only record, build a dictionary of part fields,
+    such as ``{"text": record.get("text"), ...}``; use ``.to_dict()`` for a
+    pandas Series. A part's ``object_ref`` may be a mapping or BigQuery ``Row``.
+    An empty mapping or ``Row``, ``None``, NaN, or pandas ``NA`` gives
+    ``object_ref=None``. A mapping without ``.get``, such as a protobuf
+    ``Struct``, is read through ``dict(...)``. A mapping that cannot be
+    converted is skipped as a part or gives ``object_ref=None``. For an
     old-style sequence, ``IndexError`` or ``StopIteration`` from
     ``__getitem__`` ends iteration, while other errors such as ``KeyError``
     propagate.
@@ -1044,18 +1059,23 @@ class Span:
             p
         ):
           continue
+        p = _as_get_mapping(p)
+        if p is None:
+          continue
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
         if (
             isinstance(obj_ref_raw, collections.abc.Mapping)
             or _is_bigquery_row(obj_ref_raw)
         ) and obj_ref_raw:
-          obj_ref = ObjectRef(
-              uri=obj_ref_raw.get("uri"),
-              version=obj_ref_raw.get("version"),
-              authorizer=obj_ref_raw.get("authorizer"),
-              details=obj_ref_raw.get("details"),
-          )
+          obj_ref_mapping = _as_get_mapping(obj_ref_raw)
+          if obj_ref_mapping is not None:
+            obj_ref = ObjectRef(
+                uri=obj_ref_mapping.get("uri"),
+                version=obj_ref_mapping.get("version"),
+                authorizer=obj_ref_mapping.get("authorizer"),
+                details=obj_ref_mapping.get("details"),
+            )
         content_parts.append(
             ContentPart(
                 mime_type=p.get("mime_type"),
