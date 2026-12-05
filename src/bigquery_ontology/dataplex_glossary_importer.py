@@ -916,7 +916,14 @@ _NO_PAGES = object()
 
 
 def _location_values(value: Any) -> Any:
-  """Return one unreachable-locations field as an iterable of locations."""
+  """Normalize empty values and a scalar str/bytes/bytearray into a tuple.
+
+  A falsy value gives ``()``. A ``str`` gives a one-item tuple, and
+  ``bytes`` or ``bytearray`` give a one-item tuple of the value decoded
+  as UTF-8 (invalid bytes replaced). Anything else is returned
+  unchanged, even a non-iterable such as ``17``, and the caller decides
+  how to treat it.
+  """
   if not value:
     return ()
   if isinstance(value, (bytes, bytearray)):
