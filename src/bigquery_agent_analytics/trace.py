@@ -960,7 +960,19 @@ class Span:
 
   @classmethod
   def from_bigquery_row(cls, row: dict[str, Any]) -> Span:
-    """Creates a Span from a BigQuery row dictionary."""
+    """Creates a Span from a BigQuery row dictionary.
+
+    ``content_parts`` accepts an iterable such as a list, tuple, NumPy array,
+    or old-style sequence with integer ``__getitem__``. A string, bytes,
+    bytearray, mapping, or single BigQuery ``Row`` yields no parts. Each element
+    of ``content_parts`` must be a mapping or BigQuery ``Row`` to become a part.
+    Other elements, including custom records, pandas Series, and strings, are
+    skipped silently; convert them first with ``dict(...)`` or ``.to_dict()``.
+    A part's ``object_ref`` may be a mapping or BigQuery ``Row``. For an
+    old-style sequence, ``IndexError`` or ``StopIteration`` from
+    ``__getitem__`` ends iteration, while other errors such as ``KeyError``
+    propagate.
+    """
     row_content = row.get("content")
     content = _from_numpy(row_content)
     if isinstance(row_content, str):  # a NumPy str_ is a str too
@@ -1034,7 +1046,10 @@ class Span:
           continue
         obj_ref = None
         obj_ref_raw = p.get("object_ref")
-        if obj_ref_raw and isinstance(obj_ref_raw, dict):
+        if (
+            isinstance(obj_ref_raw, collections.abc.Mapping)
+            or _is_bigquery_row(obj_ref_raw)
+        ) and obj_ref_raw:
           obj_ref = ObjectRef(
               uri=obj_ref_raw.get("uri"),
               version=obj_ref_raw.get("version"),
