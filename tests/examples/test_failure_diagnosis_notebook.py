@@ -28,6 +28,7 @@ import json
 from pathlib import Path
 import re
 import socket
+from types import SimpleNamespace
 
 from google.cloud import bigquery
 import pytest
@@ -397,7 +398,8 @@ def _without_nested_selects(select_list: str) -> str:
   index = 0
   while index < len(select_list):
     if select_list[index] != "(" or not re.match(
-        r"\s*(?i:SELECT|WITH)\b", select_list[index + 1 :]
+        r"\s*(?i:SELECT\b|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\()",
+        select_list[index + 1 :],
     ):
       index += 1
       continue
@@ -583,8 +585,8 @@ def test_fake_client_respects_root_agent_member_case(member, expected):
         "t.root_agent_name IS NOT NULL) AS has_root FROM events",
         "SELECT (SELECT JSON_VALUE(attributes, '$.root_agent_name') "
         "AS _x FROM t LIMIT 1) AS y FROM events",
-        "SELECT session_id, (WITH x AS (SELECT 1) "
-        "SELECT root_agent_name FROM x) AS r FROM events",
+        "SELECT session_id, (WITH x AS (SELECT 'alpha' AS root_agent_name) "
+        "SELECT x.root_agent_name FROM x) AS r FROM events",
     ],
 )
 def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
@@ -595,12 +597,19 @@ def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
   ]
 
 
-def test_fake_client_rejects_unsupported_root_agent_projection():
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+        "_root_agent FROM events",
+        "SELECT session_id, LOWER(WITH(r AS JSON_VALUE(attributes, "
+        "'$.root_agent_name'), IF(r = '', 'unknown', r))) _root_agent "
+        "FROM events",
+    ],
+)
+def test_fake_client_rejects_unsupported_root_agent_projection(sql):
   client = _FakeClient([_row("a", "1")])
-  client.query(
-      "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
-      "_root_agent FROM events"
-  )
+  client.query(sql)
   with pytest.raises(AssertionError, match="unsupported root_agent_name"):
     client.result()
 
@@ -663,14 +672,13 @@ def test_fetch_session_rows_full_sql_with_all_filters(ns):
   ]
 
 
-@pytest.mark.filterwarnings("ignore:Unknown type:FutureWarning")
 def test_query_parameters_distinguishes_array_from_scalar():
-  array_config = bigquery.QueryJobConfig(
+  array_config = SimpleNamespace(
       query_parameters=[
           bigquery.ArrayQueryParameter("session_ids", "STRING", ["a", "b"])
       ]
   )
-  scalar_config = bigquery.QueryJobConfig(
+  scalar_config = SimpleNamespace(
       query_parameters=[
           bigquery.ScalarQueryParameter(
               "session_ids", "ARRAY<STRING>", ["a", "b"]
