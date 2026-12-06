@@ -84,6 +84,7 @@ from .categorical_evaluator import DEFAULT_RESULTS_TABLE
 from .categorical_evaluator import flatten_results_to_rows
 from .categorical_evaluator import parse_categorical_row
 from .categorical_evaluator import parse_classify_row
+from .categorical_evaluator import resolve_ai_generate_endpoint
 from .evaluators import _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE as AI_GENERATE_JUDGE_BATCH_QUERY
 from .evaluators import _escape_sql_quoted
 from .evaluators import _LEGACY_LLM_JUDGE_BATCH_QUERY as LLM_JUDGE_BATCH_QUERY
@@ -3232,7 +3233,9 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=endpoint,
+        endpoint=resolve_ai_generate_endpoint(
+            self.project_id, endpoint, self.location
+        ),
         connection_id=connection_id,
     )
 
@@ -3280,7 +3283,9 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=endpoint,
+        endpoint=resolve_ai_generate_endpoint(
+            self.project_id, endpoint, self.location
+        ),
         temperature=config.temperature,
         connection_id=connection_id,
         max_output_tokens=config.max_output_tokens,
