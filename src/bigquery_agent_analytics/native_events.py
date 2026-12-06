@@ -78,6 +78,7 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 from datetime import datetime
 import json
+import sys
 from typing import Any, Optional
 import uuid
 
@@ -744,7 +745,9 @@ class NativeAgentEventsRun(EvalBenchRun):
 
   Subclasses overriding ``__post_init__`` must call ``super().__post_init__()``
   before reading ``source_events``. Until then it is the caller's iterable as
-  passed; afterwards it is a tuple of copied rows.
+  passed; afterwards it is a tuple of copied rows. NumPy ``ndarray.flat``
+  parts are snapshotted from their base array as each row is copied, without
+  advancing the caller's iterator.
   """
 
   source_table: str = ""
@@ -1783,12 +1786,18 @@ def _content_parts(value: Any) -> list[Any]:
 
 
 def _copy_source_event(event: Mapping[str, Any]) -> dict[str, Any]:
-  """Shallow-copy one source row before advancing its caller iterable."""
-  return dict(event)
+  """Copy one row, snapshotting NumPy flat parts before advancing its source."""
+  copied = dict(event)
+  raw = copied.get("content_parts")
+  numpy = sys.modules.get("numpy")
+  flatiter = getattr(numpy, "flatiter", None)
+  if isinstance(flatiter, type) and isinstance(raw, flatiter):
+    copied["content_parts"] = list(numpy.asarray(raw.base).flat[raw.index :])
+  return copied
 
 
 def _materialize_single_pass_parts(row: dict[str, Any]) -> None:
-  """Materialize sized single-pass parts in an already copied source row."""
+  """Materialize other sized single-pass parts after every row is copied."""
   raw = row.get("content_parts")
   if not isinstance(raw, collections.abc.Sized):
     return
