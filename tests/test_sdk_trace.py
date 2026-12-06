@@ -112,6 +112,34 @@ class _EmptyRegisteredMapping:
 collections.abc.Mapping.register(_EmptyRegisteredMapping)
 
 
+class _ShortRegisteredMapping:
+
+  def __init__(self):
+    self._columns = ("uri",)
+    self._values = ()
+
+  def __getitem__(self, key):
+    return self._values[self._columns.index(key)]
+
+  def __iter__(self):
+    return iter(self._columns)
+
+  def __len__(self):
+    return len(self._columns)
+
+
+collections.abc.Mapping.register(_ShortRegisteredMapping)
+
+
+class _ShortKeysRegisteredMapping(_ShortRegisteredMapping):
+
+  def keys(self):
+    return self._columns
+
+
+collections.abc.Mapping.register(_ShortKeysRegisteredMapping)
+
+
 class TestSpan:
   """Tests for Span class."""
 
@@ -511,6 +539,52 @@ class TestSpan:
         {
             "content_parts": [
                 {"text": "kept", "object_ref": _EmptyRegisteredMapping()}
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_ignores_short_registered_object_ref(self):
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                {"text": "kept", "object_ref": _ShortRegisteredMapping()}
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_ignores_short_keys_registered_object_ref(self):
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                {"text": "kept", "object_ref": _ShortKeysRegisteredMapping()}
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_skips_short_registered_mapping(self):
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                _ShortRegisteredMapping(),
+                {"text": "kept"},
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_skips_short_keys_registered_mapping(self):
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                _ShortKeysRegisteredMapping(),
+                {"text": "kept"},
             ]
         }
     )
