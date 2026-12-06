@@ -2215,3 +2215,73 @@ class TestEnrichmentBaseFilter:
       assert base.start_time is None
       assert base.root_agent_name == "skill-evolution-lab"
       assert base.custom_labels == {"run": "lab_1"}
+
+
+class TestDefaultEvalModel:
+  """The judge must not default to a model retired on Vertex AI.
+
+  gemini-2.5-flash was retired on Vertex AI on 2026-10-20 and on the Gemini
+  API on 2026-12-01, so a stock run must not fall back to it.
+  """
+
+  _RETIRED = "gemini-2.5-flash"
+
+  @pytest.fixture(autouse=True)
+  def _isolate_config(self, monkeypatch):
+    """_load_config mutates module globals and os.environ; restore both."""
+    for name in (
+        "PROJECT_ID",
+        "DATASET_ID",
+        "TABLE_ID",
+        "DATASET_LOCATION",
+        "EVAL_MODEL_ID",
+    ):
+      monkeypatch.setattr(quality_report_module, name, None)
+    for name in ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_LOCATION"):
+      # setenv first so monkeypatch records a teardown even if the key was
+      # unset; _load_config()'s os.environ.setdefault() is then undone.
+      monkeypatch.setenv(name, "x")
+      monkeypatch.delenv(name)
+
+  def test_default_constant_is_not_retired(self):
+    assert quality_report_module.DEFAULT_EVAL_MODEL == "gemini-3.8-flash"
+
+  def test_load_config_default_is_not_retired(self, monkeypatch):
+    for name in ("PROJECT_ID", "DATASET_ID", "TABLE_ID", "DATASET_LOCATION"):
+      monkeypatch.setenv(name, "x")
+    monkeypatch.delenv("EVAL_MODEL_ID", raising=False)
+    monkeypatch.setattr(quality_report_module, "EVAL_MODEL_ID", None)
+    quality_report_module._load_config()
+    assert quality_report_module.EVAL_MODEL_ID != self._RETIRED
+    assert quality_report_module.EVAL_MODEL_ID == "gemini-3.8-flash"
+
+  def test_load_config_env_override_still_wins(self, monkeypatch):
+    for name in ("PROJECT_ID", "DATASET_ID", "TABLE_ID", "DATASET_LOCATION"):
+      monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("EVAL_MODEL_ID", "my-model")
+    monkeypatch.setattr(quality_report_module, "EVAL_MODEL_ID", None)
+    quality_report_module._load_config()
+    assert quality_report_module.EVAL_MODEL_ID == "my-model"
+
+  def test_no_retired_default_left_in_source(self):
+    path = os.path.join(
+        os.path.dirname(__file__), "..", "scripts", "quality_report.py"
+    )
+    with open(path, encoding="utf-8") as f:
+      assert self._RETIRED not in f.read()
+
+  def test_generate_quality_report_fallback_uses_default(self, monkeypatch):
+    seen = {}
+
+    def fake_run_evaluation(**kwargs):
+      seen.update(kwargs)
+      raise RuntimeError("stop")
+
+    monkeypatch.setattr(quality_report_module, "PROJECT_ID", "x")
+    monkeypatch.delenv("EVAL_MODEL_ID", raising=False)
+    monkeypatch.setattr(
+        quality_report_module, "run_evaluation", fake_run_evaluation
+    )
+    with pytest.raises(RuntimeError):
+      quality_report_module.generate_quality_report(["s1"])
+    assert seen["model"] == quality_report_module.DEFAULT_EVAL_MODEL
