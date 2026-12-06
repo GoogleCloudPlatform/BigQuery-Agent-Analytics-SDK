@@ -408,27 +408,97 @@ def test_mode_help_explains_unloadable_registry(monkeypatch, capsys):
   assert "registry not loaded" in help_text
 
 
-def test_default_models_are_not_retired(monkeypatch):
+_MODEL_ENV_VARS = ("SKILL_EVOLUTION_MODEL_ID", "EVOLUTION_MODEL_ID")
+_RETIREMENT_SAFE_MODEL = "gemini-3.8-flash"
+
+
+def _defaults_in_clean_env(code):
+  """Run ``code`` in a fresh interpreter without the model env overrides.
+
+  ``evolve``/``coevolve`` (and ``agent.MODEL_ID``) bind their defaults
+  from the environment at import time, so an in-process check would see
+  whatever modules are already cached in ``sys.modules`` and whatever
+  ``EVOLUTION_MODEL_ID`` the caller happens to have exported.
+  """
+  import subprocess
+
+  env = {k: v for k, v in os.environ.items() if k not in _MODEL_ENV_VARS}
+  # agent.py resolves a project at import; avoid an ADC lookup.
+  env.setdefault("PROJECT_ID", "test-project")
+  env["PYTHONPATH"] = os.pathsep.join(
+      p for p in (_JOB_DIR, env.get("PYTHONPATH")) if p
+  )
+  out = subprocess.run(
+      [sys.executable, "-c", textwrap.dedent(code)],
+      env=env,
+      capture_output=True,
+      text=True,
+      check=True,
+  )
+  return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_default_models_are_not_retired():
   # gemini-2.5-pro / gemini-2.5-flash were retired on Vertex AI on
   # 2026-10-20; a stock deployment must not fall back to them.
-  import inspect
+  defaults = _defaults_in_clean_env(
+      """
+      import inspect, json
+      from skill_evolution_job import bottleneck, coevolve, config, evolve
 
-  from skill_evolution_job import bottleneck
-  from skill_evolution_job import coevolve
+      def default(fn):
+        return inspect.signature(fn).parameters["model_id"].default
+
+      cfg = config.get_config()
+      print(json.dumps({
+          "config.skill_evolution_model_id": cfg.skill_evolution_model_id,
+          "config.evolution_model_id": cfg.evolution_model_id,
+          "evolve.evolve": default(evolve.evolve),
+          "coevolve.coevolve": default(coevolve.coevolve),
+          "bottleneck.detect_bottleneck": default(
+              bottleneck.detect_bottleneck
+          ),
+      }))
+      """
+  )
+  for name, value in defaults.items():
+    assert value == _RETIREMENT_SAFE_MODEL, name
+
+
+def test_evolve_cli_default_model_is_not_retired(tmp_path, monkeypatch):
   from skill_evolution_job import evolve
 
-  monkeypatch.delenv("SKILL_EVOLUTION_MODEL_ID", raising=False)
-  monkeypatch.delenv("EVOLUTION_MODEL_ID", raising=False)
-  cfg = config.get_config()
-  assert cfg.skill_evolution_model_id == "gemini-3.8-flash"
-  assert cfg.evolution_model_id == "gemini-3.8-flash"
+  seen = {}
 
-  for fn in (evolve.evolve, coevolve.coevolve):
-    default = inspect.signature(fn).parameters["model_id"].default
-    assert default == "gemini-3.8-flash", fn.__name__
-  default = (
-      inspect.signature(bottleneck.detect_bottleneck)
-      .parameters["model_id"]
-      .default
+  def fake_evolve(**kwargs):
+    seen.update(kwargs)
+    return "evolved"
+
+  monkeypatch.setattr(evolve, "evolve", fake_evolve)
+  monkeypatch.setattr(
+      sys,
+      "argv",
+      [
+          "evolve",
+          "--report",
+          "report.json",
+          "--skill-dir",
+          "skill",
+          "-o",
+          str(tmp_path / "SKILL.md"),
+      ],
   )
-  assert default == "gemini-3.8-flash"
+  evolve._main()
+  assert seen["model_id"] == _RETIREMENT_SAFE_MODEL
+
+
+def test_agent_default_model_is_not_retired():
+  pytest.importorskip("google.adk")
+  defaults = _defaults_in_clean_env(
+      """
+      import json
+      from skill_evolution_job import agent
+      print(json.dumps({"agent.MODEL_ID": agent.MODEL_ID}))
+      """
+  )
+  assert defaults["agent.MODEL_ID"] == _RETIREMENT_SAFE_MODEL
