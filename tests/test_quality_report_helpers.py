@@ -2215,3 +2215,37 @@ class TestEnrichmentBaseFilter:
       assert base.start_time is None
       assert base.root_agent_name == "skill-evolution-lab"
       assert base.custom_labels == {"run": "lab_1"}
+
+
+class TestDefaultEvalModel:
+  """The judge must not default to a model retired on Vertex AI.
+
+  gemini-2.5-flash was retired on Vertex AI on 2026-10-20 and on the Gemini
+  API on 2026-12-01, so a stock run must not fall back to it.
+  """
+
+  _RETIRED = "gemini-2.5-flash"
+
+  def test_load_config_default_is_not_retired(self, monkeypatch):
+    for name in ("PROJECT_ID", "DATASET_ID", "TABLE_ID", "DATASET_LOCATION"):
+      monkeypatch.setenv(name, "x")
+    monkeypatch.delenv("EVAL_MODEL_ID", raising=False)
+    monkeypatch.setattr(quality_report_module, "EVAL_MODEL_ID", None)
+    quality_report_module._load_config()
+    assert quality_report_module.EVAL_MODEL_ID != self._RETIRED
+    assert quality_report_module.EVAL_MODEL_ID == "gemini-3.8-flash"
+
+  def test_load_config_env_override_still_wins(self, monkeypatch):
+    for name in ("PROJECT_ID", "DATASET_ID", "TABLE_ID", "DATASET_LOCATION"):
+      monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("EVAL_MODEL_ID", "my-model")
+    monkeypatch.setattr(quality_report_module, "EVAL_MODEL_ID", None)
+    quality_report_module._load_config()
+    assert quality_report_module.EVAL_MODEL_ID == "my-model"
+
+  def test_no_retired_default_left_in_source(self):
+    path = os.path.join(
+        os.path.dirname(__file__), "..", "scripts", "quality_report.py"
+    )
+    with open(path, encoding="utf-8") as f:
+      assert self._RETIRED not in f.read()

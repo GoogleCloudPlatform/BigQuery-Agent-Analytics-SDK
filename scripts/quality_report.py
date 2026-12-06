@@ -26,7 +26,7 @@ Required environment variables:
     DATASET_LOCATION - BigQuery dataset location (e.g. us-central1)
 
 Optional environment variables:
-    EVAL_MODEL_ID    - Model for evaluation (default: gemini-2.5-flash)
+    EVAL_MODEL_ID    - Model for evaluation (default: gemini-3.8-flash)
     GOOGLE_CLOUD_PROJECT  - GCP project for Vertex AI (defaults to PROJECT_ID)
     GOOGLE_CLOUD_LOCATION - Vertex AI location (default: global)
 
@@ -211,7 +211,7 @@ def _load_config():
   DATASET_ID = _require_env("DATASET_ID")
   TABLE_ID = _require_env("TABLE_ID")
   DATASET_LOCATION = _require_env("DATASET_LOCATION")
-  EVAL_MODEL_ID = os.getenv("EVAL_MODEL_ID", "gemini-2.5-flash")
+  EVAL_MODEL_ID = os.getenv("EVAL_MODEL_ID", "gemini-3.8-flash")
 
 
 PROJECT_ID = None
@@ -1572,7 +1572,7 @@ def generate_quality_report(
   Args:
       session_ids: BigQuery session IDs to evaluate.
       model: Eval model override (default: EVAL_MODEL_ID env or
-          gemini-2.5-flash).
+          gemini-3.8-flash).
       eval_spec: Optional eval spec dict ({scope, ground_truth, golden_qa}).
           When None, ``eval/data/eval_spec.json`` is auto-discovered.
 
@@ -1584,7 +1584,7 @@ def generate_quality_report(
   if PROJECT_ID is None:
     _load_config()
   if not model:
-    model = os.getenv("EVAL_MODEL_ID", "gemini-2.5-flash")
+    model = os.getenv("EVAL_MODEL_ID", "gemini-3.8-flash")
   t0 = time.time()
   result = run_evaluation(
       session_ids=session_ids,
@@ -1642,7 +1642,7 @@ def run_evaluation_from_conversations(
   if eval_spec is None:
     eval_spec = _load_eval_spec()
   model = (
-      model or EVAL_MODEL_ID or os.getenv("EVAL_MODEL_ID", "gemini-2.5-flash")
+      model or EVAL_MODEL_ID or os.getenv("EVAL_MODEL_ID", "gemini-3.8-flash")
   )
   metrics = get_eval_metrics(eval_spec=eval_spec, eval_config=eval_config)
   cat_config = CategoricalEvaluationConfig(
@@ -4848,7 +4848,7 @@ Custom metrics (overrides auto-discovered eval/eval_config.json):
       "--model",
       type=str,
       default=None,
-      help="Model for evaluation (default: EVAL_MODEL_ID or gemini-2.5-flash)",
+      help="Model for evaluation (default: EVAL_MODEL_ID or gemini-3.8-flash)",
   )
   parser.add_argument(
       "--report",
