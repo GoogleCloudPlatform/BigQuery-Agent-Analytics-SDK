@@ -1793,12 +1793,10 @@ def _copy_source_event(event: Mapping[str, Any]) -> dict[str, Any]:
     return copied
   numpy = sys.modules.get("numpy")
   flatiter = getattr(numpy, "flatiter", None)
-  if (
-      isinstance(flatiter, type)
-      and isinstance(raw, flatiter)
-      and len(raw) == numpy.asarray(raw.base).size
-  ):
-    copied["content_parts"] = list(numpy.asarray(raw.base).flat[raw.index :])
+  if isinstance(flatiter, type) and isinstance(raw, flatiter):
+    base = numpy.asarray(raw.base)
+    if len(raw) == base.size:
+      copied["content_parts"] = list(base.flat[raw.index :])
   return copied
 
 
