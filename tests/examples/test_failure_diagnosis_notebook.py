@@ -391,8 +391,9 @@ def _without_nested_selects(select_list: str) -> str:
   """Removes parenthesized SELECT subqueries from an outer select list.
 
   This limited test fake does not understand string literals or comments, so
-  quoted parentheses can confuse it. A CTE name must be unquoted (``\w+``) or
-  backtick-quoted without escaped backticks.
+  quoted parentheses can confuse it. A CTE name must be a bare word or
+  backtick-quoted without escaped backticks. A bare name needs whitespace
+  before AS, while a closing backtick already ends a quoted name.
   """
   chunks = []
   cursor = 0
@@ -591,10 +592,13 @@ def test_fake_client_respects_root_agent_member_case(member, expected):
         "AS _x FROM t LIMIT 1) AS y FROM events",
         "SELECT session_id, (WITH x AS (SELECT 'alpha' AS root_agent_name) "
         "SELECT x.root_agent_name FROM x) AS r FROM events",
+        "SELECT session_id, (WITH x AS(SELECT 'alpha' AS root_agent_name) "
+        "SELECT x.root_agent_name FROM x) AS r FROM events",
         "SELECT session_id, (WITH `x` AS (SELECT 'alpha' AS root_agent_name) "
         "SELECT `x`.root_agent_name FROM `x`) AS r FROM events",
         "SELECT session_id, (WITH RECURSIVE `x`AS (SELECT 'alpha' AS "
-        "root_agent_name) SELECT `x`.root_agent_name FROM `x`) AS r FROM events",
+        "root_agent_name) SELECT `x`.root_agent_name FROM `x`) AS r "
+        "FROM events",
     ],
 )
 def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
