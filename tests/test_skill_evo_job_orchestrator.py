@@ -406,3 +406,29 @@ def test_mode_help_explains_unloadable_registry(monkeypatch, capsys):
   help_text = " ".join(capsys.readouterr().out.split())
   assert "--mode" in help_text
   assert "registry not loaded" in help_text
+
+
+def test_default_models_are_not_retired(monkeypatch):
+  # gemini-2.5-pro / gemini-2.5-flash were retired on Vertex AI on
+  # 2026-10-20; a stock deployment must not fall back to them.
+  import inspect
+
+  from skill_evolution_job import bottleneck
+  from skill_evolution_job import coevolve
+  from skill_evolution_job import evolve
+
+  monkeypatch.delenv("SKILL_EVOLUTION_MODEL_ID", raising=False)
+  monkeypatch.delenv("EVOLUTION_MODEL_ID", raising=False)
+  cfg = config.get_config()
+  assert cfg.skill_evolution_model_id == "gemini-3.8-flash"
+  assert cfg.evolution_model_id == "gemini-3.8-flash"
+
+  for fn in (evolve.evolve, coevolve.coevolve):
+    default = inspect.signature(fn).parameters["model_id"].default
+    assert default == "gemini-3.8-flash", fn.__name__
+  default = (
+      inspect.signature(bottleneck.detect_bottleneck)
+      .parameters["model_id"]
+      .default
+  )
+  assert default == "gemini-3.8-flash"
