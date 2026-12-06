@@ -18,13 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mappings nor BigQuery `Row`s, such as a stray string, a custom record object
   or a pandas Series used as an individual part, are skipped instead of failing
   the row; `Row` elements in a list are read as parts. Direct callers with
-  such `.get`-only records should convert them with `dict(...)` or
-  `.to_dict()` first; before #728 they were read through `.get`. (#631 / #707,
-  #712 / #728)
-- `Span.from_bigquery_row()` now reads a content part's `object_ref` when it
-  is a BigQuery `Row` (as inside a `Row` part) or another non-dict mapping,
-  instead of leaving `object_ref` as `None`; a pandas `NA` `object_ref` now
-  reads as no reference instead of raising `TypeError`. (#729)
+  such `.get`-only records should build an explicit dictionary of part fields,
+  for example `{"text": record.get("text"), ...}`; callers with a pandas Series
+  should use `.to_dict()` first. Before #728 they were read through `.get`.
+  (#631 / #707, #712 / #728)
+- `Span.from_bigquery_row()` now reads a content part that is itself a mapping
+  without `.get`, such as a protobuf `Struct`, through `dict(...)` instead of
+  raising `AttributeError`. It also reads a part's `object_ref` when it arrives
+  as a BigQuery `Row` or another non-dict mapping instead of leaving
+  `object_ref` as `None`; a pandas `NA` `object_ref` now reads as no reference
+  instead of raising `TypeError`. (#729, #735 / #738)
 - Published native `content_parts` text nested too deeply to decode now
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /

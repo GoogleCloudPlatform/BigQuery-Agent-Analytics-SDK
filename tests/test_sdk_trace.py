@@ -14,6 +14,7 @@
 
 """Tests for the SDK trace module."""
 
+import collections.abc
 import dataclasses
 from datetime import datetime
 from datetime import timezone
@@ -44,6 +45,71 @@ from bigquery_agent_analytics.trace import UNSET
 
 def _bigquery_row(**values):
   return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
+
+
+class _MappingWithoutGet(collections.abc.Mapping):
+  get = None
+
+  def __init__(self, values):
+    self._values = values
+
+  def __getitem__(self, key):
+    return self._values[key]
+
+  def __iter__(self):
+    return iter(self._values)
+
+  def __len__(self):
+    return len(self._values)
+
+
+class _UnconvertibleMapping:
+  get = None
+
+  def __iter__(self):
+    return iter(("not-a-pair",))
+
+
+collections.abc.Mapping.register(_UnconvertibleMapping)
+
+
+class _RegisteredMapping:
+
+  def __init__(self, values):
+    self._values = values
+
+  def __getitem__(self, key):
+    return self._values[key]
+
+  def __iter__(self):
+    return iter(self._values)
+
+  def __len__(self):
+    return len(self._values)
+
+
+collections.abc.Mapping.register(_RegisteredMapping)
+
+
+class _BrokenRegisteredMapping:
+
+  def __iter__(self):
+    return iter(("ab",))
+
+
+collections.abc.Mapping.register(_BrokenRegisteredMapping)
+
+
+class _EmptyRegisteredMapping:
+
+  def __getitem__(self, key):
+    raise KeyError(key)
+
+  def __iter__(self):
+    return iter(())
+
+
+collections.abc.Mapping.register(_EmptyRegisteredMapping)
 
 
 class TestSpan:
@@ -343,9 +409,131 @@ class TestSpan:
       )
     assert span.content_parts[4].object_ref == ObjectRef(uri="gs://bucket/obj")
 
+  def test_from_bigquery_row_reads_protobuf_struct(self):
+    struct_pb2 = pytest.importorskip("google.protobuf.struct_pb2")
+    struct_object_ref = struct_pb2.Struct()
+    struct_object_ref.update(
+        {"uri": "gs://bucket/struct", "version": "v1", "authorizer": "auth"}
+    )
+    struct_part = struct_pb2.Struct()
+    struct_part.update(
+        {
+            "text": "struct part",
+            "object_ref": {"uri": "gs://bucket/nested-struct"},
+        }
+    )
+    parts = [
+        {"text": "dict with struct", "object_ref": struct_object_ref},
+        struct_part,
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == [
+        "dict with struct",
+        "struct part",
+    ]
+    assert span.content_parts[0].object_ref == ObjectRef(
+        uri="gs://bucket/struct", version="v1", authorizer="auth"
+    )
+    assert span.content_parts[1].object_ref == ObjectRef(
+        uri="gs://bucket/nested-struct"
+    )
+
+  def test_from_bigquery_row_reads_mapping_without_get(self):
+    parts = [
+        {
+            "text": "dict with get-less mapping",
+            "object_ref": _MappingWithoutGet(
+                {
+                    "uri": "gs://bucket/get-less",
+                    "version": "v2",
+                    "authorizer": "other-auth",
+                }
+            ),
+        },
+        _MappingWithoutGet(
+            {
+                "text": "get-less mapping part",
+                "object_ref": _MappingWithoutGet(
+                    {"uri": "gs://bucket/nested-get-less"}
+                ),
+            }
+        ),
+    ]
+
+    span = Span.from_bigquery_row({"content_parts": parts})
+
+    assert [part.text for part in span.content_parts] == [
+        "dict with get-less mapping",
+        "get-less mapping part",
+    ]
+    assert span.content_parts[0].object_ref == ObjectRef(
+        uri="gs://bucket/get-less", version="v2", authorizer="other-auth"
+    )
+    assert span.content_parts[1].object_ref == ObjectRef(
+        uri="gs://bucket/nested-get-less"
+    )
+
+  def test_from_bigquery_row_reads_registered_mapping_without_get(self):
+    part = _RegisteredMapping(
+        {
+            "text": "registered mapping part",
+            "object_ref": _RegisteredMapping({"uri": "gs://bucket/registered"}),
+        }
+    )
+
+    span = Span.from_bigquery_row({"content_parts": [part]})
+
+    assert span.content_parts == [
+        ContentPart(
+            text="registered mapping part",
+            object_ref=ObjectRef(uri="gs://bucket/registered"),
+        )
+    ]
+
+  def test_from_bigquery_row_skips_broken_registered_mapping(self):
+    broken = _BrokenRegisteredMapping()
+
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                broken,
+                {"text": "kept", "object_ref": broken},
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_ignores_empty_registered_object_ref(self):
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                {"text": "kept", "object_ref": _EmptyRegisteredMapping()}
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
+  def test_from_bigquery_row_skips_unconvertible_mappings(self):
+    unconvertible = _UnconvertibleMapping()
+
+    span = Span.from_bigquery_row(
+        {
+            "content_parts": [
+                unconvertible,
+                {"text": "kept", "object_ref": unconvertible},
+            ]
+        }
+    )
+
+    assert span.content_parts == [ContentPart(text="kept")]
+
   @pytest.mark.parametrize(
       "object_ref",
-      [None, "gs://x", [], {}, Row((), {})],
+      [None, "gs://x", [], {}, Row((), {}), _MappingWithoutGet({})],
   )
   def test_from_bigquery_row_ignores_missing_or_non_mapping_object_ref(
       self, object_ref
