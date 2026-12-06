@@ -391,14 +391,16 @@ def _without_nested_selects(select_list: str) -> str:
   """Removes parenthesized SELECT subqueries from an outer select list.
 
   This limited test fake does not understand string literals or comments, so
-  quoted parentheses can confuse it.
+  quoted parentheses can confuse it. A CTE name must be unquoted (``\w+``) or
+  backtick-quoted without escaped backticks.
   """
   chunks = []
   cursor = 0
   index = 0
   while index < len(select_list):
     if select_list[index] != "(" or not re.match(
-        r"\s*(?i:SELECT\b|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\()",
+        r"\s*(?i:SELECT\b|WITH\s+(?:RECURSIVE\s+)?"
+        r"(?:\w+\s+|`[^`]+`\s*)AS\s*\()",
         select_list[index + 1 :],
     ):
       index += 1
@@ -435,6 +437,8 @@ class _FakeClient:
 
   def result(self):
     sql = self.calls[-1][0]
+    # This fake supports one root alias: exact-case wins, while any recognized
+    # alias suppresses unsupported-projection checks for the full select list.
     projected_root_agent_alias = _projected_root_agent_alias(sql)
     recognized_root_agent_alias = projected_root_agent_alias or (
         _projected_root_agent_alias(sql, case_sensitive_member=False)
@@ -587,6 +591,10 @@ def test_fake_client_respects_root_agent_member_case(member, expected):
         "AS _x FROM t LIMIT 1) AS y FROM events",
         "SELECT session_id, (WITH x AS (SELECT 'alpha' AS root_agent_name) "
         "SELECT x.root_agent_name FROM x) AS r FROM events",
+        "SELECT session_id, (WITH `x` AS (SELECT 'alpha' AS root_agent_name) "
+        "SELECT `x`.root_agent_name FROM `x`) AS r FROM events",
+        "SELECT session_id, (WITH RECURSIVE `x`AS (SELECT 'alpha' AS "
+        "root_agent_name) SELECT `x`.root_agent_name FROM `x`) AS r FROM events",
     ],
 )
 def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
@@ -605,6 +613,9 @@ def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
         "SELECT session_id, LOWER(WITH(r AS JSON_VALUE(attributes, "
         "'$.root_agent_name'), IF(r = '', 'unknown', r))) _root_agent "
         "FROM events",
+        "SELECT session_id, `root_agent_name` FROM (SELECT session_id, "
+        "JSON_VALUE(attributes, '$.root_agent_name') AS root_agent_name "
+        "FROM events)",
     ],
 )
 def test_fake_client_rejects_unsupported_root_agent_projection(sql):
