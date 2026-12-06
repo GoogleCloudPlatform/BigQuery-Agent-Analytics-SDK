@@ -1786,12 +1786,18 @@ def _content_parts(value: Any) -> list[Any]:
 
 
 def _copy_source_event(event: Mapping[str, Any]) -> dict[str, Any]:
-  """Copy one row, snapshotting NumPy flat parts before advancing its source."""
+  """Copy one row, snapshotting flat iterators that cover their whole base."""
   copied = dict(event)
   raw = copied.get("content_parts")
+  if raw is None or isinstance(raw, (list, tuple)):
+    return copied
   numpy = sys.modules.get("numpy")
   flatiter = getattr(numpy, "flatiter", None)
-  if isinstance(flatiter, type) and isinstance(raw, flatiter):
+  if (
+      isinstance(flatiter, type)
+      and isinstance(raw, flatiter)
+      and len(raw) == numpy.asarray(raw.base).size
+  ):
     copied["content_parts"] = list(numpy.asarray(raw.base).flat[raw.index :])
   return copied
 

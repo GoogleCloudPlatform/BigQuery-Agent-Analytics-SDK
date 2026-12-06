@@ -61,15 +61,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NativeAgentEventsRun` checks its arguments before reading `source_events` and
   copies each row once, so `from_agent_events` and `from_bigquery` construction
   peak memory returns to the 0.8.0 level when `content_parts` are ordinary
-  materialized containers such as lists, tuples, or arrays. A NumPy buffer that
-  is reused and refilled for each row and passed as `.flat` now keeps each row's
-  own parts. Validation errors, errors from iterating `source_events`, and
-  `dict(row)` errors leave every parts iterator untouched. NumPy `ndarray.flat`
-  iterators are snapshotted from their base arrays and are never advanced. For
-  other single-pass iterators, materialization starts only after every row is
-  copied, but a later iterator can still raise after an earlier one was
-  consumed. Subclasses that override `__post_init__` must call the base hook
-  before reading `source_events`. (#726 / #732, #737 / #752)
+  materialized containers such as lists, tuples, or arrays. A NumPy buffer
+  reused and refilled for each row and exposed as `.flat` keeps each row's own
+  parts when `source_events` yields each row before the refill (a lazy iterable
+  passed to `from_agent_events` or the constructor). Rows collected first, as
+  `from_bigquery` does, can still share the last values. Validation errors,
+  errors from iterating `source_events`, and `dict(row)` errors leave every
+  parts iterator untouched. NumPy `ndarray.flat` iterators, including
+  `broadcast_to(...).flat`, are snapshotted from their base and never advanced.
+  Iterators from `np.broadcast(...).iters` keep their repeated remaining parts
+  through the deferred path, so on a reused buffer they read the values present
+  after every row is copied. Other single-pass iterators are also deferred, but
+  a later iterator can still raise after an earlier one was consumed.
+  Subclasses that override `__post_init__` must call the base hook before
+  reading `source_events`. (#726 / #732, #737 / #752, #753 / #754)
 
 ## [0.8.0] - 2026-12-01
 
