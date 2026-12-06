@@ -27,6 +27,8 @@ from datetime import timedelta
 from datetime import timezone
 import json
 from pathlib import Path
+import sys
+import types
 
 import pytest
 
@@ -649,6 +651,122 @@ def test_flat_numpy_content_parts_do_not_mutate_callers_row() -> None:
   assert stored_part["text"] is pd.NA
 
 
+def test_reused_numpy_content_parts_buffer_is_snapshotted_per_row() -> None:
+  np = pytest.importorskip("numpy")
+
+  def events():
+    parts = np.empty(1, dtype=object)
+    for text in ("alice", "bob"):
+      parts[:] = [{"text": text}]
+      yield _event(
+          text,
+          "USER_MESSAGE_RECEIVED",
+          {"text": text},
+          content_parts=parts.flat,
+      )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      events(),
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert [
+      (row["session_id"], row["content_parts"][0]["text"])
+      for row in run.to_agent_event_rows(import_version="v1")
+  ] == [("alice", "alice"), ("bob", "bob")]
+
+
+def test_successful_construction_does_not_advance_flat_content_parts() -> None:
+  np = pytest.importorskip("numpy")
+  parts = np.array([{"text": "first"}, {"text": "tail"}], dtype=object).flat
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=parts,
+      ),
+  )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      rows,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert parts.index == 0
+  assert run.source_events[1]["content_parts"] == [
+      {"text": "first"},
+      {"text": "tail"},
+  ]
+
+
+def test_partly_advanced_flat_content_parts_snapshots_only_remaining() -> None:
+  np = pytest.importorskip("numpy")
+  parts = np.array([{"text": "first"}, {"text": "tail"}], dtype=object).flat
+  next(parts)
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=parts,
+      ),
+  )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      rows,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert parts.index == 1
+  assert run.source_events[1]["content_parts"] == [{"text": "tail"}]
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+def test_numpy_matrix_flat_content_parts_snapshot_each_element() -> None:
+  np = pytest.importorskip("numpy")
+  matrix = np.empty((1, 2), dtype=object).view(np.matrix)
+  matrix[0, 0] = {"text": "first"}
+  matrix[0, 1] = {"text": "tail"}
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=matrix.flat,
+      ),
+  )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      rows,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert run.source_events[1]["content_parts"] == [
+      {"text": "first"},
+      {"text": "tail"},
+  ]
+
+
+def test_copy_source_event_ignores_numpy_stub_without_flatiter(
+    monkeypatch,
+) -> None:
+  monkeypatch.setitem(sys.modules, "numpy", types.SimpleNamespace())
+  row = {"content_parts": [{"text": "kept"}]}
+
+  assert native_events._copy_source_event(row) == row
+
+
 @pytest.mark.parametrize(
     "invalid_kwargs",
     [
@@ -701,6 +819,7 @@ def test_failed_construction_leaves_single_pass_content_parts_unread(
 ) -> None:
   np = pytest.importorskip("numpy")
   pd = pytest.importorskip("pandas")
+  parts = np.array([{"text": pd.NA}, {"text": "tail"}], dtype=object).flat
   rows = (
       _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
       _event(
@@ -708,9 +827,7 @@ def test_failed_construction_leaves_single_pass_content_parts_unread(
           "AGENT_COMPLETED",
           None,
           offset=1,
-          content_parts=np.array(
-              [{"text": pd.NA}, {"text": "tail"}], dtype=object
-          ).flat,
+          content_parts=parts,
       ),
   )
   if failure == "page_timeout":
@@ -732,6 +849,7 @@ def test_failed_construction_leaves_single_pass_content_parts_unread(
         job_id=_JOB_ID,
     )
 
+  assert parts.index == 0
   run = NativeAgentEventsRun.from_agent_events(
       rows,
       source_table=_SOURCE_TABLE,
@@ -743,6 +861,7 @@ def test_failed_construction_leaves_single_pass_content_parts_unread(
       {"text": None},
       {"text": "tail"},
   ]
+  assert parts.index == 0
 
 
 def test_from_agent_events_copies_each_row_once(monkeypatch) -> None:

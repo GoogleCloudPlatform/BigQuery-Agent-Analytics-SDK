@@ -60,12 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other rows are unchanged. (#692 / #711)
 - `NativeAgentEventsRun` checks its arguments before reading `source_events` and
   copies each row once, so `from_agent_events` and `from_bigquery` construction
-  peak memory returns to the 0.8.0 level. It reads single-pass `content_parts`
-  such as `ndarray.flat` only after every row has been copied, so a rejected or
-  failed construction (a wrong source project or dataset, an iterable that
-  raises part-way, or a malformed row) leaves them unread for a retry.
-  Subclasses that override `__post_init__` must call the base hook before
-  reading `source_events`. (#726 / #732)
+  peak memory returns to the 0.8.0 level when `content_parts` are ordinary
+  materialized containers such as lists, tuples, or arrays. A NumPy buffer that
+  is reused and refilled for each row and passed as `.flat` now keeps each row's
+  own parts. Validation errors, errors from iterating `source_events`, and
+  `dict(row)` errors leave every parts iterator untouched. NumPy `ndarray.flat`
+  iterators are snapshotted from their base arrays and are never advanced. For
+  other single-pass iterators, materialization starts only after every row is
+  copied, but a later iterator can still raise after an earlier one was
+  consumed. Subclasses that override `__post_init__` must call the base hook
+  before reading `source_events`. (#726 / #732, #737 / #752)
 
 ## [0.8.0] - 2026-12-01
 
