@@ -916,7 +916,7 @@ _NO_PAGES = object()
 
 
 def _location_values(value: Any) -> Any:
-  """Normalize empty values and a scalar str/bytes/bytearray into a tuple.
+  """Normalize falsy values and a scalar str/bytes/bytearray into a tuple.
 
   A falsy value gives ``()``. A ``str`` gives a one-item tuple, and
   ``bytes`` or ``bytearray`` give a one-item tuple of the value decoded
