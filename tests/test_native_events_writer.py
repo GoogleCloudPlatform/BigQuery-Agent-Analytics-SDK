@@ -67,6 +67,66 @@ _GOLD_ANSWER = "There are 0 widgets in stock."
 _POLICY = EvalScorePolicy({"goal_completion": 1.0}, missing_score_fails=True)
 
 
+class _CountingSizedIterator:
+
+  def __init__(self, values):
+    self._values = tuple(values)
+    self._index = 0
+    self.reads = 0
+
+  def __iter__(self):
+    return self
+
+  def __len__(self):
+    return len(self._values)
+
+  def __next__(self):
+    if self._index >= len(self._values):
+      raise StopIteration
+    value = self._values[self._index]
+    self._index += 1
+    self.reads += 1
+    return value
+
+
+def _single_pass_parts(kind):
+  if kind == "numpy_flat":
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    return np.array([{"text": pd.NA}, {"text": "tail"}], dtype=object).flat
+  if kind == "broadcast":
+    np = pytest.importorskip("numpy")
+    return np.broadcast(
+        np.array([{"text": "repeated"}], dtype=object), np.zeros(3)
+    ).iters[0]
+  return _CountingSizedIterator([{"text": "first"}, {"text": "tail"}])
+
+
+def _assert_parts_unread(parts, kind):
+  if kind == "counted":
+    assert parts.reads == 0
+  else:
+    assert parts.index == 0
+
+
+def _assert_parts_after_retry(run, parts, kind):
+  published = run.to_agent_event_rows(import_version="v1")
+  if kind == "numpy_flat":
+    assert parts.index == 0
+    assert published[1]["content_parts"] == [
+        {"text": None},
+        {"text": "tail"},
+    ]
+  elif kind == "broadcast":
+    assert published[1]["content_parts"] == [{"text": "repeated"}] * 3
+  else:
+    assert parts.reads == 2
+    assert published[1]["content_parts"] == [
+        {"text": "first"},
+        {"text": "tail"},
+    ]
+
+
 def _event(session_id, event_type, content, *, offset=0, status="OK", **extra):
   row = {
       "timestamp": _T0 + timedelta(seconds=offset),
@@ -729,6 +789,70 @@ def test_partly_advanced_flat_content_parts_snapshots_only_remaining() -> None:
   assert run.source_events[1]["content_parts"] == [{"text": "tail"}]
 
 
+def test_broadcast_to_flat_content_parts_snapshot_without_advancing() -> None:
+  np = pytest.importorskip("numpy")
+  parts = np.broadcast_to(
+      np.array([{"text": "repeated"}], dtype=object), (3,)
+  ).flat
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=parts,
+      ),
+  )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      rows,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert parts.index == 0
+  assert run.source_events[1]["content_parts"] == [
+      {"text": "repeated"},
+      {"text": "repeated"},
+      {"text": "repeated"},
+  ]
+
+
+@pytest.mark.parametrize("consumed, expected_count", [(0, 3), (1, 2)])
+def test_broadcast_iterator_keeps_remaining_repeated_parts(
+    consumed,
+    expected_count,
+) -> None:
+  np = pytest.importorskip("numpy")
+  parts = np.broadcast(
+      np.array([{"text": "repeated"}], dtype=object), np.zeros(3)
+  ).iters[0]
+  for _ in range(consumed):
+    next(parts)
+  rows = (
+      _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
+      _event(
+          "parts-flat",
+          "AGENT_COMPLETED",
+          None,
+          offset=1,
+          content_parts=parts,
+      ),
+  )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      rows,
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+
+  assert (
+      run.source_events[1]["content_parts"]
+      == [{"text": "repeated"}] * expected_count
+  )
+
+
 @pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
 def test_numpy_matrix_flat_content_parts_snapshot_each_element() -> None:
   np = pytest.importorskip("numpy")
@@ -762,7 +886,7 @@ def test_copy_source_event_ignores_numpy_stub_without_flatiter(
     monkeypatch,
 ) -> None:
   monkeypatch.setitem(sys.modules, "numpy", types.SimpleNamespace())
-  row = {"content_parts": [{"text": "kept"}]}
+  row = {"content_parts": _CountingSizedIterator([{"text": "kept"}])}
 
   assert native_events._copy_source_event(row) == row
 
@@ -775,11 +899,12 @@ def test_copy_source_event_ignores_numpy_stub_without_flatiter(
         {"results": ({"x": 1},)},
     ],
 )
+@pytest.mark.parametrize("parts_kind", ["numpy_flat", "counted"])
 def test_rejected_constructor_leaves_single_pass_content_parts_unread(
     invalid_kwargs,
+    parts_kind,
 ) -> None:
-  np = pytest.importorskip("numpy")
-  pd = pytest.importorskip("pandas")
+  parts = _single_pass_parts(parts_kind)
   rows = (
       _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
       _event(
@@ -787,9 +912,7 @@ def test_rejected_constructor_leaves_single_pass_content_parts_unread(
           "AGENT_COMPLETED",
           None,
           offset=1,
-          content_parts=np.array(
-              [{"text": pd.NA}, {"text": "tail"}], dtype=object
-          ).flat,
+          content_parts=parts,
       ),
   )
   valid_kwargs = {
@@ -804,22 +927,27 @@ def test_rejected_constructor_leaves_single_pass_content_parts_unread(
   with pytest.raises(ValueError):
     NativeAgentEventsRun(**rejected_kwargs)
 
+  _assert_parts_unread(parts, parts_kind)
   run = NativeAgentEventsRun(**valid_kwargs)
-  published = run.to_agent_event_rows(import_version="v1")
 
-  assert published[1]["content_parts"] == [
-      {"text": None},
-      {"text": "tail"},
-  ]
+  _assert_parts_after_retry(run, parts, parts_kind)
 
 
-@pytest.mark.parametrize("failure", ["page_timeout", "malformed_row"])
+@pytest.mark.parametrize(
+    ("failure", "parts_kind"),
+    [
+        ("page_timeout", "numpy_flat"),
+        ("malformed_row", "numpy_flat"),
+        ("page_timeout", "counted"),
+        ("malformed_row", "counted"),
+        ("page_timeout", "broadcast"),
+    ],
+)
 def test_failed_construction_leaves_single_pass_content_parts_unread(
     failure,
+    parts_kind,
 ) -> None:
-  np = pytest.importorskip("numpy")
-  pd = pytest.importorskip("pandas")
-  parts = np.array([{"text": pd.NA}, {"text": "tail"}], dtype=object).flat
+  parts = _single_pass_parts(parts_kind)
   rows = (
       _event("parts-flat", "USER_MESSAGE_RECEIVED", {"text": "hi"}),
       _event(
@@ -849,19 +977,14 @@ def test_failed_construction_leaves_single_pass_content_parts_unread(
         job_id=_JOB_ID,
     )
 
-  assert parts.index == 0
+  _assert_parts_unread(parts, parts_kind)
   run = NativeAgentEventsRun.from_agent_events(
       rows,
       source_table=_SOURCE_TABLE,
       job_id=_JOB_ID,
   )
-  published = run.to_agent_event_rows(import_version="v1")
 
-  assert published[1]["content_parts"] == [
-      {"text": None},
-      {"text": "tail"},
-  ]
-  assert parts.index == 0
+  _assert_parts_after_retry(run, parts, parts_kind)
 
 
 def test_from_agent_events_copies_each_row_once(monkeypatch) -> None:
