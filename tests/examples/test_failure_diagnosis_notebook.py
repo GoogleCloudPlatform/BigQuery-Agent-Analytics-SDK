@@ -28,7 +28,9 @@ import json
 from pathlib import Path
 import re
 import socket
+from types import SimpleNamespace
 
+from google.cloud import bigquery
 import pytest
 
 _NOTEBOOK = (
@@ -360,7 +362,9 @@ def _outer_select_list(sql: str) -> str | None:
   return select_list
 
 
-def _projected_root_agent_alias(sql: str) -> str | None:
+def _projected_root_agent_alias(
+    sql: str, *, case_sensitive_member: bool = True
+) -> str | None:
   """Reads only an AS identifier at depth zero of the outer select list.
 
   This limited test fake does not understand string literals or comments, so
@@ -369,15 +373,52 @@ def _projected_root_agent_alias(sql: str) -> str | None:
   select_list = _outer_select_list(sql)
   if select_list is None:
     return None
-  pattern = (
-      r"JSON_VALUE\(attributes,\s*'\$\.root_agent_name'\)\s+AS\s+"
-      r"([A-Za-z_][A-Za-z0-9_]*)"
+  member = (
+      "root_agent_name" if case_sensitive_member else "(?i:root_agent_name)"
   )
-  for match in re.finditer(pattern, select_list, re.IGNORECASE):
+  pattern = (
+      rf"(?i:JSON_VALUE)\((?i:attributes),\s*'\$\.{member}'\)\s+"
+      r"(?i:AS)\s+([A-Za-z_][A-Za-z0-9_]*)"
+  )
+  for match in re.finditer(pattern, select_list):
     prefix = select_list[: match.start()]
     if prefix.count("(") == prefix.count(")"):
       return match.group(1)
   return None
+
+
+def _without_nested_selects(select_list: str) -> str:
+  """Removes parenthesized SELECT subqueries from an outer select list.
+
+  This limited test fake does not understand string literals or comments, so
+  quoted parentheses can confuse it.
+  """
+  chunks = []
+  cursor = 0
+  index = 0
+  while index < len(select_list):
+    if select_list[index] != "(" or not re.match(
+        r"\s*(?i:SELECT\b|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\()",
+        select_list[index + 1 :],
+    ):
+      index += 1
+      continue
+    depth = 1
+    end = index + 1
+    while end < len(select_list) and depth:
+      if select_list[end] == "(":
+        depth += 1
+      elif select_list[end] == ")":
+        depth -= 1
+      end += 1
+    if depth:
+      index += 1
+      continue
+    chunks.append(select_list[cursor:index])
+    cursor = end
+    index = end
+  chunks.append(select_list[cursor:])
+  return "".join(chunks)
 
 
 class _FakeClient:
@@ -395,11 +436,18 @@ class _FakeClient:
   def result(self):
     sql = self.calls[-1][0]
     projected_root_agent_alias = _projected_root_agent_alias(sql)
+    recognized_root_agent_alias = projected_root_agent_alias or (
+        _projected_root_agent_alias(sql, case_sensitive_member=False)
+    )
     select_list = _outer_select_list(sql)
     if (
-        projected_root_agent_alias is None
+        recognized_root_agent_alias is None
         and select_list is not None
-        and re.search(r"\broot_agent_name\b", select_list, re.IGNORECASE)
+        and re.search(
+            r"\broot_agent_name\b",
+            _without_nested_selects(select_list),
+            re.IGNORECASE,
+        )
     ):
       raise AssertionError(
           f"unsupported root_agent_name projection: {select_list.strip()}"
@@ -408,8 +456,10 @@ class _FakeClient:
     for source in self.rows:
       row = dict(source)
       root_agent = row.pop("_fixture_root_agent")
-      if projected_root_agent_alias:
-        row[projected_root_agent_alias] = root_agent
+      if recognized_root_agent_alias:
+        row[recognized_root_agent_alias] = (
+            root_agent if projected_root_agent_alias else None
+        )
       rows.append(row)
     return rows
 
@@ -426,16 +476,23 @@ def _row(session_id, event_id, user_id="u", root_agent="agent"):
 def _query_parameters(config):
   values = []
   for parameter in config.query_parameters:
-    if hasattr(parameter, "array_type"):
+    if isinstance(parameter, bigquery.ArrayQueryParameter):
       values.append(
           (
               parameter.name,
-              f"ARRAY<{parameter.array_type}>",
+              "array",
+              parameter.array_type,
               parameter.values,
           )
       )
+    elif isinstance(parameter, bigquery.ScalarQueryParameter):
+      values.append(
+          (parameter.name, "scalar", parameter.type_, parameter.value)
+      )
     else:
-      values.append((parameter.name, parameter.type_, parameter.value))
+      raise AssertionError(
+          f"unsupported query parameter class: {type(parameter).__name__}"
+      )
   return values
 
 
@@ -458,6 +515,11 @@ def _query_parameters(config):
             "_root_agent",
         ),
         (
+            "SELECT JSON_VALUE(ATTRIBUTES, '$.root_agent_name') "
+            "AS _root_agent FROM events",
+            "_root_agent",
+        ),
+        (
             "SELECT session_id\nfrom events WHERE EXISTS "
             "(SELECT JSON_VALUE(attributes, '$.root_agent_name') "
             "AS _root_agent FROM nested)",
@@ -466,6 +528,11 @@ def _query_parameters(config):
         (
             "SELECT (SELECT JSON_VALUE(attributes, '$.root_agent_name') "
             "AS _x FROM t LIMIT 1) AS y FROM events",
+            None,
+        ),
+        (
+            "SELECT JSON_VALUE(attributes, '$.ROOT_AGENT_NAME') "
+            "AS _root_agent FROM events",
             None,
         ),
         ("SELECT session_id FROM events", None),
@@ -491,12 +558,58 @@ def test_fake_client_uses_projected_root_agent_alias():
   ]
 
 
-def test_fake_client_rejects_unsupported_root_agent_projection():
-  client = _FakeClient([_row("a", "1")])
+@pytest.mark.parametrize(
+    "member, expected",
+    [("root_agent_name", "root-1"), ("ROOT_AGENT_NAME", None)],
+)
+def test_fake_client_respects_root_agent_member_case(member, expected):
+  client = _FakeClient([_row("a", "1", root_agent="root-1")])
   client.query(
-      "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
-      "_root_agent FROM events"
+      f"SELECT JSON_VALUE(attributes, '$.{member}') AS _root_agent "
+      "FROM events"
   )
+  assert client.result() == [
+      {
+          "session_id": "a",
+          "event_id": "1",
+          "user_id": "u",
+          "_root_agent": expected,
+      }
+  ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT session_id, EXISTS (SELECT 1 FROM t WHERE "
+        "t.root_agent_name IS NOT NULL) AS has_root FROM events",
+        "SELECT (SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+        "AS _x FROM t LIMIT 1) AS y FROM events",
+        "SELECT session_id, (WITH x AS (SELECT 'alpha' AS root_agent_name) "
+        "SELECT x.root_agent_name FROM x) AS r FROM events",
+    ],
+)
+def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
+  client = _FakeClient([_row("a", "1")])
+  client.query(sql)
+  assert client.result() == [
+      {"session_id": "a", "event_id": "1", "user_id": "u"}
+  ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT JSON_VALUE(attributes, '$.root_agent_name') "
+        "_root_agent FROM events",
+        "SELECT session_id, LOWER(WITH(r AS JSON_VALUE(attributes, "
+        "'$.root_agent_name'), IF(r = '', 'unknown', r))) _root_agent "
+        "FROM events",
+    ],
+)
+def test_fake_client_rejects_unsupported_root_agent_projection(sql):
+  client = _FakeClient([_row("a", "1")])
+  client.query(sql)
   with pytest.raises(AssertionError, match="unsupported root_agent_name"):
     client.result()
 
@@ -516,7 +629,7 @@ def test_fetch_session_rows_full_sql_without_filters(ns):
       " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
   )
   assert _query_parameters(config) == [
-      ("session_ids", "ARRAY<STRING>", ["a", "b"]),
+      ("session_ids", "array", "STRING", ["a", "b"]),
   ]
 
 
@@ -549,14 +662,38 @@ def test_fetch_session_rows_full_sql_with_all_filters(ns):
       " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
   )
   assert _query_parameters(config) == [
-      ("session_ids", "ARRAY<STRING>", ["a", "b"]),
-      ("start", "TIMESTAMP", start),
-      ("end", "TIMESTAMP", end),
-      ("user_id", "STRING", "user-1"),
-      ("root_agent_name", "STRING", "root-1"),
-      ("job_id", "STRING", "job-1"),
-      ("import_version", "STRING", "import-1"),
+      ("session_ids", "array", "STRING", ["a", "b"]),
+      ("start", "scalar", "TIMESTAMP", start),
+      ("end", "scalar", "TIMESTAMP", end),
+      ("user_id", "scalar", "STRING", "user-1"),
+      ("root_agent_name", "scalar", "STRING", "root-1"),
+      ("job_id", "scalar", "STRING", "job-1"),
+      ("import_version", "scalar", "STRING", "import-1"),
   ]
+
+
+def test_query_parameters_distinguishes_array_from_scalar():
+  array_config = SimpleNamespace(
+      query_parameters=[
+          bigquery.ArrayQueryParameter("session_ids", "STRING", ["a", "b"])
+      ]
+  )
+  scalar_config = SimpleNamespace(
+      query_parameters=[
+          bigquery.ScalarQueryParameter(
+              "session_ids", "ARRAY<STRING>", ["a", "b"]
+          )
+      ]
+  )
+
+  array_parameters = _query_parameters(array_config)
+  scalar_parameters = _query_parameters(scalar_config)
+
+  assert array_parameters == [("session_ids", "array", "STRING", ["a", "b"])]
+  assert scalar_parameters == [
+      ("session_ids", "scalar", "ARRAY<STRING>", ["a", "b"])
+  ]
+  assert array_parameters != scalar_parameters
 
 
 def test_fetch_session_rows_query(ns):
