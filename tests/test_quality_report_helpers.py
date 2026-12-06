@@ -2238,7 +2238,10 @@ class TestDefaultEvalModel:
     ):
       monkeypatch.setattr(quality_report_module, name, None)
     for name in ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_LOCATION"):
-      monkeypatch.delenv(name, raising=False)
+      # setenv first so monkeypatch records a teardown even if the key was
+      # unset; _load_config()'s os.environ.setdefault() is then undone.
+      monkeypatch.setenv(name, "x")
+      monkeypatch.delenv(name)
 
   def test_default_constant_is_not_retired(self):
     assert quality_report_module.DEFAULT_EVAL_MODEL == "gemini-3.8-flash"

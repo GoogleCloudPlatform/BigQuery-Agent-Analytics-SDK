@@ -3233,7 +3233,9 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=resolve_ai_generate_endpoint(self.project_id, endpoint),
+        endpoint=resolve_ai_generate_endpoint(
+            self.project_id, endpoint, self.location
+        ),
         connection_id=connection_id,
     )
 
@@ -3281,7 +3283,9 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=resolve_ai_generate_endpoint(self.project_id, endpoint),
+        endpoint=resolve_ai_generate_endpoint(
+            self.project_id, endpoint, self.location
+        ),
         temperature=config.temperature,
         connection_id=connection_id,
         max_output_tokens=config.max_output_tokens,
