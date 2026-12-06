@@ -2266,3 +2266,19 @@ class TestDefaultEvalModel:
     )
     with open(path, encoding="utf-8") as f:
       assert self._RETIRED not in f.read()
+
+  def test_generate_quality_report_fallback_uses_default(self, monkeypatch):
+    seen = {}
+
+    def fake_run_evaluation(**kwargs):
+      seen.update(kwargs)
+      raise RuntimeError("stop")
+
+    monkeypatch.setattr(quality_report_module, "PROJECT_ID", "x")
+    monkeypatch.delenv("EVAL_MODEL_ID", raising=False)
+    monkeypatch.setattr(
+        quality_report_module, "run_evaluation", fake_run_evaluation
+    )
+    with pytest.raises(RuntimeError):
+      quality_report_module.generate_quality_report(["s1"])
+    assert seen["model"] == quality_report_module.DEFAULT_EVAL_MODEL

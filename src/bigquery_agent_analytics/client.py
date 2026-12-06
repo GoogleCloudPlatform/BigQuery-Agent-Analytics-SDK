@@ -71,7 +71,6 @@ from .categorical_evaluator import _spans_to_categorical_transcript
 from .categorical_evaluator import _validated_context_mapping
 from .categorical_evaluator import build_ai_classify_query
 from .categorical_evaluator import build_ai_generate_query
-from .categorical_evaluator import resolve_ai_generate_endpoint
 from .categorical_evaluator import build_categorical_prompt
 from .categorical_evaluator import build_categorical_report
 from .categorical_evaluator import CATEGORICAL_RESULTS_DDL
@@ -85,6 +84,7 @@ from .categorical_evaluator import DEFAULT_RESULTS_TABLE
 from .categorical_evaluator import flatten_results_to_rows
 from .categorical_evaluator import parse_categorical_row
 from .categorical_evaluator import parse_classify_row
+from .categorical_evaluator import resolve_ai_generate_endpoint
 from .evaluators import _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE as AI_GENERATE_JUDGE_BATCH_QUERY
 from .evaluators import _escape_sql_quoted
 from .evaluators import _LEGACY_LLM_JUDGE_BATCH_QUERY as LLM_JUDGE_BATCH_QUERY
@@ -3233,7 +3233,7 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=endpoint,
+        endpoint=resolve_ai_generate_endpoint(self.project_id, endpoint),
         connection_id=connection_id,
     )
 
@@ -3281,9 +3281,7 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=resolve_ai_generate_endpoint(
-            self.project_id, endpoint
-        ),
+        endpoint=resolve_ai_generate_endpoint(self.project_id, endpoint),
         temperature=config.temperature,
         connection_id=connection_id,
         max_output_tokens=config.max_output_tokens,

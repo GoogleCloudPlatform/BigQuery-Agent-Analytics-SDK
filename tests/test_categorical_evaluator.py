@@ -36,7 +36,6 @@ from bigquery_agent_analytics.categorical_evaluator import build_categorical_pro
 from bigquery_agent_analytics.categorical_evaluator import build_categorical_report
 from bigquery_agent_analytics.categorical_evaluator import build_classify_categories_literal
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_AI_GENERATE_QUERY
-from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_RESULTS_DDL
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_RESULTS_MIGRATIONS
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_TRANSCRIPT_QUERY
@@ -52,6 +51,7 @@ from bigquery_agent_analytics.categorical_evaluator import flatten_results_to_ro
 from bigquery_agent_analytics.categorical_evaluator import parse_categorical_row
 from bigquery_agent_analytics.categorical_evaluator import parse_classifications
 from bigquery_agent_analytics.categorical_evaluator import parse_classify_row
+from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import Span
@@ -3043,3 +3043,31 @@ class TestResolveAiGenerateEndpoint:
         max_output_tokens=64,
     )
     assert f"endpoint => '{self._URL}gemini-3.8-flash'" in sql
+
+  def test_classify_path_expands_endpoint(self):
+    from unittest import mock
+
+    from bigquery_agent_analytics.client import Client
+
+    client = Client.__new__(Client)
+    client.project_id = "p"
+    client.dataset_id = "d"
+    bq = mock.MagicMock()
+    bq.query.return_value.result.return_value = []
+    client._bq_client = bq
+    config = CategoricalEvaluationConfig(
+        metrics=[
+            CategoricalMetricDefinition(
+                name="m",
+                definition="d",
+                categories=[
+                    CategoricalMetricCategory(name="a", definition="a"),
+                    CategoricalMetricCategory(name="b", definition="b"),
+                ],
+            )
+        ],
+        include_justification=False,
+    )
+    client._categorical_ai_classify(config, "t", "TRUE", [], "gemini-3.8-flash")
+    sql = bq.query.call_args[0][0]
+    assert f"{self._URL}gemini-3.8-flash" in sql
