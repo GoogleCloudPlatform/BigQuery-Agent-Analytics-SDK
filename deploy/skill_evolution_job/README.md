@@ -240,8 +240,8 @@ Tuning (all optional):
 | `QUALITY_THRESHOLD` | `0.95` | Meaningful-rate gate; at/above = no evolution |
 | `QUALITY_APP_NAME` | registry default | Report `app_name` filter |
 | `EVOLUTION_TRACE_LABELS` | — | `K=V,K2=V2` report label filters |
-| `SKILL_EVOLUTION_MODEL_ID` | `gemini-2.5-pro` | Orchestrating agent's own model |
-| `EVOLUTION_MODEL_ID` / `EVAL_MODEL_ID` | `gemini-2.5-pro` / — | Engine analyst/consolidation model / judge model |
+| `SKILL_EVOLUTION_MODEL_ID` | `gemini-3.8-flash` | Orchestrating agent's own model |
+| `EVOLUTION_MODEL_ID` / `EVAL_MODEL_ID` | `gemini-3.8-flash` / — | Engine analyst/consolidation model / judge model |
 | `EVOLUTION_MODE` | `evolve` | Default mode for scheduled fires |
 | `EVOLUTION_TARGET_AGENTS` / `EVOLUTION_ORDER` | — | Restrict / reorder co-evolution |
 | `EVOLUTION_CANDIDATES` | auto | Binding candidate count: both evolution tools use this value over the orchestrating agent’s request |

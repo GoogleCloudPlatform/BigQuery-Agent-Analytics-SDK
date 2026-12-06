@@ -111,7 +111,7 @@ def coevolve(
     report_path: str,
     agent_configs: dict | None = None,
     output_dir: str | None = None,
-    model_id: str = os.getenv("EVOLUTION_MODEL_ID", "gemini-2.5-pro"),
+    model_id: str = os.getenv("EVOLUTION_MODEL_ID", "gemini-3.8-flash"),
     max_workers: int = 10,
     candidates: int | None = None,
     max_chars: int | None = None,

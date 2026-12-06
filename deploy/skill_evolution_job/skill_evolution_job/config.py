@@ -203,9 +203,9 @@ def get_config() -> JobConfig:
       min_sessions=_env_int("MIN_SESSIONS", 20),
       quality_threshold=_env_float("QUALITY_THRESHOLD"),
       skill_evolution_model_id=_env(
-          "SKILL_EVOLUTION_MODEL_ID", "gemini-2.5-pro"
+          "SKILL_EVOLUTION_MODEL_ID", "gemini-3.8-flash"
       ),
-      evolution_model_id=_env("EVOLUTION_MODEL_ID", "gemini-2.5-pro"),
+      evolution_model_id=_env("EVOLUTION_MODEL_ID", "gemini-3.8-flash"),
       eval_model_id=_env("EVAL_MODEL_ID"),
       model_location=_env("MODEL_LOCATION"),
       agent_registry=_env("AGENT_REGISTRY"),
