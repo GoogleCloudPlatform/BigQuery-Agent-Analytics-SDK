@@ -855,7 +855,7 @@ def _as_get_mapping(value: Any) -> Any:
     if callable(getattr(value, "keys", None)):
       return dict(value)
     return {key: value[key] for key in value}
-  except (TypeError, ValueError, KeyError):
+  except (TypeError, ValueError, LookupError):
     return None
 
 
@@ -980,15 +980,15 @@ class Span:
     of ``content_parts`` must be a mapping or BigQuery ``Row`` to become a part.
     Other elements, including custom records, pandas Series, and strings, are
     skipped silently. For a get-only record, build a dictionary of part fields,
-    such as ``{"text": record.get("text"), ...}``; use ``.to_dict()`` for a
-    pandas Series. A part's ``object_ref`` may be a mapping or BigQuery ``Row``.
-    An empty mapping or ``Row``, ``None``, NaN, or pandas ``NA`` gives
-    ``object_ref=None``. A mapping without ``.get``, such as a protobuf
-    ``Struct``, is read through ``dict(...)``. A mapping that cannot be
-    converted is skipped as a part or gives ``object_ref=None``. For an
-    old-style sequence, ``IndexError`` or ``StopIteration`` from
-    ``__getitem__`` ends iteration, while other errors such as ``KeyError``
-    propagate.
+    such as ``{"text": record.get("text")}``; use ``.to_dict()`` for a pandas
+    Series. A part's ``object_ref`` may be a mapping or BigQuery ``Row``. An
+    empty mapping or ``Row``, ``None``, NaN, or pandas ``NA`` gives
+    ``object_ref=None``. A mapping without callable ``.get`` is read through
+    ``dict(...)`` when its ``keys()`` is callable; otherwise, it is copied key
+    by key from iteration. A mapping that cannot be converted is skipped as a
+    part or gives ``object_ref=None``. For an old-style sequence, ``IndexError``
+    or ``StopIteration`` from ``__getitem__`` ends iteration, while other errors
+    such as ``KeyError`` propagate.
     """
     row_content = row.get("content")
     content = _from_numpy(row_content)

@@ -66,6 +66,7 @@ from enum import Enum
 import hashlib
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from google.cloud import bigquery
@@ -724,6 +725,39 @@ FROM session_transcripts
 # ------------------------------------------------------------------ #
 # AI.GENERATE Query Builder                                            #
 # ------------------------------------------------------------------ #
+
+
+_GEMINI_MAJOR_RE = re.compile(r"^gemini-(\d+)")
+
+
+# Locations where BigQuery cannot route a short Gemini 3.x name itself
+# and the global Vertex AI endpoint is required.
+_GLOBAL_ENDPOINT_LOCATIONS = frozenset({"asia-south1"})
+
+
+def resolve_ai_generate_endpoint(
+    project: str, endpoint: str, location: Optional[str] = None
+) -> str:
+  """Expands a Gemini 3.x+ short model name to the global Vertex AI URL.
+
+  BigQuery routes a short model name by query location (``US`` uses the
+  ``us`` endpoint, ``EU`` the ``eu`` endpoint), which keeps data-processing
+  location guarantees. The global endpoint is only used where the
+  AI.GENERATE docs require it (``asia-south1``). Fully qualified endpoints,
+  older models, custom names and every other location are returned
+  unchanged.
+  """
+  if endpoint.startswith("https://"):
+    return endpoint
+  if (location or "").lower() not in _GLOBAL_ENDPOINT_LOCATIONS:
+    return endpoint
+  match = _GEMINI_MAJOR_RE.match(endpoint)
+  if match and int(match.group(1)) >= 3:
+    return (
+        f"https://aiplatform.googleapis.com/v1/projects/{project}/"
+        f"locations/global/publishers/google/models/{endpoint}"
+    )
+  return endpoint
 
 
 def build_ai_generate_query(
