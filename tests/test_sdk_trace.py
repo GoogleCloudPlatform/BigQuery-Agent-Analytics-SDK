@@ -137,9 +137,6 @@ class _ShortKeysRegisteredMapping(_ShortRegisteredMapping):
     return self._columns
 
 
-collections.abc.Mapping.register(_ShortKeysRegisteredMapping)
-
-
 class TestSpan:
   """Tests for Span class."""
 

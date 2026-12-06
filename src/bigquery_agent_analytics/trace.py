@@ -985,9 +985,13 @@ class Span:
     empty mapping or ``Row``, ``None``, NaN, or pandas ``NA`` gives
     ``object_ref=None``. A mapping without callable ``.get`` is read through
     ``dict(...)`` when its ``keys()`` is callable; otherwise, it is copied key
-    by key from iteration. A mapping that cannot be converted is skipped as a
-    part or gives ``object_ref=None``. For an old-style sequence, ``IndexError``
-    or ``StopIteration`` from ``__getitem__`` ends iteration, while other errors
+    by key from iteration. If that copy raises ``TypeError``, ``ValueError``, or
+    a ``LookupError`` (such as ``KeyError`` or ``IndexError``), the part is
+    skipped or its ``object_ref`` is set to ``None``. Other copy errors, such as
+    ``StopIteration`` or ``RuntimeError`` from a per-key lookup, propagate. A
+    mapping with callable ``.get`` is used as is, so errors from its ``.get``
+    propagate. For an old-style ``content_parts`` sequence, ``IndexError`` or
+    ``StopIteration`` from ``__getitem__`` ends iteration, while other errors
     such as ``KeyError`` propagate.
     """
     row_content = row.get("content")
