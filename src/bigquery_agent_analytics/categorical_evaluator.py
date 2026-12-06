@@ -66,6 +66,7 @@ from enum import Enum
 import hashlib
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from google.cloud import bigquery
@@ -724,6 +725,28 @@ FROM session_transcripts
 # ------------------------------------------------------------------ #
 # AI.GENERATE Query Builder                                            #
 # ------------------------------------------------------------------ #
+
+
+_GEMINI_MAJOR_RE = re.compile(r"^gemini-(\d+)")
+
+
+def resolve_ai_generate_endpoint(project: str, endpoint: str) -> str:
+  """Expands Gemini 3.x+ short model names to a full Vertex AI URL.
+
+  Short names such as ``gemini-2.5-flash`` work for older models, but
+  newer models (Gemini 3.x+) require the full Vertex AI endpoint URL
+  with ``locations/global``. Other values (URLs, older Gemini models,
+  custom names) are returned unchanged.
+  """
+  if endpoint.startswith("https://"):
+    return endpoint
+  match = _GEMINI_MAJOR_RE.match(endpoint)
+  if match and int(match.group(1)) >= 3:
+    return (
+        f"https://aiplatform.googleapis.com/v1/projects/{project}/"
+        f"locations/global/publishers/google/models/{endpoint}"
+    )
+  return endpoint
 
 
 def build_ai_generate_query(

@@ -71,6 +71,7 @@ from .categorical_evaluator import _spans_to_categorical_transcript
 from .categorical_evaluator import _validated_context_mapping
 from .categorical_evaluator import build_ai_classify_query
 from .categorical_evaluator import build_ai_generate_query
+from .categorical_evaluator import resolve_ai_generate_endpoint
 from .categorical_evaluator import build_categorical_prompt
 from .categorical_evaluator import build_categorical_report
 from .categorical_evaluator import CATEGORICAL_RESULTS_DDL
@@ -3280,7 +3281,9 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=endpoint,
+        endpoint=resolve_ai_generate_endpoint(
+            self.project_id, endpoint
+        ),
         temperature=config.temperature,
         connection_id=connection_id,
         max_output_tokens=config.max_output_tokens,

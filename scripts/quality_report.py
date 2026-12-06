@@ -211,7 +211,7 @@ def _load_config():
   DATASET_ID = _require_env("DATASET_ID")
   TABLE_ID = _require_env("TABLE_ID")
   DATASET_LOCATION = _require_env("DATASET_LOCATION")
-  EVAL_MODEL_ID = os.getenv("EVAL_MODEL_ID", "gemini-3.8-flash")
+  EVAL_MODEL_ID = os.getenv("EVAL_MODEL_ID", DEFAULT_EVAL_MODEL)
 
 
 PROJECT_ID = None
@@ -219,6 +219,7 @@ DATASET_ID = None
 TABLE_ID = None
 DATASET_LOCATION = None
 EVAL_MODEL_ID = None
+DEFAULT_EVAL_MODEL = "gemini-3.8-flash"
 
 
 # ---------------------------------------------------------------------------
@@ -1584,7 +1585,7 @@ def generate_quality_report(
   if PROJECT_ID is None:
     _load_config()
   if not model:
-    model = os.getenv("EVAL_MODEL_ID", "gemini-3.8-flash")
+    model = os.getenv("EVAL_MODEL_ID", DEFAULT_EVAL_MODEL)
   t0 = time.time()
   result = run_evaluation(
       session_ids=session_ids,
@@ -1642,7 +1643,7 @@ def run_evaluation_from_conversations(
   if eval_spec is None:
     eval_spec = _load_eval_spec()
   model = (
-      model or EVAL_MODEL_ID or os.getenv("EVAL_MODEL_ID", "gemini-3.8-flash")
+      model or EVAL_MODEL_ID or os.getenv("EVAL_MODEL_ID", DEFAULT_EVAL_MODEL)
   )
   metrics = get_eval_metrics(eval_spec=eval_spec, eval_config=eval_config)
   cat_config = CategoricalEvaluationConfig(

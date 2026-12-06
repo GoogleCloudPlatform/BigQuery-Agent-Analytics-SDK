@@ -2226,6 +2226,23 @@ class TestDefaultEvalModel:
 
   _RETIRED = "gemini-2.5-flash"
 
+  @pytest.fixture(autouse=True)
+  def _isolate_config(self, monkeypatch):
+    """_load_config mutates module globals and os.environ; restore both."""
+    for name in (
+        "PROJECT_ID",
+        "DATASET_ID",
+        "TABLE_ID",
+        "DATASET_LOCATION",
+        "EVAL_MODEL_ID",
+    ):
+      monkeypatch.setattr(quality_report_module, name, None)
+    for name in ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_LOCATION"):
+      monkeypatch.delenv(name, raising=False)
+
+  def test_default_constant_is_not_retired(self):
+    assert quality_report_module.DEFAULT_EVAL_MODEL == "gemini-3.8-flash"
+
   def test_load_config_default_is_not_retired(self, monkeypatch):
     for name in ("PROJECT_ID", "DATASET_ID", "TABLE_ID", "DATASET_LOCATION"):
       monkeypatch.setenv(name, "x")

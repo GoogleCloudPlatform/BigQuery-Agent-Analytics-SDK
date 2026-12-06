@@ -36,6 +36,7 @@ from bigquery_agent_analytics.categorical_evaluator import build_categorical_pro
 from bigquery_agent_analytics.categorical_evaluator import build_categorical_report
 from bigquery_agent_analytics.categorical_evaluator import build_classify_categories_literal
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_AI_GENERATE_QUERY
+from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_RESULTS_DDL
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_RESULTS_MIGRATIONS
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_TRANSCRIPT_QUERY
@@ -3005,3 +3006,40 @@ class TestQueryOrderByBeforeLimit:
       assert (
           producer_order in sql
       ), f"{name} does not match the resolved trace producer order"
+
+
+class TestResolveAiGenerateEndpoint:
+  """Gemini 3.x+ short names need the full Vertex AI URL in AI.GENERATE."""
+
+  _URL = (
+      "https://aiplatform.googleapis.com/v1/projects/p/locations/global/"
+      "publishers/google/models/"
+  )
+
+  def test_gemini_3_short_name_expands(self):
+    assert (
+        resolve_ai_generate_endpoint("p", "gemini-3.8-flash")
+        == self._URL + "gemini-3.8-flash"
+    )
+
+  def test_older_short_name_unchanged(self):
+    assert (
+        resolve_ai_generate_endpoint("p", "gemini-2.5-flash")
+        == "gemini-2.5-flash"
+    )
+
+  def test_full_url_unchanged(self):
+    url = self._URL + "gemini-3.8-flash"
+    assert resolve_ai_generate_endpoint("p", url) == url
+
+  def test_expanded_endpoint_lands_in_query(self):
+    sql = build_ai_generate_query(
+        project="p",
+        dataset="d",
+        table="t",
+        where="TRUE",
+        endpoint=resolve_ai_generate_endpoint("p", "gemini-3.8-flash"),
+        temperature=0.0,
+        max_output_tokens=64,
+    )
+    assert f"endpoint => '{self._URL}gemini-3.8-flash'" in sql
