@@ -51,6 +51,7 @@ from bigquery_agent_analytics.categorical_evaluator import flatten_results_to_ro
 from bigquery_agent_analytics.categorical_evaluator import parse_categorical_row
 from bigquery_agent_analytics.categorical_evaluator import parse_classifications
 from bigquery_agent_analytics.categorical_evaluator import parse_classify_row
+from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import Span
@@ -3005,3 +3006,84 @@ class TestQueryOrderByBeforeLimit:
       assert (
           producer_order in sql
       ), f"{name} does not match the resolved trace producer order"
+
+
+class TestResolveAiGenerateEndpoint:
+  """Gemini 3.x+ short names need the full Vertex AI URL in AI.GENERATE."""
+
+  _URL = (
+      "https://aiplatform.googleapis.com/v1/projects/p/locations/global/"
+      "publishers/google/models/"
+  )
+
+  def test_gemini_3_short_name_expands_in_asia_south1(self):
+    assert (
+        resolve_ai_generate_endpoint("p", "gemini-3.8-flash", "asia-south1")
+        == self._URL + "gemini-3.8-flash"
+    )
+
+  @pytest.mark.parametrize("location", [None, "US", "EU", "us-central1"])
+  def test_gemini_3_short_name_kept_elsewhere(self, location):
+    assert (
+        resolve_ai_generate_endpoint("p", "gemini-3.8-flash", location)
+        == "gemini-3.8-flash"
+    )
+
+  def test_older_short_name_unchanged(self):
+    assert (
+        resolve_ai_generate_endpoint("p", "gemini-2.5-flash", "asia-south1")
+        == "gemini-2.5-flash"
+    )
+
+  def test_full_url_unchanged(self):
+    url = self._URL + "gemini-3.8-flash"
+    assert resolve_ai_generate_endpoint("p", url, "asia-south1") == url
+    assert resolve_ai_generate_endpoint("p", url, "EU") == url
+
+  def test_expanded_endpoint_lands_in_query(self):
+    sql = build_ai_generate_query(
+        project="p",
+        dataset="d",
+        table="t",
+        where="TRUE",
+        endpoint=resolve_ai_generate_endpoint(
+            "p", "gemini-3.8-flash", "asia-south1"
+        ),
+        temperature=0.0,
+        max_output_tokens=64,
+    )
+    assert f"endpoint => '{self._URL}gemini-3.8-flash'" in sql
+
+  @pytest.mark.parametrize(
+      "location,expanded", [("asia-south1", True), ("EU", False)]
+  )
+  def test_classify_path_endpoint_by_location(self, location, expanded):
+    from unittest import mock
+
+    from bigquery_agent_analytics.client import Client
+
+    client = Client.__new__(Client)
+    client.project_id = "p"
+    client.dataset_id = "d"
+    client.location = location
+    bq = mock.MagicMock()
+    bq.query.return_value.result.return_value = []
+    client._bq_client = bq
+    config = CategoricalEvaluationConfig(
+        metrics=[
+            CategoricalMetricDefinition(
+                name="m",
+                definition="d",
+                categories=[
+                    CategoricalMetricCategory(name="a", definition="a"),
+                    CategoricalMetricCategory(name="b", definition="b"),
+                ],
+            )
+        ],
+        include_justification=False,
+    )
+    client._categorical_ai_classify(config, "t", "TRUE", [], "gemini-3.8-flash")
+    sql = bq.query.call_args[0][0]
+    assert (f"{self._URL}gemini-3.8-flash" in sql) is expanded
+    if not expanded:
+      assert "endpoint => 'gemini-3.8-flash'" in sql

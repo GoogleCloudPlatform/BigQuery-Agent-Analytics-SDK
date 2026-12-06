@@ -42,7 +42,7 @@ Create a `.env` file in the repo root or export these variables:
 | `DATASET_ID` | Yes | BigQuery dataset name |
 | `TABLE_ID` | Yes | BigQuery table name (e.g. `agent_events`) |
 | `DATASET_LOCATION` | Yes | BigQuery dataset location (e.g. `us-central1`) |
-| `EVAL_MODEL_ID` | No | Model for evaluation (default: `gemini-2.5-flash`) |
+| `EVAL_MODEL_ID` | No | Model for evaluation (default: `gemini-3.8-flash`) |
 | `GOOGLE_CLOUD_PROJECT` | No | GCP project for Vertex AI (defaults to `PROJECT_ID`) |
 | `GOOGLE_CLOUD_LOCATION` | No | Vertex AI location (default: `global`) |
 
@@ -53,7 +53,7 @@ PROJECT_ID=my-gcp-project
 DATASET_ID=agent_logs
 TABLE_ID=agent_events
 DATASET_LOCATION=us-central1
-EVAL_MODEL_ID=gemini-2.5-flash
+EVAL_MODEL_ID=gemini-3.8-flash
 ```
 
 ### Usage

@@ -19,15 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a pandas Series used as an individual part, are skipped instead of failing
   the row; `Row` elements in a list are read as parts. Direct callers with
   such `.get`-only records should build an explicit dictionary of part fields,
-  for example `{"text": record.get("text"), ...}`; callers with a pandas Series
+  for example `{"text": record.get("text")}`; callers with a pandas Series
   should use `.to_dict()` first. Before #728 they were read through `.get`.
   (#631 / #707, #712 / #728)
 - `Span.from_bigquery_row()` now reads a content part that is itself a mapping
-  without `.get`, such as a protobuf `Struct`, through `dict(...)` instead of
-  raising `AttributeError`. It also reads a part's `object_ref` when it arrives
-  as a BigQuery `Row` or another non-dict mapping instead of leaving
-  `object_ref` as `None`; a pandas `NA` `object_ref` now reads as no reference
-  instead of raising `TypeError`. (#729, #735 / #738)
+  without callable `.get` through `dict(...)` when its `keys()` is callable,
+  or copies it key by key from iteration otherwise, instead of raising
+  `AttributeError`. It also reads a part's `object_ref` when it arrives as a
+  BigQuery `Row` or another non-dict mapping instead of leaving `object_ref` as
+  `None`; a pandas `NA` `object_ref` now reads as no reference instead of
+  raising `TypeError`. A registered mapping whose lookup raises `IndexError` or
+  another `LookupError` is skipped as a part or gives `object_ref=None` instead
+  of raising. (#729 / #733, #735 / #738, #742 / #745)
 - Published native `content_parts` text nested too deeply to decode now
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /
@@ -57,12 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other rows are unchanged. (#692 / #711)
 - `NativeAgentEventsRun` checks its arguments before reading `source_events` and
   copies each row once, so `from_agent_events` and `from_bigquery` construction
-  peak memory returns to the 0.8.0 level. It reads single-pass `content_parts`
-  such as `ndarray.flat` only after every row has been copied, so a rejected or
-  failed construction (a wrong source project or dataset, an iterable that
-  raises part-way, or a malformed row) leaves them unread for a retry.
-  Subclasses that override `__post_init__` must call the base hook before
-  reading `source_events`. (#726 / #732)
+  peak memory returns to the 0.8.0 level when `content_parts` are ordinary
+  materialized containers such as lists, tuples, or arrays. A NumPy buffer that
+  is reused and refilled for each row and passed as `.flat` now keeps each row's
+  own parts. Validation errors, errors from iterating `source_events`, and
+  `dict(row)` errors leave every parts iterator untouched. NumPy `ndarray.flat`
+  iterators are snapshotted from their base arrays and are never advanced. For
+  other single-pass iterators, materialization starts only after every row is
+  copied, but a later iterator can still raise after an earlier one was
+  consumed. Subclasses that override `__post_init__` must call the base hook
+  before reading `source_events`. (#726 / #732, #737 / #752)
 
 ## [0.8.0] - 2026-12-01
 
