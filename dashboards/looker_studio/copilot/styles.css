@@ -108,6 +108,12 @@ body {
 }
 label.btn:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
 [role="button"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.cell-filter {
+  background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit;
+  cursor: pointer; text-align: left; max-width: 100%; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.cell-filter:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .tabular { font-variant-numeric: tabular-nums; }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

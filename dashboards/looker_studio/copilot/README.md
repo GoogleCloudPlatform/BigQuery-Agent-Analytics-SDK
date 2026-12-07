@@ -40,8 +40,11 @@ integration (no Linking API calls, no connectors, and no network requests).
   query also returns the previous window for the deltas, and each chart query
   returns the same members the chart shows. A "Top 5" chart shows 5 members
   as any chart type, with no "Other" slice. Other pie charts show up to 6
-  slices: a pie of a count or sum folds the rest into "Other", and a pie of an
-  average or percentile shows the top 6 without one.
+  slices: a pie of a count, distinct count, or sum folds the rest into
+  "Other", and a pie of an average or percentile shows the top 6 without one.
+  The "Other" slice of a distinct count (LLM calls, tool invocations) counts
+  its members together, so a tool invocation that used two folded tools
+  counts once; the centre total is the distinct total over all rows.
 - **Numbers are close to, not identical to, BigQuery.** Percentile values
   (P50, P75, P90, P95, P99) use a nearest-rank percentile, while the generated
   SQL uses `APPROX_QUANTILES`.
@@ -108,8 +111,8 @@ metric definitions** view lists them all. The main ones:
 
 | Metric | Definition |
 | :-- | :-- |
-| LLM calls | Distinct trace and span pairs among `LLM_RESPONSE` events, as in the published report, so a streamed response logged as several rows counts once; a row without a span ID counts on its own |
-| Tool invocations | Distinct invocation IDs among `TOOL_COMPLETED` events, as in the published report |
+| LLM calls | Distinct trace and span pairs among `LLM_RESPONSE` events, as in the published report, so a streamed response logged as several rows counts once. Unlike the published query (which drops rows missing an ID), a row without a span ID counts on its own, and a missing trace ID is read as empty |
+| Tool invocations | Distinct invocation IDs among `TOOL_COMPLETED` events, as in the published report; empty IDs aren't counted |
 | Tool calls | `TOOL_COMPLETED` and `TOOL_ERROR` events |
 | Tool completions | `TOOL_COMPLETED` events (the Tool Completions by Agent chart) |
 | Error rate | Failed calls (`LLM_ERROR`, `TOOL_ERROR`, or `LLM_RESPONSE` / `TOOL_COMPLETED` with an `ERROR` status) as a share of all LLM and tool calls |

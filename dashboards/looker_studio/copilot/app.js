@@ -1476,13 +1476,11 @@
       'GROUP BY period',
       'ORDER BY period;',
       '',
-      '-- Whether the data reaches back before the previous window (checked one',
-      '-- more window back). The page shows deltas only when it does, so treat',
-      '-- the previous row above as partial when this is false.',
+      '-- Whether any row is older than the previous window, the same rule the',
+      '-- page uses before it shows deltas; treat the previous row above as',
+      '-- partial when this is false. It reads only the timestamp column.',
       `SELECT EXISTS(SELECT 1 FROM \`${table}\``,
-      `  WHERE timestamp >= TIMESTAMP(DATE_SUB(window_end, INTERVAL ${
-          3 * days - 1} DAY), 'UTC')`,
-      `    AND timestamp < TIMESTAMP(DATE_SUB(window_end, INTERVAL ${
+      `  WHERE timestamp < TIMESTAMP(DATE_SUB(window_end, INTERVAL ${
           2 * days - 1} DAY), 'UTC'))`,
       '  AS previous_window_covered;',
     ];
@@ -1537,6 +1535,35 @@
           lines.push('SELECT', select.join(',\n'), from, 'GROUP BY event_date',
               having, 'ORDER BY event_date;');
         }
+      } else if (v.type === 'donut' && foldsOther(v) &&
+                 isDistinctCountMetric(v.metric)) {
+        // Groups of a distinct count can share members, so the folded label
+        // is joined back to the rows and the metric counted again over it.
+        const slices = limit || DONUT_SLICES;
+        lines.push(
+            'WITH grouped AS (',
+            `  SELECT ${v.dim}, ${METRICS[v.metric].sql} AS value`,
+            `  ${from.replace(/\n/g, '\n  ')}`,
+            `  GROUP BY ${v.dim}`,
+            '), ranked AS (',
+            '  SELECT *,',
+            `    ROW_NUMBER() OVER (ORDER BY value DESC, ${v.dim}) AS rn,`,
+            '    COUNT(*) OVER () AS n_groups',
+            '  FROM grouped',
+            '  WHERE value > 0',
+            '), labeled AS (',
+            `  SELECT ${v.dim}, rn,`,
+            `    IF(n_groups <= ${slices} OR rn < ${slices}, ${v.dim},`,
+            `       CONCAT('Other (', CAST(n_groups - ${
+                slices - 1} AS STRING), ')')) AS label`,
+            '  FROM ranked',
+            ')',
+            'SELECT',
+            `  label AS ${v.dim},`,
+            `  ${METRICS[v.metric].sql} AS ${v.metric}`,
+            `FROM events JOIN labeled USING (${v.dim})${whereSql(extra, v.dim)}`,
+            'GROUP BY label',
+            'ORDER BY MIN(rn);');
       } else if (v.type === 'donut' && foldsOther(v)) {
         const slices = limit || DONUT_SLICES;
         lines.push(
@@ -1853,17 +1880,32 @@
     return Boolean(m && /^(COUNT\(\*\)|COUNTIF\(|SUM\()/.test(m.sql));
   }
 
+  // A distinct count (LLM calls, tool invocations, sessions, ...). Its
+  // groups can share members (one tool invocation can use two tools), so
+  // folded groups are counted again together rather than summed.
+  function isDistinctCountMetric(metric) {
+    const m = METRICS[metric];
+    return Boolean(m && /^COUNT\(DISTINCT /.test(m.sql));
+  }
+
+  // Counts and sums: pies of these show shares, a total, and an "Other" slice.
+  function isCountMetric(metric) {
+    return isAdditiveMetric(metric) || isDistinctCountMetric(metric);
+  }
+
   // A donut with its own limit is a top-N chart ("Top 5 Users"): it shows
   // exactly that many members and no "Other" slice, as
   // group_remaining_as_others: false in spec/product_contract.yaml asks.
-  // Other donuts of an additive metric fold the tail into "Other".
+  // Other donuts of a count or sum fold the tail into "Other".
   function foldsOther(vis) {
-    return !vis.limit && vis.dim !== 'event_date' && isAdditiveMetric(vis.metric);
+    return !vis.limit && vis.dim !== 'event_date' && isCountMetric(vis.metric);
   }
 
-  function renderDonutChart(container, series, vis) {
+  function renderDonutChart(container, series, vis, rows) {
     const MAX_SLICES = visualLimit(vis) || DONUT_SLICES;
-    const additive = isAdditiveMetric(vis.metric);
+    const additive = isCountMetric(vis.metric);
+    const distinct = isDistinctCountMetric(vis.metric);
+    const rowsOf = (labels) => (rows || []).filter((r) => labels.has(String(r[vis.dim] ?? '')));
     const positive = series.filter((d) => isNum(d.value) && d.value > 0);
     if (!positive.length) {
       container.innerHTML = emptyStateHtml();
@@ -1873,15 +1915,18 @@
     if (foldsOther(vis) && positive.length > MAX_SLICES) {
       const rest = positive.slice(MAX_SLICES - 1);
       items = positive.slice(0, MAX_SLICES - 1);
-      items.push({
-        label: `Other (${rest.length})`,
-        value: rest.reduce((a, d) => a + d.value, 0),
-        isOther: true,
-      });
+      // A distinct count is counted again over the folded members' rows, so
+      // a member shared by two folded groups counts once, as in the SQL.
+      const otherValue = distinct ?
+          summarize(rowsOf(new Set(rest.map((d) => d.label))))[vis.metric] :
+          rest.reduce((a, d) => a + d.value, 0);
+      items.push({label: `Other (${rest.length})`, value: otherValue, isOther: true});
     }
-    // Shares are of the slices drawn, so the ring is always full and the
-    // centre total matches the legend.
+    // Shares are of the slices drawn, so the ring is always full.
     const total = items.reduce((a, d) => a + d.value, 0) || 1;
+    // The centre total of a distinct count is the distinct count over all
+    // rows; slices can share members, so it can be less than their sum.
+    const centreTotal = distinct && rows ? summarize(rows)[vis.metric] : total;
     const active = state.crossFilters[vis.dim];
     const R = 64, r = 40, cx = 82, cy = 82;
     let angle = -Math.PI / 2;
@@ -1931,7 +1976,7 @@
     const centre = additive && METRICS[vis.metric].fmt === 'count' ?
         `<text x="${cx}" y="${cy - 2}" text-anchor="middle" ` +
             'fill="var(--foreground)" font-size="13" font-weight="700">' +
-            `${escHtml(fmtCount(total))}</text><text x="${cx}" y="${cy + 13}" ` +
+            `${escHtml(fmtCount(centreTotal))}</text><text x="${cx}" y="${cy + 13}" ` +
             'text-anchor="middle" fill="var(--muted-foreground)" ' +
             'font-size="9">Total</text>' :
         '';
@@ -1959,10 +2004,10 @@
         `<th class="text-right">${escHtml(metricLabel(vis.metric))}</th>` +
         (sec ? `<th class="text-right">${escHtml(metricLabel(sec))}</th>` : '') +
         '</tr></thead><tbody>' +
-        items.map((d, i) => `<tr style="cursor:pointer;" data-idx="${i}"${
-            memberKeyAttrs(vis, d.label)}>` +
+        items.map((d, i) => `<tr style="cursor:pointer;" data-idx="${i}">` +
             `<td class="mono truncate" style="max-width:200px;" title="${
-                escAttr(d.label)}">${escHtml(d.label)}</td>` +
+                escAttr(d.label)}">${vis.dim === 'event_date' ? escHtml(d.label) :
+                cellButton(d.label, `data-idx="${i}"`)}</td>` +
             `<td class="text-right mono tabular">${
                 escHtml(fmtMetric(vis.metric, d.value))}</td>` +
             (sec ? `<td class="text-right mono tabular">${
@@ -1970,22 +2015,47 @@
             '</tr>').join('') +
         '</tbody></table></div>';
     bindSeriesEvents(container.querySelectorAll('tr[data-idx]'), items, vis);
+    bindCellButtons(container.querySelectorAll('button[data-idx]'),
+        (btn) => toggleCrossFilter(vis.dim, items[Number(btn.dataset.idx)].label));
+  }
+
+  // A button inside a table cell that cross-filters, so keyboard users can
+  // reach it while the row keeps its table semantics for screen readers.
+  function cellButton(label, attrs) {
+    return `<button type="button" class="cell-filter" ${attrs} aria-label="Filter by ${
+        escAttr(label)}">${escHtml(label)}</button>`;
+  }
+
+  function bindCellButtons(buttons, fn) {
+    buttons.forEach((btn) => btn.addEventListener('click', (e) => {
+      // The row's own click handler would toggle the filter a second time.
+      if (e && e.stopPropagation) e.stopPropagation();
+      fn(btn);
+    }));
   }
 
   // Rows with an agent cross-filter to it. A row with no agent isn't
   // clickable: filtering on '' would show a blank pill and emit
   // WHERE agent = '', which misses NULL agents.
   function agentRowAttrs(r) {
-    return r.agent ? ` style="cursor:pointer;" data-agent="${escAttr(r.agent)}"${
-        keyAttrs(r.agent)}` : '';
+    return r.agent ? ` style="cursor:pointer;" data-agent="${escAttr(r.agent)}"` : '';
+  }
+
+  // The agent cell: a filter button when the row has an agent.
+  function agentCell(r, maxWidth) {
+    return `<td class="mono truncate" style="max-width:${maxWidth}px;" title="${
+        escAttr(r.agent)}">${r.agent ?
+        cellButton(r.agent, `data-agent-filter="${escAttr(r.agent)}"`) : ''}</td>`;
   }
 
   function bindAgentRows(container) {
     container.querySelectorAll('tr[data-agent]').forEach((tr) => {
       if (tr.dataset.agent) {
-        onActivate(tr, () => toggleCrossFilter('agent', tr.dataset.agent));
+        tr.addEventListener('click', () => toggleCrossFilter('agent', tr.dataset.agent));
       }
     });
+    bindCellButtons(container.querySelectorAll('button[data-agent-filter]'),
+        (btn) => toggleCrossFilter('agent', btn.dataset.agentFilter));
   }
 
   function renderTableVisual(container, rows, vis) {
@@ -2005,8 +2075,7 @@
               `<td class="mono" style="white-space:nowrap;">${
                   escHtml(r.timestamp.slice(0, 19).replace('T', ' '))}</td>` +
               `<td>${escHtml(r.event_type)}</td>` +
-              `<td class="mono truncate" style="max-width:130px;" title="${
-                  escAttr(r.agent)}">${escHtml(r.agent)}</td>` +
+              agentCell(r, 130) +
               `<td class="mono truncate" style="max-width:110px;" title="${
                   escAttr(r.user_id)}">${escHtml(r.user_id)}</td>` +
               `<td class="mono truncate" style="max-width:120px;" title="${
@@ -2044,8 +2113,7 @@
         slice.map((r) => {
           const info = vis.errorsOnly ? r.error_message : (r.tool || r.model);
           return `<tr${agentRowAttrs(r)}>` +
-              `<td class="mono truncate" style="max-width:130px;" title="${
-                  escAttr(r.agent)}">${escHtml(r.agent)}</td>` +
+              agentCell(r, 130) +
               `<td>${escHtml(r.event_type)}</td>` +
               `<td class="truncate" style="max-width:200px;" title="${
                   escAttr(info)}">${escHtml(info)}</td>` +
@@ -2069,7 +2137,7 @@
       const limit = visualLimit(vis);
       renderLineChart(container, limit ? series.slice(0, limit) : series, vis);
     }
-    else if (vis.type === 'donut') renderDonutChart(container, series, vis);
+    else if (vis.type === 'donut') renderDonutChart(container, series, vis, rows);
     else if (vis.type === 'hbar') renderHBarChart(container, series, vis);
     else renderBarChart(container, series, vis);
   }
@@ -2143,8 +2211,8 @@
   // Opening a dialog moves focus into it, and closing it returns focus to
   // the control that opened it.
   const modalOpeners = {};
-  function openModal(id, opener, focusId) {
-    modalOpeners[id] = opener || null;
+  function openModal(id, opener, focusId, visId) {
+    modalOpeners[id] = opener ? {node: opener, visId} : null;
     document.getElementById(id).classList.remove('hidden');
     const target = document.getElementById(focusId);
     if (target && target.focus) target.focus();
@@ -2155,7 +2223,14 @@
     if (id === 'focusModal') focusedVis = null;
     const opener = modalOpeners[id];
     modalOpeners[id] = null;
-    if (opener && opener.focus) opener.focus();
+    if (!opener) return;
+    // A cross-filter inside the Focus dialog redraws the cards, which
+    // replaces the opener; find the new Focus button for the same visual.
+    let node = opener.node;
+    if (node.isConnected === false && opener.visId && document.querySelector) {
+      node = document.querySelector(`[data-focus="${opener.visId}"]`) || node;
+    }
+    if (node && node.focus) node.focus();
   }
 
   function renderAll() {
@@ -2220,7 +2295,8 @@
               types.map((t) => `<option value="${t}"${
                   vis.type === t ? ' selected' : ''}>${typeLabel(t)}</option>`)
                   .join('')}</select>` +
-          '<button type="button" class="btn btn-sm btn-ghost" data-focus ' +
+          `<button type="button" class="btn btn-sm btn-ghost" data-focus="${
+              escAttr(vis.id)}" ` +
           'title="Focus" aria-label="Focus">⤢</button>' +
           '<button type="button" class="btn btn-sm btn-ghost" data-remove ' +
           'title="Remove" aria-label="Remove">×</button></div></div>' +
@@ -2240,7 +2316,7 @@
       focusButton.addEventListener('click', () => {
         focusedVis = vis;
         renderFocus();
-        openModal('focusModal', focusButton, 'btnCloseFocus');
+        openModal('focusModal', focusButton, 'btnCloseFocus', vis.id);
       });
     });
     // A cross-filter clicked inside the focus dialog redraws it too.
@@ -2452,10 +2528,11 @@
   // A nanosecond epoch has more digits than a double holds exactly, so its
   // milliseconds and microseconds are read from the digits themselves.
   const NANO_EPOCH_RE = /^\+?\d{18,19}$/;
+  const isNanoEpoch = (t) => NANO_EPOCH_RE.test(t) && Math.abs(Number(t)) >= 1e17;
 
   function timestampMicros(value, ms) {
     const t = String(value).trim();
-    if (NANO_EPOCH_RE.test(t)) {
+    if (isNanoEpoch(t)) {
       const digits = t.replace(/^\+/, '');
       return Number(digits.slice(-6, -3));
     }
@@ -2481,7 +2558,7 @@
 
   function parseTimestamp(value) {
     const t = String(value).trim();
-    if (NANO_EPOCH_RE.test(t) && Math.abs(Number(t)) >= 1e17) {
+    if (isNanoEpoch(t)) {
       const digits = t.replace(/^\+/, '');
       return inDateRange(Number(digits.slice(0, -6)));
     }

@@ -1054,8 +1054,12 @@ importRows(JSON.stringify(Array.from({length: 20}, (_, i) => ({
 ask('Show p99 tool latency by tool');
 check(activeVisuals().some((v) => v.metric === 'p99_tool_latency' && v.dim === 'tool'),
     '"p99 tool latency by tool" charts P99 tool latency by tool');
-check(els.kpiGrid.innerHTML.includes('>P99 Tool Latency (ms)<'),
-    '"p99 tool latency" leads with the P99 tool latency scorecard');
+// The first scorecard is the one the prompt asks about (main led with P99
+// LLM latency here).
+check((els.kpiGrid.innerHTML.match(/class="kpi-label truncate">([^<]+)</) || [])[1] ===
+    'P99 Tool Latency (ms)',
+    `"p99 tool latency" leads with the P99 tool latency scorecard: ${
+        (els.kpiGrid.innerHTML.match(/class="kpi-label truncate">([^<]+)</) || [])[1]}`);
 ask('Show p99 time to first token by model');
 check(activeVisuals().some((v) => v.metric === 'p99_ttft' && v.dim === 'model'),
     '"p99 time to first token" charts P99 time to first token by model');
@@ -1140,6 +1144,67 @@ els.btnExportCsv.fire('click');
   check(nsRows[0].agent === 'later' && nsRows[0].timestamp === '2026-07-16T10:00:00.123999Z' &&
       nsRows[1].timestamp === '2026-07-16T10:00:00.123900Z',
       `nanosecond epochs keep order and microseconds: ${nsRows.map((r) => r.timestamp)}`);
+}
+
+// ===== Follow-ups from the #763 review =====
+
+// Pies of a distinct count fold into "Other" too, counting the folded
+// members' rows again (an invocation that used two folded tools counts
+// once), with shares and a centre total like other count pies.
+els.btnResetPage.fire('click');
+importRows(JSON.stringify([
+  ...Array.from({length: 6}, (_, i) => ({
+    timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: `inv-${i + 1}`, content: {tool: `tool-${i + 1}`}})),
+  {timestamp: '2026-07-16T10:00:06Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: 'inv-shared', content: {tool: 'tool-7'}},
+  {timestamp: '2026-07-16T10:00:07Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: 'inv-shared', content: {tool: 'tool-8'}},
+]));
+ask('Tool usage: tool calls by agent and the tool mix');
+{
+  const pie = bodyOf('Tool Invocations');
+  check(/Other \(3\)/.test(pie), `the Tool Invocations pie folds the tail into Other: ${
+      (pie.match(/Other \(\d+\)/) || ['none'])[0]}`);
+  // Top 5 tools have 1 invocation each; Other = tool-6 + the shared one = 2.
+  // Shares are of 5 + 2 = 7; summing would give Other 3 of 8.
+  check(/>28\.6%</.test(pie) && !/>37\.5%</.test(pie),
+      'the Other slice counts a shared invocation once');
+  check(/>7<\/text><text[^>]*>Total</.test(pie), 'the centre total is the distinct total (7)');
+  const pieSql = visualSql(showSql(), 'Tool Invocations');
+  check(/JOIN labeled USING \(tool\)/.test(pieSql) &&
+      /COUNT\(DISTINCT IF\(event_type = 'TOOL_COMPLETED', NULLIF\(invocation_id, ''\), NULL\)\) AS tool_invocations/
+          .test(pieSql),
+      'the pie SQL counts the folded label again instead of summing');
+}
+importRows(JSON.stringify(Array.from({length: 8}, (_, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent: 'a',
+  trace_id: 't', span_id: `s${i}`, attributes: {model: `model-${i + 1}`}}))));
+ask('LLM interactions and model usage over time');
+{
+  const pie = bodyOf('LLM Calls by Model');
+  const shares = [...pie.matchAll(/>(\d+\.\d)%</g)].map((m) => Number(m[1]));
+  check(/Other \(3\)/.test(pie) && Math.abs(shares.reduce((a, b) => a + b, 0) - 100) < 0.5,
+      `the LLM Calls by Model pie folds into Other with shares adding up to 100%: ${shares}`);
+}
+
+// Table rows keep table semantics; the filter is a button in the cell.
+els.btnResetSample.fire('click');
+ask('Token consumption and cache hit rate by agent');
+setType('Token Usage by Agent', 'table');
+{
+  const card = cardFor('Token Usage by Agent').querySelector('.vis-body');
+  check(!/<tr[^>]*role="button"/.test(card.innerHTML) &&
+      /<button type="button" class="cell-filter" data-idx="0"/.test(card.innerHTML),
+      'table rows have a filter button instead of role="button"');
+  const btn = (card.matched || []).find((e) => e.dataset.idx !== undefined &&
+      (e.listeners.click || []).length && !(e.listeners.mousemove || []).length);
+  check(btn !== undefined, 'the cell filter button is bound');
+  if (btn) {
+    btn.fire('click', {stopPropagation() {}});
+    check(/filter-pill/.test(els.filterPills.innerHTML), 'the cell filter button cross-filters');
+  }
+  els.btnClearFilters.fire('click');
 }
 
 if (failures.length) {
