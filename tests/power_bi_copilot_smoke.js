@@ -1048,8 +1048,6 @@ for (const cell of ['\'\t=cmd', '\'=1;\u00a0=2']) {
 
 // BigQuery scripts reject a DECLARE after any other statement, so every
 // DECLARE in the copied SQL must come before the first IF, SET, or EXECUTE.
-// The script is split into statements at ";" (after dropping "--" comments),
-// and each statement's first word is compared in any case and indentation.
 // Splits a GoogleSQL script into top-level statements. Comments (`--`, `#`,
 // and block comments) are dropped, and `;` inside quoted strings (including
 // triple-quoted ones) or backtick identifiers doesn't end a statement.
@@ -1069,8 +1067,13 @@ const splitStatements = (sqlText) => {
       i = end < 0 ? sqlText.length : end + 2;
       current += ' ';
     } else if (three === '\'\'\'' || three === '"""') {
-      const end = sqlText.indexOf(three, i + 3);
-      const stop = end < 0 ? sqlText.length : end + 3;
+      // A backslash escapes the next character, including a quote that
+      // would otherwise end the triple-quoted string.
+      let j = i + 3;
+      while (j < sqlText.length && sqlText.slice(j, j + 3) !== three) {
+        j += sqlText[j] === '\\' ? 2 : 1;
+      }
+      const stop = Math.min(sqlText.length, j + 3);
       current += sqlText.slice(i, stop);
       i = stop;
     } else if (c === '\'' || c === '"' || c === '`') {
@@ -1099,8 +1102,12 @@ const declaresFirst = (sqlText) => {
   const words = statements.map((st) => st.split(/\s+/)[0].toUpperCase());
   const firstOther = words.findIndex((w) => w !== 'DECLARE');
   const lastDeclare = words.lastIndexOf('DECLARE');
-  const declared = statements.filter((st) => /^DECLARE\s/i.test(st))
-      .map((st) => st.split(/\s+/)[1].toLowerCase());
+  // DECLARE can name several variables (`DECLARE a, b DATE`), and a name can
+  // be backticked.
+  const declared = statements.flatMap((st) => {
+    const m = st.match(/^DECLARE\s+((?:`[^`]+`|\w+)(?:\s*,\s*(?:`[^`]+`|\w+))*)/i);
+    return m ? m[1].split(',').map((n) => n.trim().replace(/^`|`$/g, '').toLowerCase()) : [];
+  });
   return lastDeclare >= 0 && (firstOther < 0 || lastDeclare < firstOther) &&
       declared.includes('window_end') && declared.includes('present');
 };
@@ -1129,13 +1136,29 @@ check(declaresFirst(els.sqlModalCode.textContent),
   ].join('\n');
   check(declaresFirst(okScript), `quoted ";" and "--" don't split statements: ${
       statementWords(okScript).join(', ')}`);
+  check(JSON.stringify(statementWords(okScript)) ===
+      JSON.stringify(['DECLARE', 'DECLARE', 'IF', 'END', 'SELECT']),
+      `the splitter finds exactly the statements: ${statementWords(okScript)}`);
+  // The late DECLARE sits on the same line as DEFAULT '--', so a helper that
+  // drops everything after "--" (as the earlier one did) wrongly accepts it.
   const hiddenLate = [
-    'DECLARE present STRING DEFAULT \'--\';',
     'DECLARE window_end DATE;',
-    'SELECT 1;',
-    'DECLARE late INT64;',
+    'DECLARE present STRING DEFAULT \'--\'; SELECT 1; DECLARE late INT64;',
   ].join('\n');
   check(!declaresFirst(hiddenLate), 'a DEFAULT of "--" does not hide a later DECLARE');
+  // ";" in a backtick identifier, "#" comments, and triple-quoted strings
+  // (with an escaped quote) don't split statements; several names in one
+  // DECLARE, and backticked names, are read.
+  const moreForms = [
+    '# leading comment; with a semicolon',
+    'DECLARE `window_end`, other_day DATE;',
+    'DECLARE present STRING DEFAULT """a;b \\""" c;d""";',
+    'SELECT * FROM `p.d.t;x`;  # trailing; comment',
+  ].join('\n');
+  check(JSON.stringify(statementWords(moreForms)) ===
+      JSON.stringify(['DECLARE', 'DECLARE', 'SELECT']) && declaresFirst(moreForms),
+      `backtick ";", "#" comments, escaped triple quotes, and multi-name DECLAREs: ${
+          statementWords(moreForms)}`);
 }
 
 // ===== Follow-ups from issue #701 =====
@@ -1175,10 +1198,54 @@ check(declaresFirst(els.sqlModalCode.textContent),
   check(pastedRow && pastedRow.error_message === 'a;\nb',
       `a paste after a file imports the pasted text: ${
           JSON.stringify(pastedRow && pastedRow.error_message)}`);
-  // Choosing a file clears the control, so the same file can be chosen again.
+  // Choosing a file clears the control, so the same file can be chosen again
+  // after the box was edited, and that second choice imports the file.
   const target = {files: [{text: crFile}], value: 'c.csv'};
   els.importFile.fire('change', {target});
   check(target.value === '', 'the file control is cleared after reading');
+  els.importText.value = 'edited';
+  els.importText.fire('input');
+  els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'c.csv'}});
+  els.btnApplyImport.fire('click');
+  els.btnExportCsv.fire('click');
+  const again = parseCsvRows(downloads[downloads.length - 1])[0];
+  check(again && again.error_message === 'a;\rb',
+      `choosing the same file again re-imports it: ${JSON.stringify(again && again.error_message)}`);
+
+  // A change event with no file keeps the cached file text.
+  els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'c.csv'}});
+  els.importFile.fire('change', {target: {files: [], value: ''}});
+  els.btnApplyImport.fire('click');
+  els.btnExportCsv.fire('click');
+  const kept = parseCsvRows(downloads[downloads.length - 1])[0];
+  check(kept && kept.error_message === 'a;\rb',
+      `an empty file selection keeps the loaded file: ${JSON.stringify(kept && kept.error_message)}`);
+
+  // While a file is still loading, Apply waits instead of importing the box,
+  // and a slower earlier read can't overwrite a later file.
+  const slowReaders = [];
+  const RealReader = global.FileReader;
+  global.FileReader = class {
+    readAsText(file) {
+      this.result = file.text;
+      slowReaders.push(this);
+    }
+  };
+  const statusBefore = els.importStatus.textContent;
+  const otherFile = crFile.replace('file,', 'second,');
+  els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'a.csv'}});
+  els.importFile.fire('change', {target: {files: [{text: otherFile}], value: 'b.csv'}});
+  els.btnApplyImport.fire('click');
+  check(/Still reading/.test(els.importStatus.textContent) &&
+      els.importStatus.textContent !== statusBefore, 'Apply waits while a file is loading');
+  slowReaders[1].onload();
+  slowReaders[0].onload();  // The earlier read finishes last and is ignored.
+  global.FileReader = RealReader;
+  els.btnApplyImport.fire('click');
+  els.btnExportCsv.fire('click');
+  const latest = parseCsvRows(downloads[downloads.length - 1])[0];
+  check(latest && latest.agent === 'second' && latest.error_message === 'a;\rb',
+      `only the latest file read counts: ${JSON.stringify(latest && latest.agent)}`);
 }
 
 if (failures.length) {

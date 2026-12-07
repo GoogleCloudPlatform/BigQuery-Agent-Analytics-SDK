@@ -2451,10 +2451,13 @@
   $('btnCloseImport').addEventListener('click', () => $('importModal').classList.add('hidden'));
   // A textarea reports its value with every CR and CRLF turned into LF, which
   // would change cells that hold a CR. The file's own text is kept and used
-  // as long as the box still shows it unedited. Any edit or paste in the box,
-  // or choosing another file, forgets it, so pasted text is imported as
-  // pasted even when it looks the same as the file.
+  // as long as the box still shows it unedited. Any edit or paste in the box
+  // forgets it, so pasted text is imported as pasted even when it looks the
+  // same as the file. Choosing another file keeps the old text until the new
+  // file has loaded; only the latest read counts, and Apply waits for it.
   let importedFileText = null;
+  let readSeq = 0;
+  let reading = false;
   const asTextarea = (text) => text.replace(/\r\n?/g, '\n');
   function importSource() {
     const shown = $('importText').value;
@@ -2463,15 +2466,24 @@
   }
   $('importText').addEventListener('input', () => {
     importedFileText = null;
+    // A read still in flight would overwrite what the user typed.
+    readSeq += 1;
+    reading = false;
   });
   $('importFile').addEventListener('change', (e) => {
-    importedFileText = null;
     const file = e.target.files && e.target.files[0];
     if (!file) return;
+    const seq = ++readSeq;
+    reading = true;
     const reader = new FileReader();
     reader.onload = () => {
+      if (seq !== readSeq) return;  // A later file or an edit superseded it.
+      reading = false;
       importedFileText = String(reader.result);
       $('importText').value = importedFileText;
+    };
+    reader.onerror = () => {
+      if (seq === readSeq) reading = false;
     };
     reader.readAsText(file);
     // Lets the same file be chosen again after the box was edited.
@@ -2479,6 +2491,11 @@
   });
   $('btnApplyImport').addEventListener('click', () => {
     const status = $('importStatus');
+    if (reading) {
+      status.style.color = 'var(--muted-foreground)';
+      status.textContent = 'Still reading the chosen file; try again in a moment.';
+      return;
+    }
     try {
       const {rows, skipped} = parseImport(importSource());
       state.rows = rows;
