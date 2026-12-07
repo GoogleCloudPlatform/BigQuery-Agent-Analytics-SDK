@@ -2451,7 +2451,9 @@
   $('btnCloseImport').addEventListener('click', () => $('importModal').classList.add('hidden'));
   // A textarea reports its value with every CR and CRLF turned into LF, which
   // would change cells that hold a CR. The file's own text is kept and used
-  // as long as the box still shows it unedited.
+  // as long as the box still shows it unedited. Any edit or paste in the box,
+  // or choosing another file, forgets it, so pasted text is imported as
+  // pasted even when it looks the same as the file.
   let importedFileText = null;
   const asTextarea = (text) => text.replace(/\r\n?/g, '\n');
   function importSource() {
@@ -2459,7 +2461,11 @@
     return importedFileText !== null && shown === asTextarea(importedFileText) ?
         importedFileText : shown;
   }
+  $('importText').addEventListener('input', () => {
+    importedFileText = null;
+  });
   $('importFile').addEventListener('change', (e) => {
+    importedFileText = null;
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
@@ -2468,6 +2474,8 @@
       $('importText').value = importedFileText;
     };
     reader.readAsText(file);
+    // Lets the same file be chosen again after the box was edited.
+    e.target.value = '';
   });
   $('btnApplyImport').addEventListener('click', () => {
     const status = $('importStatus');
