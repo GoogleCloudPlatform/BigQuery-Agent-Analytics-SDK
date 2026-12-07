@@ -580,3 +580,222 @@ class TestPR607Review:
     d = dossier_from_events(session.rows)
     assert set(d.step_ranges) == {1, 2} and set(d.steps) == {2}
     assert d.text[slice(*d.step_ranges[1])].startswith("\n### Step 1: t")
+
+
+def _quoted(d):
+  return [d.text[b:e] for b, e in d.quotable]
+
+
+class TestIssue609:
+  """Follow-ups from the review of #607 (#609)."""
+
+  def test_text_parts_are_separate_quotable_values(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        None,
+        content_parts=[
+            {"mime_type": "text/plain", "text": "Find the median rainfall."},
+            {"mime_type": "image/png", "uri": "gs://b/x.png"},
+            {"mime_type": "text/plain", "text": "Use the 2024 rows only."},
+        ],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    task = d.text[slice(*d.sections["task"])]
+    assert task == (
+        "\n## Task\n```\nFind the median rainfall.\nUse the 2024 rows"
+        " only.\n```\n"
+    )
+    assert _quoted(d)[:2] == [
+        "Find the median rainfall.",
+        "Use the 2024 rows only.",
+    ]
+
+  def test_text_parts_cut_like_one_value(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        None,
+        content_parts=[
+            {"mime_type": "text/plain", "text": "abcdefghij"},
+            {"mime_type": "text/plain", "text": "klmnopqrst"},
+        ],
+    )
+    d = dossier_from_events(
+        session.tool("t", {}, "r").rows, max_result_chars=15
+    )
+    task = d.text[slice(*d.sections["task"])]
+    assert "abcdefghij\nklmn ...[cut: 15 of 21 chars shown]" in task
+    assert _quoted(d)[:2] == ["abcdefghij", "klmn"]
+
+  def test_multi_part_final_response_split_at_parts(self):
+    session = Session().start().tool("t", {}, "r")
+    session.add(
+        "LLM_RESPONSE",
+        {
+            "response": (
+                "text: 'The median is 42 mm.' | other | text: 'Source: the"
+                " 2024 table.'"
+            )
+        },
+    )
+    d = dossier_from_events(session.rows)
+    final = d.text[slice(*d.sections["final_response"])]
+    assert "The median is 42 mm.\nSource: the 2024 table." in final
+    assert _quoted(d)[-2:] == [
+        "The median is 42 mm.",
+        "Source: the 2024 table.",
+    ]
+
+  def test_one_text_part_with_newlines_stays_one_value(self):
+    session = Session().start().tool("t", {}, "r").answer("line one\nline two")
+    d = dossier_from_events(session.rows)
+    assert _quoted(d)[-1] == "line one\nline two"
+
+  @pytest.mark.parametrize(
+      "response",
+      [
+          "text: 'The median is 42 mm and the trend is up...[TRUNCATED]",
+          "text: 'x' | other | text: 'The median is 42 mm and the trend is"
+          " up...[TRUNCATED]",
+      ],
+  )
+  def test_producer_truncation_mark_not_quotable_in_answer(self, response):
+    session = Session().start().tool("t", {}, "r")
+    session.add("LLM_RESPONSE", {"response": response})
+    d = dossier_from_events(session.rows)
+    final = d.text[slice(*d.sections["final_response"])]
+    assert "the trend is up...[TRUNCATED]\n```" in final
+    assert _quoted(d)[-1] == "The median is 42 mm and the trend is up"
+
+  def test_producer_truncation_mark_not_quotable_in_tool_output(self):
+    session = Session().start()
+    session.tool("t", {}, "exit code 0\n12.5...[TRUNCATED]")
+    session.tool("u", {}, "...[TRUNCATED]")
+    session.tool("v", {}, "boom...[TRUNCATED]", error=True)
+    session.add(
+        "AGENT_ERROR", status="ERROR", error_message="quota...[TRUNCATED]"
+    )
+    d = dossier_from_events(session.rows)
+    assert d.text.count("...[TRUNCATED]") == 5
+    quoted = _quoted(d)
+    assert "exit code 0\n12.5" in quoted
+    assert "boom" in quoted and "quota" in quoted
+    assert not any("TRUNCATED" in q for q in quoted)
+
+  def test_task_without_invocation_ids_is_the_last_question(self):
+    session = Session()
+    session.add("USER_MESSAGE_RECEIVED", {"text": "First: total rainfall?"})
+    session.tool("t", {}, "r1").answer("100 mm")
+    session.add("USER_MESSAGE_RECEIVED", {"text": "Second: mean rainfall?"})
+    session.tool("t", {}, "r2").answer("12 mm")
+    d = dossier_from_events(session.rows)
+    task = d.text[slice(*d.sections["task"])]
+    assert "Second: mean rainfall?" in task and "First" not in task
+    assert "12 mm" in d.text[slice(*d.sections["final_response"])]
+
+  @pytest.mark.parametrize("before_start", [True, False])
+  def test_task_of_the_run_when_its_message_has_no_id(self, before_start):
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start("First: total rainfall?").tool("t", {}, "r1")
+    session.answer("100 mm")
+    session.invocation_id = "inv-2"
+    if before_start:
+      session.add(
+          "USER_MESSAGE_RECEIVED",
+          {"text": "Second: mean rainfall?"},
+          invocation_id=None,
+      )
+      session.add("INVOCATION_STARTING")
+    else:
+      session.add("INVOCATION_STARTING")
+      session.add(
+          "USER_MESSAGE_RECEIVED",
+          {"text": "Second: mean rainfall?"},
+          invocation_id=None,
+      )
+    session.add("AGENT_STARTING")
+    session.tool("t", {}, "r2").answer("12 mm")
+    d = dossier_from_events(session.rows)
+    task = d.text[slice(*d.sections["task"])]
+    assert "Second: mean rainfall?" in task and "First" not in task
+
+  def test_task_of_the_run_with_ids_unchanged(self):
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start("First: total rainfall?").tool("t", {}, "r1")
+    session.answer("100 mm")
+    session.invocation_id = "inv-2"
+    session.start("Second: mean rainfall?").tool("t", {}, "r2")
+    session.answer("12 mm")
+    d = dossier_from_events(session.rows)
+    assert "Second: mean rainfall?" in d.text[slice(*d.sections["task"])]
+
+  def test_run_without_its_own_message_has_no_task(self):
+    session = Session()
+    for n, question in enumerate(("First?", "Second?"), 1):
+      session.invocation_id = f"inv-{n}"
+      session.start(question).tool("t", {}, "r").answer("a")
+    session.invocation_id = "inv-3"
+    session.add("INVOCATION_STARTING")
+    session.add("AGENT_STARTING")
+    session.tool("t", {}, "r3").answer("b")
+    d = dossier_from_events(session.rows)
+    task = d.text[slice(*d.sections["task"])]
+    # Both questions carry another run's id.
+    assert "(no task text recorded)" in task
+    assert "First?" not in task and "Second?" not in task
+
+  def test_task_of_the_run_logged_after_it_starts_work(self):
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start("First: total rainfall?").tool("t", {}, "r1")
+    session.answer("100 mm")
+    session.invocation_id = "inv-2"
+    session.add("INVOCATION_STARTING")
+    session.tool("t", {}, "r2")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {"text": "Second: mean rainfall?"},
+        invocation_id=None,
+    )
+    session.answer("12 mm")
+    d = dossier_from_events(session.rows)
+    task = d.text[slice(*d.sections["task"])]
+    assert "Second: mean rainfall?" in task and "First" not in task
+
+  def test_message_before_an_earlier_run_is_not_the_task(self):
+    session = Session()
+    session.add("USER_MESSAGE_RECEIVED", {"text": "Zeroth?"})
+    session.invocation_id = "inv-1"
+    session.start("First: total rainfall?").tool("t", {}, "r1")
+    session.answer("100 mm")
+    session.invocation_id = "inv-2"
+    session.add("INVOCATION_STARTING")
+    session.tool("t", {}, "r2").answer("12 mm")
+    d = dossier_from_events(session.rows)
+    task = d.text[slice(*d.sections["task"])]
+    # Neither the inv-1 question nor a message logged before inv-1.
+    assert "(no task text recorded)" in task
+    assert "Zeroth?" not in task and "First" not in task
+
+  def test_omitted_step_bodies_are_not_held_in_memory(self):
+    import gc
+    import tracemalloc
+
+    session = Session().start()
+    for i in range(300):
+      session.tool("t", {}, f"{i:05d}" + "x" * 6000)
+    facts = collect_session_facts(session.rows)
+    result_chars = sum(len(s.result) for s in facts.steps)
+    gc.collect()
+    tracemalloc.start()
+    try:
+      d = build_session_dossier(facts, max_total_chars=20_000)
+      _, peak = tracemalloc.get_traced_memory()
+    finally:
+      tracemalloc.stop()
+    assert d.text.count("[step body omitted: dossier budget]") > 250
+    # Every step body built at once was about the result text again.
+    assert peak < result_chars / 4

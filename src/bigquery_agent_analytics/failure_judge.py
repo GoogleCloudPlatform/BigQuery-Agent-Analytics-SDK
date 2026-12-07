@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import dataclasses
 import hashlib
 import json
@@ -95,12 +96,14 @@ Reply with ONE JSON object and nothing else:
   "first_error_step": an integer step number from the dossier, or null,
   "target_kind": "span" | "gap_after_span" | "" (when excluded),
   "confidence": "clear" | "judgement call" | "" (when excluded),
-  "runner_up": a category name when confidence is "judgement call", else "",
+  "runner_up": a category name other than primary_category when \
+confidence is "judgement call", else "",
   "evidence_quote": %(quote_min)d-%(quote_max)d characters copied VERBATIM \
 from ONE value in the trace data that show the defect (code, an output \
 line, an error message, the task or the final response), never from \
 the dossier's headings, labels or cut markers,
-  "rationale": "1-3 sentences naming the evidence by step number"
+  "rationale": "1-3 sentences naming the evidence by step number", \
+required for a judgement call
 }
 Use "span" with the number of the first failing step. Use \
 "gap_after_span" with first_error_step null when no step is at fault."""
@@ -142,7 +145,6 @@ _FENCE_RE = re.compile(r"```[\w-]*[^\S\n]*\n(.*)\n[^\S\n]*```", re.DOTALL)
 # Brackets, quotes and backslashes: all _check_depth reads of a reply.
 _JSON_NESTING_RE = re.compile(r'[\[\]{}"\\]')
 _QUOTE_MIN_WORD_CHARS = 4
-_SPACE_RE = re.compile(r"\s+")
 _WORD_CHARS_RE = re.compile(r"[^\W_]")  # letters and digits
 _ZERO_WIDTH_SPACE = "\u200b"
 
@@ -441,24 +443,25 @@ def _check_exclusions(exclusions: Sequence[str]) -> tuple[str, ...]:
 
 
 def _normalized(text: str) -> tuple[str, list[int]]:
-  """``text`` with whitespace runs collapsed and the zero-width spaces
-  ``neutralize`` inserts dropped, and each character's offset."""
+  """``text`` with the zero-width spaces ``neutralize`` inserts dropped,
+  then whitespace runs collapsed, as ``_normalized_quote`` does, and each
+  character's offset in ``text``."""
   chars: list[str] = []
   offsets: list[int] = []
-  pos = 0
-  for match in _SPACE_RE.finditer(text):
-    for i in range(pos, match.start()):
-      if text[i] != _ZERO_WIDTH_SPACE:
-        chars.append(text[i])
-        offsets.append(i)
-    if chars and match.end() < len(text):
+  space = None  # offset of the whitespace run being read
+  for i, char in enumerate(text):
+    if char == _ZERO_WIDTH_SPACE:
+      continue
+    if char.isspace():
+      if space is None:
+        space = i
+      continue
+    if space is not None and chars:
       chars.append(" ")
-      offsets.append(match.start())
-    pos = match.end()
-  for i in range(pos, len(text)):
-    if text[i] != _ZERO_WIDTH_SPACE:
-      chars.append(text[i])
-      offsets.append(i)
+      offsets.append(space)
+    space = None
+    chars.append(char)
+    offsets.append(i)
   return "".join(chars), offsets
 
 
@@ -519,8 +522,8 @@ def _check_depth(text: str) -> None:
       depth += 1
       if depth > REPLY_MAX_DEPTH:
         raise ValueError("the reply is nested too deeply")
-    elif char in "]}":
-      depth -= 1
+    elif char in "]}" and depth:
+      depth -= 1  # an unmatched closing bracket must not hide later depth
 
 
 def _parse_reply(text: Optional[str]) -> Any:
@@ -626,6 +629,15 @@ def validate_judge_reply(
   runner_up = _clean(reply.get("runner_up")).lower()
   if runner_up not in FROZEN_CATEGORY_NAMES or runner_up == category:
     runner_up = ""
+  if (
+      certainty == "judgement call"
+      and category != UNKNOWN
+      and not (runner_up and fields["rationale"])
+  ):
+    return None, (
+        "a judgement call needs a runner_up category other than"
+        " primary_category and a rationale"
+    )
   fields.update(
       primary_category=category,
       first_error_step=step,
@@ -866,54 +878,82 @@ FROM ML.GENERATE_TEXT(
 # HTTPS URL, a ``projects/...`` resource name or a model name; the
 # ``endpoint`` and ``connection_id`` arguments must be string literals,
 # so they are validated rather than bound. A BigQuery remote model is
-# ``project.dataset.model``: a project id (domain-scoped ids hold "." and
-# ":") and two identifiers.
-_ENDPOINT_URL_RE = re.compile(
-    r"https://(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com/[A-Za-z0-9._~@:/-]+\Z"
+# ``project.dataset.model``: a project id and two identifiers. A project
+# id holds "." only in the domain of a domain-scoped id
+# (``example.com:project``).
+_PROJECT = (
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]|\.(?=[A-Za-z0-9]))*:)?"
+    r"[A-Za-z0-9][A-Za-z0-9-]*"
 )
-_ENDPOINT_RESOURCE_RE = re.compile(r"projects/[A-Za-z0-9._~@:/-]+\Z")
+# A resource name segment: never empty, "." or "..".
+_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._~@:-]*"
+# A complete Vertex AI model or endpoint resource name.
+_RESOURCE = (
+    rf"projects/{_PROJECT}/locations/{_SEGMENT}/"
+    rf"(?:publishers/{_SEGMENT}/models|endpoints|models)/{_SEGMENT}"
+)
+_ENDPOINT_URL_RE = re.compile(
+    r"https://(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com/v1(?:beta1)?/"
+    rf"{_RESOURCE}\Z"
+)
+_ENDPOINT_RESOURCE_RE = re.compile(rf"{_RESOURCE}\Z")
+# Anything shaped like ``project.dataset.model``. ``classify_endpoint``
+# routes only those with a valid project id to ``ML.GENERATE_TEXT``
+# (``_REMOTE_MODEL_STRICT_RE``) and rejects the rest.
 REMOTE_MODEL_RE = re.compile(
     r"(?P<project>[A-Za-z0-9](?:[A-Za-z0-9:-]|\.(?=[A-Za-z0-9]))*)"
     r"\.(?P<dataset>[A-Za-z0-9_]+)\.(?P<model>[A-Za-z0-9_]+)\Z"
 )
+_REMOTE_MODEL_STRICT_RE = re.compile(
+    rf"{_PROJECT}\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+\Z"
+)
 _MODEL_NAME_RE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9_@:-]|\.(?=[A-Za-z0-9]))*\Z"
 )
+_LOCATION = r"[A-Za-z0-9][A-Za-z0-9_-]*"
 _CONNECTION_RE = re.compile(
-    r"(?:projects/[A-Za-z0-9._:-]+/locations/[A-Za-z0-9_-]+"
+    rf"(?:projects/{_PROJECT}/locations/{_LOCATION}"
     r"/connections/[A-Za-z0-9_-]+"
-    r"|[A-Za-z0-9](?:[A-Za-z0-9_:-]|\.(?=[A-Za-z0-9]))*\.[A-Za-z0-9_-]+)\Z"
+    rf"|(?:{_PROJECT}\.)?{_LOCATION}\.[A-Za-z0-9_-]+)\Z"
 )
 # Output token defaults: Gemini through AI.GENERATE takes 8192 (thinking
 # counts against it); partner and open models behind a remote model
 # take at most 4096.
 _AI_GENERATE_MAX_OUTPUT_TOKENS = 8192
 _REMOTE_MODEL_MAX_OUTPUT_TOKENS = 4096
-# Request size beyond the escaped prompt texts: the query, the job
-# config, and the JSON around each array element.
-_REQUEST_OVERHEAD_BYTES = 8192
-_ELEMENT_OVERHEAD_BYTES = 256
+# The length of the job id the client generates (a UUID), for sizing.
+_SIZING_JOB_ID = "0" * 36
+# Between two elements of the prompts array in the request body.
+_ELEMENT_SEPARATOR_BYTES = len(", ")
 
 
-def _wire_bytes(text: str) -> int:
-  """Bytes ``text`` takes as a JSON string in the API request, which
-  escapes non-ASCII and control characters."""
-  return len(json.dumps(text))
+def _json_size(value: Any) -> int:
+  """Bytes ``value`` takes in the API request body, which the client
+  encodes with ``json.dumps`` (non-ASCII and control characters escaped)."""
+  return len(json.dumps(value))
 
 
 def classify_endpoint(endpoint: str) -> str:
   """``"remote_model"`` for ``project.dataset.model``, else ``"ai_generate"``.
 
   Raises:
-    ValueError: ``endpoint`` is none of a Vertex AI HTTPS URL, a
-      ``projects/...`` resource name, a ``project.dataset.model``
-      reference or a model name (letters, digits, ``._@:-``, with no
-      empty dot-separated part).
+    ValueError: ``endpoint`` is none of a Vertex AI HTTPS URL
+      (``https://...aiplatform.googleapis.com/v1/`` and a resource name),
+      a complete resource name (``projects/P/locations/L/`` then
+      ``publishers/X/models/M``, ``endpoints/E`` or ``models/M``), a
+      ``project.dataset.model`` reference or a model name (letters,
+      digits, ``._@:-``, with no empty dot-separated part).
   """
   if _ENDPOINT_URL_RE.match(endpoint) or _ENDPOINT_RESOURCE_RE.match(endpoint):
     return "ai_generate"
   if REMOTE_MODEL_RE.match(endpoint):
-    return "remote_model"
+    if _REMOTE_MODEL_STRICT_RE.match(endpoint):
+      return "remote_model"
+    raise ValueError(
+        f"endpoint {endpoint!r} is not a project.dataset.model reference:"
+        " a project id holds '.' only in a domain prefix"
+        " (example.com:project)"
+    )
   if _MODEL_NAME_RE.match(endpoint):
     return "ai_generate"
   raise ValueError(
@@ -927,9 +967,13 @@ class BigQueryJudgeBackend:
   """Runs the judge in BigQuery, so trace text stays in the project.
 
   One query answers a batch: the system prompt is one parameter and the
-  prompts an ``ARRAY<STRUCT<key, prompt>>`` parameter. A batch larger
-  than ``max_request_bytes`` is split over several queries; a single
-  request larger than that is not sent and gets an error reply.
+  prompts an ``ARRAY<STRUCT<key, prompt>>`` parameter.
+  ``max_request_bytes`` caps the request body as the client sends it:
+  the query, its parameters and the job configuration, after the client
+  adds its ``default_query_job_config`` (and, for a
+  ``LabeledBigQueryClient``, the SDK labels). A batch over the cap is
+  split over several queries; a single request over it is not sent and
+  gets an error reply.
 
   * A Gemini endpoint (the default, ``gemini-3.8-flash``; also a Vertex
     AI ``https://`` URL or a ``projects/...`` resource name) runs
@@ -941,7 +985,10 @@ class BigQueryJudgeBackend:
     through ``ML.GENERATE_TEXT``, and the reference is the model id.
 
   ``max_output_tokens`` defaults to 8192 for ``AI.GENERATE`` and 4096,
-  the most partner and open models take, for a remote model.
+  the most partner and open models take, for a remote model. The
+  settings are read-only, since they are validated once and the route
+  and the model id follow from them; create another backend to change
+  one.
 
   A row whose ``status`` is not empty, a key the query did not return,
   and a failed query each become that request's ``JudgeReply.error``.
@@ -962,37 +1009,66 @@ class BigQueryJudgeBackend:
     if not isinstance(endpoint, str) or not endpoint.strip():
       raise ValueError("endpoint must be a non-empty string")
     self._bq = bq_client
-    self.endpoint = endpoint.strip()
-    self.is_remote_model = classify_endpoint(self.endpoint) == "remote_model"
+    self._endpoint = endpoint.strip()
+    self._is_remote_model = classify_endpoint(self._endpoint) == "remote_model"
     if connection_id is not None and not isinstance(connection_id, str):
       raise ValueError("connection_id must be a string")
-    self.connection_id = (connection_id or "").strip() or None
-    if self.connection_id and not _CONNECTION_RE.match(self.connection_id):
+    self._connection_id = (connection_id or "").strip() or None
+    if self._connection_id and not _CONNECTION_RE.match(self._connection_id):
       raise ValueError(
-          f"connection_id {self.connection_id!r} is not a connection name"
+          f"connection_id {self._connection_id!r} is not a connection name"
           " (PROJECT.LOCATION.CONNECTION, LOCATION.CONNECTION or"
           " projects/.../locations/.../connections/...)"
       )
-    self.temperature = _finite_float(temperature, "temperature")
+    self._temperature = _finite_float(temperature, "temperature")
     if max_output_tokens is None:
       max_output_tokens = (
           _REMOTE_MODEL_MAX_OUTPUT_TOKENS
-          if self.is_remote_model
+          if self._is_remote_model
           else _AI_GENERATE_MAX_OUTPUT_TOKENS
       )
-    self.max_output_tokens = _whole_int(max_output_tokens, "max_output_tokens")
-    if self.max_output_tokens < 1:
+    self._max_output_tokens = _whole_int(max_output_tokens, "max_output_tokens")
+    if self._max_output_tokens < 1:
       raise ValueError("max_output_tokens must be at least 1")
-    self.max_request_bytes = _whole_int(max_request_bytes, "max_request_bytes")
-    if self.max_request_bytes < 1:
+    self._max_request_bytes = _whole_int(max_request_bytes, "max_request_bytes")
+    if self._max_request_bytes < 1:
       raise ValueError("max_request_bytes must be at least 1")
-    self.model_id = self.endpoint
     # What AI.GENERATE is sent; model_id stays the name the caller chose.
     self._sql_endpoint = (
         resolve_ai_generate_endpoint(project, self.endpoint, location)
         if project
         else self.endpoint
     )
+
+  @property
+  def endpoint(self) -> str:
+    return self._endpoint
+
+  @property
+  def connection_id(self) -> Optional[str]:
+    return self._connection_id
+
+  @property
+  def temperature(self) -> float:
+    return self._temperature
+
+  @property
+  def max_output_tokens(self) -> int:
+    return self._max_output_tokens
+
+  @property
+  def max_request_bytes(self) -> int:
+    return self._max_request_bytes
+
+  @property
+  def is_remote_model(self) -> bool:
+    """Whether the endpoint is a ``project.dataset.model`` remote model."""
+    return self._is_remote_model
+
+  @property
+  def model_id(self) -> str:
+    """The endpoint, recorded when the model does not name itself."""
+    return self._endpoint
 
   @classmethod
   def from_client(cls, client: Any, **kwargs: Any) -> BigQueryJudgeBackend:
@@ -1011,21 +1087,21 @@ class BigQueryJudgeBackend:
 
   def query(self) -> str:
     """The SQL one batch runs."""
-    if self.is_remote_model:
+    if self._is_remote_model:
       return _ML_GENERATE_TEXT_QUERY.format(
-          model=_escape_sql_quoted(self.endpoint, quote="`"),
-          temperature=self.temperature,
-          max_output_tokens=self.max_output_tokens,
+          model=_escape_sql_quoted(self._endpoint, quote="`"),
+          temperature=self._temperature,
+          max_output_tokens=self._max_output_tokens,
       )
     connection = ""
-    if self.connection_id:
-      connection = f"\n      connection_id => '{_escape_sql_quoted(self.connection_id)}',"
+    if self._connection_id:
+      connection = f"\n      connection_id => '{_escape_sql_quoted(self._connection_id)}',"
     return _AI_GENERATE_QUERY.format(
         fields=", ".join(f"gen.{n} AS {n}" for n in _OUTPUT_FIELDS),
         endpoint=_escape_sql_quoted(self._sql_endpoint),
         connection=connection,
-        temperature=self.temperature,
-        max_output_tokens=self.max_output_tokens,
+        temperature=self._temperature,
+        max_output_tokens=self._max_output_tokens,
         output_schema=_OUTPUT_SCHEMA_SQL,
     )
 
@@ -1040,31 +1116,26 @@ class BigQueryJudgeBackend:
     replies: dict[str, JudgeReply] = {}
     chunks, oversized = self._chunks(requests)
     for request, size in oversized:
-      replies[request.key] = JudgeReply(
-          request.key,
-          None,
-          error=(
-              f"the request is about {size} bytes, over max_request_bytes"
-              f" ({self.max_request_bytes}); it was not sent"
-          ),
-      )
+      replies[request.key] = self._not_sent(request, size)
     for chunk in chunks:
-      replies.update(self._run(chunk))
+      replies.update(self._send(chunk))
     return [replies[r.key] for r in requests]
 
   def request_bytes(self, system: str) -> int:
-    """The estimated size of a query request before its prompts."""
-    return (
-        _wire_bytes(system)
-        + len(self.query().encode("utf-8"))
-        + _REQUEST_OVERHEAD_BYTES
+    """The bytes of a query's request body other than its prompts: each
+    prompt adds its element of the prompts array, and two elements are
+    two bytes apart."""
+    probe = JudgeRequest("", system, "", {})
+    return self._body_bytes(self._job_config([probe])) - self._element_bytes(
+        probe
     )
 
   def _chunks(
       self, requests: Sequence[JudgeRequest]
   ) -> tuple[list[list[JudgeRequest]], list[tuple[JudgeRequest, int]]]:
-    """Requests in order, grouped into queries under ``max_request_bytes``,
-    and the requests too large to send alone, with their sizes."""
+    """Requests in order, grouped into queries whose request body fits
+    ``max_request_bytes``, and the requests too large to send alone, with
+    their body sizes. Each prompt is encoded once."""
     chunks: list[list[JudgeRequest]] = []
     oversized: list[tuple[JudgeRequest, int]] = []
     base: dict[str, int] = {}
@@ -1072,29 +1143,64 @@ class BigQueryJudgeBackend:
     for request in requests:
       if request.system not in base:
         base[request.system] = self.request_bytes(request.system)
-      size = (
-          _wire_bytes(request.key)
-          + _wire_bytes(request.prompt)
-          + _ELEMENT_OVERHEAD_BYTES
-      )
+      size = self._element_bytes(request)
       alone = base[request.system] + size
-      if alone > self.max_request_bytes:
+      if alone > self._max_request_bytes:
         oversized.append((request, alone))
         continue
       last = chunks[-1] if chunks else None
+      grown = total + _ELEMENT_SEPARATOR_BYTES + size
       if (
           last
           and last[0].system == request.system
-          and total + size <= self.max_request_bytes
+          and grown <= self._max_request_bytes
       ):
         last.append(request)
-        total += size
+        total = grown
       else:
         chunks.append([request])
         total = alone
     return chunks, oversized
 
-  def _run(self, chunk: Sequence[JudgeRequest]) -> dict[str, JudgeReply]:
+  def _not_sent(self, request: JudgeRequest, size: int) -> JudgeReply:
+    return JudgeReply(
+        request.key,
+        None,
+        error=(
+            f"the request body is {size} bytes, over max_request_bytes"
+            f" ({self._max_request_bytes}); it was not sent"
+        ),
+    )
+
+  def _send(self, chunk: Sequence[JudgeRequest]) -> dict[str, JudgeReply]:
+    """Runs ``chunk`` as one query after checking its whole request body
+    against ``max_request_bytes``. ``_chunks`` sized it already; a chunk
+    still over the cap is split, and a request over it alone is not
+    sent."""
+    config = self._job_config(chunk)
+    size = self._body_bytes(config)
+    if size <= self._max_request_bytes:
+      return self._run(chunk, config)
+    if len(chunk) == 1:
+      return {chunk[0].key: self._not_sent(chunk[0], size)}
+    half = len(chunk) // 2
+    return {**self._send(chunk[:half]), **self._send(chunk[half:])}
+
+  @staticmethod
+  def _input(request: JudgeRequest) -> Any:
+    from google.cloud import bigquery
+
+    return bigquery.StructQueryParameter(
+        None,
+        bigquery.ScalarQueryParameter("key", "STRING", request.key),
+        bigquery.ScalarQueryParameter("prompt", "STRING", request.prompt),
+    )
+
+  def _element_bytes(self, request: JudgeRequest) -> int:
+    """Bytes of the request's element of the prompts array in the body."""
+    return _json_size(self._input(request).to_api_repr()["parameterValue"])
+
+  def _job_config(self, chunk: Sequence[JudgeRequest]) -> Any:
     from google.cloud import bigquery
 
     from ._telemetry import with_sdk_labels
@@ -1105,14 +1211,7 @@ class BigQueryJudgeBackend:
             bigquery.ScalarQueryParameterType("STRING", name="key"),
             bigquery.ScalarQueryParameterType("STRING", name="prompt"),
         ),
-        [
-            bigquery.StructQueryParameter(
-                None,
-                bigquery.ScalarQueryParameter("key", "STRING", r.key),
-                bigquery.ScalarQueryParameter("prompt", "STRING", r.prompt),
-            )
-            for r in chunk
-        ],
+        [self._input(r) for r in chunk],
     )
     config = bigquery.QueryJobConfig(
         query_parameters=[
@@ -1122,13 +1221,53 @@ class BigQueryJudgeBackend:
             inputs,
         ]
     )
-    config = with_sdk_labels(
+    return with_sdk_labels(
         config,
         feature="failure-diagnosis",
         ai_function="ml-generate-text"
-        if self.is_remote_model
+        if self._is_remote_model
         else "ai-generate",
     )
+
+  def _body_bytes(self, config: Any) -> int:
+    """Bytes of the ``jobs.insert`` body the client sends for ``config``.
+
+    Built the way the client builds it: the SDK labels a
+    ``LabeledBigQueryClient`` adds, then the client's
+    ``default_query_job_config`` filled in, the job reference with the
+    client's project and location, and the query.
+    """
+    from google.cloud import bigquery
+    from google.cloud.bigquery import job as bigquery_job
+
+    from ._telemetry import _ensure_sdk_defaults
+    from ._telemetry import LabeledBigQueryClient
+
+    config = copy.deepcopy(config)  # the client labels its own copy
+    if isinstance(self._bq, LabeledBigQueryClient):
+      config = _ensure_sdk_defaults(config, surface=self._bq._sdk_surface)
+    default = getattr(self._bq, "default_query_job_config", None)
+    if default is None:
+      # google-cloud-bigquery before 3.10 has no public property, but
+      # client.query still merges this one.
+      default = getattr(self._bq, "_default_query_job_config", None)
+    if isinstance(default, bigquery.QueryJobConfig):
+      config = config._fill_from_default(default)
+    project = getattr(self._bq, "project", None)
+    location = getattr(self._bq, "location", None)
+    reference = bigquery_job._JobReference(
+        _SIZING_JOB_ID,
+        project=project if isinstance(project, str) else "",
+        location=location if isinstance(location, str) and location else None,
+    )
+    job = bigquery_job.QueryJob(
+        reference, self.query(), client=None, job_config=config
+    )
+    return _json_size(job.to_api_repr())
+
+  def _run(
+      self, chunk: Sequence[JudgeRequest], config: Any
+  ) -> dict[str, JudgeReply]:
     try:
       rows = list(self._bq.query(self.query(), job_config=config).result())
     except Exception as exc:  # pylint: disable=broad-except

@@ -80,6 +80,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumed.
   Subclasses that override `__post_init__` must call the base hook before
   reading `source_events`. (#726 / #732, #737 / #752, #753 / #754, #757)
+- **`failure_judge` and `session_dossier` follow-ups from the #607 review
+  (#609)** — quotes, request sizing, the task turn and judgement calls:
+  - `verify_quote()` no longer accepts text the dossier or the producer
+    put inside a value: the newline between two text parts of a user
+    message or a model turn (so a quote cannot span an omitted image or
+    two answer parts), and the producer's trailing `...[TRUNCATED]` mark
+    on the task, a tool result, an error message or the final response.
+    The dossier text and digest are unchanged.
+  - A zero-width space between two whitespace runs no longer makes a
+    quote of that text impossible to match.
+  - The dossier's task is the user message of the run's turn when that
+    message, or every message, has no `invocation_id`, instead of the
+    session's first question. A message that carries another run's
+    `invocation_id` is never the task; a run with no message in its turn
+    shows `(no task text recorded)`.
+  - A `judgement call` reply must name a `runner_up` category other than
+    `primary_category` and give a rationale; otherwise it is rejected and
+    sent back for repair. The system prompt states this, so the prompt
+    hash changes. `unknown` replies are unaffected.
+  - `BigQueryJudgeBackend` checks `max_request_bytes` against the request
+    body the client sends, including its `default_query_job_config` and
+    the SDK labels, instead of an estimate. This includes
+    google-cloud-bigquery releases before 3.10, which have no public
+    `default_query_job_config`. The error for a request that is not sent
+    now gives the body size.
+  - `BigQueryJudgeBackend` settings (`endpoint`, `connection_id`,
+    `temperature`, `max_output_tokens`, `max_request_bytes`,
+    `is_remote_model`, `model_id`) are read-only; assigning one raises
+    `AttributeError` instead of skipping validation.
+  - Endpoints must be complete Vertex AI resource names or URLs
+    (`projects/P/locations/L/publishers/X/models/M`, `.../endpoints/E` or
+    `.../models/M`), and a project id may hold `.` only in a domain
+    prefix, for endpoints and connections. `alpha.beta.gamma.delta` and
+    `projects/analytics` now raise `ValueError`.
+  - Building a dossier over its budget no longer holds every step body at
+    once.
 
 ## [0.8.0] - 2026-12-01
 

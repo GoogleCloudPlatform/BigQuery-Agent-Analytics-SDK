@@ -65,6 +65,12 @@ from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import SessionFacts
 from .rule_taxonomy import ToolProfile
 from .rule_taxonomy import ToolStep
+from .trace import _parse_model_turn
+from .trace import _RESPONSE_ROWS
+from .trace import _TRUNCATION_MARK
+from .trace import _turn_answer
+from .trace import _writes_verbatim
+from .trace import Span
 
 DOSSIER_FORMAT_VERSION = "1"
 DOSSIER_TAG = "trace_data"
@@ -118,7 +124,8 @@ class SessionDossier:
       values, run-ending error message, each step's purpose, arguments,
       code, result and error message, and the final response. Headings,
       labels, tool and event names, fences and cut markers are outside
-      them.
+      them, as are the newlines joining the text parts of a message or
+      a model turn and the producer's ``...[TRUNCATED]`` mark.
     cut_markers: every cut marker the text holds, in order.
     digest: a short hash of ``text``, usable as a cache key.
   """
@@ -191,7 +198,8 @@ def build_session_dossier(
     facts: from ``rule_taxonomy.collect_session_facts``. Its
       ``reference_answer``, when set, is shown as the expected answer, and
       its ``profile`` names the code and purpose arguments.
-    task: the task text. Defaults to the first user message of the run.
+    task: the task text. Defaults to the user message of the run: its
+      own first message, else the last one before it starts work.
     context: extra sections, title to text, for what only the caller
       knows (data sources, sub-answers, notes on a known-bad reference).
       Shown in the order given.
@@ -213,9 +221,13 @@ def build_session_dossier(
       raise ValueError(f"{name} must be a positive integer, got {value!r}")
   head = _head(facts, task, context, max_result_chars)
   final = _final_section(facts, max_result_chars)
-  bodies = [
-      _step_body(s, facts, max_result_chars, max_arg_chars) for s in facts.steps
-  ]
+
+  def body(step: ToolStep) -> list[str]:
+    return _step_body(step, facts, max_result_chars, max_arg_chars)
+
+  # Only the sizes are kept: a body is built again when it is shown, so
+  # the bodies the budget omits are never all held at once.
+  sizes = [_size(body(s)) for s in facts.steps]
   headers = [_step_header(s, facts) for s in facts.steps]
   fixed = sum(_size(part) for _, part in head) + _size(final[1])
   fixed += sum(len(h) for h in headers) + len("\n## Steps (in order)\n")
@@ -223,11 +235,11 @@ def build_session_dossier(
     fixed += len(_NO_STEPS)
 
   keep = None  # None: every body is kept.
-  if fixed + sum(_size(b) for b in bodies) > max_total_chars:
+  if fixed + sum(sizes) > max_total_chars:
     for first, last in _KEEP_STEPS:
-      kept = _kept(len(bodies), first, last)
+      kept = _kept(len(sizes), first, last)
       size = sum(
-          _size(b if i in kept else _shrunk(b)) for i, b in enumerate(bodies)
+          n if i in kept else _shrunk_size(n) for i, n in enumerate(sizes)
       )
       keep = kept
       if fixed + size <= max_total_chars:
@@ -242,7 +254,10 @@ def build_session_dossier(
   for i, step in enumerate(facts.steps):
     start = builder.size
     builder.add(headers[i])
-    builder.add(bodies[i] if keep is None or i in keep else _shrunk(bodies[i]))
+    if keep is None or i in keep or _shrunk_size(sizes[i]) == sizes[i]:
+      builder.add(body(step))
+    else:
+      builder.add(_OMITTED)
     step_ranges[step.index] = (start, builder.size)
     if step.span_id:
       steps[step.index] = DossierStep(
@@ -297,8 +312,10 @@ def _size(parts: Sequence[str]) -> int:
   return sum(len(part) for part in parts)
 
 
-def _shrunk(body: Sequence[str]) -> list[str]:
-  return [_OMITTED] if _size(body) > len(_OMITTED) else list(body)
+def _shrunk_size(size: int) -> int:
+  """The size of a body of ``size`` once omitted: a body no longer than
+  the omission note is kept."""
+  return len(_OMITTED) if size > len(_OMITTED) else size
 
 
 class _Builder:
@@ -396,29 +413,111 @@ def _block(value: Any, limit: int, placeholder: str) -> list[str]:
   return _fenced(parts) if parts else [placeholder + "\n"]
 
 
-def _task_text(facts: SessionFacts) -> Optional[str]:
-  """The run's first user message, else the session's."""
+def _logged(texts: Sequence[str], limit: int) -> list[str]:
+  """Text the producer logged, as one value: its parts (the text parts of
+  a message or a model turn) neutralized and joined by newlines, then cut.
+  Each part is quotable on its own; the newlines between parts and the
+  producer's truncation mark at the end are not. Empty when the text is.
+  """
+  segments: list[tuple[str, bool]] = []
+  for text in texts:
+    if segments:
+      segments.append(("\n", False))
+    segments.append((neutralize(text), True))
+  if segments and segments[-1][0].endswith(_TRUNCATION_MARK):
+    last = segments.pop()[0]
+    segments.append((last[: -len(_TRUNCATION_MARK)], True))
+    segments.append((_TRUNCATION_MARK, False))
+  total = sum(len(text) for text, _ in segments)
+  if not total:
+    return []
+  out: list[str] = []
+  room = limit
+  for text, quotable in segments:
+    piece = text[:room]
+    if piece:
+      out.append(_Quoted(piece) if quotable else piece)
+    room -= len(piece)
+    if room <= 0:
+      break
+  if total > limit:
+    out.append(_marker(limit, total))
+  return out
+
+
+def _logged_block(
+    texts: Sequence[str], limit: int, placeholder: str
+) -> list[str]:
+  """``_logged`` text fenced, or ``placeholder`` (not quotable) when empty."""
+  parts = _logged(texts, limit)
+  return _fenced(parts) if parts else [placeholder + "\n"]
+
+
+# Rows that open a run before it does any work.
+_RUN_START_EVENTS = ("INVOCATION_STARTING", "AGENT_STARTING")
+
+
+def _task_messages(facts: SessionFacts) -> list[Span]:
+  """The user messages that may hold the run's task, in order.
+
+  The run's own messages, those that carry its ``invocation_id``.
+  Without one, a message logged without an id belongs to the turn it
+  opens: the last such message after the previous run's rows and before
+  this run starts work (its first row other than INVOCATION_STARTING or
+  AGENT_STARTING), else the first one logged during the run. A message
+  of another run is never the task, so a run with no message in its
+  turn has none. With no run id, the run is the rows after the last
+  message (as for ``final_response``), so that message.
+  """
+  spans = facts.spans
   messages = [
-      span for span in facts.spans if span.event_type == "USER_MESSAGE_RECEIVED"
+      i
+      for i, span in enumerate(spans)
+      if span.event_type == "USER_MESSAGE_RECEIVED"
   ]
-  in_run = [s for s in messages if facts.in_run(_usable_text(s.invocation_id))]
-  for span in in_run or messages:
+  if not messages:
+    return []
+  if facts.invocation_id is None:
+    return [spans[messages[-1]]]
+  ids = [_usable_text(span.invocation_id) for span in spans]
+  own = [spans[i] for i in messages if ids[i] == facts.invocation_id]
+  if own:
+    return own
+  run = [i for i, iid in enumerate(ids) if iid == facts.invocation_id]
+  work = next(
+      (i for i in run if spans[i].event_type not in _RUN_START_EVENTS),
+      run[-1] + 1,
+  )
+  others = [i for i in range(work) if ids[i] not in (None, facts.invocation_id)]
+  opens = others[-1] + 1 if others else 0
+  unlabeled = [i for i in messages if ids[i] is None]
+  before = [i for i in unlabeled if opens <= i < work]
+  if before:
+    return [spans[before[-1]]]
+  during = [i for i in unlabeled if work < i <= run[-1]]
+  return [spans[during[0]]] if during else []
+
+
+def _task_parts(facts: SessionFacts) -> Optional[list[str]]:
+  """The text of the run's first user message that has some: one value,
+  or its text parts."""
+  for span in _task_messages(facts):
     if isinstance(span.content, str) and span.content.strip():
-      return span.content
+      return [span.content]
     content = span.content if isinstance(span.content, Mapping) else {}
     for key in ("text", "text_summary", "raw"):
       value = content.get(key)
       if isinstance(value, str) and value.strip():
-        return value
+        return [value]
     texts = [
         part.text
         for part in span.content_parts or ()
         if isinstance(part.text, str) and part.text.strip()
     ]
     if texts:
-      return "\n".join(texts)
+      return texts
     if any(value not in (None, "") for value in content.values()):
-      return _value(content)
+      return [_value(content)]
   return None
 
 
@@ -431,13 +530,13 @@ def _head(
   parts: list[tuple[Optional[str], list[str]]] = [
       (None, [f"# Session {_one_line(facts.session_id)}\n"])
   ]
-  task_text = task if task is not None else _task_text(facts)
-  parts.append(
-      (
-          "task",
-          ["\n## Task\n", *_block(task_text, limit, "(no task text recorded)")],
-      )
-  )
+  if task is not None:
+    body = _block(task, limit, "(no task text recorded)")
+  else:
+    body = _logged_block(
+        _task_parts(facts) or [], limit, "(no task text recorded)"
+    )
+  parts.append(("task", ["\n## Task\n", *body]))
   if facts.reference_answer is not None:
     parts.append(
         (
@@ -474,12 +573,14 @@ def _outcome(facts: SessionFacts, limit: int) -> list[str]:
         ),
         None,
     )
-    lines.extend(_block(message, limit, "(no message)"))
+    lines.extend(_logged_block([_value(message)], limit, "(no message)"))
   elif facts.abort_row is not None:
     span = facts.spans[facts.abort_row]
     event = _cut(_one_line(_value(span.event_type)), _EVENT_TYPE_CHARS)
     lines.append(f"The run stopped on an error ({event or 'no event type'}):\n")
-    lines.extend(_block(span.error_message, limit, "(no message)"))
+    lines.extend(
+        _logged_block([_value(span.error_message)], limit, "(no message)")
+    )
   else:
     lines.append("The run did not complete.\n")
   lines.append(
@@ -526,10 +627,12 @@ def _step_body(
   if step.status == "MISSING":
     out.append("result: (no end row was logged for this call)\n")
   else:
-    out.extend(["result:\n", *_block(step.result, max_result, "(empty)")])
+    out.extend(
+        ["result:\n", *_logged_block([step.result], max_result, "(empty)")]
+    )
   if step.is_truncated:
     out.append("[producer marked this row as clipped]\n")
-  message = _untrusted(step.error_message, max_result)
+  message = _logged([_value(step.error_message)], max_result)
   if message:
     out.extend(["tool error message:\n", *_fenced(message)])
   return out
@@ -539,8 +642,35 @@ def _final_section(facts: SessionFacts, limit: int) -> tuple[str, list[str]]:
   if facts.final_response is None:
     body = ["(no final response)\n"]
   else:
-    body = _block(facts.final_response, limit, "(empty)")
+    body = _logged_block(_final_parts(facts), limit, "(empty)")
   return ("final_response", ["\n## Final response\n", *body])
+
+
+def _final_parts(facts: SessionFacts) -> list[str]:
+  """The final response as the text parts of the model turn it was read
+  from, when it joins several (``Trace.final_response`` joins them with
+  newlines); else the response as one part."""
+  final = facts.final_response
+  for span in reversed(facts.spans):
+    if span.event_type not in _RESPONSE_ROWS or not facts.in_run(
+        _usable_text(span.invocation_id)
+    ):
+      continue
+    if _turn_answer(span) != ("answer", final) or _writes_verbatim(span):
+      continue
+    content = span.content
+    value = content.get("response") if isinstance(content, Mapping) else content
+    if (
+        isinstance(content, Mapping)
+        and value is None
+        and set(content) == {"raw"}
+    ):
+      value = content["raw"]
+    turn = _parse_model_turn(value) if isinstance(value, str) else None
+    if turn is not None and len(turn.texts) > 1:
+      if "\n".join(turn.texts) == final:
+        return list(turn.texts)
+  return [final]
 
 
 def _gap_anchor(facts: SessionFacts) -> Optional[tuple[str, Optional[str]]]:

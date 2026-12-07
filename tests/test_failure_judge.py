@@ -324,6 +324,7 @@ class TestJudge:
                     target_kind="gap_after_span",
                     evidence_quote="The mean is 40",
                     confidence="judgement call",
+                    runner_up="task/planning",
                 )
             ]
         }
@@ -783,13 +784,32 @@ class TestQuoteRanges:
           "Final response",
           "the last invocation",
           "Tool calls: 2 in the session",
-          "2 in the session, 1 in the last invocation.",
+          "2 in the session, 2 in the last invocation.",
           "[status OK]\npurpose:",
           "The run completed.",
       ],
   )
   def test_generated_text_rejected(self, quote):
-    assert verify_quote(quote, _dossier()) is None
+    d = _dossier()
+    assert quote in d.text  # present, so only the ranges reject it
+    assert verify_quote(quote, d) is None
+
+  def test_earlier_invocation_note_rejected(self):
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start().tool("run_code", {"code": QUOTE}, "exit code 0\n40")
+    session.answer("The mean is 40")
+    session.invocation_id = "inv-2"
+    session.start().tool("run_code", {"code": QUOTE}, "exit code 0\n40")
+    session.answer("The mean is 40")
+    d = dossier_from_events(session.rows, profile=PROFILE)
+    for quote in (
+        "2 in the session, 1 in the last invocation.",
+        "belong to an earlier turn of the session",
+        "(earlier invocation)",
+    ):
+      assert quote in d.text
+      assert verify_quote(quote, d) is None
 
   def test_cut_marker_fragments_rejected(self):
     session = Session().start().tool("t", {}, "abcdefghij" * 5).answer("z")
@@ -1063,10 +1083,10 @@ class TestRequestSize:
     assert [v.struct_values["key"] for v in inputs.values] == ["small"]
 
   def test_escaped_size_counts_non_ascii(self):
-    assert fj._wire_bytes("abc") == 5
-    assert fj._wire_bytes("雨") == len('"\\u96e8"')
-    assert fj._wire_bytes("\U0001F600") == len('"\\ud83d\\ude00"')
-    assert fj._wire_bytes('a"\n') == len('"a\\"\\n"')
+    assert fj._json_size("abc") == 5
+    assert fj._json_size("雨") == len('"\\u96e8"')
+    assert fj._json_size("\U0001F600") == len('"\\ud83d\\ude00"')
+    assert fj._json_size('a"\n') == len('"a\\"\\n"')
 
   def test_non_ascii_prompts_split_by_escaped_size(self):
     a = _named_dossier("a", "雨" * 3000)
@@ -1212,3 +1232,453 @@ class TestSecondPass:
         None, connection_id="example.com:p.us.conn"
     ).query()
     assert "connection_id => 'example.com:p.us.conn'" in sql
+
+
+class _Stop(Exception):
+  pass
+
+
+class _RecordingHttp:
+  """An HTTP transport that records each request body and sends nothing."""
+
+  is_mtls = False
+
+  def __init__(self):
+    self.bodies = []
+
+  def request(self, method, url, data=None, headers=None, timeout=None, **kw):
+    if isinstance(data, str):
+      data = data.encode("utf-8")
+    self.bodies.append(data)
+    raise _Stop("not sent")
+
+
+def _pre_310(cls):
+  """``cls`` as google-cloud-bigquery before 3.10 has it: no public
+  ``default_query_job_config``, while ``query()`` still merges the
+  private one."""
+  import copy
+
+  def get(self):
+    raise AttributeError("default_query_job_config")
+
+  def set_(self, value):
+    self._default_query_job_config = copy.deepcopy(value)
+
+  return type(
+      f"Pre310{cls.__name__}",
+      (cls,),
+      {"default_query_job_config": property(get, set_)},
+  )
+
+
+def _client(http, *, labeled=False, pre_310=False, **kwargs):
+  from google.auth.credentials import AnonymousCredentials
+  from google.cloud import bigquery
+
+  from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
+
+  cls = LabeledBigQueryClient if labeled else bigquery.Client
+  if pre_310:
+    cls = _pre_310(cls)
+  return cls(
+      project="p", credentials=AnonymousCredentials(), _http=http, **kwargs
+  )
+
+
+def _sent_keys(body):
+  """The request keys in a recorded ``jobs.insert`` body."""
+  params = json.loads(body)["configuration"]["query"]["queryParameters"]
+  (inputs,) = [p for p in params if p["name"] == "judge_inputs"]
+  return [
+      value["structValues"]["key"]["value"]
+      for value in inputs["parameterValue"]["arrayValues"]
+  ]
+
+
+def _external_default():
+  from google.cloud import bigquery
+
+  default = bigquery.QueryJobConfig(labels={"team": "rain"})
+  table = bigquery.ExternalConfig("CSV")
+  table.source_uris = [f"gs://bucket/path/file-{i:05d}.csv" for i in range(600)]
+  default.table_definitions = {"ext": table}
+  return default
+
+
+class TestIssue609:
+  """Follow-ups from the review of #607 (#609)."""
+
+  # Item 15: a judgement call names its runner-up and says why.
+
+  @pytest.mark.parametrize(
+      "overrides",
+      [
+          {"runner_up": ""},
+          {"runner_up": "execution/computation"},  # the primary category
+          {"runner_up": "nonsense"},
+          {"runner_up": 3},
+          {"rationale": ""},
+          {"rationale": "   "},
+          {"rationale": ["a list"]},
+      ],
+  )
+  def test_judgement_call_needs_runner_up_and_rationale(self, overrides):
+    reply = _reply(confidence="judgement call", runner_up="task/planning")
+    reply.update(overrides)
+    fields, why = validate_judge_reply(reply, _dossier())
+    assert fields is None
+    assert "a judgement call needs" in why
+
+  def test_judgement_call_without_the_keys_rejected(self):
+    reply = _reply(confidence="judgement call")
+    del reply["runner_up"], reply["rationale"]
+    fields, why = validate_judge_reply(reply, _dossier())
+    assert fields is None and "a judgement call needs" in why
+
+  def test_judgement_call_with_runner_up_and_rationale(self):
+    fields, why = validate_judge_reply(
+        _reply(confidence="judgement call", runner_up="task/planning"),
+        _dossier(),
+    )
+    assert why is None and fields["runner_up"] == "task/planning"
+
+  def test_unknown_judgement_call_needs_neither(self):
+    fields, why = validate_judge_reply(
+        _reply(
+            primary_category="unknown",
+            first_error_step=None,
+            confidence="judgement call",
+            runner_up="",
+            rationale="",
+        ),
+        _dossier(),
+    )
+    assert why is None and fields["primary_category"] == "unknown"
+
+  def test_judgement_call_repaired_with_the_reason(self):
+    bad = _reply(confidence="judgement call", runner_up="", rationale="")
+    good = _reply(confidence="judgement call", runner_up="task/planning")
+    backend = Scripted({"sess-1": [bad, good]})
+    (result,) = judge_failed_sessions([_dossier()], backend)
+    assert result.status == "labeled" and result.attempts == 2
+    assert result.label.runner_up == "task/planning"
+    assert "a judgement call needs" in backend.requests[1][0].prompt
+
+  def test_output_spec_states_the_rule(self):
+    system = judge_system_prompt()
+    assert (
+        '"runner_up": a category name other than primary_category when'
+        ' confidence is "judgement call"' in system
+    )
+    assert "required for a judgement call" in system
+
+  # c2-1: the nesting scan never goes below zero.
+
+  @pytest.mark.parametrize("prefix", ["]", "}", "]]]]]", "]}]"])
+  def test_unmatched_closing_brackets_do_not_hide_depth(self, prefix):
+    with pytest.raises(ValueError, match="nested too deeply"):
+      fj._check_depth(prefix + "[" * (fj.REPLY_MAX_DEPTH + 1))
+    fj._check_depth(prefix + "[" * fj.REPLY_MAX_DEPTH)
+
+  # c1-4c: zero-width spaces are dropped before whitespace is collapsed.
+
+  def test_zero_width_space_between_spaces(self):
+    session = Session().start("Read the totals from ​ ledger sheet")
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert "from ​ ledger" in d.text
+    for quote in (
+        "from ​ ledger sheet",
+        "totals from ledger sheet",
+        "totals from  ledger sheet",
+        "totals from​ ledger sheet",
+    ):
+      assert verify_quote(quote, d) == "task"
+    assert verify_quote("totals fromledger sheet", d) is None
+
+  # c1-2 (and the rest of item 1): text the dossier or the producer put
+  # into a value cannot be quoted.
+
+  def test_quote_across_an_omitted_part_rejected(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        None,
+        content_parts=[
+            {"mime_type": "text/plain", "text": "Find the median rainfall."},
+            {"mime_type": "image/png", "uri": "gs://b/x.png"},
+            {"mime_type": "text/plain", "text": "Use the 2024 rows only."},
+        ],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert verify_quote("rainfall. Use the 2024", d) is None
+    assert verify_quote("Find the median rainfall.", d) == "task"
+    assert verify_quote("Use the 2024 rows only.", d) == "task"
+
+  def test_quote_across_answer_parts_rejected(self):
+    session = Session().start().tool("t", {}, "r")
+    session.add(
+        "LLM_RESPONSE",
+        {
+            "response": (
+                "text: 'The median is 42 mm.' | other | text: 'Source: the"
+                " 2024 table.'"
+            )
+        },
+    )
+    d = dossier_from_events(session.rows)
+    assert verify_quote("42 mm. Source: the", d) is None
+    assert verify_quote("Source: the 2024 table.", d) == "final_response"
+
+  def test_producer_truncation_mark_cannot_be_quoted(self):
+    session = Session().start().tool("t", {}, "exit code 0\n12.5...[TRUNCATED]")
+    session.add(
+        "LLM_RESPONSE",
+        {
+            "response": "text: 'The median is 42 mm and the trend is up...[TRUNCATED]"
+        },
+    )
+    d = dossier_from_events(session.rows)
+    for quote in ("[TRUNCATED]", "up...[TRUNCATED]", "12.5...[TRUNCATED]"):
+      assert verify_quote(quote, d) is None
+    assert verify_quote("the trend is up", d) == "final_response"
+    assert verify_quote("exit code 0 12.5", d) == "step:1"
+    _, why = validate_judge_reply(
+        _reply(
+            first_error_step=None,
+            target_kind="gap_after_span",
+            evidence_quote="[TRUNCATED]",
+        ),
+        d,
+    )
+    assert "copied verbatim" in why
+
+  # c1-4a: complete resource names, and dots in a project only in its
+  # domain prefix.
+
+  @pytest.mark.parametrize(
+      "endpoint",
+      [
+          "alpha.beta.gamma.delta",
+          "a.b.c.d.e.f",
+          "projects/analytics",
+          "projects/p",
+          "projects/p/locations/l",
+          "projects/../../x",
+          "projects/p/locations/us/publishers/google",
+          "projects/p/locations/us/publishers/google/models/",
+          "projects/p/locations/./publishers/google/models/m",
+          "projects/p/locations/us/publishers/google/models/m/extra",
+          "https://aiplatform.googleapis.com/v1",
+          "https://aiplatform.googleapis.com/v1/projects/p",
+          "https://us-central1-aiplatform.googleapis.com/v1/projects/p/"
+          "locations/us-central1",
+          "https://aiplatform.googleapis.com/v9/projects/p/locations/global/"
+          "publishers/google/models/gemini-2.5-flash",
+      ],
+  )
+  def test_incomplete_or_dotted_endpoints_rejected(self, endpoint):
+    with pytest.raises(ValueError):
+      fj.classify_endpoint(endpoint)
+    with pytest.raises(ValueError):
+      fj.BigQueryJudgeBackend(None, endpoint=endpoint)
+
+  @pytest.mark.parametrize(
+      "endpoint",
+      [
+          "projects/p/locations/us-central1/publishers/google/models/"
+          "gemini-2.5-flash",
+          "projects/p/locations/us-central1/endpoints/1234567890",
+          "projects/p/locations/us-central1/models/my-model@2",
+          "projects/example.com:p/locations/global/publishers/google/models/"
+          "gemini-2.5-flash",
+          _URL,
+          "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/"
+          "global/publishers/google/models/gemini-2.5-flash",
+      ],
+  )
+  def test_complete_resource_names_accepted(self, endpoint):
+    assert fj.classify_endpoint(endpoint) == "ai_generate"
+
+  @pytest.mark.parametrize(
+      "connection",
+      [
+          "alpha.beta.gamma.delta",
+          "a.b.c.d.e",
+          "projects/../locations/us/connections/c",
+          "projects/a.b/locations/us/connections/c",
+      ],
+  )
+  def test_dotted_connections_rejected(self, connection):
+    with pytest.raises(ValueError):
+      fj.BigQueryJudgeBackend(None, connection_id=connection)
+
+  # c1-4b: the settings are read-only.
+
+  @pytest.mark.parametrize(
+      "name, value",
+      [
+          ("endpoint", "p.d.m"),
+          ("endpoint", "not a valid endpoint at all"),
+          ("connection_id", "bogus connection"),
+          ("temperature", "0) ; DROP TABLE x; --"),
+          ("max_output_tokens", "1 ; SELECT 1 --"),
+          ("max_request_bytes", -5),
+          ("is_remote_model", True),
+          ("model_id", "other"),
+      ],
+  )
+  def test_settings_are_read_only(self, name, value):
+    backend = fj.BigQueryJudgeBackend(None, connection_id="us.c")
+    before = (backend.query(), getattr(backend, name))
+    with pytest.raises(AttributeError):
+      setattr(backend, name, value)
+    assert (backend.query(), getattr(backend, name)) == before
+
+  # c1-1 (and the rest of item 7): the cap is checked against the body
+  # the client sends.
+
+  @pytest.mark.parametrize(
+      "client_kwargs",
+      [
+          {},
+          {"location": "EU"},
+          {"labeled": True},
+          {"default_query_job_config": "external"},
+          {"labeled": True, "default_query_job_config": "external"},
+          # google-cloud-bigquery < 3.10: only the private default config.
+          {"pre_310": True, "default_query_job_config": "external"},
+          {
+              "pre_310": True,
+              "labeled": True,
+              "default_query_job_config": "external",
+          },
+      ],
+  )
+  def test_cap_compares_the_body_sent(self, client_kwargs):
+    kwargs = dict(client_kwargs)
+    if kwargs.get("default_query_job_config") == "external":
+      kwargs["default_query_job_config"] = _external_default()
+    d = _named_dossier("s", "x" * 4000)
+
+    def send(cap):
+      http = _RecordingHttp()
+      backend = fj.BigQueryJudgeBackend(
+          _client(http, **kwargs), max_request_bytes=cap
+      )
+      (result,) = judge_failed_sessions([d], backend, max_attempts=1)
+      return [len(body) for body in http.bodies], result
+
+    (size,), _ = send(10**9)
+    sizes, result = send(size)
+    assert sizes == [size] and "not sent" in result.reason  # _Stop
+    sizes, result = send(size - 1)
+    assert sizes == [] and "over max_request_bytes" in result.reason
+    assert f"{size} bytes" in result.reason
+
+  def test_batches_split_by_the_body_sent(self):
+    dossiers = [_named_dossier(k, k * 3000) for k in "abc"]
+
+    def send(cap):
+      http = _RecordingHttp()
+      backend = fj.BigQueryJudgeBackend(
+          _client(http, default_query_job_config=_external_default()),
+          max_request_bytes=cap,
+      )
+      judge_failed_sessions(dossiers, backend, max_attempts=1)
+      return [len(body) for body in http.bodies]
+
+    (whole,) = send(10**9)
+    assert send(whole) == [whole]
+    sizes = send(whole - 1)
+    assert len(sizes) == 2 and max(sizes) <= whole - 1
+
+  # The check of each query's whole body before dispatch, reached when
+  # the per-prompt sizing comes in under the body sent.
+
+  @staticmethod
+  def _send_underestimated(monkeypatch, dossiers, cap):
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(
+        _client(http, default_query_job_config=_external_default()),
+        max_request_bytes=cap,
+    )
+    monkeypatch.setattr(backend, "_element_bytes", lambda request: 0)
+    results = judge_failed_sessions(dossiers, backend, max_attempts=1)
+    return http.bodies, results
+
+  def test_final_check_splits_a_query_over_the_cap(self, monkeypatch):
+    dossiers = [_named_dossier(k, k * 3000) for k in "abc"]
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(
+        _client(http, default_query_job_config=_external_default())
+    )
+    judge_failed_sessions(dossiers, backend, max_attempts=1)
+    ((whole, keys),) = [(len(b), _sent_keys(b)) for b in http.bodies]
+    assert len(keys) == 3
+
+    bodies, results = self._send_underestimated(
+        monkeypatch, dossiers, whole - 1
+    )
+    # Sized as one query of three; the check splits it in two.
+    assert len(bodies) == 2
+    assert all(len(body) <= whole - 1 for body in bodies)
+    assert [k for body in bodies for k in _sent_keys(body)] == keys
+    for result in results:
+      assert "not sent" in result.reason  # _Stop from the transport
+      assert "max_request_bytes" not in result.reason
+
+  def test_final_check_refuses_a_request_over_the_cap(self, monkeypatch):
+    dossiers = [_named_dossier(k, k * 3000) for k in "abc"]
+    sizes = []
+    for d in dossiers:
+      http = _RecordingHttp()
+      backend = fj.BigQueryJudgeBackend(
+          _client(http, default_query_job_config=_external_default())
+      )
+      judge_failed_sessions([d], backend, max_attempts=1)
+      sizes.extend(len(body) for body in http.bodies)
+    assert len(sizes) == 3
+
+    bodies, results = self._send_underestimated(
+        monkeypatch, dossiers, min(sizes) - 1
+    )
+    assert bodies == []
+    for size, result in zip(sizes, results):
+      assert (
+          f"the request body is {size} bytes, over max_request_bytes"
+          f" ({min(sizes) - 1}); it was not sent"
+      ) in result.reason
+
+  # c1-4d: batch sizing encodes each prompt a bounded number of times.
+
+  def test_batch_sizing_is_linear(self, monkeypatch):
+    from unittest.mock import MagicMock
+
+    requests = [
+        fj.JudgeRequest(str(i), "S", f"prompt {i} " + "p" * 1000, {})
+        for i in range(500)
+    ]
+    encoded = []
+    real = fj._json_size
+
+    def counting(value):
+      size = real(value)
+      encoded.append(size)
+      return size
+
+    monkeypatch.setattr(fj, "_json_size", counting)
+    bq = MagicMock()
+    bq.query.return_value.result.return_value = []
+    backend = fj.BigQueryJudgeBackend(bq, max_request_bytes=100_000)
+    chunks, oversized = backend._chunks(requests)
+    assert not oversized and len(chunks) > 5
+    # One encoding per request, plus the empty request of the one system.
+    assert len(encoded) <= len(requests) + 2
+    encoded.clear()
+    backend.complete(requests)
+    prompts = sum(len(r.prompt) for r in requests)
+    # Sizing, then one check of each query's whole body: about twice the
+    # prompts, where re-encoding a chunk on every addition is ~50 times.
+    assert sum(encoded) < 3 * prompts
+    assert len(bq.query.call_args_list) == len(chunks)

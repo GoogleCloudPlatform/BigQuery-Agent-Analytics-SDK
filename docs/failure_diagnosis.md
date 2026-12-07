@@ -53,20 +53,23 @@ the same way on every backend.
   - A Gemini endpoint runs through `AI.GENERATE`, with an optional
     `connection_id` and the reply schema as `output_schema`. The
     endpoint can be a model name (`gemini-2.5-flash`), a Vertex AI
-    `https://` URL or a `projects/.../models/...` resource name.
+    `https://` URL or a complete `projects/.../models/...` resource name.
   - `AI.GENERATE` only accepts Gemini endpoints. To judge with another
     model family and stay in BigQuery, create a remote model over a
-    partner or open model and pass `endpoint="project.dataset.model"`;
-    that runs through `ML.GENERATE_TEXT`. `max_output_tokens` defaults
+    partner or open model and pass `endpoint="project.dataset.model"`
+    (a project id holds `.` only in a domain prefix, as in
+    `example.com:project`); that runs through `ML.GENERATE_TEXT`. `max_output_tokens` defaults
     to 4096 there (the most partner and open models take) and to 8192
     for `AI.GENERATE`.
   - BigQuery takes the endpoint and connection only as string literals,
     so the backend validates them when it is created and raises
-    `ValueError` for anything else. The trace text and prompts are
-    always query parameters.
-  - One query answers a batch, split when it would exceed
-    `max_request_bytes` as sent (JSON-escaped). A single request over
-    the limit is not sent; it gets an error reply.
+    `ValueError` for anything else. The settings are read-only after
+    that. The trace text and prompts are always query parameters.
+  - One query answers a batch, split when its request body would exceed
+    `max_request_bytes`. The body is sized as the client sends it,
+    including the client's `default_query_job_config` and the SDK
+    labels. A single request over the limit is not sent; it gets an
+    error reply.
 - **`CallableJudgeBackend`** wraps `fn(system, prompt, output_schema)`
   for a judge outside BigQuery. It returns the text, or
   `(text, model_id)`. The SDK adds no provider dependency.
@@ -88,7 +91,14 @@ the same way on every backend.
   the session or the caller (the task, expected answer, context values,
   error messages, each step's purpose, arguments, code and result, and
   the final response). Headings, labels, tool and event names, fences
-  and cut markers are outside them.
+  and cut markers are outside them, and so are the newlines between the
+  text parts of a message or a model turn and the producer's
+  `...[TRUNCATED]` mark.
+- The task defaults to the user message of the last turn: the run's own
+  message, else the last one without an `invocation_id` between the
+  previous run and the start of this one, so a message logged without an
+  id still opens its turn. A message that carries another run's id is
+  never used; a run with no message in its turn has no task text.
 - Results over `max_result_chars` and code over `max_arg_chars` are cut
   with a `[cut: N of M chars shown]` marker. Over `max_total_chars`, the
   bodies of middle steps are dropped first; every step header stays. The
@@ -109,6 +119,8 @@ pass `rubric=` to use your own). A reply becomes a label only when:
   with no label;
 - the step is one the dossier numbers and can cite; a `span` label needs
   one; a `gap_after_span` label without one anchors to the run's last row;
+- a `judgement call` names a `runner_up` category other than the primary
+  one and gives a rationale;
 - `evidence_quote` (8 to 200 characters, at least four letters or
   digits) lies inside one of `SessionDossier.quotable`, with whitespace
   runs compared equal and the dossier's zero-width spaces ignored. A quote of a heading, a label or part of a cut
