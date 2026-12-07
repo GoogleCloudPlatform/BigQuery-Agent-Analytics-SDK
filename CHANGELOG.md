@@ -28,9 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AttributeError`. It also reads a part's `object_ref` when it arrives as a
   BigQuery `Row` or another non-dict mapping instead of leaving `object_ref` as
   `None`; a pandas `NA` `object_ref` now reads as no reference instead of
-  raising `TypeError`. A registered mapping whose lookup raises `IndexError` or
-  another `LookupError` is skipped as a part or gives `object_ref=None` instead
-  of raising. (#729 / #733, #735 / #738, #742 / #745)
+  raising `TypeError`. If copying a mapping without a callable `.get` raises
+  `LookupError`, the reader skips the part or sets its `object_ref` to `None`.
+  (#729 / #733, #735 / #738, #742 / #745, #749 / #759)
 - Published native `content_parts` text nested too deeply to decode now
   reads as no parts instead of raising `RecursionError` and stopping the
   publish; the shared EvalBench importer keeps such text as text (#668 /
