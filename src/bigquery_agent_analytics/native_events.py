@@ -745,9 +745,12 @@ class NativeAgentEventsRun(EvalBenchRun):
 
   Subclasses overriding ``__post_init__`` must call ``super().__post_init__()``
   before reading ``source_events``. Until then it is the caller's iterable as
-  passed; afterwards it is a tuple of copied rows. NumPy ``ndarray.flat``
-  parts are snapshotted from their base array as each row is copied, without
-  advancing the caller's iterator.
+  passed; afterwards it is a tuple of copied rows. NumPy flat iterators that
+  cover their whole base (``ndarray.flat``, ``broadcast_to(...).flat``, and
+  ``np.broadcast(...).iters`` components whose length equals their base size)
+  are snapshotted from the base as each row is copied, without advancing the
+  caller's iterator. Expanded broadcast components and other sized single-pass
+  iterators are read and advanced after every row is copied.
   """
 
   source_table: str = ""
