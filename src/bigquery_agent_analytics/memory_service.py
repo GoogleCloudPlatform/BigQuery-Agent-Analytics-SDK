@@ -63,6 +63,12 @@ from ._telemetry import with_sdk_labels
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
+# gemini-2.5-flash was retired on Vertex AI on 2026-10-20. Gemini 3.x
+# models think by default and thinking tokens count against
+# max_output_tokens, so leave room for the answer after the reasoning.
+_LLM_MODEL = "gemini-3.8-flash"
+_LLM_MAX_OUTPUT_TOKENS = 2048
+
 
 @dataclass
 class Episode:
@@ -698,7 +704,7 @@ class ContextManager:
 
       client = genai.Client()
       response = await client.aio.models.generate_content(
-          model="gemini-2.5-flash",
+          model=_LLM_MODEL,
           contents=f"""Summarize the key points from this conversation history,
 preserving important facts, user preferences, and decisions made.
 Keep the summary concise but informative.
@@ -709,7 +715,7 @@ Conversation:
 Summary:""",
           config=types.GenerateContentConfig(
               temperature=0.3,
-              max_output_tokens=500,
+              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
           ),
       )
 
@@ -901,11 +907,11 @@ Output as JSON:
 
       client = genai.Client()
       response = await client.aio.models.generate_content(
-          model="gemini-2.5-flash",
+          model=_LLM_MODEL,
           contents=prompt,
           config=types.GenerateContentConfig(
               temperature=0.3,
-              max_output_tokens=500,
+              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
           ),
       )
 

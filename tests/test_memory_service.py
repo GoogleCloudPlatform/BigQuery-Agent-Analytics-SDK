@@ -464,3 +464,51 @@ class TestBigQueryMemoryService:
 
     assert len(episodes) == 1
     assert episodes[0].session_id == "sess-old"
+
+
+class TestLLMModel:
+  """The LLM helpers must call a model that is still served."""
+
+  @staticmethod
+  def _fake_genai(text):
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
+        return_value=MagicMock(text=text)
+    )
+    return client
+
+  @pytest.mark.asyncio
+  async def test_summarize_uses_current_model(self):
+    client = self._fake_genai("summary")
+    episodes = [
+        Episode(
+            session_id="1",
+            timestamp=datetime.now(timezone.utc),
+            user_message="hello",
+            agent_response="hi",
+        )
+        for _ in range(3)
+    ]
+    with patch("google.genai.Client", return_value=client):
+      summary, _ = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=1
+      )
+    assert summary == "summary"
+    kwargs = client.aio.models.generate_content.call_args.kwargs
+    assert kwargs["model"] == "gemini-3.8-flash"
+    assert kwargs["config"].max_output_tokens >= 1024
+
+  @pytest.mark.asyncio
+  async def test_profile_patterns_use_current_model(self):
+    client = self._fake_genai(
+        '{"topics": ["a"], "style": "casual", "patterns": ["p"]}'
+    )
+    builder = UserProfileBuilder(
+        project_id="p", dataset_id="d", table_id="t", client=MagicMock()
+    )
+    profile = UserProfile(user_id="u")
+    with patch("google.genai.Client", return_value=client):
+      await builder._extract_patterns_with_llm(["hi"], profile)
+    kwargs = client.aio.models.generate_content.call_args.kwargs
+    assert kwargs["model"] == "gemini-3.8-flash"
+    assert profile.topics_of_interest == ["a"]
