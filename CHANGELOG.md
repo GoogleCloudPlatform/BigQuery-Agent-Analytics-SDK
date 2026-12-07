@@ -68,13 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `from_bigquery` does, can still share the last values. Validation errors,
   errors from iterating `source_events`, and `dict(row)` errors leave every
   parts iterator untouched. NumPy `ndarray.flat` iterators, including
-  `broadcast_to(...).flat`, are snapshotted from their base and never advanced.
-  Iterators from `np.broadcast(...).iters` keep their repeated remaining parts
-  through the deferred path, so on a reused buffer they read the values present
-  after every row is copied. Other single-pass iterators are also deferred, but
-  a later iterator can still raise after an earlier one was consumed.
+  `broadcast_to(...).flat`, are snapshotted from their base as each row is
+  copied and never advanced. In `np.broadcast(...).iters`, components whose
+  length matches their base size take that snapshot path; expanded components
+  are materialized after every row is copied. Other single-pass iterators are
+  also deferred, but a later iterator can still raise after an earlier one was
+  consumed.
   Subclasses that override `__post_init__` must call the base hook before
-  reading `source_events`. (#726 / #732, #737 / #752, #753 / #754)
+  reading `source_events`. (#726 / #732, #737 / #752, #753 / #754, #757)
 
 ## [0.8.0] - 2026-12-01
 
