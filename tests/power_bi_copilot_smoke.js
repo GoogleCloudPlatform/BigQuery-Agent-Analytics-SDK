@@ -1050,12 +1050,59 @@ for (const cell of ['\'\t=cmd', '\'=1;\u00a0=2']) {
 // DECLARE in the copied SQL must come before the first IF, SET, or EXECUTE.
 // The script is split into statements at ";" (after dropping "--" comments),
 // and each statement's first word is compared in any case and indentation.
-const statementWords = (sqlText) => sqlText.replace(/--[^\n]*/g, '').split(';')
-    .map((st) => st.trim().split(/\s+/)[0].toUpperCase()).filter(Boolean);
+// Splits a GoogleSQL script into top-level statements. Comments (`--`, `#`,
+// and block comments) are dropped, and `;` inside quoted strings (including
+// triple-quoted ones) or backtick identifiers doesn't end a statement.
+const splitStatements = (sqlText) => {
+  const statements = [];
+  let current = '';
+  let i = 0;
+  while (i < sqlText.length) {
+    const c = sqlText[i];
+    const two = sqlText.slice(i, i + 2);
+    const three = sqlText.slice(i, i + 3);
+    if (two === '--' || c === '#') {
+      const end = sqlText.indexOf('\n', i);
+      i = end < 0 ? sqlText.length : end;
+    } else if (two === '/*') {
+      const end = sqlText.indexOf('*/', i + 2);
+      i = end < 0 ? sqlText.length : end + 2;
+      current += ' ';
+    } else if (three === '\'\'\'' || three === '"""') {
+      const end = sqlText.indexOf(three, i + 3);
+      const stop = end < 0 ? sqlText.length : end + 3;
+      current += sqlText.slice(i, stop);
+      i = stop;
+    } else if (c === '\'' || c === '"' || c === '`') {
+      let j = i + 1;
+      while (j < sqlText.length && sqlText[j] !== c) j += sqlText[j] === '\\' ? 2 : 1;
+      current += sqlText.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === ';') {
+      statements.push(current);
+      current = '';
+      i += 1;
+    } else {
+      current += c;
+      i += 1;
+    }
+  }
+  statements.push(current);
+  return statements.map((st) => st.trim()).filter(Boolean);
+};
+const statementWords = (sqlText) =>
+  splitStatements(sqlText).map((st) => st.split(/\s+/)[0].toUpperCase());
+// Every DECLARE comes before the first other statement, and the script
+// declares the two variables it uses.
 const declaresFirst = (sqlText) => {
-  const words = statementWords(sqlText);
-  const declares = words.filter((w) => w === 'DECLARE').length;
-  return declares === 2 && words.slice(0, declares).every((w) => w === 'DECLARE');
+  const statements = splitStatements(sqlText);
+  const words = statements.map((st) => st.split(/\s+/)[0].toUpperCase());
+  const firstOther = words.findIndex((w) => w !== 'DECLARE');
+  const lastDeclare = words.lastIndexOf('DECLARE');
+  const declared = statements.filter((st) => /^DECLARE\s/i.test(st))
+      .map((st) => st.split(/\s+/)[1].toLowerCase());
+  return lastDeclare >= 0 && (firstOther < 0 || lastDeclare < firstOther) &&
+      declared.includes('window_end') && declared.includes('present');
 };
 els.promptInput.value = 'Show p95 LLM latency and time to first token by model';
 els.promptForm.fire('submit');
@@ -1071,6 +1118,24 @@ check(declaresFirst(els.sqlModalCode.textContent),
     '  declare present ARRAY<STRING> DEFAULT (SELECT 3);', 'SELECT 4;',
   ].join('\n');
   check(!declaresFirst(oldOrder), 'an indented, lower-case late DECLARE is caught');
+  // The splitter ignores ";" and "--" inside strings and identifiers, and
+  // comments before the first statement.
+  const okScript = [
+    '/* header; with a semicolon */',
+    'DECLARE present ARRAY<STRING> DEFAULT [\'a;b\', \'--\'];',
+    'DECLARE window_end DATE DEFAULT (SELECT MAX(d) FROM `my-project.ds.agent--events`);',
+    'IF window_end IS NULL THEN SET window_end = CURRENT_DATE(); END IF;',
+    'SELECT 1;',
+  ].join('\n');
+  check(declaresFirst(okScript), `quoted ";" and "--" don't split statements: ${
+      statementWords(okScript).join(', ')}`);
+  const hiddenLate = [
+    'DECLARE present STRING DEFAULT \'--\';',
+    'DECLARE window_end DATE;',
+    'SELECT 1;',
+    'DECLARE late INT64;',
+  ].join('\n');
+  check(!declaresFirst(hiddenLate), 'a DEFAULT of "--" does not hide a later DECLARE');
 }
 
 // ===== Follow-ups from issue #701 =====
@@ -1094,6 +1159,26 @@ check(declaresFirst(els.sqlModalCode.textContent),
   els.btnExportCsv.fire('click');
   const editedRow = parseCsvRows(downloads[downloads.length - 1])[0];
   check(editedRow && editedRow.agent === 'edited', 'an edited box is imported as edited');
+
+  // Clearing the box and pasting text that looks the same as the file (LF
+  // instead of its CR) imports what was pasted, not the cached file text.
+  const crFile = 'timestamp,event_type,agent,error_message\r\n' +
+      '2026-07-16T10:00:00Z,LLM_RESPONSE,file,"a;\rb"\r\n';
+  els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'c.csv'}});
+  els.importText.value = '';
+  els.importText.fire('input');
+  els.importText.value = crFile.replace(/\r\n?/g, '\n');
+  els.importText.fire('input');
+  els.btnApplyImport.fire('click');
+  els.btnExportCsv.fire('click');
+  const pastedRow = parseCsvRows(downloads[downloads.length - 1])[0];
+  check(pastedRow && pastedRow.error_message === 'a;\nb',
+      `a paste after a file imports the pasted text: ${
+          JSON.stringify(pastedRow && pastedRow.error_message)}`);
+  // Choosing a file clears the control, so the same file can be chosen again.
+  const target = {files: [{text: crFile}], value: 'c.csv'};
+  els.importFile.fire('change', {target});
+  check(target.value === '', 'the file control is cleared after reading');
 }
 
 if (failures.length) {
