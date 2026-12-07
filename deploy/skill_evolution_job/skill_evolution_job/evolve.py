@@ -353,7 +353,7 @@ def _resolve_error_analyst(agentic: bool):
 def evolve(
     report_path: str,
     skill_dir: str,
-    model_id: str = os.getenv("EVOLUTION_MODEL_ID", "gemini-2.5-pro"),
+    model_id: str = os.getenv("EVOLUTION_MODEL_ID", "gemini-3.8-flash"),
     max_workers: int = 10,
     max_success_samples: int = 15,
     candidates: int | None = None,
@@ -550,7 +550,7 @@ def _main() -> None:
       "--skill-dir", required=True, help="dir containing the agent's SKILL.md"
   )
   ap.add_argument(
-      "--model", default="gemini-2.5-pro", help="analyst/consolidator model"
+      "--model", default="gemini-3.8-flash", help="analyst/consolidator model"
   )
   ap.add_argument("--candidates", type=int, default=None)
   ap.add_argument("--candidates-dir", default=None)
