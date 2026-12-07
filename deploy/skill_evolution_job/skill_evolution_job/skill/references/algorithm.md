@@ -75,7 +75,7 @@
 1. Run the evolution engine with configuration:
    - `agentic`: Multi-turn error analysts (mandatory)
    - patch scoring: Analyst self-scoring for the prevalence threshold
-   - consolidation model: e.g. gemini-2.5-pro
+   - consolidation model: e.g. gemini-3.8-flash
    - `max_workers`: Parallel analyst fleet size
    - `candidates N`: Generate N consolidated candidates (best-of-N)
    - `candidates_dir`: Output directory for candidates

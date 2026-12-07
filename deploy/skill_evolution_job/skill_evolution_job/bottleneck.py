@@ -231,7 +231,7 @@ def _find_dominant_agent(classifications: list[dict], failure_type: str) -> str:
 def detect_bottleneck(
     report: dict,
     client: genai.Client,
-    model_id: str = "gemini-2.5-flash",
+    model_id: str = "gemini-3.8-flash",
     max_failures: int = 0,
     agents: dict | None = None,
 ) -> BottleneckResult:

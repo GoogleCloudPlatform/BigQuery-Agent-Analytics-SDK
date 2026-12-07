@@ -62,7 +62,7 @@ from .tools import upload_run_to_gcs
 
 logger = logging.getLogger(__name__)
 
-MODEL_ID = os.getenv("SKILL_EVOLUTION_MODEL_ID", "gemini-2.5-pro")
+MODEL_ID = os.getenv("SKILL_EVOLUTION_MODEL_ID", "gemini-3.8-flash")
 SHOW_THOUGHTS = os.getenv("SHOW_THOUGHTS", "true").lower() in (
     "true",
     "1",
