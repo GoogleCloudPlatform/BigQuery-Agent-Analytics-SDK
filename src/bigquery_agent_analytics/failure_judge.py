@@ -51,6 +51,7 @@ import re
 from typing import Any, Optional, Protocol, Union
 
 from ._failure_judge_rubric import DEFAULT_RUBRIC
+from .categorical_evaluator import resolve_ai_generate_endpoint
 from .evaluators import _escape_sql_quoted
 from .evaluators import _finite_float
 from .evaluators import _whole_int
@@ -955,6 +956,8 @@ class BigQueryJudgeBackend:
       temperature: float = 0.0,
       max_output_tokens: Optional[int] = None,
       max_request_bytes: int = 8_000_000,
+      project: Optional[str] = None,
+      location: Optional[str] = None,
   ) -> None:
     if not isinstance(endpoint, str) or not endpoint.strip():
       raise ValueError("endpoint must be a non-empty string")
@@ -984,12 +987,26 @@ class BigQueryJudgeBackend:
     if self.max_request_bytes < 1:
       raise ValueError("max_request_bytes must be at least 1")
     self.model_id = self.endpoint
+    # What AI.GENERATE is sent; model_id stays the name the caller chose.
+    self._sql_endpoint = (
+        resolve_ai_generate_endpoint(project, self.endpoint, location)
+        if project
+        else self.endpoint
+    )
 
   @classmethod
   def from_client(cls, client: Any, **kwargs: Any) -> BigQueryJudgeBackend:
     """A backend on a ``Client``'s BigQuery client, endpoint and connection."""
     kwargs.setdefault("endpoint", client.endpoint)
     kwargs.setdefault("connection_id", client.connection_id)
+    kwargs.setdefault("project", getattr(client, "project_id", None))
+    if "location" not in kwargs:
+      lookup = getattr(client, "_ai_endpoint_location", None)
+      kwargs["location"] = (
+          lookup(kwargs["endpoint"])
+          if lookup
+          else getattr(client, "location", None)
+      )
     return cls(client.bq_client, **kwargs)
 
   def query(self) -> str:
@@ -1005,7 +1022,7 @@ class BigQueryJudgeBackend:
       connection = f"\n      connection_id => '{_escape_sql_quoted(self.connection_id)}',"
     return _AI_GENERATE_QUERY.format(
         fields=", ".join(f"gen.{n} AS {n}" for n in _OUTPUT_FIELDS),
-        endpoint=_escape_sql_quoted(self.endpoint),
+        endpoint=_escape_sql_quoted(self._sql_endpoint),
         connection=connection,
         temperature=self.temperature,
         max_output_tokens=self.max_output_tokens,

@@ -137,7 +137,7 @@ class TestCategoricalModels:
 
   def test_config_defaults(self):
     config = _make_config()
-    assert config.endpoint == "gemini-2.5-flash"
+    assert config.endpoint == "gemini-3.8-flash"
     assert config.temperature == 0.0
     assert config.persist_results is False
     assert config.include_justification is True

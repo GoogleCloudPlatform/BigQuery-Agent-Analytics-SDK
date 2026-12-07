@@ -387,9 +387,10 @@ def _is_legacy_model_ref(ref: str) -> bool:
   """Returns True when *ref* looks like a BQ ML model reference.
 
   Legacy model references have the form
-  ``project.dataset.model_name`` (two or more dots).
+  ``project.dataset.model_name`` (two or more dots). A Vertex AI
+  ``https://`` endpoint URL has dots too and is not one.
   """
-  return ref.count(".") >= 2
+  return not ref.startswith("https://") and ref.count(".") >= 2
 
 
 def _sanitize_categories(categories_str: str) -> str:
