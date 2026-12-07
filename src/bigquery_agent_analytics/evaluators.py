@@ -407,7 +407,7 @@ FROM (
         @judge_prompt_suffix
       ),
       endpoint => '{endpoint}',{connection_arg}
-      model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 1024}}}}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 2048}}}}',
       output_schema => 'score INT64, justification STRING'
     ) AS gen
   FROM session_traces

@@ -694,6 +694,7 @@ class Client:
     self.gcs_bucket_name = gcs_bucket_name
     self._bq_client = bq_client
     self._warned_unlabeled_client = False
+    self._dataset_location: Optional[str] = None
     self._sdk_surface = sdk_surface
     self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = connection_id
@@ -2680,6 +2681,37 @@ class Client:
       api_report.details["fallback_reason"] = "; ".join(fallback_reasons)
     return api_report
 
+  def _ai_endpoint_location(self, endpoint: str) -> Optional[str]:
+    """The query location that decides how *endpoint* is written in SQL.
+
+    Without a ``location``, BigQuery runs the query where the dataset is,
+    so the dataset is looked up, but only for a model name whose form
+    depends on the answer.
+    """
+    if self.location or self._dataset_location:
+      return self.location or self._dataset_location
+    if (
+        resolve_ai_generate_endpoint(self.project_id, endpoint, "asia-south1")
+        == endpoint
+    ):
+      return None
+    try:
+      dataset = self.bq_client.get_dataset(
+          f"{self.project_id}.{self.dataset_id}"
+      )
+    except Exception as e:
+      logger.debug("Could not read the dataset location: %s", e)
+      return None
+    if isinstance(dataset.location, str):
+      self._dataset_location = dataset.location
+    return self._dataset_location
+
+  def _resolve_ai_endpoint(self, endpoint: str) -> str:
+    """*endpoint* as this client's AI.GENERATE SQL has to name it."""
+    return resolve_ai_generate_endpoint(
+        self.project_id, endpoint, self._ai_endpoint_location(endpoint)
+    )
+
   def _ai_generate_judge(
       self,
       evaluator,
@@ -2705,7 +2737,7 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=self.endpoint,
+        endpoint=self._resolve_ai_endpoint(self.endpoint),
         connection_id=self.connection_id,
     )
     job_config = bq.QueryJobConfig(
@@ -3233,9 +3265,7 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=resolve_ai_generate_endpoint(
-            self.project_id, endpoint, self.location
-        ),
+        endpoint=self._resolve_ai_endpoint(endpoint),
         connection_id=connection_id,
     )
 
@@ -3283,9 +3313,7 @@ class Client:
         dataset=self.dataset_id,
         table=table,
         where=where,
-        endpoint=resolve_ai_generate_endpoint(
-            self.project_id, endpoint, self.location
-        ),
+        endpoint=self._resolve_ai_endpoint(endpoint),
         temperature=config.temperature,
         connection_id=connection_id,
         max_output_tokens=config.max_output_tokens,
@@ -4164,7 +4192,11 @@ class Client:
         project=self.project_id,
         dataset=self.dataset_id,
         table=table,
-        endpoint=_escape_sql_quoted(endpoint),
+        endpoint=_escape_sql_quoted(
+            await loop.run_in_executor(
+                None, self._resolve_ai_endpoint, endpoint
+            )
+        ),
     )
     job_config = bq.QueryJobConfig(
         query_parameters=[
@@ -4331,7 +4363,7 @@ class Client:
     where, params = filt.to_sql_conditions()
     config = configuration or AnalysisConfig()
 
-    model = text_model or self.endpoint
+    model = self._resolve_ai_endpoint(text_model or self.endpoint)
 
     return _run_sync(
         compute_question_distribution(
@@ -4400,7 +4432,9 @@ class Client:
     filt = filters or TraceFilter()
     where, params = filt.to_sql_conditions()
     config = configuration or AnalysisConfig()
-    model = text_model or self.endpoint
+    model = await asyncio.get_event_loop().run_in_executor(
+        None, self._resolve_ai_endpoint, text_model or self.endpoint
+    )
 
     return await compute_question_distribution(
         bq_client=self.bq_client,
