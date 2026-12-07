@@ -393,15 +393,17 @@ def _without_nested_selects(select_list: str) -> str:
   This limited test fake does not understand string literals or comments, so
   quoted parentheses can confuse it. A CTE name must be a bare word or
   backtick-quoted without escaped backticks. A bare name needs whitespace
-  before AS, while a closing backtick already ends a quoted name.
+  before AS, while a closing backtick already ends a quoted name. Only the
+  bare-name form keeps its older optional RECURSIVE prefix, although BigQuery
+  allows WITH RECURSIVE only at the top level of a query.
   """
   chunks = []
   cursor = 0
   index = 0
   while index < len(select_list):
     if select_list[index] != "(" or not re.match(
-        r"\s*(?i:SELECT\b|WITH\s+(?:RECURSIVE\s+)?"
-        r"(?:\w+\s+|`[^`]+`\s*)AS\s*\()",
+        r"\s*(?i:SELECT\b|WITH\s+(?:(?:RECURSIVE\s+)?\w+\s+|"
+        r"`[^`]+`\s*)AS\s*\()",
         select_list[index + 1 :],
     ):
       index += 1
@@ -596,7 +598,7 @@ def test_fake_client_respects_root_agent_member_case(member, expected):
         "SELECT x.root_agent_name FROM x) AS r FROM events",
         "SELECT session_id, (WITH `x` AS (SELECT 'alpha' AS root_agent_name) "
         "SELECT `x`.root_agent_name FROM `x`) AS r FROM events",
-        "SELECT session_id, (WITH RECURSIVE `x`AS (SELECT 'alpha' AS "
+        "SELECT session_id, (WITH `x`AS (SELECT 'alpha' AS "
         "root_agent_name) SELECT `x`.root_agent_name FROM `x`) AS r "
         "FROM events",
     ],
@@ -620,6 +622,9 @@ def test_fake_client_ignores_root_agent_in_nested_subquery(sql):
         "SELECT session_id, `root_agent_name` FROM (SELECT session_id, "
         "JSON_VALUE(attributes, '$.root_agent_name') AS root_agent_name "
         "FROM events)",
+        "SELECT session_id, (WITH RECURSIVE `x`AS (SELECT 'alpha' AS "
+        "root_agent_name) SELECT `x`.root_agent_name FROM `x`) AS r "
+        "FROM events",
     ],
 )
 def test_fake_client_rejects_unsupported_root_agent_projection(sql):
