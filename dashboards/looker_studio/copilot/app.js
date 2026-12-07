@@ -249,20 +249,41 @@
 
   const METRICS = {
     events: {label: 'Total Events', fmt: 'count', sql: 'COUNT(*)'},
+    // Empty IDs don't count, as on the page.
     sessions: {
-      label: 'Total Sessions', fmt: 'count', sql: 'COUNT(DISTINCT session_id)',
+      label: 'Total Sessions', fmt: 'count',
+      sql: 'COUNT(DISTINCT NULLIF(session_id, \'\'))',
     },
-    users: {label: 'Total Users', fmt: 'count', sql: 'COUNT(DISTINCT user_id)'},
-    traces: {label: 'Total Traces', fmt: 'count', sql: 'COUNT(DISTINCT trace_id)'},
+    users: {
+      label: 'Total Users', fmt: 'count', sql: 'COUNT(DISTINCT NULLIF(user_id, \'\'))',
+    },
+    traces: {
+      label: 'Total Traces', fmt: 'count',
+      sql: 'COUNT(DISTINCT NULLIF(trace_id, \'\'))',
+    },
+    // As in the published report (oracle/queries/usage-total-calls.sql), an
+    // LLM call is a distinct trace/span pair among LLM_RESPONSE rows, so a
+    // streamed response logged as several rows on one span counts once. A
+    // row without a span ID counts on its own.
     llm_calls: {
       label: 'LLM Calls',
       fmt: 'count',
-      sql: 'COUNTIF(event_type = \'LLM_RESPONSE\')',
+      sql: 'COUNT(DISTINCT IF(event_type = \'LLM_RESPONSE\', ' +
+          'IF(NULLIF(span_id, \'\') IS NULL, row_key, ' +
+          'CONCAT(COALESCE(trace_id, \'\'), \'|\', span_id)), NULL))',
     },
     tool_calls: {
-      label: 'Tool Invocations',
+      label: 'Tool Calls',
       fmt: 'count',
       sql: 'COUNTIF(event_type IN (\'TOOL_COMPLETED\', \'TOOL_ERROR\'))',
+    },
+    // As in the published report (oracle/queries/usage-tool-invocations.sql):
+    // distinct invocation IDs among TOOL_COMPLETED rows.
+    tool_invocations: {
+      label: 'Tool Invocations',
+      fmt: 'count',
+      sql: 'COUNT(DISTINCT IF(event_type = \'TOOL_COMPLETED\', ' +
+          'NULLIF(invocation_id, \'\'), NULL))',
     },
     tool_completions: {
       label: 'Tool Completions',
@@ -330,6 +351,41 @@
       better: 'down',
       sql: 'AVG(IF(event_type = \'LLM_RESPONSE\', ttft_ms, NULL))',
     },
+    p50_ttft: {
+      label: 'P50 Time to First Token (ms)',
+      fmt: 'ms',
+      better: 'down',
+      sql: 'APPROX_QUANTILES(IF(event_type = \'LLM_RESPONSE\', ttft_ms, ' +
+          'NULL), 100)[OFFSET(50)]',
+    },
+    p75_ttft: {
+      label: 'P75 Time to First Token (ms)',
+      fmt: 'ms',
+      better: 'down',
+      sql: 'APPROX_QUANTILES(IF(event_type = \'LLM_RESPONSE\', ttft_ms, ' +
+          'NULL), 100)[OFFSET(75)]',
+    },
+    p90_ttft: {
+      label: 'P90 Time to First Token (ms)',
+      fmt: 'ms',
+      better: 'down',
+      sql: 'APPROX_QUANTILES(IF(event_type = \'LLM_RESPONSE\', ttft_ms, ' +
+          'NULL), 100)[OFFSET(90)]',
+    },
+    p95_ttft: {
+      label: 'P95 Time to First Token (ms)',
+      fmt: 'ms',
+      better: 'down',
+      sql: 'APPROX_QUANTILES(IF(event_type = \'LLM_RESPONSE\', ttft_ms, ' +
+          'NULL), 100)[OFFSET(95)]',
+    },
+    p99_ttft: {
+      label: 'P99 Time to First Token (ms)',
+      fmt: 'ms',
+      better: 'down',
+      sql: 'APPROX_QUANTILES(IF(event_type = \'LLM_RESPONSE\', ttft_ms, ' +
+          'NULL), 100)[OFFSET(99)]',
+    },
     avg_tool_latency: {
       label: 'Avg Tool Latency (ms)',
       fmt: 'ms',
@@ -394,6 +450,12 @@
     llm_calls: (s) => `${fmtCount(s.llm_errors)} LLM errors`,
     tool_calls: (s) => `${fmtCount(s.tool_errors)} tool errors`,
     tool_completions: (s) => `of ${fmtCount(s.tool_calls)} tool calls`,
+    tool_invocations: (s) => `${fmtCount(s.tool_calls)} tool calls`,
+    p50_ttft: (s) => `Average ${fmtMs(s.avg_ttft)}`,
+    p75_ttft: (s) => `Average ${fmtMs(s.avg_ttft)}`,
+    p90_ttft: (s) => `Average ${fmtMs(s.avg_ttft)}`,
+    p95_ttft: (s) => `Average ${fmtMs(s.avg_ttft)}`,
+    p99_ttft: (s) => `Average ${fmtMs(s.avg_ttft)}`,
     tool_errors: (s) => `of ${fmtCount(s.tool_calls)} tool calls`,
     error_rate: (s) =>
         `${fmtCount(s.llm_errors + s.tool_errors)} failed LLM and tool calls`,
@@ -462,12 +524,12 @@
       title: 'Tool Usage',
       subtitle: 'Tool invocations, completions by agent, and average tool latency.',
       prompt,
-      kpis: ['tool_calls', 'tool_errors', 'p95_tool_latency', 'error_rate'],
+      kpis: ['tool_invocations', 'tool_errors', 'p95_tool_latency', 'error_rate'],
       visuals: [
         visual(uid + '-1', 'Tool Calls Over Time', 'line', 'event_date',
             'tool_calls', 7),
         visual(uid + '-2', 'Tool Invocations', type || 'donut', 'tool',
-            'tool_calls', 5),
+            'tool_invocations', 5),
         visual(uid + '-3', 'Tool Completions by Agent', 'hbar', 'agent',
             'tool_completions', 6),
         visual(uid + '-4', 'Average Tool Latency (ms) by Tool', 'bar', 'tool',
@@ -510,18 +572,30 @@
     }),
     latency: (uid, prompt, type, opts) => {
       const p = (opts && opts.percentile) || 95;
+      // The percentile chart follows what the prompt asks about: tool
+      // latency by tool, time to first token by model, or LLM latency by
+      // model.
+      const family = (opts && opts.family) || 'llm';
+      const focus = {
+        llm: {kpi: `p${p}_llm_latency`, title: `P${p} LLM Latency by Model`,
+          dim: 'model'},
+        tool: {kpi: `p${p}_tool_latency`, title: `P${p} Tool Latency by Tool`,
+          dim: 'tool'},
+        ttft: {kpi: `p${p}_ttft`, title: `P${p} Time to First Token by Model`,
+          dim: 'model'},
+      }[family];
+      const kpis = [...new Set([focus.kpi, 'avg_ttft', `p${p}_tool_latency`,
+        `p${p}_llm_latency`, 'avg_llm_latency'])].slice(0, 4);
       return {
         id: uid,
         title: 'Latency',
         subtitle: 'LLM and tool latency averages, percentiles, and slowest calls.',
         prompt,
-        kpis: [`p${p}_llm_latency`, 'avg_ttft', `p${p}_tool_latency`,
-          'avg_llm_latency'],
+        kpis,
         visuals: [
           visual(uid + '-1', 'LLM Latency Over Time', 'line', 'event_date',
               'avg_llm_latency', 7, {secondaryMetric: 'avg_ttft'}),
-          visual(uid + '-2', `P${p} LLM Latency by Model`, type || 'bar',
-              'model', `p${p}_llm_latency`, 5),
+          visual(uid + '-2', focus.title, type || 'bar', focus.dim, focus.kpi, 5),
           visual(uid + '-3', 'Tool Latency Over Time', 'line', 'event_date',
               'avg_tool_latency', 6),
           visual(uid + '-4', 'Slowest LLM and Tool Calls', 'table', 'span_id',
@@ -609,7 +683,10 @@
       for (const r of state.rows) {
         if (r.event_date && (!oldest || r.event_date < oldest)) oldest = r.event_date;
       }
-      if (!oldest || Date.parse(oldest + 'T00:00:00Z') > startMs) return [];
+      // The previous window counts as covered only when the data reaches
+      // back before its first day; data that starts on that day may be cut
+      // mid-day (as a row-capped export is).
+      if (!oldest || Date.parse(oldest + 'T00:00:00Z') >= startMs) return [];
     }
     return state.rows.filter((r) => {
       const dayMs = Date.parse(r.event_date + 'T00:00:00Z');
@@ -664,7 +741,13 @@
     const llmLatency = [];
     const ttft = [];
     const toolLatency = [];
-    let llmCalls = 0;
+    // LLM calls are distinct trace/span pairs; a row without a span ID counts
+    // on its own. Tool invocations are distinct invocation IDs among
+    // TOOL_COMPLETED rows. Both match the published report.
+    const llmCallKeys = new Set();
+    let llmCallsWithoutSpan = 0;
+    const toolInvocationIds = new Set();
+    let llmResponses = 0;
     let llmErrors = 0;
     let toolCalls = 0;
     let toolCompletions = 0;
@@ -682,7 +765,9 @@
       if (r.trace_id) traces.add(r.trace_id);
       switch (r.event_type) {
         case 'LLM_RESPONSE':
-          llmCalls++;
+          llmResponses++;
+          if (r.span_id) llmCallKeys.add(`${r.trace_id || ''}|${r.span_id}`);
+          else llmCallsWithoutSpan++;
           if (isErrorRow(r)) llmErrors++;
           if (isNum(r.total_ms)) llmLatency.push(r.total_ms);
           if (isNum(r.ttft_ms)) ttft.push(r.ttft_ms);
@@ -693,6 +778,7 @@
         case 'TOOL_COMPLETED':
           toolCalls++;
           toolCompletions++;
+          if (r.invocation_id) toolInvocationIds.add(r.invocation_id);
           if (isErrorRow(r)) toolErrors++;
           if (isNum(r.total_ms)) toolLatency.push(r.total_ms);
           break;
@@ -710,16 +796,18 @@
     }
 
     const llmErrorEvents = rows.filter((r) => r.event_type === 'LLM_ERROR').length;
-    const operations = llmCalls + llmErrorEvents + toolCalls;
+    // The error rate is over logged call rows, as its SQL is.
+    const operations = llmResponses + llmErrorEvents + toolCalls;
     return {
       events: rows.length,
       sessions: sessions.size,
       users: users.size,
       traces: traces.size,
-      llm_calls: llmCalls,
+      llm_calls: llmCallKeys.size + llmCallsWithoutSpan,
       llm_errors: llmErrors,
       tool_calls: toolCalls,
       tool_completions: toolCompletions,
+      tool_invocations: toolInvocationIds.size,
       tool_errors: toolErrors,
       error_rate: operations ? ((llmErrors + toolErrors) / operations) * 100 : null,
       avg_llm_latency: mean(llmLatency),
@@ -729,6 +817,11 @@
       p95_llm_latency: percentile(llmLatency, 95),
       p99_llm_latency: percentile(llmLatency, 99),
       avg_ttft: mean(ttft),
+      p50_ttft: percentile(ttft, 50),
+      p75_ttft: percentile(ttft, 75),
+      p90_ttft: percentile(ttft, 90),
+      p95_ttft: percentile(ttft, 95),
+      p99_ttft: percentile(ttft, 99),
       avg_tool_latency: mean(toolLatency),
       p50_tool_latency: percentile(toolLatency, 50),
       p75_tool_latency: percentile(toolLatency, 75),
@@ -1009,6 +1102,10 @@
 
   function detectMetric(ql) {
     const tool = /\btools?\b/.test(ql);
+    const pct = ql.match(/\bp(50|75|90|95|99)\b/);
+    if (pct && /\b(ttft|first token)\b/.test(ql) && !/\blatency\b/.test(ql)) {
+      return `p${pct[1]}_ttft`;
+    }
     if (/\bp50\b/.test(ql) && /\blatency\b/.test(ql)) {
       return tool ? 'p50_tool_latency' : 'p50_llm_latency';
     }
@@ -1037,7 +1134,8 @@
     if (/\btraces?\b/.test(ql)) return 'traces';
     if (/\bllm calls?\b/.test(ql)) return 'llm_calls';
     if (/\btool completions?\b/.test(ql)) return 'tool_completions';
-    if (/\btool (?:calls?|invocations?)\b/.test(ql)) return 'tool_calls';
+    if (/\btool invocations?\b/.test(ql)) return 'tool_invocations';
+    if (/\btool calls?\b/.test(ql)) return 'tool_calls';
     if (/\busers?\b/.test(ql)) return 'users';
     return 'events';
   }
@@ -1046,6 +1144,29 @@
   function detectPercentile(ql) {
     const m = ql.match(/\bp(50|75|90|95|99)\b/);
     return m ? Number(m[1]) : 95;
+  }
+
+  // Which latency a percentile prompt is about: tool latency ("p99 tool
+  // latency"), time to first token ("p95 ttft", "p90 time to first token"),
+  // or LLM latency.
+  function detectLatencyFamily(ql) {
+    if (/\bp\d\d\s+(?:tool\b|tool latency)|\btool latency\b|\blatency (?:of|for|by) tools?\b/
+            .test(ql)) {
+      return 'tool';
+    }
+    if (/\bp\d\d\s+(?:ttft|time to first token|first token)\b/.test(ql)) return 'ttft';
+    return 'llm';
+  }
+
+  // The grouping dimension is the words right after the last "by", up to a
+  // restriction such as "for model m1" or "in the last 7 days".
+  function dimensionText(ql) {
+    const byAt = ql.lastIndexOf(' by ');
+    if (byAt < 0) return ql;
+    const rest = ql.slice(byAt + 4);
+    const stop = rest.search(
+        /\b(for|where|in|with|during|over|from|on|only|excluding|last|past)\b/);
+    return stop > 0 ? rest.slice(0, stop) : rest;
   }
 
   function detectTheme(ql) {
@@ -1118,8 +1239,7 @@
 
     const byAt = ql.lastIndexOf(' by ');
     const metricText = byAt >= 0 ? ql.slice(0, byAt) : ql;
-    const dimText = byAt >= 0 ? ql.slice(byAt + 4) : ql;
-    const dim = detectDimension(dimText);
+    const dim = detectDimension(dimensionText(ql));
     const metric = detectMetric(metricText);
 
     if (!wantsNewPage &&
@@ -1146,7 +1266,7 @@
     let page;
     if (theme) {
       page = PAGE_BUILDERS[theme](uid, prompt, categoricalType,
-          {percentile: detectPercentile(ql)});
+          {percentile: detectPercentile(ql), family: detectLatencyFamily(ql)});
       steps.push(`Matched the ${theme} Looker Studio page`);
     } else {
       const type = dim === 'event_date' ? (chartType || 'line') :
@@ -1294,8 +1414,11 @@
       '  agent,',
       '  user_id,',
       '  session_id,',
+      '  invocation_id,',
       '  trace_id,',
       '  span_id,',
+      '  -- Counts a row without a span ID as its own LLM call, as on the page.',
+      '  GENERATE_UUID() AS row_key,',
       '  -- A missing status counts as OK, as on the page.',
       '  COALESCE(NULLIF(UPPER(status), \'\'), \'OK\') AS status,',
       '  error_message,',
@@ -1352,6 +1475,16 @@
       `FROM events${whereSql()}`,
       'GROUP BY period',
       'ORDER BY period;',
+      '',
+      '-- Whether the data reaches back before the previous window (checked one',
+      '-- more window back). The page shows deltas only when it does, so treat',
+      '-- the previous row above as partial when this is false.',
+      `SELECT EXISTS(SELECT 1 FROM \`${table}\``,
+      `  WHERE timestamp >= TIMESTAMP(DATE_SUB(window_end, INTERVAL ${
+          3 * days - 1} DAY), 'UTC')`,
+      `    AND timestamp < TIMESTAMP(DATE_SUB(window_end, INTERVAL ${
+          2 * days - 1} DAY), 'UTC'))`,
+      '  AS previous_window_covered;',
     ];
 
     for (const v of page.visuals) {
@@ -1509,8 +1642,15 @@
         isNum(d.value) ? d.value : 0,
         hasSec && isNum(d.secondary) ? d.secondary : 0))) * 1.1;
     if (isPctAxis) maxVal = Math.min(maxVal, 100);
-    const xFor = (i) => padL +
-        (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
+    // Per-day points sit at their date, so days without data leave a gap
+    // instead of being squeezed out; other lines space members evenly.
+    const dayMs = vis.dim === 'event_date' ?
+        series.map((d) => Date.parse(`${d.label}T00:00:00Z`)) : null;
+    const byDate = dayMs && dayMs.every((ms) => !Number.isNaN(ms)) &&
+        dayMs[dayMs.length - 1] > dayMs[0];
+    const xFor = (i) => padL + (series.length === 1 ? plotW / 2 :
+        byDate ? ((dayMs[i] - dayMs[0]) / (dayMs[dayMs.length - 1] - dayMs[0])) * plotW :
+                 (i / (series.length - 1)) * plotW);
     const yFor = (v) =>
         padT + plotH - (Math.min(Math.max(v, 0), maxVal) / maxVal) * plotH;
     const runs = (pick) => {
@@ -1568,7 +1708,8 @@
         .map((d, i) => (!isNum(d.value) ? '' : `<circle cx="${xFor(i).toFixed(1)}" cy="${
             yFor(d.value).toFixed(1)}" r="3.5" fill="var(--chart-1)" ` +
             `stroke="var(--card)" stroke-width="1.5"${
-                vis.dim === 'event_date' ? '' : ' style="cursor:pointer"'} ` +
+                vis.dim === 'event_date' ? '' : ' style="cursor:pointer"'}${
+                memberKeyAttrs(vis, d.label)} ` +
             `data-idx="${i}"/>`))
         .join('');
 
@@ -1592,7 +1733,25 @@
           d, vis.metric, vis.secondaryMetric, vis.dim !== 'event_date')));
       el.addEventListener('mouseleave', hideTooltip);
       if (vis.dim !== 'event_date') {
-        el.addEventListener('click', () => toggleCrossFilter(vis.dim, d.label));
+        onActivate(el, () => toggleCrossFilter(vis.dim, d.label));
+      }
+    });
+  }
+
+  // Chart members, legend rows, and table rows that cross-filter can be
+  // reached with Tab and used with Enter or Space, like a button.
+  function keyAttrs(label) {
+    return ` tabindex="0" role="button" aria-label="Filter by ${escAttr(label)}"`;
+  }
+  function memberKeyAttrs(vis, label) {
+    return vis.dim === 'event_date' ? '' : keyAttrs(label);
+  }
+  function onActivate(el, fn) {
+    el.addEventListener('click', fn);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (e.preventDefault) e.preventDefault();
+        fn();
       }
     });
   }
@@ -1600,7 +1759,7 @@
   function bindSeriesEvents(elements, items, vis) {
     elements.forEach((el) => {
       const d = items[Number(el.dataset.idx)];
-      el.addEventListener('click', () => toggleCrossFilter(vis.dim, d.label));
+      onActivate(el, () => toggleCrossFilter(vis.dim, d.label));
       el.addEventListener('mousemove', (e) => showTooltip(e,
           tooltipHtml(d, vis.metric, null, vis.dim !== 'event_date')));
       el.addEventListener('mouseleave', hideTooltip);
@@ -1646,7 +1805,8 @@
       const y = padT + plotH - bh;
       const opacity = active && active !== d.label ? '0.32' : '1';
       const short = d.label.length > 14 ? d.label.slice(0, 13) + '…' : d.label;
-      bars += `<g class="chart-bar" data-idx="${i}" opacity="${opacity}">` +
+      bars += `<g class="chart-bar" data-idx="${i}" opacity="${opacity}"${
+          memberKeyAttrs(vis, d.label)}>` +
           `<rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="3" ` +
           `fill="${CHART_COLORS[i % CHART_COLORS.length]}"/>` +
           `<text x="${x + barW / 2}" y="${y - 4}" text-anchor="middle" ` +
@@ -1675,7 +1835,7 @@
           const pct = Math.max(2, (d.value / maxVal) * 100);
           const opacity = active && active !== d.label ? '0.35' : '1';
           return `<div class="chart-bar" style="opacity:${opacity}" ` +
-              `data-idx="${i}"><div class="hbar-meta">` +
+              `data-idx="${i}"${memberKeyAttrs(vis, d.label)}><div class="hbar-meta">` +
               `<span class="truncate" style="font-weight:500;" title="${
                   escAttr(d.label)}">${escHtml(d.label)}</span>` +
               '<span class="mono tabular" style="color:var(--muted-foreground);' +
@@ -1746,7 +1906,8 @@
                                CHART_COLORS[i % CHART_COLORS.length];
       const cls = d.isOther ? 'chart-slice-other' : 'chart-slice';
       return `<path d="${path}" fill="${fill}" ` +
-          `opacity="${opacity}" class="${cls}" data-idx="${i}"/>`;
+          `opacity="${opacity}" class="${cls}" data-idx="${i}"${
+              d.isOther ? '' : memberKeyAttrs(vis, d.label)}/>`;
     }).join('');
 
     const legend = items.map((d, i) => {
@@ -1757,7 +1918,8 @@
                                fmtMetric(vis.metric, d.value);
       const cls = d.isOther ? ' donut-legend-row-other' : '';
       return `<div class="donut-legend-row${cls}" style="opacity:${opacity}" ` +
-          `data-idx="${i}"><div style="display:flex;align-items:center;gap:6px;` +
+          `data-idx="${i}"${d.isOther ? '' : memberKeyAttrs(vis, d.label)}>` +
+          '<div style="display:flex;align-items:center;gap:6px;' +
           'min-width:0;"><span class="legend-swatch" style="background:' +
           `${swatch}"></span>` +
           `<span class="truncate" title="${escAttr(d.label)}">${
@@ -1797,7 +1959,8 @@
         `<th class="text-right">${escHtml(metricLabel(vis.metric))}</th>` +
         (sec ? `<th class="text-right">${escHtml(metricLabel(sec))}</th>` : '') +
         '</tr></thead><tbody>' +
-        items.map((d, i) => `<tr style="cursor:pointer;" data-idx="${i}">` +
+        items.map((d, i) => `<tr style="cursor:pointer;" data-idx="${i}"${
+            memberKeyAttrs(vis, d.label)}>` +
             `<td class="mono truncate" style="max-width:200px;" title="${
                 escAttr(d.label)}">${escHtml(d.label)}</td>` +
             `<td class="text-right mono tabular">${
@@ -1813,13 +1976,14 @@
   // clickable: filtering on '' would show a blank pill and emit
   // WHERE agent = '', which misses NULL agents.
   function agentRowAttrs(r) {
-    return r.agent ? ` style="cursor:pointer;" data-agent="${escAttr(r.agent)}"` : '';
+    return r.agent ? ` style="cursor:pointer;" data-agent="${escAttr(r.agent)}"${
+        keyAttrs(r.agent)}` : '';
   }
 
   function bindAgentRows(container) {
     container.querySelectorAll('tr[data-agent]').forEach((tr) => {
       if (tr.dataset.agent) {
-        tr.addEventListener('click', () => toggleCrossFilter('agent', tr.dataset.agent));
+        onActivate(tr, () => toggleCrossFilter('agent', tr.dataset.agent));
       }
     });
   }
@@ -1976,9 +2140,22 @@
     renderVisualInto(body, focusedVis);
   }
 
+  // Opening a dialog moves focus into it, and closing it returns focus to
+  // the control that opened it.
+  const modalOpeners = {};
+  function openModal(id, opener, focusId) {
+    modalOpeners[id] = opener || null;
+    document.getElementById(id).classList.remove('hidden');
+    const target = document.getElementById(focusId);
+    if (target && target.focus) target.focus();
+  }
+
   function closeModal(id) {
     document.getElementById(id).classList.add('hidden');
     if (id === 'focusModal') focusedVis = null;
+    const opener = modalOpeners[id];
+    modalOpeners[id] = null;
+    if (opener && opener.focus) opener.focus();
   }
 
   function renderAll() {
@@ -2059,10 +2236,11 @@
         page.visuals.splice(index, 1);
         renderAll();
       });
-      card.querySelector('[data-focus]').addEventListener('click', () => {
+      const focusButton = card.querySelector('[data-focus]');
+      focusButton.addEventListener('click', () => {
         focusedVis = vis;
         renderFocus();
-        document.getElementById('focusModal').classList.remove('hidden');
+        openModal('focusModal', focusButton, 'btnCloseFocus');
       });
     });
     // A cross-filter clicked inside the focus dialog redraws it too.
@@ -2271,8 +2449,16 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  // A nanosecond epoch has more digits than a double holds exactly, so its
+  // milliseconds and microseconds are read from the digits themselves.
+  const NANO_EPOCH_RE = /^\+?\d{18,19}$/;
+
   function timestampMicros(value, ms) {
     const t = String(value).trim();
+    if (NANO_EPOCH_RE.test(t)) {
+      const digits = t.replace(/^\+/, '');
+      return Number(digits.slice(-6, -3));
+    }
     if (/^[+-]?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(t)) {
       return Math.round((ms - Math.floor(ms)) * 1000) % 1000;
     }
@@ -2295,6 +2481,10 @@
 
   function parseTimestamp(value) {
     const t = String(value).trim();
+    if (NANO_EPOCH_RE.test(t) && Math.abs(Number(t)) >= 1e17) {
+      const digits = t.replace(/^\+/, '');
+      return inDateRange(Number(digits.slice(0, -6)));
+    }
     if (/^[+-]?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(t)) {
       // Epoch seconds, milliseconds, microseconds, or nanoseconds, by size.
       const n = Number(t);
@@ -2349,7 +2539,7 @@
       session_id: text(r.session_id),
       invocation_id: text(r.invocation_id),
       trace_id: text(r.trace_id),
-      span_id: text(r.span_id) || `row-${index}`,
+      span_id: text(r.span_id),
       status: (text(r.status) || 'OK').toUpperCase(),
       error_message: text(r.error_message),
       is_truncated: r.is_truncated === true || r.is_truncated === 'true',
@@ -2539,7 +2729,7 @@
   $('btnShowSql').addEventListener('click', () => {
     $('tableIdInput').value = state.tableId;
     refreshSql();
-    $('sqlModal').classList.remove('hidden');
+    openModal('sqlModal', $('btnShowSql'), 'tableIdInput');
   });
   $('tableIdInput').addEventListener('input', refreshSql);
   $('btnCloseSql').addEventListener('click', () => closeModal('sqlModal'));
@@ -2573,7 +2763,8 @@
     }, copied ? 1200 : 4000);
   });
 
-  $('btnImport').addEventListener('click', () => $('importModal').classList.remove('hidden'));
+  $('btnImport').addEventListener('click',
+      () => openModal('importModal', $('btnImport'), 'importText'));
   $('btnCloseImport').addEventListener('click', () => closeModal('importModal'));
   $('importFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];

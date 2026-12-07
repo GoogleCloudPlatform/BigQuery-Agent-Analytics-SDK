@@ -23,8 +23,12 @@ integration (no Linking API calls, no connectors, and no network requests).
   prompt names. Time words such as "over time" or "daily" don't turn a page's
   per-agent or per-model charts into lines (each page already has a per-day
   chart); asking for a line or area chart does. A latency prompt that names a
-  percentile ("p99 LLM latency by model") gets that percentile's scorecards
-  and chart; otherwise the Latency page shows P95.
+  percentile gets that percentile's scorecards and chart, for what it names:
+  "p99 LLM latency" charts LLM latency by model, "p99 tool latency" charts
+  tool latency by tool, and "p99 time to first token" charts time to first
+  token by model. Otherwise the Latency page shows P95. The grouping is the
+  words right after "by", so "LLM calls by agent for model m1" groups by
+  agent and filters to model m1.
 - **Chart types change on request.** "Switch to table", "change to bar", or
   "make it a pie" changes the charts on the current page. "Make a bar chart of
   tool usage" builds a new page instead.
@@ -35,8 +39,9 @@ integration (no Linking API calls, no connectors, and no network requests).
   (looking at recent partitions first, then the whole table), the scorecard
   query also returns the previous window for the deltas, and each chart query
   returns the same members the chart shows. A "Top 5" chart shows 5 members
-  as any chart type, with no "Other" slice; other pie charts fold the rest
-  into "Other".
+  as any chart type, with no "Other" slice. Other pie charts show up to 6
+  slices: a pie of a count or sum folds the rest into "Other", and a pie of an
+  average or percentile shows the top 6 without one.
 - **Numbers are close to, not identical to, BigQuery.** Percentile values
   (P50, P75, P90, P95, P99) use a nearest-rank percentile, while the generated
   SQL uses `APPROX_QUANTILES`.
@@ -103,8 +108,9 @@ metric definitions** view lists them all. The main ones:
 
 | Metric | Definition |
 | :-- | :-- |
-| LLM calls | `LLM_RESPONSE` events |
-| Tool invocations | `TOOL_COMPLETED` and `TOOL_ERROR` events |
+| LLM calls | Distinct trace and span pairs among `LLM_RESPONSE` events, as in the published report, so a streamed response logged as several rows counts once; a row without a span ID counts on its own |
+| Tool invocations | Distinct invocation IDs among `TOOL_COMPLETED` events, as in the published report |
+| Tool calls | `TOOL_COMPLETED` and `TOOL_ERROR` events |
 | Tool completions | `TOOL_COMPLETED` events (the Tool Completions by Agent chart) |
 | Error rate | Failed calls (`LLM_ERROR`, `TOOL_ERROR`, or `LLM_RESPONSE` / `TOOL_COMPLETED` with an `ERROR` status) as a share of all LLM and tool calls |
 | LLM latency, time to first token | `latency_ms.total_ms` and `latency_ms.time_to_first_token_ms` on `LLM_RESPONSE` (avg and P50/P75/P90/P95/P99) |
@@ -112,7 +118,10 @@ metric definitions** view lists them all. The main ones:
 | Cache hit rate | Cached prompt tokens (`cached_content_token_count`, `usage_metadata.cached_tokens`, or `content.usage.cached_tokens` / `prompt_tokens_details.cached_tokens`) as a share of prompt tokens; `--` when no row reports cached tokens |
 
 Scorecards compare the selected window with the window of the same length just
-before it. When the earlier window has no data, the change shows `--`.
+before it. The change shows `--` unless the data reaches back before the
+earlier window's first day, because data that starts on that day may be cut
+mid-day (as a row-capped export is). The generated SQL returns
+`previous_window_covered` for the same check.
 
 ## Generated SQL
 

@@ -105,12 +105,21 @@ class StubElement {
   requestSubmit() {
     this.fire('submit');
   }
-  focus() {}
+  focus() {
+    focusedEl = this;
+  }
   click() {}
 }
 
 const created = [];
+let focusedEl = null;
 const els = Object.fromEntries(ids.map((id) => [id, new StubElement(id)]));
+// Elements start with the classes the markup gives them (dialogs start
+// hidden), as in a browser.
+for (const m of html.matchAll(/<\w+\s[^>]*\bid="([^"]+)"[^>]*>/g)) {
+  const cls = m[0].match(/\bclass="([^"]*)"/);
+  if (cls && els[m[1]]) cls[1].split(/\s+/).filter(Boolean).forEach((c) => els[m[1]].classList.add(c));
+}
 els.slicerDate.value = '30';
 const missing = new Set();
 const downloads = [];
@@ -497,10 +506,12 @@ check(!/[+-]\d+(\.\d+)?(%| pts)/.test(
     els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
     'deltas need a fully covered previous window');
 
-els.importText.value = JSON.stringify(Array.from({length: 14}, (_, i) => ({
-  timestamp: `2026-07-${String(3 + i).padStart(2, '0')}T10:00:00Z`,
-  event_type: i % 2 ? 'LLM_ERROR' : 'LLM_RESPONSE', agent: 'a',
-  session_id: `s${i < 7 ? 0 : i}`})));
+// The data reaches back one day before the previous window (07-02), so the
+// previous window counts as covered.
+els.importText.value = JSON.stringify(Array.from({length: 15}, (_, i) => ({
+  timestamp: `2026-07-${String(2 + i).padStart(2, '0')}T10:00:00Z`,
+  event_type: i % 2 ? 'LLM_RESPONSE' : 'LLM_ERROR', agent: 'a',
+  session_id: `s${i < 8 ? 0 : i}`})));
 els.btnApplyImport.fire('click');
 els.slicerDate.fire('change', {target: {value: '7'}});
 els.promptInput.value = 'Overview of sessions and users';
@@ -959,8 +970,10 @@ els.btnClearFilters.fire('click');
 // Escape closes dialogs; the focus dialog follows cross-filters.
 els.btnResetSample.fire('click');
 ask('Token consumption and cache hit rate by agent');
+check(els.focusModal.classList.contains('hidden'), 'the focus dialog starts hidden');
 cardFor('Token Usage by Agent').querySelector('[data-focus]').fire('click');
-check(!els.focusModal.classList.contains('hidden'), 'Focus opens the dialog');
+check(!els.focusModal.classList.contains('hidden') && focusedEl === els.btnCloseFocus,
+    'Focus opens the dialog and moves focus into it');
 const focusBefore = els.focusBody.innerHTML;
 const firstAgent = (focusBefore.match(/title="([^"]+)"/) || [])[1];
 els.slicerAgent.fire('change', {target: {value: firstAgent}});
@@ -973,6 +986,161 @@ check(els.focusModal.classList.contains('hidden') && els.sqlModal.classList.cont
     'Escape closes the open dialogs');
 check(/<button type="button" class="page-tab-label[^"]*" data-tab=/.test(els.pageTabs.innerHTML),
     'page tabs are buttons');
+
+// ===== Follow-ups from issue #700 =====
+
+// 1. LLM calls are distinct trace/span pairs, and tool invocations distinct
+// invocation IDs among completed rows, as in the published report.
+els.btnResetPage.fire('click');
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't1', span_id: 's1'},
+  {timestamp: '2026-07-16T10:00:01Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't1', span_id: 's1'},
+  {timestamp: '2026-07-16T10:00:02Z', event_type: 'LLM_RESPONSE', agent: 'a'},
+  {timestamp: '2026-07-16T10:01:00Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: 'inv-1', content: {tool: 't'}},
+  {timestamp: '2026-07-16T10:01:01Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: 'inv-1', content: {tool: 't'}},
+  {timestamp: '2026-07-16T10:01:02Z', event_type: 'TOOL_ERROR', agent: 'a',
+    invocation_id: 'inv-1', status: 'ERROR', content: {tool: 't'}},
+]));
+ask('LLM interactions and model usage over time');
+// The value shown on the scorecard with this label (within one card).
+const kpiValue = (label) => {
+  const m = els.kpiGrid.innerHTML.match(new RegExp(
+      `>${label}</span>(?:(?!kpi-card)[\\s\\S])*?kpi-value tabular">([^<]*)<`));
+  return m ? m[1] : null;
+};
+check(kpiValue('LLM Calls') === '2',
+    `two rows on one span plus one span-less row are 2 LLM calls: ${kpiValue('LLM Calls')}`);
+const callsSql = kpiSql(showSql());
+check(/COUNT\(DISTINCT IF\(event_type = 'LLM_RESPONSE', IF\(NULLIF\(span_id, ''\) IS NULL, row_key, CONCAT\(COALESCE\(trace_id, ''\), '\|', span_id\)\), NULL\)\) AS llm_calls/
+    .test(callsSql), 'LLM calls SQL counts distinct trace/span pairs');
+check(/GENERATE_UUID\(\) AS row_key/.test(showSql()) && /\n  invocation_id,\n/.test(showSql()),
+    'the temp table keeps invocation_id and a row key');
+ask('Tool usage: tool calls by agent and the tool mix');
+check(kpiValue('Tool Invocations') === '1',
+    `one invocation with two completions and an error is 1 tool invocation: ${
+        kpiValue('Tool Invocations')}`);
+check(/COUNT\(DISTINCT IF\(event_type = 'TOOL_COMPLETED', NULLIF\(invocation_id, ''\), NULL\)\) AS tool_invocations/
+    .test(kpiSql(showSql())), 'tool invocations SQL counts distinct invocation IDs');
+check(/COUNT\(DISTINCT NULLIF\(session_id, ''\)\)/.test(JSON.stringify(showSql())) ||
+    /NULLIF\(session_id/.test(els.metricDefsList.innerHTML),
+    'distinct ID counts skip empty IDs in SQL');
+
+// 2. "by agent for model m1" groups by agent and filters to m1.
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'a1',
+    attributes: {model: 'm1'}, span_id: 'x1'},
+  {timestamp: '2026-07-16T10:00:01Z', event_type: 'LLM_RESPONSE', agent: 'a2',
+    attributes: {model: 'm2'}, span_id: 'x2'},
+]));
+ask('LLM calls by agent for model m1');
+{
+  const v = activeVisuals()[0];
+  check(v.dim === 'agent' && v.metric === 'llm_calls',
+      `"by agent for model m1" groups by agent: ${v.dim} / ${v.metric}`);
+  check(/model = 'm1'/.test(showSql()), '"for model m1" filters to m1');
+}
+els.btnResetPage.fire('click');
+
+// 3. Tool and first-token percentile prompts chart what they name.
+importRows(JSON.stringify(Array.from({length: 20}, (_, i) => ({
+  timestamp: `2026-07-16T10:00:${String(i).padStart(2, '0')}Z`,
+  event_type: i % 2 ? 'TOOL_COMPLETED' : 'LLM_RESPONSE', agent: 'p',
+  attributes: {model: 'm'}, content: {tool: 'tool-a'},
+  latency_ms: {total_ms: (i + 1) * 10, time_to_first_token_ms: (i + 1) * 2}}))));
+ask('Show p99 tool latency by tool');
+check(activeVisuals().some((v) => v.metric === 'p99_tool_latency' && v.dim === 'tool'),
+    '"p99 tool latency by tool" charts P99 tool latency by tool');
+check(els.kpiGrid.innerHTML.includes('>P99 Tool Latency (ms)<'),
+    '"p99 tool latency" leads with the P99 tool latency scorecard');
+ask('Show p99 time to first token by model');
+check(activeVisuals().some((v) => v.metric === 'p99_ttft' && v.dim === 'model'),
+    '"p99 time to first token" charts P99 time to first token by model');
+check(/\[OFFSET\(99\)\] AS p99_ttft/.test(showSql()), 'P99 time to first token SQL');
+ask('Show p95 LLM latency and time to first token by model');
+check(activeVisuals().some((v) => v.metric === 'p95_llm_latency' && v.dim === 'model'),
+    'the Latency starter still charts P95 LLM latency by model');
+
+// 4. The previous window counts as covered only when data reaches back
+// before its first day; SQL returns the same check.
+importRows(JSON.stringify(Array.from({length: 14}, (_, i) => ({
+  timestamp: `2026-07-${String(3 + i).padStart(2, '0')}T10:00:00Z`,
+  event_type: 'LLM_RESPONSE', agent: 'a', session_id: `s${i}`, span_id: `c${i}`}))));
+els.slicerDate.fire('change', {target: {value: '7'}});
+ask('Overview of sessions and users');
+check(!/[+-]\d+(\.\d+)?(%| pts)/.test(
+    els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
+    'data that starts on the previous window\'s first day shows no delta');
+check(/AS previous_window_covered;/.test(showSql()), 'SQL returns previous_window_covered');
+els.btnResetPage.fire('click');
+
+// 5. A missing span_id stays missing in the Trace Inspector and the export.
+importRows(JSON.stringify([{timestamp: '2026-07-16T10:00:00Z',
+  event_type: 'LLM_RESPONSE', agent: 'nospan'}]));
+ask('Open trace inspector for recent events');
+check(!/row-0/.test(bodyOf('Event-Level Trace Inspector')),
+    'the Trace Inspector shows no made-up span ID');
+els.btnExportCsv.fire('click');
+check(parseCsvRows(downloads[downloads.length - 1])[0].span_id === '',
+    'the export keeps a missing span_id empty');
+
+// 6/7. Keyboard: chart members and rows are focusable buttons that
+// cross-filter with Enter; dialogs take and return focus.
+els.btnResetSample.fire('click');
+ask('Token consumption and cache hit rate by agent');
+{
+  const body = cardFor('Token Usage by Agent').querySelector('.vis-body');
+  check(/class="chart-bar"[^>]*tabindex="0" role="button" aria-label="Filter by /
+      .test(body.innerHTML), 'bars are focusable buttons');
+  const bar = (body.matched || []).find((e) => e.dataset.idx !== undefined &&
+      (e.listeners.keydown || []).length);
+  check(bar !== undefined, 'bars handle keyboard activation');
+  if (bar) {
+    bar.fire('keydown', {key: 'Enter'});
+    check(/filter-pill/.test(els.filterPills.innerHTML), 'Enter on a bar cross-filters');
+  }
+  els.btnClearFilters.fire('click');
+  check(!/data-idx="\d+" tabindex/.test(bodyOf('Token Consumption Over Time')),
+      'per-day points are not focusable filter buttons');
+}
+els.btnImport.fire('click');
+check(focusedEl === els.importText, 'opening Import focuses the text box');
+els.btnCloseImport.fire('click');
+check(focusedEl === els.btnImport, 'closing Import returns focus to its button');
+els.btnShowSql.fire('click');
+check(focusedEl === els.tableIdInput, 'opening the SQL dialog focuses the table ID');
+els.btnCloseSql.fire('click');
+check(focusedEl === els.btnShowSql, 'closing the SQL dialog returns focus');
+check(/id="importFile"[^>]*class="visually-hidden"/.test(html),
+    'the file input stays reachable with the keyboard');
+
+// Smaller: per-day points sit at their dates; nanosecond epochs keep their
+// microseconds.
+importRows(JSON.stringify(['2026-07-10', '2026-07-11', '2026-07-16'].map((d, i) => ({
+  timestamp: `${d}T10:00:00Z`, event_type: 'LLM_RESPONSE', agent: 'a',
+  span_id: `d${i}`, attributes: {usage_metadata: {total_token_count: 10}}}))));
+ask('Token consumption and cache hit rate by agent');
+{
+  const xs = [...bodyOf('Token Consumption Over Time')
+      .matchAll(/<circle cx="([\d.]+)"[^>]*data-idx=/g)].map((m) => Number(m[1]));
+  const ratio = xs.length === 3 ? (xs[1] - xs[0]) / (xs[2] - xs[0]) : NaN;
+  check(Math.abs(ratio - 1 / 6) < 0.01,
+      `per-day points are placed by date (one day of six): ${ratio.toFixed(3)}`);
+}
+check(/Loaded 2 rows\./.test(importRows(JSON.stringify([
+  {timestamp: '1784196000123999700', event_type: 'LLM_RESPONSE', agent: 'later'},
+  {timestamp: '1784196000123900000', event_type: 'LLM_RESPONSE', agent: 'earlier'},
+]))), `nanosecond epochs import: ${els.importStatus.textContent}`);
+els.btnExportCsv.fire('click');
+{
+  const nsRows = parseCsvRows(downloads[downloads.length - 1]);
+  check(nsRows[0].agent === 'later' && nsRows[0].timestamp === '2026-07-16T10:00:00.123999Z' &&
+      nsRows[1].timestamp === '2026-07-16T10:00:00.123900Z',
+      `nanosecond epochs keep order and microseconds: ${nsRows.map((r) => r.timestamp)}`);
+}
 
 if (failures.length) {
   console.error(`FAILED:\n- ${failures.join('\n- ')}`);

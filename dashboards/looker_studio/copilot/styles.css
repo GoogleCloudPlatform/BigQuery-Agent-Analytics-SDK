@@ -101,6 +101,13 @@ body {
 }
 
 .hidden { display: none !important; }
+/* Hidden from view but still reachable with the keyboard (the file input). */
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+label.btn:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+[role="button"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .tabular { font-variant-numeric: tabular-nums; }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
