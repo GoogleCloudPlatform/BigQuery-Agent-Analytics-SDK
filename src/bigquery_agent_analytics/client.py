@@ -651,7 +651,7 @@ class Client:
       gcs_bucket_name: Optional GCS bucket name (reserved for future
           GCS-offloaded payload resolution; not yet implemented).
       verify_schema: Whether to verify the table schema on init.
-      endpoint: AI.GENERATE endpoint (default gemini-2.5-flash).
+      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash).
           Pass a fully-qualified BQ ML model reference
           (``project.dataset.model``) to use legacy
           ``ML.GENERATE_TEXT`` instead.

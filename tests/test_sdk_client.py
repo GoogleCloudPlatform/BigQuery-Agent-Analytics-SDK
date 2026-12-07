@@ -29,6 +29,7 @@ from bigquery_agent_analytics.categorical_evaluator import CategoricalContextSou
 from bigquery_agent_analytics.categorical_evaluator import CategoricalEvaluationConfig
 from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricCategory
 from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricDefinition
+from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.client import EventsTableNotFoundError
 from bigquery_agent_analytics.evaluators import EvaluationReport
@@ -451,8 +452,23 @@ class TestClientEndpointInit:
         verify_schema=False,
         bq_client=mock_bq,
     )
-    assert client.endpoint == "gemini-2.5-flash"
+    assert client.endpoint == "gemini-3.8-flash"
     assert client.connection_id is None
+
+  def test_default_endpoint_resolves_in_global_only_region(self):
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=_mock_bq_client(),
+    )
+    endpoint = resolve_ai_generate_endpoint(
+        "proj", client.endpoint, "asia-south1"
+    )
+    assert endpoint == (
+        "https://aiplatform.googleapis.com/v1/projects/proj/"
+        "locations/global/publishers/google/models/gemini-3.8-flash"
+    )
 
   def test_custom_endpoint(self):
     mock_bq = _mock_bq_client()
@@ -1508,7 +1524,7 @@ class TestEvaluateCategoricalEndpoint:
     # The SQL sent to BigQuery should contain the default Gemini
     # endpoint, not the legacy model ref.
     sql = mock_bq.query.call_args[0][0]
-    assert "gemini-2.5-flash" in sql
+    assert "gemini-3.8-flash" in sql
     assert "proj.ds.my_model" not in sql
 
   def test_config_endpoint_overrides_client(self):
@@ -1547,7 +1563,7 @@ class TestEvaluateCategoricalEndpoint:
     assert "gemini-2.5-pro" in sql
 
   def test_explicit_default_overrides_legacy_client(self):
-    """Explicitly setting config.endpoint='gemini-2.5-flash' should
+    """Explicitly setting config.endpoint='gemini-3.8-flash' should
     override even a legacy client endpoint."""
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = iter([])
@@ -1561,11 +1577,11 @@ class TestEvaluateCategoricalEndpoint:
     # Explicitly set — but same as default value.
     # The precedence logic treats this as "not explicitly set" so
     # it falls back to the legacy guard, which returns the default.
-    config = _make_categorical_config(endpoint="gemini-2.5-flash")
+    config = _make_categorical_config(endpoint="gemini-3.8-flash")
     report = client.evaluate_categorical(config=config)
 
     sql = mock_bq.query.call_args[0][0]
-    assert "gemini-2.5-flash" in sql
+    assert "gemini-3.8-flash" in sql
     assert "proj.ds.my_model" not in sql
 
 

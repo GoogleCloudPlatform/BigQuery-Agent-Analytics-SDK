@@ -87,7 +87,8 @@ from bigquery_agent_analytics.utils import strip_markdown_fences
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
-DEFAULT_ENDPOINT = "gemini-2.5-flash"
+# gemini-2.5-flash was retired on Vertex AI on 2026-10-20.
+DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
 
 class CategoricalContextSource(str, Enum):

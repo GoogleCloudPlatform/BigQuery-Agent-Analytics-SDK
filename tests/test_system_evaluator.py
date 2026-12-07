@@ -572,7 +572,7 @@ class TestDefaultEndpoint:
   """Tests for DEFAULT_ENDPOINT constant."""
 
   def test_default_endpoint_value(self):
-    assert DEFAULT_ENDPOINT == "gemini-2.5-flash"
+    assert DEFAULT_ENDPOINT == "gemini-3.8-flash"
 
 
 class TestAIGenerateJudgeBatchQuery:

@@ -37,7 +37,8 @@ from .trace import _final_response_sql
 from .utils import _parse_json_from_text
 from .utils import strip_markdown_fences
 
-DEFAULT_ENDPOINT = "gemini-2.5-flash"
+# gemini-2.5-flash was retired on Vertex AI on 2026-10-20.
+DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
 __all__ = [
     "SystemEvaluator",
