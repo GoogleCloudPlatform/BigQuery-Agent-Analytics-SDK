@@ -76,6 +76,9 @@ from .trace import UNSET
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
+# gemini-2.5-flash was retired on Vertex AI on 2026-10-20.
+_DEFAULT_JUDGE_MODEL = "gemini-3.8-flash"
+
 
 class MatchType(Enum):
   """The type of trajectory matching to use."""
@@ -571,7 +574,7 @@ Required JSON format:
     self._client = client
     self._trace_client = None
     self._warned_unlabeled_client = False
-    self.llm_judge_model = llm_judge_model or "gemini-2.5-flash"
+    self.llm_judge_model = llm_judge_model or _DEFAULT_JUDGE_MODEL
     self.include_event_types = include_event_types or self._DEFAULT_EVENT_TYPES
     self._custom_rubrics: list[dict[str, Any]] = []
 
@@ -1132,7 +1135,7 @@ Required JSON format:
             model=self.llm_judge_model,
             contents=prompt,
             config=types.GenerateContentConfig(
-                temperature=0.1, max_output_tokens=1024
+                temperature=0.1, max_output_tokens=2048
             ),
         )
         text = (response.text or "").strip()

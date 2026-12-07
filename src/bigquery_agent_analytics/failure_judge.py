@@ -931,7 +931,7 @@ class BigQueryJudgeBackend:
   than ``max_request_bytes`` is split over several queries; a single
   request larger than that is not sent and gets an error reply.
 
-  * A Gemini endpoint (the default, ``gemini-2.5-flash``; also a Vertex
+  * A Gemini endpoint (the default, ``gemini-3.8-flash``; also a Vertex
     AI ``https://`` URL or a ``projects/...`` resource name) runs
     through ``AI.GENERATE`` with ``output_schema``, like the categorical
     evaluator; ``connection_id`` is optional. The reply records the
