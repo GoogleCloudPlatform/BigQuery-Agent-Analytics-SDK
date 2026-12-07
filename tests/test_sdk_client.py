@@ -14,6 +14,7 @@
 
 """Tests for the SDK Client class."""
 
+import asyncio
 from datetime import datetime
 from datetime import timezone
 from unittest.mock import AsyncMock
@@ -29,10 +30,14 @@ from bigquery_agent_analytics.categorical_evaluator import CategoricalContextSou
 from bigquery_agent_analytics.categorical_evaluator import CategoricalEvaluationConfig
 from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricCategory
 from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricDefinition
+from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.client import EventsTableNotFoundError
 from bigquery_agent_analytics.evaluators import EvaluationReport
+from bigquery_agent_analytics.evaluators import LLMAsJudge
 from bigquery_agent_analytics.evaluators import SystemEvaluator
+from bigquery_agent_analytics.failure_judge import BigQueryJudgeBackend
+from bigquery_agent_analytics.feedback import AnalysisConfig
 from bigquery_agent_analytics.performance_evaluator import PerformanceEvaluator
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
@@ -451,8 +456,23 @@ class TestClientEndpointInit:
         verify_schema=False,
         bq_client=mock_bq,
     )
-    assert client.endpoint == "gemini-2.5-flash"
+    assert client.endpoint == "gemini-3.8-flash"
     assert client.connection_id is None
+
+  def test_default_endpoint_resolves_in_global_only_region(self):
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=_mock_bq_client(),
+    )
+    endpoint = resolve_ai_generate_endpoint(
+        "proj", client.endpoint, "asia-south1"
+    )
+    assert endpoint == (
+        "https://aiplatform.googleapis.com/v1/projects/proj/"
+        "locations/global/publishers/google/models/gemini-3.8-flash"
+    )
 
   def test_custom_endpoint(self):
     mock_bq = _mock_bq_client()
@@ -1508,7 +1528,7 @@ class TestEvaluateCategoricalEndpoint:
     # The SQL sent to BigQuery should contain the default Gemini
     # endpoint, not the legacy model ref.
     sql = mock_bq.query.call_args[0][0]
-    assert "gemini-2.5-flash" in sql
+    assert "gemini-3.8-flash" in sql
     assert "proj.ds.my_model" not in sql
 
   def test_config_endpoint_overrides_client(self):
@@ -1547,7 +1567,7 @@ class TestEvaluateCategoricalEndpoint:
     assert "gemini-2.5-pro" in sql
 
   def test_explicit_default_overrides_legacy_client(self):
-    """Explicitly setting config.endpoint='gemini-2.5-flash' should
+    """Explicitly setting config.endpoint='gemini-3.8-flash' should
     override even a legacy client endpoint."""
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = iter([])
@@ -1561,11 +1581,11 @@ class TestEvaluateCategoricalEndpoint:
     # Explicitly set — but same as default value.
     # The precedence logic treats this as "not explicitly set" so
     # it falls back to the legacy guard, which returns the default.
-    config = _make_categorical_config(endpoint="gemini-2.5-flash")
+    config = _make_categorical_config(endpoint="gemini-3.8-flash")
     report = client.evaluate_categorical(config=config)
 
     sql = mock_bq.query.call_args[0][0]
-    assert "gemini-2.5-flash" in sql
+    assert "gemini-3.8-flash" in sql
     assert "proj.ds.my_model" not in sql
 
 
@@ -3044,3 +3064,77 @@ class TestEventsTableNotFound:
     message = str(excinfo.value)
     assert "proj.ds.agent_events archive" in message
     assert "table_id=" in message
+
+
+_GLOBAL_URL = (
+    "https://aiplatform.googleapis.com/v1/projects/test-project/"
+    "locations/global/publishers/google/models/gemini-3.8-flash"
+)
+
+
+class TestDefaultEndpointInSql:
+  """The endpoint each AI.GENERATE caller puts in its SQL, by location."""
+
+  @staticmethod
+  def _client(location, dataset_location=None):
+    bq_client = MagicMock()
+    bq_client.query.return_value.result.return_value = []
+    bq_client.get_dataset.return_value.location = dataset_location
+    return Client(
+        project_id="test-project",
+        dataset_id="analytics",
+        verify_schema=False,
+        location=location,
+        bq_client=bq_client,
+    )
+
+  @staticmethod
+  def _judge(client):
+    judge = LLMAsJudge.correctness()
+    client._ai_generate_judge(
+        judge, judge._criteria[0], "agent_events", "TRUE", []
+    )
+    return client.bq_client.query.call_args.args[0]
+
+  @staticmethod
+  def _facets(client):
+    asyncio.run(
+        client._extract_facets_ai_generate(
+            "agent_events", ["s1"], client.endpoint
+        )
+    )
+    return client.bq_client.query.call_args.args[0]
+
+  @staticmethod
+  def _failure_judge(client):
+    return BigQueryJudgeBackend.from_client(client).query()
+
+  @staticmethod
+  def _question_distribution(client):
+    client.deep_analysis(
+        configuration=AnalysisConfig(mode="auto_group_using_semantics")
+    )
+    return client.bq_client.query.call_args_list[0].args[0]
+
+  @pytest.mark.parametrize(
+      "path",
+      ["_judge", "_facets", "_failure_judge", "_question_distribution"],
+  )
+  @pytest.mark.parametrize(
+      "location, dataset_location, expected",
+      [
+          ("asia-south1", None, _GLOBAL_URL),
+          ("us-central1", None, "gemini-3.8-flash"),
+          (None, "asia-south1", _GLOBAL_URL),
+          (None, "US", "gemini-3.8-flash"),
+      ],
+  )
+  def test_sql_endpoint(self, path, location, dataset_location, expected):
+    client = self._client(location, dataset_location)
+
+    sql = getattr(self, path)(client)
+
+    assert f"endpoint => '{expected}'" in sql
+
+  def test_judge_output_cap_leaves_room_for_thinking(self):
+    assert '"maxOutputTokens": 2048' in self._judge(self._client("US"))

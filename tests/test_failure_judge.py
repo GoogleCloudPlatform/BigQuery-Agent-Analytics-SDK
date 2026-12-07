@@ -639,10 +639,10 @@ class TestBigQueryBackend:
   def test_ai_generate_sql(self):
     backend = fj.BigQueryJudgeBackend(None, connection_id="us.conn")
     sql = backend.query()
-    assert backend.model_id == "gemini-2.5-flash"
+    assert backend.model_id == "gemini-3.8-flash"
     assert not backend.is_remote_model
     assert "AI.GENERATE(" in sql and "FROM UNNEST(@judge_inputs)" in sql
-    assert "endpoint => 'gemini-2.5-flash'" in sql
+    assert "endpoint => 'gemini-3.8-flash'" in sql
     assert "connection_id => 'us.conn'" in sql
     assert '"temperature": 0.0, "maxOutputTokens": 8192' in sql
     assert (
