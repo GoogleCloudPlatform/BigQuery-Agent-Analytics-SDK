@@ -21876,16 +21876,14 @@ def _is_pem_digit_tail_before_text(
 ) -> bool:
   """Returns True for a tiny digit status followed by real non-PEM text."""
   s = line.strip()
-  if not s.isdigit() or len(s) > 3 or next_non_empty_line is None:
+  if (
+      not s.isascii()
+      or not s.isdigit()
+      or len(s) > 3
+      or next_non_empty_line is None
+  ):
     return False
-  nxt = next(
-      (
-          part.strip()
-          for part in next_non_empty_line.splitlines()
-          if part.strip()
-      ),
-      "",
-  )
+  nxt = _first_non_empty_boundary_line(next_non_empty_line)
   if not nxt:
     return False
   return (
@@ -21898,11 +21896,40 @@ def _is_pem_digit_tail_before_text(
 
 def _ends_with_pem_digit_tail(elem: str) -> bool:
   """Returns True when an element's last non-empty line is 1-3 digits."""
-  for line in reversed(elem.splitlines()):
-    s = line.strip()
+  s = _last_non_empty_boundary_line(elem)
+  return s.isascii() and s.isdigit() and len(s) <= 3
+
+
+_BOUNDARY_LINE_BREAKS = frozenset("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _first_non_empty_boundary_line(text: str) -> str:
+  """Returns the first non-empty line without splitting the whole string."""
+  start = 0
+  n = len(text)
+  while start < n:
+    end = start
+    while end < n and text[end] not in _BOUNDARY_LINE_BREAKS:
+      end += 1
+    s = text[start:end].strip()
     if s:
-      return s.isdigit() and len(s) <= 3
-  return False
+      return s
+    start = end + 1
+  return ""
+
+
+def _last_non_empty_boundary_line(text: str) -> str:
+  """Returns the last non-empty line without splitting the whole string."""
+  end = len(text)
+  while end > 0:
+    start = end - 1
+    while start >= 0 and text[start] not in _BOUNDARY_LINE_BREAKS:
+      start -= 1
+    s = text[start + 1 : end].strip()
+    if s:
+      return s
+    end = start
+  return ""
 
 
 def _next_non_empty_string(items: Sequence[Any], idx: int) -> str | None:
@@ -21986,11 +22013,23 @@ def _iter_pem_line_spans(text: str, pos: int) -> tuple[int, int, str]:
     ch = text[i]
     if ch == "\r":
       nxt = i + 2 if (i + 1 < n and text[i + 1] == "\n") else i + 1
-      return i, nxt, "\n"
+      return i, nxt, text[i:nxt]
     if ch in ("\n", "\u2028", "\u2029"):
       return i, i + 1, ch
     i += 1
   return n, n, "\n"
+
+
+def _first_non_empty_pem_line(text: str) -> str:
+  """Returns the first non-empty line using only PEM line separators."""
+  pos = 0
+  while pos < len(text):
+    line_end, next_pos, _ = _iter_pem_line_spans(text, pos)
+    line = text[pos:line_end].strip()
+    if line:
+      return line
+    pos = next_pos
+  return ""
 
 
 def _has_non_ws(text: str, start: int) -> bool:
@@ -22097,7 +22136,12 @@ def _classify_pem_array_cont_elem(
   Returns ``(kind, tail_suffix, element_adds_body)``.
   """
   if any(c in elem for c in _PEM_LINE_END_CHARS):
-    sub_lines = elem.splitlines(keepends=True)
+    sub_lines: list[str] = []
+    pos = 0
+    while pos < len(elem):
+      _, next_pos, _ = _iter_pem_line_spans(elem, pos)
+      sub_lines.append(elem[pos:next_pos])
+      pos = next_pos
     sub_last, saw_footer, has_trailing, sub_saw_body = (
         _scan_pem_truncated_lines(
             sub_lines,
@@ -22110,12 +22154,9 @@ def _classify_pem_array_cont_elem(
       if has_trailing:
         rem = "".join(sub_lines[sub_last + 1 :])
         last_sub = sub_lines[sub_last]
-        sep = (
-            last_sub[-1]
-            if last_sub and last_sub[-1] in _PEM_LINE_END_CHARS
-            else "\n"
-        )
-        suffix = rem if rem.startswith(_PEM_LINE_END_CHARS) else sep + rem
+        line_end, next_pos, _ = _iter_pem_line_spans(last_sub, 0)
+        sep = last_sub[line_end:next_pos] or "\n"
+        suffix = sep + rem
         return "TAIL", suffix, sub_saw_body
       return ("END" if saw_footer else "CONT"), "", sub_saw_body
     return ("STOP" if has_trailing else "BLANK"), "", False
@@ -22228,7 +22269,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
       if matched_end:
         continue
 
-      if following_idx != next_idx:
+      if m_begin.end() <= chunk_last_eol and following_idx != next_idx:
         following_line = _next_non_empty_string(items, next_idx)
         following_idx = next_idx
       tail_start, saw_footer, has_trailing, sep, tail_saw_body = (
@@ -22288,12 +22329,16 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
           while p2 < n and isinstance(items[p2], str) and not items[p2].strip():
             p2 += 1
           if p2 < n and isinstance(items[p2], str):
-            next_kind, next_extra, _ = _classify_pem_array_cont_elem(
-                items[p2], saw_body=True
-            )
-            if next_kind in ("END", "TAIL"):
-              last_consumed = p2
-              tail_suffix = next_extra
+            first_non_empty = _first_non_empty_pem_line(items[p2])
+            if _PEM_END_RE.search(
+                first_non_empty
+            ) is not None or _is_pem_truncated_end_line(first_non_empty):
+              next_kind, next_extra, _ = _classify_pem_array_cont_elem(
+                  items[p2], saw_body=True
+              )
+              if next_kind in ("END", "TAIL"):
+                last_consumed = p2
+                tail_suffix = next_extra
           break
         if kind == "CONT":
           last_consumed = k
@@ -22592,7 +22637,7 @@ def _scrub_json_array_pem_spans(text: str) -> str:
       if matched_end:
         continue
 
-      if following_end != cur_end:
+      if m_begin.end() <= chunk_last_eol and following_end != cur_end:
         next_elem = _next_non_empty_json_array_str_elem(
             text, cur_end, quote_bs=quote_bs
         )
@@ -22670,12 +22715,16 @@ def _scrub_json_array_pem_spans(text: str) -> str:
             if nxt2 is None:
               break
             if nxt2[2].strip():
-              next_kind, next_extra, _ = _classify_pem_array_cont_elem(
-                  nxt2[2], saw_body=True
-              )
-              if next_kind in ("END", "TAIL"):
-                last_consumed_end = nxt2[1]
-                tail_suffix = next_extra
+              first_non_empty = _first_non_empty_pem_line(nxt2[2])
+              if _PEM_END_RE.search(
+                  first_non_empty
+              ) is not None or _is_pem_truncated_end_line(first_non_empty):
+                next_kind, next_extra, _ = _classify_pem_array_cont_elem(
+                    nxt2[2], saw_body=True
+                )
+                if next_kind in ("END", "TAIL"):
+                  last_consumed_end = nxt2[1]
+                  tail_suffix = next_extra
               break
             probe_pos = nxt2[1]
           break

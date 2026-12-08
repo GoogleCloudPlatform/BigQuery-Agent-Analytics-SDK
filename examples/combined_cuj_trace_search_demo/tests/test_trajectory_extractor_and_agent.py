@@ -25211,6 +25211,115 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         5,
     )
 
+  def test_pem_tiny_tail_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+
+    def assert_all_paths(elems: list[str], expected: list[str]) -> None:
+      self.assertEqual(scrub_data(elems), expected)
+      self.assertEqual(
+          json.loads(scrub_text(json.dumps(elems))),
+          expected,
+      )
+      self.assertEqual(scrub_text("\n".join(elems)), "\n".join(expected))
+      large = json.loads(scrub_text(json.dumps(padding + elems)))
+      self.assertEqual(large[len(padding) :], expected)
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    for tiny_tail, following in (
+        ("ABC", "NotFound\nmake: Error 1"),
+        ("404", "NotFound\nmake: *** [deploy] Error 1"),
+        ("123", "NotFound\n-----END PRIV"),
+    ):
+      with self.subTest(tiny_tail=tiny_tail, following=following):
+        assert_all_paths(
+            [begin, body, tiny_tail, following],
+            ["[REDACTED]", following],
+        )
+
+    for label, elems, expected in (
+        (
+            "blank_lines_before_digit",
+            [begin, f"{body}\n\n\n404\nmake: *** Error 1"],
+            ["[REDACTED]\n\n\n404\nmake: *** Error 1"],
+        ),
+        (
+            "blank_lines_after_footer",
+            [begin, body, "123", "-----END PRIV\n\nmake: Error 1"],
+            ["[REDACTED]\n\nmake: Error 1"],
+        ),
+    ):
+      with self.subTest(blank_line_case=label):
+        assert_all_paths(elems, expected)
+
+    for label, elem in (
+        ("tab_before_newline", f"{body}\t\nmake: x"),
+        ("form_feed_before_newline", f"{body}\x0c\nmake: x"),
+    ):
+      with self.subTest(tail_separator=label):
+        assert_all_paths(
+            [begin, elem],
+            ["[REDACTED]\nmake: x"],
+        )
+
+    unicode_digits = "٤٠٤"
+    unicode_elems = [begin, body, unicode_digits, "-----END PRIV"]
+    self.assertFalse(te_mod._ends_with_pem_digit_tail(unicode_digits))
+    self.assertFalse(
+        te_mod._is_pem_digit_tail_before_text(unicode_digits, "NotFound")
+    )
+    assert_all_paths(
+        unicode_elems,
+        ["[REDACTED]", unicode_digits, "-----END PRIV"],
+    )
+
+  def test_pem_round_two_review_regressions(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    footer_like = "-----END PRIV\x85make: Error 1 details"
+    elems = [begin, body, "123", footer_like]
+    expected_elems = ["[REDACTED]", footer_like]
+    self.assertEqual(scrub_data(elems), expected_elems)
+    self.assertEqual(
+        json.loads(scrub_text(json.dumps(elems))),
+        expected_elems,
+    )
+    self.assertEqual(
+        scrub_text("\n".join(elems)),
+        "\n".join(expected_elems),
+    )
+
+    for sep in ("\r\n", "\r"):
+      with self.subTest(separator=repr(sep), layout="single"):
+        value = begin + sep + body + sep + sep + "make: *** Error 1"
+        expected = "[REDACTED]" + sep + sep + "make: *** Error 1"
+        self.assertEqual(scrub_data([value]), [expected])
+        self.assertEqual(
+            json.loads(scrub_text(json.dumps([value]))),
+            [expected],
+        )
+        self.assertEqual(scrub_text(value), expected)
+      with self.subTest(separator=repr(sep), layout="split"):
+        elems = [begin, body + sep + sep + "make: *** Error 1"]
+        expected_elems = ["[REDACTED]" + sep + sep + "make: *** Error 1"]
+        self.assertEqual(scrub_data(elems), expected_elems)
+        self.assertEqual(
+            json.loads(scrub_text(json.dumps(elems))),
+            expected_elems,
+        )
+        self.assertEqual(
+            scrub_text("\n".join(elems)),
+            expected_elems[0],
+        )
+
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
   ) -> None:
