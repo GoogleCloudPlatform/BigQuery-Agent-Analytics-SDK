@@ -17,8 +17,9 @@
 dashboards/grafana/gallery/GALLERY_README.md is the text pasted into the
 listing's README on grafana.com. grafana.com stores &, < and > as HTML escapes
 and then shows those escapes literally inside code spans, so the file avoids
-the three characters. These tests also pin the standard disclaimer and keep
-the constants, tested versions and query counts in step with the export.
+the three characters. These tests also check how the intro presents the
+dashboard and keep the constants, tested versions and query counts in step
+with the export.
 """
 
 import json
@@ -37,7 +38,6 @@ GALLERY = json.loads(
         GALLERY_DIRECTORY / "bqaa-dashboard-efficiency-trial.gallery.json"
     ).read_text(encoding="utf-8")
 )
-DISCLAIMER = "not an officially supported Google product"
 
 
 def _walk(panels):
@@ -50,10 +50,13 @@ def test_readme_avoids_characters_grafana_com_escapes():
   assert re.findall(r"[&<>]", README_TEXT) == []
 
 
-def test_readme_carries_the_standard_disclaimer():
-  assert DISCLAIMER in README_WORDS
-  # The first listing paired "Published by Google." with a disclaimer that
-  # Google endorses it; the experiment name stays out of public copy too.
+def test_readme_introduces_a_community_dashboard():
+  intro = README_WORDS.split(" It shows:")[0]
+  # Calling it a community dashboard up front is how the listing says it is
+  # not an official Google product, so it needs no separate disclaimer.
+  assert "A community dashboard for the agent events" in intro
+  # The first listing paired "Published by Google." with "Google does not
+  # endorse it"; the experiment name stays out of public copy too.
   for phrase in ("published by", "endorse", "efficiency trial"):
     assert phrase not in README_WORDS.lower()
 
