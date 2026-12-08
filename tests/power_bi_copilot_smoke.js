@@ -1095,6 +1095,18 @@ const splitStatements = (sqlText) => {
 };
 const statementWords = (sqlText) =>
   splitStatements(sqlText).map((st) => st.split(/\s+/)[0].toUpperCase());
+// The variable names a DECLARE statement declares. DECLARE can name several
+// variables (`DECLARE a, b DATE`), and a backticked name can hold a comma.
+const declaredNames = (st) => {
+  const m = st.match(/^DECLARE\s+((?:`[^`]+`|\w+)(?:\s*,\s*(?:`[^`]+`|\w+))*)/i);
+  return m ? (m[1].match(/`[^`]+`|\w+/g) || [])
+      .map((n) => n.replace(/^`|`$/g, '').toLowerCase()) : [];
+};
+check(JSON.stringify(declaredNames('DECLARE `a,b`, window_end DATE')) ===
+    JSON.stringify(['a,b', 'window_end']),
+    `a backticked DECLARE name keeps its comma: ${
+        JSON.stringify(declaredNames('DECLARE `a,b`, window_end DATE'))}`);
+
 // Every DECLARE comes before the first other statement, and the script
 // declares the two variables it uses.
 const declaresFirst = (sqlText) => {
@@ -1102,13 +1114,7 @@ const declaresFirst = (sqlText) => {
   const words = statements.map((st) => st.split(/\s+/)[0].toUpperCase());
   const firstOther = words.findIndex((w) => w !== 'DECLARE');
   const lastDeclare = words.lastIndexOf('DECLARE');
-  // DECLARE can name several variables (`DECLARE a, b DATE`), and a name can
-  // be backticked.
-  const declared = statements.flatMap((st) => {
-    const m = st.match(/^DECLARE\s+((?:`[^`]+`|\w+)(?:\s*,\s*(?:`[^`]+`|\w+))*)/i);
-    return m ? (m[1].match(/`[^`]+`|\w+/g) || [])
-        .map((n) => n.replace(/^`|`$/g, '').toLowerCase()) : [];
-  });
+  const declared = statements.flatMap(declaredNames);
   return lastDeclare >= 0 && (firstOther < 0 || lastDeclare < firstOther) &&
       declared.includes('window_end') && declared.includes('present');
 };
@@ -1290,9 +1296,16 @@ check(declaresFirst(els.sqlModalCode.textContent),
         `after a failed read the previously loaded text is imported: ${
             JSON.stringify(afterError && afterError.agent)}`);
 
+    // #781: a later read that works clears the earlier "Couldn't read" notice.
+    els.importFile.fire('change', {target: {files: [{text: otherFile}], value: 'b2.csv'}});
+    pending[3].onload();
+    check(!/Couldn't read that file/.test(els.importStatus.textContent) &&
+        /Loaded the chosen file/.test(els.importStatus.textContent),
+        `a successful retry clears the read-error notice: ${els.importStatus.textContent}`);
+
     // A read that ends without load or error (an abort) stops the wait.
     els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'd.csv'}});
-    pending[3].onloadend();
+    pending[4].onloadend();
     els.btnApplyImport.fire('click');
     check(!/Still reading/.test(els.importStatus.textContent),
         'a read that ends without load or error does not leave Apply waiting');

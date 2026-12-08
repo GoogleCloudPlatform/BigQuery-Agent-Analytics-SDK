@@ -2491,6 +2491,9 @@
       reading = false;
       importedFileText = String(reader.result);
       $('importText').value = importedFileText;
+      // A retry that worked replaces any earlier "Couldn't read that file".
+      status.style.color = 'var(--muted-foreground)';
+      status.textContent = 'Loaded the chosen file; Apply imports it.';
     };
     reader.onerror = () => failed(reader.error && reader.error.message);
     // Any end of the read (load, error, or abort) stops the waiting state, so
