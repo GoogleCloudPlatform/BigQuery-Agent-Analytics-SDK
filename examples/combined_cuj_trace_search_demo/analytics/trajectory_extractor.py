@@ -21886,6 +21886,11 @@ def _is_pem_digit_tail_before_text(
   nxt = _first_non_empty_boundary_line(next_non_empty_line)
   if not nxt:
     return False
+  if not any(ch.isalpha() or ch.isdigit() for ch in nxt):
+    return False
+  if nxt == "[REDACTED]":
+    # Matches the secret/PEM substitution placeholder.
+    return False
   return (
       _PEM_BEGIN_RE.search(nxt) is None
       and _PEM_END_RE.search(nxt) is None
@@ -22757,7 +22762,13 @@ def _scrub_json_array_pem_spans(text: str) -> str:
   return "".join(out)
 
 
-def _scan_pem_fallback_line(text: str, pos: int) -> tuple[int, int, bool]:
+def _scan_pem_fallback_line(
+    text: str,
+    pos: int,
+    *,
+    allow_embedded_quotes: bool = False,
+    allow_escaped_quotes: bool = False,
+) -> tuple[int, int, bool]:
   """Scans one logical line in plaintext or JSON-escaped text."""
   n = len(text)
   i = pos
@@ -22769,6 +22780,9 @@ def _scan_pem_fallback_line(text: str, pos: int) -> tuple[int, int, bool]:
     if ch in ("\n", "\u2028", "\u2029"):
       return i, i + 1, False
     if ch == '"':
+      if allow_embedded_quotes:
+        i += 1
+        continue
       return i, i, True
     if ch == "\\":
       bs = 0
@@ -22776,6 +22790,9 @@ def _scan_pem_fallback_line(text: str, pos: int) -> tuple[int, int, bool]:
         bs += 1
       j = i + bs
       if j < n and text[j] == '"':
+        if allow_embedded_quotes or (allow_escaped_quotes and bs % 2 == 1):
+          i = j + 1
+          continue
         if bs % 2 == 0:
           return j, j, True
         return j - 1, j - 1, True
@@ -22793,6 +22810,17 @@ def _scan_pem_fallback_line(text: str, pos: int) -> tuple[int, int, bool]:
       continue
     i += 1
   return n, n, True
+
+
+def _follows_escaped_pem_line_break(text: str, pos: int) -> bool:
+  """Returns True when ``pos`` follows a JSON-escaped line break."""
+  if pos < 2 or text[pos - 1] not in ("r", "n"):
+    return False
+  i = pos - 2
+  while i >= 0 and text[i] == "\\":
+    i -= 1
+  backslashes = pos - 2 - i
+  return backslashes % 2 == 1 or backslashes == 2
 
 
 def _scrub_truncated_pem_lines_fallback(text: str) -> str:
@@ -22854,9 +22882,15 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
           is_tiny_tail = _is_pem_unpadded_short_token(s)
           p2 = nxt_pos
           nxt_line: str | None = None
-          if is_tiny_tail:
+          if is_tiny_tail and not l_hit_quote:
+            stop_at_quote = _follows_escaped_pem_line_break(text, p2)
             while p2 < n:
-              l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(text, p2)
+              l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(
+                  text,
+                  p2,
+                  allow_embedded_quotes=not stop_at_quote,
+                  allow_escaped_quotes=True,
+              )
               cand = text[p2:l2_end]
               if cand.strip():
                 nxt_line = cand

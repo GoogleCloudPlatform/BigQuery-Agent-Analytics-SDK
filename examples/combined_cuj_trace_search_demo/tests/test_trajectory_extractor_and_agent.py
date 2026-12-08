@@ -25284,6 +25284,68 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     scrub_text = te_mod.scrub_sensitive_text
     begin = "-----BEGIN PRIVATE KEY-----"
     body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+
+    def assert_all_paths(
+        elems: list[str],
+        expected: list[str],
+        *,
+        text_expected: str | None = None,
+    ) -> None:
+      self.assertEqual(scrub_data(elems), expected)
+      self.assertEqual(
+          json.loads(scrub_text(json.dumps(elems))),
+          expected,
+      )
+      large = json.loads(scrub_text(json.dumps(padding + elems)))
+      self.assertEqual(large[len(padding) :], expected)
+      self.assertEqual(
+          scrub_text("\n".join(elems)),
+          "\n".join(expected) if text_expected is None else text_expected,
+      )
+
+    for following in (
+        '"Not Found"',
+        'File "app.py", line 42',
+        'POST "/api/auth" failed',
+    ):
+      with self.subTest(quoted_following_line=following):
+        assert_all_paths(
+            [begin, body, "404", following],
+            ["[REDACTED]", "404", following],
+        )
+
+    closing_quotes = '"""'
+    assert_all_paths(
+        [begin, body, "123", closing_quotes],
+        ["[REDACTED]", closing_quotes],
+    )
+    for plaintext, expected in (
+        (
+            f'key = """{begin}\n{body}\n123\n"""\nprint(key)\n',
+            'key = """[REDACTED]\n"""\nprint(key)\n',
+        ),
+        (
+            f'KEY="{begin}\n{body}\n123\n";\n',
+            'KEY="[REDACTED]\n";\n',
+        ),
+    ):
+      with self.subTest(punctuation_only_closer=plaintext[:4]):
+        self.assertEqual(scrub_text(plaintext), expected)
+
+    api_key = "AIzaSyDaGmWKa4JsXZ321098765432109876543"
+    complete_pem = f"{begin}\n{body}\n-----END PRIVATE KEY-----"
+    for tail, following, text_expected in (
+        ("404", api_key, None),
+        ("123", complete_pem, "[REDACTED]"),
+    ):
+      with self.subTest(secret_after_digit_tail=following[:10]):
+        assert_all_paths(
+            [begin, body, tail, following],
+            ["[REDACTED]", "[REDACTED]"],
+            text_expected=text_expected,
+        )
+
     footer_like = "-----END PRIV\x85make: Error 1 details"
     elems = [begin, body, "123", footer_like]
     expected_elems = ["[REDACTED]", footer_like]
