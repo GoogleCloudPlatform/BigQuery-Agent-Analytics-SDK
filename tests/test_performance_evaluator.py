@@ -1477,3 +1477,33 @@ class TestPerformanceEvaluatorAdditions:
       assert scores["llm_judge_sentiment"] == 0.8
       assert scores["llm_judge_hallucination"] == 1.0
       assert "Sunny tone" in feedback
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("golden_response", [None, "Hello Seattle!"])
+  async def test_llm_judge_default_model_request(self, golden_response):
+    evaluator = PerformanceEvaluator(project_id="proj", dataset_id="ds")
+    trace = SessionTrace(
+        session_id="sess-123",
+        user_id=None,
+        events=[],
+        tool_calls=[],
+        final_response="Hello Seattle!",
+    )
+    mock_client_instance = MagicMock()
+    mock_client_instance.aio.models.generate_content = AsyncMock(
+        return_value=MagicMock(text="{}")
+    )
+
+    with patch("google.genai.Client", return_value=mock_client_instance):
+      await evaluator.llm_judge_evaluate(
+          trace=trace,
+          task_description="Support weather greeting.",
+          expected_trajectory=None,
+          golden_response=golden_response,
+      )
+
+    calls = mock_client_instance.aio.models.generate_content.await_args_list
+    assert calls
+    for request in calls:
+      assert request.kwargs["model"] == "gemini-3.8-flash"
+      assert request.kwargs["config"].max_output_tokens == 2048

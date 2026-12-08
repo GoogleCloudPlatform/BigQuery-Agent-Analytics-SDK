@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `PerformanceEvaluator` now defaults its LLM judge to `gemini-3.8-flash`
+  instead of `gemini-2.5-flash`, which was retired on Vertex AI on 2026-10-20,
+  and gives the built-in judge prompts the same 2048 output tokens as custom
+  rubrics. An explicitly passed `llm_judge_model` is still used as given. (#769)
 - `Span.from_bigquery_row()` now reads `content_parts` in order from any
   iterable, including lists, tuples, one-dimensional NumPy arrays, pandas
   Series, generators and objects iterable through `__getitem__`. A
