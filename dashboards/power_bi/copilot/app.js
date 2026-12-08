@@ -2464,26 +2464,34 @@
     return importedFileText !== null && shown === asTextarea(importedFileText) ?
         importedFileText : shown;
   }
+  // The status line under the box describes the current state only: a new
+  // read, a finished read, or an edit replaces whatever it said before.
+  function setImportStatus(text, color) {
+    const status = $('importStatus');
+    status.style.color = color || 'var(--muted-foreground)';
+    status.textContent = text;
+  }
   $('importText').addEventListener('input', () => {
     importedFileText = null;
     // A read still in flight would overwrite what the user typed.
     readSeq += 1;
     reading = false;
+    // An earlier read error or "Still reading" no longer describes the box.
+    setImportStatus('');
   });
   $('importFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     const seq = ++readSeq;
     reading = true;
-    const status = $('importStatus');
+    setImportStatus('Reading the chosen file...');
     const failed = (why) => {
       if (seq !== readSeq) return;  // Only the latest read reports.
       reading = false;
-      status.style.color = 'var(--error)';
-      status.textContent = `Couldn't read that file${why ? ` (${why})` : ''}; ` +
+      setImportStatus(`Couldn't read that file${why ? ` (${why})` : ''}; ` +
           (importedFileText !== null ?
               'the previously loaded text is still in the box.' :
-              'the box is unchanged.');
+              'the box is unchanged.'), 'var(--error)');
     };
     const reader = new FileReader();
     reader.onload = () => {
@@ -2491,11 +2499,11 @@
       reading = false;
       importedFileText = String(reader.result);
       $('importText').value = importedFileText;
-      // A retry that worked replaces any earlier "Couldn't read that file".
-      status.style.color = 'var(--muted-foreground)';
-      status.textContent = 'Loaded the chosen file; Apply imports it.';
+      // Replaces an earlier "Couldn't read that file" or "Still reading".
+      setImportStatus('Loaded the chosen file; Load and refresh imports it.');
     };
     reader.onerror = () => failed(reader.error && reader.error.message);
+    reader.onabort = () => failed('read aborted');
     // Any end of the read (load, error, or abort) stops the waiting state, so
     // Apply never stays on "Still reading" for a read that has finished.
     reader.onloadend = () => {

@@ -87,7 +87,8 @@ Load an exported CSV back with **Choose a .json, .jsonl, or .csv file** rather
 than pasting it. The text box, like any browser text box, turns a CR inside a
 cell into a line feed, while a chosen file is read as written (unless you edit
 it in the box first). If a chosen file can't be read, the import dialog says
-so and keeps the previously loaded text, which **Apply** then imports.
+so and keeps the previously loaded text, which **Load and refresh** then
+imports. Choosing a file that reads, or editing the box, clears that notice.
 
 ## Metrics
 

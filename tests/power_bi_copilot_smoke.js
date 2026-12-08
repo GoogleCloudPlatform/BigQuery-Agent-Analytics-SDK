@@ -1106,6 +1106,8 @@ check(JSON.stringify(declaredNames('DECLARE `a,b`, window_end DATE')) ===
     JSON.stringify(['a,b', 'window_end']),
     `a backticked DECLARE name keeps its comma: ${
         JSON.stringify(declaredNames('DECLARE `a,b`, window_end DATE'))}`);
+check(!declaredNames('DECLARE `a,window_end` DATE').includes('window_end'),
+    'a comma inside a backticked DECLARE name does not declare window_end');
 
 // Every DECLARE comes before the first other statement, and the script
 // declares the two variables it uses.
@@ -1254,17 +1256,22 @@ check(declaresFirst(els.sqlModalCode.textContent),
   check(latest && latest.agent === 'second' && latest.error_message === 'a;\rb',
       `only the latest file read counts: ${JSON.stringify(latest && latest.agent)}`);
 
-  // #768: an edit made while a read is pending wins over the stale read.
-  {
-    const pending = [];
+  // #768/#779/#781/#784: the import status always describes the current read.
+  const pending = [];
+  const statusText = () => els.importStatus.textContent;
+  try {
     global.FileReader = class {
       readAsText(file) {
         this.result = file.text;
         pending.push(this);
       }
     };
+    const choose = (text, name) =>
+      els.importFile.fire('change', {target: {files: [{text}], value: name}});
     const typed = crFile.replace('file,', 'typed,');
-    els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'a.csv'}});
+
+    // An edit made while a read is pending wins over the stale read.
+    choose(crFile, 'a.csv');
     els.importText.value = typed;
     els.importText.fire('input');
     pending[0].onload();  // Finishes after the edit and must be ignored.
@@ -1277,38 +1284,74 @@ check(declaresFirst(els.sqlModalCode.textContent),
     check(row && row.agent === 'typed',
         `the edit is imported, not the stale file: ${JSON.stringify(row && row.agent)}`);
 
-    // A failed latest read says so, and Apply then imports what the box shows
-    // (the previously loaded file).
-    els.importFile.fire('change', {target: {files: [{text: otherFile}], value: 'b.csv'}});
+    // A failed latest read says so, and Load and refresh then imports the
+    // previously loaded file.
+    choose(otherFile, 'b.csv');
     pending[1].onload();
-    els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'c.csv'}});
+    choose(crFile, 'c.csv');
     pending[2].error = {message: 'permission denied'};
     pending[2].onerror();
     check(/Couldn't read that file \(permission denied\); the previously loaded text is still in the box/
-        .test(els.importStatus.textContent),
-        `a failed read reports it: ${els.importStatus.textContent}`);
+        .test(statusText()), `a failed read reports it: ${statusText()}`);
     els.btnApplyImport.fire('click');
-    check(!/Still reading/.test(els.importStatus.textContent),
-        'Apply does not wait after a failed read');
+    check(!/Still reading/.test(statusText()), 'Apply does not wait after a failed read');
     els.btnExportCsv.fire('click');
     const afterError = parseCsvRows(downloads[downloads.length - 1])[0];
     check(afterError && afterError.agent === 'second',
         `after a failed read the previously loaded text is imported: ${
             JSON.stringify(afterError && afterError.agent)}`);
 
-    // #781: a later read that works clears the earlier "Couldn't read" notice.
-    els.importFile.fire('change', {target: {files: [{text: otherFile}], value: 'b2.csv'}});
-    pending[3].onload();
-    check(!/Couldn't read that file/.test(els.importStatus.textContent) &&
-        /Loaded the chosen file/.test(els.importStatus.textContent),
-        `a successful retry clears the read-error notice: ${els.importStatus.textContent}`);
+    // #784: with no Apply in between, a later read that works clears the
+    // error that is showing.
+    choose(crFile, 'c2.csv');
+    pending[3].onerror();
+    check(/Couldn't read that file/.test(statusText()), 'the read error is showing before the retry');
+    choose(otherFile, 'b2.csv');
+    pending[4].onload();
+    check(!/Couldn't read that file/.test(statusText()) &&
+        /Loaded the chosen file; Load and refresh imports it\./.test(statusText()),
+        `a successful retry clears the read-error notice: ${statusText()}`);
 
-    // A read that ends without load or error (an abort) stops the wait.
-    els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'd.csv'}});
-    pending[4].onloadend();
+    // Editing the box clears a read error too; with nothing loaded, a failed
+    // read says the box is unchanged.
+    els.importText.value = typed;
+    els.importText.fire('input');
+    choose(crFile, 'c3.csv');
+    pending[5].onerror();
+    check(/the box is unchanged\./.test(statusText()),
+        `a failed read with nothing loaded says the box is unchanged: ${statusText()}`);
+    els.importText.value = typed + ' ';
+    els.importText.fire('input');
+    check(statusText() === '', `editing the box clears the read error: ${statusText()}`);
+
+    // "Still reading" from Load and refresh clears when the read finishes.
+    choose(otherFile, 'b3.csv');
     els.btnApplyImport.fire('click');
-    check(!/Still reading/.test(els.importStatus.textContent),
+    check(/Still reading/.test(statusText()), 'Apply waits while a file is loading');
+    pending[6].onload();
+    check(!/Still reading/.test(statusText()) && /Loaded the chosen file/.test(statusText()),
+        `"Still reading" clears when the read finishes: ${statusText()}`);
+
+    // An aborted read reports it; a read that only ends (onloadend) stops the wait.
+    choose(crFile, 'd.csv');
+    pending[7].onabort();
+    check(/Couldn't read that file \(read aborted\)/.test(statusText()),
+        `an aborted read reports it: ${statusText()}`);
+    choose(crFile, 'd2.csv');
+    pending[8].onloadend();
+    els.btnApplyImport.fire('click');
+    check(!/Still reading/.test(statusText()),
         'a read that ends without load or error does not leave Apply waiting');
+
+    // Error and end events from an older read are ignored.
+    choose(crFile, 'old.csv');
+    choose(otherFile, 'new.csv');
+    pending[9].onerror();
+    pending[9].onloadend();
+    check(!/Couldn't read that file/.test(statusText()), 'a stale read error is not reported');
+    els.btnApplyImport.fire('click');
+    check(/Still reading/.test(statusText()), 'a stale read end does not stop the wait');
+    pending[10].onload();
 
     // readAsText throwing reports the failure and still clears the control.
     global.FileReader = class {
@@ -1318,11 +1361,11 @@ check(declaresFirst(els.sqlModalCode.textContent),
     };
     const thrown = {files: [{text: crFile}], value: 'e.csv'};
     els.importFile.fire('change', {target: thrown});
-    check(/Couldn't read that file \(not readable\)/.test(els.importStatus.textContent) &&
+    check(/Couldn't read that file \(not readable\)/.test(statusText()) &&
         thrown.value === '', 'a throwing read reports it and clears the control');
     els.btnApplyImport.fire('click');
-    check(!/Still reading/.test(els.importStatus.textContent),
-        'Apply does not wait after a throwing read');
+    check(!/Still reading/.test(statusText()), 'Apply does not wait after a throwing read');
+  } finally {
     global.FileReader = RealReader;
   }
 }
