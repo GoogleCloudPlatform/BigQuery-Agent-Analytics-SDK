@@ -1947,10 +1947,66 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
     )
 
     def _find_local_bq_validator_defs(
-        source: str, *, ban_unicodedata: bool = True
+        source: str, *, allow_control_unicodedata: bool = False
     ) -> list[str]:
       hits: list[str] = []
       tree = ast.parse(source)
+      unicodedata_names = {"unicodedata"}
+      for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+          for alias in node.names:
+            if alias.name == "unicodedata":
+              unicodedata_names.add(alias.asname or alias.name)
+
+      def _target_names(target: ast.expr) -> list[str]:
+        if isinstance(target, ast.Name):
+          return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+          return [
+              name for element in target.elts for name in _target_names(element)
+          ]
+        if isinstance(target, ast.Starred):
+          return _target_names(target.value)
+        return []
+
+      control_categories = {"Zs", "Zl", "Zp", "Cc", "Cf"}
+
+      def _literal_categories(node: ast.expr) -> set[str] | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+          return {node.value}
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+          categories: set[str] = set()
+          for element in node.elts:
+            values = _literal_categories(element)
+            if values is None:
+              return None
+            categories.update(values)
+          return categories
+        return None
+
+      parents = {
+          child: parent
+          for parent in ast.walk(tree)
+          for child in ast.iter_child_nodes(parent)
+      }
+
+      def _is_allowed_control_category_call(node: ast.Attribute) -> bool:
+        call = parents.get(node)
+        if not (
+            isinstance(call, ast.Call)
+            and call.func is node
+            and isinstance(parents.get(call), ast.Compare)
+        ):
+          return False
+        comparison = parents[call]
+        if comparison.left is not call or len(comparison.ops) != 1:
+          return False
+        operator = comparison.ops[0]
+        if not isinstance(operator, (ast.Eq, ast.In)):
+          return False
+        categories = _literal_categories(comparison.comparators[0])
+        return bool(categories) and categories <= control_categories
+
       for node in ast.walk(tree):
         if isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -1959,10 +2015,13 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
             hits.append(f"{type(node).__name__}:{node.name}")
         elif isinstance(node, ast.Assign):
           for tgt in node.targets:
-            if isinstance(tgt, ast.Name) and tgt.id in _banned_defs:
+            for target_name in _target_names(tgt):
+              if target_name not in _banned_defs:
+                continue
               if (
-                  tgt.id
+                  target_name
                   in ("validate_bq_identifiers", "_validate_bq_identifiers")
+                  and isinstance(tgt, ast.Name)
                   and isinstance(node.value, ast.Name)
                   and node.value.id
                   in (
@@ -1971,36 +2030,37 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
                   )
               ):
                 continue
-              hits.append(f"Assign:{tgt.id}")
-        elif isinstance(node, ast.AnnAssign):
+              hits.append(f"Assign:{target_name}")
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+          for target_name in _target_names(node.target):
+            if target_name in _banned_defs:
+              hits.append(f"{type(node).__name__}:{target_name}")
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "category"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in unicodedata_names
+        ):
           if (
-              isinstance(node.target, ast.Name)
-              and node.target.id in _banned_defs
+              not allow_control_unicodedata
+              or not _is_allowed_control_category_call(node)
           ):
-            hits.append(f"AnnAssign:{node.target.id}")
-        if ban_unicodedata:
-          if (
-              isinstance(node, ast.Attribute)
-              and node.attr == "category"
-              and isinstance(node.value, ast.Name)
-              and node.value.id == "unicodedata"
-          ):
-            hits.append("Attribute:unicodedata.category")
-          elif (
-              isinstance(node, ast.Call)
-              and isinstance(node.func, ast.Name)
-              and node.func.id == "getattr"
-              and node.args
-              and isinstance(node.args[0], ast.Name)
-              and node.args[0].id == "unicodedata"
-          ):
-            hits.append("Call:getattr(unicodedata)")
-          elif (
-              isinstance(node, ast.ImportFrom)
-              and node.module == "unicodedata"
-              and any(alias.name in ("category", "*") for alias in node.names)
-          ):
-            hits.append("ImportFrom:unicodedata.category")
+            hits.append(f"Attribute:{node.value.id}.category")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in unicodedata_names
+        ):
+          hits.append(f"Call:getattr({node.args[0].id})")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "unicodedata"
+            and any(alias.name in ("category", "*") for alias in node.names)
+        ):
+          hits.append("ImportFrom:unicodedata.category")
       return hits
 
     inspected_files: set[str] = set()
@@ -2017,7 +2077,9 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
         inspected_files.add(rel)
         hits = _find_local_bq_validator_defs(
             py_file.read_text(encoding="utf-8"),
-            ban_unicodedata=(rel != "analytics/trajectory_extractor.py"),
+            allow_control_unicodedata=(
+                rel == "analytics/trajectory_extractor.py"
+            ),
         )
         self.assertEqual(
             hits,
@@ -2041,6 +2103,40 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
     self.assertEqual(len(self_check_hits), 2)
     self.assertIn("Assign:_PROJECT_ID_RE", self_check_hits)
     self.assertIn("FunctionDef:_is_valid_bq_table_id", self_check_hits)
+
+    alias_hits = _find_local_bq_validator_defs(
+        "import unicodedata as _ud\n"
+        + "_ud.category('x')\n"
+        + "getattr(_ud, 'category')('x')\n"
+    )
+    self.assertEqual(
+        alias_hits,
+        ["Attribute:_ud.category", "Call:getattr(_ud)"],
+    )
+
+    tuple_assignment_hits = _find_local_bq_validator_defs(
+        "(_PROJECT_ID_RE, other) = (None, None)\n"
+    )
+    self.assertEqual(tuple_assignment_hits, ["Assign:_PROJECT_ID_RE"])
+
+    trajectory_src = (
+        demo_root / "analytics" / "trajectory_extractor.py"
+    ).read_text(encoding="utf-8")
+    self.assertEqual(
+        _find_local_bq_validator_defs(
+            trajectory_src, allow_control_unicodedata=True
+        ),
+        [],
+    )
+    local_allowlist_hits = _find_local_bq_validator_defs(
+        trajectory_src
+        + '\n_LOCAL_CATS = frozenset({"Lu", "Ll", "Nd", "Pc", "Pd"})\n'
+        + "def _local_check(s):\n"
+        + "  return all(unicodedata.category(c) in _LOCAL_CATS "
+        + "for c in s)\n",
+        allow_control_unicodedata=True,
+    )
+    self.assertEqual(local_allowlist_hits, ["Attribute:unicodedata.category"])
 
     def _invoke_validator(
         fn: Any, project_id: str, dataset_id: str, table_id: str
