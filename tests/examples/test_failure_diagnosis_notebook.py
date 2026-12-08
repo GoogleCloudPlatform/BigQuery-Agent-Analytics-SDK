@@ -15,7 +15,8 @@
 """Runs examples/failure_diagnosis_demo.ipynb offline and checks its results.
 
 CI does not execute notebooks, so this test does: it joins the code cells
-(dropping ``!pip`` lines), executes them with sockets disabled, and checks
+(dropping the ``!pip install`` line of the SDK; any other shell or magic
+line fails the test), executes them with sockets disabled, and checks
 the outcomes the notebook prints. The notebook uses synthetic sessions and
 a scripted judge, so nothing here touches BigQuery or a model.
 """
@@ -40,17 +41,28 @@ _NOTEBOOK = (
 )
 
 
-def _cells(kind):
-  nb = json.loads(_NOTEBOOK.read_text(encoding="utf-8"))
+def _cells(kind, notebook=None):
+  nb = json.loads((notebook or _NOTEBOOK).read_text(encoding="utf-8"))
   return [c for c in nb["cells"] if c["cell_type"] == kind]
 
 
-def _code():
+def _is_install_line(line):
+  line = line.strip()
+  return line.startswith("!pip install") and "bigquery-agent-analytics" in line
+
+
+def _code(notebook=None):
   lines = []
-  for cell in _cells("code"):
+  for cell in _cells("code", notebook):
     for line in "".join(cell["source"]).splitlines():
-      if not line.lstrip().startswith(("!", "%")):
-        lines.append(line)
+      if _is_install_line(line):
+        continue
+      if line.lstrip().startswith(("!", "%")):
+        raise AssertionError(
+            f"shell or magic line outside the install cell: {line.strip()!r};"
+            " this test cannot run it"
+        )
+      lines.append(line)
     lines.append("")
   return "\n".join(lines)
 
@@ -90,6 +102,48 @@ def test_notebook_shape():
     for line in text.splitlines():
       if link in line and "href" in line:
         assert "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK" in line
+
+
+def _write_notebook(path, sources):
+  cells = [
+      {
+          "cell_type": "code",
+          "execution_count": None,
+          "metadata": {},
+          "outputs": [],
+          "source": source.splitlines(keepends=True),
+      }
+      for source in sources
+  ]
+  path.write_text(json.dumps({"cells": cells}), encoding="utf-8")
+  return path
+
+
+_INSTALL = (
+    '!pip install -q "bigquery-agent-analytics @ '
+    'git+https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK.git@main"'
+)
+
+
+def test_code_drops_only_the_install_line(tmp_path):
+  notebook = _write_notebook(tmp_path / "nb.ipynb", [_INSTALL, "x = 1"])
+  assert _code(notebook) == "\nx = 1\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "%env DATA=/tmp/x\nx = 1",
+        "!gcloud config set project p",
+        "%%capture\nprint('hidden')",
+        "!pip install -q other-package",
+        "  !ls /data",
+    ],
+)
+def test_code_rejects_other_shell_and_magic_lines(tmp_path, source):
+  notebook = _write_notebook(tmp_path / "nb.ipynb", [_INSTALL, source])
+  with pytest.raises(AssertionError, match="outside the install cell"):
+    _code(notebook)
 
 
 def test_synthetic_data_only(ns):
@@ -293,6 +347,54 @@ def test_sign_scale_check_on_numbers(ns, reference):
         ("df.to_csv('/tmp/out.csv')", []),
         ("df = pd.read_csv(f'/d/{y}.csv')", []),
         ("this is not python ((", []),
+        # #691: open() is a write only when its mode writes.
+        ("df = open('weather.csv').read()", ["weather.csv"]),
+        ("f = open('archive.csv')", ["archive.csv"]),
+        ("f = open('rain.csv', encoding='ascii')", ["rain.csv"]),
+        ("f = open('rain.csv', 'r', encoding='ascii')", ["rain.csv"]),
+        ("f = open(os.path.join('data', 'archive.csv'))", ["archive.csv"]),
+        ("f = open('rain.csv', mode='rb')", ["rain.csv"]),
+        ("f = open('w.csv', 'w')", []),
+        ("f = open('a.csv', mode='a')", []),
+        ("f = open('x.csv', 'x')", []),
+        ("f = open('r.csv', 'r+')", []),
+        ("f = io.open('out.csv', 'wb')", []),
+        ("f = Path('out.csv').open('w')", []),
+        ("f = Path('in.csv').open()", ["in.csv"]),
+        ("df.to_csv(\n    '/tmp/out.csv',\n)", []),
+        # A path-first open() on an object or another module: the path is
+        # not its mode.
+        (
+            "with fs.open('data/rain.csv', 'rb') as f:\n    df = pd.read_csv(f)",
+            ["rain.csv"],
+        ),
+        ("f = zf.open('rain.csv')", ["rain.csv"]),
+        ("f = fsspec.open('gs://bkt/weather.csv').open()", ["weather.csv"]),
+        ("f = zf.open('out.csv', 'w')", []),
+        ("f = Path('out.csv').open('w', -1)", []),
+        # Only the arguments of a write call are skipped, not every line it
+        # spans: the frame it is called on, or a read inside its arguments,
+        # is still a read.
+        (
+            "values = (\n    pd.read_csv('weather.csv')\n    .rainfall\n"
+            "    .to_numpy()\n)",
+            ["weather.csv"],
+        ),
+        (
+            "df = pd.concat([\n    pd.read_csv('a.csv'),\n"
+            "    pd.read_csv('b.csv'),\n]).to_csv('out.csv')",
+            ["a.csv", "b.csv"],
+        ),
+        (
+            "dates = pd.to_datetime(\n    pd.read_csv('rain.csv')['date'])",
+            ["rain.csv"],
+        ),
+        ("pd.read_csv('a.csv').to_csv('a.csv')", ["a.csv"]),
+        ("df.to_csv(os.path.join('out', 'x.csv'))", []),
+        ("df.to_csv(f'{d}/x.csv', sep=';')", []),
+        # Code that does not parse falls back to a check per line.
+        ("%time df = pd.read_csv('x.csv')\ndf.to_csv('y.csv')", ["x.csv"]),
+        ("%time f = open('weather.csv')\nopen('z.csv', 'w')", ["weather.csv"]),
     ],
 )
 def test_files_read(ns, code, expected):
@@ -308,6 +410,95 @@ def test_reference_files_compared_by_name(ns):
       ns["CASES"]["syn-unclear"], profile=ns["PROFILE"]
   )
   assert check(facts) is None
+
+
+def _without_spans(rows, event_types=None, span_ids=None):
+  """Copies of rows with span_id NULL, like rows the schema allows."""
+  copies = []
+  for row in rows:
+    row = dict(row)
+    if (event_types is None or row["event_type"] in event_types) and (
+        span_ids is None or row["span_id"] in span_ids
+    ):
+      row["span_id"] = None
+    copies.append(row)
+  return copies
+
+
+_TOOL_EVENTS = ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR")
+
+
+def _facts(ns, rows):
+  return ns["collect_session_facts"](
+      rows, profile=ns["PROFILE"], reference_answer=ns["REFERENCE_ANSWER"]
+  )
+
+
+def test_reference_source_check_skips_spanless_steps(ns):
+  check = ns["reference_source_check"](ns["REFERENCE_FILES"])
+  rows = ns["CASES"]["syn-wrong-year"]
+  label = check(_facts(ns, rows))
+  assert label is not None
+  # Its only wrong-file read has no span: no label, and no ValueError.
+  assert (
+      check(_facts(ns, _without_spans(rows, span_ids={label.span_id}))) is None
+  )
+  assert check(_facts(ns, _without_spans(rows, _TOOL_EVENTS))) is None
+
+
+def test_reference_source_check_picks_next_step_with_a_span(ns):
+  check = ns["reference_source_check"](ns["REFERENCE_FILES"])
+  builder = ns["SessionBuilder"]("two-reads", ns["T0"]).start("q")
+  for year in (2022, 2023):
+    code = f"df = pd.read_csv('/data/rainfall_{year}.csv')"
+    builder.tool("run_python", {"code": code}, "exit code 0\nok")
+  rows = builder.answer("4.5").rows
+  first = check(_facts(ns, rows))
+  assert first.span_id == "two-reads-t06"
+  assert "read rainfall_2022.csv" in first.evidence
+  # The first wrong-file read has no span: the second one anchors the label.
+  second = check(_facts(ns, _without_spans(rows, span_ids={first.span_id})))
+  assert second.span_id == "two-reads-t10"
+  assert "read rainfall_2023.csv" in second.evidence
+
+
+def test_sign_scale_check_skips_spanless_steps(ns):
+  rows = ns["CASES"]["syn-units"]
+  check = ns["sign_or_scale_check"]
+  label = check(_facts(ns, rows))
+  assert label is not None and label.target_kind == "span"
+  # No compute step with a span: the label marks the gap after the run.
+  gap = check(_facts(ns, _without_spans(rows, _TOOL_EVENTS)))
+  assert gap is not None and gap.target_kind == "gap_after_span"
+  assert gap.span_id
+  # No row with a span at all: no label, and no ValueError.
+  assert check(_facts(ns, _without_spans(rows))) is None
+
+
+def test_example_checks_on_spanless_tool_rows(ns):
+  sessions = {
+      sid: _without_spans(ns["CASES"][sid], _TOOL_EVENTS)
+      for sid in ("syn-wrong-year", "syn-units")
+  }
+  judge = ns["ScriptedJudge"](ns["REPLIES"])
+  diagnoses = ns["diagnose_sessions"](
+      sessions,
+      judge,
+      profile=ns["PROFILE"],
+      tasks=ns["TASKS"],
+      references=ns["REFERENCES"],
+      context=ns["CONTEXT"],
+      checks=ns["CHECKS"],
+      exclusions=ns["EXCLUSIONS"],
+  )
+  # The run reaches the judge. Without tool spans the dossier has no step
+  # to cite, so its replies are invalid; the sign check marks the gap.
+  assert judge.calls > 0
+  assert [(d.session_id, d.outcome) for d in diagnoses] == [
+      ("syn-wrong-year", "none"),
+      ("syn-units", "engine_only"),
+  ]
+  assert diagnoses[1].engine.target_kind == "gap_after_span"
 
 
 def test_check_pitfall(ns):
@@ -459,6 +650,10 @@ class _FakeClient:
       raise AssertionError(
           f"unsupported root_agent_name projection: {select_list.strip()}"
       )
+    scope_aliases = {
+        fixture: _projected_alias(select_list or "", expression)
+        for fixture, expression in _SCOPE_PROJECTIONS.items()
+    }
     rows = []
     for source in self.rows:
       row = dict(source)
@@ -467,17 +662,59 @@ class _FakeClient:
         row[recognized_root_agent_alias] = (
             root_agent if projected_root_agent_alias else None
         )
+      for fixture, alias in scope_aliases.items():
+        value = row.pop(fixture, None)
+        if alias:
+          row[alias] = value
       rows.append(row)
     return rows
 
 
-def _row(session_id, event_id, user_id="u", root_agent="agent"):
-  return {
+# The canonical JSON text of a scope attribute, as the SDK client reads it;
+# the fake returns a row's fixture value under the alias of this expression.
+_SCOPE_PROJECTIONS = {
+    "_fixture_experiment": (
+        "NULLIF(TO_JSON_STRING(JSON_QUERY(attributes, '$.experiment_id')),"
+        " 'null')"
+    ),
+    "_fixture_tags": (
+        "NULLIF(TO_JSON_STRING(JSON_QUERY(attributes, '$.custom_tags')),"
+        " 'null')"
+    ),
+}
+
+
+def _projected_alias(select_list, expression):
+  """The AS alias of ``expression`` at depth zero of a select list, or None."""
+  pattern = re.escape(expression) + r"\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)"
+  for match in re.finditer(pattern, select_list):
+    prefix = select_list[: match.start()]
+    if prefix.count("(") == prefix.count(")"):
+      return match.group(1)
+  return None
+
+
+def _row(
+    session_id,
+    event_id,
+    user_id="u",
+    root_agent="agent",
+    experiment=None,
+    tags=None,
+    **columns,
+):
+  row = {
       "session_id": session_id,
       "event_id": event_id,
       "user_id": user_id,
       "_fixture_root_agent": root_agent,
+      **columns,
   }
+  if experiment is not None:
+    row["_fixture_experiment"] = experiment
+  if tags is not None:
+    row["_fixture_tags"] = tags
+  return row
 
 
 def _query_parameters(config):
@@ -643,7 +880,11 @@ def test_fetch_session_rows_full_sql_without_filters(ns):
   }
   ((sql, config),) = client.calls
   assert sql == (
-      "SELECT *, JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent"
+      "SELECT *, JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent,"
+      " NULLIF(TO_JSON_STRING(JSON_QUERY(attributes, '$.experiment_id')),"
+      " 'null') AS _experiment,"
+      " NULLIF(TO_JSON_STRING(JSON_QUERY(attributes, '$.custom_tags')),"
+      " 'null') AS _tags"
       " FROM `p.d.agent_events` WHERE session_id IN UNNEST(@session_ids)"
       " AND COALESCE(JSON_TYPE(attributes), 'null') IN ('object', 'null')"
       " ORDER BY session_id, timestamp, span_id, invocation_id, event_type"
@@ -672,7 +913,11 @@ def test_fetch_session_rows_full_sql_with_all_filters(ns):
   }
   ((sql, config),) = client.calls
   assert sql == (
-      "SELECT *, JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent"
+      "SELECT *, JSON_VALUE(attributes, '$.root_agent_name') AS _root_agent,"
+      " NULLIF(TO_JSON_STRING(JSON_QUERY(attributes, '$.experiment_id')),"
+      " 'null') AS _experiment,"
+      " NULLIF(TO_JSON_STRING(JSON_QUERY(attributes, '$.custom_tags')),"
+      " 'null') AS _tags"
       " FROM `p.d.agent_events` WHERE session_id IN UNNEST(@session_ids)"
       " AND COALESCE(JSON_TYPE(attributes), 'null') IN ('object', 'null')"
       " AND timestamp >= @start AND timestamp < @end"
@@ -717,13 +962,21 @@ def test_query_parameters_distinguishes_array_from_scalar():
 
 
 def test_fetch_session_rows_query(ns):
-  client = _FakeClient([_row("a", "1"), _row("b", "2"), _row("a", "3")])
+  client = _FakeClient(
+      [
+          _row("a", "1", experiment='"e"', tags="{}"),
+          _row("b", "2"),
+          _row("a", "3", experiment='"e"', tags="{}"),
+      ]
+  )
   start = ns["datetime"](2026, 1, 1, tzinfo=ns["timezone"].utc)
   rows = ns["fetch_session_rows"](client, ["a", "b"], start=start)
   assert [r["event_id"] for r in rows["a"]] == ["1", "3"]
   assert [r["event_id"] for r in rows["b"]] == ["2"]
   assert all(
-      not any(key.startswith("_root_agent") for key in r)
+      not any(
+          key.startswith(("_root_agent", "_experiment", "_tags")) for key in r
+      )
       for r in rows["a"] + rows["b"]
   )
   ((sql, config),) = client.calls
@@ -773,14 +1026,257 @@ def test_fetch_session_rows_import_filter(ns):
 
 
 @pytest.mark.parametrize(
-    "other", [{"user_id": "v"}, {"root_agent": "other_agent"}]
+    "other, differs",
+    [
+        ({"user_id": "v"}, "user_id"),
+        ({"root_agent": "other_agent"}, "root_agent_name"),
+        # #691: two experiments, tag scopes or EvalBench imports that
+        # reuse a session id under one user and root agent.
+        ({"experiment": '"exp-2"'}, "experiment_id"),
+        ({"tags": '{"run":"B"}'}, "custom_tags"),
+        ({"job_id": "job-2"}, "job_id"),
+        ({"import_version": "v2"}, "import_version"),
+    ],
 )
-def test_fetch_session_rows_refuses_shared_ids(ns, other):
+def test_fetch_session_rows_refuses_shared_ids(ns, other, differs):
+  first = {"experiment": '"exp-1"', "tags": '{"run":"A"}'}
+  first.update(job_id="job-1", import_version="v1")
   client = _FakeClient(
-      [_row("a", "1"), _row("a", "2", **other), _row("b", "3")]
+      [
+          _row("a", "1", **first),
+          _row("a", "2", **{**first, **other}),
+          _row("b", "3", **first),
+      ]
   )
-  with pytest.raises(ValueError, match=r"\['a'\]"):
+  with pytest.raises(ValueError, match=r"\['a'\]") as raised:
     ns["fetch_session_rows"](client, ["a", "b"])
+  assert f"'a': {differs})" in str(raised.value)
+
+
+def test_fetch_session_rows_keeps_one_scope(ns):
+  scope = {"experiment": '"exp-1"', "tags": '{"run":"A"}'}
+  scope.update(job_id="job-1", import_version="v1")
+  client = _FakeClient([_row("a", "1", **scope), _row("a", "2", **scope)])
+  rows = ns["fetch_session_rows"](client, ["a"])
+  assert rows == {
+      "a": [
+          {
+              "session_id": "a",
+              "event_id": eid,
+              "user_id": "u",
+              "job_id": "job-1",
+              "import_version": "v1",
+          }
+          for eid in ("1", "2")
+      ]
+  }
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        # #691 review: rows with no experiment and no tags are shared
+        # conversation rows of the run, as the SDK client resolves them
+        # (client._scope_subgroups); '{}' and a missing payload are the same.
+        [{}, {"tags": '{"run":"A"}'}, {"tags": '{"run":"A"}'}],
+        [{"tags": "{}"}, {}],
+        [{}, {"experiment": '"e1"'}],
+        [{}, {"experiment": '"e1"', "tags": '{"run":"A"}'}],
+        # An untagged row of an experiment belongs to its tagged run.
+        [{"experiment": '"e1"'}, {"experiment": '"e1"', "tags": '{"run":"A"}'}],
+        # Key order does not make another payload.
+        [{"tags": '{"a":"1","b":"2"}'}, {"tags": '{"b":"2","a":"1"}'}],
+    ],
+)
+def test_fetch_session_rows_keeps_shared_rows(ns, scopes):
+  client = _FakeClient(
+      [_row("a", str(i), **scope) for i, scope in enumerate(scopes)]
+  )
+  rows = ns["fetch_session_rows"](client, ["a"])
+  assert [row["event_id"] for row in rows["a"]] == [
+      str(i) for i in range(len(scopes))
+  ]
+
+
+@pytest.mark.parametrize(
+    "scopes, differs",
+    [
+        # Shared rows do not merge two experiments or two tag payloads.
+        (
+            [{"experiment": '"e1"'}, {}, {"experiment": '"e2"'}],
+            "experiment_id",
+        ),
+        ([{"tags": '{"run":"A"}'}, {}, {"tags": '{"run":"B"}'}], "custom_tags"),
+        # A tagged row without an experiment is a run of its own.
+        (
+            [{"experiment": '"e1"'}, {"tags": '{"run":"A"}'}],
+            "experiment_id, custom_tags",
+        ),
+        # Shared rows are shared within one user, not across users.
+        ([{}, {"user_id": "v", "tags": '{"run":"A"}'}], "user_id, custom_tags"),
+    ],
+)
+def test_fetch_session_rows_refuses_runs_with_shared_rows(ns, scopes, differs):
+  client = _FakeClient(
+      [_row("a", str(i), **scope) for i, scope in enumerate(scopes)]
+  )
+  with pytest.raises(ValueError, match=r"\['a'\]") as raised:
+    ns["fetch_session_rows"](client, ["a"])
+  assert f"'a': {differs})" in str(raised.value)
+
+
+def test_fake_client_projects_scope_aliases():
+  client = _FakeClient([_row("a", "1", experiment='"e"', tags="{}")])
+  client.query(
+      "SELECT *, "
+      + _SCOPE_PROJECTIONS["_fixture_experiment"]
+      + " AS _e, "
+      + _SCOPE_PROJECTIONS["_fixture_tags"]
+      + " AS _t FROM events"
+  )
+  assert client.result() == [
+      {
+          "session_id": "a",
+          "event_id": "1",
+          "user_id": "u",
+          "_e": '"e"',
+          "_t": "{}",
+      }
+  ]
+  client.query("SELECT * FROM events")
+  assert client.result() == [
+      {"session_id": "a", "event_id": "1", "user_id": "u"}
+  ]
+
+
+def _live_cell():
+  (source,) = [
+      "".join(c["source"])
+      for c in _cells("code")
+      if "".join(c["source"]).startswith("if USE_LIVE_JUDGE:")
+  ]
+  return source
+
+
+def _run_live_cell(
+    ns,
+    monkeypatch,
+    judge_error=None,
+    backend=None,
+    sids=("syn-wrong-year", "syn-abort"),
+    **settings,
+):
+  """Runs section 7's live cell on synthetic sessions with a fake Client.
+
+  The fetch query returns the synthetic rows; the judge query raises
+  ``judge_error``. ``backend`` replaces BigQueryJudgeBackend.from_client,
+  and ``settings`` the cell's LIVE_* values.
+  """
+  import bigquery_agent_analytics
+
+  sids = list(sids)
+  created = []
+
+  class LiveClient(_FakeClient):
+
+    def __init__(self, **kwargs):
+      super().__init__(
+          [
+              {**row, "_fixture_root_agent": None}
+              for sid in sids
+              for row in ns["CASES"][sid]
+          ]
+      )
+      self.kwargs = kwargs
+      self.endpoint = self.connection_id = None
+      created.append(self)
+
+    def query(self, sql, job_config=None):
+      if "UNNEST(@session_ids)" not in sql:
+        raise judge_error
+      return super().query(sql, job_config)
+
+  monkeypatch.setattr(bigquery_agent_analytics, "Client", LiveClient)
+  live = dict(ns)
+  live.update(USE_LIVE_JUDGE=True, LIVE_FAILED_SESSIONS=sids, LIVE_START=None)
+  live.update(settings)
+  if backend is not None:
+    live["BigQueryJudgeBackend"] = SimpleNamespace(
+        from_client=lambda client, **kwargs: backend
+    )
+  out = io.StringIO()
+  with contextlib.redirect_stdout(out):
+    exec(compile(_live_cell(), "live", "exec", dont_inherit=True), live)
+  (client,) = created
+  return client, out.getvalue()
+
+
+def test_live_cell_prints_judge_error(ns, monkeypatch):
+  _, printed = _run_live_cell(
+      ns, monkeypatch, judge_error=RuntimeError("403 Vertex AI API disabled")
+  )
+  lines = printed.splitlines()
+  assert lines[0] == "judge: gemini-2.5-flash"
+  assert lines[1].startswith("syn-wrong-year none None judge=error ")
+  assert lines[2] == "  judge error: RuntimeError: 403 Vertex AI API disabled"
+  assert lines[3].startswith("syn-abort engine_only None judge=error ")
+  assert lines[4] == lines[2]
+
+
+def test_live_cell_prints_invalid_reply(ns, monkeypatch):
+  from bigquery_agent_analytics.failure_judge import CallableJudgeBackend
+
+  backend = CallableJudgeBackend(lambda s, p, o: "not json", model_id="j")
+  _, printed = _run_live_cell(ns, monkeypatch, backend=backend)
+  lines = printed.splitlines()
+  assert lines[1].startswith("syn-wrong-year none None judge=invalid j ")
+  assert lines[2].startswith("  judge invalid: ")
+  assert len(lines[2]) > len("  judge invalid: ")
+
+
+def test_live_cell_prints_scripted_judge_status(ns, monkeypatch):
+  _, printed = _run_live_cell(
+      ns, monkeypatch, backend=ns["ScriptedJudge"](ns["REPLIES"])
+  )
+  lines = printed.splitlines()
+  assert len(lines) == 3
+  assert lines[1].startswith("syn-wrong-year judge_only None judge=labeled ")
+  assert lines[2].startswith("syn-abort agreed tool blockers judge=labeled ")
+
+
+def test_live_cell_prints_excluded_reason(ns, monkeypatch):
+  _, printed = _run_live_cell(
+      ns,
+      monkeypatch,
+      backend=ns["ScriptedJudge"](ns["REPLIES"]),
+      sids=["syn-reference-doubt"],
+      LIVE_EXCLUSIONS=ns["EXCLUSIONS"],
+  )
+  lines = printed.splitlines()
+  assert len(lines) == 3
+  assert lines[1].startswith(
+      "syn-reference-doubt excluded None judge=excluded "
+  )
+  assert lines[2] == "  judge excluded: reference_wrong"
+
+
+def test_live_cell_passes_location(ns, monkeypatch):
+  client, _ = _run_live_cell(ns, monkeypatch, judge_error=RuntimeError("x"))
+  assert client.kwargs == {
+      "project_id": ns["PROJECT_ID"],
+      "dataset_id": ns["DATASET_ID"],
+      "table_id": ns["LIVE_TABLE_ID"],
+      "location": ns["LOCATION"],
+  }
+  assert ns["LOCATION"] == "US"
+  (approval,) = [
+      line
+      for line in "".join(
+          "".join(c["source"]) for c in _cells("markdown")
+      ).split("\n- ")
+      if line.startswith("**Approval.**")
+  ]
+  assert "`LOCATION`" in approval
 
 
 def test_notebook_completes(ns):
