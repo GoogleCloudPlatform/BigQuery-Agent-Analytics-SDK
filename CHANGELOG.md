@@ -75,11 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `broadcast_to(...).flat`, are snapshotted from their base as each row is
   copied and never advanced. In `np.broadcast(...).iters`, components whose
   length matches their base size take that snapshot path; expanded components
-  are materialized after every row is copied. Other single-pass iterators are
+  are materialized after all rows are copied. Other single-pass iterators are
   also deferred, but a later iterator can still raise after an earlier one was
   consumed.
   Subclasses that override `__post_init__` must call the base hook before
-  reading `source_events`. (#726 / #732, #737 / #752, #753 / #754, #757)
+  reading `source_events`. (#726 / #732, #737 / #752, #753 / #754, #757,
+  #772)
 
 ### Examples (repo side, not in the wheel)
 
