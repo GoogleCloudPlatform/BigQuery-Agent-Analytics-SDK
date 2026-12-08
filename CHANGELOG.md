@@ -118,6 +118,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Building a dossier over its budget no longer holds every step body at
     once.
 
+### Examples (repo side, not in the wheel)
+
+- **Failure diagnosis notebook, section 7 and example checks (#691)** —
+  `examples/failure_diagnosis_demo.ipynb`:
+  - `fetch_session_rows` also refuses a session id whose rows come from
+    more than one experiment, `custom_tags` scope or EvalBench import
+    (`job_id`, `import_version`), not only more than one user or root
+    agent, and the error names what differs. Rows with no experiment and
+    no `custom_tags` (missing, null or `{}`) are shared rows of the run,
+    as in the SDK client, and do not make a second run.
+  - The two example checks anchor only on a step that has a `span_id`
+    and return `None` when there is none, so a NULL `span_id` no longer
+    raises `ValueError` and stops the rules loop.
+  - The live loop prints each session's judge status, the reason on
+    `error` or `invalid`, and the exclusion on `excluded`.
+  - Section 7 sets `LOCATION` (`BQ_LOCATION`, default `US`) and passes it
+    to `Client`, so the `AI.GENERATE` judge query runs in the dataset's
+    region.
+  - `files_read` reads the `open()` mode from the code's syntax tree:
+    `open('weather.csv')` and `encoding='ascii'` count as reads, and the
+    `x` and `+` modes as writes. A file path is never taken for a mode,
+    so `fs.open('data/rain.csv', 'rb')` is a read, and only the arguments
+    of a write call are skipped, so a `read_csv` earlier in a multi-line
+    chain ending in `.to_dict()` still counts.
+  - The notebook test drops only the SDK install line and fails on any
+    other shell or magic line.
+
 ## [0.8.0] - 2026-12-01
 
 ### Release highlights
