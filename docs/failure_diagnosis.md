@@ -23,7 +23,7 @@ from bigquery_agent_analytics.failure_judge import BigQueryJudgeBackend
 from bigquery_agent_analytics.rule_taxonomy import ToolProfile
 
 client = Client(project_id="my-project", dataset_id="agent_analytics")
-backend = BigQueryJudgeBackend.from_client(client)  # gemini-2.5-flash
+backend = BigQueryJudgeBackend.from_client(client)  # gemini-3.8-flash
 profile = ToolProfile(compute_tools={"run_python"}, purpose_arg="purpose")
 
 diagnosis = diagnose_failed_session(rows, backend, profile=profile,
@@ -52,7 +52,7 @@ the same way on every backend.
 - **`BigQueryJudgeBackend`** (built in; start here) keeps trace text in the project.
   - A Gemini endpoint runs through `AI.GENERATE`, with an optional
     `connection_id` and the reply schema as `output_schema`. The
-    endpoint can be a model name (`gemini-2.5-flash`), a Vertex AI
+    endpoint can be a model name (`gemini-3.8-flash`), a Vertex AI
     `https://` URL or a complete `projects/.../models/...` resource name.
   - `AI.GENERATE` only accepts Gemini endpoints. To judge with another
     model family and stay in BigQuery, create a remote model over a
@@ -91,9 +91,15 @@ the same way on every backend.
   the session or the caller (the task, expected answer, context values,
   error messages, each step's purpose, arguments, code and result, and
   the final response). Headings, labels, tool and event names, fences
-  and cut markers are outside them, and so are the newlines between the
-  text parts of a message or a model turn and the producer's
-  `...[TRUNCATED]` mark.
+  and cut markers are outside them, and so are the newlines or ` | `
+  between the text parts of a message or a model turn and the
+  producer's `...[TRUNCATED]` mark, wherever a value holds it. For a
+  user message logged as a `text_summary` plus `content_parts` (the ADK
+  plugin joins the text parts and function response labels with ` | `;
+  images and files, including an inline `text/plain` file, are only in
+  the parts), the text parts are found in the summary and the labels
+  are outside the ranges; a summary that does not match its parts in
+  exactly one way (code entries, for example) is one value.
 - The task defaults to the user message of the last turn: the run's own
   message, else the last one without an `invocation_id` between the
   previous run and the start of this one, so a message logged without an

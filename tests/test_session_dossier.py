@@ -799,3 +799,317 @@ class TestIssue609:
     assert d.text.count("[step body omitted: dossier budget]") > 250
     # Every step body built at once was about the result text again.
     assert peak < result_chars / 4
+
+
+def _summary_message(summary, parts):
+  session = Session().add("INVOCATION_STARTING")
+  session.add("USER_MESSAGE_RECEIVED", {"text_summary": summary}, **parts)
+  return session.tool("t", {}, "r")
+
+
+_IMAGE = {"mime_type": "image/png", "uri": "gs://b/x.png"}
+
+
+def _text(text):
+  return {"mime_type": "text/plain", "text": text}
+
+
+class TestPR775Review:
+  """Follow-ups from the review of #775."""
+
+  def test_summary_text_parts_are_separate_quotable_values(self):
+    # The ADK plugin's shape: the visible text parts joined by " | " in
+    # text_summary, the image only in content_parts.
+    summary = "Find the median rainfall. | Use the 2024 rows only."
+    parts = [
+        _text("Find the median rainfall."),
+        _IMAGE,
+        _text("Use the 2024 rows only."),
+    ]
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    plain = dossier_from_events(_summary_message(summary, {}).rows)
+    # The text is the summary, as without parts; only the ranges differ.
+    assert d.text == plain.text and d.digest == plain.digest
+    task = d.text[slice(*d.sections["task"])]
+    assert task == f"\n## Task\n```\n{summary}\n```\n"
+    assert _quoted(d)[:2] == [
+        "Find the median rainfall.",
+        "Use the 2024 rows only.",
+    ]
+    assert _quoted(plain)[0] == summary
+
+  def test_summary_cut_by_the_producer(self):
+    parts = {"content_parts": [_text("abcdefghij"), _IMAGE, _text("klmnopq")]}
+    for summary, quoted in (
+        ("abcdefghij | klm...[TRUNCATED]", ["abcdefghij", "klm"]),
+        ("abcdefghij |...[TRUNCATED]", ["abcdefghij"]),
+        ("abcdefghij...[TRUNCATED]", ["abcdefghij"]),
+    ):
+      d = dossier_from_events(_summary_message(summary, parts).rows)
+      assert summary in d.text
+      assert _quoted(d)[: len(quoted) + 1] == [*quoted, "r"]
+
+  def test_summary_dossier_cut_after_alignment(self):
+    parts = {"content_parts": [_text("abcdefghij"), _text("klmnopqrst")]}
+    d = dossier_from_events(
+        _summary_message("abcdefghij | klmnopqrst", parts).rows,
+        max_result_chars=16,
+    )
+    assert "abcdefghij | klm ...[cut: 16 of 23 chars shown]" in d.text
+    assert _quoted(d)[:2] == ["abcdefghij", "klm"]
+
+  def test_summary_that_does_not_align_is_one_value(self):
+    for summary, parts in (
+        # Code is in the summary under a header.
+        (
+            "Find the median. | Executable code (PYTHON): x = 1",
+            [_text("Find the median."), _text("x = 1")],
+        ),
+        # A part the summary does not hold, or a summary edited later.
+        ("Find the median.", [_text("Find the median."), _text("Extra.")]),
+        ("A | [UPLOAD FAILED]", [_text("A"), _text("[BINARY DATA]")]),
+        # Two ways to read the summary: is the middle part's text first
+        # or last? A part with the blob text may or may not be in it.
+        (
+            "[BINARY DATA] | [BINARY DATA] | [BINARY DATA]",
+            [
+                _text("[BINARY DATA]"),
+                _text("[BINARY DATA] | [BINARY DATA]"),
+                _text("[BINARY DATA]"),
+            ],
+        ),
+        ("Find the median rainfall.", [_text("Find the median.")]),
+        # An offloaded text part is only in content_parts.
+        (
+            "Find the median. | ab... [OFFLOADED]",
+            [
+                _text("Find the median."),
+                {
+                    "mime_type": "text/plain",
+                    "uri": "gs://b/t.txt",
+                    "text": "ab... [OFFLOADED]",
+                },
+            ],
+        ),
+    ):
+      d = dossier_from_events(
+          _summary_message(summary, {"content_parts": parts}).rows
+      )
+      assert _quoted(d)[0] == summary
+
+  def test_summary_with_offloaded_and_binary_parts_aligns(self):
+    parts = [
+        {
+            "mime_type": "text/plain",
+            "uri": "gs://b/t.txt",
+            "text": "ab... [OFFLOADED]",
+        },
+        _text("Find the median."),
+        {"mime_type": "image/png", "text": "[BINARY DATA]"},
+        {"mime_type": "application/json", "text": "Function: lookup"},
+        _text("Use 2024."),
+    ]
+    d = dossier_from_events(
+        _summary_message(
+            "Find the median. | Use 2024.", {"content_parts": parts}
+        ).rows
+    )
+    assert _quoted(d)[:2] == ["Find the median.", "Use 2024."]
+
+  @pytest.mark.parametrize(
+      "blob_text", ["[BINARY DATA]", "[UPLOAD FAILED]", "[MEDIA OFFLOADED]"]
+  )
+  def test_summary_with_an_inline_text_file_aligns(self, blob_text):
+    # What the ADK plugin writes for [text, a .txt file sent inline, text]:
+    # the file is a text/plain part with no URI whose text is the plugin's
+    # blob text ([BINARY DATA] with no GCS bucket, [UPLOAD FAILED] when
+    # the upload fails), and it is not in the summary.
+    summary = "Find the median rainfall. | Use the 2024 rows only."
+    parts = [
+        {
+            "part_index": 0,
+            "mime_type": "text/plain",
+            "uri": None,
+            "text": "Find the median rainfall.",
+            "part_attributes": "{}",
+            "storage_mode": "INLINE",
+            "object_ref": None,
+        },
+        {
+            "part_index": 1,
+            "mime_type": "text/plain",
+            "uri": None,
+            "text": blob_text,
+            "part_attributes": "{}",
+            "storage_mode": "INLINE",
+            "object_ref": None,
+        },
+        {
+            "part_index": 2,
+            "mime_type": "text/plain",
+            "uri": None,
+            "text": "Use the 2024 rows only.",
+            "part_attributes": "{}",
+            "storage_mode": "INLINE",
+            "object_ref": None,
+        },
+    ]
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    plain = dossier_from_events(_summary_message(summary, {}).rows)
+    assert d.text == plain.text and d.digest == plain.digest
+    assert _quoted(d)[:3] == [
+        "Find the median rainfall.",
+        "Use the 2024 rows only.",
+        "r",
+    ]
+
+  def test_summary_holding_the_blob_text_as_typed_text_aligns(self):
+    # The user typed the blob text: it is a text part in the summary.
+    summary = "Find the median. | [BINARY DATA] | Use 2024."
+    parts = [_text("Find the median."), _text("[BINARY DATA]"), _IMAGE]
+    parts.append(_text("Use 2024."))
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    assert _quoted(d)[:3] == ["Find the median.", "[BINARY DATA]", "Use 2024."]
+
+  def test_summary_with_a_function_response_aligns(self):
+    # The plugin's summary entry for a function response is the part's
+    # label; it is not quotable, nor are the joiners around it.
+    summary = (
+        "Find the median rainfall. | Use the 2024 rows only. | Function"
+        " response: approve"
+    )
+    parts = [
+        _text("Find the median rainfall."),
+        {
+            "mime_type": "image/png",
+            "uri": "gs://b/x.png",
+            "text": "[MEDIA OFFLOADED]",
+        },
+        _text("Use the 2024 rows only."),
+        {"mime_type": "application/json", "text": "Function response: approve"},
+    ]
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    assert summary in d.text
+    assert _quoted(d)[:3] == [
+        "Find the median rainfall.",
+        "Use the 2024 rows only.",
+        "r",
+    ]
+    cut = "Find the median rainfall. | Use the 2024 rows only. | Func"
+    d = dossier_from_events(
+        _summary_message(cut + "...[TRUNCATED]", {"content_parts": parts}).rows
+    )
+    assert _quoted(d)[:3] == [
+        "Find the median rainfall.",
+        "Use the 2024 rows only.",
+        "r",
+    ]
+
+  def test_summary_parts_neutralized_like_the_summary(self):
+    summary = "Read trace_data. | Then [cut: 1 of 2 chars shown]."
+    parts = [
+        _text("Read trace_data."),
+        _IMAGE,
+        _text("Then [cut: 1 of 2 chars shown]."),
+    ]
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    plain = dossier_from_events(_summary_message(summary, {}).rows)
+    assert d.text == plain.text
+    assert _quoted(d)[:2] == [
+        neutralize(parts[0]["text"]),
+        neutralize(parts[2]["text"]),
+    ]
+
+  def test_newline_joined_parts_without_a_summary_unchanged(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        None,
+        content_parts=[_text("Find the median."), _IMAGE, _text("Use 2024.")],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert "```\nFind the median.\nUse 2024.\n```" in d.text
+    assert _quoted(d)[:2] == ["Find the median.", "Use 2024."]
+
+  def test_truncation_mark_ending_any_part_is_not_quotable(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        None,
+        content_parts=[_text("Find the med...[TRUNCATED]"), _text("Use 2024.")],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert "Find the med...[TRUNCATED]\nUse 2024." in d.text
+    assert _quoted(d)[:2] == ["Find the med", "Use 2024."]
+
+  def test_truncation_mark_in_code_and_purpose_is_not_quotable(self):
+    mark = "...[TRUNCATED]"
+    session = Session().start()
+    session.tool(
+        "run_code", {"code": f"x = 1{mark}", "purpose": f"average{mark}"}, "ok"
+    )
+    d = dossier_from_events(session.rows, profile=PROFILE)
+    assert f"purpose: average{mark}\n" in d.text
+    assert f"```\nx = 1{mark}\n```" in d.text
+    quoted = _quoted(d)
+    assert "average" in quoted and "x = 1" in quoted
+    assert not any("TRUNCATED" in q for q in quoted)
+
+  def test_dossier_cut_inside_the_truncation_mark_keeps_it_unquotable(self):
+    value = "Total revenue 2024...[TRUNCATED]"
+    session = Session().start()
+    session.tool("run_code", {"code": value, "purpose": value}, value)
+    for limit in range(len("Total revenue 2024") + 1, len(value) + 1):
+      d = dossier_from_events(
+          session.rows,
+          profile=PROFILE,
+          reference_answer=value,
+          context={"note": value},
+          max_result_chars=limit,
+          max_arg_chars=limit,
+      )
+      quoted = _quoted(d)
+      assert "Total revenue 2024" in quoted
+      assert not any("..." in q or "[TRUNC" in q for q in quoted), limit
+
+  def test_task_of_a_run_without_rows_is_empty(self):
+    import dataclasses
+
+    from bigquery_agent_analytics.session_dossier import _task_messages
+
+    session = Session().start().tool("t", {}, "r")
+    for row in session.rows:
+      row["invocation_id"] = "inv-1"
+    facts = collect_session_facts(session.rows)
+    other = dataclasses.replace(facts, invocation_id="inv-2")
+    assert _task_messages(other) == []
+    d = build_session_dossier(other)
+    assert "(no task text recorded)" in d.text
+
+  def test_final_parts_read_from_the_latest_matching_turn(self):
+    # No invocation ids: an earlier turn split the same text in two
+    # parts; the run's own turn holds it as one part.
+    session = Session().start("First?").tool("t", {}, "r")
+    session.add(
+        "LLM_RESPONSE",
+        {"response": "text: 'The median is 42 mm.' | text: 'Source: 2024.'"},
+    )
+    session.add("USER_MESSAGE_RECEIVED", {"text": "Again?"})
+    session.add(
+        "LLM_RESPONSE",
+        {"response": "text: 'The median is 42 mm.\nSource: 2024.'"},
+    )
+    d = dossier_from_events(session.rows)
+    final = d.text[slice(*d.sections["final_response"])]
+    assert "The median is 42 mm.\nSource: 2024." in final
+    assert _quoted(d)[-1] == "The median is 42 mm.\nSource: 2024."

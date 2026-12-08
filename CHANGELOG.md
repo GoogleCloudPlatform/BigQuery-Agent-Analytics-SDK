@@ -84,10 +84,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`failure_judge` and `session_dossier` follow-ups from the #607 review
   (#609)** — quotes, request sizing, the task turn and judgement calls:
   - `verify_quote()` no longer accepts text the dossier or the producer
-    put inside a value: the newline between two text parts of a user
-    message or a model turn (so a quote cannot span an omitted image or
-    two answer parts), and the producer's trailing `...[TRUNCATED]` mark
-    on the task, a tool result, an error message or the final response.
+    put inside a value: the newline or ` | ` between two text parts of a
+    user message or a model turn (so a quote cannot span an omitted image
+    or two answer parts), and the producer's `...[TRUNCATED]` mark
+    wherever a value holds it, also when the dossier's own cut falls
+    inside it (the task, the expected answer and context values, a
+    tool's purpose, arguments, code and result, an error message, the
+    final response). For a user message the ADK plugin logs as a
+    `text_summary` (its text parts and function response labels joined
+    by ` | `) plus `content_parts`, the text parts are found in the
+    summary, so a quote cannot span an omitted image or file (an inline
+    `text/plain` file included) or a function response label; a summary
+    that does not match its parts in exactly one way (code entries, for
+    example) stays one value.
     The dossier text and digest are unchanged.
   - A zero-width space between two whitespace runs no longer makes a
     quote of that text impossible to match.
@@ -109,7 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `BigQueryJudgeBackend` settings (`endpoint`, `connection_id`,
     `temperature`, `max_output_tokens`, `max_request_bytes`,
     `is_remote_model`, `model_id`) are read-only; assigning one raises
-    `AttributeError` instead of skipping validation.
+    `AttributeError` instead of skipping validation. The `JudgeBackend`
+    protocol declares `model_id` as a read-only property to match.
   - Endpoints must be complete Vertex AI resource names or URLs
     (`projects/P/locations/L/publishers/X/models/M`, `.../endpoints/E` or
     `.../models/M`), and a project id may hold `.` only in a domain

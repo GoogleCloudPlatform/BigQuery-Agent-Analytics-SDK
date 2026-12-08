@@ -226,7 +226,11 @@ class JudgeBackend(Protocol):
   ``complete`` answers a batch, one reply per request key.
   """
 
-  model_id: str
+  @property
+  def model_id(self) -> str:
+    """The model the backend sends prompts to, recorded when a reply
+    does not name the model that answered."""
+    ...
 
   def complete(self, requests: Sequence[JudgeRequest]) -> Sequence[JudgeReply]:
     ...

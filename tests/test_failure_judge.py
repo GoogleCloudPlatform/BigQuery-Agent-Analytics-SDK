@@ -1453,6 +1453,132 @@ class TestIssue609:
     )
     assert "copied verbatim" in why
 
+  # Review of #775: the ADK plugin writes a user message as a
+  # text_summary (its text parts joined by " | ") plus content_parts, with
+  # an image only in the parts.
+
+  def test_quote_across_an_omitted_image_in_a_summary_rejected(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {"text_summary": "Find the median rainfall. | Use the 2024 rows only."},
+        content_parts=[
+            {"mime_type": "text/plain", "text": "Find the median rainfall."},
+            {"mime_type": "image/png", "uri": "gs://b/x.png"},
+            {"mime_type": "text/plain", "text": "Use the 2024 rows only."},
+        ],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert verify_quote("Find the median rainfall.", d) == "task"
+    assert verify_quote("Use the 2024 rows only.", d) == "task"
+    for quote in (
+        "rainfall. | Use the 2024",
+        "rainfall. Use the 2024",
+        "median rainfall. |",
+    ):
+      assert verify_quote(quote, d) is None
+
+  def test_quote_across_an_omitted_text_file_in_a_summary_rejected(self):
+    # The plugin logs a .txt file sent inline as a text/plain part whose
+    # text is [BINARY DATA]; the file is not in the summary.
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {"text_summary": "Find the median rainfall. | Use the 2024 rows only."},
+        content_parts=[
+            {"mime_type": "text/plain", "text": "Find the median rainfall."},
+            {"mime_type": "text/plain", "text": "[BINARY DATA]"},
+            {"mime_type": "text/plain", "text": "Use the 2024 rows only."},
+        ],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert verify_quote("Find the median rainfall.", d) == "task"
+    assert verify_quote("Use the 2024 rows only.", d) == "task"
+    assert verify_quote("rainfall. | Use the 2024", d) is None
+
+  def test_quote_into_a_function_response_label_rejected(self):
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {
+            "text_summary": (
+                "Find the median rainfall. | Use the 2024 rows only. |"
+                " Function response: approve"
+            )
+        },
+        content_parts=[
+            {"mime_type": "text/plain", "text": "Find the median rainfall."},
+            {"mime_type": "image/png", "uri": "gs://b/x.png"},
+            {"mime_type": "text/plain", "text": "Use the 2024 rows only."},
+            {
+                "mime_type": "application/json",
+                "text": "Function response: approve",
+            },
+        ],
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert verify_quote("Use the 2024 rows only.", d) == "task"
+    for quote in (
+        "rainfall. | Use the 2024",
+        "rows only. | Function response: approve",
+        "Function response: approve",
+    ):
+      assert verify_quote(quote, d) is None
+
+  def test_reference_cut_inside_the_truncation_mark_not_quotable(self):
+    ref = "Total revenue 2024...[TRUNCATED]"
+    session = Session().start().tool("t", {}, "r")
+    d = dossier_from_events(
+        session.rows, reference_answer=ref, max_result_chars=len(ref) - 1
+    )
+    assert verify_quote("revenue 2024...[TRUNCATED", d) is None
+    assert verify_quote("Total revenue 2024", d) == "reference"
+
+  def test_truncation_mark_cannot_be_quoted_anywhere(self):
+    mark = "...[TRUNCATED]"
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {"text_summary": f"Find the median rain{mark} | Use the 2024 rows."},
+        content_parts=[
+            {"mime_type": "text/plain", "text": f"Find the median rain{mark}"},
+            {"mime_type": "text/plain", "text": "Use the 2024 rows."},
+        ],
+    )
+    session.tool(
+        "run_code",
+        {"code": f"print(df.rain.median()){mark}", "purpose": f"median{mark}"},
+        f"exit code 0\n12.5{mark}",
+    )
+    session.tool("t", {"path": f"rain.csv{mark}", "n": 1}, "r")
+    session.add(
+        "LLM_RESPONSE",
+        {
+            "response": (
+                f"text: 'The median is 42 mm.{mark}' | text: 'Source: the"
+                " 2024 table.'"
+            )
+        },
+    )
+    d = dossier_from_events(session.rows, profile=PROFILE)
+    assert d.text.count(mark) == 6
+    for quote in ("[TRUNCATED]", f"rain{mark}", f"median(){mark}"):
+      assert verify_quote(quote, d) is None
+    assert verify_quote("Find the median rain", d) == "task"
+    assert verify_quote("print(df.rain.median())", d) == "step:1"
+    assert verify_quote('"n": 1, "path": "rain.csv', d) == "step:2"
+    assert verify_quote("The median is 42 mm.", d) == "final_response"
+
+  def test_backend_model_id_is_a_read_only_property(self):
+    import pathlib
+
+    prop = fj.JudgeBackend.__dict__["model_id"]
+    assert isinstance(prop, property) and prop.fset is None
+    docs = pathlib.Path(__file__).parents[1] / "docs" / "failure_diagnosis.md"
+    text = docs.read_text(encoding="utf-8")
+    assert "gemini-2.5-flash" not in text
+    assert f"# {fj.DEFAULT_ENDPOINT}" in text
+
   # c1-4a: complete resource names, and dots in a project only in its
   # domain prefix.
 

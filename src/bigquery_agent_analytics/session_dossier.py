@@ -124,8 +124,9 @@ class SessionDossier:
       values, run-ending error message, each step's purpose, arguments,
       code, result and error message, and the final response. Headings,
       labels, tool and event names, fences and cut markers are outside
-      them, as are the newlines joining the text parts of a message or
-      a model turn and the producer's ``...[TRUNCATED]`` mark.
+      them, as are the newlines or `` | `` joining the text parts of a
+      message or a model turn and the producer's ``...[TRUNCATED]`` mark
+      wherever a value holds it.
     cut_markers: every cut marker the text holds, in order.
     digest: a short hash of ``text``, usable as a cache key.
   """
@@ -395,16 +396,48 @@ def _value(value: Any) -> str:
   return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
 
 
+def _unmarked(text: str) -> list[tuple[str, bool]]:
+  """``text`` as ``(piece, quotable)`` pieces: the producer's truncation
+  mark, wherever it occurs, is a piece that is not quotable."""
+  pieces: list[tuple[str, bool]] = []
+  for i, piece in enumerate(text.split(_TRUNCATION_MARK)):
+    if i:
+      pieces.append((_TRUNCATION_MARK, False))
+    if piece:
+      pieces.append((piece, True))
+  return pieces
+
+
+def _cut_pieces(pieces: Sequence[tuple[str, bool]], limit: int) -> list[str]:
+  """Neutralized ``(text, quotable)`` pieces concatenated and cut at
+  ``limit``: each shown piece (or what is left of it) as a part, quotable
+  when its piece is, then any cut marker. Empty when the text is. A
+  piece cut short stays what it was, so a cut inside the producer's
+  truncation mark leaves none of it quotable."""
+  total = sum(len(text) for text, _ in pieces)
+  if not total:
+    return []
+  out: list[str] = []
+  room = limit
+  for text, quotable in pieces:
+    shown = text[:room]
+    if shown:
+      out.append(_Quoted(shown) if quotable else shown)
+    room -= len(shown)
+    if room <= 0:
+      break
+  if total > limit:
+    out.append(_marker(limit, total))
+  return out
+
+
 def _untrusted(value: Any, limit: int, *, one_line: bool = False) -> list[str]:
-  """A session value, neutralized and cut: the quotable text, then any
-  cut marker. Empty when the value is."""
+  """A session value, neutralized and cut: the quotable text (except for
+  the producer's truncation marks), then any cut marker. Empty when the
+  value is."""
   text = _value(value)
   text = _one_line(text) if one_line else neutralize(text)
-  if not text:
-    return []
-  if len(text) <= limit:
-    return [_Quoted(text)]
-  return [_Quoted(text[:limit]), _marker(limit, len(text))]
+  return _cut_pieces(_unmarked(text), limit)
 
 
 def _block(value: Any, limit: int, placeholder: str) -> list[str]:
@@ -413,43 +446,54 @@ def _block(value: Any, limit: int, placeholder: str) -> list[str]:
   return _fenced(parts) if parts else [placeholder + "\n"]
 
 
-def _logged(texts: Sequence[str], limit: int) -> list[str]:
-  """Text the producer logged, as one value: its parts (the text parts of
-  a message or a model turn) neutralized and joined by newlines, then cut.
-  Each part is quotable on its own; the newlines between parts and the
-  producer's truncation mark at the end are not. Empty when the text is.
-  """
+def _joined(texts: Sequence[str], joiner: str) -> list[tuple[str, bool]]:
+  """``texts`` as ``(text, quotable)`` segments, ``joiner`` between them."""
   segments: list[tuple[str, bool]] = []
   for text in texts:
     if segments:
-      segments.append(("\n", False))
-    segments.append((neutralize(text), True))
-  if segments and segments[-1][0].endswith(_TRUNCATION_MARK):
-    last = segments.pop()[0]
-    segments.append((last[: -len(_TRUNCATION_MARK)], True))
-    segments.append((_TRUNCATION_MARK, False))
-  total = sum(len(text) for text, _ in segments)
-  if not total:
-    return []
-  out: list[str] = []
-  room = limit
+      segments.append((joiner, False))
+    segments.append((text, True))
+  return segments
+
+
+def _logged(texts: Sequence[str], limit: int) -> list[str]:
+  """Text the producer logged, as one value: its parts (the text parts of
+  a message or a model turn) joined by newlines; see ``_logged_segments``.
+  """
+  return _logged_segments(_joined(texts, "\n"), limit)
+
+
+def _logged_segments(
+    segments: Sequence[tuple[str, bool]], limit: int
+) -> list[str]:
+  """Text the producer logged, as one value: ``(text, quotable)``
+  segments neutralized and concatenated, then cut. Each quotable segment
+  (a text part) is quotable on its own; the others (what joins the parts)
+  and the producer's truncation marks are not. Empty when the text is.
+  """
+  pieces: list[tuple[str, bool]] = []
   for text, quotable in segments:
-    piece = text[:room]
-    if piece:
-      out.append(_Quoted(piece) if quotable else piece)
-    room -= len(piece)
-    if room <= 0:
-      break
-  if total > limit:
-    out.append(_marker(limit, total))
-  return out
+    text = neutralize(text)
+    if quotable:
+      pieces.extend(_unmarked(text))
+    elif text:
+      pieces.append((text, False))
+  return _cut_pieces(pieces, limit)
 
 
 def _logged_block(
     texts: Sequence[str], limit: int, placeholder: str
 ) -> list[str]:
   """``_logged`` text fenced, or ``placeholder`` (not quotable) when empty."""
-  parts = _logged(texts, limit)
+  return _logged_segments_block(_joined(texts, "\n"), limit, placeholder)
+
+
+def _logged_segments_block(
+    segments: Sequence[tuple[str, bool]], limit: int, placeholder: str
+) -> list[str]:
+  """``_logged_segments`` text fenced, or ``placeholder`` (not quotable)
+  when empty."""
+  parts = _logged_segments(segments, limit)
   return _fenced(parts) if parts else [placeholder + "\n"]
 
 
@@ -484,6 +528,8 @@ def _task_messages(facts: SessionFacts) -> list[Span]:
   if own:
     return own
   run = [i for i, iid in enumerate(ids) if iid == facts.invocation_id]
+  if not run:
+    return []
   work = next(
       (i for i in run if spans[i].event_type not in _RUN_START_EVENTS),
       run[-1] + 1,
@@ -498,27 +544,173 @@ def _task_messages(facts: SessionFacts) -> list[Span]:
   return [spans[during[0]]] if during else []
 
 
-def _task_parts(facts: SessionFacts) -> Optional[list[str]]:
-  """The text of the run's first user message that has some: one value,
-  or its text parts."""
+def _task_segments(facts: SessionFacts) -> Optional[list[tuple[str, bool]]]:
+  """The text of the run's first user message that has some, as
+  ``(text, quotable)`` segments: one value, or its text parts and what
+  joins them."""
   for span in _task_messages(facts):
     if isinstance(span.content, str) and span.content.strip():
-      return [span.content]
+      return [(span.content, True)]
     content = span.content if isinstance(span.content, Mapping) else {}
     for key in ("text", "text_summary", "raw"):
       value = content.get(key)
       if isinstance(value, str) and value.strip():
-        return [value]
+        if key == "text_summary":
+          aligned = _summary_segments(value, span.content_parts)
+          if aligned is not None:
+            return aligned
+        return [(value, True)]
     texts = [
         part.text
         for part in span.content_parts or ()
         if isinstance(part.text, str) and part.text.strip()
     ]
     if texts:
-      return texts
+      return _joined(texts, "\n")
     if any(value not in (None, "") for value in content.values()):
-      return [_value(content)]
+      return [(_value(content), True)]
   return None
+
+
+# What the ADK plugin puts between the parts of a message's text_summary.
+_SUMMARY_JOINER = " | "
+
+# The text the ADK plugin gives an inline blob part (an image, or a file
+# such as a .txt attachment, whose mime type may be text/plain); the
+# blob is not in the message's text_summary.
+_BLOB_TEXTS = frozenset(
+    ("[BINARY DATA]", "[UPLOAD FAILED]", "[MEDIA OFFLOADED]")
+)
+
+# The summary entry the ADK plugin writes for a function response part.
+_FUNCTION_RESPONSE = "Function response: "
+
+# More parts than this are not aligned (the search recurses per part).
+_MAX_SUMMARY_PARTS = 256
+
+_Segments = tuple[tuple[str, bool], ...]
+
+
+def _summary_entries(part: Any) -> list[Optional[tuple[str, bool]]]:
+  """What ``part`` may have put in its message's ``text_summary``: None
+  for nothing, else a ``(text, quotable)`` entry.
+
+  An inline text part puts its text (quotable). A part with the text of
+  an inline blob may be a blob (nothing) or a text part with that very
+  text. A function response puts its label (not quotable); another JSON
+  part (a function call) puts nothing. Any other part (an image, a file
+  or an offloaded part, all with a URI or another mime type) puts
+  nothing.
+  """
+  text = part.text
+  if not isinstance(text, str) or not text or part.uri:
+    return [None]
+  if part.mime_type == "text/plain":
+    entry = (text, True)
+    return [None, entry] if text in _BLOB_TEXTS else [entry]
+  if part.mime_type == "application/json" and text.startswith(
+      _FUNCTION_RESPONSE
+  ):
+    return [None, (text, False)]
+  return [None]
+
+
+def _summary_segments(
+    summary: str, parts: Optional[Sequence[Any]]
+) -> Optional[list[tuple[str, bool]]]:
+  """``summary`` as segments of the message's parts, or None.
+
+  The ADK plugin writes a message's ``text_summary`` as the entries of
+  its parts (see ``_summary_entries``) joined by `` | ``, cut at its
+  length limit and then marked ``...[TRUNCATED]``; an image, a file or
+  an offloaded part is only in ``content_parts``. When the parts, in
+  order, give exactly the summary in one way, each text part is a
+  quotable segment, and the joiners, the labels and a cut's mark are
+  not, so a quote cannot span two parts or an omitted image or file.
+  Any other summary (a part kind it does not hold, such as code, a
+  part missing from it, no text part, two ways to read it, more than
+  ``_MAX_SUMMARY_PARTS`` parts) gives None: the summary is then one
+  value.
+  """
+  options = [_summary_entries(part) for part in parts or ()]
+  if len(options) > _MAX_SUMMARY_PARTS or not any(
+      entry for entries in options for entry in entries
+  ):
+    return None
+  cut = summary.endswith(_TRUNCATION_MARK)
+  aligned = _aligned(summary, options, cut=False)
+  if aligned is None and cut:
+    aligned = _aligned(summary[: -len(_TRUNCATION_MARK)], options, cut=True)
+    if aligned is not None:
+      aligned = (*aligned, (_TRUNCATION_MARK, False))
+  if aligned is None or not any(quotable for _, quotable in aligned):
+    return None
+  segments = list(aligned)
+  # The segments are neutralized one by one; keep the rendered text.
+  if "".join(neutralize(text) for text, _ in segments) != neutralize(summary):
+    return None
+  return segments
+
+
+def _aligned(
+    shown: str,
+    options: Sequence[Sequence[Optional[tuple[str, bool]]]],
+    *,
+    cut: bool,
+) -> Optional[_Segments]:
+  """The one way the parts' entries (``options``, in order) give
+  ``shown`` as segments, or None (no way, or ways that differ).
+
+  With ``cut``, ``shown`` is what the producer kept of a longer text:
+  the entries must give more than ``shown``, which may end inside an
+  entry or a joiner; the segments stop where it does.
+  """
+  memo: dict[tuple[int, int, bool], frozenset[_Segments]] = {}
+
+  def rest(i: int, pos: int, first: bool) -> frozenset[_Segments]:
+    # The distinct segmentations of shown[pos:] by parts i onward; at
+    # most two, as two already mean no single one.
+    key = (i, pos, first)
+    if key in memo:
+      return memo[key]
+    found: set[_Segments] = set()
+    if pos == len(shown):
+      later = options[i:]
+      if cut:
+        # The producer cut here only if more text followed.
+        more = any(entry for entries in later for entry in entries)
+      else:
+        more = not all(None in entries for entries in later)
+      if (cut and more) or (not cut and not more):
+        found.add(())
+    elif i < len(options):
+      for entry in options[i]:
+        if entry is None:
+          found |= rest(i + 1, pos, first)
+        else:
+          text, quotable = entry
+          pieces = ((text, quotable),)
+          if not first:
+            pieces = ((_SUMMARY_JOINER, False), *pieces)
+          whole = "".join(piece for piece, _ in pieces)
+          if shown.startswith(whole, pos):
+            for tail in rest(i + 1, pos + len(whole), False):
+              found.add((*pieces, *tail))
+          elif cut and whole.startswith(shown[pos:]):
+            room = len(shown) - pos
+            kept: list[tuple[str, bool]] = []
+            for piece, q in pieces:
+              if room > 0:
+                kept.append((piece[:room], q))
+              room -= len(piece)
+            found.add(tuple(kept))
+        if len(found) > 1:
+          break
+    memo[key] = frozenset(found)
+    return memo[key]
+
+  found = rest(0, 0, True)
+  return next(iter(found)) if len(found) == 1 else None
 
 
 def _head(
@@ -533,8 +725,8 @@ def _head(
   if task is not None:
     body = _block(task, limit, "(no task text recorded)")
   else:
-    body = _logged_block(
-        _task_parts(facts) or [], limit, "(no task text recorded)"
+    body = _logged_segments_block(
+        _task_segments(facts) or [], limit, "(no task text recorded)"
     )
   parts.append(("task", ["\n## Task\n", *body]))
   if facts.reference_answer is not None:
@@ -649,7 +841,9 @@ def _final_section(facts: SessionFacts, limit: int) -> tuple[str, list[str]]:
 def _final_parts(facts: SessionFacts) -> list[str]:
   """The final response as the text parts of the model turn it was read
   from, when it joins several (``Trace.final_response`` joins them with
-  newlines); else the response as one part."""
+  newlines); else the response as one part. That turn is the run's
+  latest one in the plugin's encoding that gives this answer; an earlier
+  turn with the same text is never read."""
   final = facts.final_response
   for span in reversed(facts.spans):
     if span.event_type not in _RESPONSE_ROWS or not facts.in_run(
@@ -670,6 +864,7 @@ def _final_parts(facts: SessionFacts) -> list[str]:
     if turn is not None and len(turn.texts) > 1:
       if "\n".join(turn.texts) == final:
         return list(turn.texts)
+    break
   return [final]
 
 
