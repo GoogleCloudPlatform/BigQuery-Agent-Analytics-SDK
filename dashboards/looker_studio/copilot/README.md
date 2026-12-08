@@ -47,8 +47,9 @@ integration (no Linking API calls, no connectors, and no network requests).
   its members together, so a tool invocation that used two folded tools
   counts once. Slice shares are shares of the slices drawn. The centre of a
   distinct-count pie is labelled "Distinct total": the distinct count over the
-  same rows as the slices (rows with no value for the grouping are left out of
-  both), which can be less than the sum of the slices because slices can
+  rows of the slices drawn (every member when the tail folds into "Other",
+  only the drawn members of a top-N pie, and never rows with no value for the
+  grouping), which can be less than the sum of the slices because slices can
   share members.
 - **Numbers are close to, not identical to, BigQuery.** Percentile values
   (P50, P75, P90, P95, P99) use a nearest-rank percentile, while the generated

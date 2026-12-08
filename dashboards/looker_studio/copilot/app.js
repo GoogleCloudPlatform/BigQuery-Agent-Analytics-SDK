@@ -743,7 +743,7 @@
     const toolLatency = [];
     // LLM calls are distinct trace/span pairs; a row without a span ID counts
     // on its own. Tool invocations are distinct invocation IDs among
-    // TOOL_COMPLETED rows. Both match the published report.
+    // TOOL_COMPLETED rows that name a tool. Both match the published report.
     const llmCallKeys = new Set();
     let llmCallsWithoutSpan = 0;
     const toolInvocationIds = new Set();
@@ -1106,20 +1106,22 @@
     return 'agent';
   }
 
-  // A percentile right next to time-to-first-token wording, in either order.
+  // A percentile right next to time-to-first-token wording, in either order;
+  // the percentile is captured (group 1 or 2) so "p50 LLM latency and p99
+  // ttft" pairs 99 with ttft rather than the first percentile in the prompt.
   const TTFT_PERCENTILE_RE = new RegExp(
-      '\\bp(?:50|75|90|95|99)\\s+(?:ttft|time to first token|first token)\\b|' +
-      '\\b(?:ttft|time to first token|first token)\\s+p(?:50|75|90|95|99)\\b');
+      '\\bp(50|75|90|95|99)\\s+(?:ttft|time to first token|first token)\\b|' +
+      '\\b(?:ttft|time to first token|first token)\\s+p(50|75|90|95|99)\\b');
 
   function detectMetric(ql) {
     const tool = /\btools?\b/.test(ql);
-    const pct = ql.match(/\bp(50|75|90|95|99)\b/);
     // Time to first token wins over generic "latency" wording when the
     // percentile sits right next to it, in either order ("p99 ttft", "ttft p99",
     // "p99 ttft latency"), unless tool latency is meant. "p95 LLM latency and
     // time to first token" stays LLM latency.
-    if (pct && TTFT_PERCENTILE_RE.test(ql) && !/\btool latency\b/.test(ql)) {
-      return `p${pct[1]}_ttft`;
+    const ttftPct = ql.match(TTFT_PERCENTILE_RE);
+    if (ttftPct && !/\btool latency\b/.test(ql)) {
+      return `p${ttftPct[1] || ttftPct[2]}_ttft`;
     }
     if (/\bp50\b/.test(ql) && /\blatency\b/.test(ql)) {
       return tool ? 'p50_tool_latency' : 'p50_llm_latency';
@@ -1155,8 +1157,11 @@
     return 'events';
   }
 
-  // The latency percentile a prompt asks for ("p99 latency"), or 95.
+  // The latency percentile a prompt asks for ("p99 latency"), or 95. For a
+  // first-token prompt it is the percentile next to the first-token wording.
   function detectPercentile(ql) {
+    const t = detectLatencyFamily(ql) === 'ttft' ? ql.match(TTFT_PERCENTILE_RE) : null;
+    if (t) return Number(t[1] || t[2]);
     const m = ql.match(/\bp(50|75|90|95|99)\b/);
     return m ? Number(m[1]) : 95;
   }
@@ -1688,9 +1693,16 @@
     }
     if (!root || typeof root.querySelectorAll !== 'function') return;
     const target = Array.from(root.querySelectorAll('[aria-label]') || []).find((n) =>
+        typeof n.getAttribute === 'function' &&
         n.getAttribute('aria-label') === key.label &&
         n.getAttribute('tabindex') !== '-1');
-    if (target && typeof target.focus === 'function') target.focus();
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+    } else if (key.scope === 'focusModal') {
+      // The member left the redrawn chart; keep focus inside the open dialog.
+      const close = document.getElementById('btnCloseFocus');
+      if (close && typeof close.focus === 'function') close.focus();
+    }
   }
 
   function emptyStateHtml() {
@@ -1985,15 +1997,16 @@
     }
     // Shares are of the slices drawn, so the ring is always full.
     const total = items.reduce((a, d) => a + d.value, 0) || 1;
-    // The centre total of a distinct count is the distinct count over the same
-    // rows as the slices (rows with no value for the dimension are left out of
-    // both). Slices can share members, so it can be less than their sum, and
-    // its label says so.
-    const sliceRows = (rows || []).filter((r) => {
-      const v = r[vis.dim];
-      return v !== '' && v !== null && v !== undefined;
-    });
-    const centreTotal = distinct && rows ? summarize(sliceRows)[vis.metric] : total;
+    // The centre total of a distinct count is the distinct count over the rows
+    // of the slices drawn: every member when the tail folds into "Other", or
+    // only the drawn members of a top-N or unfolded pie. Rows with no value for
+    // the dimension are in no slice, so they are left out too. Slices can share
+    // members, so it can be less than their sum, and its label says so.
+    const drawnLabels = new Set(
+        (foldsOther(vis) && positive.length > MAX_SLICES ? positive : items)
+            .filter((d) => !d.isOther).map((d) => d.label));
+    const centreTotal = distinct && rows ?
+        summarize(rowsOf(drawnLabels))[vis.metric] : total;
     const centreLabel = distinct ? 'Distinct total' : 'Total';
     const active = state.crossFilters[vis.dim];
     const R = 64, r = 40, cx = 82, cy = 82;

@@ -1269,6 +1269,51 @@ check(kpiValue('Tool Invocations') === '2',
 check(/>2<\/text><text[^>]*>Distinct total</.test(bodyOf('Tool Invocations')),
     'the pie centre counts the same rows as its slices');
 
+// #778 review: a centre that must leave out rows with no value for the
+// grouping, independent of the metric's own filters. One LLM call has a
+// model and one has none: the KPI counts 2, the "by Model" pie centre 1.
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't', span_id: 'with-model', attributes: {model: 'm1'}},
+  {timestamp: '2026-07-16T10:00:01Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't', span_id: 'no-model'},
+]));
+ask('LLM interactions and model usage over time');
+check(kpiValue('LLM Calls') === '2', `both calls are LLM calls: ${kpiValue('LLM Calls')}`);
+check(/>1<\/text><text[^>]*>Distinct total</.test(bodyOf('LLM Calls by Model')),
+    `the LLM Calls by Model centre leaves out the call with no model: ${
+        (bodyOf('LLM Calls by Model').match(/>(\d+)<\/text><text[^>]*>Distinct total</) ||
+         ['', 'none'])[1]}`);
+
+// #778 review: a top-N pie (no "Other") counts only the members it draws.
+// Seven users with one session each; "Top 5 Users by Sessions" as a pie
+// draws 5, so its centre is 5, not 7.
+importRows(JSON.stringify(Array.from({length: 7}, (_, i) => ({
+  timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent: 'a',
+  user_id: `user-${i + 1}`, session_id: `sess-${i + 1}`, span_id: `u${i}`}))));
+ask('User analytics: top users by sessions and events');
+setType('Top 5 Users by Sessions', 'donut');
+{
+  const pie = bodyOf('Top 5 Users by Sessions');
+  check(!/Other \(/.test(pie) && />5<\/text><text[^>]*>Distinct total</.test(pie),
+      `a top-5 pie's centre counts only the 5 drawn users: ${
+          (pie.match(/>(\d+)<\/text><text[^>]*>Distinct total</) || ['', 'none'])[1]}`);
+}
+els.btnResetPage.fire('click');
+
+// #778 review: two percentiles in one prompt pair each with its own phrase.
+importRows(JSON.stringify(Array.from({length: 20}, (_, i) => ({
+  timestamp: `2026-07-16T10:00:${String(i).padStart(2, '0')}Z`,
+  event_type: 'LLM_RESPONSE', agent: 'p', span_id: `q${i}`, attributes: {model: 'm'},
+  latency_ms: {total_ms: (i + 1) * 10, time_to_first_token_ms: (i + 1) * 2}}))));
+ask('Add p50 LLM latency and p99 ttft by model');
+check(activeVisuals()[0].metric === 'p99_ttft',
+    `"p50 LLM latency and p99 ttft" adds P99 first token: ${activeVisuals()[0].metric}`);
+ask('Show p50 LLM latency and p99 ttft by model');
+check(activeVisuals().some((v) => v.metric === 'p99_ttft' && v.dim === 'model'),
+    '"p50 LLM latency and p99 ttft" builds the P99 first-token page');
+els.btnResetPage.fire('click');
+
 // A shared LLM call in two folded models counts once in Other.
 importRows(JSON.stringify([
   ...Array.from({length: 5}, (_, i) => ({
@@ -1320,6 +1365,17 @@ ask('Token consumption and cache hit rate by agent');
   if (bar) bar.fire('keydown', {key: 'Enter'});
   check(focusedEl === target, 'keyboard focus returns to the member after a cross-filter');
   document.querySelectorAll = savedQsa;
+  delete document.activeElement;
+  els.btnClearFilters.fire('click');
+
+  // In the Focus dialog, a member that leaves the redrawn chart hands focus to
+  // the dialog's Close button instead of dropping it.
+  document.activeElement = {getAttribute: (a) => (a === 'aria-label' ? 'Filter by gone' : null),
+    closest: (s) => (s === '#focusModal' ? els.focusModal : null)};
+  focusedEl = null;
+  if (bar) bar.fire('keydown', {key: 'Enter'});
+  check(focusedEl === els.btnCloseFocus,
+      'a member that leaves the Focus dialog chart moves focus to its Close button');
   delete document.activeElement;
   els.btnClearFilters.fire('click');
 }
