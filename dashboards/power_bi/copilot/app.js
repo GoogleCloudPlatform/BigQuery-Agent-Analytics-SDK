@@ -2475,6 +2475,16 @@
     if (!file) return;
     const seq = ++readSeq;
     reading = true;
+    const status = $('importStatus');
+    const failed = (why) => {
+      if (seq !== readSeq) return;  // Only the latest read reports.
+      reading = false;
+      status.style.color = 'var(--error)';
+      status.textContent = `Couldn't read that file${why ? ` (${why})` : ''}; ` +
+          (importedFileText !== null ?
+              'the previously loaded text is still in the box.' :
+              'the box is unchanged.');
+    };
     const reader = new FileReader();
     reader.onload = () => {
       if (seq !== readSeq) return;  // A later file or an edit superseded it.
@@ -2482,12 +2492,20 @@
       importedFileText = String(reader.result);
       $('importText').value = importedFileText;
     };
-    reader.onerror = () => {
+    reader.onerror = () => failed(reader.error && reader.error.message);
+    // Any end of the read (load, error, or abort) stops the waiting state, so
+    // Apply never stays on "Still reading" for a read that has finished.
+    reader.onloadend = () => {
       if (seq === readSeq) reading = false;
     };
-    reader.readAsText(file);
-    // Lets the same file be chosen again after the box was edited.
-    e.target.value = '';
+    try {
+      reader.readAsText(file);
+    } catch (err) {
+      failed(err && err.message);
+    } finally {
+      // Lets the same file be chosen again after the box was edited.
+      e.target.value = '';
+    }
   });
   $('btnApplyImport').addEventListener('click', () => {
     const status = $('importStatus');

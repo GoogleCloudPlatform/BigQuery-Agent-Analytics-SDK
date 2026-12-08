@@ -1106,7 +1106,8 @@ const declaresFirst = (sqlText) => {
   // be backticked.
   const declared = statements.flatMap((st) => {
     const m = st.match(/^DECLARE\s+((?:`[^`]+`|\w+)(?:\s*,\s*(?:`[^`]+`|\w+))*)/i);
-    return m ? m[1].split(',').map((n) => n.trim().replace(/^`|`$/g, '').toLowerCase()) : [];
+    return m ? (m[1].match(/`[^`]+`|\w+/g) || [])
+        .map((n) => n.replace(/^`|`$/g, '').toLowerCase()) : [];
   });
   return lastDeclare >= 0 && (firstOther < 0 || lastDeclare < firstOther) &&
       declared.includes('window_end') && declared.includes('present');
@@ -1246,6 +1247,71 @@ check(declaresFirst(els.sqlModalCode.textContent),
   const latest = parseCsvRows(downloads[downloads.length - 1])[0];
   check(latest && latest.agent === 'second' && latest.error_message === 'a;\rb',
       `only the latest file read counts: ${JSON.stringify(latest && latest.agent)}`);
+
+  // #768: an edit made while a read is pending wins over the stale read.
+  {
+    const pending = [];
+    global.FileReader = class {
+      readAsText(file) {
+        this.result = file.text;
+        pending.push(this);
+      }
+    };
+    const typed = crFile.replace('file,', 'typed,');
+    els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'a.csv'}});
+    els.importText.value = typed;
+    els.importText.fire('input');
+    pending[0].onload();  // Finishes after the edit and must be ignored.
+    // The box reports CR and CRLF as LF, like a browser textarea.
+    check(els.importText.value === typed.replace(/\r\n?/g, '\n'),
+        'a stale read does not overwrite an edit');
+    els.btnApplyImport.fire('click');
+    els.btnExportCsv.fire('click');
+    const row = parseCsvRows(downloads[downloads.length - 1])[0];
+    check(row && row.agent === 'typed',
+        `the edit is imported, not the stale file: ${JSON.stringify(row && row.agent)}`);
+
+    // A failed latest read says so, and Apply then imports what the box shows
+    // (the previously loaded file).
+    els.importFile.fire('change', {target: {files: [{text: otherFile}], value: 'b.csv'}});
+    pending[1].onload();
+    els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'c.csv'}});
+    pending[2].error = {message: 'permission denied'};
+    pending[2].onerror();
+    check(/Couldn't read that file \(permission denied\); the previously loaded text is still in the box/
+        .test(els.importStatus.textContent),
+        `a failed read reports it: ${els.importStatus.textContent}`);
+    els.btnApplyImport.fire('click');
+    check(!/Still reading/.test(els.importStatus.textContent),
+        'Apply does not wait after a failed read');
+    els.btnExportCsv.fire('click');
+    const afterError = parseCsvRows(downloads[downloads.length - 1])[0];
+    check(afterError && afterError.agent === 'second',
+        `after a failed read the previously loaded text is imported: ${
+            JSON.stringify(afterError && afterError.agent)}`);
+
+    // A read that ends without load or error (an abort) stops the wait.
+    els.importFile.fire('change', {target: {files: [{text: crFile}], value: 'd.csv'}});
+    pending[3].onloadend();
+    els.btnApplyImport.fire('click');
+    check(!/Still reading/.test(els.importStatus.textContent),
+        'a read that ends without load or error does not leave Apply waiting');
+
+    // readAsText throwing reports the failure and still clears the control.
+    global.FileReader = class {
+      readAsText() {
+        throw new Error('not readable');
+      }
+    };
+    const thrown = {files: [{text: crFile}], value: 'e.csv'};
+    els.importFile.fire('change', {target: thrown});
+    check(/Couldn't read that file \(not readable\)/.test(els.importStatus.textContent) &&
+        thrown.value === '', 'a throwing read reports it and clears the control');
+    els.btnApplyImport.fire('click');
+    check(!/Still reading/.test(els.importStatus.textContent),
+        'Apply does not wait after a throwing read');
+    global.FileReader = RealReader;
+  }
 }
 
 if (failures.length) {
