@@ -1023,11 +1023,13 @@ ask('Tool usage: tool calls by agent and the tool mix');
 check(kpiValue('Tool Invocations') === '1',
     `one invocation with two completions and an error is 1 tool invocation: ${
         kpiValue('Tool Invocations')}`);
-check(/COUNT\(DISTINCT IF\(event_type = 'TOOL_COMPLETED', NULLIF\(invocation_id, ''\), NULL\)\) AS tool_invocations/
-    .test(kpiSql(showSql())), 'tool invocations SQL counts distinct invocation IDs');
-check(/COUNT\(DISTINCT NULLIF\(session_id, ''\)\)/.test(JSON.stringify(showSql())) ||
-    /NULLIF\(session_id/.test(els.metricDefsList.innerHTML),
-    'distinct ID counts skip empty IDs in SQL');
+check(/COUNT\(DISTINCT IF\(event_type = 'TOOL_COMPLETED' AND NULLIF\(tool, ''\) IS NOT NULL, NULLIF\(invocation_id, ''\), NULL\)\) AS tool_invocations/
+    .test(kpiSql(showSql())), 'tool invocations SQL counts distinct invocation IDs that name a tool');
+for (const col of ['session_id', 'user_id', 'trace_id']) {
+  const defs = els.metricDefsList.innerHTML.replace(/&#39;|&#x27;/g, '\'');
+  check(new RegExp(`COUNT\\(DISTINCT NULLIF\\(${col}, ''\\)\\)`).test(defs),
+      `distinct ${col} counts skip empty IDs in SQL`);
+}
 
 // 2. "by agent for model m1" groups by agent and filters to m1.
 importRows(JSON.stringify([
@@ -1042,6 +1044,9 @@ ask('LLM calls by agent for model m1');
   check(v.dim === 'agent' && v.metric === 'llm_calls',
       `"by agent for model m1" groups by agent: ${v.dim} / ${v.metric}`);
   check(/model = 'm1'/.test(showSql()), '"for model m1" filters to m1');
+  const body = bodyOf('LLM Calls by Agent');
+  check(/>a1</.test(body) && !/>a2</.test(body),
+      '"for model m1" leaves only model m1\'s agent on the chart');
 }
 els.btnResetPage.fire('click');
 
@@ -1079,6 +1084,10 @@ check(!/[+-]\d+(\.\d+)?(%| pts)/.test(
     els.kpiGrid.innerHTML.replace(/class="kpi-value[\s\S]*?<\/div>/g, '')),
     'data that starts on the previous window\'s first day shows no delta');
 check(/AS previous_window_covered;/.test(showSql()), 'SQL returns previous_window_covered');
+// A 7-day window's previous window starts 13 days before window_end; data
+// must exist before that day.
+check(/WHERE timestamp < TIMESTAMP\(DATE_SUB\(window_end, INTERVAL 13 DAY\), 'UTC'\)\)\n  AS previous_window_covered;/
+    .test(showSql()), 'previous_window_covered checks for data before the previous window');
 els.btnResetPage.fire('click');
 
 // 5. A missing span_id stays missing in the Trace Inspector and the export.
@@ -1170,10 +1179,11 @@ ask('Tool usage: tool calls by agent and the tool mix');
   // Shares are of 5 + 2 = 7; summing would give Other 3 of 8.
   check(/>28\.6%</.test(pie) && !/>37\.5%</.test(pie),
       'the Other slice counts a shared invocation once');
-  check(/>7<\/text><text[^>]*>Total</.test(pie), 'the centre total is the distinct total (7)');
+  check(/>7<\/text><text[^>]*>Distinct total</.test(pie),
+      'the centre total is the distinct total (7)');
   const pieSql = visualSql(showSql(), 'Tool Invocations');
   check(/JOIN labeled USING \(tool\)/.test(pieSql) &&
-      /COUNT\(DISTINCT IF\(event_type = 'TOOL_COMPLETED', NULLIF\(invocation_id, ''\), NULL\)\) AS tool_invocations/
+      /COUNT\(DISTINCT IF\(event_type = 'TOOL_COMPLETED' AND NULLIF\(tool, ''\) IS NOT NULL, NULLIF\(invocation_id, ''\), NULL\)\) AS tool_invocations/
           .test(pieSql),
       'the pie SQL counts the folded label again instead of summing');
 }
@@ -1201,10 +1211,130 @@ setType('Token Usage by Agent', 'table');
       (e.listeners.click || []).length && !(e.listeners.mousemove || []).length);
   check(btn !== undefined, 'the cell filter button is bound');
   if (btn) {
-    btn.fire('click', {stopPropagation() {}});
+    let stopped = 0;
+    btn.fire('click', {stopPropagation() { stopped++; }});
     check(/filter-pill/.test(els.filterPills.innerHTML), 'the cell filter button cross-filters');
+    check(stopped === 1, 'the cell filter button stops the row click (no double toggle)');
   }
   els.btnClearFilters.fire('click');
+  check(!(card.matched || []).some((e) => e.dataset.idx !== undefined &&
+      (e.listeners.mousemove || []).length && (e.listeners.keydown || []).length),
+      'table rows have no keyboard handler of their own (the cell button has it)');
+}
+
+// ===== Follow-ups from #767 =====
+
+// "by day" groups by date (a regression on the custom-page path), but a time
+// window such as "last 7 days" without "by" does not.
+els.btnResetSample.fire('click');
+ask('events by day over time');
+check(activeVisuals()[0].dim === 'event_date',
+    `"events by day over time" groups by date: ${activeVisuals()[0].dim}`);
+ask('Show events in the last 7 days');
+check(activeVisuals()[0].dim === 'agent',
+    `"events in the last 7 days" is not grouped by date: ${activeVisuals()[0].dim}`);
+els.btnResetPage.fire('click');
+
+// Time-to-first-token percentiles match in either order, and "latency" in the
+// wording doesn't turn them into LLM latency (page and added chart).
+importRows(JSON.stringify(Array.from({length: 20}, (_, i) => ({
+  timestamp: `2026-07-16T10:00:${String(i).padStart(2, '0')}Z`,
+  event_type: 'LLM_RESPONSE', agent: 'p', span_id: `f${i}`, attributes: {model: 'm'},
+  latency_ms: {total_ms: (i + 1) * 10, time_to_first_token_ms: (i + 1) * 2}}))));
+ask('ttft p99 by model');
+check(activeVisuals().some((v) => v.metric === 'p99_ttft' && v.dim === 'model'),
+    '"ttft p99 by model" charts P99 time to first token by model');
+ask('Add p99 ttft latency by model');
+{
+  const added = activeVisuals()[0];  // Added charts go to the top of the page.
+  check(added.metric === 'p99_ttft' && /Time to First Token/.test(added.title),
+      `"Add p99 ttft latency by model" adds a first-token chart: ${added.metric} / ${added.title}`);
+}
+els.btnResetPage.fire('click');
+
+// Tool invocations need a tool name, as in the published report, and a pie's
+// centre counts the same rows as its slices.
+importRows(JSON.stringify([
+  {timestamp: '2026-07-16T10:00:00Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: 'named-1', content: {tool: 'tool-a'}},
+  {timestamp: '2026-07-16T10:00:01Z', event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: 'named-2', content: {tool: 'tool-b'}},
+  ...Array.from({length: 3}, (_, i) => ({
+    timestamp: `2026-07-16T10:00:0${2 + i}Z`, event_type: 'TOOL_COMPLETED', agent: 'a',
+    invocation_id: `unnamed-${i}`})),
+]));
+ask('Tool usage: tool calls by agent and the tool mix');
+check(kpiValue('Tool Invocations') === '2',
+    `rows without a tool name are not tool invocations: ${kpiValue('Tool Invocations')}`);
+check(/>2<\/text><text[^>]*>Distinct total</.test(bodyOf('Tool Invocations')),
+    'the pie centre counts the same rows as its slices');
+
+// A shared LLM call in two folded models counts once in Other.
+importRows(JSON.stringify([
+  ...Array.from({length: 5}, (_, i) => ({
+    timestamp: `2026-07-16T10:00:0${i}Z`, event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't', span_id: `s${i}`, attributes: {model: `model-${i + 1}`}})),
+  {timestamp: '2026-07-16T10:00:05Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't', span_id: 'shared', attributes: {model: 'model-6'}},
+  {timestamp: '2026-07-16T10:00:06Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't', span_id: 'shared', attributes: {model: 'model-7'}},
+  {timestamp: '2026-07-16T10:00:07Z', event_type: 'LLM_RESPONSE', agent: 'a',
+    trace_id: 't', span_id: 's8', attributes: {model: 'model-8'}},
+]));
+ask('LLM interactions and model usage over time');
+{
+  const pie = bodyOf('LLM Calls by Model');
+  // Other = models 6-8 = 2 distinct calls of 7; summing would give 3 of 8.
+  check(/Other \(3\)/.test(pie) && />28\.6%</.test(pie) && !/>37\.5%</.test(pie),
+      'the LLM Calls Other slice counts a shared call once');
+}
+
+// Donut members are one tab stop each (the legend row); the slice is not.
+els.btnResetSample.fire('click');
+ask('Tool usage: tool calls by agent and the tool mix');
+{
+  const pie = bodyOf('Tool Invocations');
+  check(/class="chart-slice"[^>]*tabindex="-1"/.test(pie) &&
+      /class="donut-legend-row"[^>]*tabindex="0"/.test(pie),
+      'donut slices are not tab stops; legend rows are');
+}
+
+// Keyboard focus comes back to the same member after a cross-filter redraw.
+ask('Token consumption and cache hit rate by agent');
+{
+  const visId = activeVisuals().find((v) => v.title === 'Token Usage by Agent').id;
+  const label = 'Filter by some-agent';
+  const target = {getAttribute: (a) => (a === 'aria-label' ? label : null),
+    focus() { focusedEl = target; }};
+  const root = {querySelectorAll: (s) => (s === '[aria-label]' ? [target] : [])};
+  const focusBtn = {dataset: {focus: visId}, closest: (s) => (s === '.vis-card' ? root : null)};
+  const card = {querySelector: (s) => (s === '[data-focus]' ? {dataset: {focus: visId}} : null)};
+  const savedQsa = document.querySelectorAll;
+  document.activeElement = {getAttribute: (a) => (a === 'aria-label' ? label : null),
+    closest: (s) => (s === '.vis-card' ? card : null)};
+  document.querySelectorAll = (s) => (s === '[data-focus]' ? [focusBtn] : savedQsa(s));
+  const body = cardFor('Token Usage by Agent').querySelector('.vis-body');
+  const bar = (body.matched || []).find((e) => e.dataset.idx !== undefined &&
+      (e.listeners.keydown || []).length);
+  focusedEl = null;
+  if (bar) bar.fire('keydown', {key: 'Enter'});
+  check(focusedEl === target, 'keyboard focus returns to the member after a cross-filter');
+  document.querySelectorAll = savedQsa;
+  delete document.activeElement;
+  els.btnClearFilters.fire('click');
+}
+
+// Closing the Focus dialog after a redraw focuses the new Focus button.
+{
+  const visId = activeVisuals().find((v) => v.title === 'Token Usage by Agent').id;
+  const opener = cardFor('Token Usage by Agent').querySelector('[data-focus]');
+  (opener.listeners.click || []).forEach((fn) => fn({}));
+  opener.isConnected = false;
+  const fresh = new StubElement();
+  document.querySelector = (s) => (s === `[data-focus="${visId}"]` ? fresh : null);
+  els.btnCloseFocus.fire('click');
+  check(focusedEl === fresh, 'closing Focus after a redraw focuses the new Focus button');
+  delete document.querySelector;
 }
 
 if (failures.length) {

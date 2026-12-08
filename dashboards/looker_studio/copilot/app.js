@@ -278,12 +278,12 @@
       sql: 'COUNTIF(event_type IN (\'TOOL_COMPLETED\', \'TOOL_ERROR\'))',
     },
     // As in the published report (oracle/queries/usage-tool-invocations.sql):
-    // distinct invocation IDs among TOOL_COMPLETED rows.
+    // distinct invocation IDs among TOOL_COMPLETED rows that name a tool.
     tool_invocations: {
       label: 'Tool Invocations',
       fmt: 'count',
-      sql: 'COUNT(DISTINCT IF(event_type = \'TOOL_COMPLETED\', ' +
-          'NULLIF(invocation_id, \'\'), NULL))',
+      sql: 'COUNT(DISTINCT IF(event_type = \'TOOL_COMPLETED\' AND ' +
+          'NULLIF(tool, \'\') IS NOT NULL, NULLIF(invocation_id, \'\'), NULL))',
     },
     tool_completions: {
       label: 'Tool Completions',
@@ -778,7 +778,7 @@
         case 'TOOL_COMPLETED':
           toolCalls++;
           toolCompletions++;
-          if (r.invocation_id) toolInvocationIds.add(r.invocation_id);
+          if (r.invocation_id && r.tool) toolInvocationIds.add(r.invocation_id);
           if (isErrorRow(r)) toolErrors++;
           if (isNum(r.total_ms)) toolLatency.push(r.total_ms);
           break;
@@ -1097,13 +1097,28 @@
     if (/\bevent types?\b/.test(ql)) return 'event_type';
     if (/\bstatus\b/.test(ql)) return 'status';
     if (/\b(daily|trend|over time|per day|date)\b/.test(ql)) return 'event_date';
+    // A bare "day" or "days" ("events by day over time") means the date, but
+    // not a time window such as "last 7 days" when there is no "by".
+    if (/\b(?:days?|dates)\b/.test(ql) &&
+        !/\b(?:last|past|\d+)\s+days?\b/.test(ql)) {
+      return 'event_date';
+    }
     return 'agent';
   }
+
+  // A percentile right next to time-to-first-token wording, in either order.
+  const TTFT_PERCENTILE_RE = new RegExp(
+      '\\bp(?:50|75|90|95|99)\\s+(?:ttft|time to first token|first token)\\b|' +
+      '\\b(?:ttft|time to first token|first token)\\s+p(?:50|75|90|95|99)\\b');
 
   function detectMetric(ql) {
     const tool = /\btools?\b/.test(ql);
     const pct = ql.match(/\bp(50|75|90|95|99)\b/);
-    if (pct && /\b(ttft|first token)\b/.test(ql) && !/\blatency\b/.test(ql)) {
+    // Time to first token wins over generic "latency" wording when the
+    // percentile sits right next to it, in either order ("p99 ttft", "ttft p99",
+    // "p99 ttft latency"), unless tool latency is meant. "p95 LLM latency and
+    // time to first token" stays LLM latency.
+    if (pct && TTFT_PERCENTILE_RE.test(ql) && !/\btool latency\b/.test(ql)) {
       return `p${pct[1]}_ttft`;
     }
     if (/\bp50\b/.test(ql) && /\blatency\b/.test(ql)) {
@@ -1154,7 +1169,9 @@
             .test(ql)) {
       return 'tool';
     }
-    if (/\bp\d\d\s+(?:ttft|time to first token|first token)\b/.test(ql)) return 'ttft';
+    // Time to first token with the percentile next to it, in either order:
+    // "p95 ttft" or "ttft p99 by model".
+    if (TTFT_PERCENTILE_RE.test(ql)) return 'ttft';
     return 'llm';
   }
 
@@ -1634,12 +1651,46 @@
 
   function toggleCrossFilter(field, value) {
     if (field === 'event_date' || !DIMENSIONS[field]) return;
+    const focusKey = focusKeyOf(document.activeElement);
     if (state.crossFilters[field] === value) {
       delete state.crossFilters[field];
     } else {
       state.crossFilters[field] = value;
     }
     renderAll();
+    restoreFocus(focusKey);
+  }
+
+  // Cross-filtering redraws every chart, which would drop keyboard focus. Note
+  // which member had focus (its chart or the Focus dialog, and its label) and
+  // focus the matching member again after the redraw.
+  function focusKeyOf(el) {
+    if (!el || typeof el.getAttribute !== 'function' || typeof el.closest !== 'function') {
+      return null;
+    }
+    const label = el.getAttribute('aria-label');
+    if (!label || !label.startsWith('Filter by ')) return null;
+    if (el.closest('#focusModal')) return {scope: 'focusModal', label};
+    const card = el.closest('.vis-card');
+    const focusBtn = card && card.querySelector('[data-focus]');
+    return focusBtn ? {scope: focusBtn.dataset.focus, label} : null;
+  }
+
+  function restoreFocus(key) {
+    if (!key || typeof document.querySelectorAll !== 'function') return;
+    let root = null;
+    if (key.scope === 'focusModal') {
+      root = document.getElementById('focusModal');
+    } else {
+      const btn = Array.from(document.querySelectorAll('[data-focus]') || [])
+          .find((b) => b.dataset && b.dataset.focus === key.scope);
+      root = btn && typeof btn.closest === 'function' ? btn.closest('.vis-card') : null;
+    }
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const target = Array.from(root.querySelectorAll('[aria-label]') || []).find((n) =>
+        n.getAttribute('aria-label') === key.label &&
+        n.getAttribute('tabindex') !== '-1');
+    if (target && typeof target.focus === 'function') target.focus();
   }
 
   function emptyStateHtml() {
@@ -1773,6 +1824,12 @@
   function memberKeyAttrs(vis, label) {
     return vis.dim === 'event_date' ? '' : keyAttrs(label);
   }
+  // A donut member appears twice (slice and legend row); only the legend row is
+  // a tab stop, so the slice stays clickable without a second stop.
+  function sliceKeyAttrs(vis, label) {
+    return vis.dim === 'event_date' ? '' :
+        ` tabindex="-1" role="button" aria-label="Filter by ${escAttr(label)}"`;
+  }
   function onActivate(el, fn) {
     el.addEventListener('click', fn);
     el.addEventListener('keydown', (e) => {
@@ -1783,10 +1840,14 @@
     });
   }
 
-  function bindSeriesEvents(elements, items, vis) {
+  // Table rows are not focusable (the cell button is), so they only need the
+  // mouse handlers; keyboard activation is the button's.
+  function bindSeriesEvents(elements, items, vis, {keyboard = true} = {}) {
     elements.forEach((el) => {
       const d = items[Number(el.dataset.idx)];
-      onActivate(el, () => toggleCrossFilter(vis.dim, d.label));
+      const fn = () => toggleCrossFilter(vis.dim, d.label);
+      if (keyboard) onActivate(el, fn);
+      else el.addEventListener('click', fn);
       el.addEventListener('mousemove', (e) => showTooltip(e,
           tooltipHtml(d, vis.metric, null, vis.dim !== 'event_date')));
       el.addEventListener('mouseleave', hideTooltip);
@@ -1924,9 +1985,16 @@
     }
     // Shares are of the slices drawn, so the ring is always full.
     const total = items.reduce((a, d) => a + d.value, 0) || 1;
-    // The centre total of a distinct count is the distinct count over all
-    // rows; slices can share members, so it can be less than their sum.
-    const centreTotal = distinct && rows ? summarize(rows)[vis.metric] : total;
+    // The centre total of a distinct count is the distinct count over the same
+    // rows as the slices (rows with no value for the dimension are left out of
+    // both). Slices can share members, so it can be less than their sum, and
+    // its label says so.
+    const sliceRows = (rows || []).filter((r) => {
+      const v = r[vis.dim];
+      return v !== '' && v !== null && v !== undefined;
+    });
+    const centreTotal = distinct && rows ? summarize(sliceRows)[vis.metric] : total;
+    const centreLabel = distinct ? 'Distinct total' : 'Total';
     const active = state.crossFilters[vis.dim];
     const R = 64, r = 40, cx = 82, cy = 82;
     let angle = -Math.PI / 2;
@@ -1952,7 +2020,7 @@
       const cls = d.isOther ? 'chart-slice-other' : 'chart-slice';
       return `<path d="${path}" fill="${fill}" ` +
           `opacity="${opacity}" class="${cls}" data-idx="${i}"${
-              d.isOther ? '' : memberKeyAttrs(vis, d.label)}/>`;
+              d.isOther ? '' : sliceKeyAttrs(vis, d.label)}/>`;
     }).join('');
 
     const legend = items.map((d, i) => {
@@ -1978,7 +2046,7 @@
             'fill="var(--foreground)" font-size="13" font-weight="700">' +
             `${escHtml(fmtCount(centreTotal))}</text><text x="${cx}" y="${cy + 13}" ` +
             'text-anchor="middle" fill="var(--muted-foreground)" ' +
-            'font-size="9">Total</text>' :
+            `font-size="9">${centreLabel}</text>` :
         '';
     container.innerHTML = '<div class="donut-wrap"><svg viewBox="0 0 164 164" ' +
         'style="width:160px;height:160px;flex-shrink:0;margin:0 auto;" ' +
@@ -2014,7 +2082,8 @@
                 escHtml(fmtMetric(sec, d.secondary))}</td>` : '') +
             '</tr>').join('') +
         '</tbody></table></div>';
-    bindSeriesEvents(container.querySelectorAll('tr[data-idx]'), items, vis);
+    bindSeriesEvents(container.querySelectorAll('tr[data-idx]'), items, vis,
+        {keyboard: false});
     bindCellButtons(container.querySelectorAll('button[data-idx]'),
         (btn) => toggleCrossFilter(vis.dim, items[Number(btn.dataset.idx)].label));
   }

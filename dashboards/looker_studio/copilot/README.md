@@ -25,10 +25,11 @@ integration (no Linking API calls, no connectors, and no network requests).
   chart); asking for a line or area chart does. A latency prompt that names a
   percentile gets that percentile's scorecards and chart, for what it names:
   "p99 LLM latency" charts LLM latency by model, "p99 tool latency" charts
-  tool latency by tool, and "p99 time to first token" charts time to first
-  token by model. Otherwise the Latency page shows P95. The grouping is the
-  words right after "by", so "LLM calls by agent for model m1" groups by
-  agent and filters to model m1.
+  tool latency by tool, and "p99 time to first token" (or "ttft p99", in either
+  order) charts time to first token by model. Otherwise the Latency page shows
+  P95. The grouping is the words right after "by", so "LLM calls by agent for
+  model m1" groups by agent and filters to model m1, and "events by day over
+  time" groups by date.
 - **Chart types change on request.** "Switch to table", "change to bar", or
   "make it a pie" changes the charts on the current page. "Make a bar chart of
   tool usage" builds a new page instead.
@@ -44,7 +45,11 @@ integration (no Linking API calls, no connectors, and no network requests).
   "Other", and a pie of an average or percentile shows the top 6 without one.
   The "Other" slice of a distinct count (LLM calls, tool invocations) counts
   its members together, so a tool invocation that used two folded tools
-  counts once; the centre total is the distinct total over all rows.
+  counts once. Slice shares are shares of the slices drawn. The centre of a
+  distinct-count pie is labelled "Distinct total": the distinct count over the
+  same rows as the slices (rows with no value for the grouping are left out of
+  both), which can be less than the sum of the slices because slices can
+  share members.
 - **Numbers are close to, not identical to, BigQuery.** Percentile values
   (P50, P75, P90, P95, P99) use a nearest-rank percentile, while the generated
   SQL uses `APPROX_QUANTILES`.
@@ -75,9 +80,9 @@ bq query --use_legacy_sql=false --format=json --max_rows=5000 \
 
 If your table has a `content_parts` column, `SELECT * EXCEPT(content_parts)`
 skips those payloads; `EXCEPT` fails when the column doesn't exist. Scorecard
-deltas compare against the previous window only when the import reaches back to
-its first day, so a `--max_rows` cap that cuts the export short shows `--`
-rather than a misleading change.
+deltas compare against the previous window only when the import includes data
+from before the previous window's first day, so a `--max_rows` cap that cuts
+the export short shows `--` rather than a misleading change.
 
 The importer reads `latency_ms`, `attributes.usage_metadata`, and
 `content.tool` whether they arrive as JSON objects or JSON strings. Token
@@ -112,7 +117,7 @@ metric definitions** view lists them all. The main ones:
 | Metric | Definition |
 | :-- | :-- |
 | LLM calls | Distinct trace and span pairs among `LLM_RESPONSE` events, as in the published report, so a streamed response logged as several rows counts once. Unlike the published query (which drops rows missing an ID), a row without a span ID counts on its own, and a missing trace ID is read as empty |
-| Tool invocations | Distinct invocation IDs among `TOOL_COMPLETED` events, as in the published report; empty IDs aren't counted |
+| Tool invocations | Distinct invocation IDs among `TOOL_COMPLETED` events that name a tool, as in the published report; empty IDs aren't counted |
 | Tool calls | `TOOL_COMPLETED` and `TOOL_ERROR` events |
 | Tool completions | `TOOL_COMPLETED` events (the Tool Completions by Agent chart) |
 | Error rate | Failed calls (`LLM_ERROR`, `TOOL_ERROR`, or `LLM_RESPONSE` / `TOOL_COMPLETED` with an `ERROR` status) as a share of all LLM and tool calls |
