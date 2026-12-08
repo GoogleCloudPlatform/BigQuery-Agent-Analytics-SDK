@@ -26132,6 +26132,140 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
               ["[REDACTED]", trail],
           )
 
+    for digit_tail in ("1", "404", "500"):
+      with self.subTest(pem_digit_tail=digit_tail):
+        trail = "make: *** [deploy] Error 1"
+        t_elems = [
+            "-----BEGIN PRIVATE KEY-----",
+            "MIIEOWIBAAKCAQ",
+            digit_tail,
+            trail,
+        ]
+        expected = ["[REDACTED]", digit_tail, trail]
+        self.assertEqual(scrub_sensitive_data(t_elems), expected)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(t_elems))), expected
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(t_elems)),
+            f"[REDACTED]\n{digit_tail}\n{trail}",
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + t_elems))
+            )[len(pem_pad_rows) :],
+            expected,
+        )
+
+    for digit_case, digit_elems, expected in (
+        (
+            "footer_led_multiline_element",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEOWIBAAKCAQ",
+                "123",
+                "-----END PRIV\nmake: Error 1",
+            ],
+            ["[REDACTED]\nmake: Error 1"],
+        ),
+        (
+            "digit_at_end_of_begin_element",
+            [
+                "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQ\n404",
+                "make: *** Error 1",
+            ],
+            ["[REDACTED]\n404", "make: *** Error 1"],
+        ),
+        (
+            "blank_lines_before_digit_status",
+            [
+                "-----BEGIN PRIVATE KEY-----\n"
+                "MIIEOWIBAAKCAQ\n\n\n404\n"
+                "make: *** Error 1"
+            ],
+            ["[REDACTED]\n\n\n404\nmake: *** Error 1"],
+        ),
+    ):
+      with self.subTest(pem_digit_element_shape=digit_case):
+        self.assertEqual(scrub_sensitive_data(digit_elems), expected)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(digit_elems))),
+            expected,
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(digit_elems)),
+            "\n".join(expected),
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + digit_elems))
+            )[len(pem_pad_rows) :],
+            expected,
+        )
+
+    for digit_case, digit_elems in (
+        (
+            "truncated_end",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEOWIBAAKCAQ",
+                "123",
+                "-----END PRIV",
+            ],
+        ),
+        (
+            "blank_then_full_end",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEOWIBAAKCAQ",
+                "12",
+                "",
+                "-----END PRIVATE KEY-----",
+            ],
+        ),
+        (
+            "single_digit_at_end",
+            ["-----BEGIN PRIVATE KEY-----", "MIIEOWIBAAKCAQ", "7"],
+        ),
+        (
+            "three_digits_at_end",
+            ["-----BEGIN PRIVATE KEY-----", "MIIEOWIBAAKCAQ", "123"],
+        ),
+    ):
+      with self.subTest(pem_digit_redacted=digit_case):
+        self.assertEqual(scrub_sensitive_data(digit_elems), ["[REDACTED]"])
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(digit_elems))),
+            ["[REDACTED]"],
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(digit_elems)), "[REDACTED]"
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + digit_elems))
+            )[len(pem_pad_rows) :],
+            ["[REDACTED]"],
+        )
+
+    embedded_digit_end = (
+        "-----BEGIN PRIVATE KEY-----\n" "MIIEOWIBAAKCAQ\n7\n-----END RSA PRIV"
+    )
+    self.assertEqual(scrub_sensitive_data([embedded_digit_end]), ["[REDACTED]"])
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps([embedded_digit_end]))),
+        ["[REDACTED]"],
+    )
+    self.assertEqual(scrub_sensitive_text(embedded_digit_end), "[REDACTED]")
+    self.assertEqual(
+        json.loads(
+            scrub_sensitive_text(
+                json.dumps(pem_pad_rows + [embedded_digit_end])
+            )
+        )[len(pem_pad_rows) :],
+        ["[REDACTED]"],
+    )
+
     tiny_with_end = [
         "-----BEGIN PRIVATE KEY-----",
         "MIIEOWIBAAKCAQ",
