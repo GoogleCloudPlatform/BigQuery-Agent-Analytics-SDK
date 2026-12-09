@@ -25230,16 +25230,25 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
 
     begin = "-----BEGIN PRIVATE KEY-----"
     body = "MIIEOWIBAAKCAQ"
-    for tiny_tail, following in (
-        ("ABC", "NotFound\nmake: Error 1"),
-        ("404", "NotFound\nmake: *** [deploy] Error 1"),
-        ("123", "NotFound\n-----END PRIV"),
+    for tiny_tail, following, expected in (
+        (
+            "ABC",
+            "NotFound\nmake: Error 1",
+            ["[REDACTED]", "NotFound\nmake: Error 1"],
+        ),
+        (
+            "404",
+            "NotFound\nmake: *** [deploy] Error 1",
+            ["[REDACTED]", "NotFound\nmake: *** [deploy] Error 1"],
+        ),
+        (
+            "123",
+            "NotFound\n-----END PRIV",
+            ["[REDACTED]", "NotFound\n-----END PRIV"],
+        ),
     ):
       with self.subTest(tiny_tail=tiny_tail, following=following):
-        assert_all_paths(
-            [begin, body, tiny_tail, following],
-            ["[REDACTED]", following],
-        )
+        assert_all_paths([begin, body, tiny_tail, following], expected)
 
     for label, elems, expected in (
         (
@@ -25381,6 +25390,356 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             scrub_text("\n".join(elems)),
             expected_elems[0],
         )
+
+  def test_pem_round_four_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    direct_prefix = "x" * 525_312
+
+    def assert_all_paths(elems: list[str], expected: list[str]) -> None:
+      self.assertEqual(scrub_data(elems), expected)
+      self.assertEqual(
+          json.loads(scrub_text(json.dumps(elems))),
+          expected,
+      )
+      large_raw = json.dumps(padding + elems)
+      self.assertGreater(len(large_raw), 131_072)
+      large = json.loads(scrub_text(large_raw))
+      self.assertEqual(large[len(padding) :], expected)
+      self.assertEqual(scrub_text("\n".join(elems)), "\n".join(expected))
+
+    def assert_direct_paths(follower: str, *, keeps_digit: bool) -> None:
+      value = f"{begin}\n{body}\n123\n{follower}"
+
+      def escape_json(value: str) -> str:
+        return json.dumps(value)[1:-1]
+
+      unclosed = '{"msg": "' + escape_json(value)
+      double = escape_json(escape_json(value)) + r"\",\"ok\":true}"
+      large = json.loads(
+          scrub_text(json.dumps({"msg": direct_prefix + "\n" + value}))
+      )["msg"]
+      self.assertEqual("123" in scrub_text(unclosed), keeps_digit)
+      self.assertEqual("123" in scrub_text(double), keeps_digit)
+      self.assertEqual("123" in large[len(direct_prefix) :], keeps_digit)
+
+    for source, expected in (
+        (
+            f'KEY="{begin}\n{body}\n123\n"; echo done\n',
+            'KEY="[REDACTED]\n"; echo done\n',
+        ),
+        (
+            f'pem = """{begin}\n{body}\n123\n""".strip()\n',
+            'pem = """[REDACTED]\n""".strip()\n',
+        ),
+        (
+            f'load_key("{begin}\n{body}\n123\n", strict=True)\n',
+            'load_key("[REDACTED]\n", strict=True)\n',
+        ),
+        (
+            f'{{"pem": "{begin}\n{body}\n123\n", "ok": true}}',
+            '{"pem": "[REDACTED]\n", "ok": true}',
+        ),
+        (
+            f"load_key({begin}\n{body}\n123\nMIIEabcdefgh)",
+            "load_key([REDACTED]\nMIIEabcdefgh)",
+        ),
+    ):
+      with self.subTest(closing_delimiter=source[-24:]):
+        assert_all_paths([source], [expected])
+
+    for following in (
+        '"; echo done',
+        '""".strip()',
+        '", strict=True)',
+        '", "ok": true}',
+        "'; echo done",
+        '"""diagnostic',
+    ):
+      with self.subTest(closing_follower=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", following],
+        )
+
+    for following in (
+        "Not Found",
+        "make: *** [deploy] Error 1",
+        "make: Error 1",
+        '"Not Found"',
+        'File "app.py", line 42',
+        'POST "/api/auth" failed',
+        "[ERROR] connection refused",
+        "[2026-12-08 10:00] started",
+        "Error: connection reset",
+        'open "/etc/ssl/key.pem": permission denied',
+    ):
+      with self.subTest(diagnostic_quotes=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", "123", following],
+        )
+        assert_direct_paths(following, keeps_digit=True)
+
+    assert_all_paths(
+        [begin, body, "123", 'status="not found"'],
+        ["[REDACTED]", 'status="not found"'],
+    )
+
+    for following in (
+        "NotFound",
+        "Test",
+        "sigAbc12",
+        "SigXyZ12",
+        "SigKill",
+        "Open",
+        "Init",
+        "Info",
+        "Pass",
+        "Warn",
+        "Fail",
+        "eintr",
+        "Eperm",
+        "Http404",
+        'MIIEabcdefgh"',
+        "MIIEabcdefgh)",
+        "MIIEabcdefgh,",
+        "MIIEabcdefgh;",
+        "MIIEabcdefgh}",
+        "MIIEabcdefgh</key>",
+        'QUJD "x"',
+        '"MIIEabcdefgh"',
+        "'QUJDREVGR0g='",
+        '"MIIEabcdefgh",',
+        'abcd=="',
+        'ok"',
+        'QUJD"; x',
+        "MIIEabcdefgh\\",
+        '"ok',
+        '"abc',
+    ):
+      with self.subTest(key_like_or_unclosed_quote=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", following],
+        )
+        assert_direct_paths(following, keeps_digit=False)
+
+    for source, expected in (
+        (
+            f'KEY="{begin}\n{body}\n123\nBBBBcccc"; echo done',
+            'KEY="[REDACTED]\nBBBBcccc"; echo done',
+        ),
+        (
+            f'{{"pem": "{begin}\n{body}\n123\nAB", "ok": true}}',
+            '{"pem": "[REDACTED]\nAB", "ok": true}',
+        ),
+    ):
+      with self.subTest(key_like_prefix_in_element=source[-24:]):
+        assert_all_paths([source], [expected])
+
+    escaped_boundary_secret = r"Not\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    assert_all_paths(
+        [begin, body, "123", escaped_boundary_secret],
+        ["[REDACTED]", escaped_boundary_secret],
+    )
+
+    multiline_follower = "Not Found\nghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    assert_all_paths(
+        [begin, body, "123", multiline_follower],
+        ["[REDACTED]", "123", "Not Found\n[REDACTED]"],
+    )
+
+    assert_all_paths(
+        [begin, body, "123", r"\"Not Found\""],
+        ["[REDACTED]", r"\"Not Found\""],
+    )
+
+    leading_breaks = tuple(
+        char + "Not Found" for char in sorted(te_mod._BOUNDARY_LINE_BREAKS)
+    ) + ("\r\nNot Found", " \nNot Found", "\n \r\nNot Found")
+    for leading_break in leading_breaks:
+      with self.subTest(leading_break=repr(leading_break)):
+        assert_all_paths(
+            [begin, body, "123", leading_break],
+            ["[REDACTED]", "123", leading_break],
+        )
+        if leading_break[0] not in "\v\f\x1c\x1d\x1e\x85":
+          assert_direct_paths(leading_break, keeps_digit=True)
+
+    for literal_escape in (
+        r"Not Found\rghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+        r"\nMIIEabcdefgh[MIIEabcdefgh",
+        r"\n\nFoundghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+        r"\n[Not{",
+    ):
+      with self.subTest(literal_escape=literal_escape[:16]):
+        assert_all_paths(
+            [begin, body, "123", literal_escape],
+            ["[REDACTED]", literal_escape],
+        )
+        assert_direct_paths(literal_escape, keeps_digit=False)
+
+    for following in ('["value"]', '{"key": 1}', "[{", "[[", "{}", "[]"):
+      with self.subTest(json_looking_follower=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", following],
+        )
+
+    long_follower = "diagnostic " + ("x" * 4096)
+    assert_all_paths(
+        [begin, body, "123", long_follower],
+        ["[REDACTED]", long_follower],
+    )
+
+    jwt = "eyJhbGciOiJIUzI1NiJ9." "eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature"
+    complete_pem = f"{begin}\n{body}\n-----END PRIVATE KEY----- trailer"
+    for secret in (
+        "ghp_1234567890abcdef1234567890abcdef",
+        "sk-proj-1234567890abcdef1234567890abcdef",
+        "AIzaSyDaGmWKa4JsXZ321-0987654321_098765",
+        "ya29.a0AfH6SMC_1234567890-abcdef",
+        jwt,
+    ):
+      with self.subTest(secret_follower=secret[:12]):
+        assert_all_paths(
+            [begin, body, "123", secret],
+            ["[REDACTED]", "[REDACTED]"],
+        )
+
+    elems = [begin, body, "123", complete_pem]
+    expected = ["[REDACTED]", "[REDACTED] trailer"]
+    self.assertEqual(scrub_data(elems), expected)
+    self.assertEqual(json.loads(scrub_text(json.dumps(elems))), expected)
+    large = json.loads(scrub_text(json.dumps(padding + elems)))
+    self.assertEqual(large[len(padding) :], expected)
+    self.assertEqual(scrub_text("\n".join(elems)), "[REDACTED] trailer")
+
+    for whitespace in ("\t", "\f", "\u00a0", "\b", "\r"):
+      with self.subTest(escaped_whitespace=repr(whitespace)):
+        assert_all_paths(
+            [begin, body, "123", whitespace],
+            ["[REDACTED]", whitespace],
+        )
+
+    for follower in ("ok", r"\u0041", '{"status": "ok"}'):
+      with self.subTest(ambiguous_follower=follower):
+        assert_all_paths(
+            [begin, body, "123", follower],
+            ["[REDACTED]", follower],
+        )
+
+    for follower in (
+        r"\", \"status\": \"ok\"}",
+        r"\\\"embedded quote",
+    ):
+      with self.subTest(escaped_quote_follower=follower):
+        assert_all_paths(
+            [begin, body, "123", follower],
+            ["[REDACTED]", follower],
+        )
+
+    for secret, scrubbed_secret in (
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        (
+            "Authorization: Token abcdefghijklmnop",
+            "Authorization: [REDACTED] [REDACTED]",
+        ),
+        ("password: hunter2secret", "password: [REDACTED]"),
+        ("token: abcdefghijklmnopqrstuvwxyz012345", "token: [REDACTED]"),
+        ("Cookie: session=abcdefghijklmnopqrstuvwxyz", "Cookie: [REDACTED]"),
+        (
+            "url: https://user:pass@example.com/x",
+            "url: https://user:[REDACTED]@example.com/x",
+        ),
+        ("END PRIVATE KEY-----", "END PRIVATE KEY-----"),
+        ("PRIVATE KEY-----", "PRIVATE KEY-----"),
+        ("DEK-Info: AES", "DEK-Info: AES"),
+        ("DEK: AES", "DEK: AES"),
+        ("Proc-Type: 4,ENCRYPTED", "Proc-Type: 4,ENCRYPTED"),
+        (
+            "Bearer: abcdefghijklmnopqrstuvwx",
+            "Bearer: abcdefghijklmnopqrstuvwx",
+        ),
+        ("AWS AKIAABCDEFGHIJKLMNOP", "AWS AKIAABCDEFGHIJKLMNOP"),
+        ("private key ok", "private key ok"),
+    ):
+      with self.subTest(prefixed_secret_follower=secret[:13]):
+        assert_all_paths(
+            [begin, body, "123", secret],
+            ["[REDACTED]", scrubbed_secret],
+        )
+
+  def test_pem_round_four_escaped_fallback_regressions(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    double_escaped = begin + r"\\n" + body + r"\\n123\\n\",\"status\":\"ok\"}"
+    expected = r"[REDACTED]\\n\",\"status\":\"ok\"}"
+    self.assertEqual(scrub_text(double_escaped), expected)
+
+    prefix = "x" * 525_312
+
+    for whitespace in "\t\f\v\x1c\x1d\x1e\x85\u00a0\u2028\u2029":
+      with self.subTest(large_json_whitespace=repr(whitespace)):
+        value = f"{prefix}\n{begin}\n{body}\n123\n{whitespace}"
+        scrubbed = json.loads(scrub_text(json.dumps({"msg": value})))
+        self.assertNotIn("123", scrubbed["msg"])
+        self.assertNotIn(body, scrubbed["msg"])
+
+    large_escaped_secret = (
+        f"{prefix}\n{begin}\n{body}\n123\n"
+        r"Not\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    )
+    scrubbed_large = json.loads(
+        scrub_text(json.dumps({"msg": large_escaped_secret}))
+    )["msg"]
+    self.assertNotIn("123", scrubbed_large)
+    self.assertNotIn(body, scrubbed_large)
+
+    for escape in (
+        r"\t",
+        r"\f",
+        r"\u00a0",
+        r"\b",
+        r"\r",
+        r"\u0041",
+        r"\\t",
+        r"\\u00a0",
+        r"\u 00a",
+        r"\u+00a",
+        r"\u0_0a",
+    ):
+      with self.subTest(unclosed_json_escape=escape):
+        unclosed = '{"msg": "' + begin + r"\n" + body + r"\n123\n" + escape
+        expected_unclosed = '{"msg": "[REDACTED]' + r"\n" + escape
+        self.assertEqual(scrub_text(unclosed), expected_unclosed)
+
+    unclosed_secret = (
+        '{"msg": "'
+        + begin
+        + r"\n"
+        + body
+        + r"\n123\nNot\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    )
+    self.assertNotIn("123", scrub_text(unclosed_secret))
+
+    for quote_tail, keeps_digit in (
+        (r"\"Not Found\"", True),
+        (r"\"ok", False),
+        (r"\"abc", False),
+    ):
+      with self.subTest(unclosed_escaped_quote=quote_tail):
+        unclosed = '{"msg": "' + begin + r"\n" + body + r"\n123\n" + quote_tail
+        self.assertEqual("123" in scrub_text(unclosed), keeps_digit)
 
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
