@@ -2054,6 +2054,9 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
             and isinstance(node.args[0], ast.Name)
             and node.args[0].id in unicodedata_names
         ):
+          # The allow rule covers only attribute access. getattr is always
+          # reported, even when allow_control_unicodedata=True; a refactor to
+          # getattr must extend the allow rule.
           hits.append(f"Call:getattr({node.args[0].id})")
         elif (
             isinstance(node, ast.ImportFrom)
@@ -2137,6 +2140,13 @@ class ShowcaseHtmlAndHygieneTest(unittest.TestCase):
         allow_control_unicodedata=True,
     )
     self.assertEqual(local_allowlist_hits, ["Attribute:unicodedata.category"])
+
+    getattr_allowlist_hits = _find_local_bq_validator_defs(
+        "import unicodedata\n"
+        + 'getattr(unicodedata, "category")("x") in ("Zs", "Cc")\n',
+        allow_control_unicodedata=True,
+    )
+    self.assertEqual(getattr_allowlist_hits, ["Call:getattr(unicodedata)"])
 
     def _invoke_validator(
         fn: Any, project_id: str, dataset_id: str, table_id: str
