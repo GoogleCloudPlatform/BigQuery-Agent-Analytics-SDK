@@ -248,6 +248,12 @@ for v in adk_views:
       sql,
       flags=re.IGNORECASE,
   )
+  sql = re.sub(
+      r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b",
+      "IS_DISTINCT_FROM",
+      sql,
+      flags=re.IGNORECASE,
+  )
   ctes = {
       m.group(1).lower()
       for m in re.finditer(
@@ -258,18 +264,27 @@ for v in adk_views:
   }
   tbl_pat = r"((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()"
   srcs = set()
-  for m in re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", sql, re.IGNORECASE):
+  source_targets = list(
+      re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", sql, re.IGNORECASE)
+  )
+  for m in source_targets:
     s = re.sub(r"\s*\.\s*", ".", m.group(1).replace("`", ""))
     if s.lower() not in ctes:
       srcs.add(f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
-  comma_join = bool(
-      re.search(
-          rf"\bFROM\s+{tbl_pat}(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?\s*,\s*(?!UNNEST\s*\(){tbl_pat}",
-          sql,
+  keyword_sql = re.sub(r"`[^`]+`", "Q", sql)
+  unreadable_target = len(source_targets) != len(
+      re.findall(r"\b(?:FROM|JOIN)\b", keyword_sql, re.IGNORECASE)
+  )
+  complex_lineage = len(source_targets) != 1 or bool(ctes)
+  generated_shape = bool(source_targets) and bool(
+      re.match(
+          r"\s*(?:(?:AS\s+)?(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\s*)?"
+          r"(?:(?:WHERE|GROUP|QUALIFY|ORDER|LIMIT|WINDOW)\b|\)|$)",
+          sql[source_targets[0].end() :],
           re.IGNORECASE,
       )
   )
-  if not srcs or comma_join:
+  if unreadable_target or complex_lineage or not generated_shape:
     unverified.append(ref)
   elif srcs != {expected_src}:
     mismatched.append((ref, sorted(srcs)))
@@ -299,8 +314,9 @@ else:
   `<TABLE_ID>`). Do **not** reuse them blindly — ask the user whether to
   replace them via `--dry-run` → `views create-all` or choose a fresh
   `<VIEW_PREFIX>`.
-- **If `unverified` is non-empty:** One or more views' `view_query` could not
-  be parsed statically (for example, a hand-tuned view with unusual SQL).
+- **If `unverified` is non-empty:** One or more views' `view_query` is not the
+  generated single-source shape (for example, it uses a subquery, CTE, table
+  function, `UNNEST`, join, or comma-separated source).
   Inspect the view definition with the user before deciding whether to reuse
   or replace it.
 - **If any view is missing (or the user asks to refresh):** Run the read-only

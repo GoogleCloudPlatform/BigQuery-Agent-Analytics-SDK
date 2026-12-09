@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Streamlit dashboard setup lineage check now treats custom multi-source,
+  subquery, `UNNEST`, and table-function view SQL as unverified and no longer
+  mistakes `IS [NOT] DISTINCT FROM` operands for source tables. (#724)
 - `PerformanceEvaluator` now defaults its LLM judge to `gemini-3.8-flash`
   instead of `gemini-2.5-flash`, which was retired on Vertex AI on 2026-10-20,
   and gives the built-in judge prompts the same 2048 output tokens as custom
