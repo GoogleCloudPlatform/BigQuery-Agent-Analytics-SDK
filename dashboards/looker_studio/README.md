@@ -13,11 +13,6 @@ tool-free template through the [`bqca` profile](#bqca-prompt--response-logging-p
 and troubleshooting, written for dashboard users rather than contributors.
 This README is the contributor and operations reference.
 
-**Prefer to describe a report in words?** [`copilot/`](copilot/README.md) is a
-browser-only Looker Studio preview that turns a prompt into a report page over
-the same `agent_events` table (no Looker Studio Linking API or network calls).
-It is a standalone experiment and is not part of the published template.
-
 The implementation and acceptance contract is tracked in
 [issue #365](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/issues/365).
 This directory is self-contained and has no dependency on the SDK runtime.
