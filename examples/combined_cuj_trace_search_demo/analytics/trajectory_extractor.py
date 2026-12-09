@@ -2795,6 +2795,7 @@ _DOUBLE_ESC_UNICODE_RE = re.compile(r"\\\\u[0-9a-fA-F]{4}")
 _DOUBLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)+[nrtbf/']")
 _SINGLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[bf]")
 _DISALLOWED_UNICODE_ESC_RE = re.compile(r"\\u(?!00(?:26|3[cCeE]))")
+
 _UNICODE_HWS_HEX_ALT = "|".join(
     f"{ord(c):04x}" for c in sorted(_NON_ASCII_UNICODE_HWS)
 )
@@ -21946,7 +21947,7 @@ def _bounded_decoded_pem_follower_line(
   raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * (6**escape_depth)
   decoded = text[:raw_limit]
   for _ in range(escape_depth):
-    if any(_JSON_FOLLOWER_BOUNDARY_ESCAPE_RE.finditer(decoded)):
+    if _JSON_FOLLOWER_BOUNDARY_ESCAPE_RE.search(decoded) is not None:
       return None
     decoded = _decode_one_json_escape_level(decoded)
   pos = 0
@@ -21957,9 +21958,10 @@ def _bounded_decoded_pem_follower_line(
       end += 1
     if end < limit and decoded[end] not in "\r\n":
       return None
-    if end - pos > _MAX_PEM_FOLLOWER_LINE_CHARS or (
-        end == limit and limit < len(decoded)
-    ):
+    if end >= _MAX_PEM_FOLLOWER_LINE_CHARS:
+      if end < len(decoded) or len(decoded) > _MAX_PEM_FOLLOWER_LINE_CHARS:
+        return None
+    if end == limit and limit < len(decoded):
       return None
     line = decoded[pos:end]
     if not line or not line.strip(" "):
@@ -21981,12 +21983,16 @@ _PEM_BRACKETED_DIAGNOSTIC_RE = re.compile(
 _PEM_DIAGNOSTIC_WORD_RE = re.compile(rf"^{_PEM_DIAGNOSTIC_WORD}$")
 _PEM_DIAGNOSTIC_FORBIDDEN_RE = re.compile(
     r"-----|PRIVATE KEY|\b(?:DEK-Info|Proc-Type)\b|\bDEK\s*:|"
-    r"\bBearer\b|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    r"\b(?:Bearer|Basic|Token)\b|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|;",
     re.IGNORECASE,
 )
-_PEM_DIAGNOSTIC_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+_PEM_DIAGNOSTIC_B64_RUN_RE = re.compile(
+    r"[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}"
+)
 _PEM_KNOWN_COLON_DIAGNOSTIC_RE = re.compile(
-    r'(?:make|Error): .+|\[[A-Za-z0-9 /:.\-]+\] .+|open "[^"\r\n]+": .+'
+    r"(?:make|Error): (?P<plain>.+)|"
+    r"\[(?P<bracket_body>[A-Za-z0-9 /:.\-]+)\] (?P<bracketed>.+)|"
+    r'open "(?P<opened_path>[^"\r\n]+)": (?P<opened>.+)'
 )
 _PEM_MAKE_TARGET_DIAGNOSTIC_RE = re.compile(
     r"make: \*{3} \[[A-Za-z0-9_.-]+\] Error [0-9]+"
@@ -22039,6 +22045,7 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
     return False
   if (
       "\\" in text
+      or text.rstrip(" \r").endswith((":", "="))
       or not _has_balanced_pem_follower_quotes(text)
       or _has_forbidden_pem_container_delimiter(text)
       or _PEM_DIAGNOSTIC_FORBIDDEN_RE.search(text) is not None
@@ -22048,10 +22055,18 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
       or _scrub_sensitive_kv_in_text(text) != text
   ):
     return False
-  if (
-      _might_contain_secret_or_kv(text)
-      and _PEM_KNOWN_COLON_DIAGNOSTIC_RE.fullmatch(text) is None
-  ):
+  known = _PEM_KNOWN_COLON_DIAGNOSTIC_RE.fullmatch(text)
+  if known is not None:
+    suffix = known["plain"] or known["bracketed"] or known["opened"]
+    if any(
+        value is not None and _might_contain_secret_or_kv(value)
+        for value in (known["bracket_body"], known["opened_path"])
+    ) or (
+        _PEM_MAKE_TARGET_DIAGNOSTIC_RE.fullmatch(text) is None
+        and _might_contain_secret_or_kv(suffix)
+    ):
+      return False
+  elif _might_contain_secret_or_kv(text):
     return False
   if _is_pem_diagnostic_text(text):
     return True
@@ -22172,7 +22187,7 @@ def _scan_pem_truncated_lines(
               lines,
               idx + 1,
               following_line=following_line,
-              separator="",
+              separator="\n",
           )
           if is_tiny_tail
           else None
@@ -22970,12 +22985,13 @@ def _scan_pem_fallback_line(
     text: str,
     pos: int,
     *,
+    stop: int | None = None,
     allow_embedded_quotes: bool = False,
     allow_escaped_quotes: bool = False,
     escape_depth: int = 0,
 ) -> tuple[int, int, bool]:
   """Scans one logical line in plaintext or JSON-escaped text."""
-  n = len(text)
+  n = len(text) if stop is None else min(len(text), stop)
   i = pos
   while i < n:
     ch = text[i]
@@ -23048,25 +23064,14 @@ def _bounded_pem_fallback_follower(
     line_end, next_pos, hit_quote = _scan_pem_fallback_line(
         text,
         scan_pos,
+        stop=stop,
         allow_embedded_quotes=escape_depth == 0,
         allow_escaped_quotes=True,
         escape_depth=escape_depth,
     )
-    if line_end > stop:
-      return text[pos:stop]
     candidate = text[scan_pos:line_end]
     if candidate.strip(" ") or hit_quote or next_pos <= scan_pos:
-      follower = text[pos:line_end]
-      if line_end < stop and text[line_end] in "\u2028\u2029":
-        follower += text[line_end]
-      elif (
-          line_end < stop
-          and text[line_end] == "\\"
-          and escape_depth in (0, 1)
-          and (escape_depth == 0 or text.startswith("\\\\", line_end))
-      ):
-        follower += "\\"
-      return follower
+      return text[pos : min(next_pos, stop)]
     scan_pos = next_pos
   return text[pos:stop]
 

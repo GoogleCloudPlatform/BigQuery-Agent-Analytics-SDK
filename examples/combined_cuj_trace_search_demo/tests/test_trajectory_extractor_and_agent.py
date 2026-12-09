@@ -25475,7 +25475,6 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         'File "app.py", line 42',
         'POST "/api/auth" failed',
         "[ERROR] connection refused",
-        "[2026-12-08 10:00] started",
         "Error: connection reset",
         'open "/etc/ssl/key.pem": permission denied',
     ):
@@ -25485,6 +25484,13 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             ["[REDACTED]", "123", following],
         )
         assert_direct_paths(following, keeps_digit=True)
+
+    timestamped_tag = "[2026-12-08 10:00] started"
+    assert_all_paths(
+        [begin, body, "123", timestamped_tag],
+        ["[REDACTED]", timestamped_tag],
+    )
+    assert_direct_paths(timestamped_tag, keeps_digit=False)
 
     assert_all_paths(
         [begin, body, "123", 'status="not found"'],
@@ -25931,6 +25937,127 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertEqual(
         scrub_text("\n".join(split_line_elems)),
         "\n".join(split_line_expected),
+    )
+
+  def test_pem_round_six_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit_redacted(elems: list[str]) -> None:
+      outputs = all_path_outputs(elems)
+      allowed_body_count = sum(elem.count(body) for elem in elems[3:])
+      self.assertEqual(len(outputs), 10)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:70]):
+          self.assertNotIn("123", output)
+          self.assertLessEqual(output.count(body), allowed_body_count)
+
+    def assert_digit_kept(follower: str) -> None:
+      outputs = all_path_outputs([begin, body, "123", follower])
+      self.assertEqual(len(outputs), 10)
+      for path, output in outputs.items():
+        with self.subTest(path=path, follower=follower):
+          self.assertIn("123", output)
+          self.assertNotIn(body, output)
+
+    for follower in (
+        "Error: password:\nhunter2secret",
+        "Error: Authorization:\nBearer abcdefghijklmnop",
+        "Error: token=\nabcdefghijklmnop",
+        "Error: password:",
+        "Error: ghp_short",
+        "Error: Basic\ndXNlcjpwYXNz",
+        "[INFO] Basic\ndXNlcjpwYXNz",
+        'AB "; echo "hi\nnext"',
+        "Error: MIIEOWIBAAKCAQ=",
+    ):
+      assert_digit_redacted([begin, body, "123", follower])
+
+    for follower in (
+        "\n" + "Not Found" + (" " * 4087) + "\nmore",
+        ("\n" * 4088) + "Not Found\nmore",
+    ):
+      assert_digit_redacted([begin, body, "123", follower])
+
+    assert_digit_redacted([begin, body, "123\n" + ("\n" * 4088), "Not Found"])
+
+    for follower, digit_kept in (
+        ("[user:hunter2] failed", False),
+        ('open "/x/pass=abc": denied', False),
+        ("[user=hunter2] failed", False),
+        ("[api_key:abcdefghijklmnop] failed", False),
+        ("[Token] denied", False),
+        ("[10:32:01 worker/3] delayed", False),
+        ('open "/x/user:hunter2": denied', False),
+        ('open "/x/token=abcdefghijklmnop": denied', False),
+        ('open "/x/Basic": denied', False),
+        ('open "/etc/app.conf": permission denied', True),
+    ):
+      if digit_kept:
+        assert_digit_kept(follower)
+      else:
+        assert_digit_redacted([begin, body, "123", follower])
+
+    for diagnostic in (
+        "Not Found",
+        '"Not Found"',
+        "make: *** [deploy] Error 1",
+        'File "app.py", line 42',
+        "[ERROR] connection refused",
+        "[INFO] retry scheduled",
+        'POST "/api/auth" failed',
+        "Error: connection refused",
+        'open "/etc/app.conf": permission denied',
+    ):
+      assert_digit_kept(diagnostic)
+
+    long_follower = "A" * 65_536
+    scan_fallback = te_mod._scan_pem_fallback_line
+    with mock.patch.object(
+        te_mod, "_scan_pem_fallback_line", wraps=scan_fallback
+    ) as bounded_scan:
+      follower = te_mod._bounded_pem_fallback_follower(
+          long_follower, 0, escape_depth=0
+      )
+    self.assertLessEqual(len(follower), te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2)
+    self.assertEqual(
+        bounded_scan.call_args.kwargs["stop"],
+        te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2,
     )
 
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
