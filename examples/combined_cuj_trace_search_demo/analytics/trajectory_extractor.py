@@ -21943,15 +21943,10 @@ def _bounded_decoded_pem_follower_line(
   """Returns the same bounded first non-empty follower line on every path."""
   if escape_depth not in (0, 1, 2):
     return None
-  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 1) * (6**escape_depth)
+  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * (6**escape_depth)
   decoded = text[:raw_limit]
   for _ in range(escape_depth):
-    match = _JSON_FOLLOWER_BOUNDARY_ESCAPE_RE.search(decoded)
-    if (
-        match is not None
-        and decoded[: match.start()].strip(" ")
-        and decoded[match.end() :].strip(" ")
-    ):
+    if any(_JSON_FOLLOWER_BOUNDARY_ESCAPE_RE.finditer(decoded)):
       return None
     decoded = _decode_one_json_escape_level(decoded)
   pos = 0
@@ -21960,14 +21955,19 @@ def _bounded_decoded_pem_follower_line(
     end = pos
     while end < limit and decoded[end] not in _BOUNDARY_LINE_BREAKS:
       end += 1
+    if end < limit and decoded[end] not in "\r\n":
+      return None
     if end - pos > _MAX_PEM_FOLLOWER_LINE_CHARS or (
         end == limit and limit < len(decoded)
     ):
       return None
     line = decoded[pos:end]
-    if line.strip(" "):
-      return line
-    pos = end + 1
+    if not line or not line.strip(" "):
+      pos = end + 1
+      continue
+    if line.isspace():
+      return None
+    return line
   return None
 
 
@@ -21976,7 +21976,7 @@ _PEM_DIAGNOSTIC_TEXT_RE = re.compile(
     rf"^{_PEM_DIAGNOSTIC_WORD}(?: |:)(?P<tail>[^\r\n]+)$"
 )
 _PEM_BRACKETED_DIAGNOSTIC_RE = re.compile(
-    rf"^\[[A-Za-z0-9 /:.\-]+\] (?P<body>[^\r\n]+)$"
+    r"^\[[A-Za-z0-9 /:.\-]+\] (?P<body>[^\r\n]+)$"
 )
 _PEM_DIAGNOSTIC_WORD_RE = re.compile(rf"^{_PEM_DIAGNOSTIC_WORD}$")
 _PEM_DIAGNOSTIC_FORBIDDEN_RE = re.compile(
@@ -21986,19 +21986,44 @@ _PEM_DIAGNOSTIC_FORBIDDEN_RE = re.compile(
 )
 _PEM_DIAGNOSTIC_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 _PEM_KNOWN_COLON_DIAGNOSTIC_RE = re.compile(
-    r"(?:make|Error): .+|\[[A-Za-z0-9 /:.\-]+\] .+|" r'open "[^"\r\n]+": .+'
+    r'(?:make|Error): .+|\[[A-Za-z0-9 /:.\-]+\] .+|open "[^"\r\n]+": .+'
+)
+_PEM_MAKE_TARGET_DIAGNOSTIC_RE = re.compile(
+    r"make: \*{3} \[[A-Za-z0-9_.-]+\] Error [0-9]+"
 )
 
 
 def _has_unquoted_ascii_letter(text: str) -> bool:
   """Returns whether text has an ASCII letter outside a quoted span."""
   quote = ""
+  has_letter = False
   for char in text:
     if char in ('"', "'"):
       quote = "" if quote == char else char if not quote else quote
     elif not quote and char.isascii() and char.isalpha():
-      return True
-  return False
+      has_letter = True
+  return has_letter and not quote
+
+
+def _has_balanced_pem_follower_quotes(text: str) -> bool:
+  """Returns whether single and double quoted spans are balanced."""
+  quote = ""
+  for char in text:
+    if char in ('"', "'"):
+      quote = "" if quote == char else char if not quote else quote
+  return not quote
+
+
+def _has_forbidden_pem_container_delimiter(text: str) -> bool:
+  """Rejects container syntax outside two positive diagnostic shapes."""
+  if "{" in text or "}" in text:
+    return True
+  if "[" not in text and "]" not in text:
+    return False
+  bracketed = _PEM_BRACKETED_DIAGNOSTIC_RE.fullmatch(text)
+  if bracketed is not None:
+    return "[" in bracketed["body"] or "]" in bracketed["body"]
+  return _PEM_MAKE_TARGET_DIAGNOSTIC_RE.fullmatch(text) is None
 
 
 def _is_pem_diagnostic_text(text: str) -> bool:
@@ -22014,6 +22039,8 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
     return False
   if (
       "\\" in text
+      or not _has_balanced_pem_follower_quotes(text)
+      or _has_forbidden_pem_container_delimiter(text)
       or _PEM_DIAGNOSTIC_FORBIDDEN_RE.search(text) is not None
       or _PEM_DIAGNOSTIC_B64_RUN_RE.search(text) is not None
       or _is_pem_truncated_end_line(text)
@@ -22039,6 +22066,8 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
   quote = text[0]
   if text[-1] != quote:
     return False
+  if any(char in ('"', "'") for char in text[1:-1]):
+    return False
   return _is_pem_diagnostic_text(text[1:-1])
 
 
@@ -22049,21 +22078,6 @@ def _ends_with_pem_digit_tail(elem: str) -> bool:
 
 
 _BOUNDARY_LINE_BREAKS = frozenset("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
-
-
-def _first_non_empty_boundary_line(text: str) -> str:
-  """Returns the first non-empty line without splitting the whole string."""
-  start = 0
-  n = len(text)
-  while start < n:
-    end = start
-    while end < n and text[end] not in _BOUNDARY_LINE_BREAKS:
-      end += 1
-    s = text[start:end].strip()
-    if s:
-      return s
-    start = end + 1
-  return ""
 
 
 def _last_non_empty_boundary_line(text: str) -> str:
@@ -22078,6 +22092,44 @@ def _last_non_empty_boundary_line(text: str) -> str:
       return s
     end = start
   return ""
+
+
+def _bounded_pem_follower_from_strings(
+    items: Sequence[Any],
+    idx: int,
+    *,
+    following_line: str | None = None,
+    separator: str = "\n",
+) -> str | None:
+  """Joins a bounded follower window without hiding intervening blanks."""
+  limit = _MAX_PEM_FOLLOWER_LINE_CHARS + 2
+  parts: list[str] = []
+  length = 0
+  have_item = False
+  while length < limit:
+    if idx < len(items):
+      item = items[idx]
+      if not isinstance(item, str):
+        break
+      idx += 1
+    elif following_line is not None:
+      item = following_line
+      following_line = None
+    else:
+      break
+    if have_item:
+      take_separator = separator[: limit - length]
+      parts.append(take_separator)
+      length += len(take_separator)
+      if length >= limit:
+        break
+    take = item[: limit - length]
+    parts.append(take)
+    length += len(take)
+    have_item = True
+    if len(take) < len(item) or take.strip(" \r\n"):
+      break
+  return "".join(parts) if have_item else None
 
 
 def _next_non_empty_string(items: Sequence[Any], idx: int) -> str | None:
@@ -22115,7 +22167,16 @@ def _scan_pem_truncated_lines(
       nxt_idx = (
           _next_non_empty_line_idx(lines, idx + 1) if is_tiny_tail else None
       )
-      nxt_line = lines[nxt_idx] if nxt_idx is not None else following_line
+      nxt_line = (
+          _bounded_pem_follower_from_strings(
+              lines,
+              idx + 1,
+              following_line=following_line,
+              separator="",
+          )
+          if is_tiny_tail
+          else None
+      )
       if is_tiny_tail and _is_pem_digit_tail_before_text(s, nxt_line):
         return last_consumed, False, True, saw_body
       if _PEM_RFC1421_HDR_RE.match(s) is None:
@@ -22218,15 +22279,11 @@ def _scan_pem_truncated_tail_offset(
       p2 = next_pos
       nxt_line: str | None = None
       if is_tiny_tail:
-        while p2 < n:
-          l2_end, n2_pos, _ = _iter_pem_line_spans(text, p2)
-          cand = text[p2:l2_end]
-          if cand.strip():
-            nxt_line = cand
-            break
-          p2 = n2_pos
-        if nxt_line is None:
-          nxt_line = following_line
+        nxt_line = _bounded_pem_follower_from_strings(
+            [text[p2 : p2 + _MAX_PEM_FOLLOWER_LINE_CHARS + 2]],
+            0,
+            following_line=following_line,
+        )
       if is_tiny_tail and _is_pem_digit_tail_before_text(s, nxt_line):
         return resume_after, False, True, last_consumed_sep, saw_body
       if _PEM_RFC1421_HDR_RE.match(s) is None:
@@ -22418,7 +22475,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
         continue
 
       if m_begin.end() <= chunk_last_eol and following_idx != next_idx:
-        following_line = _next_non_empty_string(items, next_idx)
+        following_line = _bounded_pem_follower_from_strings(items, next_idx)
         following_idx = next_idx
       tail_start, saw_footer, has_trailing, sep, tail_saw_body = (
           _scan_pem_truncated_tail_offset(
@@ -22450,15 +22507,10 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
       while k < n and isinstance(items[k], str):
         # Peek at most 1 non-empty string element ahead only if needed.
         nxt_non_empty: str | None = None
-        if _is_pem_b64_safe_peek_candidate(
-            items[k]
-        ) or _ends_with_pem_digit_tail(items[k]):
-          p2 = k + 1
-          while p2 < n and isinstance(items[p2], str):
-            if items[p2].strip():
-              nxt_non_empty = items[p2]
-              break
-            p2 += 1
+        if _ends_with_pem_digit_tail(items[k]):
+          nxt_non_empty = _bounded_pem_follower_from_strings(items, k + 1)
+        elif _is_pem_b64_safe_peek_candidate(items[k]):
+          nxt_non_empty = _next_non_empty_string(items, k + 1)
         kind, extra, adds_body = _classify_pem_array_cont_elem(
             items[k], saw_body=saw_body, next_non_empty_elem=nxt_non_empty
         )
@@ -22652,15 +22704,23 @@ def _next_json_array_str_elem(
   return i, q_end, val
 
 
-def _next_non_empty_json_array_str_elem(
+def _bounded_json_array_pem_follower(
     text: str, pos: int, *, quote_bs: int = 0
-) -> tuple[int, int, str] | None:
-  """Returns the next non-empty contiguous JSON-array string element."""
-  while True:
+) -> str | None:
+  """Returns a bounded follower without dropping blank array elements."""
+  elems: list[str] = []
+  length = 0
+  limit = _MAX_PEM_FOLLOWER_LINE_CHARS + 2
+  while length < limit:
     elem = _next_json_array_str_elem(text, pos, quote_bs=quote_bs)
-    if elem is None or elem[2].strip():
-      return elem
+    if elem is None:
+      break
+    elems.append(elem[2])
+    length += len(elem[2]) + (1 if len(elems) > 1 else 0)
     pos = elem[1]
+    if elem[2].strip(" \r\n"):
+      break
+  return _bounded_pem_follower_from_strings(elems, 0)
 
 
 def _scrub_json_array_pem_spans(text: str) -> str:
@@ -22786,10 +22846,9 @@ def _scrub_json_array_pem_spans(text: str) -> str:
         continue
 
       if m_begin.end() <= chunk_last_eol and following_end != cur_end:
-        next_elem = _next_non_empty_json_array_str_elem(
+        following_line = _bounded_json_array_pem_follower(
             text, cur_end, quote_bs=quote_bs
         )
-        following_line = next_elem[2] if next_elem is not None else None
         following_end = cur_end
       tail_start, saw_footer, has_trailing, sep, tail_saw_body = (
           _scan_pem_truncated_tail_offset(
@@ -22830,9 +22889,11 @@ def _scrub_json_array_pem_spans(text: str) -> str:
           break
         _, e_end, e_val = nxt
         nxt_non_empty: str | None = None
-        if _is_pem_b64_safe_peek_candidate(e_val) or _ends_with_pem_digit_tail(
-            e_val
-        ):
+        if _ends_with_pem_digit_tail(e_val):
+          nxt_non_empty = _bounded_json_array_pem_follower(
+              text, e_end, quote_bs=quote_bs
+          )
+        elif _is_pem_b64_safe_peek_candidate(e_val):
           probe_pos = e_end
           while True:
             nxt2 = _next_json_array_str_elem(text, probe_pos, quote_bs=quote_bs)
@@ -22976,6 +23037,40 @@ def _escaped_pem_line_break_depth(text: str, pos: int) -> int:
   return 0
 
 
+def _bounded_pem_fallback_follower(
+    text: str, pos: int, *, escape_depth: int
+) -> str:
+  """Returns a bounded raw follower while preserving skipped prefixes."""
+  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * (6**escape_depth)
+  stop = min(len(text), pos + raw_limit)
+  scan_pos = pos
+  while scan_pos < stop:
+    line_end, next_pos, hit_quote = _scan_pem_fallback_line(
+        text,
+        scan_pos,
+        allow_embedded_quotes=escape_depth == 0,
+        allow_escaped_quotes=True,
+        escape_depth=escape_depth,
+    )
+    if line_end > stop:
+      return text[pos:stop]
+    candidate = text[scan_pos:line_end]
+    if candidate.strip(" ") or hit_quote or next_pos <= scan_pos:
+      follower = text[pos:line_end]
+      if line_end < stop and text[line_end] in "\u2028\u2029":
+        follower += text[line_end]
+      elif (
+          line_end < stop
+          and text[line_end] == "\\"
+          and escape_depth in (0, 1)
+          and (escape_depth == 0 or text.startswith("\\\\", line_end))
+      ):
+        follower += "\\"
+      return follower
+    scan_pos = next_pos
+  return text[pos:stop]
+
+
 def _scrub_truncated_pem_lines_fallback(text: str) -> str:
   """Redacts truncated PEM private key blocks in non-array fallback text."""
   if "-----BEGIN " not in text or _PEM_BEGIN_RE.search(text) is None:
@@ -23038,29 +23133,9 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
           escape_depth = 0
           if is_tiny_tail and not l_hit_quote:
             escape_depth = _escaped_pem_line_break_depth(text, p2)
-            while p2 < n:
-              l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(
-                  text,
-                  p2,
-                  allow_embedded_quotes=escape_depth == 0,
-                  allow_escaped_quotes=True,
-                  escape_depth=escape_depth,
-              )
-              cand = text[p2:l2_end]
-              if cand.strip():
-                if (
-                    l2_end < n
-                    and text[l2_end] == "\\"
-                    and escape_depth in (0, 1)
-                    and (escape_depth == 0 or text.startswith("\\\\", l2_end))
-                ):
-                  nxt_line = cand + "\\"
-                else:
-                  nxt_line = cand
-                break
-              if l2_hq:
-                break
-              p2 = n2_pos
+            nxt_line = _bounded_pem_fallback_follower(
+                text, p2, escape_depth=escape_depth
+            )
           if is_tiny_tail and _is_pem_digit_tail_before_text(
               s, nxt_line, escape_depth=escape_depth
           ):

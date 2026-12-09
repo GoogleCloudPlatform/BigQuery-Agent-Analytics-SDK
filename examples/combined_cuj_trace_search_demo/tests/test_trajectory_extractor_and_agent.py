@@ -25565,12 +25565,16 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     ) + ("\r\nNot Found", " \nNot Found", "\n \r\nNot Found")
     for leading_break in leading_breaks:
       with self.subTest(leading_break=repr(leading_break)):
+        keeps_digit = leading_break.lstrip(" ").startswith(("\r", "\n"))
+        expected = ["[REDACTED]"]
+        if keeps_digit:
+          expected.append("123")
+        expected.append(leading_break)
         assert_all_paths(
             [begin, body, "123", leading_break],
-            ["[REDACTED]", "123", leading_break],
+            expected,
         )
-        if leading_break[0] not in "\v\f\x1c\x1d\x1e\x85":
-          assert_direct_paths(leading_break, keeps_digit=True)
+        assert_direct_paths(leading_break, keeps_digit=keeps_digit)
 
     for literal_escape in (
         r"Not Found\rghp_abcdefghijklmnopqrstuvwxyzABCDEF",
@@ -25740,6 +25744,194 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       with self.subTest(unclosed_escaped_quote=quote_tail):
         unclosed = '{"msg": "' + begin + r"\n" + body + r"\n123\n" + quote_tail
         self.assertEqual("123" in scrub_text(unclosed), keeps_digit)
+
+  def test_pem_round_five_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    secret = "ghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_prefix = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(followers: list[str]) -> dict[str, str]:
+      elems = [begin, body, "123", *followers]
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      unclosed = scrub_text('{"msg": "' + escape_json(value))
+      double = scrub_text(escape_json(escape_json(value)) + r"\",\"ok\":true}")
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "unclosed": unclosed,
+          "double": double,
+      }
+
+    def assert_digit_redacted(followers: list[str]) -> None:
+      for path, output in all_path_outputs(followers).items():
+        with self.subTest(path=path, followers=repr(followers)[:60]):
+          self.assertNotIn("123", output)
+          self.assertNotIn(body, output)
+
+    def assert_digit_kept(follower: str) -> None:
+      for path, output in all_path_outputs([follower]).items():
+        with self.subTest(path=path, follower=follower):
+          self.assertIn("123", output)
+          self.assertNotIn(body, output)
+
+    for boundary_escape in (
+        rf"\fNot Found\f{secret}",
+        rf"\u000aNot Found\u000a{secret}",
+        rf"\\fNot Found\\f{secret}",
+        rf"\\u000aNot Found\\u000a{secret}",
+    ):
+      assert_digit_redacted([boundary_escape])
+
+    for literal_break in (r"\nNot Found", r"\rNot Found", r"\\nNot Found"):
+      assert_digit_redacted([literal_break])
+
+    for whitespace_followers in (
+        ["\t\nNot Found"],
+        ["\u00a0\nNot Found"],
+        ["\t", "Not Found"],
+        ["\u00a0", "Not Found"],
+        ["\f", "Not Found"],
+        ["\v", "Not Found"],
+        [r"\t", "Not Found"],
+        [r"\u00a0", "Not Found"],
+        [("\n" * 4096) + "Not Found"],
+        [("\n" * 4097) + "Not Found"],
+    ):
+      assert_digit_redacted(whitespace_followers)
+
+    for container_follower in (
+        'Error: payload {\n"password": "secret"\n}',
+        'make: config {\n"token": "secret"\n}',
+    ):
+      assert_digit_redacted([container_follower])
+
+    for quote_follower in (
+        'AB "; echo "done"',
+        'AB ", "next")',
+        '"or "x" or "y"',
+        'Not Found"',
+    ):
+      assert_digit_redacted([quote_follower])
+
+    for diagnostic in (
+        "Not Found",
+        '"Not Found"',
+        "make: *** [deploy] Error 1",
+        'File "app.py", line 42',
+        "[ERROR] connection refused",
+        'POST "/api/auth" failed',
+    ):
+      assert_digit_kept(diagnostic)
+
+    for direct_follower, keeps_digit in (
+        (rf"\fNot Found\f{secret}", False),
+        (r"\nNot Found", False),
+        ('Error: payload {\n"password": "secret"\n}', False),
+        ('AB "; echo "done"', False),
+        ("Not Found", True),
+    ):
+      direct_value = "\n".join([begin, body, "123", direct_follower])
+      direct_output = json.loads(
+          scrub_text(json.dumps({"msg": direct_prefix + "\n" + direct_value}))
+      )["msg"]
+      self.assertEqual("123" in direct_output, keeps_digit)
+      self.assertNotIn(body, direct_output)
+
+    for ascii_blank_followers in (
+        ["", "Not Found"],
+        ["   ", "Not Found"],
+        ["\nNot Found"],
+    ):
+      for output in all_path_outputs(ascii_blank_followers).values():
+        self.assertIn("123", output)
+
+    for split_escape in (
+        rf"Not Found\n{secret}",
+        rf"Not Found\r{secret}",
+        rf"Not Found\\n{secret}",
+    ):
+      assert_digit_redacted([split_escape])
+
+    safe_peek = [
+        begin,
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+        "HTTP200",
+        " " * 5000,
+        "Zm9vYmFyYmF6cXV4cXV1eHh5eg+/abc",
+        "tail text",
+    ]
+    self.assertEqual(scrub_data(safe_peek), ["[REDACTED]", "tail text"])
+
+    observed_lengths: list[int] = []
+    bounded_follower = te_mod._bounded_pem_follower_from_strings
+
+    def record_bounded_input(
+        items: list[str], idx: int, **kwargs: object
+    ) -> str | None:
+      observed_lengths.extend(len(item) for item in items)
+      return bounded_follower(items, idx, **kwargs)
+
+    repeated_tail = "\n".join([begin, body, "123", "Not Found", "x" * 10_000])
+    with mock.patch.object(
+        te_mod,
+        "_bounded_pem_follower_from_strings",
+        side_effect=record_bounded_input,
+    ):
+      te_mod._scan_pem_truncated_tail_offset(repeated_tail, len(begin))
+    self.assertTrue(observed_lengths)
+    self.assertLessEqual(
+        max(observed_lengths), te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2
+    )
+
+    assert_digit_kept("\nNot Found" + " ab" * 1000)
+    assert_digit_redacted(["\nNot Found" + " ab" * 1400])
+
+    for boundary in ("\f", "\x1c", "\u2028"):
+      assert_digit_redacted([f"Not Found{boundary}{secret}"])
+
+    for blank_elements in (
+        ["\n", "Not Found"],
+        ["\r\n", "\n\n", "Not Found"],
+    ):
+      for output in all_path_outputs(blank_elements).values():
+        self.assertIn("123", output)
+        self.assertNotIn(body, output)
+
+    split_line_elems = [begin, body, "123\nError", ": details"]
+    split_line_expected = ["[REDACTED]\nError", ": details"]
+    self.assertEqual(scrub_data(split_line_elems), split_line_expected)
+    self.assertEqual(
+        json.loads(scrub_text(json.dumps(split_line_elems))),
+        split_line_expected,
+    )
+    split_line_large = json.loads(
+        scrub_text(json.dumps(padding + split_line_elems))
+    )
+    self.assertEqual(split_line_large[len(padding) :], split_line_expected)
+    self.assertEqual(
+        scrub_text("\n".join(split_line_elems)),
+        "\n".join(split_line_expected),
+    )
 
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
