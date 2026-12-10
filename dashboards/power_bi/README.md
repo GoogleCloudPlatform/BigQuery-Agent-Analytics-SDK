@@ -64,6 +64,23 @@ metrics are DAX measures computed in the VertiPaq engine.
    Fabric capacity is required to deploy and refresh the semantic model.
 4. **Python 3.10–3.14** for the generator and validator.
 
+### Try it with sample data
+
+No agent traffic yet? You can use the default public synthetic fixture (`test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events`), or seed synthetic events into your own BigQuery dataset:
+
+```bash
+pip install bigquery-agent-analytics
+bqaa seed-events --scenario retail-returns \
+  --project-id YOUR_PROJECT --dataset-id YOUR_DATASET --sessions 100
+```
+
+Partition `agent_events` on `timestamp` so the single Import-mode refresh scan prunes partitions to your configured `BQAA_LookbackDays` window.
+
+### BigQuery IAM and cost guardrails
+
+- **Least-privilege IAM:** Grant `roles/bigquery.dataViewer` scoped to the BQAA dataset only (not the whole project), plus `roles/bigquery.jobUser` and `roles/bigquery.readSessionUser` on the billing project (`BQAA_BillingProjectId`).
+- **Predictable scan volume:** Each refresh runs at most two metadata queries plus one partition-pruned Import scan covering `2 × BQAA_LookbackDays` days. Lower `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` to bound BigQuery bytes scanned on large tables.
+
 ## Parameters
 
 The semantic model exposes 7 M parameters that control the BigQuery
@@ -186,7 +203,7 @@ range.
 
 ### Option 0 — 1-click Web Configurator or CLI `.zip` packager
 
-Open the browser-based [**Power BI Web Configurator**](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/power-bi/) on GitHub Pages (that hosted page goes live after merge to `main`, because `.github/workflows/looker-studio-pages.yml` publishes from `main` only; before then, or for local use, serve over HTTP via `python3 -m http.server 8799 --directory dashboards/power_bi` and open `http://localhost:8799/docs/index.html`, because browsers block ES module imports such as `./configurator.mjs` over `file://`) to enter your `project.dataset.table` ID, preview all 8 dashboard pages interactively, and download a pre-configured `BQAA_Agent_Analytics_<project>_<dataset>_<table>.zip` archive with zero server-side processing. **Copy setup link** stores your settings in the URL fragment (the part after `#`), which browsers never send in HTTP requests to the host, so share copied links deliberately.
+Open the browser-based [**Power BI Web Configurator**](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/power-bi/) on GitHub Pages (or, for local development, serve over HTTP via `python3 -m http.server 8799 --directory dashboards/power_bi` and open `http://localhost:8799/docs/index.html`, because browsers block ES module imports such as `./configurator.mjs` over `file://`) to enter your `project.dataset.table` ID, preview all 8 dashboard pages interactively, and download a pre-configured `BQAA_Agent_Analytics_<project>_<dataset>_<table>.zip` archive with zero server-side processing. **Copy setup link** stores your settings in the URL fragment (the part after `#`), which browsers never send in HTTP requests to the host, so share copied links deliberately.
 
 Or generate the same pre-configured `.zip` archive from the CLI:
 
@@ -233,8 +250,17 @@ workspace id.
 ### Option 3 — Git integration
 
 If a tenant admin enables the GitHub Git provider, connect the
-workspace to this repository, branch `feat/power-bi-dashboard`, folder
+workspace to this repository, branch `main`, folder
 `dashboards/power_bi`, and sync Git → workspace.
+
+### Option 4 — Export a single-file `.pbit` template (Power BI Desktop)
+
+To produce a single-file `BQAA_Agent_Analytics.pbit` consumer template (zero cached rows, prompting for all 7 validated M parameters on open without requiring Git or PBIP Developer Mode):
+
+1. Open `BQAA_Agent_Analytics.pbip` in Power BI Desktop on Windows (with PBIP / TMDL / PBIR preview features enabled).
+2. Click **Reset filters** so no active filter values are written into template metadata.
+3. Choose **File → Export → Power BI template (`.pbit`)** and save as `BQAA_Agent_Analytics.pbit`.
+4. Re-open the exported `.pbit` in a clean Power BI Desktop session to confirm all 7 parameters prompt cleanly and refresh against BigQuery before attaching it to a GitHub Release.
 
 ### After deploy
 
@@ -370,3 +396,7 @@ downloads and verifies them at CI time.
 
 Generated files (TMDL, PBIR JSON, `.platform`) are covered by the
 repository license and carry no third-party content.
+
+## Disclaimer
+
+This dashboard template is released under the repository's [Apache-2.0 license](../../LICENSE). This is not an officially supported Google product.
