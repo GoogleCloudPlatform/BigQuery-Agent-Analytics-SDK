@@ -74,12 +74,12 @@ bqaa seed-events --scenario retail-returns \
   --project-id YOUR_PROJECT --dataset-id YOUR_DATASET --sessions 100
 ```
 
-Partition `agent_events` on `timestamp` so the single Import-mode refresh scan prunes partitions to the `2 × BQAA_LookbackDays` load range.
+Day-partition `agent_events` on `timestamp` so the single Import-mode refresh scan prunes partitions to the `2 × BQAA_LookbackDays` load range.
 
 ### BigQuery IAM and cost guardrails
 
 - **Least-privilege IAM:** Grant `roles/bigquery.dataViewer` scoped to the BQAA dataset only (not the whole project), plus `roles/bigquery.jobUser` and `roles/bigquery.readSessionUser` on the billing project (`BQAA_BillingProjectId`).
-- **Predictable scan volume:** In `auto` mode, each refresh runs one metadata query (plus a `MAX(timestamp)` fallback if the table isn't day-partitioned), then one partition-pruned Import scan over `2 × BQAA_LookbackDays` days. Lower `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` to bound BigQuery bytes scanned on large tables.
+- **Predictable scan volume:** Day-partition `agent_events` on `timestamp` for a bounded scan. In `auto` mode, each refresh runs at most two metadata queries (`INFORMATION_SCHEMA.PARTITIONS`, since both `events_v1` and `Date` evaluate `BQAA_Config`), plus up to two `MAX(timestamp)` fallbacks if the table isn't day-partitioned, followed by one Import scan over `2 × BQAA_LookbackDays` days (partition-pruned only when partitioned on `timestamp`; unpartitioned tables can scan the full table). Lower `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` to bound BigQuery bytes scanned on large tables.
 
 ## Parameters
 
@@ -258,7 +258,7 @@ workspace to this repository, branch `main`, folder
 To produce a single-file `BQAA_Agent_Analytics.pbit` consumer template (zero cached rows, prompting for all 7 validated M parameters on open without requiring Git or PBIP Developer Mode):
 
 1. Open `BQAA_Agent_Analytics.pbip` in Power BI Desktop on Windows (with PBIP / TMDL / PBIR preview features enabled).
-2. Click **Reset filters** to clear all slicers, and check the **Filters** pane so no extra ad-hoc filters are carried into the template metadata (keep the built-in `Date[Window] = "Current"` report filter).
+2. **Ctrl+click** **Reset filters** to clear all slicers on the Power BI Desktop canvas, and check the **Filters** pane so no extra ad-hoc filters are carried into the template metadata (keep the built-in `Date[Window] = "Current"` report filter).
 3. Choose **File → Export → Power BI template (`.pbit`)** and save as `BQAA_Agent_Analytics.pbit`.
 4. Re-open the exported `.pbit` in a clean Power BI Desktop session to confirm all 7 parameters prompt cleanly and refresh against BigQuery before attaching it to a GitHub Release.
 

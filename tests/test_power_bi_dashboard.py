@@ -2816,9 +2816,9 @@ class TestDocumentation:
       assert "roles/bigquery.dataViewer" in text, path
       assert "roles/bigquery.jobUser" in text, path
       assert "roles/bigquery.readSessionUser" in text, path
-      assert "partition" in text.lower(), path
+      assert "day-partition" in text.lower(), path
       assert "2 × BQAA_LookbackDays" in text, path
-      assert "one metadata query" in text, path
+      assert "two metadata queries" in text, path
       assert "MAX(timestamp)" in text, path
       assert ".pbit" in text, path
       assert "This is not an officially supported Google product." in text, path
@@ -2826,9 +2826,15 @@ class TestDocumentation:
     heading = "### Refresh fails with a BigQuery permission error"
     perm_section = manual.split(heading, 1)[1].split("### ", 1)[0]
     assert "roles/bigquery.readSessionUser" in perm_section
+    opt_c_heading = "### Option C — Single-File `.pbit` Template"
+    opt_c = manual.split(opt_c_heading, 1)[1].split("### ", 1)[0]
+    assert "BQAA_BillingProjectId" in opt_c
+    assert "optional" not in opt_c.lower()
+    assert opt_c.index("**Load**") < opt_c.index("OAuth2")
     readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
     pbit_heading = "### Option 4 — Export a single-file `.pbit` template"
     pbit_section = readme.split(pbit_heading, 1)[1].split("### ", 1)[0]
+    assert "Ctrl+click" in pbit_section
     assert "Filters" in pbit_section
     assert "no active filter values" not in pbit_section
 

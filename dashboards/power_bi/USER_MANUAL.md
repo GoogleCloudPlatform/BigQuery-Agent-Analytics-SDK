@@ -45,7 +45,7 @@ bqaa seed-events --scenario retail-returns \
 ### BigQuery permissions and cost guardrails
 
 - Grant `roles/bigquery.dataViewer` on the BQAA dataset only (not the entire project), plus `roles/bigquery.jobUser` and `roles/bigquery.readSessionUser` on the project that pays for queries (`BQAA_BillingProjectId`).
-- Keep `agent_events` partitioned on `timestamp`. In `auto` mode, each refresh runs one metadata query (plus a `MAX(timestamp)` fallback if the table isn't day-partitioned), then one partition-pruned Import scan over `2 × BQAA_LookbackDays` days; reduce `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` on high-volume tables to control refresh time and scan cost.
+- Keep `agent_events` day-partitioned on `timestamp` for a bounded scan. In `auto` mode, each refresh runs at most two metadata queries (`INFORMATION_SCHEMA.PARTITIONS`, since both `events_v1` and `Date` evaluate `BQAA_Config`), plus up to two `MAX(timestamp)` fallbacks if the table isn't day-partitioned, followed by one Import scan over `2 × BQAA_LookbackDays` days (partition-pruned only when partitioned on `timestamp`; unpartitioned tables can scan the full table). Reduce `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` on high-volume tables to control refresh time and scan cost.
 
 ---
 
@@ -100,8 +100,8 @@ this repository and sync.
 
 When a `BQAA_Agent_Analytics.pbit` release asset is attached to a GitHub Release, download it and double-click to open it directly in Power BI Desktop (no Git clone or PBIP Developer Mode required):
 
-1. Enter your `BQAA_ProjectId`, `BQAA_DatasetId`, and `BQAA_TableId` (plus optional billing project and lookback settings) when prompted.
-2. Sign in with Google BigQuery credentials (`OAuth2`, Privacy level `Organizational`) and click **Load** to populate all 8 pages.
+1. When prompted for parameters, enter your required `BQAA_ProjectId`, `BQAA_DatasetId`, `BQAA_TableId`, and `BQAA_BillingProjectId` (typically the same project if you have `roles/bigquery.jobUser` and `roles/bigquery.readSessionUser` there — `BQAA_BillingProjectId` has no fallback to `BQAA_ProjectId`). Keep or adjust the general-purpose defaults for `BQAA_WindowEndDate` (`auto`), `BQAA_LookbackDays` (`90`), and `BQAA_UseStorageApi` (`true`), then click **Load**.
+2. When prompted for Google BigQuery credentials after clicking **Load**, sign in with `OAuth2` (Privacy level `Organizational`) to populate all 8 pages.
 3. Save locally as `.pbix` or publish to your Power BI / Fabric workspace.
 
 ### Step 3 — Set BigQuery credentials
