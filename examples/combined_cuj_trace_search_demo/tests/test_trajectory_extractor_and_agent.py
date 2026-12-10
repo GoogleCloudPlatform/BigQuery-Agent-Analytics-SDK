@@ -26060,6 +26060,107 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2,
     )
 
+  def test_pem_round_seven_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit(elems: list[str], *, visible: bool) -> None:
+      outputs = all_path_outputs(elems)
+      self.assertEqual(len(outputs), 10)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:70]):
+          self.assertEqual("404" in output, visible)
+          self.assertNotIn(body, output)
+
+    assert_digit(
+        [begin, body, "404\n" + ("\n" * 2044) + "Not Found"],
+        visible=True,
+    )
+    exact_limit = "Not Found" + (" " * 4087)
+    assert_digit([begin, body, "404", exact_limit, "more"], visible=True)
+    assert_digit(
+        [f"{begin}\n{body}\n404", exact_limit],
+        visible=True,
+    )
+
+    for follower in (
+        "Error: password is\nhunter2secret",
+        "Error: credentials are\nhunter2secret",
+        'AB " && echo "hi\nnext"',
+        'AB " || echo "hi\nnext"',
+        'AB " | echo "hi\nnext"',
+        'AB ", echo "hi\nnext"',
+        'AB " + echo "hi\nnext"',
+        'AB """ + """hi\nnext"""',
+        "make: *** [sk-x] Error 1",
+        "make: *** [ghp_x] Error 1",
+    ):
+      assert_digit([begin, body, "404", follower], visible=False)
+
+    surrogate_follower = "Not Found" + (" " * 4086) + "\U0001f600"
+    assert_digit(
+        [begin, body, "404", surrogate_follower],
+        visible=True,
+    )
+    self.assertEqual(
+        te_mod._decode_one_json_escape_level(r"\ud83d\ude00"),
+        "\U0001f600",
+    )
+
+    unicode_blank_value = "\n".join([begin, body, "404", "\u00a0", "Not Found"])
+    oversized_payload = json.dumps(
+        {"msg": direct_padding + "\n" + unicode_blank_value}
+    )
+    oversized_output = json.loads(scrub_text(oversized_payload))["msg"]
+    self.assertNotIn("404", oversized_output)
+    self.assertNotIn(body, oversized_output)
+
+    for diagnostic in (
+        "Not Found",
+        '"Not Found"',
+        "make: *** [deploy] Error 1",
+        'File "app.py", line 42',
+        "[ERROR] connection refused",
+        'POST "/api/auth" failed',
+        "Error: connection refused",
+    ):
+      assert_digit([begin, body, "404", diagnostic], visible=True)
+
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
   ) -> None:
