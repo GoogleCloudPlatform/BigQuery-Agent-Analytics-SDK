@@ -152,6 +152,7 @@ def _extract_step_2a_python(path: pathlib.Path = STREAMLIT_REF) -> str:
       continue
     match = re.fullmatch(r".*?python -c '\n(.*)\n'\n?", body, re.DOTALL)
     assert match, f"Step 2a Python fence has an unexpected shape in {path}"
+    assert "'" not in match.group(1)
     matches.append(match.group(1))
   assert len(matches) == 1, (
       f"Expected exactly one Step 2a Python fence in {path}, found"
@@ -762,6 +763,112 @@ def test_step_2a_does_not_read_distinct_from_operands_as_sources(predicate):
 
 
 @pytest.mark.parametrize(
+    "query",
+    [
+        (
+            "SELECT *, VALUE { GRAPH `other_proj.ds.secret_graph`"
+            " MATCH (n) RETURN n.secret LIMIT 1 } AS leaked FROM"
+            f" `{_LINEAGE_SOURCE}` WHERE event_type = \x27LLM_RESPONSE\x27"
+        ),
+        (
+            "SELECT *, ARRAY { GRAPH `other_proj.ds.secret_graph`"
+            " MATCH (n) RETURN n.secret } AS leaked FROM"
+            f" `{_LINEAGE_SOURCE}` WHERE event_type = \x27LLM_RESPONSE\x27"
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE EXISTS {{ GRAPH"
+            " `other_proj.ds.secret_graph` MATCH (n) }"
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE session_id IN {{"
+            " GRAPH `other_proj.ds.secret_graph` MATCH (n) RETURN n.id }"
+        ),
+    ],
+    ids=["value", "array", "exists", "in"],
+)
+def test_step_2a_rejects_braced_graph_subqueries(query):
+  result = _run_step_2a(query)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "'unverified': ['" in result
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        (
+            f"SELECT * FROM `{_LINEAGE_PROJECT}`.`{_LINEAGE_DATASET}`."
+            f"` {_LINEAGE_TABLE}` WHERE event_type = \x27LLM_RESPONSE\x27"
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}."
+            f" {_LINEAGE_TABLE}` WHERE event_type = \x27LLM_RESPONSE\x27"
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_PROJECT}`.`{_LINEAGE_DATASET}`."
+            f"`\u00a0{_LINEAGE_TABLE}` WHERE event_type = \x27LLM_RESPONSE\x27"
+        ),
+    ],
+    ids=["leading-ascii-space", "split-path-space", "leading-nbsp"],
+)
+def test_step_2a_rejects_space_prefixed_backticked_sources(query):
+  result = _run_step_2a(query)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "mismatched" in result
+
+
+def test_step_2a_accepts_generated_view_for_space_prefixed_table():
+  from bigquery_agent_analytics.views import ViewManager
+
+  table = f" {_LINEAGE_TABLE}"
+  manager = ViewManager(
+      project_id=_LINEAGE_PROJECT,
+      dataset_id=_LINEAGE_DATASET,
+      table_id=table,
+  )
+  query = _stored_view_query(manager.get_view_sql("LLM_RESPONSE"))
+
+  assert _run_step_2a(query, table=table) == "EXISTING_VIEWS_OK"
+
+
+@pytest.mark.parametrize(
+    ("expected_table", "actual_table"),
+    [
+        ("IS_DISTINCT_FROM", "IS DISTINCT FROM"),
+        ("FN(", "EXTRACT(DAY FROM"),
+    ],
+    ids=["distinct-from", "extract"],
+)
+def test_step_2a_preserves_rewrite_tokens_in_backticked_sources(
+    expected_table, actual_table
+):
+  query = (
+      f"SELECT * FROM `{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}."
+      f"{actual_table}` WHERE event_type = \x27LLM_RESPONSE\x27"
+  )
+  result = _run_step_2a(query, table=expected_table)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "mismatched" in result
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["IS DISTINCT FROM", "EXTRACT(DAY FROM"],
+    ids=["distinct-from", "extract"],
+)
+def test_step_2a_accepts_generated_views_with_rewrite_tokens_in_table(table):
+  from bigquery_agent_analytics.views import ViewManager
+
+  manager = ViewManager(
+      project_id=_LINEAGE_PROJECT,
+      dataset_id=_LINEAGE_DATASET,
+      table_id=table,
+  )
+  query = _stored_view_query(manager.get_view_sql("LLM_RESPONSE"))
+
+  assert _run_step_2a(query, table=table) == "EXISTING_VIEWS_OK"
+
+
+@pytest.mark.parametrize(
     ("query", "verdict"),
     [
         (
@@ -1053,6 +1160,12 @@ def test_step_2a_rejects_tokens_outside_generated_source_shape(suffix):
             f"SELECT (left_side |> right_side) FROM `{_LINEAGE_SOURCE}`",
         ),
         (
+            "graph_subquery",
+            "SELECT *, VALUE { GRAPH `other_proj.ds.secret_graph`"
+            " MATCH (n) RETURN n.secret LIMIT 1 } AS leaked FROM"
+            f" `{_LINEAGE_SOURCE}`",
+        ),
+        (
             "source_depth",
             f"(SELECT * FROM `{_LINEAGE_SOURCE}` WHERE TRUE)",
         ),
@@ -1070,9 +1183,9 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
   snippet = _extract_step_2a_python()
   if guard == "extract_only_rewrite":
     mutated = snippet.replace(
-        'r"\\bEXTRACT\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*"\n'
+        'rf"({bq_id})|\\bEXTRACT\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*"\n'
         '      r"(?:\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\))?\\s+FROM\\b"',
-        'r"\\b(?:EXTRACT|TRIM)\\s*\\([^()]*?'
+        'rf"({bq_id})|\\b(?:EXTRACT|TRIM)\\s*\\([^()]*?'
         '(?:\\([^()]*\\)[^()]*?)*\\bFROM\\b"',
         1,
     )
@@ -1108,7 +1221,9 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
         r"\bEXCEPT\s+(?:ALL|DISTINCT)\b", r"\bEXCEPT\b", 1
     )
   elif guard == "pipe_operator":
-    mutated = snippet.replace(r'|\|>"', '"', 1)
+    mutated = snippet.replace(r'|\|>|\{\s*GRAPH\b"', r'|\{\s*GRAPH\b"', 1)
+  elif guard == "graph_subquery":
+    mutated = snippet.replace(r"|\{\s*GRAPH\b", "", 1)
   elif guard == "source_depth":
     mutated = snippet.replace(
         "or bool(source_targets)\n"

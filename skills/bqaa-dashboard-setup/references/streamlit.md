@@ -249,15 +249,15 @@ for v in adk_views:
       flags=re.S,
   )
   sql = re.sub(
-      r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b",
-      "IS_DISTINCT_FROM",
+      rf"({bq_id})|\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b",
+      lambda m: m.group(1) or "IS_DISTINCT_FROM",
       sql,
       flags=re.IGNORECASE,
   )
   sql = re.sub(
-      r"\bEXTRACT\s*\(\s*[A-Za-z_][A-Za-z0-9_]*"
+      rf"({bq_id})|\bEXTRACT\s*\(\s*[A-Za-z_][A-Za-z0-9_]*"
       r"(?:\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\))?\s+FROM\b",
-      "FN(",
+      lambda m: m.group(1) or "FN(",
       sql,
       flags=re.IGNORECASE,
   )
@@ -285,7 +285,10 @@ for v in adk_views:
       re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", source_sql, re.IGNORECASE)
   )
   for m in source_targets:
-    s = re.sub(r"\s*\.\s*", ".", m.group(1).replace("`", ""))
+    s = ".".join(
+        p[1:-1] if p.startswith("`") else p
+        for p in re.findall(rf"{bq_id}|[A-Za-z0-9_-]+", m.group(1))
+    )
     if s.lower() not in ctes:
       srcs.add(f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
   keyword_sql = re.sub(bq_id, lambda m: " " * len(m.group(0)), sql)
@@ -298,7 +301,7 @@ for v in adk_views:
       or bool(
           re.search(
               r"\b(?:UNION|INTERSECT)\b|"
-              r"\bEXCEPT\s+(?:ALL|DISTINCT)\b|\|>",
+              r"\bEXCEPT\s+(?:ALL|DISTINCT)\b|\|>|\{\s*GRAPH\b",
               keyword_sql,
               re.IGNORECASE,
           )
