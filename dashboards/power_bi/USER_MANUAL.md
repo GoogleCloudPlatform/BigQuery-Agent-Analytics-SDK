@@ -45,7 +45,7 @@ bqaa seed-events --scenario retail-returns \
 ### BigQuery permissions and cost guardrails
 
 - Grant `roles/bigquery.dataViewer` on the BQAA dataset only (not the entire project), plus `roles/bigquery.jobUser` and `roles/bigquery.readSessionUser` on the project that pays for queries (`BQAA_BillingProjectId`).
-- Keep `agent_events` partitioned on `timestamp`. Each refresh runs at most two metadata queries plus one partition-pruned Import scan covering `2 × BQAA_LookbackDays` days; reduce `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` on high-volume tables to control refresh time and scan cost.
+- Keep `agent_events` partitioned on `timestamp`. In `auto` mode, each refresh runs one metadata query (plus a `MAX(timestamp)` fallback if the table isn't day-partitioned), then one partition-pruned Import scan over `2 × BQAA_LookbackDays` days; reduce `BQAA_LookbackDays` or pin `BQAA_WindowEndDate` on high-volume tables to control refresh time and scan cost.
 
 ---
 

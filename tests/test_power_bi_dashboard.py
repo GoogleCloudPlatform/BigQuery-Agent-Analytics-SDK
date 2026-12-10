@@ -2818,13 +2818,19 @@ class TestDocumentation:
       assert "roles/bigquery.readSessionUser" in text, path
       assert "partition" in text.lower(), path
       assert "2 × BQAA_LookbackDays" in text, path
-      assert "two metadata queries" in text, path
+      assert "one metadata query" in text, path
+      assert "MAX(timestamp)" in text, path
       assert ".pbit" in text, path
       assert "This is not an officially supported Google product." in text, path
     manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
     heading = "### Refresh fails with a BigQuery permission error"
     perm_section = manual.split(heading, 1)[1].split("### ", 1)[0]
     assert "roles/bigquery.readSessionUser" in perm_section
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    pbit_heading = "### Option 4 — Export a single-file `.pbit` template"
+    pbit_section = readme.split(pbit_heading, 1)[1].split("### ", 1)[0]
+    assert "Filters" in pbit_section
+    assert "no active filter values" not in pbit_section
 
   def test_tool_series_are_not_described_as_stacked(self):
     """Tool Calls Over Time draws one line per tool, so no doc says stacked."""
