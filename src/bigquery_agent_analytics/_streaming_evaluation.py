@@ -28,6 +28,7 @@ from typing import Any
 from bigquery_agent_analytics import EvaluationReport
 from bigquery_agent_analytics import serialize
 from bigquery_agent_analytics import SystemEvaluator
+from bigquery_agent_analytics.udf_kernels import has_error_signal
 
 STREAMING_EVALUATOR_PROFILE = "streaming_observability_v1"
 STREAMING_PROCESSOR_NAME = STREAMING_EVALUATOR_PROFILE
@@ -126,16 +127,20 @@ def build_streaming_observability_evaluator() -> SystemEvaluator:
 
 
 def classify_trigger_kind(
-    event_type: str | None,
-    status: str | None = None,
-    error_message: str | None = None,
+    event_type: Any,
+    status: Any = None,
+    error_message: Any = None,
 ) -> str | None:
   """Classify an event row into a launch trigger kind."""
-  if event_type == "AGENT_COMPLETED":
+  if isinstance(event_type, str) and event_type == "AGENT_COMPLETED":
     return TRIGGER_KIND_SESSION_TERMINAL
-  if event_type == "TOOL_ERROR":
+  if isinstance(event_type, str) and event_type == "TOOL_ERROR":
     return TRIGGER_KIND_ERROR_EVENT
-  if status == "ERROR" and error_message is not None:
+  if (
+      isinstance(status, str)
+      and status == "ERROR"
+      and has_error_signal(None, error_message)
+  ):
     return TRIGGER_KIND_ERROR_EVENT
   return None
 

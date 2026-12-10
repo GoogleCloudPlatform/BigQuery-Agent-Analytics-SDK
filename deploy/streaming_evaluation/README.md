@@ -15,7 +15,10 @@ flowchart LR
 ## What Launches
 
 - terminal rows: `event_type = 'AGENT_COMPLETED'`
-- error rows: `event_type = 'TOOL_ERROR' OR (status = 'ERROR' AND error_message IS NOT NULL)`
+- error rows: `event_type = 'TOOL_ERROR'`, or `status = 'ERROR'` with a
+  non-blank `error_message`
+- empty or whitespace-only messages and the placeholder strings `<NA>`, `nan`,
+  `NaT`, `None`, and `null` (case-insensitive) count as no message
 - evaluator profile: `streaming_observability_v1`
 - default cadence: every `5` minutes
 - default overlap window: `15` minutes

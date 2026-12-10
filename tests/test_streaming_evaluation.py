@@ -28,6 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from bigquery_agent_analytics import udf_kernels
 from bigquery_agent_analytics._deploy_runtime import resolve_client_options
 from bigquery_agent_analytics._streaming_evaluation import build_streaming_observability_evaluator
 from bigquery_agent_analytics._streaming_evaluation import build_trigger_dedupe_key
@@ -238,9 +239,80 @@ class TestHelpers:
 
     assert first == second
 
+  def test_classify_trigger_kind_ignores_message_without_error_status(self):
+    assert (
+        classify_trigger_kind(
+            "AGENT_STEP",
+            status=None,
+            error_message="boom",
+        )
+        is None
+    )
+
+  def test_classify_trigger_kind_ignores_pandas_status(self):
+    pd = pytest.importorskip("pandas")
+
+    assert classify_trigger_kind("AGENT_STEP", pd.NA, "boom") is None
+
+  def test_classify_trigger_kind_ignores_numpy_status(self):
+    np = pytest.importorskip("numpy")
+
+    assert classify_trigger_kind("AGENT_STEP", np.nan, "boom") is None
+
+  @pytest.mark.parametrize(
+      "error_message",
+      [
+          "",
+          "   ",
+          "\t\n",
+          None,
+          "<NA>",
+          "NaT",
+          "None",
+          "null",
+      ],
+  )
+  def test_classify_trigger_kind_requires_present_error_message(
+      self, error_message
+  ):
+    assert classify_trigger_kind("AGENT_STEP", "ERROR", error_message) is None
+
+  def test_classify_trigger_kind_ignores_pandas_message(self):
+    pd = pytest.importorskip("pandas")
+
+    assert classify_trigger_kind("AGENT_STEP", "ERROR", pd.NA) is None
+
+  def test_classify_trigger_kind_ignores_numpy_message(self):
+    np = pytest.importorskip("numpy")
+
+    assert classify_trigger_kind("AGENT_STEP", "ERROR", np.nan) is None
+
+  def test_classify_trigger_kind_ignores_pandas_event_type(self):
+    pd = pytest.importorskip("pandas")
+
+    assert classify_trigger_kind(pd.NA, None, "boom") is None
+    assert classify_trigger_kind(pd.NA, "ERROR", "boom") == "error_event"
+
+  def test_classify_trigger_kind_ignores_numpy_event_type(self):
+    np = pytest.importorskip("numpy")
+
+    assert classify_trigger_kind(np.nan, None, "boom") is None
+    assert classify_trigger_kind(np.nan, "ERROR", "boom") == "error_event"
+
   def test_classify_trigger_kind_prefers_terminal_then_error(self):
     assert classify_trigger_kind("AGENT_COMPLETED") == "session_terminal"
     assert classify_trigger_kind("TOOL_ERROR") == "error_event"
+
+  def test_classify_trigger_kind_prefers_event_type_with_pandas_values(self):
+    pd = pytest.importorskip("pandas")
+
+    assert (
+        classify_trigger_kind("AGENT_COMPLETED", pd.NA, pd.NA)
+        == "session_terminal"
+    )
+    assert classify_trigger_kind("TOOL_ERROR", pd.NA) == "error_event"
+
+  def test_classify_trigger_kind_uses_status_and_message(self):
     assert (
         classify_trigger_kind(
             "AGENT_STEP",
@@ -249,6 +321,7 @@ class TestHelpers:
         )
         == "error_event"
     )
+    assert classify_trigger_kind("AGENT_ERROR", status="ERROR") is None
     assert classify_trigger_kind("AGENT_STEP", status="ERROR") is None
     assert classify_trigger_kind("AGENT_STEP", error_message="boom") is None
     assert classify_trigger_kind("AGENT_STEP") is None
@@ -775,14 +848,29 @@ class TestWorker:
 
 class TestDeployAssets:
 
-  def test_trigger_query_contains_exact_launch_filters(self):
-    sql = (_ROOT / "deploy/streaming_evaluation/trigger_query.sql").read_text()
+  def test_trigger_queries_contain_exact_launch_filters(
+      self,
+      streaming_worker,
+  ):
+    file_sql = (
+        _ROOT / "deploy/streaming_evaluation/trigger_query.sql"
+    ).read_text()
+    missing_text = ", ".join(
+        f"'{value}'" for value in sorted(udf_kernels._MISSING_ERROR_TEXT)
+    )
+    message_clause = " ".join(
+        f"""COALESCE(LOWER(TRIM(error_message)) NOT IN
+        ({missing_text}), FALSE)""".split()
+    )
 
-    assert "event_type = 'AGENT_COMPLETED'" in sql
-    assert "event_type = 'TOOL_ERROR'" in sql
-    assert "status = 'ERROR'" in sql
-    assert "error_message IS NOT NULL" in sql
-    assert "OR status = 'ERROR'" not in sql
+    for sql in (file_sql, streaming_worker._TRIGGER_SCAN_QUERY):
+      normalized_sql = " ".join(sql.split())
+      assert "event_type = 'AGENT_COMPLETED'" in sql
+      assert "event_type = 'TOOL_ERROR'" in sql
+      assert "status = 'ERROR'" in sql
+      assert message_clause in normalized_sql
+      assert "error_message IS NOT NULL" not in sql
+      assert "OR status = 'ERROR'" not in sql
 
   def test_trigger_query_matches_worker_scan_query(self, streaming_worker):
     sql = (_ROOT / "deploy/streaming_evaluation/trigger_query.sql").read_text()
