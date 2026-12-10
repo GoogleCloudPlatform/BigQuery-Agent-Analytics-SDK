@@ -243,14 +243,14 @@ for v in adk_views:
       flags=re.S,
   )
   sql = re.sub(
-      r"\b(?:EXTRACT|TRIM)\s*\([^()]*?(?:\([^()]*\)[^()]*?)*\bFROM\b",
-      "FN(",
+      r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b",
+      "IS_DISTINCT_FROM",
       sql,
       flags=re.IGNORECASE,
   )
   sql = re.sub(
-      r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b",
-      "IS_DISTINCT_FROM",
+      r"\b(?:EXTRACT|TRIM)\s*\([^()]*?(?:\([^()]*\)[^()]*?)*\bFROM\b",
+      "FN(",
       sql,
       flags=re.IGNORECASE,
   )
@@ -263,28 +263,47 @@ for v in adk_views:
       )
   }
   tbl_pat = r"((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()"
+  source_sql = re.sub(
+      rf"\b(?:FROM|JOIN)\s+{tbl_pat}|`[^`]+`",
+      lambda m: m.group(0) if m.group(1) else " " * len(m.group(0)),
+      sql,
+      flags=re.IGNORECASE,
+  )
   srcs = set()
   source_targets = list(
-      re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", sql, re.IGNORECASE)
+      re.finditer(rf"\b(?:FROM|JOIN)\s+{tbl_pat}", source_sql, re.IGNORECASE)
   )
   for m in source_targets:
     s = re.sub(r"\s*\.\s*", ".", m.group(1).replace("`", ""))
     if s.lower() not in ctes:
       srcs.add(f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
-  keyword_sql = re.sub(r"`[^`]+`", "Q", sql)
+  keyword_sql = re.sub(r"`[^`]+`", lambda m: " " * len(m.group(0)), sql)
   unreadable_target = len(source_targets) != len(
       re.findall(r"\b(?:FROM|JOIN)\b", keyword_sql, re.IGNORECASE)
   )
   complex_lineage = len(source_targets) != 1 or bool(ctes)
+  complex_query = (
+      len(re.findall(r"\bSELECT\b", keyword_sql, re.IGNORECASE)) != 1
+      or bool(
+          re.search(
+              r"\b(?:UNION|INTERSECT|EXCEPT)\b|\|>",
+              keyword_sql,
+              re.IGNORECASE,
+          )
+      )
+      or bool(source_targets)
+      and keyword_sql[: source_targets[0].start()].count("(")
+      != keyword_sql[: source_targets[0].start()].count(")")
+  )
   generated_shape = bool(source_targets) and bool(
       re.match(
           r"\s*(?:(?:AS\s+)?(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\s*)?"
-          r"(?:(?:WHERE|GROUP|QUALIFY|ORDER|LIMIT|WINDOW)\b|\)|$)",
+          r"(?:(?:WHERE|GROUP|QUALIFY|ORDER|LIMIT|WINDOW)\b|$)",
           sql[source_targets[0].end() :],
           re.IGNORECASE,
       )
   )
-  if unreadable_target or complex_lineage or not generated_shape:
+  if unreadable_target or complex_lineage or complex_query or not generated_shape:
     unverified.append(ref)
   elif srcs != {expected_src}:
     mismatched.append((ref, sorted(srcs)))

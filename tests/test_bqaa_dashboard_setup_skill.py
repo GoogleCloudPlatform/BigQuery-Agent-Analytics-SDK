@@ -762,6 +762,81 @@ def test_step_2a_does_not_read_distinct_from_operands_as_sources(predicate):
 
 
 @pytest.mark.parametrize(
+    ("query", "verdict"),
+    [
+        (
+            "SELECT TRIM((SELECT secret FROM other_proj.ds.tbl),"
+            " CASE WHEN a IS DISTINCT FROM b THEN \x27x\x27 ELSE \x27y\x27 END)"
+            f" FROM `{_LINEAGE_SOURCE}` WHERE event_type = \x27x\x27",
+            "unverified",
+        ),
+        (
+            f"SELECT (SELECT COUNT(*) FROM `{_LINEAGE_SOURCE}`) AS n",
+            "unverified",
+        ),
+        (
+            f"SELECT ARRAY(SELECT AS STRUCT * FROM `{_LINEAGE_SOURCE}`) AS rows",
+            "unverified",
+        ),
+        (
+            "SELECT 1 AS ok WHERE EXISTS (SELECT 1 FROM"
+            f" `{_LINEAGE_SOURCE}` WHERE event_type = \x27LLM_RESPONSE\x27)",
+            "unverified",
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE TRUE UNION ALL SELECT 1",
+            "unverified",
+        ),
+        (
+            f"(SELECT * FROM `{_LINEAGE_SOURCE}`) UNION ALL SELECT 1",
+            "unverified",
+        ),
+        (
+            "SELECT * FROM my_tvf() AS" f" `from {_LINEAGE_SOURCE} WHERE`",
+            "unverified",
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` AS `events from prod`",
+            "ok",
+        ),
+    ],
+    ids=[
+        "trim-distinct-subquery",
+        "scalar-subquery",
+        "array-subquery",
+        "exists-subquery",
+        "union-after-where",
+        "parenthesized-union",
+        "tvf-alias-spoof",
+        "backticked-alias-from",
+    ],
+)
+def test_step_2a_handles_round_3_review_reproductions(query, verdict):
+  result = _run_step_2a(query)
+  if verdict == "ok":
+    assert result == "EXISTING_VIEWS_OK"
+  else:
+    assert result.startswith("VIEW_CHECK_DIFF")
+    assert "'unverified': ['" in result
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        f"SELECT * FROM `{_LINEAGE_SOURCE}` UNION ALL SELECT 1",
+        f"SELECT * FROM `{_LINEAGE_SOURCE}` INTERSECT DISTINCT SELECT 1",
+        f"SELECT * FROM `{_LINEAGE_SOURCE}` EXCEPT DISTINCT SELECT 1",
+        f"FROM `{_LINEAGE_SOURCE}` |> SELECT *",
+    ],
+    ids=["union", "intersect", "except", "pipe"],
+)
+def test_step_2a_rejects_set_operations_and_pipe_queries(query):
+  result = _run_step_2a(query)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "'unverified': ['" in result
+
+
+@pytest.mark.parametrize(
     "query",
     [
         (
@@ -808,32 +883,99 @@ def test_step_2a_rejects_tokens_outside_generated_source_shape(suffix):
     ("guard", "query"),
     [
         (
+            "normalization_order",
+            "SELECT TRIM((SELECT secret FROM other_proj.ds.tbl),"
+            " CASE WHEN a IS DISTINCT FROM b THEN \x27x\x27 ELSE \x27y\x27 END)"
+            f" FROM `{_LINEAGE_SOURCE}` WHERE event_type = \x27x\x27",
+        ),
+        (
             "IS_DISTINCT_FROM",
             f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE trace_id IS DISTINCT"
             " FROM session_id",
         ),
         (
             "unreadable_target",
-            f"SELECT * FROM (SELECT * FROM `{_LINEAGE_SOURCE}`)",
+            f"SELECT FROM() AS marker FROM `{_LINEAGE_SOURCE}`",
         ),
         (
             "or complex_lineage",
-            f"WITH source AS (SELECT * FROM `{_LINEAGE_SOURCE}`)"
-            " SELECT * FROM source",
+            f"WITH source AS () SELECT * FROM `{_LINEAGE_SOURCE}`",
         ),
         (
             "or not generated_shape",
             f"SELECT * FROM `{_LINEAGE_SOURCE}` FOR SYSTEM_TIME AS OF"
             " CURRENT_TIMESTAMP()",
         ),
+        (
+            "select_count",
+            f"SELECT (SELECT 1) AS nested FROM `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "set_operator",
+            f"SELECT UNION FROM `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "pipe_operator",
+            f"SELECT (left_side |> right_side) FROM `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "source_depth",
+            f"(SELECT * FROM `{_LINEAGE_SOURCE}` WHERE TRUE)",
+        ),
+        (
+            "closing_paren",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}`)",
+        ),
+        (
+            "masked_sources",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` AS `events from prod`",
+        ),
     ],
 )
 def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
   snippet = _extract_step_2a_python()
-  if guard == "IS_DISTINCT_FROM":
+  if guard == "normalization_order":
+    distinct = snippet.index('r"\\bIS\\s+(?:NOT\\s+)?DISTINCT')
+    extract = snippet.index('r"\\b(?:EXTRACT|TRIM)')
+    first = snippet.rfind("  sql = re.sub(", 0, distinct)
+    second = snippet.rfind("  sql = re.sub(", 0, extract)
+    end = snippet.index("  ctes =", extract)
+    mutated = (
+        snippet[:first]
+        + snippet[second:end]
+        + snippet[first:second]
+        + snippet[end:]
+    )
+  elif guard == "IS_DISTINCT_FROM":
     mutated = snippet.replace('"IS_DISTINCT_FROM",', '"DISTINCT FROM",', 1)
   elif guard == "unreadable_target":
     mutated = snippet.replace("if unreadable_target or ", "if ", 1)
+  elif guard == "select_count":
+    mutated = snippet.replace(
+        'len(re.findall(r"\\bSELECT\\b", keyword_sql, re.IGNORECASE)) != 1',
+        "False",
+        1,
+    )
+  elif guard == "set_operator":
+    mutated = snippet.replace("UNION|INTERSECT|EXCEPT", "NO_SET_OPERATOR", 1)
+  elif guard == "pipe_operator":
+    mutated = snippet.replace(r'|\|>"', '"', 1)
+  elif guard == "source_depth":
+    mutated = snippet.replace(
+        "or bool(source_targets)\n"
+        '      and keyword_sql[: source_targets[0].start()].count("(")\n'
+        '      != keyword_sql[: source_targets[0].start()].count(")")',
+        "or False",
+        1,
+    )
+  elif guard == "closing_paren":
+    mutated = snippet.replace(r'WINDOW)\b|$)"', r'WINDOW)\b|\)|$)"', 1)
+  elif guard == "masked_sources":
+    mutated = snippet.replace(
+        're.finditer(rf"\\b(?:FROM|JOIN)\\s+{tbl_pat}", source_sql, re.IGNORECASE)',
+        're.finditer(rf"\\b(?:FROM|JOIN)\\s+{tbl_pat}", sql, re.IGNORECASE)',
+        1,
+    )
   else:
     mutated = snippet.replace(f" {guard}", "", 1)
   assert mutated != snippet, f"Mutation target not found: {guard}"
@@ -854,6 +996,39 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
         (
             "lowercase-keyword",
             f"select * from `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            "split-three-part-path",
+            f"SELECT * FROM `{_LINEAGE_PROJECT}`.`{_LINEAGE_DATASET}`."
+            f"`{_LINEAGE_TABLE}`",
+            "ok",
+        ),
+        (
+            "split-two-part-path",
+            f"SELECT * FROM `{_LINEAGE_DATASET}`.`{_LINEAGE_TABLE}`",
+            "ok",
+        ),
+        (
+            "mixed-split-path",
+            f"SELECT * FROM `{_LINEAGE_PROJECT}`.{_LINEAGE_DATASET}."
+            f"`{_LINEAGE_TABLE}`",
+            "ok",
+        ),
+        (
+            "split-mismatched-path",
+            f"SELECT * FROM `{_LINEAGE_PROJECT}`.`{_LINEAGE_DATASET}`."
+            "`other-events`",
+            "mismatched",
+        ),
+        (
+            "backticked-from-alias",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` AS `from x`",
+            "ok",
+        ),
+        (
+            "bare-backticked-alias",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` `events from prod`",
             "ok",
         ),
         (
