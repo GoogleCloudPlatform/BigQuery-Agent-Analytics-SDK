@@ -73,6 +73,20 @@ _IS_ERROR_RE = re.compile(
 _SEVERITY_CASE_RE = re.compile(
     r"(?ms)^\s*(?P<expression>CASE\b.*?^\s*END)\s+AS\s+severity\b"
 )
+_EXPORT_OPTIONS_RE = re.compile(
+    r"\bEXPORT\s+DATA\s+OPTIONS\s*\((?P<options>.*?)\)\s+AS\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_CLOUD_PUBSUB_FORMAT_RE = re.compile(
+    r"\bformat\s*=\s*(['\"])CLOUD_PUBSUB\1", re.IGNORECASE
+)
+_URI_OPTION_RE = re.compile(
+    r"\buri\s*=\s*(['\"])(?P<uri>[^'\"]+)\1", re.IGNORECASE
+)
+_TOPIC_URI_PREFIX = "https://pubsub.googleapis.com/projects/"
+_BARE_TOPIC_PATH_DOCUMENTATION_RE = re.compile(
+    r"(?ms)\bTOPIC\b(?:(?!\n\n).)*?(?<![/\w])projects/"
+)
 
 _PLAIN_ROWS = (
     ("LLM_REQUEST", "", "OK"),
@@ -287,6 +301,50 @@ def test_continuous_query_alerting_severity_case():
   for row, expected in rows:
     result = connection.execute(query, row).fetchone()[0]
     assert result == expected
+
+
+def test_cloud_pubsub_exports_use_full_topic_uris():
+  known_paths = {
+      Path("deploy/continuous_queries/pubsub_alerting.sql"),
+      Path("examples/continuous_query_alerting.sql"),
+  }
+  export_paths = set()
+
+  for path in _ROOT.rglob("*.sql"):
+    sql = _read_required(path)
+    for export_match in _EXPORT_OPTIONS_RE.finditer(sql):
+      options = export_match.group("options")
+      if not _CLOUD_PUBSUB_FORMAT_RE.search(options):
+        continue
+
+      relative_path = path.relative_to(_ROOT)
+      export_paths.add(relative_path)
+      uri_match = _URI_OPTION_RE.search(options)
+      assert uri_match, f"CLOUD_PUBSUB export has no uri: {relative_path}"
+      uri = uri_match.group("uri")
+      if uri == "TOPIC":
+        comments = "\n".join(
+            line.lstrip()[2:].strip()
+            for line in sql.splitlines()
+            if line.lstrip().startswith("--")
+        )
+        assert _TOPIC_URI_PREFIX in comments, (
+            "TOPIC must be documented as a full Pub/Sub URI in "
+            f"{relative_path}"
+        )
+        assert not _BARE_TOPIC_PATH_DOCUMENTATION_RE.search(comments), (
+            "TOPIC must not be documented as a bare projects/ path in "
+            f"{relative_path}"
+        )
+      else:
+        assert uri.startswith(
+            _TOPIC_URI_PREFIX
+        ), f"CLOUD_PUBSUB export has an invalid uri in {relative_path}: {uri}"
+
+  assert known_paths <= export_paths, (
+      "Expected CLOUD_PUBSUB exports were not found: "
+      f"{sorted(known_paths - export_paths)}"
+  )
 
 
 @pytest.mark.parametrize("filename", _COLUMN_STYLE_FILES)
