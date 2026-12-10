@@ -236,8 +236,14 @@ for v in adk_views:
   if tbl.table_type != "VIEW":
     not_views.append((ref, tbl.table_type))
     continue
+  bq_id = r"`(?:\\.|[^`\\])+`"
   sql = re.sub(
-      r"/\*.*?\*/|--[^\n]*|#[^\n]*|\x27(?:\\.|[^\x27\\])*\x27|\"(?:\\.|[^\"\\])*\"|(`[^`]+`)",
+      r"/\*.*?\*/|--[^\r\n]*|#[^\r\n]*|"
+      r"\x27\x27\x27(?:(?:\x27|\x27\x27)?(?:\\.|[^\x27\\]))*\x27\x27\x27|"
+      r"\"\"\"(?:(?:\"|\"\")?(?:\\.|[^\"\\]))*\"\"\"|"
+      r"\x27(?:\\.|[^\x27\\])*\x27|\"(?:\\.|[^\"\\])*\"|("
+      + bq_id
+      + r")",
       lambda m: m.group(1) or " ",
       tbl.view_query or "",
       flags=re.S,
@@ -249,7 +255,8 @@ for v in adk_views:
       flags=re.IGNORECASE,
   )
   sql = re.sub(
-      r"\b(?:EXTRACT|TRIM)\s*\([^()]*?(?:\([^()]*\)[^()]*?)*\bFROM\b",
+      r"\bEXTRACT\s*\(\s*[A-Za-z_][A-Za-z0-9_]*"
+      r"(?:\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\))?\s+FROM\b",
       "FN(",
       sql,
       flags=re.IGNORECASE,
@@ -262,9 +269,13 @@ for v in adk_views:
           re.IGNORECASE,
       )
   }
-  tbl_pat = r"((?:`[^`]+`|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_-]+)){0,2})(?![A-Za-z0-9_-]|\s*\()"
+  tbl_pat = (
+      rf"((?:{bq_id}|[A-Za-z0-9_-]+)"
+      rf"(?:\s*\.\s*(?:{bq_id}|[A-Za-z0-9_-]+)){{0,2}})"
+      rf"(?![A-Za-z0-9_-]|\s*\()"
+  )
   source_sql = re.sub(
-      rf"\b(?:FROM|JOIN)\s+{tbl_pat}|`[^`]+`",
+      rf"\b(?:FROM|JOIN)\s+{tbl_pat}|{bq_id}",
       lambda m: m.group(0) if m.group(1) else " " * len(m.group(0)),
       sql,
       flags=re.IGNORECASE,
@@ -277,7 +288,7 @@ for v in adk_views:
     s = re.sub(r"\s*\.\s*", ".", m.group(1).replace("`", ""))
     if s.lower() not in ctes:
       srcs.add(f"<PROJECT_ID>.{s}" if s.count(".") == 1 else s)
-  keyword_sql = re.sub(r"`[^`]+`", lambda m: " " * len(m.group(0)), sql)
+  keyword_sql = re.sub(bq_id, lambda m: " " * len(m.group(0)), sql)
   unreadable_target = len(source_targets) != len(
       re.findall(r"\b(?:FROM|JOIN)\b", keyword_sql, re.IGNORECASE)
   )
@@ -286,7 +297,8 @@ for v in adk_views:
       len(re.findall(r"\bSELECT\b", keyword_sql, re.IGNORECASE)) != 1
       or bool(
           re.search(
-              r"\b(?:UNION|INTERSECT|EXCEPT)\b|\|>",
+              r"\b(?:UNION|INTERSECT)\b|"
+              r"\bEXCEPT\s+(?:ALL|DISTINCT)\b|\|>",
               keyword_sql,
               re.IGNORECASE,
           )
@@ -297,7 +309,7 @@ for v in adk_views:
   )
   generated_shape = bool(source_targets) and bool(
       re.match(
-          r"\s*(?:(?:AS\s+)?(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\s*)?"
+          rf"\s*(?:(?:AS\s+)?(?:{bq_id}|(?!AS\b)[A-Za-z_][A-Za-z0-9_]*)\s*)?"
           r"(?:(?:WHERE|GROUP|QUALIFY|ORDER|LIMIT|WINDOW)\b|$)",
           sql[source_targets[0].end() :],
           re.IGNORECASE,

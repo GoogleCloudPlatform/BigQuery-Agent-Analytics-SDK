@@ -811,7 +811,102 @@ def test_step_2a_does_not_read_distinct_from_operands_as_sources(predicate):
         "backticked-alias-from",
     ],
 )
-def test_step_2a_handles_round_3_review_reproductions(query, verdict):
+def test_step_2a_handles_subquery_set_op_and_alias_edge_cases(query, verdict):
+  result = _run_step_2a(query)
+  if verdict == "ok":
+    assert result == "EXISTING_VIEWS_OK"
+  else:
+    assert result.startswith("VIEW_CHECK_DIFF")
+    assert "'unverified': ['" in result
+
+
+@pytest.mark.parametrize(
+    ("query", "verdict"),
+    [
+        (
+            "SELECT TRIM((SELECT secret FROM `other_proj.ds.evil`),"
+            f" attributes.from) AS leaked FROM `{_LINEAGE_SOURCE}`"
+            " WHERE event_type = \x27LLM_RESPONSE\x27",
+            "unverified",
+        ),
+        (
+            "SELECT TRIM((SELECT secret FROM `other_proj.ds.evil`),"
+            " STRUCT(\x27x\x27 AS `from`).from) AS leaked FROM"
+            f" `{_LINEAGE_SOURCE}` WHERE event_type = \x27LLM_RESPONSE\x27",
+            "unverified",
+        ),
+        (
+            "SELECT TRIM((SELECT secret FROM other_proj.ds.tbl), `from`),"
+            f" TRIM(x, `from`) FROM `{_LINEAGE_SOURCE}`",
+            "unverified",
+        ),
+        (
+            "SELECT \x27\x27\x27a\x27b\x27\x27\x27 AS s1,"
+            " (SELECT secret FROM `other.ds.t`) AS leak,"
+            " \x27\x27\x27c\x27d\x27\x27\x27 AS s2 FROM"
+            f" `{_LINEAGE_SOURCE}`",
+            "unverified",
+        ),
+        (
+            'SELECT """a"b""" AS s1, (SELECT secret FROM `other.ds.t`)'
+            f' AS leak, """c"d""" AS s2 FROM `{_LINEAGE_SOURCE}`',
+            "unverified",
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE x ="
+            " \x27\x27\x27a\x27b\x27\x27\x27 UNION ALL SELECT * FROM"
+            " `other.ds.t` WHERE y = \x27\x27\x27c\x27d\x27\x27\x27",
+            "unverified",
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` -- note\rUNION ALL"
+            " SELECT * FROM `other_proj.ds.evil`",
+            "unverified",
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` # note\rJOIN"
+            " `other_proj.ds.evil` USING (session_id)",
+            "unverified",
+        ),
+        (
+            "SELECT * -- note\rFROM"
+            f" `{_LINEAGE_SOURCE}` WHERE event_type = \x27LLM_RESPONSE\x27",
+            "ok",
+        ),
+        (
+            "SELECT `a\\`b` AS s1, (SELECT secret FROM `other.ds.t`)"
+            f" AS leak, `c\\`d` AS s2 FROM `{_LINEAGE_SOURCE}`",
+            "unverified",
+        ),
+        (
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE `a\\`b` = 1"
+            " UNION ALL SELECT * FROM `other.ds.t` WHERE `c\\`d` = 1",
+            "unverified",
+        ),
+        (
+            "SELECT \x27\x27\x27it\x27s\x27\x27\x27 AS text FROM"
+            f" `{_LINEAGE_SOURCE}` WHERE event_type = \x27LLM_RESPONSE\x27",
+            "ok",
+        ),
+        (f"SELECT * FROM `{_LINEAGE_SOURCE}` AS WHERE TRUE", "unverified"),
+    ],
+    ids=[
+        "trim-attribute-from",
+        "trim-struct-from",
+        "trim-backticked-from",
+        "triple-single-subquery",
+        "triple-double-subquery",
+        "triple-single-union",
+        "dash-comment-lone-cr",
+        "hash-comment-lone-cr",
+        "lone-cr-preserves-source",
+        "escaped-backticks-subquery",
+        "escaped-backticks-union",
+        "triple-single-apostrophe",
+        "bare-as-alias",
+    ],
+)
+def test_step_2a_handles_literals_comments_and_identifier_edges(query, verdict):
   result = _run_step_2a(query)
   if verdict == "ok":
     assert result == "EXISTING_VIEWS_OK"
@@ -834,6 +929,21 @@ def test_step_2a_rejects_set_operations_and_pipe_queries(query):
   result = _run_step_2a(query)
   assert result.startswith("VIEW_CHECK_DIFF")
   assert "'unverified': ['" in result
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        (
+            f"SELECT * EXCEPT(content) FROM `{_LINEAGE_SOURCE}`"
+            " WHERE event_type = \x27LLM_RESPONSE\x27"
+        ),
+        f"SELECT * EXCEPT (content, attributes) FROM `{_LINEAGE_SOURCE}`",
+    ],
+    ids=["except-single-column", "except-spaced-column-list"],
+)
+def test_step_2a_accepts_except_column_modifiers(query):
+  assert _run_step_2a(query) == "EXISTING_VIEWS_OK"
 
 
 @pytest.mark.parametrize(
@@ -883,10 +993,30 @@ def test_step_2a_rejects_tokens_outside_generated_source_shape(suffix):
     ("guard", "query"),
     [
         (
-            "normalization_order",
-            "SELECT TRIM((SELECT secret FROM other_proj.ds.tbl),"
-            " CASE WHEN a IS DISTINCT FROM b THEN \x27x\x27 ELSE \x27y\x27 END)"
-            f" FROM `{_LINEAGE_SOURCE}` WHERE event_type = \x27x\x27",
+            "extract_only_rewrite",
+            "SELECT TRIM((SELECT secret FROM `other_proj.ds.evil`),"
+            f" attributes.from) FROM `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "triple_quote_strip",
+            "SELECT \x27\x27\x27a\x27b\x27\x27\x27 AS s1,"
+            " (SELECT secret FROM `other.ds.t`) AS leak,"
+            " \x27\x27\x27c\x27d\x27\x27\x27 AS s2 FROM"
+            f" `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "cr_comment_end",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` -- note\rUNION ALL"
+            " SELECT * FROM `other_proj.ds.evil`",
+        ),
+        (
+            "escaped_backtick_id",
+            "SELECT `a\\`b` AS s1, (SELECT secret FROM `other.ds.t`)"
+            f" AS leak, `c\\`d` AS s2 FROM `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "bare_alias_not_as",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` AS WHERE TRUE",
         ),
         (
             "IS_DISTINCT_FROM",
@@ -915,6 +1045,10 @@ def test_step_2a_rejects_tokens_outside_generated_source_shape(suffix):
             f"SELECT UNION FROM `{_LINEAGE_SOURCE}`",
         ),
         (
+            "except_column_list",
+            f"SELECT * EXCEPT(content) FROM `{_LINEAGE_SOURCE}`",
+        ),
+        (
             "pipe_operator",
             f"SELECT (left_side |> right_side) FROM `{_LINEAGE_SOURCE}`",
         ),
@@ -934,18 +1068,29 @@ def test_step_2a_rejects_tokens_outside_generated_source_shape(suffix):
 )
 def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
   snippet = _extract_step_2a_python()
-  if guard == "normalization_order":
-    distinct = snippet.index('r"\\bIS\\s+(?:NOT\\s+)?DISTINCT')
-    extract = snippet.index('r"\\b(?:EXTRACT|TRIM)')
-    first = snippet.rfind("  sql = re.sub(", 0, distinct)
-    second = snippet.rfind("  sql = re.sub(", 0, extract)
-    end = snippet.index("  ctes =", extract)
-    mutated = (
-        snippet[:first]
-        + snippet[second:end]
-        + snippet[first:second]
-        + snippet[end:]
+  if guard == "extract_only_rewrite":
+    mutated = snippet.replace(
+        'r"\\bEXTRACT\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*"\n'
+        '      r"(?:\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\))?\\s+FROM\\b"',
+        'r"\\b(?:EXTRACT|TRIM)\\s*\\([^()]*?'
+        '(?:\\([^()]*\\)[^()]*?)*\\bFROM\\b"',
+        1,
     )
+  elif guard == "triple_quote_strip":
+    mutated = snippet.replace(
+        '      r"\\x27\\x27\\x27(?:(?:\\x27|\\x27\\x27)?'
+        '(?:\\\\.|[^\\x27\\\\]))*\\x27\\x27\\x27|"\n'
+        '      r"\\"\\"\\"(?:(?:\\"|\\"\\")?'
+        '(?:\\\\.|[^\\"\\\\]))*\\"\\"\\"|"\n',
+        "",
+        1,
+    )
+  elif guard == "cr_comment_end":
+    mutated = snippet.replace(r"--[^\r\n]*|#[^\r\n]*", r"--[^\n]*|#[^\n]*", 1)
+  elif guard == "escaped_backtick_id":
+    mutated = snippet.replace(r'r"`(?:\\.|[^`\\])+`"', r'r"`[^`]+`"', 1)
+  elif guard == "bare_alias_not_as":
+    mutated = snippet.replace(r"(?!AS\b)[A-Za-z_]", "[A-Za-z_]", 1)
   elif guard == "IS_DISTINCT_FROM":
     mutated = snippet.replace('"IS_DISTINCT_FROM",', '"DISTINCT FROM",', 1)
   elif guard == "unreadable_target":
@@ -957,7 +1102,11 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
         1,
     )
   elif guard == "set_operator":
-    mutated = snippet.replace("UNION|INTERSECT|EXCEPT", "NO_SET_OPERATOR", 1)
+    mutated = snippet.replace("UNION|INTERSECT", "NO_SET_OPERATOR", 1)
+  elif guard == "except_column_list":
+    mutated = snippet.replace(
+        r"\bEXCEPT\s+(?:ALL|DISTINCT)\b", r"\bEXCEPT\b", 1
+    )
   elif guard == "pipe_operator":
     mutated = snippet.replace(r'|\|>"', '"', 1)
   elif guard == "source_depth":
@@ -1085,6 +1234,76 @@ def test_step_2a_adversarial_lineage_shapes(name, query, verdict):
   else:
     assert result.startswith("VIEW_CHECK_DIFF")
     assert f"'{verdict}': [('" in result or f"'{verdict}': ['" in result
+
+
+@pytest.mark.parametrize(
+    ("query", "verdict"),
+    [
+        (
+            "SELECT \x27\x27\x27a\\\x27b FROM `other.ds.t`\x27\x27\x27"
+            f" FROM `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            "SELECT r\x27\x27\x27FROM `other.ds.t`\x27\x27\x27 FROM"
+            f" `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            "SELECT * -- FROM `other.ds.t`\r\nFROM" f" `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (f"SELECT `name\\\\` FROM `{_LINEAGE_SOURCE}`", "ok"),
+        (
+            "SELECT EXTRACT(DAYOFWEEK FROM timestamp) FROM"
+            f" `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            f"SELECT EXTRACT(WEEK(MONDAY) FROM timestamp) FROM"
+            f" `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            "SELECT trim((SELECT value FROM `other.ds.t`), attributes.from)"
+            f" FROM `{_LINEAGE_SOURCE}`",
+            "unverified",
+        ),
+        (
+            "SELECT \x27\x27\x27-- FROM `other.ds.t`\x27\x27\x27 FROM"
+            f" `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            "SELECT \x27\x27\x27/* outer /* inner */ FROM `other.ds.t` */"
+            f"\x27\x27\x27 FROM `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+        (
+            'SELECT br"""# FROM `other.ds.t`""" FROM' f" `{_LINEAGE_SOURCE}`",
+            "ok",
+        ),
+    ],
+    ids=[
+        "escaped-quote-in-triple",
+        "raw-triple-string",
+        "crlf-comment",
+        "identifier-ending-escaped-backslash",
+        "extract-dayofweek",
+        "extract-week-monday",
+        "lowercase-trim-subquery",
+        "comment-in-triple-string",
+        "block-comment-text-in-triple-string",
+        "bytes-raw-triple-string",
+    ],
+)
+def test_step_2a_adversarial_literal_and_extract_shapes(query, verdict):
+  result = _run_step_2a(query)
+  if verdict == "ok":
+    assert result == "EXISTING_VIEWS_OK"
+  else:
+    assert result.startswith("VIEW_CHECK_DIFF")
+    assert "'unverified': ['" in result
 
 
 def test_step_2a_routes_multiple_window_definitions_to_unverified():
