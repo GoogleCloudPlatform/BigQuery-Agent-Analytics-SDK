@@ -74,7 +74,7 @@ bqaa seed-events --scenario retail-returns \
   --project-id YOUR_PROJECT --dataset-id YOUR_DATASET --sessions 100
 ```
 
-Partition `agent_events` on `timestamp` so the single Import-mode refresh scan prunes partitions to your configured `BQAA_LookbackDays` window.
+Partition `agent_events` on `timestamp` so the single Import-mode refresh scan prunes partitions to the `2 × BQAA_LookbackDays` load range.
 
 ### BigQuery IAM and cost guardrails
 
