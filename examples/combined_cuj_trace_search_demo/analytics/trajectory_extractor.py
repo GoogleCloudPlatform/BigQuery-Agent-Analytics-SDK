@@ -2129,7 +2129,7 @@ def _might_contain_kv(s: str) -> bool:
   if ":" in s or "=" in s:
     return True
   low = s.lower()
-  return any(
+  if any(
       tok in low
       for tok in (
           " is ",
@@ -2151,7 +2151,9 @@ def _might_contain_kv(s: str) -> bool:
           "\\rare",
           " are\\",
       )
-  )
+  ):
+    return True
+  return not s.isascii() and _BARE_KV_RE.search(s) is not None
 
 
 def _scan_same_line_quote_end(
@@ -2795,6 +2797,9 @@ _DOUBLE_ESC_UNICODE_RE = re.compile(r"\\\\u[0-9a-fA-F]{4}")
 _DOUBLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)+[nrtbf/']")
 _SINGLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[bf]")
 _DISALLOWED_UNICODE_ESC_RE = re.compile(r"\\u(?!00(?:26|3[cCeE]))")
+_JSON_SURROGATE_PAIR_RE = re.compile(
+    r"\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+)
 
 _UNICODE_HWS_HEX_ALT = "|".join(
     f"{ord(c):04x}" for c in sorted(_NON_ASCII_UNICODE_HWS)
@@ -2802,6 +2807,28 @@ _UNICODE_HWS_HEX_ALT = "|".join(
 _UNICODE_LINE_SEP_HEX_ALT = "2028|2029"
 _LITERAL_UNICODE_HWS_CLASS = "".join(
     re.escape(c) for c in sorted(_NON_ASCII_UNICODE_HWS)
+)
+_PEM_HEADER_HWS_RE = (
+    rf"(?:[ {_LITERAL_UNICODE_HWS_CLASS}]|"
+    rf"(?<!\\)(?:\\\\)*\\u(?i:{_UNICODE_HWS_HEX_ALT}))"
+)
+_PEM_BEGIN_UNICODE_HWS_RE = re.compile(
+    rf"-----BEGIN(?:[A-Z0-9]|{_PEM_HEADER_HWS_RE})*"
+    rf"PRIVATE{_PEM_HEADER_HWS_RE}+KEY-----"
+)
+_PEM_BEGIN_ESCAPED_HWS_RE = re.compile(
+    rf"(?<!\\)(?:\\\\)*\\u(?:{_UNICODE_HWS_HEX_ALT})",
+    re.IGNORECASE,
+)
+_PEM_SCAN_HWS_RE = (
+    rf"(?:[ {_LITERAL_UNICODE_HWS_CLASS}]|" rf"\\+u(?i:{_UNICODE_HWS_HEX_ALT}))"
+)
+_PEM_BEGIN_SCAN_HWS_RE = re.compile(
+    rf"-----BEGIN(?:[A-Z0-9]|{_PEM_SCAN_HWS_RE})*"
+    rf"PRIVATE{_PEM_SCAN_HWS_RE}+KEY-----"
+)
+_PEM_ESCAPED_SCAN_HWS_RE = re.compile(
+    rf"\\+u(?:{_UNICODE_HWS_HEX_ALT})", re.IGNORECASE
 )
 _ESCAPED_OR_LITERAL_UNICODE_SPACE_RE = re.compile(
     rf"(?<!\\)(?P<lbs>\\*)(?:"
@@ -2811,6 +2838,43 @@ _ESCAPED_OR_LITERAL_UNICODE_SPACE_RE = re.compile(
     rf"(?P<esc_ls>{_UNICODE_LINE_SEP_HEX_ALT})))",
     re.IGNORECASE,
 )
+
+
+def _normalize_pem_header_unicode_spaces(text: str) -> str:
+  """Normalizes Unicode horizontal spaces within a PEM BEGIN header."""
+
+  def normalize_header(match: re.Match[str]) -> str:
+    header = match.group(0).translate(
+        {ord(char): " " for char in _NON_ASCII_UNICODE_HWS}
+    )
+
+    def normalize_escape(escape: re.Match[str]) -> str:
+      escaped = escape.group(0)
+      slash_count = len(escaped) - 5
+      return ("\\" * (slash_count - 1)) + " "
+
+    return _PEM_BEGIN_ESCAPED_HWS_RE.sub(normalize_escape, header)
+
+  return _PEM_BEGIN_UNICODE_HWS_RE.sub(normalize_header, text)
+
+
+def _pem_header_scan_view(text: str) -> str:
+  """Returns an offset-preserving PEM header view for nested JSON scans."""
+
+  def normalize_header(match: re.Match[str]) -> str:
+    original = match.group(0)
+    header = original.translate(
+        {ord(char): " " for char in _NON_ASCII_UNICODE_HWS}
+    )
+    header = _PEM_ESCAPED_SCAN_HWS_RE.sub(" ", header)
+    header = re.sub(r" +", " ", header)
+    if _PEM_BEGIN_RE.fullmatch(header) is None:
+      return original
+    padding = len(original) - len(header)
+    insert_at = len("-----BEGIN")
+    return header[:insert_at] + (" " * padding) + header[insert_at:]
+
+  return _PEM_BEGIN_SCAN_HWS_RE.sub(normalize_header, text)
 
 
 def _replace_unicode_space_match(
@@ -2873,10 +2937,14 @@ def _has_escaped_nested_json(text: str) -> bool:
 
 def _has_disallowed_fallback_escapes(text: str) -> bool:
   """Returns True when fallback text has escapes that must fail closed."""
+  unicode_probe = _JSON_SURROGATE_PAIR_RE.sub("", text)
   return (
       _has_escaped_nested_json(text)
       or _SINGLE_ESC_CTRL_RE.search(text) is not None
-      or ("\\u" in text and _DISALLOWED_UNICODE_ESC_RE.search(text) is not None)
+      or (
+          "\\u" in unicode_probe
+          and _DISALLOWED_UNICODE_ESC_RE.search(unicode_probe) is not None
+      )
       or (
           not text.isascii()
           and any(
@@ -2950,9 +3018,16 @@ def _scrub_unescaped_fallback(
     work_inner = raw_inner
     smuggled_ws = False
   else:
-    work_inner, smuggled_ws = _normalize_single_layer_unicode_spaces_with_meta(
-        raw_inner, preserve_hws="-----BEGIN " in raw_inner
+    pem_inner, smuggled_ws = _normalize_single_layer_unicode_spaces_with_meta(
+        raw_inner, preserve_hws=True
     )
+    pem_inner = _normalize_pem_header_unicode_spaces(pem_inner)
+    pem_inner = _unescape_safe_fallback_json_escapes(pem_inner)
+    if "-----BEGIN" in pem_inner:
+      pem_inner = _scrub_json_array_pem_spans(pem_inner)
+    if "-----BEGIN" in pem_inner:
+      pem_inner = _scrub_truncated_pem_lines_fallback(pem_inner)
+    work_inner = _normalize_single_layer_unicode_spaces(pem_inner)
   if smuggled_ws or (
       _fail_closed_if_nested_json(
           work_inner, allow_single_layer=not fail_closed_escapes
@@ -2961,7 +3036,7 @@ def _scrub_unescaped_fallback(
   ):
     return "[REDACTED]"
   out = _unescape_safe_fallback_json_escapes(work_inner)
-  if "-----BEGIN " in out:
+  if "-----BEGIN" in out:
     out = _scrub_json_array_pem_spans(out)
   out = _apply_escaped_json_secret_rules(out)
   if fallback_hops < 4 and _might_contain_kv(out):
@@ -21969,7 +22044,8 @@ def _bounded_decoded_pem_follower_line(
   """Returns the same bounded first non-empty follower line on every path."""
   if escape_depth not in (0, 1, 2):
     return None
-  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * (6**escape_depth)
+  raw_chars_per_codepoint = (1, 12, 14)[escape_depth]
+  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * raw_chars_per_codepoint
   decoded = text[:raw_limit]
   for _ in range(escape_depth):
     if _JSON_FOLLOWER_BOUNDARY_ESCAPE_RE.search(decoded) is not None:
@@ -22013,11 +22089,12 @@ _PEM_BRACKETED_DIAGNOSTIC_RE = re.compile(
 _PEM_DIAGNOSTIC_WORD_RE = re.compile(rf"^{_PEM_DIAGNOSTIC_WORD}$")
 _PEM_DIAGNOSTIC_FORBIDDEN_RE = re.compile(
     r"-----|PRIVATE KEY|\b(?:DEK-Info|Proc-Type)\b|\bDEK\s*:|"
-    r"\b(?:Bearer|Basic|Token)\b|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|;",
+    r"\b(?:Authorization|Bearer|Basic|Credentials?|Token|X-Api-Key)\b|"
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|;",
     re.IGNORECASE,
 )
 _PEM_DIAGNOSTIC_B64_RUN_RE = re.compile(
-    r"[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}"
+    r"[A-Za-z0-9+/]{14,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}"
 )
 _PEM_KNOWN_COLON_DIAGNOSTIC_RE = re.compile(
     r"(?:make|Error): (?P<plain>.+)|"
@@ -22027,9 +22104,8 @@ _PEM_KNOWN_COLON_DIAGNOSTIC_RE = re.compile(
 _PEM_MAKE_TARGET_DIAGNOSTIC_RE = re.compile(
     r"make: \*{3} \[(?P<target>[A-Za-z0-9_.-]+)\] Error [0-9]+"
 )
-_PEM_QUOTED_OPERATOR_CONTINUATION_RE = re.compile(
-    r"""["']\s*(?:&&|\|\||[|,+])[^"'\r\n]*["']"""
-)
+_PEM_QUOTE_OPEN_PREV = frozenset("([{<")
+_PEM_QUOTE_CLOSE_NEXT = frozenset(",.;:!?)]}>")
 
 
 def _has_unquoted_ascii_letter(text: str) -> bool:
@@ -22045,11 +22121,32 @@ def _has_unquoted_ascii_letter(text: str) -> bool:
 
 
 def _has_balanced_pem_follower_quotes(text: str) -> bool:
-  """Returns whether single and double quoted spans are balanced."""
+  """Returns whether quotes are balanced and have diagnostic boundaries."""
   quote = ""
-  for char in text:
+  for idx, char in enumerate(text):
     if char in ('"', "'"):
-      quote = "" if quote == char else char if not quote else quote
+      if quote and quote != char:
+        continue
+      prev = text[idx - 1] if idx else ""
+      nxt = text[idx + 1] if idx + 1 < len(text) else ""
+      if not quote:
+        if (
+            (idx and not (prev.isspace() or prev in _PEM_QUOTE_OPEN_PREV))
+            or not nxt
+            or nxt.isspace()
+            or nxt in _PEM_QUOTE_CLOSE_NEXT
+        ):
+          return False
+        quote = char
+      else:
+        if (
+            not prev
+            or prev.isspace()
+            or prev in _PEM_QUOTE_OPEN_PREV
+            or (nxt and not (nxt.isspace() or nxt in _PEM_QUOTE_CLOSE_NEXT))
+        ):
+          return False
+        quote = ""
   return not quote
 
 
@@ -22083,7 +22180,6 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
       or _has_forbidden_pem_container_delimiter(text)
       or _PEM_DIAGNOSTIC_FORBIDDEN_RE.search(text) is not None
       or _PEM_DIAGNOSTIC_B64_RUN_RE.search(text) is not None
-      or _PEM_QUOTED_OPERATOR_CONTINUATION_RE.search(text) is not None
       or _is_pem_truncated_end_line(text)
       or _apply_escaped_json_secret_rules(text) != text
       or _scrub_sensitive_kv_in_text(text) != text
@@ -22098,7 +22194,11 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
   if known is not None:
     suffix = known["plain"] or known["bracketed"] or known["opened"]
     if any(
-        value is not None and _might_contain_secret_or_kv(value)
+        value is not None
+        and (
+            _might_contain_secret_or_kv(value)
+            or _might_contain_kv(value + "\n")
+        )
         for value in (known["bracket_body"], known["opened_path"])
     ) or (
         make_target is None
@@ -22108,13 +22208,15 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
         )
     ):
       return False
-  elif _might_contain_secret_or_kv(text):
+  elif _might_contain_secret_or_kv(text) or _might_contain_kv(text + "\n"):
     return False
   if _is_pem_diagnostic_text(text):
     return True
   bracketed = _PEM_BRACKETED_DIAGNOSTIC_RE.fullmatch(text)
   if bracketed is not None:
     body = bracketed["body"]
+    if _might_contain_kv(body + "\n"):
+      return False
     return _PEM_DIAGNOSTIC_WORD_RE.fullmatch(
         body
     ) is not None or _is_pem_diagnostic_text(body)
@@ -22125,7 +22227,10 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
     return False
   if any(char in ('"', "'") for char in text[1:-1]):
     return False
-  return _is_pem_diagnostic_text(text[1:-1])
+  unwrapped = text[1:-1]
+  return not _might_contain_kv(unwrapped + "\n") and _is_pem_diagnostic_text(
+      unwrapped
+  )
 
 
 def _ends_with_pem_digit_tail(elem: str) -> bool:
@@ -22232,10 +22337,15 @@ def _scan_pem_truncated_lines(
       nxt_idx = (
           _next_non_empty_line_idx(lines, idx + 1) if is_tiny_tail else None
       )
+      follower_items: Sequence[str] = lines
+      follower_idx = idx + 1
+      if follower_idx == n and line.endswith(("\n", "\r")):
+        follower_items = [""]
+        follower_idx = 0
       nxt_line = (
           _bounded_pem_follower_from_strings(
-              lines,
-              idx + 1,
+              follower_items,
+              follower_idx,
               following_line=following_line,
               separator="",
               following_separator="\n",
@@ -22345,11 +22455,10 @@ def _scan_pem_truncated_tail_offset(
       p2 = next_pos
       nxt_line: str | None = None
       if is_tiny_tail:
-        follower_parts = (
-            []
-            if p2 == n
-            else [text[p2 : p2 + _MAX_PEM_FOLLOWER_LINE_CHARS + 2]]
-        )
+        if p2 == n:
+          follower_parts = [""] if line_end < n else []
+        else:
+          follower_parts = [text[p2 : p2 + _MAX_PEM_FOLLOWER_LINE_CHARS + 2]]
         nxt_line = _bounded_pem_follower_from_strings(
             follower_parts,
             0,
@@ -22796,7 +22905,8 @@ def _bounded_json_array_pem_follower(
 
 def _scrub_json_array_pem_spans(text: str) -> str:
   """Collapses line-split PEM spans in raw JSON array text fallbacks in O(N)."""
-  if "-----BEGIN " not in text:
+  begin_marker = "-----BEGIN"
+  if begin_marker not in text:
     return text
   out: list[str] = []
   emit_idx = 0
@@ -22804,7 +22914,7 @@ def _scrub_json_array_pem_spans(text: str) -> str:
   min_scan_floor = 0
   n = len(text)
   while search_pos < n:
-    b_pos = text.find("-----BEGIN ", search_pos)
+    b_pos = text.find(begin_marker, search_pos)
     if b_pos == -1:
       break
     floor = max(emit_idx, min_scan_floor)
@@ -22833,13 +22943,13 @@ def _scrub_json_array_pem_spans(text: str) -> str:
         continue
       scan -= 1
     if q_start < floor:
-      search_pos = b_pos + 11
+      search_pos = b_pos + len(begin_marker)
       min_scan_floor = max(min_scan_floor, search_pos)
       continue
 
     q_end = _scan_json_dq_end(text, q_start, quote_bs=quote_bs)
     if q_end is None or q_end <= b_pos:
-      search_pos = b_pos + 11
+      search_pos = b_pos + len(begin_marker)
       min_scan_floor = max(min_scan_floor, search_pos)
       continue
 
@@ -22851,13 +22961,15 @@ def _scrub_json_array_pem_spans(text: str) -> str:
         or after >= n
         or text[after] not in (",", "]")
     ):
-      search_pos = max(b_pos + 11, q_end)
+      search_pos = max(b_pos + len(begin_marker), q_end)
       min_scan_floor = max(min_scan_floor, q_end)
       continue
 
     cur_val = _decode_json_array_elem(text[q_start:q_end], quote_bs)
+    if cur_val is not None:
+      cur_val = _normalize_pem_header_unicode_spaces(cur_val)
     if cur_val is None or _PEM_BEGIN_RE.search(cur_val) is None:
-      search_pos = max(b_pos + 11, q_end)
+      search_pos = max(b_pos + len(begin_marker), q_end)
       min_scan_floor = max(min_scan_floor, q_end)
       continue
 
@@ -23111,9 +23223,12 @@ def _escaped_pem_line_break_depth(text: str, pos: int) -> int:
 
 def _bounded_pem_fallback_follower(
     text: str, pos: int, *, escape_depth: int
-) -> str:
+) -> str | None:
   """Returns a bounded raw follower while preserving skipped prefixes."""
-  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * (6**escape_depth)
+  if escape_depth not in (0, 1, 2):
+    return None
+  raw_chars_per_codepoint = (1, 12, 14)[escape_depth]
+  raw_limit = (_MAX_PEM_FOLLOWER_LINE_CHARS + 2) * raw_chars_per_codepoint
   stop = min(len(text), pos + raw_limit)
   scan_pos = pos
   while scan_pos < stop:
@@ -23127,21 +23242,26 @@ def _bounded_pem_fallback_follower(
     )
     candidate = text[scan_pos:line_end]
     if candidate.strip(" ") or hit_quote or next_pos <= scan_pos:
+      if line_end == stop and stop < len(text):
+        return None
       return text[pos : min(next_pos, stop)]
     scan_pos = next_pos
+  if stop < len(text):
+    return None
   return text[pos:stop]
 
 
 def _scrub_truncated_pem_lines_fallback(text: str) -> str:
   """Redacts truncated PEM private key blocks in non-array fallback text."""
-  if "-----BEGIN " not in text or _PEM_BEGIN_RE.search(text) is None:
+  scan_text = _pem_header_scan_view(text)
+  if _PEM_BEGIN_RE.search(scan_text) is None:
     return text
   out: list[str] = []
   emit_idx = 0
   search_pos = 0
   n = len(text)
   while search_pos < n:
-    m_begin = _PEM_BEGIN_RE.search(text, search_pos)
+    m_begin = _PEM_BEGIN_RE.search(scan_text, search_pos)
     if m_begin is None:
       break
     last_end = m_begin.end()
@@ -23172,7 +23292,7 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
         l_end, nxt_pos, l_hit_quote = _scan_pem_fallback_line(text, cur_pos)
         line_text = text[cur_pos:l_end]
         m_end = _PEM_END_RE.search(line_text)
-        m_next_b = _PEM_BEGIN_RE.search(line_text)
+        m_next_b = _PEM_BEGIN_RE.search(_pem_header_scan_view(line_text))
         if m_end is not None and (
             m_next_b is None or m_end.start() < m_next_b.start()
         ):
@@ -23272,6 +23392,7 @@ def _scrub_text_at_depth(
     _cookie_depth: int = 0,
 ) -> str:
   """Redacts embedded JSON, secret patterns, and KV pairs at bounded depth."""
+  text = _normalize_pem_header_unicode_spaces(text)
   if _depth < _MAX_EMBEDDED_JSON_DEPTH and ("{" in text or "[" in text):
     segments = _scrub_embedded_json_segments(
         text,
@@ -23297,8 +23418,9 @@ def _scrub_text_at_depth(
       pos = end_pos
     else:
       scrubbed_chunk = chunk
-      if "-----BEGIN " in scrubbed_chunk:
+      if "-----BEGIN" in scrubbed_chunk:
         scrubbed_chunk = _scrub_json_array_pem_spans(scrubbed_chunk)
+      if "-----BEGIN " in scrubbed_chunk:
         scrubbed_chunk = _scrub_complete_pem_blocks(scrubbed_chunk)
       for pat, repl in _SECRET_RULES:
         scrubbed_chunk = pat.sub(repl, scrubbed_chunk)
@@ -23321,8 +23443,8 @@ def _scrub_text_at_depth(
   )
   if (
       _allow_truncated_pem
-      and "-----BEGIN " in out
-      and _PEM_BEGIN_RE.search(out) is not None
+      and "-----BEGIN" in out
+      and _PEM_BEGIN_RE.search(_pem_header_scan_view(out)) is not None
   ):
     out = _scrub_truncated_pem_lines_fallback(out)
   if _depth == 0 and "\\u00" in out:

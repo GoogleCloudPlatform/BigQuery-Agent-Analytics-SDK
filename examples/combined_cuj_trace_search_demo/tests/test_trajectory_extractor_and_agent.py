@@ -26054,13 +26054,15 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       follower = te_mod._bounded_pem_fallback_follower(
           long_follower, 0, escape_depth=0
       )
-    self.assertLessEqual(len(follower), te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2)
+    self.assertIsNone(follower)
     self.assertEqual(
         bounded_scan.call_args.kwargs["stop"],
         te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2,
     )
 
-  def test_pem_round_seven_review_regressions_match_all_paths(self) -> None:
+  def test_pem_boundary_kv_operator_and_unicode_fallback_path_parity(
+      self,
+  ) -> None:
     import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
     scrub_data = te_mod.scrub_sensitive_data
@@ -26082,6 +26084,9 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       large_obj = json.loads(
           scrub_text(json.dumps({"pad": object_padding, "msg": value}))
       )["msg"]
+      large_member = json.loads(
+          scrub_text(json.dumps({"msg": direct_padding + "\n" + value}))
+      )["msg"]
       return {
           "data": "\n".join(scrub_data(elems)),
           "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
@@ -26093,6 +26098,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           ],
           "large_obj": large_obj,
           "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "large_member_525k": large_member,
           "unclosed": scrub_text('{"msg": "' + escape_json(value)),
           "double": scrub_text(
               escape_json(escape_json(value)) + r"\",\"ok\":true}"
@@ -26101,7 +26107,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
 
     def assert_digit(elems: list[str], *, visible: bool) -> None:
       outputs = all_path_outputs(elems)
-      self.assertEqual(len(outputs), 10)
+      self.assertEqual(len(outputs), 11)
       for path, output in outputs.items():
         with self.subTest(path=path, elems=repr(elems)[:70]):
           self.assertEqual("404" in output, visible)
@@ -26149,6 +26155,8 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     oversized_output = json.loads(scrub_text(oversized_payload))["msg"]
     self.assertNotIn("404", oversized_output)
     self.assertNotIn(body, oversized_output)
+    self.assertIn("Not Found", oversized_output)
+    self.assertIn(direct_padding, oversized_output)
 
     for diagnostic in (
         "Not Found",
@@ -26160,6 +26168,123 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         "Error: connection refused",
     ):
       assert_digit([begin, body, "404", diagnostic], visible=True)
+
+  def test_pem_oversized_unicode_quotes_and_tail_eol_path_parity(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      large_member = json.loads(
+          scrub_text(json.dumps({"msg": direct_padding + "\n" + value}))
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "large_member_525k": large_member,
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit(elems: list[str], *, visible: bool) -> None:
+      outputs = all_path_outputs(elems)
+      self.assertEqual(len(outputs), 11)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:80]):
+          self.assertEqual("404" in output, visible)
+          self.assertNotIn(body, output)
+
+    for header_space in ("\u00a0", "\u2003"):
+      assert_digit(
+          [
+              f"-----BEGIN{header_space}PRIVATE KEY-----",
+              body,
+              "404",
+              header_space,
+              "Not Found",
+          ],
+          visible=False,
+      )
+      for header in (
+          f"-----BEGIN{header_space}RSA{header_space}PRIVATE KEY-----",
+          f"-----BEGIN RSA{header_space}PRIVATE KEY-----",
+          f"-----BEGIN PRIVATE{header_space}KEY-----",
+      ):
+        assert_digit(
+            [header, body, "404", header_space, "Not Found"],
+            visible=False,
+        )
+
+    odd_escape = r"-----BEGIN\u00a0RSA\u2003PRIVATE KEY-----"
+    self.assertEqual(
+        te_mod._normalize_pem_header_unicode_spaces(odd_escape),
+        "-----BEGIN RSA PRIVATE KEY-----",
+    )
+    even_escape = r"-----BEGIN\\u00a0RSA PRIVATE KEY-----"
+    self.assertEqual(
+        te_mod._normalize_pem_header_unicode_spaces(even_escape), even_escape
+    )
+
+    exact_limit = "Not Found" + (" " * 4087)
+    assert_digit([begin, body, "404\n", exact_limit], visible=False)
+    assert_digit([f"{begin}\n{body}\n404\n", exact_limit], visible=False)
+
+    for follower in (
+        "password is\nhunter2secret",
+        "credentials are\ntopsecret123",
+        '"password is"\nhunter2secret',
+        "Error: password\u00a0is\nhunter2secret",
+        'AB "), print("hi\nnext"',
+        'AB " or "hi',
+        "Error: Authorization\nBearer abcdefghijklmnop",
+        "Error: X-Api-Key\nabcdefghijklmnop",
+        "Error: MIIEOWIBAAKCAQ",
+    ):
+      assert_digit([begin, body, "404", follower], visible=False)
+
+    surrogate_follower = (
+        "Not Found " + ("\U0001f600" * 2048) + "  Bearer SUPERSECRETTOKEN"
+    )
+    assert_digit([begin, body, "404", surrogate_follower], visible=False)
+    assert_digit(
+        [begin, body, "404", 'File "app.py", line 42, in "main"'],
+        visible=True,
+    )
+
+    benign = (
+        direct_padding
+        + "\nhello\u00a0world\n"
+        + "Note: keys start with -----BEGIN and end cleanly.\nNot Found"
+    )
+    benign_output = json.loads(scrub_text(json.dumps({"msg": benign})))["msg"]
+    self.assertIn(direct_padding, benign_output)
+    self.assertIn("Not Found", benign_output)
 
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
