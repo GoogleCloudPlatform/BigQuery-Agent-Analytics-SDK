@@ -84,6 +84,9 @@ _URI_OPTION_RE = re.compile(
     r"\buri\s*=\s*(['\"])(?P<uri>[^'\"]+)\1", re.IGNORECASE
 )
 _TOPIC_URI_PREFIX = "https://pubsub.googleapis.com/projects/"
+_TOPIC_URI_RE = re.compile(
+    r"https://pubsub\.googleapis\.com/projects/[^/?#\s]+/topics/[^/?#\s]+"
+)
 _BARE_TOPIC_PATH_DOCUMENTATION_RE = re.compile(
     r"(?ms)\bTOPIC\b(?:(?!\n\n).)*?(?<![/\w])projects/"
 )
@@ -120,6 +123,10 @@ def _sqlite_connection():
 def _read_required(path):
   assert path.is_file(), f"Required deployment SQL is missing: {path}"
   return path.read_text()
+
+
+def _is_full_topic_uri(uri):
+  return _TOPIC_URI_RE.fullmatch(uri) is not None
 
 
 def _extract_where_clause(sql):
@@ -337,14 +344,41 @@ def test_cloud_pubsub_exports_use_full_topic_uris():
             f"{relative_path}"
         )
       else:
-        assert uri.startswith(
-            _TOPIC_URI_PREFIX
+        assert _is_full_topic_uri(
+            uri
         ), f"CLOUD_PUBSUB export has an invalid uri in {relative_path}: {uri}"
 
   assert known_paths <= export_paths, (
       "Expected CLOUD_PUBSUB exports were not found: "
       f"{sorted(known_paths - export_paths)}"
   )
+
+
+@pytest.mark.parametrize(
+    "uri",
+    (
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-errors",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts",
+    ),
+)
+def test_full_topic_uri_accepts_valid_shape(uri):
+  assert _is_full_topic_uri(uri)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    (
+        "https://pubsub.googleapis.com/projects//topics/agent-alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/",
+        "https://pubsub.googleapis.com/projects/PROJECT/agent-alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent/alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts/",
+        "http://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts",
+        "https://example.com/projects/PROJECT/topics/agent-alerts",
+    ),
+)
+def test_full_topic_uri_rejects_invalid_shape(uri):
+  assert not _is_full_topic_uri(uri)
 
 
 @pytest.mark.parametrize("filename", _COLUMN_STYLE_FILES)
