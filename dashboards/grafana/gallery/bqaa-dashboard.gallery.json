@@ -1900,8 +1900,8 @@
     ]
   },
   "timezone": "browser",
-  "title": "BigQuery Agent Analytics (efficiency trial)",
-  "uid": "bqaa-dashboard-efficiency-trial",
+  "title": "BigQuery Agent Analytics",
+  "uid": "bqaa-dashboard",
   "version": 1,
   "weekStart": ""
 }

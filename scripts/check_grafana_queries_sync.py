@@ -32,9 +32,9 @@ PUBLIC_DEMO_DATASOURCE = {
 
 # Panel IDs are stable across title and layout changes. Only panel 2 embeds the
 # overview query; panels 3-5 consume its result through Grafana's Dashboard data
-# source and are checked separately below. Likewise, panel 12 embeds the cost
-# query and panel 20 (Total tokens) reuses its result, so it adds no BigQuery
-# load.
+# source and are checked separately below. Likewise, panel 23 (LLM calls) also
+# returns the estimated cost and total tokens, and panels 12 (Estimated cost)
+# and 20 (Total tokens) reuse its result, so they add no BigQuery load.
 PANEL_QUERIES = {
     2: "overview_totals.sql",
     6: "events_over_time.sql",
@@ -42,7 +42,6 @@ PANEL_QUERIES = {
     9: "llm_tokens_over_time.sql",
     10: "llm_latency_percentiles.sql",
     11: "tokens_by_model.sql",
-    12: "estimated_cost.sql",
     14: "tool_usage.sql",
     15: "tool_latency.sql",
     16: "tool_errors.sql",
@@ -65,15 +64,16 @@ DASHBOARD_DATA_PANEL_SOURCES = {
     3: 2,
     4: 2,
     5: 2,
-    20: 12,
+    12: 23,
+    20: 23,
 }
 
 # The public demo keeps the interactive build's panel ids so the two dashboards
 # stay comparable, but every panel carries its own query: Dashboard-data panels
 # resolve in the browser and render empty for an anonymous viewer, so panels
-# 3-5 and 20 embed standalone SQL here instead of reusing panels 2 and 12.
+# 3-5, 12 and 20 embed standalone SQL here instead of reusing panels 2 and 23.
 # Panel 19 (Trace detail) is absent by design — it would expose a raw event
-# timeline — so this map has 18 entries against the interactive build's 15.
+# timeline — so this map has 18 entries against the interactive build's 14.
 PUBLIC_DEMO_PANEL_QUERIES = {
     2: "overview_sessions.sql",
     3: "overview_events.sql",
@@ -633,17 +633,44 @@ def check_main_dashboard() -> int:
       )
       errors += 1
       continue
-    interpolation = "${" + variable_name + ":sqlstring}"
-    for filename in PANEL_QUERIES.values():
-      canonical_query = check.canonical_queries.get(filename)
-      if canonical_query is None:
-        continue
-      if interpolation in canonical_query and all_value not in canonical_query:
-        fail(
-            f"canonical query {filename} uses {interpolation} but does not "
-            f"contain the variable's allValue sentinel {all_value!r}"
-        )
-        errors += 1
+    # A filter reaches the SQL through :sqlstring, where the custom All value
+    # is the quoted sentinel itself ('___ALL___'), or through :json, where it
+    # is a JSON array holding the sentinel (["___ALL___"]). Either way a query
+    # that interpolates the variable must test for the sentinel, or picking
+    # All would filter on the sentinel as a literal value and match nothing.
+    try:
+      decoded = json.loads(all_value)
+    except ValueError:
+      decoded = None
+    json_sentinel = (
+        "'" + decoded[0] + "'"
+        if isinstance(decoded, list)
+        and len(decoded) == 1
+        and isinstance(decoded[0], str)
+        else None
+    )
+    for formatter, sentinel in (
+        ("sqlstring", all_value),
+        ("json", json_sentinel),
+    ):
+      interpolation = "${" + variable_name + ":" + formatter + "}"
+      for filename in PANEL_QUERIES.values():
+        canonical_query = check.canonical_queries.get(filename)
+        if canonical_query is None or interpolation not in canonical_query:
+          continue
+        if sentinel is None:
+          fail(
+              f"canonical query {filename} uses {interpolation}, so template "
+              f"variable {variable_name} allValue must be a one-element JSON "
+              f"array of strings, found {all_value!r}"
+          )
+          errors += 1
+        elif sentinel not in canonical_query:
+          fail(
+              f"canonical query {filename} uses {interpolation} but does not "
+              f"contain the variable's allValue sentinel {sentinel!r}"
+          )
+          errors += 1
 
   for panel_id in find_dashboard_data_panels(check.panels):
     if panel_id not in DASHBOARD_DATA_PANEL_SOURCES:
