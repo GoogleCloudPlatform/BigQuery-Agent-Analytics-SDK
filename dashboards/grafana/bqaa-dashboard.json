@@ -1,7 +1,7 @@
 {
   "title": "BigQuery Agent Analytics",
   "uid": "bqaa-dashboard",
-  "description": "Interactive dashboard for the BigQuery Agent Analytics SDK. Panels query the raw agent_events table and the typed ViewManager views (adk_* by default). Panel SQL is maintained in dashboards/grafana/queries/*.sql — treat those files as the source of truth.",
+  "description": "Sessions, events and errors, LLM token usage, estimated cost and latency, tool calls, and per-session traces for agents instrumented with the BigQuery Agent Analytics SDK. Reads the agent_events table and its typed views (adk_* by default) in your BigQuery dataset.",
   "tags": [
     "bqaa",
     "bigquery",
@@ -15,6 +15,14 @@
   "time": {
     "from": "now-24h",
     "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5m",
+      "15m",
+      "30m",
+      "1h"
+    ]
   },
   "refresh": "",
   "timezone": "browser",
@@ -189,17 +197,25 @@
           "refId": "tempvar",
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Variable: agent dropdown options.\n-- Lists every agent active in the time range, alphabetically.\n-- The LIMIT is a defensive cap, not an expected truncation: agent cardinality\n-- is normally a handful of names, so 1000 only bites on a runaway deployment\n-- that would otherwise hand Grafana more options than its frontend can render.\n-- Truncation drops the alphabetically last agents; narrow the dashboard's time\n-- range so the window holds fewer than 1000 agents to bring them back, or type\n-- the agent name straight into the picker, which accepts custom values.\nSELECT DISTINCT agent\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND agent IS NOT NULL\nORDER BY agent\nLIMIT 1000\n",
+          "rawSql": "-- Variable: agent dropdown options.\n-- Lists every agent active in the time range, alphabetically.\n-- The LIMIT is a defensive cap, not an expected truncation: agent cardinality\n-- is normally a handful of names, so 1000 only bites on a runaway deployment\n-- that would otherwise hand Grafana more options than its frontend can render.\n-- Truncation drops the alphabetically last agents; narrow the dashboard's time\n-- range so the window holds fewer than 1000 agents to bring them back, or type\n-- the agent name straight into the picker, which accepts custom values.\n-- agent != '' keeps a blank name out of the list. An import of the gallery\n-- export has no saved selection, and Grafana then starts the variable at ''\n-- and keeps it if an option matches, so one blank-named event would narrow\n-- every panel to itself instead of All. The panels still count such events\n-- under All.\nSELECT DISTINCT agent\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND agent IS NOT NULL\n  AND agent != ''\nORDER BY agent\nLIMIT 1000\n",
           "format": 1,
           "location": ""
         },
-        "definition": "-- Variable: agent dropdown options.\n-- Lists every agent active in the time range, alphabetically.\n-- The LIMIT is a defensive cap, not an expected truncation: agent cardinality\n-- is normally a handful of names, so 1000 only bites on a runaway deployment\n-- that would otherwise hand Grafana more options than its frontend can render.\n-- Truncation drops the alphabetically last agents; narrow the dashboard's time\n-- range so the window holds fewer than 1000 agents to bring them back, or type\n-- the agent name straight into the picker, which accepts custom values.\nSELECT DISTINCT agent\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND agent IS NOT NULL\nORDER BY agent\nLIMIT 1000\n",
+        "definition": "-- Variable: agent dropdown options.\n-- Lists every agent active in the time range, alphabetically.\n-- The LIMIT is a defensive cap, not an expected truncation: agent cardinality\n-- is normally a handful of names, so 1000 only bites on a runaway deployment\n-- that would otherwise hand Grafana more options than its frontend can render.\n-- Truncation drops the alphabetically last agents; narrow the dashboard's time\n-- range so the window holds fewer than 1000 agents to bring them back, or type\n-- the agent name straight into the picker, which accepts custom values.\n-- agent != '' keeps a blank name out of the list. An import of the gallery\n-- export has no saved selection, and Grafana then starts the variable at ''\n-- and keeps it if an option matches, so one blank-named event would narrow\n-- every panel to itself instead of All. The panels still count such events\n-- under All.\nSELECT DISTINCT agent\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND agent IS NOT NULL\n  AND agent != ''\nORDER BY agent\nLIMIT 1000\n",
         "refresh": 2,
         "multi": true,
         "includeAll": true,
         "allowCustomValue": true,
-        "allValue": "'___ALL___'",
-        "current": {},
+        "allValue": "[\"___ALL___\"]",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "options": [],
         "sort": 0,
         "regex": "",
@@ -219,17 +235,25 @@
           "refId": "tempvar",
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Variable: user_id dropdown options.\n-- Lists every user active in the time range, most recently active first.\n-- The LIMIT is a guard against user_id's cardinality: a consumer-facing\n-- deployment can touch far more users in a day than Grafana's dropdown can\n-- render, and the search box runs entirely in the frontend over the options it\n-- was given, so an oversized list degrades into an unusable picker. Capping at\n-- the 1000 most recently active users keeps the variable renderable.\n-- Truncated older users are still reachable: narrow the dashboard's time range\n-- so the window they fall in holds fewer than 1000 users, or type the user ID\n-- straight into the picker, which accepts custom values.\nSELECT user_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND user_id IS NOT NULL\nGROUP BY user_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
+          "rawSql": "-- Variable: user_id dropdown options.\n-- Lists every user active in the time range, most recently active first.\n-- The LIMIT is a guard against user_id's cardinality: a consumer-facing\n-- deployment can touch far more users in a day than Grafana's dropdown can\n-- render, and the search box runs entirely in the frontend over the options it\n-- was given, so an oversized list degrades into an unusable picker. Capping at\n-- the 1000 most recently active users keeps the variable renderable.\n-- Truncated older users are still reachable: narrow the dashboard's time range\n-- so the window they fall in holds fewer than 1000 users, or type the user ID\n-- straight into the picker, which accepts custom values.\n-- user_id != '' keeps a blank user ID out of the list, for the reason\n-- given in the agent variable's query.\nSELECT user_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND user_id IS NOT NULL\n  AND user_id != ''\nGROUP BY user_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
           "format": 1,
           "location": ""
         },
-        "definition": "-- Variable: user_id dropdown options.\n-- Lists every user active in the time range, most recently active first.\n-- The LIMIT is a guard against user_id's cardinality: a consumer-facing\n-- deployment can touch far more users in a day than Grafana's dropdown can\n-- render, and the search box runs entirely in the frontend over the options it\n-- was given, so an oversized list degrades into an unusable picker. Capping at\n-- the 1000 most recently active users keeps the variable renderable.\n-- Truncated older users are still reachable: narrow the dashboard's time range\n-- so the window they fall in holds fewer than 1000 users, or type the user ID\n-- straight into the picker, which accepts custom values.\nSELECT user_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND user_id IS NOT NULL\nGROUP BY user_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
+        "definition": "-- Variable: user_id dropdown options.\n-- Lists every user active in the time range, most recently active first.\n-- The LIMIT is a guard against user_id's cardinality: a consumer-facing\n-- deployment can touch far more users in a day than Grafana's dropdown can\n-- render, and the search box runs entirely in the frontend over the options it\n-- was given, so an oversized list degrades into an unusable picker. Capping at\n-- the 1000 most recently active users keeps the variable renderable.\n-- Truncated older users are still reachable: narrow the dashboard's time range\n-- so the window they fall in holds fewer than 1000 users, or type the user ID\n-- straight into the picker, which accepts custom values.\n-- user_id != '' keeps a blank user ID out of the list, for the reason\n-- given in the agent variable's query.\nSELECT user_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND user_id IS NOT NULL\n  AND user_id != ''\nGROUP BY user_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
         "refresh": 2,
         "multi": true,
         "includeAll": true,
         "allowCustomValue": true,
-        "allValue": "'___ALL___'",
-        "current": {},
+        "allValue": "[\"___ALL___\"]",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "options": [],
         "sort": 0,
         "regex": "",
@@ -249,16 +273,24 @@
           "refId": "tempvar",
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "SELECT DISTINCT event_type FROM `${project}.${dataset}.${table}` WHERE event_type IS NOT NULL AND $__timeFilter(timestamp) ORDER BY event_type\n",
+          "rawSql": "-- Variable: event_type dropdown options.\n-- event_type != '' keeps a blank event type out of the list, for the reason\n-- given in the agent variable's query.\nSELECT DISTINCT event_type FROM `${project}.${dataset}.${table}` WHERE event_type IS NOT NULL AND event_type != '' AND $__timeFilter(timestamp) ORDER BY event_type\n",
           "format": 1,
           "location": ""
         },
-        "definition": "SELECT DISTINCT event_type FROM `${project}.${dataset}.${table}` WHERE event_type IS NOT NULL AND $__timeFilter(timestamp) ORDER BY event_type\n",
+        "definition": "-- Variable: event_type dropdown options.\n-- event_type != '' keeps a blank event type out of the list, for the reason\n-- given in the agent variable's query.\nSELECT DISTINCT event_type FROM `${project}.${dataset}.${table}` WHERE event_type IS NOT NULL AND event_type != '' AND $__timeFilter(timestamp) ORDER BY event_type\n",
         "refresh": 2,
         "multi": true,
         "includeAll": true,
-        "allValue": "'___ALL___'",
-        "current": {},
+        "allValue": "[\"___ALL___\"]",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "options": [],
         "sort": 0,
         "regex": "",
@@ -278,17 +310,25 @@
           "refId": "tempvar",
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Variable: session_id dropdown options (independent filter).\n-- This variable intentionally does not cascade from any other filter: no agent,\n-- user_id, or event_type clause appears below, so the list is a global scan for\n-- every session active in the time range, most recently active first.\n-- Cascading would make an upstream filter change drop the active session out of\n-- this list, and Grafana would then silently re-select a different session (or,\n-- with multi-select, prune the user's selection down to whatever survived). We\n-- prefer the dashboard to show \"No Data\" for contradictory filter selections\n-- rather than forcefully changing the user's selected sessions behind their\n-- back.\n-- Trade-off: the dropdown lists sessions that may not match the current Agent /\n-- User ID / Event Type selections, so picking one can legitimately render every\n-- panel empty. That is the intended, recoverable outcome — widen the other\n-- filters to bring the data back.\n-- The LIMIT is a guard against session_id's cardinality, which is unbounded in\n-- a way that agent, user_id and event_type are not: a busy deployment can open\n-- hundreds of thousands of sessions in a single day, and handing that many\n-- options to Grafana exhausts the frontend rather than producing a usable\n-- dropdown. Capping at the 1000 most recently active sessions keeps the\n-- variable renderable. Truncated older sessions are still reachable: narrow the\n-- dashboard's time range so the window they fall in holds fewer than 1000\n-- sessions, and they move back into the list.\nSELECT session_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND session_id IS NOT NULL\nGROUP BY session_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
+          "rawSql": "-- Variable: session_id dropdown options (independent filter).\n-- This variable intentionally does not cascade from any other filter: no agent,\n-- user_id, or event_type clause appears below, so the list is a global scan for\n-- every session active in the time range, most recently active first.\n-- Cascading would make an upstream filter change drop the active session out of\n-- this list, and Grafana would then silently re-select a different session (or,\n-- with multi-select, prune the user's selection down to whatever survived). We\n-- prefer the dashboard to show \"No Data\" for contradictory filter selections\n-- rather than forcefully changing the user's selected sessions behind their\n-- back.\n-- Trade-off: the dropdown lists sessions that may not match the current Agent /\n-- User ID / Event Type selections, so picking one can legitimately render every\n-- panel empty. That is the intended, recoverable outcome — widen the other\n-- filters to bring the data back.\n-- The LIMIT is a guard against session_id's cardinality, which is unbounded in\n-- a way that agent, user_id and event_type are not: a busy deployment can open\n-- hundreds of thousands of sessions in a single day, and handing that many\n-- options to Grafana exhausts the frontend rather than producing a usable\n-- dropdown. Capping at the 1000 most recently active sessions keeps the\n-- variable renderable. Truncated older sessions are still reachable: narrow the\n-- dashboard's time range so the window they fall in holds fewer than 1000\n-- sessions, and they move back into the list.\n-- session_id != '' keeps a blank session ID out of the list, for the reason\n-- given in the agent variable's query.\nSELECT session_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND session_id IS NOT NULL\n  AND session_id != ''\nGROUP BY session_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
           "format": 1,
           "location": ""
         },
-        "definition": "-- Variable: session_id dropdown options (independent filter).\n-- This variable intentionally does not cascade from any other filter: no agent,\n-- user_id, or event_type clause appears below, so the list is a global scan for\n-- every session active in the time range, most recently active first.\n-- Cascading would make an upstream filter change drop the active session out of\n-- this list, and Grafana would then silently re-select a different session (or,\n-- with multi-select, prune the user's selection down to whatever survived). We\n-- prefer the dashboard to show \"No Data\" for contradictory filter selections\n-- rather than forcefully changing the user's selected sessions behind their\n-- back.\n-- Trade-off: the dropdown lists sessions that may not match the current Agent /\n-- User ID / Event Type selections, so picking one can legitimately render every\n-- panel empty. That is the intended, recoverable outcome — widen the other\n-- filters to bring the data back.\n-- The LIMIT is a guard against session_id's cardinality, which is unbounded in\n-- a way that agent, user_id and event_type are not: a busy deployment can open\n-- hundreds of thousands of sessions in a single day, and handing that many\n-- options to Grafana exhausts the frontend rather than producing a usable\n-- dropdown. Capping at the 1000 most recently active sessions keeps the\n-- variable renderable. Truncated older sessions are still reachable: narrow the\n-- dashboard's time range so the window they fall in holds fewer than 1000\n-- sessions, and they move back into the list.\nSELECT session_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND session_id IS NOT NULL\nGROUP BY session_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
+        "definition": "-- Variable: session_id dropdown options (independent filter).\n-- This variable intentionally does not cascade from any other filter: no agent,\n-- user_id, or event_type clause appears below, so the list is a global scan for\n-- every session active in the time range, most recently active first.\n-- Cascading would make an upstream filter change drop the active session out of\n-- this list, and Grafana would then silently re-select a different session (or,\n-- with multi-select, prune the user's selection down to whatever survived). We\n-- prefer the dashboard to show \"No Data\" for contradictory filter selections\n-- rather than forcefully changing the user's selected sessions behind their\n-- back.\n-- Trade-off: the dropdown lists sessions that may not match the current Agent /\n-- User ID / Event Type selections, so picking one can legitimately render every\n-- panel empty. That is the intended, recoverable outcome — widen the other\n-- filters to bring the data back.\n-- The LIMIT is a guard against session_id's cardinality, which is unbounded in\n-- a way that agent, user_id and event_type are not: a busy deployment can open\n-- hundreds of thousands of sessions in a single day, and handing that many\n-- options to Grafana exhausts the frontend rather than producing a usable\n-- dropdown. Capping at the 1000 most recently active sessions keeps the\n-- variable renderable. Truncated older sessions are still reachable: narrow the\n-- dashboard's time range so the window they fall in holds fewer than 1000\n-- sessions, and they move back into the list.\n-- session_id != '' keeps a blank session ID out of the list, for the reason\n-- given in the agent variable's query.\nSELECT session_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND session_id IS NOT NULL\n  AND session_id != ''\nGROUP BY session_id\nORDER BY MAX(timestamp) DESC\nLIMIT 1000\n",
         "refresh": 2,
         "multi": true,
         "includeAll": true,
         "allowCustomValue": true,
-        "allValue": "'___ALL___'",
-        "current": {},
+        "allValue": "[\"___ALL___\"]",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "options": [],
         "sort": 0,
         "regex": "",
@@ -336,7 +376,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Overview stats (Sessions, Events, Error rate, Avg LLM latency).\n-- One row, four columns; each Grafana stat panel picks one field.\n-- NOTE: The avg_llm_latency_ms subquery performs an extra full scan of llm_responses.\n-- This is an intentional UX decision to provide a top-level scalar metric alongside\n-- the dedicated time-series panel below.\n-- The event_type filter is intentionally NOT applied anywhere in this query.\n-- Errors arrive as their own event types (LLM_ERROR, TOOL_ERROR, ...), so a\n-- selection like LLM_RESPONSE would exclude every error row and report a 0%\n-- error rate when errors did occur — the same exemption errors_over_time.sql\n-- makes. The llm_responses subquery is exempt for a second reason: that view\n-- already holds exactly one event type, so filtering it would blank the metric\n-- for every non-LLM selection.\n-- HAVING COUNT(*) > 0 keeps the no-data contract: an unaggregated SELECT over\n-- aggregates always emits one row, so an empty filter intersection would\n-- otherwise report a confident \"0 sessions, 0 events, 0% error rate\" instead of\n-- letting the stat panels fall back to their \"No matching data\" text.\nSELECT\n  COUNT(DISTINCT e.session_id) AS sessions,\n  COUNT(*) AS events,\n  SAFE_DIVIDE(\n    COUNTIF(ENDS_WITH(e.event_type, '_ERROR') OR e.error_message IS NOT NULL OR UPPER(e.status) = 'ERROR'),\n    COUNT(*)\n  ) AS error_rate,\n  (\n    SELECT AVG(r.total_ms)\n    FROM `${project}.${dataset}.${view_prefix}llm_responses` AS r\n    WHERE $__timeFilter(r.timestamp)\n      AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR r.agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n      AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR r.user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n      AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR r.session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\n  ) AS avg_llm_latency_ms\nFROM `${project}.${dataset}.${table}` AS e\nWHERE $__timeFilter(e.timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR e.agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR e.user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR e.session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nHAVING COUNT(*) > 0\n",
+          "rawSql": "-- Panel: Overview stats (Sessions, Events, Error rate, Avg LLM latency).\n-- One row, four columns; each Grafana stat panel picks one field.\n-- NOTE: The avg_llm_latency_ms subquery performs an extra full scan of llm_responses.\n-- This is an intentional UX decision to provide a top-level scalar metric alongside\n-- the dedicated time-series panel below.\n-- The event_type filter is intentionally NOT applied anywhere in this query.\n-- Errors arrive as their own event types (LLM_ERROR, TOOL_ERROR, ...), so a\n-- selection like LLM_RESPONSE would exclude every error row and report a 0%\n-- error rate when errors did occur — the same exemption errors_over_time.sql\n-- makes. The llm_responses subquery is exempt for a second reason: that view\n-- already holds exactly one event type, so filtering it would blank the metric\n-- for every non-LLM selection.\n-- HAVING COUNT(*) > 0 keeps the no-data contract: an unaggregated SELECT over\n-- aggregates always emits one row, so an empty filter intersection would\n-- otherwise report a confident \"0 sessions, 0 events, 0% error rate\" instead of\n-- letting the stat panels fall back to their \"No matching data\" text.\nSELECT\n  COUNT(DISTINCT e.session_id) AS sessions,\n  COUNT(*) AS events,\n  SAFE_DIVIDE(\n    COUNTIF(ENDS_WITH(e.event_type, '_ERROR') OR e.error_message IS NOT NULL OR UPPER(e.status) = 'ERROR'),\n    COUNT(*)\n  ) AS error_rate,\n  (\n    SELECT AVG(r.total_ms)\n    FROM `${project}.${dataset}.${view_prefix}llm_responses` AS r\n    WHERE $__timeFilter(r.timestamp)\n      AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR r.agent IN UNNEST(ARRAY<STRING>${agent:json}))\n      AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR r.user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n      AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR r.session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\n  ) AS avg_llm_latency_ms\nFROM `${project}.${dataset}.${table}` AS e\nWHERE $__timeFilter(e.timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR e.agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR e.user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR e.session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nHAVING COUNT(*) > 0\n",
           "format": 1,
           "location": ""
         }
@@ -436,7 +476,7 @@
     },
     {
       "type": "stat",
-      "title": "Error rate",
+      "title": "Event error rate",
       "id": 4,
       "gridPos": {
         "h": 4,
@@ -444,7 +484,7 @@
         "x": 12,
         "y": 1
       },
-      "description": "Share of events counted as errors: event_type ending in _ERROR, or a non-NULL error_message, or UPPER(status) = 'ERROR'. See dashboards/grafana/queries/README.md. Ignores the Event Type filter: the four Overview stats share one query that stays unfiltered so the error rate keeps its global context.",
+      "description": "Error events divided by all event rows, not failed calls or failed sessions. An event counts as an error when its event_type ends in _ERROR, it has a non-NULL error_message, or UPPER(status) = 'ERROR'. The 1% (yellow) and 5% (red) thresholds are examples to tune for your traffic. Ignores the Event Type filter: the four Overview stats share one query that stays unfiltered so the error rate keeps its global context.",
       "datasource": {
         "type": "datasource",
         "uid": "-- Dashboard --"
@@ -572,7 +612,7 @@
         "x": 0,
         "y": 5
       },
-      "description": "Event volume per event_type. Honors the Event Type filter — the only panel in this row that does.",
+      "description": "Event volume per event_type. Honors the Event Type filter, as Events by agent does; the four stats, Errors over time and Top error messages ignore it.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
@@ -586,7 +626,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Events over time, one series per event_type (Overview row).\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  event_type,\n  COUNT(*) AS events\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]) OR event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY time, event_type\nORDER BY time\n",
+          "rawSql": "-- Panel: Events over time, one series per event_type (Overview row).\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  event_type,\n  COUNT(*) AS events\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY time, event_type\nORDER BY time\n",
           "format": 0,
           "location": ""
         }
@@ -634,7 +674,7 @@
         "x": 12,
         "y": 5
       },
-      "description": "Error events per event_type. An event counts as an error when event_type ends in _ERROR, error_message is non-NULL, or UPPER(status) = 'ERROR'. An empty panel reads \"No errors in range\": the query returns no rows, which is not a broken panel. It cannot tell \"no errors\" apart from \"no events matched the filters\" — check the Overview stat panels, which read \"No matching data\" when the filter combination matches nothing at all.",
+      "description": "Error events per event_type, as stacked bars: a time bucket without errors draws nothing, so errors hours or days apart are not joined into one plateau. An event counts as an error when event_type ends in _ERROR, error_message is non-NULL, or UPPER(status) = 'ERROR'. An empty panel reads \"No errors in range\": the query returns no rows, which is not a broken panel. It cannot tell \"no errors\" apart from \"no events matched the filters\" — check the Overview stat panels, which read \"No matching data\" when the filter combination matches nothing at all.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
@@ -648,7 +688,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Errors over time, one series per event_type (Overview row).\n-- The event_type filter is intentionally NOT applied here. Errors arrive as\n-- their own event types (LLM_ERROR, TOOL_ERROR, ...), so filtering on a\n-- selection like LLM_RESPONSE would exclude every error row and make the panel\n-- report zero errors when errors did occur.\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  event_type,\n  COUNT(*) AS errors\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND (ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR')\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY time, event_type\nORDER BY time\n",
+          "rawSql": "-- Panel: Errors over time, one series per event_type (Overview row).\n-- The event_type filter is intentionally NOT applied here. Errors arrive as\n-- their own event types (LLM_ERROR, TOOL_ERROR, ...), so filtering on a\n-- selection like LLM_RESPONSE would exclude every error row and make the panel\n-- report zero errors when errors did occur.\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  event_type,\n  COUNT(*) AS errors\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND (ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR')\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY time, event_type\nORDER BY time\n",
           "format": 0,
           "location": ""
         }
@@ -661,12 +701,14 @@
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "line",
-            "lineWidth": 2,
-            "fillOpacity": 10,
+            "drawStyle": "bars",
+            "barAlignment": 1,
+            "axisSoftMin": 0,
+            "lineWidth": 1,
+            "fillOpacity": 80,
             "showPoints": "never",
             "spanNulls": false,
-            "gradientMode": "opacity",
+            "gradientMode": "none",
             "stacking": {
               "mode": "normal",
               "group": "A"
@@ -711,7 +753,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Events by agent (Overview row).\n-- Event volume per agent over the raw ${table}, so every event type counts, not\n-- just the ones a typed view exposes.\n-- This query DOES honor the Event Type filter: neither exemption in\n-- queries/README.md applies (it reads the raw table, and it does not count\n-- errors), so with a selection active the bars read \"events of the selected\n-- type(s) per agent\". It is the second panel in the Overview row to do so.\n-- agent is nullable on the raw table; IFNULL groups those rows under \"unknown\"\n-- rather than dropping them, so the bars still add up to the Events stat above\n-- whenever the Event Type filter is on All.\n-- The output column is agent_name, not agent, so the GROUP BY names the IFNULL\n-- alias instead of resolving back to the raw nullable column.\n-- HAVING COUNT(*) > 0 is a written-down contract rather than a live filter: the\n-- GROUP BY already emits no rows when nothing matches, which is what lets the\n-- panel fall back to its \"No matching data\" text. Stating it next to the\n-- aggregate keeps a later edit that widens the input set (an outer join, or a\n-- COUNTIF replacing the count) from silently drawing zero-height bars.\nSELECT\n  IFNULL(agent, 'unknown') AS agent_name,\n  COUNT(*) AS events\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]) OR event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY agent_name\nHAVING COUNT(*) > 0\nORDER BY events DESC\n",
+          "rawSql": "-- Panel: Events by agent (Overview row).\n-- Event volume per agent over the raw ${table}, so every event type counts, not\n-- just the ones a typed view exposes.\n-- This query DOES honor the Event Type filter: neither exemption in\n-- queries/README.md applies (it reads the raw table, and it does not count\n-- errors), so with a selection active the bars read \"events of the selected\n-- type(s) per agent\". It is the second panel in the Overview row to do so.\n-- agent is nullable on the raw table; IFNULL groups those rows under \"unknown\"\n-- rather than dropping them, so the bars still add up to the Events stat above\n-- whenever the Event Type filter is on All.\n-- The output column is agent_name, not agent, so the GROUP BY names the IFNULL\n-- alias instead of resolving back to the raw nullable column.\n-- HAVING COUNT(*) > 0 is a written-down contract rather than a live filter: the\n-- GROUP BY already emits no rows when nothing matches, which is what lets the\n-- panel fall back to its \"No matching data\" text. Stating it next to the\n-- aggregate keeps a later edit that widens the input set (an outer join, or a\n-- COUNTIF replacing the count) from silently drawing zero-height bars.\nSELECT\n  IFNULL(agent, 'unknown') AS agent_name,\n  COUNT(*) AS events\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY agent_name\nHAVING COUNT(*) > 0\nORDER BY events DESC\n",
           "format": 1,
           "location": ""
         }
@@ -773,7 +815,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Top error messages (Overview row).\n-- Ranks the distinct error_message strings in the window by how often they\n-- occur, so the loudest failure mode is the first row.\n-- Scope: only events carrying a non-NULL error_message. An error event that\n-- recorded no message (event_type ending in _ERROR, or UPPER(status) = 'ERROR',\n-- with error_message NULL) has no string to group under and is intentionally\n-- absent, so these counts are a subset of what Errors over time charts.\n-- No event_type filter: errors arrive as their own event types (LLM_ERROR,\n-- TOOL_ERROR, ...), so honoring a selection like LLM_RESPONSE would report zero\n-- errors when errors did occur — the same exemption errors_over_time.sql makes.\n-- HAVING COUNT(*) > 0 is a written-down contract rather than a live filter: the\n-- GROUP BY already emits no rows when nothing matches, which is what lets the\n-- panel fall back to its \"No errors in range\" text. Stating it next to the\n-- aggregate keeps a later edit that widens the input set (an outer join, or the\n-- error predicate moved out of the WHERE into a COUNTIF) from silently listing\n-- zero-count rows.\nSELECT\n  error_message,\n  COUNT(*) AS errors,\n  COUNT(DISTINCT session_id) AS sessions,\n  COUNT(DISTINCT agent) AS agents,\n  MAX(timestamp) AS last_seen\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND error_message IS NOT NULL\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY error_message\nHAVING COUNT(*) > 0\nORDER BY errors DESC\nLIMIT 50\n",
+          "rawSql": "-- Panel: Top error messages (Overview row).\n-- Ranks the distinct error_message strings in the window by how often they\n-- occur, so the loudest failure mode is the first row.\n-- Scope: only events carrying a non-NULL error_message. An error event that\n-- recorded no message (event_type ending in _ERROR, or UPPER(status) = 'ERROR',\n-- with error_message NULL) has no string to group under and is intentionally\n-- absent, so these counts are a subset of what Errors over time charts.\n-- No event_type filter: errors arrive as their own event types (LLM_ERROR,\n-- TOOL_ERROR, ...), so honoring a selection like LLM_RESPONSE would report zero\n-- errors when errors did occur — the same exemption errors_over_time.sql makes.\n-- HAVING COUNT(*) > 0 is a written-down contract rather than a live filter: the\n-- GROUP BY already emits no rows when nothing matches, which is what lets the\n-- panel fall back to its \"No errors in range\" text. Stating it next to the\n-- aggregate keeps a later edit that widens the input set (an outer join, or the\n-- error predicate moved out of the WHERE into a COUNTIF) from silently listing\n-- zero-count rows.\nSELECT\n  error_message,\n  COUNT(*) AS errors,\n  COUNT(DISTINCT session_id) AS sessions,\n  COUNT(DISTINCT agent) AS agents,\n  MAX(timestamp) AS last_seen\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND error_message IS NOT NULL\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY error_message\nHAVING COUNT(*) > 0\nORDER BY errors DESC\nLIMIT 50\n",
           "format": 1,
           "location": ""
         }
@@ -789,7 +831,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -858,7 +901,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Token usage over time (LLM & FinOps row).\n-- Uses the typed llm_responses view. Missing usage telemetry\n-- degrades to 0 for sums (IFNULL) rather than dropping the bucket.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-LLM selection.\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,\n  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,\n  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY time\nORDER BY time\n",
+          "rawSql": "-- Panel: Token usage over time (LLM & FinOps row).\n-- Uses the typed llm_responses view. Missing usage telemetry\n-- degrades to 0 for sums (IFNULL) rather than dropping the bucket.\n-- Token counts come from content.usage (usage_*_tokens). A row without it\n-- falls back to attributes.usage_metadata, first under the direct logger's\n-- key names (prompt_tokens, completion_tokens, total_tokens), then under the\n-- Gemini API's (prompt_token_count, candidates_token_count,\n-- total_token_count). COALESCE takes the first value present per field, so\n-- a row that carries more than one shape is counted once.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-LLM selection.\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  IFNULL(SUM(COALESCE(usage_prompt_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64))), 0) AS prompt_tokens,\n  IFNULL(SUM(COALESCE(usage_completion_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64))), 0) AS completion_tokens,\n  IFNULL(SUM(COALESCE(usage_total_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64))), 0) AS total_tokens\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY time\nORDER BY time\n",
           "format": 0,
           "location": ""
         }
@@ -902,7 +945,7 @@
         "x": 12,
         "y": 22
       },
-      "description": "Latency percentiles from ${view_prefix}llm_responses. Gaps mean missing latency telemetry.",
+      "description": "Approximate p50/p95 total latency and p50 time to first token from ${view_prefix}llm_responses. Rows with missing latency are ignored, so gaps mean no latency samples in that bucket.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
@@ -916,7 +959,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: LLM latency percentiles + time-to-first-token (LLM & FinOps row).\n-- Latency aggregates deliberately stay NULL when telemetry is missing so\n-- the chart shows gaps instead of fake zeros.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-LLM selection.\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(50)] AS p50_total_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_total_ms,\n  APPROX_QUANTILES(ttft_ms, 100)[OFFSET(50)] AS p50_ttft_ms\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY time\nORDER BY time\n",
+          "rawSql": "-- Panel: LLM latency percentiles + time-to-first-token (LLM & FinOps row).\n-- Latency aggregates deliberately stay NULL when telemetry is missing so\n-- the chart shows gaps instead of fake zeros.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-LLM selection.\nSELECT\n  $__timeGroup(timestamp, $__interval) AS time,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(50)] AS p50_total_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_total_ms,\n  APPROX_QUANTILES(ttft_ms, 100)[OFFSET(50)] AS p50_ttft_ms\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY time\nORDER BY time\n",
           "format": 0,
           "location": ""
         }
@@ -934,9 +977,68 @@
             "showPoints": "never",
             "spanNulls": false,
             "gradientMode": "opacity"
-          }
+          },
+          "decimals": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p50_total_ms"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "LLM p50"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p95_total_ms"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "LLM p95"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p50_ttft_ms"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "TTFT p50"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -974,7 +1076,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tokens by model (LLM & FinOps row).\n-- model_version is the response-side attribute exposed by the\n-- llm_responses view; rows without it group under \"unknown\".\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-LLM selection.\nSELECT\n  IFNULL(model_version, 'unknown') AS model,\n  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,\n  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,\n  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens,\n  COUNT(*) AS responses\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY model\nORDER BY total_tokens DESC\n",
+          "rawSql": "-- Panel: Tokens by model (LLM & FinOps row).\n-- model_version is the response-side attribute exposed by the\n-- llm_responses view; rows without it group under \"unknown\". That\n-- includes direct-logger rows, which carry attributes.model instead.\n-- Token counts come from content.usage (usage_*_tokens). A row without it\n-- falls back to attributes.usage_metadata, first under the direct logger's\n-- key names (prompt_tokens, completion_tokens, total_tokens), then under the\n-- Gemini API's (prompt_token_count, candidates_token_count,\n-- total_token_count). COALESCE takes the first value present per field, so\n-- a row that carries more than one shape is counted once.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-LLM selection.\nSELECT\n  IFNULL(model_version, 'unknown') AS model,\n  IFNULL(SUM(COALESCE(usage_prompt_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64))), 0) AS prompt_tokens,\n  IFNULL(SUM(COALESCE(usage_completion_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64))), 0) AS completion_tokens,\n  IFNULL(SUM(COALESCE(usage_total_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64))), 0) AS total_tokens,\n  COUNT(*) AS responses\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY model\nORDER BY total_tokens DESC\n",
           "format": 1,
           "location": ""
         }
@@ -1054,29 +1156,25 @@
         "x": 16,
         "y": 30
       },
-      "description": "DERIVED estimate, not telemetry: token counts x the per-1M-token rates held in the price_per_1m_input_tokens and price_per_1m_output_tokens dashboard variables. The defaults are placeholders — edit those two variables (Dashboard settings → Variables) to match your model pricing. Token counts are the primary FinOps signal.",
+      "description": "DERIVED estimate, not telemetry: token counts x the per-1M-token rates held in the price_per_1m_input_tokens and price_per_1m_output_tokens dashboard variables. The defaults are placeholders — edit those two variables (Dashboard settings → Variables) to match your model pricing. Token counts are the primary FinOps signal. Computed by the LLM calls query and reused here through the Dashboard data source, so this stat adds no BigQuery job.",
       "datasource": {
-        "type": "grafana-bigquery-datasource",
-        "uid": "${datasource}"
+        "type": "datasource",
+        "uid": "-- Dashboard --"
       },
       "targets": [
         {
-          "refId": "A",
           "datasource": {
-            "type": "grafana-bigquery-datasource",
-            "uid": "${datasource}"
+            "type": "datasource",
+            "uid": "-- Dashboard --"
           },
-          "editorMode": "code",
-          "rawQuery": true,
-          "rawSql": "-- Panel: \"Estimated Cost\" stat (LLM & FinOps row).\n-- Costs are DERIVED, not telemetry: the SDK records token counts only.\n-- The rates come from the price_per_1m_input_tokens /\n-- price_per_1m_output_tokens\n-- dashboard variables, whose defaults are placeholders \u2014 edit them in\n-- Dashboard settings > Variables to match the pricing of the model(s) you\n-- actually run, rather than editing this file. Both variables are read as\n-- USD per 1,000,000 tokens, which is the unit model price lists publish.\n-- The panel is intentionally labeled \"Estimated Cost\" for this reason;\n-- token counts are the primary FinOps signal.\n-- The two variables are `constant`s with skipUrlSync, so a crafted dashboard\n-- URL cannot substitute arbitrary text into the arithmetic below.\n-- No event_type filter: the llm_responses view is already scoped to a\n-- single event type, so filtering it would blank the panel for every\n-- non-LLM selection.\n-- HAVING COUNT(*) > 0 keeps the no-data contract: an unaggregated SELECT over\n-- aggregates always emits one row, so an empty filter intersection would\n-- otherwise report a confident zero cost / zero tokens instead of letting the\n-- panels fall back to their \"No matching data\" text.\nSELECT\n  IFNULL(SUM(usage_prompt_tokens), 0) / 1e6 * ${price_per_1m_input_tokens}    -- $ / 1M input tokens\n    + IFNULL(SUM(usage_completion_tokens), 0) / 1e6 * ${price_per_1m_output_tokens}  -- $ / 1M output tokens\n    AS estimated_cost_usd,\n  -- NOTE: This column is consumed dynamically by the dependent 'Total tokens' panel\n  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nHAVING COUNT(*) > 0\n",
-          "format": 1,
-          "location": ""
+          "panelId": 23,
+          "refId": "A"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "currencyUSD",
-          "decimals": 2,
+          "decimals": 4,
           "noValue": "No matching data",
           "color": {
             "mode": "thresholds"
@@ -1118,19 +1216,19 @@
         "x": 16,
         "y": 34
       },
-      "description": "Sum of the provider-reported usage.total token count (usage_total_tokens in ${view_prefix}llm_responses) over the selected time range and filters. This is the provider's own total rather than prompt + completion added up here, so it can differ from that sum when a provider bills cached, reasoning or other tokens it does not report in those two fields.",
+      "description": "Sum of the provider-reported usage.total token count (usage_total_tokens in ${view_prefix}llm_responses, or attributes.usage_metadata's total_tokens or total_token_count when a row has no content usage) over the selected time range and filters. This is the provider's own total rather than prompt + completion added up here, so it can differ from that sum when a provider bills cached, reasoning or other tokens it does not report in those two fields.",
       "datasource": {
         "type": "datasource",
         "uid": "-- Dashboard --"
       },
       "targets": [
         {
-          "refId": "A",
           "datasource": {
             "type": "datasource",
             "uid": "-- Dashboard --"
           },
-          "panelId": 12
+          "panelId": 23,
+          "refId": "A"
         }
       ],
       "fieldConfig": {
@@ -1177,23 +1275,23 @@
         "x": 16,
         "y": 38
       },
-      "description": "Distinct LLM calls in range, counted by trace_id/span_id so a streaming installation's response chunks count as one call — the number of completed model calls the rest of this row aggregates over. Read from ${view_prefix}llm_responses, which holds exactly that one event type, so the Event Type filter is ignored (honoring it would blank the stat for every non-LLM selection). Divide the token and cost panels by this to get a per-call average.",
+      "description": "Distinct LLM calls in range, counted by trace_id/span_id so a streaming installation's response chunks count as one call — the number of completed model calls the rest of this row aggregates over. Read from ${view_prefix}llm_responses, which holds exactly that one event type, so the Event Type filter is ignored (honoring it would blank the stat for every non-LLM selection). Divide the token and cost panels by this to get a per-call average. The same query also feeds the Estimated cost and Total tokens stats through the Dashboard data source, so the three stats cost one BigQuery job.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
       },
       "targets": [
         {
-          "refId": "A",
           "datasource": {
             "type": "grafana-bigquery-datasource",
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "rawQuery": true,
-          "rawSql": "-- Panel: LLM calls (LLM & FinOps row).\n-- Number of distinct LLM calls in the window: the call volume the token,\n-- latency and cost panels in this row are averaging and summing over.\n-- Counted per span, not per row: a streaming installation records one\n-- LLM_RESPONSE per chunk, so COUNT(*) would report chunks as calls. This is the\n-- same distinct-span definition the Looker Studio build uses for \"LLM calls\".\n-- trace_id and span_id are nullable, and CONCAT of a NULL is NULL, so rows that\n-- carry no span key are added back one-per-row rather than silently dropped.\n-- No event_type filter: the llm_responses view is already scoped to a single\n-- event type, so every row here is an LLM_RESPONSE by construction and adding\n-- the filter would blank the stat for every non-LLM selection.\n-- HAVING COUNT(*) > 0 keeps the no-data contract: an unaggregated SELECT over an\n-- aggregate always emits one row, so an empty filter intersection would\n-- otherwise report a confident \"0 calls\" instead of letting the stat panel fall\n-- back to its \"No matching data\" text.\nSELECT\n  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nHAVING COUNT(*) > 0\n",
           "format": 1,
-          "location": ""
+          "location": "",
+          "rawQuery": true,
+          "rawSql": "-- Panel: LLM calls (LLM & FinOps row). The same result also drives the\n-- \"Estimated cost\" and \"Total tokens\" stats through the Dashboard data source.\n-- One scan of llm_responses answers all three single-row stats: they read the\n-- same view under the same filters and the same no-data contract, so separate\n-- queries only re-read the same rows as separate BigQuery jobs.\n-- llm_calls is the number of distinct LLM calls in the window: the call\n-- volume the token, latency and cost panels in this row are averaging and\n-- summing over.\n-- Counted per span, not per row: a streaming installation records one\n-- LLM_RESPONSE per chunk, so COUNT(*) would report chunks as calls. This is the\n-- same distinct-span definition the Looker Studio build uses for \"LLM calls\".\n-- trace_id and span_id are nullable, and CONCAT of a NULL is NULL, so rows that\n-- carry no span key are added back one-per-row rather than silently dropped.\n-- estimated_cost_usd is DERIVED, not telemetry: the SDK records token counts\n-- only. The rates come from the price_per_1m_input_tokens /\n-- price_per_1m_output_tokens dashboard variables, whose defaults are\n-- placeholders — edit them in Dashboard settings > Variables to match the\n-- pricing of the model(s) you actually run, rather than editing this file. Both\n-- variables are read as USD per 1,000,000 tokens, which is the unit model price\n-- lists publish. The panel is intentionally labeled \"Estimated Cost\" for this\n-- reason; token counts are the primary FinOps signal.\n-- The two variables are `constant`s with skipUrlSync, so a crafted dashboard\n-- URL cannot substitute arbitrary text into the arithmetic below.\n-- total_tokens is the provider-reported total, read by \"Total tokens\".\n-- Token counts come from content.usage (usage_*_tokens). A row without it\n-- falls back to attributes.usage_metadata, first under the direct logger's\n-- key names (prompt_tokens, completion_tokens, total_tokens), then under the\n-- Gemini API's (prompt_token_count, candidates_token_count,\n-- total_token_count). COALESCE takes the first value present per field, so\n-- a row that carries more than one shape is counted once.\n-- No event_type filter: the llm_responses view is already scoped to a single\n-- event type, so every row here is an LLM_RESPONSE by construction and adding\n-- the filter would blank these stats for every non-LLM selection.\n-- HAVING COUNT(*) > 0 keeps the no-data contract: an unaggregated SELECT over\n-- aggregates always emits one row, so an empty filter intersection would\n-- otherwise report a confident \"0 calls\" / zero cost / zero tokens instead of\n-- letting the stat panels fall back to their \"No matching data\" text.\nSELECT\n  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls,\n  IFNULL(SUM(COALESCE(usage_prompt_tokens,\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64))), 0)\n      / 1e6 * ${price_per_1m_input_tokens}    -- $ / 1M input tokens\n    + IFNULL(SUM(COALESCE(usage_completion_tokens,\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64))), 0)\n      / 1e6 * ${price_per_1m_output_tokens}  -- $ / 1M output tokens\n    AS estimated_cost_usd,\n  IFNULL(SUM(COALESCE(usage_total_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64))), 0)\n    AS total_tokens\nFROM `${project}.${dataset}.${view_prefix}llm_responses`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nHAVING COUNT(*) > 0\n",
+          "refId": "A"
         }
       ],
       "fieldConfig": {
@@ -1267,7 +1365,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool invocations by tool (Tools row).\n-- Uses the typed tool_starts view so failed invocations are included in the\n-- volume (the tool_completions view would drop them).\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-tool selection.\nSELECT\n  tool_name,\n  COUNT(*) AS invocations\nFROM `${project}.${dataset}.${view_prefix}tool_starts`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY tool_name\nORDER BY invocations DESC\n",
+          "rawSql": "-- Panel: Tool invocations by tool (Tools row).\n-- Uses the typed tool_starts view so failed invocations are included in the\n-- volume (the tool_completions view would drop them).\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-tool selection.\nSELECT\n  tool_name,\n  COUNT(*) AS invocations\nFROM `${project}.${dataset}.${view_prefix}tool_starts`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY tool_name\nORDER BY invocations DESC\n",
           "format": 1,
           "location": ""
         }
@@ -1328,7 +1426,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool latency by tool (Tools row).\n-- Latency stays NULL when missing (no IFNULL) so averages aren't skewed.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-tool selection.\nSELECT\n  tool_name,\n  COUNT(*) AS completions,\n  AVG(total_ms) AS avg_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(50)] AS p50_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_ms\nFROM `${project}.${dataset}.${view_prefix}tool_completions`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY tool_name\nORDER BY p95_ms DESC\n",
+          "rawSql": "-- Panel: Tool latency by tool (Tools row).\n-- Latency stays NULL when missing (no IFNULL) so averages aren't skewed.\n-- No event_type filter: the view is already scoped to a single event type,\n-- so filtering it would blank the panel for every non-tool selection.\nSELECT\n  tool_name,\n  COUNT(*) AS completions,\n  AVG(total_ms) AS avg_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(50)] AS p50_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_ms\nFROM `${project}.${dataset}.${view_prefix}tool_completions`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY tool_name\nORDER BY p95_ms DESC\n",
           "format": 1,
           "location": ""
         }
@@ -1343,7 +1441,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1412,7 +1511,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Combines the dedicated TOOL_ERROR view with any error-status completions.\n-- UNION ALL intentionally preserves both telemetry records when one logical\n-- failure emits a TOOL_ERROR and an error-status TOOL_COMPLETED event.\n-- No event_type filter: both views are already scoped to a single event\n-- type each, so filtering them would blank the panel for every non-tool\n-- selection.\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `${project}.${dataset}.${view_prefix}tool_errors`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\n\nUNION ALL\n\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `${project}.${dataset}.${view_prefix}tool_completions`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nORDER BY timestamp DESC\nLIMIT 100\n",
+          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Combines the dedicated TOOL_ERROR view with any error-status completions.\n-- UNION ALL intentionally preserves both telemetry records when one logical\n-- failure emits a TOOL_ERROR and an error-status TOOL_COMPLETED event.\n-- No event_type filter: both views are already scoped to a single event\n-- type each, so filtering them would blank the panel for every non-tool\n-- selection.\n-- tool_name and error_message follow the timestamp so a narrow panel shows\n-- them before agent and session_id.\nSELECT\n  timestamp,\n  tool_name,\n  error_message,\n  agent,\n  session_id\nFROM `${project}.${dataset}.${view_prefix}tool_errors`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\n\nUNION ALL\n\nSELECT\n  timestamp,\n  tool_name,\n  error_message,\n  agent,\n  session_id\nFROM `${project}.${dataset}.${view_prefix}tool_completions`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nORDER BY timestamp DESC\nLIMIT 100\n",
           "format": 1,
           "location": ""
         }
@@ -1427,7 +1526,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1477,7 +1577,7 @@
         "x": 0,
         "y": 52
       },
-      "description": "Session rollups over the raw ${table} table, capped at the 250 most recently active sessions in the time range — narrow the time range to reach older ones. All four filters are honored, but Agent, User and Event Type only select WHICH sessions are listed: each listed session's counts then cover that whole session, including the events those filters excluded, so they will not match the Overview stats. Filter to one agent and session_agents_in_window can still read 2, and session_errors_in_window can still include another agent's errors. session_errors_in_window counts events whose event_type ends in _ERROR, or that carry a non-NULL error_message, or whose UPPER(status) = 'ERROR'. session_users_in_window lists every distinct user_id in the session, so it can name more than one. session_input_tokens_in_window / session_output_tokens_in_window sum $.usage.prompt / $.usage.completion over the session's LLM_RESPONSE events — the same values the LLM & FinOps panels report as prompt/completion tokens. Click a session_id to pin it into the Session variable (the time range and the other three filters are carried over) and drive the Trace detail panel below; the Session dropdown above still accepts a typed or pasted value.",
+      "description": "Session rollups over the raw ${table} table, capped at the 250 most recently active sessions in the time range — narrow the time range to reach older ones. All four filters are honored, but Agent, User and Event Type only select WHICH sessions are listed: each listed session's counts then cover that whole session, including the events those filters excluded, so they will not match the Overview stats. Filter to one agent and session_agents_in_window can still read 2, and session_errors_in_window can still include another agent's errors. session_errors_in_window counts events whose event_type ends in _ERROR, or that carry a non-NULL error_message, or whose UPPER(status) = 'ERROR'. session_users_in_window lists every distinct user_id in the session, so it can name more than one. session_input_tokens_in_window / session_output_tokens_in_window sum $.usage.prompt / $.usage.completion, or attributes.usage_metadata (prompt_tokens or prompt_token_count, completion_tokens or candidates_token_count) when a row has no content usage, over the session's LLM_RESPONSE events — the same values the LLM & FinOps panels report as prompt/completion tokens. Click a session_id to open its Trace detail in a new tab: the link keeps the organization, the time window on screen (as absolute bounds, so a relative range is not re-evaluated in the new tab) and the data source, pins Session to that session and clears the Agent, User ID and Event Type filters, so the timeline covers the whole session the row rolls up; the Session dropdown above still accepts a typed or pasted value.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
@@ -1491,7 +1591,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Recent sessions (Sessions & Traces row).\n-- Session-level rollup over the raw agent_events table.\n-- All four filters apply, but agent, user_id and event_type only decide *which\n-- sessions are listed*: each gets its own LOGICAL_OR(...) in the HAVING over\n-- the GROUP BY, and the three are ANDed. A session is kept when it contains a\n-- match for each filter somewhere in the window — the matches need not be the\n-- same event. Applying them in the outer WHERE would drop events before the\n-- GROUP BY, so every rollup below would describe a filtered slice of the\n-- session while still being labelled as the session itself.\n-- HAVING rather than a `session_id IN (SELECT ...)` subquery: the subquery\n-- expresses the same predicate but reads the table a second time, and BigQuery\n-- bills bytes scanned per reference rather than collapsing the two reads.\n-- Consequently the per-session rollup columns below cover every event the\n-- session has in the window, including events the Agent / User / Event Type\n-- filters excluded, so they will not sum to the Overview stats.\n-- session_id IS NOT NULL matches var_session_id.sql: events written without a\n-- session would otherwise collapse into one NULL row that names no session and\n-- that the Session dropdown cannot select for the trace panel below.\n-- The LIMIT caps the table at the 250 most recently active sessions in the\n-- window. Truncated older sessions are reachable by narrowing the dashboard's\n-- time range, the same escape hatch var_session_id.sql documents.\n-- session_users_in_window is a STRING_AGG rather than ANY_VALUE: nothing in the\n-- schema stops two user_ids from sharing a session, and ANY_VALUE would silently\n-- name one of them. It reads like COUNT(DISTINCT agent) below — the column is\n-- there to show when a session is not the single-user thing it was assumed to\n-- be, so it lists every user rather than picking one.\n-- The token columns read $.usage.prompt / $.usage.completion straight off the\n-- raw content payload: this panel groups the raw table, so it cannot use the\n-- typed ${view_prefix}llm_responses view that exposes the same two extractions\n-- to the LLM & FinOps panels as usage_prompt_tokens / usage_completion_tokens.\n-- They are named input/output to match the price_per_1m_input_tokens /\n-- price_per_1m_output_tokens variables that price them. Only LLM_RESPONSE\n-- carries a usage block, and the IF() says so explicitly rather than leaning on\n-- the path being absent from every other event type's content — the view these\n-- numbers mirror is scoped to LLM_RESPONSE, and this sum has to scope itself.\n-- Like the counts, they cover the whole session in the window and so will not\n-- tie out against Token usage over time whenever a filter is active.\nSELECT\n  session_id,\n  STRING_AGG(DISTINCT user_id, ', ' ORDER BY user_id) AS session_users_in_window,\n  MIN(timestamp) AS started_in_window_at,\n  MAX(timestamp) AS last_event_in_window_at,\n  TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,\n  COUNT(DISTINCT agent) AS session_agents_in_window,\n  COUNT(*) AS session_events_in_window,\n  COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64), NULL)), 0)\n    AS session_input_tokens_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64), NULL)), 0)\n    AS session_output_tokens_in_window\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND session_id IS NOT NULL\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nGROUP BY session_id\nHAVING LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]) OR event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]))\nORDER BY last_event_in_window_at DESC\nLIMIT 250\n",
+          "rawSql": "-- Panel: Recent sessions (Sessions & Traces row).\n-- Session-level rollup over the raw agent_events table.\n-- All four filters apply, but agent, user_id and event_type only decide *which\n-- sessions are listed*: each gets its own LOGICAL_OR(...) in the HAVING over\n-- the GROUP BY, and the three are ANDed. A session is kept when it contains a\n-- match for each filter somewhere in the window — the matches need not be the\n-- same event. Applying them in the outer WHERE would drop events before the\n-- GROUP BY, so every rollup below would describe a filtered slice of the\n-- session while still being labelled as the session itself.\n-- HAVING rather than a `session_id IN (SELECT ...)` subquery: the subquery\n-- expresses the same predicate but reads the table a second time, and BigQuery\n-- bills bytes scanned per reference rather than collapsing the two reads.\n-- Consequently the per-session rollup columns below cover every event the\n-- session has in the window, including events the Agent / User / Event Type\n-- filters excluded, so they will not sum to the Overview stats.\n-- session_id IS NOT NULL matches var_session_id.sql: events written without a\n-- session would otherwise collapse into one NULL row that names no session and\n-- that the Session dropdown cannot select for the trace panel below.\n-- The LIMIT caps the table at the 250 most recently active sessions in the\n-- window. Truncated older sessions are reachable by narrowing the dashboard's\n-- time range, the same escape hatch var_session_id.sql documents.\n-- session_users_in_window is a STRING_AGG rather than ANY_VALUE: nothing in the\n-- schema stops two user_ids from sharing a session, and ANY_VALUE would silently\n-- name one of them. It reads like COUNT(DISTINCT agent) below — the column is\n-- there to show when a session is not the single-user thing it was assumed to\n-- be, so it lists every user rather than picking one.\n-- The token columns read $.usage.prompt / $.usage.completion straight off the\n-- raw content payload and fall back to attributes.usage_metadata: first its\n-- prompt_tokens / completion_tokens (the direct logger's names), then its\n-- prompt_token_count / candidates_token_count (the Gemini API's). COALESCE\n-- takes the first value present, so a row that carries more than one shape\n-- counts once.\n-- This panel groups the raw table, so it cannot use the typed\n-- ${view_prefix}llm_responses view; the LLM & FinOps panels apply the same\n-- fallback to that view's usage_prompt_tokens / usage_completion_tokens.\n-- They are named input/output to match the price_per_1m_input_tokens /\n-- price_per_1m_output_tokens variables that price them. Only LLM_RESPONSE\n-- carries a usage block, and the IF() says so explicitly rather than leaning on\n-- the path being absent from every other event type's content — the view these\n-- numbers mirror is scoped to LLM_RESPONSE, and this sum has to scope itself.\n-- Like the counts, they cover the whole session in the window and so will not\n-- tie out against Token usage over time whenever a filter is active.\nSELECT\n  session_id,\n  STRING_AGG(DISTINCT user_id, ', ' ORDER BY user_id) AS session_users_in_window,\n  MIN(timestamp) AS started_in_window_at,\n  MAX(timestamp) AS last_event_in_window_at,\n  TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,\n  COUNT(DISTINCT agent) AS session_agents_in_window,\n  COUNT(*) AS session_events_in_window,\n  COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_input_tokens_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_output_tokens_in_window\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND session_id IS NOT NULL\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nGROUP BY session_id\nHAVING LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))\nORDER BY last_event_in_window_at DESC\nLIMIT 250\n",
           "format": 1,
           "location": ""
         }
@@ -1506,7 +1606,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
@@ -1529,11 +1630,23 @@
                 "id": "links",
                 "value": [
                   {
-                    "title": "Pin this session",
-                    "url": "${__url.path}?${__url_time_range}&${datasource:queryparam}&${agent:queryparam}&${user_id:queryparam}&${event_type:queryparam}&var-session_id=${__data.fields.session_id:percentencode}",
-                    "targetBlank": false
+                    "title": "Open session trace (all agents and event types)",
+                    "url": "${__url.path}?orgId=${__org.id}&from=${__from}&to=${__to}&timezone=${__timezone:percentencode}&${datasource:queryparam}&var-agent=%24__all&var-user_id=%24__all&var-event_type=%24__all&var-session_id=${__data.fields.session_id:percentencode}&viewPanel=19",
+                    "targetBlank": true
                   }
                 ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "duration_in_window_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
               }
             ]
           }
@@ -1559,7 +1672,7 @@
     },
     {
       "type": "table",
-      "title": "Trace detail \u2014 ${session_id:text}",
+      "title": "Trace detail — ${session_id:text}",
       "id": 19,
       "gridPos": {
         "h": 10,
@@ -1567,7 +1680,7 @@
         "x": 0,
         "y": 60
       },
-      "description": "Event timeline within the active time window for the selected session. Capped at the 500 most recent events, so with Session on All you see the newest activity rather than the oldest; click the timestamp header to re-sort a pinned session into chronological order. model is COALESCE($.model, $.model_version) since requests and responses store it under different attribute keys.",
+      "description": "Event timeline within the active time window for the selected session. Capped at the 500 most recent events, so with Session on All you see the newest activity rather than the oldest; click the timestamp header to re-sort a pinned session into chronological order. trace_id, and otel_trace_id when the producer writes attributes.otel, identify each event's trace. model is COALESCE($.model, $.model_version) since requests and responses store it under different attribute keys.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${datasource}"
@@ -1581,7 +1694,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Trace detail for the selected session (Sessions & Traces row).\n-- Queries the raw table so every event type appears in one timeline.\n-- - The session_id variable is interpolated with the sqlstring formatter below,\n--   so Grafana SQL-escapes the value (injection-safe).\n-- - session_id is selected explicitly: when the session filter is left on All,\n--   or several sessions are picked, the timeline interleaves events from\n--   different sessions and the column is the only way to tell them apart.\n-- - COALESCE(model, model_version): `model` exists on LLM_REQUEST attributes,\n--   `model_version` on LLM_RESPONSE attributes \u2014 one column covers both.\n-- - ORDER BY ... DESC decides *which* 500 rows survive the LIMIT, and that is\n--   the part a user cannot recover from. With the session filter on All the\n--   ascending order returned the oldest 500 events in the range, so a busy\n--   window showed the first few minutes and nothing since. Reading one pinned\n--   session as a chronological timeline is still available: the panel is a\n--   Grafana table, so clicking the `timestamp` header re-sorts the returned\n--   rows client-side.\nSELECT\n  timestamp,\n  session_id,\n  event_type,\n  agent,\n  invocation_id,\n  span_id,\n  parent_span_id,\n  status,\n  COALESCE(\n    JSON_VALUE(attributes, '$.model'),\n    JSON_VALUE(attributes, '$.model_version')\n  ) AS model,\n  JSON_VALUE(content, '$.tool') AS tool_name,\n  SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,\n  error_message\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]) OR event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))\nORDER BY timestamp DESC\nLIMIT 500\n",
+          "rawSql": "-- Panel: Trace detail for the selected session (Sessions & Traces row).\n-- Queries the raw table so every event type appears in one timeline.\n-- - Filter variables are interpolated with the json formatter below: each value\n--   becomes a double-quoted JSON string, which is also a valid BigQuery string\n--   literal, so quotes and backslashes in a value stay data.\n-- - session_id is selected explicitly: when the session filter is left on All,\n--   or several sessions are picked, the timeline interleaves events from\n--   different sessions and the column is the only way to tell them apart.\n-- - trace_id, and otel_trace_id when the producer writes attributes.otel,\n--   lead from a session to a specific trace.\n-- - Columns run from what a reader scans first (event, agent, status, model,\n--   tool, latency, error) to the identifiers, which are long and often empty\n--   (otel_trace_id), so the readable ones stay in view when the table is\n--   wider than the panel.\n-- - COALESCE(model, model_version): `model` exists on LLM_REQUEST attributes,\n--   `model_version` on LLM_RESPONSE attributes — one column covers both.\n-- - ORDER BY ... DESC decides *which* 500 rows survive the LIMIT, and that is\n--   the part a user cannot recover from. With the session filter on All the\n--   ascending order returned the oldest 500 events in the range, so a busy\n--   window showed the first few minutes and nothing since. Reading one pinned\n--   session as a chronological timeline is still available: the panel is a\n--   Grafana table, so clicking the `timestamp` header re-sorts the returned\n--   rows client-side.\nSELECT\n  timestamp,\n  session_id,\n  event_type,\n  agent,\n  status,\n  COALESCE(\n    JSON_VALUE(attributes, '$.model'),\n    JSON_VALUE(attributes, '$.model_version')\n  ) AS model,\n  JSON_VALUE(content, '$.tool') AS tool_name,\n  SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,\n  error_message,\n  trace_id,\n  span_id,\n  parent_span_id,\n  invocation_id,\n  JSON_VALUE(attributes, '$.otel.trace_id') AS otel_trace_id\nFROM `${project}.${dataset}.${table}`\nWHERE $__timeFilter(timestamp)\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))\n  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))\nORDER BY timestamp DESC\nLIMIT 500\n",
           "format": 1,
           "location": ""
         }
@@ -1596,7 +1709,8 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true
+            "filterable": true,
+            "minWidth": 80
           },
           "thresholds": {
             "mode": "absolute",
