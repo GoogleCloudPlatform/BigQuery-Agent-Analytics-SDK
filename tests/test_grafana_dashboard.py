@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for the Grafana efficiency-trial dashboard.
+"""Regression tests for the main Grafana dashboard, bqaa-dashboard.json.
 
-scripts/check_grafana_queries_sync.py checks only bqaa-dashboard.json and the
-public demo, so these tests pin the trial's own contract:
+scripts/check_grafana_queries_sync.py keeps its SQL in step with
+queries/*.sql; these tests pin what that SQL and the panel wiring do:
 
 1. Filter values are interpolated as JSON arrays (``ARRAY<STRING>${var:json}``)
    that BigQuery reads as data, including apostrophes, quotes, backslashes and
@@ -30,7 +30,7 @@ public demo, so these tests pin the trial's own contract:
    against the SDK's own view definitions, and the LLM calls query returns the
    expected call count, estimated cost and total tokens for fixture rows.
 5. Opened with no saved filter selection, as an import of the gallery export
-   is, the trial and the gallery file both start on All even when the data
+   is, the dashboard and the gallery file both start on All even when the data
    holds blank agent, user, event type or session values, and still count
    those events.
 """
@@ -50,14 +50,8 @@ from bigquery_agent_analytics.seed_events import _EVENT_SCHEMA_FIELDS
 from bigquery_agent_analytics.views import ViewManager
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TRIAL_PATH = (
-    ROOT / "dashboards" / "grafana" / "bqaa-dashboard-efficiency-trial.json"
-)
-GALLERY_PATH = (
-    TRIAL_PATH.parent
-    / "gallery"
-    / "bqaa-dashboard-efficiency-trial.gallery.json"
-)
+DASHBOARD_PATH = ROOT / "dashboards" / "grafana" / "bqaa-dashboard.json"
+GALLERY_PATH = DASHBOARD_PATH.parent / "gallery" / "bqaa-dashboard.gallery.json"
 FILTER_VARIABLES = ("agent", "user_id", "event_type", "session_id")
 ALL_VALUE = '["___ALL___"]'
 DASHBOARD_DATASOURCE_UID = "-- Dashboard --"
@@ -88,7 +82,7 @@ def _walk(panels):
     yield from _walk(panel.get("panels", []))
 
 
-DASHBOARD = json.loads(TRIAL_PATH.read_text(encoding="utf-8"))
+DASHBOARD = json.loads(DASHBOARD_PATH.read_text(encoding="utf-8"))
 PANELS = {panel["id"]: panel for panel in _walk(DASHBOARD["panels"])}
 VARIABLES = {v["name"]: v for v in DASHBOARD["templating"]["list"]}
 PANEL_SQL = [
@@ -233,7 +227,7 @@ def _interpolate(sql, rendered):
 
 
 def test_no_sqlstring_interpolation_remains():
-  assert ":sqlstring" not in TRIAL_PATH.read_text(encoding="utf-8")
+  assert ":sqlstring" not in DASHBOARD_PATH.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("name", FILTER_VARIABLES)
@@ -613,7 +607,7 @@ _EVENT_TYPE_BY_VIEW = {
     _VIEW_MANAGER.get_view_name(event_type): event_type
     for event_type in _VIEW_MANAGER.available_event_types
 }
-_TRIAL_VIEWS = sorted(
+_SDK_VIEWS = sorted(
     {
         _CONSTANTS["view_prefix"] + suffix
         for sql in ALL_QUERIES.values()
@@ -625,7 +619,7 @@ _TRIAL_VIEWS = sorted(
 
 
 def _connect():
-  """Opens an in-memory agent_events table with the trial's views over it."""
+  """Opens an in-memory agent_events table with the SDK's views over it."""
   connection = sqlite3.connect(":memory:")
   # Lets the views call the stand-ins even where SQLite was built with
   # SQLITE_TRUSTED_SCHEMA=0.
@@ -637,7 +631,7 @@ def _connect():
   connection.execute(
       f"CREATE TABLE {_CONSTANTS['table']} ({', '.join(_EVENT_COLUMNS)})"
   )
-  for view in _TRIAL_VIEWS:
+  for view in _SDK_VIEWS:
     ddl = _VIEW_MANAGER.get_view_sql(_EVENT_TYPE_BY_VIEW[view])
     ddl = re.sub(_TABLE_REFERENCE, r"\1", ddl)
     connection.execute(ddl.replace("CREATE OR REPLACE VIEW", "CREATE VIEW"))
@@ -904,7 +898,7 @@ def _first_load_selection(variable, options):
 
 
 @pytest.mark.parametrize(
-    "path", [TRIAL_PATH, GALLERY_PATH], ids=["trial", "gallery"]
+    "path", [DASHBOARD_PATH, GALLERY_PATH], ids=["dashboard", "gallery"]
 )
 def test_first_load_opens_on_all_despite_blank_values(path):
   dashboard = json.loads(path.read_text(encoding="utf-8"))
@@ -1009,7 +1003,7 @@ def _render_session_link(session_id, timezone="utc"):
   """Interpolates the link like Grafana, ``percentencode`` included."""
   url = _session_link()["url"]
   replacements = {
-      "${__url.path}": "/d/bqaa-dashboard-efficiency-trial/trial",
+      "${__url.path}": "/d/bqaa-dashboard/bigquery-agent-analytics",
       "${__org.id}": "3",
       "${__from}": "1762992000000",
       "${__to}": "1763078400000",
@@ -1057,7 +1051,7 @@ def test_session_link_keeps_the_org_and_the_window_on_screen():
 def test_session_link_round_trips_the_session_id(session_id):
   url = parse.urlsplit(_render_session_link(session_id))
   query = parse.parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
-  assert url.path == "/d/bqaa-dashboard-efficiency-trial/trial"
+  assert url.path == "/d/bqaa-dashboard/bigquery-agent-analytics"
   assert query == {
       "orgId": ["3"],
       "from": ["1762992000000"],
@@ -1147,3 +1141,10 @@ def test_wide_tables_let_columns_shrink(panel_id):
 )
 def test_tables_list_readable_columns_before_identifiers(panel_id, columns):
   assert _run(_sql(panel_id), _SAMPLE_EVENTS)[0] == columns
+
+
+def test_dashboard_is_the_main_build():
+  # run_local.py provisions this uid, and a new grafana.com listing takes its
+  # name, and the slug in its URL, from this title.
+  assert DASHBOARD["uid"] == "bqaa-dashboard"
+  assert DASHBOARD["title"] == "BigQuery Agent Analytics"

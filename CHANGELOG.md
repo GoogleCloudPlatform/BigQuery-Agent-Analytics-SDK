@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Grafana efficiency trial is now the main dashboard (#661)** —
+  `dashboards/grafana/bqaa-dashboard.json` takes the trial's panels and
+  queries and keeps its `bqaa-dashboard` uid and *BigQuery Agent Analytics*
+  title; `bqaa-dashboard-efficiency-trial.json` is removed. Filters are
+  interpolated as JSON arrays and the dropdowns leave out blank values;
+  token sums fall back to `attributes.usage_metadata`, under the direct
+  logger's and the Gemini API's key names; the LLM calls query also returns
+  the estimated cost and total tokens, so `queries/estimated_cost.sql` is
+  gone; and **Trace detail** adds `trace_id` and `otel_trace_id`. The trial's
+  panel changes come along: a session link opens **Trace detail** in a new
+  tab, **Errors over time** draws bars, and table columns can shrink to
+  80 px. The Streamlit dashboard's token sums and **Tool errors** / **Trace
+  detail** columns follow the same queries. The gallery export is now
+  `gallery/bqaa-dashboard.gallery.json`, and
+  `tests/test_grafana_efficiency_trial.py` is now
+  `tests/test_grafana_dashboard.py`.
+
 ### Fixed
 
 - `PerformanceEvaluator` now defaults its LLM judge to `gemini-3.8-flash`
