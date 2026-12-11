@@ -126,16 +126,20 @@ def build_streaming_observability_evaluator() -> SystemEvaluator:
 
 
 def classify_trigger_kind(
-    event_type: str | None,
-    status: str | None = None,
-    error_message: str | None = None,
+    event_type: Any,
+    status: Any = None,
+    error_message: Any = None,
 ) -> str | None:
   """Classify an event row into a launch trigger kind."""
-  if event_type == "AGENT_COMPLETED":
+  if isinstance(event_type, str) and event_type == "AGENT_COMPLETED":
     return TRIGGER_KIND_SESSION_TERMINAL
-  if event_type == "TOOL_ERROR":
+  if isinstance(event_type, str) and event_type == "TOOL_ERROR":
     return TRIGGER_KIND_ERROR_EVENT
-  if status == "ERROR" and error_message is not None:
+  if (
+      isinstance(status, str)
+      and status == "ERROR"
+      and isinstance(error_message, str)
+  ):
     return TRIGGER_KIND_ERROR_EVENT
   return None
 
