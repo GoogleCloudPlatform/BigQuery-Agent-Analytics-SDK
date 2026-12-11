@@ -25,13 +25,13 @@ SELECT
     SELECT AVG(r.total_ms)
     FROM `${project}.${dataset}.${view_prefix}llm_responses` AS r
     WHERE $__timeFilter(r.timestamp)
-      AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR r.agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))
-      AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR r.user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))
-      AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR r.session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))
+      AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR r.agent IN UNNEST(ARRAY<STRING>${agent:json}))
+      AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR r.user_id IN UNNEST(ARRAY<STRING>${user_id:json}))
+      AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR r.session_id IN UNNEST(ARRAY<STRING>${session_id:json}))
   ) AS avg_llm_latency_ms
 FROM `${project}.${dataset}.${table}` AS e
 WHERE $__timeFilter(e.timestamp)
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR e.agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR e.user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR e.session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR e.agent IN UNNEST(ARRAY<STRING>${agent:json}))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR e.user_id IN UNNEST(ARRAY<STRING>${user_id:json}))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR e.session_id IN UNNEST(ARRAY<STRING>${session_id:json}))
 HAVING COUNT(*) > 0

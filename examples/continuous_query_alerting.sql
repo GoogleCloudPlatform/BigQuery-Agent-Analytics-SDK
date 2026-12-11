@@ -47,7 +47,7 @@
 EXPORT DATA
 OPTIONS (
   format = 'CLOUD_PUBSUB',
-  uri = 'projects/PROJECT/topics/agent-errors'
+  uri = 'https://pubsub.googleapis.com/projects/PROJECT/topics/agent-errors'
 )
 AS
 SELECT

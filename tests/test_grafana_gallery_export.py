@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keeps the Grafana gallery export in step with the efficiency trial.
+"""Keeps the Grafana gallery export in step with the main dashboard.
 
-dashboards/grafana/gallery/bqaa-dashboard-efficiency-trial.gallery.json is the
-trial dashboard as Grafana's "Export for sharing externally" writes it, for the
+dashboards/grafana/gallery/bqaa-dashboard.gallery.json is
+bqaa-dashboard.json as Grafana's "Export for sharing externally" writes it, for the
 grafana.com listing. Nothing regenerates it, so these tests diff the two files
 and fail on any difference that the export does not explain:
 
@@ -30,7 +30,7 @@ and fail on any difference that the export does not explain:
 2. Export-only rules: no top-level id; __requires lists only Grafana 12.3.4 or
    later and the BigQuery plugin version that run_local.py pins; __inputs is
    exactly the DS_BIGQUERY input, labelled "BigQuery", and the six VAR_*
-   inputs with the trial's labels and the placeholder defaults; the data
+   inputs with the dashboard's labels and the placeholder defaults; the data
    source binds only through the datasource variable, so every BigQuery
    reference keeps ${datasource}.
 3. Sanitization: no saved variable state beyond those references, and no URLs,
@@ -46,11 +46,9 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GRAFANA = ROOT / "dashboards" / "grafana"
-TRIAL_PATH = GRAFANA / "bqaa-dashboard-efficiency-trial.json"
-GALLERY_PATH = (
-    GRAFANA / "gallery" / "bqaa-dashboard-efficiency-trial.gallery.json"
-)
-TRIAL = json.loads(TRIAL_PATH.read_text(encoding="utf-8"))
+DASHBOARD_PATH = GRAFANA / "bqaa-dashboard.json"
+GALLERY_PATH = GRAFANA / "gallery" / "bqaa-dashboard.gallery.json"
+DASHBOARD = json.loads(DASHBOARD_PATH.read_text(encoding="utf-8"))
 GALLERY_TEXT = GALLERY_PATH.read_text(encoding="utf-8")
 GALLERY = json.loads(GALLERY_TEXT)
 BIGQUERY_PLUGIN = "grafana-bigquery-datasource"
@@ -123,7 +121,7 @@ FILLED_DEFAULTS = {
 # Grafana 12.3 replaces a table's options.footer with
 # fieldConfig.defaults.custom.footer when it migrates the panel, and it
 # migrates only the panels on screen during the export (panel 22 in a 1600x900
-# window). A hidden footer migrates to no reducers: the trial's "sum" is
+# window). A hidden footer migrates to no reducers: the dashboard's "sum" is
 # dropped, not moved, which changes nothing on screen because the footer was
 # never shown. This exact pair is the only footer change allowed.
 HIDDEN_FOOTER = {"countRows": False, "reducer": ["sum"], "show": False}
@@ -147,35 +145,37 @@ GRAFANA_VERSION = next(
 )
 
 
-def _diff(trial, gallery, path=()):
-  """Yields (kind, path, trial value, gallery value) for every difference.
+def _diff(source, gallery, path=()):
+  """Yields (kind, path, source value, gallery value) for every difference.
 
   Lists must match in length and order. Leaves must match in JSON type as well
   as value: in Python True == 1, so a boolean could stand in for a number.
   """
-  if isinstance(trial, dict) and isinstance(gallery, dict):
-    for key in sorted(set(trial) | set(gallery)):
+  if isinstance(source, dict) and isinstance(gallery, dict):
+    for key in sorted(set(source) | set(gallery)):
       sub = path + (key,)
-      if key not in trial:
+      if key not in source:
         yield "added", sub, None, gallery[key]
       elif key not in gallery:
-        yield "removed", sub, trial[key], None
+        yield "removed", sub, source[key], None
       else:
-        yield from _diff(trial[key], gallery[key], sub)
+        yield from _diff(source[key], gallery[key], sub)
   elif (
-      isinstance(trial, list)
+      isinstance(source, list)
       and isinstance(gallery, list)
-      and len(trial) == len(gallery)
+      and len(source) == len(gallery)
   ):
-    for index, (old, new) in enumerate(zip(trial, gallery)):
+    for index, (old, new) in enumerate(zip(source, gallery)):
       yield from _diff(old, new, path + (index,))
-  elif trial != gallery or isinstance(trial, bool) != isinstance(gallery, bool):
-    yield "changed", path, trial, gallery
+  elif source != gallery or isinstance(source, bool) != isinstance(
+      gallery, bool
+  ):
+    yield "changed", path, source, gallery
 
 
-def _same(trial, gallery):
+def _same(source, gallery):
   """True when the two values are equal, JSON types included."""
-  return next(_diff(trial, gallery), None) is None
+  return next(_diff(source, gallery), None) is None
 
 
 def _get(node, path):
@@ -249,21 +249,21 @@ def _datasource_refs(node):
       yield from _datasource_refs(value)
 
 
-def _footer_migrated(trial, gallery):
+def _footer_migrated(source, gallery):
   """True when a table's hidden footer became the migrated one, and only that."""
   return (
-      trial["type"] == "table"
-      and _same(_get(trial, ("options", "footer")), HIDDEN_FOOTER)
+      source["type"] == "table"
+      and _same(_get(source, ("options", "footer")), HIDDEN_FOOTER)
       and _get(gallery, ("options", "footer")) is None
       and _same(_get(gallery, _CUSTOM + ("footer",)), MIGRATED_FOOTER)
   )
 
 
-def _panel_change_allowed(trial, gallery, kind, path, old, new):
+def _panel_change_allowed(source, gallery, kind, path, old, new):
   """True for the rewrites Grafana's export and schema migration make."""
   if kind == "added":
     if path == _CUSTOM + ("footer",):
-      return _footer_migrated(trial, gallery)
+      return _footer_migrated(source, gallery)
     if path in FILLED_DEFAULTS:
       return _same(new, FILLED_DEFAULTS[path])
     if path == ("pluginVersion",):
@@ -273,7 +273,7 @@ def _panel_change_allowed(trial, gallery, kind, path, old, new):
         ("fieldConfig", "defaults", "min"),
         ("fieldConfig", "defaults", "max"),
     ):
-      unit = _get(trial, _DEFAULTS + ("unit",))
+      unit = _get(source, _DEFAULTS + ("unit",))
       return unit == "percentunit" and _same(new, 0 if path[-1] == "min" else 1)
     return False
   # The base threshold step (-Infinity, saved as null) is written as 0 or
@@ -282,7 +282,7 @@ def _panel_change_allowed(trial, gallery, kind, path, old, new):
     return old is None and (kind == "removed" or _same(new, 0))
   # A hidden table footer gives way to the migrated one (see HIDDEN_FOOTER).
   if path == ("options", "footer"):
-    return kind == "removed" and _footer_migrated(trial, gallery)
+    return kind == "removed" and _footer_migrated(source, gallery)
   # Series hidden from the viz are hidden from the tooltip too.
   if (
       kind == "changed"
@@ -291,7 +291,7 @@ def _panel_change_allowed(trial, gallery, kind, path, old, new):
       and path[3] == "properties"
       and path[5:] == ("value", "tooltip")
   ):
-    prop = trial["fieldConfig"]["overrides"][path[2]]["properties"][path[4]]
+    prop = source["fieldConfig"]["overrides"][path[2]]["properties"][path[4]]
     return (
         prop["id"] == "custom.hideFrom"
         and prop["value"].get("viz") is True
@@ -326,60 +326,60 @@ def _variable_change_allowed(variable, kind, path, old, new):
   return False
 
 
-TRIAL_PANELS = _panels(TRIAL)
+DASHBOARD_PANELS = _panels(DASHBOARD)
 GALLERY_PANELS = _panels(GALLERY)
-TRIAL_VARIABLES = _variables(TRIAL)
+DASHBOARD_VARIABLES = _variables(DASHBOARD)
 GALLERY_VARIABLES = _variables(GALLERY)
 QUERY_VARIABLES = [
     n for n, v in GALLERY_VARIABLES.items() if v["type"] == "query"
 ]
 
 
-def test_gallery_has_the_trial_panels_in_order():
+def test_gallery_has_the_dashboard_panels_in_order():
   # Ids in order with their parents. A duplicate panel, or Trace detail moved
   # into a row or under another panel (where viewPanel=19 would not find it),
   # changes this list even where flattening the panels would hide it.
-  assert _layout(GALLERY) == _layout(TRIAL)
-  ids = [panel_id for panel_id, _, _ in _layout(TRIAL)]
+  assert _layout(GALLERY) == _layout(DASHBOARD)
+  ids = [panel_id for panel_id, _, _ in _layout(DASHBOARD)]
   assert len(ids) == len(set(ids))
 
 
-@pytest.mark.parametrize("panel_id", list(TRIAL_PANELS))
-def test_gallery_panel_matches_the_trial(panel_id):
-  trial, gallery = TRIAL_PANELS[panel_id], GALLERY_PANELS[panel_id]
+@pytest.mark.parametrize("panel_id", list(DASHBOARD_PANELS))
+def test_gallery_panel_matches_the_dashboard(panel_id):
+  source, gallery = DASHBOARD_PANELS[panel_id], GALLERY_PANELS[panel_id]
   unexplained = [
       (kind, path, old, new)
-      for kind, path, old, new in _diff(trial, gallery)
-      if not _panel_change_allowed(trial, gallery, kind, path, old, new)
+      for kind, path, old, new in _diff(source, gallery)
+      if not _panel_change_allowed(source, gallery, kind, path, old, new)
   ]
   assert unexplained == []
 
 
-def test_gallery_has_the_trial_variables_in_order():
+def test_gallery_has_the_dashboard_variables_in_order():
   # Names in order, duplicates included.
-  trial = _names(TRIAL["templating"]["list"])
-  assert _names(GALLERY["templating"]["list"]) == trial
-  assert len(set(trial)) == len(trial)
-  assert set(GALLERY["templating"]) == set(TRIAL["templating"]) == {"list"}
+  source = _names(DASHBOARD["templating"]["list"])
+  assert _names(GALLERY["templating"]["list"]) == source
+  assert len(set(source)) == len(source)
+  assert set(GALLERY["templating"]) == set(DASHBOARD["templating"]) == {"list"}
 
 
-@pytest.mark.parametrize("name", list(TRIAL_VARIABLES))
-def test_gallery_variable_matches_the_trial(name):
-  trial = TRIAL_VARIABLES[name]
+@pytest.mark.parametrize("name", list(DASHBOARD_VARIABLES))
+def test_gallery_variable_matches_the_dashboard(name):
+  source = DASHBOARD_VARIABLES[name]
   unexplained = [
       (kind, path, old, new)
-      for kind, path, old, new in _diff(trial, GALLERY_VARIABLES[name])
-      if not _variable_change_allowed(trial, kind, path, old, new)
+      for kind, path, old, new in _diff(source, GALLERY_VARIABLES[name])
+      if not _variable_change_allowed(source, kind, path, old, new)
   ]
   assert unexplained == []
 
 
-def test_gallery_dashboard_settings_match_the_trial():
+def test_gallery_dashboard_settings_match_the_dashboard():
   skip = {"panels", "templating", "__inputs", "__requires"}
-  trial = {k: v for k, v in TRIAL.items() if k not in skip}
+  source = {k: v for k, v in DASHBOARD.items() if k not in skip}
   gallery = {k: v for k, v in GALLERY.items() if k not in skip}
   unexplained = []
-  for kind, path, old, new in _diff(trial, gallery):
+  for kind, path, old, new in _diff(source, gallery):
     key = path[0]
     if len(path) == 1 and kind == "removed" and key in DASHBOARD_DEFAULTS:
       if _same(old, DASHBOARD_DEFAULTS[key]):
@@ -418,7 +418,7 @@ def test_gallery_inputs_are_the_datasource_and_the_six_constants():
       {
           "name": f"VAR_{name.upper()}",
           "type": "constant",
-          "label": TRIAL_VARIABLES[name]["label"],
+          "label": DASHBOARD_VARIABLES[name]["label"],
           "value": value,
           "description": "",
       }
@@ -444,8 +444,8 @@ def test_gallery_constants_are_placeholder_variables():
     ]
     assert _same(variable["hide"], 2)
     assert variable["skipUrlSync"] is True
-    # The trial holds the same placeholder, so no real value is exported.
-    assert TRIAL_VARIABLES[name]["query"] == value
+    # The dashboard holds the same placeholder, so no real value is exported.
+    assert DASHBOARD_VARIABLES[name]["query"] == value
 
 
 def test_gallery_datasource_input_binds_only_through_the_variable():
@@ -471,7 +471,7 @@ def test_gallery_query_variable_holds_no_saved_state(name):
 
 def test_gallery_keeps_every_runtime_datasource_reference():
   gallery = collections.Counter(_datasource_refs(GALLERY))
-  assert gallery == collections.Counter(_datasource_refs(TRIAL))
+  assert gallery == collections.Counter(_datasource_refs(DASHBOARD))
   # Every reference is an object with one of these uids: no string form, no
   # reference without a uid.
   assert set(gallery) <= {"${datasource}"} | BUILT_IN_UIDS

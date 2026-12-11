@@ -26,7 +26,8 @@
 -- Placeholders:
 --   PROJECT — GCP project ID
 --   DATASET — BigQuery dataset
---   TOPIC   — Pub/Sub topic path (e.g. projects/PROJECT/topics/agent-alerts)
+--   TOPIC   — full Pub/Sub topic URI, e.g.
+-- https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts
 --
 -- Start the continuous query:
 --   bq query --use_legacy_sql=false --continuous=true \
