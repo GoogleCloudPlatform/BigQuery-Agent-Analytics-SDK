@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Streaming-evaluation trigger classification now handles nullable event,
+  status, and error-message values without changing which strings launch an
+  evaluation. (#623)
 - The Streamlit dashboard setup lineage check now treats a backspace outside
   quoted tokens as GoogleSQL whitespace, so braced `GRAPH` subqueries using it
   are reported as unverified. (#797)
