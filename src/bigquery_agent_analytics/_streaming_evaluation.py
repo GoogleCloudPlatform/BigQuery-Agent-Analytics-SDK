@@ -28,7 +28,6 @@ from typing import Any
 from bigquery_agent_analytics import EvaluationReport
 from bigquery_agent_analytics import serialize
 from bigquery_agent_analytics import SystemEvaluator
-from bigquery_agent_analytics.udf_kernels import has_error_signal
 
 STREAMING_EVALUATOR_PROFILE = "streaming_observability_v1"
 STREAMING_PROCESSOR_NAME = STREAMING_EVALUATOR_PROFILE
@@ -139,7 +138,7 @@ def classify_trigger_kind(
   if (
       isinstance(status, str)
       and status == "ERROR"
-      and has_error_signal(None, error_message)
+      and isinstance(error_message, str)
   ):
     return TRIGGER_KIND_ERROR_EVENT
   return None

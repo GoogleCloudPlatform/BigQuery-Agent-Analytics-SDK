@@ -22,13 +22,13 @@ from datetime import timezone
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from unittest.mock import MagicMock
 
 import pytest
 
-from bigquery_agent_analytics import udf_kernels
 from bigquery_agent_analytics._deploy_runtime import resolve_client_options
 from bigquery_agent_analytics._streaming_evaluation import build_streaming_observability_evaluator
 from bigquery_agent_analytics._streaming_evaluation import build_trigger_dedupe_key
@@ -63,6 +63,21 @@ def _normalize_sql(sql_text: str) -> str:
       if line.strip() and not line.strip().startswith("--")
   ]
   return " ".join(lines).rstrip(";")
+
+
+def _extract_trigger_where_clause(sql_text: str) -> str:
+  normalized = _normalize_sql(sql_text)
+  assert normalized.count(" WHERE ") == 1
+  _, where_marker, after_where = normalized.partition(" WHERE ")
+  where_clause, order_marker, _ = after_where.partition(" ORDER BY ")
+  assert where_marker, "Could not find the trigger query WHERE clause"
+  assert order_marker, "Could not find the trigger query ORDER BY clause"
+  return (
+      where_clause.replace("@scan_start", "0")
+      .replace("@scan_end", "2")
+      .replace("SCAN_START", "0")
+      .replace("SCAN_END", "2")
+  )
 
 
 def _report() -> EvaluationReport:
@@ -265,14 +280,22 @@ class TestHelpers:
           "",
           "   ",
           "\t\n",
-          None,
           "<NA>",
           "NaT",
           "None",
           "null",
       ],
   )
-  def test_classify_trigger_kind_requires_present_error_message(
+  def test_classify_trigger_kind_accepts_every_string_error_message(
+      self, error_message
+  ):
+    assert (
+        classify_trigger_kind("AGENT_STEP", "ERROR", error_message)
+        == "error_event"
+    )
+
+  @pytest.mark.parametrize("error_message", [None, 0, False])
+  def test_classify_trigger_kind_requires_string_error_message(
       self, error_message
   ):
     assert classify_trigger_kind("AGENT_STEP", "ERROR", error_message) is None
@@ -280,7 +303,8 @@ class TestHelpers:
   def test_classify_trigger_kind_ignores_pandas_message(self):
     pd = pytest.importorskip("pandas")
 
-    assert classify_trigger_kind("AGENT_STEP", "ERROR", pd.NA) is None
+    for error_message in (pd.NA, pd.NaT):
+      assert classify_trigger_kind("AGENT_STEP", "ERROR", error_message) is None
 
   def test_classify_trigger_kind_ignores_numpy_message(self):
     np = pytest.importorskip("numpy")
@@ -848,29 +872,56 @@ class TestWorker:
 
 class TestDeployAssets:
 
-  def test_trigger_queries_contain_exact_launch_filters(
+  def test_trigger_query_where_clauses_match_trigger_classifier(
       self,
       streaming_worker,
   ):
     file_sql = (
         _ROOT / "deploy/streaming_evaluation/trigger_query.sql"
     ).read_text()
-    missing_text = ", ".join(
-        f"'{value}'" for value in sorted(udf_kernels._MISSING_ERROR_TEXT)
+    rows = (
+        (1, "ERROR", "", "AGENT_STEP"),
+        (2, "ERROR", "boom", "AGENT_STEP"),
+        (3, "ERROR", None, "AGENT_STEP"),
+        (4, "OK", "boom", "AGENT_STEP"),
+        (5, None, "boom", "AGENT_STEP"),
+        (6, "ERROR", "   ", "AGENT_STEP"),
+        (7, "ERROR", "null", None),
+        (8, None, None, "TOOL_ERROR"),
+        (9, None, None, "AGENT_COMPLETED"),
     )
-    message_clause = " ".join(
-        f"""COALESCE(LOWER(TRIM(error_message)) NOT IN
-        ({missing_text}), FALSE)""".split()
-    )
+    expected = {
+        row_id
+        for row_id, status, error_message, event_type in rows
+        if classify_trigger_kind(event_type, status, error_message) is not None
+    }
+    assert expected == {1, 2, 6, 7, 8, 9}
 
     for sql in (file_sql, streaming_worker._TRIGGER_SCAN_QUERY):
-      normalized_sql = " ".join(sql.split())
-      assert "event_type = 'AGENT_COMPLETED'" in sql
-      assert "event_type = 'TOOL_ERROR'" in sql
-      assert "status = 'ERROR'" in sql
-      assert message_clause in normalized_sql
-      assert "error_message IS NOT NULL" not in sql
-      assert "OR status = 'ERROR'" not in sql
+      connection = sqlite3.connect(":memory:")
+      connection.execute(
+          """CREATE TABLE trigger_rows (
+            row_id INTEGER PRIMARY KEY,
+            status TEXT,
+            error_message TEXT,
+            event_type TEXT,
+            timestamp INTEGER,
+            session_id TEXT
+          )"""
+      )
+      connection.executemany(
+          "INSERT INTO trigger_rows VALUES (?, ?, ?, ?, 1, 'session')",
+          rows,
+      )
+      where_clause = _extract_trigger_where_clause(sql)
+      selected = {
+          row[0]
+          for row in connection.execute(
+              f"SELECT row_id FROM trigger_rows WHERE {where_clause}"
+          )
+      }
+
+      assert selected == expected
 
   def test_trigger_query_matches_worker_scan_query(self, streaming_worker):
     sql = (_ROOT / "deploy/streaming_evaluation/trigger_query.sql").read_text()

@@ -28,8 +28,7 @@ WHERE timestamp >= SCAN_START
     OR event_type = 'TOOL_ERROR'
     OR (
       status = 'ERROR'
-      AND COALESCE(LOWER(TRIM(error_message)) NOT IN
-                   ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+      AND error_message IS NOT NULL
     )
   )
 ORDER BY trigger_timestamp ASC;
