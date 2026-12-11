@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared fail-closed BigQuery demo table ownership guard and labeler."""
+"""Shared fail-closed BigQuery table ownership and Unicode category guards."""
 
 from __future__ import annotations
 
@@ -44,6 +44,44 @@ ALLOWED_TABLE_ID_CATEGORIES: frozenset[str] = frozenset(
         "Zs",
     }
 )
+FALLBACK_FAIL_CLOSED_CATEGORIES: frozenset[str] = frozenset(
+    {"Cc", "Cf", "Cn", "Co", "Cs", "Zs"}
+)
+_FALLBACK_SAFE_SUPPLEMENTARY_CATEGORY_PREFIXES: tuple[str, ...] = (
+    "L",
+    "N",
+    "P",
+    "S",
+)
+
+
+def is_safe_fallback_supplementary_codepoint(codepoint: int) -> bool:
+  """Returns True if a supplementary code point has an L/N/P/S category."""
+  return (
+      isinstance(codepoint, int)
+      and not isinstance(codepoint, bool)
+      and 0x10000 <= codepoint <= 0x10FFFF
+      and unicodedata.category(chr(codepoint)).startswith(
+          _FALLBACK_SAFE_SUPPLEMENTARY_CATEGORY_PREFIXES
+      )
+  )
+
+
+def has_disallowed_fallback_non_ascii_char(text: str) -> bool:
+  """Returns True if ``text`` has a non-ASCII char that must fail closed.
+
+  Ordinary combining marks and Unicode line/paragraph separators (Zl/Zp) stay
+  allowed; Cc/Cf/Cn/Co/Cs/Zs characters and supplementary variation selectors
+  (U+E0100..U+E01EF) fail closed.
+  """
+  if text.isascii():
+    return False
+  return any(
+      unicodedata.category(ch) in FALLBACK_FAIL_CLOSED_CATEGORIES
+      or 0xE0100 <= ord(ch) <= 0xE01EF
+      for ch in set(text)
+      if ord(ch) >= 0x80
+  )
 
 
 def is_valid_bq_table_id(table_id: Any) -> bool:

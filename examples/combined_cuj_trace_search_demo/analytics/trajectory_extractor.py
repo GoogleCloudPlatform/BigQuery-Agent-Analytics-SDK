@@ -31,6 +31,9 @@ from typing import Any, NamedTuple
 import unicodedata
 import urllib.parse
 
+from analytics.table_guard import has_disallowed_fallback_non_ascii_char
+from analytics.table_guard import is_safe_fallback_supplementary_codepoint
+
 DEFAULT_S3_MAX_CHARS = 4800
 
 _NON_ASCII_UNICODE_HWS: frozenset[str] = frozenset(
@@ -38,6 +41,9 @@ _NON_ASCII_UNICODE_HWS: frozenset[str] = frozenset(
     for cp in range(0x80, 0x10000)
     if unicodedata.category(chr(cp)) == "Zs"
 )
+_NON_ASCII_HWS_TO_SPACE_TABLE: dict[int, str] = {
+    ord(c): " " for c in _NON_ASCII_UNICODE_HWS
+}
 _NON_ASCII_UNICODE_LINE_SEPS: frozenset[str] = frozenset("\u2028\u2029")
 _NON_ASCII_UNICODE_SPACES: frozenset[str] = (
     _NON_ASCII_UNICODE_HWS | _NON_ASCII_UNICODE_LINE_SEPS
@@ -2849,6 +2855,9 @@ _ESCAPED_OR_LITERAL_UNICODE_SPACE_RE = re.compile(
     rf"(?P<esc_ls>{_UNICODE_LINE_SEP_HEX_ALT})))",
     re.IGNORECASE,
 )
+_SINGLE_BS_ESCAPED_HWS_RE = re.compile(
+    rf"\\u(?:{_UNICODE_HWS_HEX_ALT})", re.IGNORECASE
+)
 
 
 def _normalize_pem_header_unicode_spaces(text: str) -> str:
@@ -2859,9 +2868,7 @@ def _normalize_pem_header_unicode_spaces(text: str) -> str:
     return text
 
   def normalize_header(match: re.Match[str]) -> str:
-    header = match.group(0).translate(
-        {ord(char): " " for char in _NON_ASCII_UNICODE_HWS}
-    )
+    header = match.group(0).translate(_NON_ASCII_HWS_TO_SPACE_TABLE)
 
     def normalize_escape(escape: re.Match[str]) -> str:
       escaped = escape.group(0)
@@ -2901,9 +2908,7 @@ def _pem_header_scan_view(text: str) -> str:
         for depth in escape_depths
     ):
       return original
-    header = original.translate(
-        {ord(char): " " for char in _NON_ASCII_UNICODE_HWS}
-    )
+    header = original.translate(_NON_ASCII_HWS_TO_SPACE_TABLE)
     header = _PEM_NESTED_ESCAPED_SCAN_HWS_RE.sub(" ", header)
     header = re.sub(r" +", " ", header)
     if (
@@ -2921,47 +2926,50 @@ def _pem_header_scan_view(text: str) -> str:
   return _PEM_NESTED_HEADER_SCAN_HWS_RE.sub(normalize_header, text)
 
 
-def _replace_unicode_space_match(
-    m: re.Match[str],
-    state: dict[str, bool] | None = None,
-    *,
-    preserve_hws: bool = False,
-) -> str:
-  lbs = m.group("lbs") or ""
-  if m.group("lit_hws") is not None:
-    if len(lbs) % 2 == 1 and state is not None:
-      state["smuggled"] = True
-    return lbs + (m.group("lit_hws") if preserve_hws else " ")
-  if m.group("lit_ls") is not None:
-    if len(lbs) % 2 == 1 and state is not None:
-      state["smuggled"] = True
-    return m.group(0)
-  if m.group("esc_ls") is not None:
-    if len(lbs) % 2 == 0:
-      return m.group(0)
-    return lbs[:-1] + ("\u2028" if m.group("esc_ls") == "2028" else "\u2029")
-  # esc_hws
-  if len(lbs) % 2 == 0:
-    return m.group(0)
-  if preserve_hws:
-    return lbs[:-1] + chr(int(m.group("esc_hws"), 16))
-  return lbs[:-1] + " "
-
-
 def _normalize_single_layer_unicode_spaces_with_meta(
     raw_inner: str, *, preserve_hws: bool = False
 ) -> tuple[str, bool]:
   """Normalizes Zs -> ' ' and odd-bs Zl/Zp -> literal Zl/Zp; returns (text, smuggled)."""
-  if raw_inner.isascii() and "\\u" not in raw_inner and "\\U" not in raw_inner:
-    return raw_inner, False
-  state = {"smuggled": False}
-  out = _ESCAPED_OR_LITERAL_UNICODE_SPACE_RE.sub(
-      lambda m: _replace_unicode_space_match(
-          m, state, preserve_hws=preserve_hws
-      ),
-      raw_inner,
-  )
-  return out, state["smuggled"]
+  if raw_inner.isascii():
+    if "\\u" not in raw_inner and "\\U" not in raw_inner:
+      return raw_inner, False
+    if not preserve_hws and "\\\\" not in raw_inner and "\\U" not in raw_inner:
+      out = (
+          raw_inner.replace("\\u00a0", " ")
+          .replace("\\u2028", "\u2028")
+          .replace("\\u2029", "\u2029")
+      )
+      if "\\u" in out:
+        out = _SINGLE_BS_ESCAPED_HWS_RE.sub(" ", out)
+      return out, False
+  smuggled = False
+
+  def _replace_match(m: re.Match[str]) -> str:
+    nonlocal smuggled
+    lbs, lit_hws, lit_ls, esc_hws, esc_ls = m.groups()
+    n_lbs = len(lbs)
+    if esc_hws is not None:
+      if n_lbs & 1:
+        if preserve_hws:
+          ch = chr(int(esc_hws, 16))
+          return ch if n_lbs == 1 else lbs[:-1] + ch
+        return " " if n_lbs == 1 else lbs[:-1] + " "
+      return m.group(0)
+    if esc_ls is not None:
+      if n_lbs & 1:
+        sep = "\u2028" if esc_ls == "2028" else "\u2029"
+        return sep if n_lbs == 1 else lbs[:-1] + sep
+      return m.group(0)
+    if lit_hws is not None:
+      if n_lbs & 1:
+        smuggled = True
+      return lbs + (lit_hws if preserve_hws else " ")
+    if n_lbs & 1:
+      smuggled = True
+    return m.group(0)
+
+  out = _ESCAPED_OR_LITERAL_UNICODE_SPACE_RE.sub(_replace_match, raw_inner)
+  return out, smuggled
 
 
 def _normalize_single_layer_unicode_spaces(raw_inner: str) -> str:
@@ -2979,13 +2987,6 @@ def _has_escaped_nested_json(text: str) -> bool:
   )
 
 
-# Invisible or unassigned characters that could split a key name. Ordinary
-# combining marks stay allowed; supplementary variation selectors do not.
-_FALLBACK_FAIL_CLOSED_CATEGORIES = frozenset(
-    ("Cc", "Cf", "Cn", "Co", "Cs", "Zs")
-)
-
-
 def _has_disallowed_fallback_escapes(text: str) -> bool:
   """Returns True when fallback text has escapes that must fail closed."""
   disallowed_pair = False
@@ -2995,30 +2996,24 @@ def _has_disallowed_fallback_escapes(text: str) -> bool:
     hi = int(match.group("hi"), 16)
     lo = int(match.group("lo"), 16)
     codepoint = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-    if not unicodedata.category(chr(codepoint)).startswith(
-        ("L", "N", "P", "S")
-    ):
+    if not is_safe_fallback_supplementary_codepoint(codepoint):
       disallowed_pair = True
     return " "
 
-  unicode_probe = _JSON_SURROGATE_PAIR_RE.sub(replace_surrogate_pair, text)
+  unicode_probe = (
+      _JSON_SURROGATE_PAIR_RE.sub(replace_surrogate_pair, text)
+      if "\\u" in text
+      else text
+  )
   return (
       disallowed_pair
       or _has_escaped_nested_json(text)
-      or _SINGLE_ESC_CTRL_RE.search(text) is not None
+      or ("\\" in text and _SINGLE_ESC_CTRL_RE.search(text) is not None)
       or (
           "\\u" in unicode_probe
           and _DISALLOWED_UNICODE_ESC_RE.search(unicode_probe) is not None
       )
-      or (
-          not text.isascii()
-          and any(
-              unicodedata.category(ch) in _FALLBACK_FAIL_CLOSED_CATEGORIES
-              or 0xE0100 <= ord(ch) <= 0xE01EF
-              for ch in text
-              if ord(ch) >= 0x80
-          )
-      )
+      or has_disallowed_fallback_non_ascii_char(text)
   )
 
 
@@ -3083,12 +3078,15 @@ def _scrub_unescaped_fallback(
   if fail_closed_escapes:
     work_inner = raw_inner
     smuggled_ws = False
+  elif "-----BEGIN" not in raw_inner and "-----END" not in raw_inner:
+    work_inner, smuggled_ws = _normalize_single_layer_unicode_spaces_with_meta(
+        raw_inner
+    )
   else:
     pem_inner, smuggled_ws = _normalize_single_layer_unicode_spaces_with_meta(
         raw_inner, preserve_hws=True
     )
-    fail_closed_probe = _normalize_single_layer_unicode_spaces(raw_inner)
-    if _has_escaped_nested_json(fail_closed_probe):
+    if smuggled_ws or _has_escaped_nested_json(pem_inner):
       return "[REDACTED]"
     pem_inner = _normalize_pem_header_unicode_spaces(pem_inner)
     pem_inner = _unescape_safe_fallback_json_escapes(pem_inner)
@@ -3098,7 +3096,11 @@ def _scrub_unescaped_fallback(
       pem_inner = _scrub_complete_pem_blocks(pem_inner)
     if "-----BEGIN" in pem_inner:
       pem_inner = _scrub_truncated_pem_lines_fallback(pem_inner)
-    work_inner = _normalize_single_layer_unicode_spaces(pem_inner)
+    work_inner = (
+        pem_inner
+        if pem_inner.isascii()
+        else pem_inner.translate(_NON_ASCII_HWS_TO_SPACE_TABLE)
+    )
   if smuggled_ws or (
       _fail_closed_if_nested_json(
           work_inner, allow_single_layer=not fail_closed_escapes
@@ -3124,8 +3126,6 @@ def _scrub_unescaped_fallback(
     out = _scrub_complete_pem_blocks(out)
   if "-----BEGIN" in out:
     out = _scrub_truncated_pem_lines_fallback(out)
-  if not fail_closed_escapes:
-    out = _normalize_single_layer_unicode_spaces(out)
   if (
       depth >= _MAX_EMBEDDED_JSON_DEPTH + 4
       and _fail_closed_if_nested_json(out) != out

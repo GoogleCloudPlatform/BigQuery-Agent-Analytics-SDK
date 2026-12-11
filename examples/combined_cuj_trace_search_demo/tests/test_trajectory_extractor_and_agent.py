@@ -26564,6 +26564,110 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         te_mod._has_disallowed_fallback_escapes(r"x \ud83d\ude00 y")
     )
 
+  def test_shared_fallback_unicode_guards_and_fast_space_norm_parity(
+      self,
+  ) -> None:
+    import analytics.table_guard as tg_mod  # noqa: PLC0415
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    # Shared table_guard supplementary code-point guard (L/N/P/S only).
+    for safe_cp in (0x1F600, 0x1D400, 0x1D7CE, 0x10100):
+      self.assertTrue(
+          tg_mod.is_safe_fallback_supplementary_codepoint(safe_cp),
+          hex(safe_cp),
+      )
+    for unsafe_cp in (
+        0xE0001,
+        0xE0100,
+        0xE01EF,
+        0xF0000,
+        0x2FFFF,
+        0x11001,
+        0xD800,
+        0x0041,
+        0x110000,
+        -1,
+        True,
+    ):
+      self.assertFalse(
+          tg_mod.is_safe_fallback_supplementary_codepoint(unsafe_cp),
+          repr(unsafe_cp),
+      )
+
+    # Shared table_guard literal non-ASCII fail-closed guard.
+    for allowed_text in (
+        "plain ascii",
+        "cafe\u0301 here",
+        "love \u2764\ufe0f",
+        "line\u2028sep\u2029ok",
+        "emoji \U0001f600 ok",
+    ):
+      self.assertFalse(
+          tg_mod.has_disallowed_fallback_non_ascii_char(allowed_text),
+          repr(allowed_text),
+      )
+    for blocked_text in (
+        "a\u00a0b",
+        "a\u200bb",
+        "a\x85b",
+        "a\U000e0001b",
+        "a\U000e0100b",
+        "a\U000e01efb",
+        "a\U000f0000b",
+        "a\U0002ffffb",
+        "a\ud800b",
+    ):
+      self.assertTrue(
+          tg_mod.has_disallowed_fallback_non_ascii_char(blocked_text),
+          repr(blocked_text),
+      )
+
+    # Single-backslash ASCII fast path matches general Unicode space normalizer.
+    for raw_in, exp_out, exp_smug in (
+        (r"a\u00a0b\u2028c\u2029d", "a b\u2028c\u2029d", False),
+        (r"a\u00A0b\u3000c\u200A", "a b c ", False),
+        (r"a\U00a0b", "a b", False),
+        (r"a\\u00a0b", r"a\\u00a0b", False),
+        (r"a\\\u00a0b", "a\\\\ b", False),
+        (r"a\u0026b\u200bc", r"a\u0026b\u200bc", False),
+        ("a\\\u00a0b", "a\\ b", True),
+        ("a\\\u2028b", "a\\\u2028b", True),
+    ):
+      with self.subTest(raw_in=repr(raw_in)):
+        self.assertEqual(
+            te_mod._normalize_single_layer_unicode_spaces_with_meta(raw_in),
+            (exp_out, exp_smug),
+        )
+    self.assertEqual(
+        te_mod._normalize_single_layer_unicode_spaces_with_meta(
+            r"a\u00a0b\u2028", preserve_hws=True
+        ),
+        ("a\u00a0b\u2028", False),
+    )
+
+    # Fallback PEM header normalization still fails closed on nested escapes
+    # while scrubbing Unicode-spaced PEM blocks cleanly.
+    pem_unicode = (
+        r"-----BEGIN\u00a0PRIVATE\u3000KEY-----\n"
+        r"MIIEvQSecretTail99\n-----END\u00a0PRIVATE KEY-----\nINFO: ok"
+    )
+    self.assertEqual(
+        te_mod._scrub_unescaped_fallback(
+            pem_unicode, depth=3, fail_closed_escapes=False
+        ),
+        r"[REDACTED]\nINFO: ok",
+    )
+    pem_nested = (
+        r"-----BEGIN\\u00a0PRIVATE KEY-----\\n"
+        r"MIIEvQSecretTail99\\n-----END PRIVATE KEY-----"
+    )
+    self.assertEqual(
+        te_mod._scrub_unescaped_fallback(
+            pem_nested, depth=3, fail_closed_escapes=False
+        ),
+        "[REDACTED]",
+    )
+
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
   ) -> None:
