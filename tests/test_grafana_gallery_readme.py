@@ -34,9 +34,9 @@ README_TEXT = (GALLERY_DIRECTORY / "GALLERY_README.md").read_text(
 # Line breaks in the Markdown source don't matter for the checks below.
 README_WORDS = " ".join(README_TEXT.split())
 GALLERY = json.loads(
-    (
-        GALLERY_DIRECTORY / "bqaa-dashboard-efficiency-trial.gallery.json"
-    ).read_text(encoding="utf-8")
+    (GALLERY_DIRECTORY / "bqaa-dashboard.gallery.json").read_text(
+        encoding="utf-8"
+    )
 )
 
 
