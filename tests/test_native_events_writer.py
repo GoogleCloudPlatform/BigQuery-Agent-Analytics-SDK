@@ -853,6 +853,57 @@ def test_broadcast_iterator_keeps_remaining_repeated_parts(
   )
 
 
+def test_reused_broadcast_buffers_preserve_per_operand_read_time() -> None:
+  np = pytest.importorskip("numpy")
+  matching_iters = []
+  expanded_iters = []
+
+  def events():
+    matching_buffer = np.empty(2, dtype=object)
+    expanded_buffer = np.empty(1, dtype=object)
+    for name in ("alice", "bob"):
+      matching_buffer[:] = [
+          {"text": f"{name}-0"},
+          {"text": f"{name}-1"},
+      ]
+      expanded_buffer[:] = [{"text": name}]
+      # New iterators per refill share the same two reused backing buffers.
+      matching, expanded = np.broadcast(matching_buffer, expanded_buffer).iters
+      matching_iters.append(matching)
+      expanded_iters.append(expanded)
+      yield _event(
+          f"{name}-matching",
+          "USER_MESSAGE_RECEIVED",
+          {"text": name},
+          content_parts=matching,
+      )
+      yield _event(
+          f"{name}-expanded",
+          "USER_MESSAGE_RECEIVED",
+          {"text": name},
+          content_parts=expanded,
+      )
+
+  run = NativeAgentEventsRun.from_agent_events(
+      events(),
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+  )
+  parts_by_session = {
+      row["session_id"]: [part["text"] for part in row["content_parts"]]
+      for row in run.to_agent_event_rows(import_version="v1")
+  }
+
+  assert parts_by_session == {
+      "alice-expanded": ["bob", "bob"],
+      "alice-matching": ["alice-0", "alice-1"],
+      "bob-expanded": ["bob", "bob"],
+      "bob-matching": ["bob-0", "bob-1"],
+  }
+  assert [parts.index for parts in matching_iters] == [0, 0]
+  assert [parts.index for parts in expanded_iters] == [2, 2]
+
+
 @pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
 def test_numpy_matrix_flat_content_parts_snapshot_each_element() -> None:
   np = pytest.importorskip("numpy")

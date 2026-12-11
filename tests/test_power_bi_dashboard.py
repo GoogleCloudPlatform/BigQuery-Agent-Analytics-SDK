@@ -2772,8 +2772,8 @@ class TestDocumentation:
         "power_bi/README.md" in text
     ), "dashboards/README.md must link to power_bi/README.md"
 
-  def test_pages_links_say_the_hosted_page_goes_live_after_merge(self):
-    """The hosted configurator is published from main only, so it 404s first."""
+  def test_pages_links_point_to_live_hosted_page_and_local_http(self):
+    """Hosted configurator links are live on main and keep local HTTP steps."""
     workflow = (
         ROOT / ".github" / "workflows" / "looker-studio-pages.yml"
     ).read_text(encoding="utf-8")
@@ -2790,10 +2790,53 @@ class TestDocumentation:
     ):
       text = " ".join(path.read_text(encoding="utf-8").split())
       assert text.count(url) == 1, path
-      # The qualifier and the local alternative follow the link itself.
+      assert "after merge to `main`" not in text, path
+      assert "feat/power-bi-dashboard" not in text, path
+      # The local HTTP fallback follows the hosted link itself.
       after = text.split(url, 1)[1][:400]
-      assert "after merge to `main`" in after, path
       assert "over HTTP" in after or "over local HTTP" in after, path
+
+  def test_root_readme_links_power_bi_dashboard_and_manual(self):
+    """Root README lists Power BI alongside Looker Studio and Streamlit."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    url = (
+        "https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK"
+        "/power-bi/"
+    )
+    assert "dashboards/power_bi/README.md" in text
+    assert "dashboards/power_bi/USER_MANUAL.md" in text
+    assert url in text
+    assert "This is not an officially supported Google product." in text
+
+  def test_public_template_guardrails_and_pbit_docs(self):
+    """Power BI docs cover sample data, IAM/cost, .pbit, and disclaimer."""
+    for path in (POWER_BI / "README.md", POWER_BI / "USER_MANUAL.md"):
+      text = path.read_text(encoding="utf-8")
+      assert "bqaa seed-events" in text, path
+      assert "roles/bigquery.dataViewer" in text, path
+      assert "roles/bigquery.jobUser" in text, path
+      assert "roles/bigquery.readSessionUser" in text, path
+      assert "day-partition" in text.lower(), path
+      assert "2 × BQAA_LookbackDays" in text, path
+      assert "two metadata queries" in text, path
+      assert "MAX(timestamp)" in text, path
+      assert ".pbit" in text, path
+      assert "This is not an officially supported Google product." in text, path
+    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
+    heading = "### Refresh fails with a BigQuery permission error"
+    perm_section = manual.split(heading, 1)[1].split("### ", 1)[0]
+    assert "roles/bigquery.readSessionUser" in perm_section
+    opt_c_heading = "### Option C — Single-File `.pbit` Template"
+    opt_c = manual.split(opt_c_heading, 1)[1].split("### ", 1)[0]
+    assert "BQAA_BillingProjectId" in opt_c
+    assert "optional" not in opt_c.lower()
+    assert opt_c.index("**Load**") < opt_c.index("OAuth2")
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    pbit_heading = "### Option 4 — Export a single-file `.pbit` template"
+    pbit_section = readme.split(pbit_heading, 1)[1].split("### ", 1)[0]
+    assert "Ctrl+click" in pbit_section
+    assert "Filters" in pbit_section
+    assert "no active filter values" not in pbit_section
 
   def test_tool_series_are_not_described_as_stacked(self):
     """Tool Calls Over Time draws one line per tool, so no doc says stacked."""

@@ -750,7 +750,7 @@ class NativeAgentEventsRun(EvalBenchRun):
   ``np.broadcast(...).iters`` components whose length equals their base size)
   are snapshotted from the base as each row is copied, without advancing the
   caller's iterator. Expanded broadcast components and other sized single-pass
-  iterators are read and advanced after every row is copied.
+  iterators are read and advanced after all rows are copied.
   """
 
   source_table: str = ""
@@ -1804,7 +1804,7 @@ def _copy_source_event(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _materialize_single_pass_parts(row: dict[str, Any]) -> None:
-  """Materialize other sized single-pass parts after every row is copied."""
+  """Materialize other sized single-pass parts after all rows are copied."""
   raw = row.get("content_parts")
   if not isinstance(raw, collections.abc.Sized):
     return
