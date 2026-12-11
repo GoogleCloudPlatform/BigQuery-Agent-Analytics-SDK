@@ -381,6 +381,29 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       "@session_ids",
   ):
     assert frag in tr
+  # Readable columns first, identifiers last, as in the Grafana panel.
+  columns = [
+      line.strip().rstrip(",")
+      for line in tr.split("\nFROM ", 1)[0].splitlines()[1:]
+      if line.startswith("  ") and not line.startswith("    ")
+  ]
+  assert columns == [
+      "timestamp",
+      "session_id",
+      "event_type",
+      "agent",
+      "status",
+      "COALESCE(",
+      ") AS model",
+      "JSON_VALUE(content, '$.tool') AS tool_name",
+      "SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms",
+      "error_message",
+      "trace_id",
+      "span_id",
+      "parent_span_id",
+      "invocation_id",
+      "JSON_VALUE(attributes, '$.otel.trace_id') AS otel_trace_id",
+  ]
 
   # 3. llm_calls_total (span deduplication + token sums, no SQL cost params)
   llm_tot = queries.build_llm_calls_total_sql(sample_refs, sample_window)
@@ -388,9 +411,18 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       f"FROM {sample_refs.view('llm_responses')}",
       "COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
       "    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls",
-      "IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens",
-      "IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens",
-      "IFNULL(SUM(usage_total_tokens), 0) AS total_tokens",
+      "IFNULL(SUM(COALESCE(usage_prompt_tokens,\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64)))"
+      ", 0) AS prompt_tokens",
+      "IFNULL(SUM(COALESCE(usage_completion_tokens,\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64)))"
+      ", 0) AS completion_tokens",
+      "IFNULL(SUM(COALESCE(usage_total_tokens,\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64)))"
+      ", 0) AS total_tokens",
       queries.time_bounds(sample_window),
       "HAVING COUNT(*) > 0",
   ):
@@ -421,6 +453,13 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       " UPPER(status) = 'ERROR') AS session_errors_in_window",
       "AS session_input_tokens_in_window",
       "AS session_output_tokens_in_window",
+      "COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),",
+      "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens')",
+      "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count')",
+      "COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),",
+      "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens')",
+      "SAFE_CAST(JSON_VALUE(attributes,"
+      " '$.usage_metadata.candidates_token_count')",
       "GROUP BY session_id",
       "HAVING LOGICAL_OR('___ALL___' IN UNNEST(@agents)",
       "AND LOGICAL_OR('___ALL___' IN UNNEST(@user_ids)",
@@ -441,6 +480,14 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       "LIMIT 100",
   ):
     assert frag in terr
+  # Both arms list tool_name and error_message before agent and session_id.
+  assert (
+      terr.count(
+          "SELECT\n  timestamp,\n  tool_name,\n  error_message,\n  agent,\n"
+          "  session_id\nFROM"
+      )
+      == 2
+  )
 
   # 6. filter_options (single-pass UNNEST STRUCT pivot, exempt from Grafana)
   fopt = queries.build_filter_options_sql(sample_refs, sample_window)
@@ -494,8 +541,18 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
 
   tok_time = queries.build_llm_tokens_over_time_sql(sample_refs, sample_window)
   assert bucket_expr in tok_time
-  assert "IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens" in tok_time
-  assert "IFNULL(SUM(usage_total_tokens), 0) AS total_tokens" in tok_time
+  for kind, logger_key, gemini_key in (
+      ("prompt", "prompt_tokens", "prompt_token_count"),
+      ("completion", "completion_tokens", "candidates_token_count"),
+      ("total", "total_tokens", "total_token_count"),
+  ):
+    # content.usage first, then the direct logger's key, then the Gemini API's.
+    assert (
+        f"IFNULL(SUM(COALESCE(usage_{kind}_tokens,\n"
+        f"    SAFE_CAST(JSON_VALUE(usage_metadata, '$.{logger_key}') AS INT64),\n"
+        f"    SAFE_CAST(JSON_VALUE(usage_metadata, '$.{gemini_key}') AS INT64)))"
+        f", 0) AS {kind}_tokens"
+    ) in tok_time
   assert f"FROM {sample_refs.view('llm_responses')}" in tok_time
 
   lat_pct = queries.build_llm_latency_percentiles_sql(
