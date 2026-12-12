@@ -83,7 +83,11 @@ _CLOUD_PUBSUB_FORMAT_RE = re.compile(
 _URI_OPTION_RE = re.compile(
     r"\buri\s*=\s*(['\"])(?P<uri>[^'\"]+)\1", re.IGNORECASE
 )
-_TOPIC_URI_PREFIX = "https://pubsub.googleapis.com/projects/"
+_TOPIC_URI_RE = re.compile(
+    r"https://pubsub\.googleapis\.com/projects/[^/?#\s]+/topics/[^/?#\s]+"
+)
+_TOPIC_PLACEHOLDER_BLOCK_RE = re.compile(r"(?ms)\bTOPIC\b(?:(?!\n\n).)*")
+_DOCUMENTED_URL_RE = re.compile(r"https?://[^\s'\"`()<>]+")
 _BARE_TOPIC_PATH_DOCUMENTATION_RE = re.compile(
     r"(?ms)\bTOPIC\b(?:(?!\n\n).)*?(?<![/\w])projects/"
 )
@@ -122,11 +126,64 @@ def _read_required(path):
   return path.read_text()
 
 
-def _extract_where_clause(sql):
-  """Returns the condition of the file's only WHERE clause."""
-  code = "\n".join(
+def _is_full_topic_uri(uri):
+  return _TOPIC_URI_RE.fullmatch(uri) is not None
+
+
+def _without_full_line_comments(sql):
+  return "\n".join(
       line for line in sql.splitlines() if not line.lstrip().startswith("--")
   )
+
+
+def _sql_comment_text(sql):
+  """Returns full-line comment text; other lines become paragraph breaks."""
+  return "\n".join(
+      line.lstrip()[2:].strip() if line.lstrip().startswith("--") else ""
+      for line in sql.splitlines()
+  )
+
+
+def _documented_topic_uris(comments):
+  return [
+      url_match.group().rstrip(".,;:")
+      for block_match in _TOPIC_PLACEHOLDER_BLOCK_RE.finditer(comments)
+      for url_match in _DOCUMENTED_URL_RE.finditer(block_match.group())
+  ]
+
+
+def _assert_topic_placeholder_documented(sql, relative_path):
+  comments = _sql_comment_text(sql)
+  documented_uris = _documented_topic_uris(comments)
+  assert (
+      documented_uris
+  ), f"TOPIC must be documented as a full Pub/Sub URI in {relative_path}"
+  invalid_uris = [uri for uri in documented_uris if not _is_full_topic_uri(uri)]
+  assert not invalid_uris, (
+      "TOPIC documentation contains an invalid Pub/Sub URI in "
+      f"{relative_path}: {invalid_uris}"
+  )
+  assert not _BARE_TOPIC_PATH_DOCUMENTATION_RE.search(comments), (
+      "TOPIC must not be documented as a bare projects/ path in "
+      f"{relative_path}"
+  )
+
+
+def _cloud_pubsub_export_uris(sql):
+  code = _without_full_line_comments(sql)
+  uris = []
+  for export_match in _EXPORT_OPTIONS_RE.finditer(code):
+    options = export_match.group("options")
+    if not _CLOUD_PUBSUB_FORMAT_RE.search(options):
+      continue
+    uri_match = _URI_OPTION_RE.search(options)
+    uris.append(uri_match.group("uri") if uri_match else None)
+  return uris
+
+
+def _extract_where_clause(sql):
+  """Returns the condition of the file's only WHERE clause."""
+  code = _without_full_line_comments(sql)
   parts = re.split(r"\bWHERE\b", code, flags=re.IGNORECASE)
   assert len(parts) == 2, "Expected exactly one WHERE clause outside comments"
   condition, semicolon, _ = parts[1].partition(";")
@@ -312,39 +369,171 @@ def test_cloud_pubsub_exports_use_full_topic_uris():
 
   for path in _ROOT.rglob("*.sql"):
     sql = _read_required(path)
-    for export_match in _EXPORT_OPTIONS_RE.finditer(sql):
-      options = export_match.group("options")
-      if not _CLOUD_PUBSUB_FORMAT_RE.search(options):
-        continue
-
+    for uri in _cloud_pubsub_export_uris(sql):
       relative_path = path.relative_to(_ROOT)
       export_paths.add(relative_path)
-      uri_match = _URI_OPTION_RE.search(options)
-      assert uri_match, f"CLOUD_PUBSUB export has no uri: {relative_path}"
-      uri = uri_match.group("uri")
+      assert uri is not None, f"CLOUD_PUBSUB export has no uri: {relative_path}"
       if uri == "TOPIC":
-        comments = "\n".join(
-            line.lstrip()[2:].strip()
-            for line in sql.splitlines()
-            if line.lstrip().startswith("--")
-        )
-        assert _TOPIC_URI_PREFIX in comments, (
-            "TOPIC must be documented as a full Pub/Sub URI in "
-            f"{relative_path}"
-        )
-        assert not _BARE_TOPIC_PATH_DOCUMENTATION_RE.search(comments), (
-            "TOPIC must not be documented as a bare projects/ path in "
-            f"{relative_path}"
-        )
+        _assert_topic_placeholder_documented(sql, relative_path)
       else:
-        assert uri.startswith(
-            _TOPIC_URI_PREFIX
+        assert _is_full_topic_uri(
+            uri
         ), f"CLOUD_PUBSUB export has an invalid uri in {relative_path}: {uri}"
 
   assert known_paths <= export_paths, (
       "Expected CLOUD_PUBSUB exports were not found: "
       f"{sorted(known_paths - export_paths)}"
   )
+
+
+def test_cloud_pubsub_export_scan_ignores_full_line_comments():
+  invalid_uri = "https://example.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""
+EXPORT DATA
+OPTIONS (
+  format = 'CLOUD_PUBSUB',
+  -- uri = 'https://pubsub.googleapis.com/projects/PROJECT/topics/valid',
+  uri = '{invalid_uri}'
+)
+AS SELECT 1;
+"""
+  assert _cloud_pubsub_export_uris(sql) == [invalid_uri]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    (
+        "https://pubsub.googleapis.com/projects//topics/agent-alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/",
+        "https://pubsub.googleapis.com/projects/PROJECT/agent-alerts",
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent/alerts"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts/"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts?foo=bar"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts#frag"
+        ),
+        (
+            "http://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts"
+        ),
+    ),
+)
+def test_documented_topic_uris_reject_malformed_urls(uri):
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {uri}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+  with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+def test_documented_topic_uris_requires_url_in_topic_block():
+  sql = """-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == []
+  with pytest.raises(AssertionError, match="must be documented"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+def test_documented_topic_uris_excludes_license_url():
+  sql = """-- License:
+-- http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == []
+
+
+def test_documented_topic_uris_stop_at_sql_code():
+  expected_uri = (
+      "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  )
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {expected_uri}
+EXPORT DATA OPTIONS (format = 'CLOUD_PUBSUB', uri = 'TOPIC') AS
+SELECT 1;
+-- See https://cloud.google.com/bigquery/docs/continuous-queries
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [expected_uri]
+  _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+def test_documented_topic_uris_strips_trailing_punctuation():
+  expected_uri = (
+      "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  )
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {expected_uri}.,;:
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [expected_uri]
+
+
+def test_pubsub_alerting_documents_expected_topic_uri():
+  path = _ROOT / "deploy" / "continuous_queries" / "pubsub_alerting.sql"
+  comments = _sql_comment_text(_read_required(path))
+  expected_uri = (
+      "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  )
+  assert _documented_topic_uris(comments) == [expected_uri]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    (
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-errors",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts",
+    ),
+)
+def test_full_topic_uri_accepts_valid_shape(uri):
+  assert _is_full_topic_uri(uri)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    (
+        "https://pubsub.googleapis.com/projects//topics/agent-alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/",
+        "https://pubsub.googleapis.com/projects/PROJECT/agent-alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent/alerts",
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts/",
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts?foo=bar"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts#frag"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent alerts"
+        ),
+        (
+            "https://pubsubXgoogleapisXcom/projects/PROJECT/topics/"
+            "agent-alerts"
+        ),
+        "projects/PROJECT/topics/agent-alerts",
+        "http://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts",
+        "https://example.com/projects/PROJECT/topics/agent-alerts",
+    ),
+)
+def test_full_topic_uri_rejects_invalid_shape(uri):
+  assert not _is_full_topic_uri(uri)
 
 
 @pytest.mark.parametrize("filename", _COLUMN_STYLE_FILES)
