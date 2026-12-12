@@ -44,7 +44,14 @@ Create a `.env` file in the repo root or export these variables:
 | `DATASET_LOCATION` | Yes | BigQuery dataset location (e.g. `us-central1`) |
 | `EVAL_MODEL_ID` | No | Model for evaluation (default: `gemini-3.8-flash`) |
 | `GOOGLE_CLOUD_PROJECT` | No | GCP project for Vertex AI (defaults to `PROJECT_ID`) |
-| `GOOGLE_CLOUD_LOCATION` | No | Vertex AI location (default: `global`) |
+| `GOOGLE_CLOUD_LOCATION` | No | Vertex AI location for direct (non-BigQuery) judging (default: `global`; use `global`, `us`, or `eu` for `gemini-3.8-flash`, not `us-central1`) |
+
+Keep `GOOGLE_CLOUD_LOCATION` separate from `DATASET_LOCATION`. BigQuery queries
+use `DATASET_LOCATION` (for example `us-central1`), whereas direct
+(non-BigQuery) judging of local conversations (`--conversations-file`) and
+Gemini API fallbacks call Vertex AI using `GOOGLE_CLOUD_LOCATION`. Standard
+pay-as-you-go serves `gemini-3.8-flash` from `global`, `us`, and `eu`, not
+`us-central1` — setting `GOOGLE_CLOUD_LOCATION=us-central1` returns a 404.
 
 Example `.env`:
 

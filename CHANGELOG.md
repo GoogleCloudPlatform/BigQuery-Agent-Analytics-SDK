@@ -28,10 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Client` now resolves SQL `AI.CLASSIFY` and `AI.GENERATE` endpoints from an
+  injected `bq_client.location` before falling back to `Client.location` and
+  dataset metadata lookup, matching the effective BigQuery job location when
+  `bq_client` is configured via `make_bq_client()` or disagrees with
+  `Client.location`; `scripts/README.md` also clarifies that direct
+  (non-BigQuery) judging uses `GOOGLE_CLOUD_LOCATION` (`global`, `us`, or `eu`,
+  kept separate from `DATASET_LOCATION`). (#755)
 - Streaming trigger parsing now treats pandas NA, NaN, and NaT trigger fields,
-  plus 0-d NumPy NaN and NaT values, as missing instead of raising or hashing
-  them. Missing optional trace and span IDs (pandas NA, NaN or NaT) become
-  `None`, while legacy falsy-value handling remains unchanged. (#796 / #804)
+  plus 0-d NumPy NaN and NaT values, as missing instead of raising or keeping
+  them as raw field values. Missing optional trace and span IDs (pandas NA,
+  NaN or NaT) become `None`, while legacy falsy-value handling remains
+  unchanged. (#796 / #804)
+- Streaming missing-value detection now handles comparison result types with
+  non-string module metadata without raising. (#811)
 - Streaming-evaluation trigger classification now handles nullable event,
   status, and error-message values without changing which strings launch an
   evaluation. (#623)

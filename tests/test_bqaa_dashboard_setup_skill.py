@@ -822,23 +822,45 @@ def test_step_2a_accepts_generated_view_with_backspace_keyword_separator():
 @pytest.mark.parametrize(
     "select_clause",
     [
-        "`label\x08GRAPH`",
-        "\x27label\x08GRAPH\x27",
-        '"label\x08GRAPH"',
-        "1 -- label\x08GRAPH\n",
+        "\x27{\x08GRAPH\x27",
+        '"{\x08GRAPH"',
+        "1 -- \x08{\x08GRAPH\n",
+        "1 # \x08{\x08GRAPH\n",
+        "1 /* \x08{\x08GRAPH */",
+        "\x27\x27\x27a\x27{\x08GRAPH\x27\x27\x27",
+        '"""a"{\x08GRAPH"""',
     ],
     ids=[
-        "backticked-identifier",
         "single-quoted-string",
         "double-quoted-string",
         "line-comment",
+        "hash-comment",
+        "block-comment",
+        "single-triple-quoted-string",
+        "double-triple-quoted-string",
     ],
 )
 def test_step_2a_ignores_backspaces_inside_quoted_tokens(select_clause):
-  table = f"{_LINEAGE_TABLE}\x08archive"
-  source = f"{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}.{table}"
-  query = f"SELECT {select_clause} FROM `{source}`"
-  assert _run_step_2a(query, table=table) == "EXISTING_VIEWS_OK"
+  query = f"SELECT {select_clause} FROM `{_LINEAGE_SOURCE}`"
+  assert _run_step_2a(query) == "EXISTING_VIEWS_OK"
+
+
+def test_step_2a_accepts_backspace_inside_backticked_source():
+  actual_table = f"{_LINEAGE_TABLE}\x08archive"
+  source = f"{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}.{actual_table}"
+  query = f"SELECT * FROM `{source}`"
+  expected_table = f"{_LINEAGE_TABLE}\x08archive"
+  assert _run_step_2a(query, table=expected_table) == "EXISTING_VIEWS_OK"
+
+
+def test_step_2a_rejects_backspaced_source_for_space_expected_table():
+  expected_table = f"{_LINEAGE_TABLE} archive"
+  actual_table = f"{_LINEAGE_TABLE}\x08archive"
+  source = f"{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}.{actual_table}"
+  result = _run_step_2a(f"SELECT * FROM `{source}`", table=expected_table)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "'mismatched': [('" in result
+  assert "'unverified': []" in result
 
 
 @pytest.mark.parametrize(

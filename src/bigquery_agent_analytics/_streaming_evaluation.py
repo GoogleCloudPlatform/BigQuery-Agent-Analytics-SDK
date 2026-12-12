@@ -170,7 +170,8 @@ def _is_missing(value: Any) -> bool:
     return True
   unequal_module = type(unequal_to_self).__module__
   if (
-      unequal_module == "numpy" or unequal_module.startswith("numpy.")
+      isinstance(unequal_module, str)
+      and (unequal_module == "numpy" or unequal_module.startswith("numpy."))
   ) and getattr(unequal_to_self, "ndim", None) == 0:
     item = getattr(unequal_to_self, "item", None)
     return callable(item) and item() is True
