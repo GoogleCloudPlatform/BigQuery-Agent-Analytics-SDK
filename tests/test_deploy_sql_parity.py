@@ -90,9 +90,9 @@ _TOPIC_URI_RE = re.compile(
 )
 _TOPIC_PLACEHOLDER_BLOCK_RE = re.compile(r"(?ms)\bTOPIC\b(?:(?!\n\n).)*")
 _DOCUMENTED_URL_RE = re.compile(
-    r"<(?P<autolink>https?://(?:[^\s'\"`()<>]|(?<=/)<[\w-]+>)+)>"
-    r"(?=$|[\s'\"`().,;:*!])"
-    r"|(?P<raw><?https?://[^\s'\"`()]+)",
+    r"(?<!<)<(?P<autolink>https?://(?:[^\s'\"`()<>]|(?<=/)<[\w-]+>)+)>"
+    r"(?=['\"`().,;:*!_~\]?]*(?:$|[\s\u2013\u2014\u2026]))"
+    r"|(?<!<)(?P<raw><*https?://[^\s'\"`()]+)",
     re.IGNORECASE,
 )
 _BARE_TOPIC_PATH_DOCUMENTATION_RE = re.compile(
@@ -478,6 +478,21 @@ def test_documented_topic_uris_rejects_stray_angle_brackets(uri):
     _assert_topic_placeholder_documented(sql, "example.sql")
 
 
+@pytest.mark.parametrize("extra_closing_bracket", ("", ">"))
+def test_documented_topic_uris_rejects_doubled_opening_brackets(
+    extra_closing_bracket,
+):
+  uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  documented_uri = f"<<{uri}>{extra_closing_bracket}"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {documented_uri}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [documented_uri]
+  with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
+
+
 def test_documented_topic_uris_requires_url_in_topic_block():
   sql = """-- Placeholders:
 --   TOPIC - full Pub/Sub topic URI
@@ -522,6 +537,16 @@ def test_documented_topic_uris_extracts_outer_autolink():
   _assert_topic_placeholder_documented(sql, "example.sql")
 
 
+def test_documented_topic_uris_extracts_placeholder_autolink():
+  uri = "https://pubsub.googleapis.com/projects/<project>/topics/<topic>"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   <{uri}>
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+  _assert_topic_placeholder_documented(sql, "example.sql")
+
+
 @pytest.mark.parametrize("suffix", ("**", "!", ","))
 def test_documented_topic_uris_extracts_autolink_before_suffix(suffix):
   uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
@@ -530,6 +555,48 @@ def test_documented_topic_uris_extracts_autolink_before_suffix(suffix):
 --   <{uri}>{suffix}
 """
   assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    (
+        ("_", "_"),
+        ("__", "__"),
+        ("~", "~"),
+        ("~~", "~~"),
+        ("[", "]"),
+        ("_[", "]_"),
+        ("", "?"),
+        ("", "\u2014"),
+        ("", "\u2014replace PROJECT"),
+        ("", "\u2026"),
+    ),
+)
+def test_documented_topic_uris_accepts_autolink_wrappers(prefix, suffix):
+  uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {prefix}<{uri}>{suffix}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+  _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+@pytest.mark.parametrize(
+    "follower",
+    ("?query", "#frag", "/extra", "<", ">", "x", "-", ".x", "?]x", "_x"),
+)
+def test_documented_topic_uris_rejects_autolink_followers(follower):
+  uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   <{uri}>{follower}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [
+      f"<{uri}>{follower}"
+  ]
+  with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
 
 
 def test_documented_topic_uris_strips_period_inside_autolink():
