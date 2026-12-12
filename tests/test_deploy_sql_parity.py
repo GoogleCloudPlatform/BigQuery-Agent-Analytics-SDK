@@ -566,6 +566,8 @@ def test_documented_topic_uris_extracts_autolink_before_suffix(suffix):
         ("~~", "~~"),
         ("[", "]"),
         ("_[", "]_"),
+        ("(", ")"),
+        ("[label](", ")"),
         ("", "?"),
         ("", "\u2013"),
         ("", "\u2014"),
@@ -585,32 +587,34 @@ def test_documented_topic_uris_accepts_autolink_wrappers(prefix, suffix):
 
 
 @pytest.mark.parametrize(
-    ("follower", "trailing_text"),
+    ("follower", "trailing_text", "extracted_follower"),
     (
-        ("?query", ""),
-        ("#frag", ""),
-        ("/extra", ""),
-        ("<", ""),
-        (">", ""),
-        ("x", ""),
-        ("-", ""),
-        (".x", ""),
-        ("?]x", ""),
-        ("_x", ""),
-        ("(x", ""),
-        ("*x", ""),
-        ("(", ""),
-        ("()", ""),
-        ("(", " more text"),
-        ("()", " more text"),
+        ("?query", "", "?query"),
+        ("#frag", "", "#frag"),
+        ("/extra", "", "/extra"),
+        ("<", "", "<"),
+        (">", "", ">"),
+        ("x", "", "x"),
+        ("-", "", "-"),
+        (".x", "", ".x"),
+        ("?]x", "", "?]x"),
+        ("_x", "", "_x"),
+        ("(x", "", ""),
+        ("*x", "", "*x"),
+        ("(", "", ""),
+        ("()", "", ""),
+        ("(", " more text", ""),
+        ("()", " more text", ""),
+        ("?a=b(c)", "", "?a=b"),
+        ("?a=b)c", "", "?a=b"),
+        ("?a=b'c", "", "?a=b"),
     ),
 )
 def test_documented_topic_uris_rejects_autolink_followers(
-    follower, trailing_text
+    follower, trailing_text, extracted_follower
 ):
   uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
   documented_uri = f"<{uri}>{follower}"
-  extracted_follower = "" if follower.startswith("(") else follower
   extracted_uri = f"<{uri}>{extracted_follower}"
   sql = f"""-- Placeholders:
 --   TOPIC - full Pub/Sub topic URI, e.g.
