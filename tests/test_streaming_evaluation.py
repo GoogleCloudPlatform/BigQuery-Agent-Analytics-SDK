@@ -45,6 +45,19 @@ _ROOT = Path(__file__).resolve().parents[1]
 _NOW = datetime(2026, 3, 28, 18, 30, 0, tzinfo=timezone.utc)
 
 
+def _trigger_payload(**overrides):
+  payload = {
+      "session_id": "sess-1",
+      "trace_id": "trace-1",
+      "span_id": "span-1",
+      "event_type": "AGENT_COMPLETED",
+      "trigger_kind": "session_terminal",
+      "trigger_timestamp": "2026-03-28T18:30:00Z",
+  }
+  payload.update(overrides)
+  return payload
+
+
 def _import_module(name: str, relative_path: str):
   spec = importlib.util.spec_from_file_location(
       name,
@@ -254,6 +267,136 @@ class TestHelpers:
 
     assert first == second
 
+  @pytest.mark.parametrize("missing_value", [None, float("nan")])
+  def test_parse_trigger_payload_normalizes_missing_optional_values(
+      self, missing_value
+  ):
+    trigger = parse_trigger_payload(
+        _trigger_payload(
+            trace_id=missing_value,
+            span_id=missing_value,
+            dedupe_key=missing_value,
+        )
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+  def test_parse_trigger_payload_preserves_empty_optional_ids(self):
+    trigger = parse_trigger_payload(_trigger_payload(trace_id="", span_id=""))
+    none_key = build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+    assert trigger.trace_id == ""
+    assert trigger.span_id == ""
+    assert trigger.dedupe_key == none_key
+
+  def test_parse_trigger_payload_normalizes_numpy_floating_values(self):
+    np = pytest.importorskip("numpy")
+
+    trigger = parse_trigger_payload(
+        _trigger_payload(
+            trace_id=np.float32("nan"),
+            span_id=np.float64("nan"),
+            dedupe_key=np.float32("nan"),
+        )
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+  def test_parse_trigger_payload_preserves_numpy_array_truth_error(self):
+    np = pytest.importorskip("numpy")
+
+    with pytest.raises(ValueError, match="truth value of an array.*ambiguous"):
+      parse_trigger_payload(_trigger_payload(trace_id=np.array([1, 2])))
+
+  def test_parse_trigger_payload_normalizes_pandas_optional_values(self):
+    pd = pytest.importorskip("pandas")
+
+    trigger = parse_trigger_payload(
+        _trigger_payload(trace_id=pd.NA, span_id=pd.NaT, dedupe_key=pd.NA)
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+  def test_build_trigger_dedupe_key_treats_pandas_ids_as_none(self):
+    pd = pytest.importorskip("pandas")
+
+    pandas_key = build_trigger_dedupe_key(
+        "sess-1", pd.NA, pd.NA, "AGENT_COMPLETED", _NOW
+    )
+    none_key = build_trigger_dedupe_key(
+        "sess-1", None, None, "AGENT_COMPLETED", _NOW
+    )
+
+    assert pandas_key == none_key
+
+  @pytest.mark.parametrize("missing_value", [None, "", float("nan")])
+  def test_parse_trigger_payload_reports_missing_required_field(
+      self, missing_value
+  ):
+    with pytest.raises(
+        ValueError, match="Missing required trigger fields: session_id"
+    ):
+      parse_trigger_payload(_trigger_payload(session_id=missing_value))
+
+  def test_parse_trigger_payload_reports_pandas_required_field_as_missing(
+      self,
+  ):
+    pd = pytest.importorskip("pandas")
+
+    with pytest.raises(
+        ValueError, match="Missing required trigger fields: event_type"
+    ):
+      parse_trigger_payload(_trigger_payload(event_type=pd.NA))
+
+  def test_parse_trigger_payload_reports_numpy_falsey_required_fields(self):
+    np = pytest.importorskip("numpy")
+
+    for missing_value in (np.int64(0), np.bool_(False)):
+      with pytest.raises(
+          ValueError, match="Missing required trigger fields: session_id"
+      ):
+        parse_trigger_payload(_trigger_payload(session_id=missing_value))
+
+  def test_parse_trigger_payload_reports_bytes_required_field_as_missing(self):
+    with pytest.raises(
+        ValueError, match="Missing required trigger fields: session_id"
+    ):
+      parse_trigger_payload(_trigger_payload(session_id=b""))
+
+  # The empty-ID check above and the message-only, None-message, and NumPy
+  # ignore cases below are behavior checks that pass on base. Blank/placeholder
+  # strings and pandas status are the regression cases from #794.
+
   def test_classify_trigger_kind_ignores_message_without_error_status(self):
     assert (
         classify_trigger_kind(
@@ -365,6 +508,44 @@ class TestHelpers:
 
     assert trigger.trigger_kind == "error_event"
     assert trigger.is_final is False
+
+  @pytest.mark.parametrize("missing_value", [None, float("nan")])
+  def test_parse_trigger_row_falls_back_for_missing_trigger_fields(
+      self, missing_value
+  ):
+    trigger = parse_trigger_row(
+        {
+            "session_id": "sess-1",
+            "event_type": "TOOL_ERROR",
+            "trigger_kind": missing_value,
+            "trigger_timestamp": missing_value,
+            "timestamp": "2026-03-28T18:30:00Z",
+        }
+    )
+
+    assert trigger.trigger_kind == "error_event"
+    assert trigger.trigger_timestamp == _NOW
+
+  def test_parse_trigger_row_handles_pandas_missing_values(self):
+    pd = pytest.importorskip("pandas")
+
+    trigger = parse_trigger_row(
+        {
+            "session_id": "sess-1",
+            "trace_id": pd.NA,
+            "span_id": pd.NA,
+            "dedupe_key": pd.NA,
+            "event_type": "TOOL_ERROR",
+            "trigger_kind": pd.NA,
+            "trigger_timestamp": pd.NaT,
+            "timestamp": "2026-03-28T18:30:00Z",
+        }
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.trigger_kind == "error_event"
+    assert trigger.trigger_timestamp == _NOW
 
   def test_compute_scan_start_uses_checkpoint_overlap(self):
     scan_start = compute_scan_start(

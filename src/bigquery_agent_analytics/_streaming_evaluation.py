@@ -23,6 +23,7 @@ from datetime import timedelta
 from datetime import timezone
 import hashlib
 import json
+import sys
 from typing import Any
 
 from bigquery_agent_analytics import EvaluationReport
@@ -144,6 +145,39 @@ def classify_trigger_kind(
   return None
 
 
+def _is_missing(value: Any) -> bool:
+  """Return whether a scalar is missing without truth-testing it."""
+  if value is None:
+    return True
+  if isinstance(value, str):
+    return value == ""
+
+  pandas = sys.modules.get("pandas")
+  pandas_na = getattr(pandas, "NA", None)
+  if pandas_na is not None and value is pandas_na:
+    return True
+
+  try:
+    unequal_to_self = value != value
+  except (TypeError, ValueError):
+    return False
+  if unequal_to_self is True:
+    return True
+  if (
+      type(unequal_to_self).__module__.startswith("numpy")
+      and getattr(unequal_to_self, "ndim", None) == 0
+  ):
+    return unequal_to_self.item() is True
+  return False
+
+
+def _is_absent(value: Any) -> bool:
+  """Preserve the legacy missing treatment for falsey values."""
+  if _is_missing(value):
+    return True
+  return not value
+
+
 def build_trigger_dedupe_key(
     session_id: str,
     trace_id: str | None,
@@ -156,10 +190,10 @@ def build_trigger_dedupe_key(
   timestamp_micros = int(timestamp.timestamp() * 1_000_000)
   raw = "|".join(
       [
-          session_id or "",
-          trace_id or "",
-          span_id or "",
-          event_type or "",
+          "" if _is_absent(session_id) else session_id,
+          "" if _is_absent(trace_id) else trace_id,
+          "" if _is_absent(span_id) else span_id,
+          "" if _is_absent(event_type) else event_type,
           str(timestamp_micros),
       ]
   )
@@ -176,7 +210,7 @@ def parse_trigger_payload(payload: dict[str, Any]) -> StreamingTrigger:
           "trigger_kind",
           "trigger_timestamp",
       )
-      if not payload.get(field)
+      if _is_absent(payload.get(field))
   ]
   if missing:
     raise ValueError(f"Missing required trigger fields: {', '.join(missing)}")
@@ -186,18 +220,27 @@ def parse_trigger_payload(payload: dict[str, Any]) -> StreamingTrigger:
     raise ValueError(f"Unsupported trigger_kind: {trigger_kind}")
 
   trigger_timestamp = _coerce_timestamp(payload["trigger_timestamp"])
-  dedupe_key = payload.get("dedupe_key") or build_trigger_dedupe_key(
-      session_id=payload["session_id"],
-      trace_id=payload.get("trace_id"),
-      span_id=payload.get("span_id"),
-      event_type=payload["event_type"],
-      trigger_timestamp=trigger_timestamp,
-  )
+  trace_id = payload.get("trace_id")
+  if not isinstance(trace_id, str) and _is_missing(trace_id):
+    trace_id = None
+  span_id = payload.get("span_id")
+  if not isinstance(span_id, str) and _is_missing(span_id):
+    span_id = None
+
+  dedupe_key = payload.get("dedupe_key")
+  if _is_absent(dedupe_key):
+    dedupe_key = build_trigger_dedupe_key(
+        session_id=payload["session_id"],
+        trace_id=trace_id,
+        span_id=span_id,
+        event_type=payload["event_type"],
+        trigger_timestamp=trigger_timestamp,
+    )
 
   return StreamingTrigger(
       session_id=payload["session_id"],
-      trace_id=payload.get("trace_id"),
-      span_id=payload.get("span_id"),
+      trace_id=trace_id,
+      span_id=span_id,
       event_type=payload["event_type"],
       trigger_kind=trigger_kind,
       trigger_timestamp=trigger_timestamp,
@@ -208,16 +251,14 @@ def parse_trigger_payload(payload: dict[str, Any]) -> StreamingTrigger:
 def parse_trigger_row(row: Mapping[str, Any]) -> StreamingTrigger:
   """Parse a BigQuery row from the overlap scan into a ``StreamingTrigger``."""
   payload = dict(row)
-  payload["trigger_timestamp"] = payload.get(
-      "trigger_timestamp"
-  ) or payload.get("timestamp")
-  payload["trigger_kind"] = payload.get(
-      "trigger_kind"
-  ) or classify_trigger_kind(
-      event_type=payload.get("event_type"),
-      status=payload.get("status"),
-      error_message=payload.get("error_message"),
-  )
+  if _is_absent(payload.get("trigger_timestamp")):
+    payload["trigger_timestamp"] = payload.get("timestamp")
+  if _is_absent(payload.get("trigger_kind")):
+    payload["trigger_kind"] = classify_trigger_kind(
+        event_type=payload.get("event_type"),
+        status=payload.get("status"),
+        error_message=payload.get("error_message"),
+    )
   return parse_trigger_payload(payload)
 
 
