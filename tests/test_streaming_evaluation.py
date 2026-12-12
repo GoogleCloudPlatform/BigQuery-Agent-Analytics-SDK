@@ -30,6 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from bigquery_agent_analytics._deploy_runtime import resolve_client_options
+from bigquery_agent_analytics._streaming_evaluation import _is_missing
 from bigquery_agent_analytics._streaming_evaluation import build_streaming_observability_evaluator
 from bigquery_agent_analytics._streaming_evaluation import build_trigger_dedupe_key
 from bigquery_agent_analytics._streaming_evaluation import classify_trigger_kind
@@ -43,6 +44,59 @@ from bigquery_agent_analytics.evaluators import SessionScore
 
 _ROOT = Path(__file__).resolve().parents[1]
 _NOW = datetime(2026, 3, 28, 18, 30, 0, tzinfo=timezone.utc)
+
+
+class _NumpyExtBool:
+  __module__ = "numpy_ext"
+  ndim = 0
+
+  def item(self):
+    return True
+
+
+class _NumpyExtUnequal:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyExtBool()
+
+
+class _NumpySubmoduleBool(_NumpyExtBool):
+  __module__ = "numpy.ma.core"
+
+
+class _NumpySubmoduleUnequal:
+
+  def __ne__(self, other):
+    del other
+    return _NumpySubmoduleBool()
+
+
+class _ForeignBoolWithRaisingItem:
+
+  @property
+  def item(self):
+    raise RuntimeError("item must not be read")
+
+
+class _ForeignUnequalWithRaisingItem:
+
+  def __ne__(self, other):
+    del other
+    return _ForeignBoolWithRaisingItem()
+
+
+class _NumpyBoolWithoutItem:
+  __module__ = "numpy"
+  ndim = 0
+  item = None
+
+
+class _NumpyUnequalWithoutItem:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyBoolWithoutItem()
 
 
 def _trigger_payload(**overrides):
@@ -241,6 +295,24 @@ class TestSharedRuntime:
 
 
 class TestHelpers:
+
+  def test_is_missing_ignores_non_numpy_namespace(self):
+    assert _is_missing(_NumpyExtUnequal()) is False
+
+  def test_is_missing_accepts_numpy_submodule_result(self):
+    assert _is_missing(_NumpySubmoduleUnequal()) is True
+
+  def test_is_missing_skips_item_on_non_numpy_result(self):
+    assert _is_missing(_ForeignUnequalWithRaisingItem()) is False
+
+  def test_is_missing_ignores_numpy_result_without_callable_item(self):
+    assert _is_missing(_NumpyUnequalWithoutItem()) is False
+
+  def test_is_missing_recognizes_numpy_zero_dimensional_missing_values(self):
+    np = pytest.importorskip("numpy")
+
+    for missing_value in (np.array(float("nan")), np.datetime64("NaT", "ns")):
+      assert _is_missing(missing_value) is True
 
   def test_streaming_profile_contains_fixed_metrics(self):
     evaluator = build_streaming_observability_evaluator()
@@ -546,6 +618,9 @@ class TestHelpers:
     assert trigger.span_id is None
     assert trigger.trigger_kind == "error_event"
     assert trigger.trigger_timestamp == _NOW
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        "sess-1", None, None, "TOOL_ERROR", _NOW
+    )
 
   def test_compute_scan_start_uses_checkpoint_overlap(self):
     scan_start = compute_scan_start(

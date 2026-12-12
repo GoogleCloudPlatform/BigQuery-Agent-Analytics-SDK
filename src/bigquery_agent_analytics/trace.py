@@ -336,7 +336,12 @@ def _from_numpy(value: Any) -> Any:
 
 
 def _is_missing(value: Any) -> bool:
-  """Returns whether a scalar is a missing value from a loaded row."""
+  """Returns whether a loaded row scalar is missing.
+
+  Unlike ``_streaming_evaluation._is_missing``, this keeps ``""`` present and
+  recognizes only ``None``, float NaN, ``pd.NA``, and ``pd.NaT``. Loaded trace
+  rows do not use the trigger parser's broader absent-value rules.
+  """
   if value is None:
     return True
   if isinstance(value, float):

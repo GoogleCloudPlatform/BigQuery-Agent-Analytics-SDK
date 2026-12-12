@@ -146,7 +146,12 @@ def classify_trigger_kind(
 
 
 def _is_missing(value: Any) -> bool:
-  """Return whether a scalar is missing without truth-testing it."""
+  """Return whether a trigger-field scalar is missing.
+
+  Unlike ``trace._is_missing``, this treats ``""`` as missing, and also any
+  value whose ``value != value`` is ``True`` or a 0-d NumPy boolean ``True``
+  (NumPy NaN and NaT included). ``_is_absent`` adds the legacy falsy rule.
+  """
   if value is None:
     return True
   if isinstance(value, str):
@@ -163,11 +168,12 @@ def _is_missing(value: Any) -> bool:
     return False
   if unequal_to_self is True:
     return True
+  unequal_module = type(unequal_to_self).__module__
   if (
-      type(unequal_to_self).__module__.startswith("numpy")
-      and getattr(unequal_to_self, "ndim", None) == 0
-  ):
-    return unequal_to_self.item() is True
+      unequal_module == "numpy" or unequal_module.startswith("numpy.")
+  ) and getattr(unequal_to_self, "ndim", None) == 0:
+    item = getattr(unequal_to_self, "item", None)
+    return callable(item) and item() is True
   return False
 
 
