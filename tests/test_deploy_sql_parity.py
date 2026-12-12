@@ -90,7 +90,10 @@ _TOPIC_URI_RE = re.compile(
 )
 _TOPIC_PLACEHOLDER_BLOCK_RE = re.compile(r"(?ms)\bTOPIC\b(?:(?!\n\n).)*")
 _DOCUMENTED_URL_RE = re.compile(
-    r"https?://(?:[^\s'\"`()<>]|(?<=/)<[\w-]+>)+", re.IGNORECASE
+    r"<(?P<autolink>https?://(?:[^\s'\"`()<>]|(?<=/)<[\w-]+>)+)>"
+    r"(?=$|[\s'\"`().,;:*!])"
+    r"|(?P<raw><?https?://[^\s'\"`()]+)",
+    re.IGNORECASE,
 )
 _BARE_TOPIC_PATH_DOCUMENTATION_RE = re.compile(
     r"(?ms)\bTOPIC\b(?:(?!\n\n).)*?(?<![/\w])projects/"
@@ -150,7 +153,7 @@ def _sql_comment_text(sql):
 
 def _documented_topic_uris(comments):
   return [
-      url_match.group().rstrip(".,;:")
+      (url_match.group("autolink") or url_match.group("raw")).rstrip(".,;:")
       for block_match in _TOPIC_PLACEHOLDER_BLOCK_RE.finditer(comments)
       for url_match in _DOCUMENTED_URL_RE.finditer(block_match.group())
   ]
@@ -443,6 +446,38 @@ def test_documented_topic_uris_reject_malformed_urls(uri):
     _assert_topic_placeholder_documented(sql, "example.sql")
 
 
+@pytest.mark.parametrize(
+    "uri",
+    (
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts>"
+        ),
+        (
+            "<https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts<br>"
+        ),
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/my-<topic>",
+        (
+            "<https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts>>"
+        ),
+    ),
+)
+def test_documented_topic_uris_rejects_stray_angle_brackets(uri):
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {uri}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+  with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
+
+
 def test_documented_topic_uris_requires_url_in_topic_block():
   sql = """-- Placeholders:
 --   TOPIC - full Pub/Sub topic URI
@@ -523,6 +558,17 @@ def test_documented_topic_uris_extracts_uppercase_scheme():
       valid_uri,
       uppercase_uri,
   ]
+  with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+def test_documented_topic_uris_rejects_uppercase_https_scheme():
+  uri = "HTTPS://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {uri}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
   with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
     _assert_topic_placeholder_documented(sql, "example.sql")
 
@@ -621,6 +667,7 @@ def test_full_topic_uri_accepts_valid_shape(uri):
             "https://pubsub.googleapis.com/projects/PROJECT>/topics/"
             "agent-alerts"
         ),
+        "https://pubsub.googleapis.com/projects/<>/topics/<topic>",
         "projects/PROJECT/topics/agent-alerts",
         "http://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts",
         "https://example.com/projects/PROJECT/topics/agent-alerts",
