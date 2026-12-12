@@ -136,7 +136,7 @@ class TraceEvent:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
         attributes = {}
-    elif not isinstance(attributes, dict):
+    if not isinstance(attributes, dict):
       attributes = {}
 
     event_type = row.get("event_type", "UNKNOWN")

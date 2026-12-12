@@ -683,6 +683,14 @@ class TestSpan:
 
     assert span.attributes == {}
 
+  @pytest.mark.parametrize("attributes", ["[]", "false", "null", "0", '""'])
+  def test_from_bigquery_row_normalizes_serialized_non_dict_attributes(
+      self, attributes
+  ):
+    span = Span.from_bigquery_row({"attributes": attributes})
+
+    assert span.attributes == {}
+
   @pytest.mark.parametrize(
       "value, expected",
       [
