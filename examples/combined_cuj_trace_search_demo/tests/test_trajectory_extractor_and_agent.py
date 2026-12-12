@@ -30,6 +30,7 @@ import tempfile
 import threading
 import types
 from types import SimpleNamespace
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -25211,6 +25212,1462 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         5,
     )
 
+  def test_pem_tiny_tail_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+
+    def assert_all_paths(elems: list[str], expected: list[str]) -> None:
+      self.assertEqual(scrub_data(elems), expected)
+      self.assertEqual(
+          json.loads(scrub_text(json.dumps(elems))),
+          expected,
+      )
+      self.assertEqual(scrub_text("\n".join(elems)), "\n".join(expected))
+      large = json.loads(scrub_text(json.dumps(padding + elems)))
+      self.assertEqual(large[len(padding) :], expected)
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    for tiny_tail, following, expected in (
+        (
+            "ABC",
+            "NotFound\nmake: Error 1",
+            ["[REDACTED]", "NotFound\nmake: Error 1"],
+        ),
+        (
+            "404",
+            "NotFound\nmake: *** [deploy] Error 1",
+            ["[REDACTED]", "NotFound\nmake: *** [deploy] Error 1"],
+        ),
+        (
+            "123",
+            "NotFound\n-----END PRIV",
+            ["[REDACTED]", "NotFound\n-----END PRIV"],
+        ),
+    ):
+      with self.subTest(tiny_tail=tiny_tail, following=following):
+        assert_all_paths([begin, body, tiny_tail, following], expected)
+
+    for label, elems, expected in (
+        (
+            "blank_lines_before_digit",
+            [begin, f"{body}\n\n\n404\nmake: *** Error 1"],
+            ["[REDACTED]\n\n\n404\nmake: *** Error 1"],
+        ),
+        (
+            "blank_lines_after_footer",
+            [begin, body, "123", "-----END PRIV\n\nmake: Error 1"],
+            ["[REDACTED]\n\nmake: Error 1"],
+        ),
+    ):
+      with self.subTest(blank_line_case=label):
+        assert_all_paths(elems, expected)
+
+    for label, elem in (
+        ("tab_before_newline", f"{body}\t\nmake: x"),
+        ("form_feed_before_newline", f"{body}\x0c\nmake: x"),
+    ):
+      with self.subTest(tail_separator=label):
+        assert_all_paths(
+            [begin, elem],
+            ["[REDACTED]\nmake: x"],
+        )
+
+    unicode_digits = "٤٠٤"
+    unicode_elems = [begin, body, unicode_digits, "-----END PRIV"]
+    self.assertFalse(te_mod._ends_with_pem_digit_tail(unicode_digits))
+    self.assertFalse(
+        te_mod._is_pem_digit_tail_before_text(unicode_digits, "NotFound")
+    )
+    assert_all_paths(
+        unicode_elems,
+        ["[REDACTED]", unicode_digits, "-----END PRIV"],
+    )
+
+  def test_pem_round_two_review_regressions(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+
+    def assert_all_paths(
+        elems: list[str],
+        expected: list[str],
+        *,
+        text_expected: str | None = None,
+    ) -> None:
+      self.assertEqual(scrub_data(elems), expected)
+      self.assertEqual(
+          json.loads(scrub_text(json.dumps(elems))),
+          expected,
+      )
+      large = json.loads(scrub_text(json.dumps(padding + elems)))
+      self.assertEqual(large[len(padding) :], expected)
+      self.assertEqual(
+          scrub_text("\n".join(elems)),
+          "\n".join(expected) if text_expected is None else text_expected,
+      )
+
+    for following in (
+        '"Not Found"',
+        'File "app.py", line 42',
+        'POST "/api/auth" failed',
+    ):
+      with self.subTest(quoted_following_line=following):
+        assert_all_paths(
+            [begin, body, "404", following],
+            ["[REDACTED]", "404", following],
+        )
+
+    closing_quotes = '"""'
+    assert_all_paths(
+        [begin, body, "123", closing_quotes],
+        ["[REDACTED]", closing_quotes],
+    )
+    for plaintext, expected in (
+        (
+            f'key = """{begin}\n{body}\n123\n"""\nprint(key)\n',
+            'key = """[REDACTED]\n"""\nprint(key)\n',
+        ),
+        (
+            f'KEY="{begin}\n{body}\n123\n";\n',
+            'KEY="[REDACTED]\n";\n',
+        ),
+    ):
+      with self.subTest(punctuation_only_closer=plaintext[:4]):
+        self.assertEqual(scrub_text(plaintext), expected)
+
+    api_key = "AIzaSyDaGmWKa4JsXZ321098765432109876543"
+    complete_pem = f"{begin}\n{body}\n-----END PRIVATE KEY-----"
+    for tail, following, text_expected in (
+        ("404", api_key, None),
+        ("123", complete_pem, "[REDACTED]"),
+    ):
+      with self.subTest(secret_after_digit_tail=following[:10]):
+        assert_all_paths(
+            [begin, body, tail, following],
+            ["[REDACTED]", "[REDACTED]"],
+            text_expected=text_expected,
+        )
+
+    footer_like = "-----END PRIV\x85make: Error 1 details"
+    elems = [begin, body, "123", footer_like]
+    expected_elems = ["[REDACTED]", footer_like]
+    self.assertEqual(scrub_data(elems), expected_elems)
+    self.assertEqual(
+        json.loads(scrub_text(json.dumps(elems))),
+        expected_elems,
+    )
+    self.assertEqual(
+        scrub_text("\n".join(elems)),
+        "\n".join(expected_elems),
+    )
+
+    for sep in ("\r\n", "\r"):
+      with self.subTest(separator=repr(sep), layout="single"):
+        value = begin + sep + body + sep + sep + "make: *** Error 1"
+        expected = "[REDACTED]" + sep + sep + "make: *** Error 1"
+        self.assertEqual(scrub_data([value]), [expected])
+        self.assertEqual(
+            json.loads(scrub_text(json.dumps([value]))),
+            [expected],
+        )
+        self.assertEqual(scrub_text(value), expected)
+      with self.subTest(separator=repr(sep), layout="split"):
+        elems = [begin, body + sep + sep + "make: *** Error 1"]
+        expected_elems = ["[REDACTED]" + sep + sep + "make: *** Error 1"]
+        self.assertEqual(scrub_data(elems), expected_elems)
+        self.assertEqual(
+            json.loads(scrub_text(json.dumps(elems))),
+            expected_elems,
+        )
+        self.assertEqual(
+            scrub_text("\n".join(elems)),
+            expected_elems[0],
+        )
+
+  def test_pem_round_four_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    direct_prefix = "x" * 525_312
+
+    def assert_all_paths(elems: list[str], expected: list[str]) -> None:
+      self.assertEqual(scrub_data(elems), expected)
+      self.assertEqual(
+          json.loads(scrub_text(json.dumps(elems))),
+          expected,
+      )
+      large_raw = json.dumps(padding + elems)
+      self.assertGreater(len(large_raw), 131_072)
+      large = json.loads(scrub_text(large_raw))
+      self.assertEqual(large[len(padding) :], expected)
+      self.assertEqual(scrub_text("\n".join(elems)), "\n".join(expected))
+
+    def assert_direct_paths(follower: str, *, keeps_digit: bool) -> None:
+      value = f"{begin}\n{body}\n123\n{follower}"
+
+      def escape_json(value: str) -> str:
+        return json.dumps(value)[1:-1]
+
+      unclosed = '{"msg": "' + escape_json(value)
+      double = escape_json(escape_json(value)) + r"\",\"ok\":true}"
+      large = json.loads(
+          scrub_text(json.dumps({"msg": direct_prefix + "\n" + value}))
+      )["msg"]
+      self.assertEqual("123" in scrub_text(unclosed), keeps_digit)
+      self.assertEqual("123" in scrub_text(double), keeps_digit)
+      self.assertEqual("123" in large[len(direct_prefix) :], keeps_digit)
+
+    for source, expected in (
+        (
+            f'KEY="{begin}\n{body}\n123\n"; echo done\n',
+            'KEY="[REDACTED]\n"; echo done\n',
+        ),
+        (
+            f'pem = """{begin}\n{body}\n123\n""".strip()\n',
+            'pem = """[REDACTED]\n""".strip()\n',
+        ),
+        (
+            f'load_key("{begin}\n{body}\n123\n", strict=True)\n',
+            'load_key("[REDACTED]\n", strict=True)\n',
+        ),
+        (
+            f'{{"pem": "{begin}\n{body}\n123\n", "ok": true}}',
+            '{"pem": "[REDACTED]\n", "ok": true}',
+        ),
+        (
+            f"load_key({begin}\n{body}\n123\nMIIEabcdefgh)",
+            "load_key([REDACTED]\nMIIEabcdefgh)",
+        ),
+    ):
+      with self.subTest(closing_delimiter=source[-24:]):
+        assert_all_paths([source], [expected])
+
+    for following in (
+        '"; echo done',
+        '""".strip()',
+        '", strict=True)',
+        '", "ok": true}',
+        "'; echo done",
+        '"""diagnostic',
+    ):
+      with self.subTest(closing_follower=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", following],
+        )
+
+    for following in (
+        "Not Found",
+        "make: *** [deploy] Error 1",
+        "make: Error 1",
+        '"Not Found"',
+        'File "app.py", line 42',
+        'POST "/api/auth" failed',
+        "[ERROR] connection refused",
+        "Error: connection reset",
+        'open "/etc/ssl/key.pem": permission denied',
+    ):
+      with self.subTest(diagnostic_quotes=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", "123", following],
+        )
+        assert_direct_paths(following, keeps_digit=True)
+
+    timestamped_tag = "[2026-12-08 10:00] started"
+    assert_all_paths(
+        [begin, body, "123", timestamped_tag],
+        ["[REDACTED]", timestamped_tag],
+    )
+    assert_direct_paths(timestamped_tag, keeps_digit=False)
+
+    assert_all_paths(
+        [begin, body, "123", 'status="not found"'],
+        ["[REDACTED]", 'status="not found"'],
+    )
+
+    for following in (
+        "NotFound",
+        "Test",
+        "sigAbc12",
+        "SigXyZ12",
+        "SigKill",
+        "Open",
+        "Init",
+        "Info",
+        "Pass",
+        "Warn",
+        "Fail",
+        "eintr",
+        "Eperm",
+        "Http404",
+        'MIIEabcdefgh"',
+        "MIIEabcdefgh)",
+        "MIIEabcdefgh,",
+        "MIIEabcdefgh;",
+        "MIIEabcdefgh}",
+        "MIIEabcdefgh</key>",
+        'QUJD "x"',
+        '"MIIEabcdefgh"',
+        "'QUJDREVGR0g='",
+        '"MIIEabcdefgh",',
+        'abcd=="',
+        'ok"',
+        'QUJD"; x',
+        "MIIEabcdefgh\\",
+        '"ok',
+        '"abc',
+    ):
+      with self.subTest(key_like_or_unclosed_quote=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", following],
+        )
+        assert_direct_paths(following, keeps_digit=False)
+
+    for source, expected in (
+        (
+            f'KEY="{begin}\n{body}\n123\nBBBBcccc"; echo done',
+            'KEY="[REDACTED]\nBBBBcccc"; echo done',
+        ),
+        (
+            f'{{"pem": "{begin}\n{body}\n123\nAB", "ok": true}}',
+            '{"pem": "[REDACTED]\nAB", "ok": true}',
+        ),
+    ):
+      with self.subTest(key_like_prefix_in_element=source[-24:]):
+        assert_all_paths([source], [expected])
+
+    escaped_boundary_secret = r"Not\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    assert_all_paths(
+        [begin, body, "123", escaped_boundary_secret],
+        ["[REDACTED]", escaped_boundary_secret],
+    )
+
+    multiline_follower = "Not Found\nghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    assert_all_paths(
+        [begin, body, "123", multiline_follower],
+        ["[REDACTED]", "123", "Not Found\n[REDACTED]"],
+    )
+
+    assert_all_paths(
+        [begin, body, "123", r"\"Not Found\""],
+        ["[REDACTED]", r"\"Not Found\""],
+    )
+
+    leading_breaks = tuple(
+        char + "Not Found" for char in sorted(te_mod._BOUNDARY_LINE_BREAKS)
+    ) + ("\r\nNot Found", " \nNot Found", "\n \r\nNot Found")
+    for leading_break in leading_breaks:
+      with self.subTest(leading_break=repr(leading_break)):
+        keeps_digit = leading_break.lstrip(" ").startswith("\n")
+        expected = ["[REDACTED]"]
+        if keeps_digit:
+          expected.append("123")
+        expected.append(leading_break)
+        assert_all_paths(
+            [begin, body, "123", leading_break],
+            expected,
+        )
+        assert_direct_paths(leading_break, keeps_digit=keeps_digit)
+
+    for literal_escape in (
+        r"Not Found\rghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+        r"\nMIIEabcdefgh[MIIEabcdefgh",
+        r"\n\nFoundghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+        r"\n[Not{",
+    ):
+      with self.subTest(literal_escape=literal_escape[:16]):
+        assert_all_paths(
+            [begin, body, "123", literal_escape],
+            ["[REDACTED]", literal_escape],
+        )
+        assert_direct_paths(literal_escape, keeps_digit=False)
+
+    for following in ('["value"]', '{"key": 1}', "[{", "[[", "{}", "[]"):
+      with self.subTest(json_looking_follower=following):
+        assert_all_paths(
+            [begin, body, "123", following],
+            ["[REDACTED]", following],
+        )
+
+    long_follower = "diagnostic " + ("x" * 4096)
+    assert_all_paths(
+        [begin, body, "123", long_follower],
+        ["[REDACTED]", long_follower],
+    )
+
+    jwt = "eyJhbGciOiJIUzI1NiJ9." "eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature"
+    complete_pem = f"{begin}\n{body}\n-----END PRIVATE KEY----- trailer"
+    for secret in (
+        "ghp_1234567890abcdef1234567890abcdef",
+        "sk-proj-1234567890abcdef1234567890abcdef",
+        "AIzaSyDaGmWKa4JsXZ321-0987654321_098765",
+        "ya29.a0AfH6SMC_1234567890-abcdef",
+        jwt,
+    ):
+      with self.subTest(secret_follower=secret[:12]):
+        assert_all_paths(
+            [begin, body, "123", secret],
+            ["[REDACTED]", "[REDACTED]"],
+        )
+
+    elems = [begin, body, "123", complete_pem]
+    expected = ["[REDACTED]", "[REDACTED] trailer"]
+    self.assertEqual(scrub_data(elems), expected)
+    self.assertEqual(json.loads(scrub_text(json.dumps(elems))), expected)
+    large = json.loads(scrub_text(json.dumps(padding + elems)))
+    self.assertEqual(large[len(padding) :], expected)
+    self.assertEqual(scrub_text("\n".join(elems)), "[REDACTED] trailer")
+
+    for whitespace in ("\t", "\f", "\u00a0", "\b", "\r"):
+      with self.subTest(escaped_whitespace=repr(whitespace)):
+        assert_all_paths(
+            [begin, body, "123", whitespace],
+            ["[REDACTED]", whitespace],
+        )
+
+    for follower in ("ok", r"\u0041", '{"status": "ok"}'):
+      with self.subTest(ambiguous_follower=follower):
+        assert_all_paths(
+            [begin, body, "123", follower],
+            ["[REDACTED]", follower],
+        )
+
+    for follower in (
+        r"\", \"status\": \"ok\"}",
+        r"\\\"embedded quote",
+    ):
+      with self.subTest(escaped_quote_follower=follower):
+        assert_all_paths(
+            [begin, body, "123", follower],
+            ["[REDACTED]", follower],
+        )
+
+    for secret, scrubbed_secret in (
+        ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+        (
+            "Authorization: Token abcdefghijklmnop",
+            "Authorization: [REDACTED] [REDACTED]",
+        ),
+        ("password: hunter2secret", "password: [REDACTED]"),
+        ("token: abcdefghijklmnopqrstuvwxyz012345", "token: [REDACTED]"),
+        ("Cookie: session=abcdefghijklmnopqrstuvwxyz", "Cookie: [REDACTED]"),
+        (
+            "url: https://user:pass@example.com/x",
+            "url: https://user:[REDACTED]@example.com/x",
+        ),
+        ("END PRIVATE KEY-----", "END PRIVATE KEY-----"),
+        ("PRIVATE KEY-----", "PRIVATE KEY-----"),
+        ("DEK-Info: AES", "DEK-Info: AES"),
+        ("DEK: AES", "DEK: AES"),
+        ("Proc-Type: 4,ENCRYPTED", "Proc-Type: 4,ENCRYPTED"),
+        (
+            "Bearer: abcdefghijklmnopqrstuvwx",
+            "Bearer: abcdefghijklmnopqrstuvwx",
+        ),
+        ("AWS AKIAABCDEFGHIJKLMNOP", "AWS AKIAABCDEFGHIJKLMNOP"),
+        ("private key ok", "private key ok"),
+    ):
+      with self.subTest(prefixed_secret_follower=secret[:13]):
+        assert_all_paths(
+            [begin, body, "123", secret],
+            ["[REDACTED]", scrubbed_secret],
+        )
+
+  def test_pem_round_four_escaped_fallback_regressions(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    double_escaped = begin + r"\\n" + body + r"\\n123\\n\",\"status\":\"ok\"}"
+    expected = r"[REDACTED]\\n\",\"status\":\"ok\"}"
+    self.assertEqual(scrub_text(double_escaped), expected)
+
+    prefix = "x" * 525_312
+
+    for whitespace in "\t\f\v\x1c\x1d\x1e\x85\u00a0\u2028\u2029":
+      with self.subTest(large_json_whitespace=repr(whitespace)):
+        value = f"{prefix}\n{begin}\n{body}\n123\n{whitespace}"
+        scrubbed = json.loads(scrub_text(json.dumps({"msg": value})))
+        self.assertNotIn("123", scrubbed["msg"])
+        self.assertNotIn(body, scrubbed["msg"])
+
+    large_escaped_secret = (
+        f"{prefix}\n{begin}\n{body}\n123\n"
+        r"Not\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    )
+    scrubbed_large = json.loads(
+        scrub_text(json.dumps({"msg": large_escaped_secret}))
+    )["msg"]
+    self.assertNotIn("123", scrubbed_large)
+    self.assertNotIn(body, scrubbed_large)
+
+    for escape in (
+        r"\t",
+        r"\f",
+        r"\u00a0",
+        r"\b",
+        r"\r",
+        r"\u0041",
+        r"\\t",
+        r"\\u00a0",
+        r"\u 00a",
+        r"\u+00a",
+        r"\u0_0a",
+    ):
+      with self.subTest(unclosed_json_escape=escape):
+        unclosed = '{"msg": "' + begin + r"\n" + body + r"\n123\n" + escape
+        expected_unclosed = '{"msg": "[REDACTED]' + r"\n" + escape
+        self.assertEqual(scrub_text(unclosed), expected_unclosed)
+
+    unclosed_secret = (
+        '{"msg": "'
+        + begin
+        + r"\n"
+        + body
+        + r"\n123\nNot\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    )
+    self.assertNotIn("123", scrub_text(unclosed_secret))
+
+    for quote_tail, keeps_digit in (
+        (r"\"Not Found\"", True),
+        (r"\"ok", False),
+        (r"\"abc", False),
+    ):
+      with self.subTest(unclosed_escaped_quote=quote_tail):
+        unclosed = '{"msg": "' + begin + r"\n" + body + r"\n123\n" + quote_tail
+        self.assertEqual("123" in scrub_text(unclosed), keeps_digit)
+
+  def test_pem_round_five_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    secret = "ghp_abcdefghijklmnopqrstuvwxyzABCDEF"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_prefix = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(followers: list[str]) -> dict[str, str]:
+      elems = [begin, body, "123", *followers]
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      unclosed = scrub_text('{"msg": "' + escape_json(value))
+      double = scrub_text(escape_json(escape_json(value)) + r"\",\"ok\":true}")
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "unclosed": unclosed,
+          "double": double,
+      }
+
+    def assert_digit_redacted(followers: list[str]) -> None:
+      for path, output in all_path_outputs(followers).items():
+        with self.subTest(path=path, followers=repr(followers)[:60]):
+          self.assertNotIn("123", output)
+          self.assertNotIn(body, output)
+
+    def assert_digit_kept(follower: str) -> None:
+      for path, output in all_path_outputs([follower]).items():
+        with self.subTest(path=path, follower=follower):
+          self.assertIn("123", output)
+          self.assertNotIn(body, output)
+
+    for boundary_escape in (
+        rf"\fNot Found\f{secret}",
+        rf"\u000aNot Found\u000a{secret}",
+        rf"\\fNot Found\\f{secret}",
+        rf"\\u000aNot Found\\u000a{secret}",
+    ):
+      assert_digit_redacted([boundary_escape])
+
+    for literal_break in (r"\nNot Found", r"\rNot Found", r"\\nNot Found"):
+      assert_digit_redacted([literal_break])
+
+    for whitespace_followers in (
+        ["\t\nNot Found"],
+        ["\u00a0\nNot Found"],
+        ["\t", "Not Found"],
+        ["\u00a0", "Not Found"],
+        ["\f", "Not Found"],
+        ["\v", "Not Found"],
+        [r"\t", "Not Found"],
+        [r"\u00a0", "Not Found"],
+        [("\n" * 4096) + "Not Found"],
+        [("\n" * 4097) + "Not Found"],
+    ):
+      assert_digit_redacted(whitespace_followers)
+
+    for container_follower in (
+        'Error: payload {\n"password": "secret"\n}',
+        'make: config {\n"token": "secret"\n}',
+    ):
+      assert_digit_redacted([container_follower])
+
+    for quote_follower in (
+        'AB "; echo "done"',
+        'AB ", "next")',
+        '"or "x" or "y"',
+        'Not Found"',
+    ):
+      assert_digit_redacted([quote_follower])
+
+    for diagnostic in (
+        "Not Found",
+        '"Not Found"',
+        "make: *** [deploy] Error 1",
+        'File "app.py", line 42',
+        "[ERROR] connection refused",
+        'POST "/api/auth" failed',
+    ):
+      assert_digit_kept(diagnostic)
+
+    for direct_follower, keeps_digit in (
+        (rf"\fNot Found\f{secret}", False),
+        (r"\nNot Found", False),
+        ('Error: payload {\n"password": "secret"\n}', False),
+        ('AB "; echo "done"', False),
+        ("Not Found", True),
+    ):
+      direct_value = "\n".join([begin, body, "123", direct_follower])
+      direct_output = json.loads(
+          scrub_text(json.dumps({"msg": direct_prefix + "\n" + direct_value}))
+      )["msg"]
+      self.assertEqual("123" in direct_output, keeps_digit)
+      self.assertNotIn(body, direct_output)
+
+    for ascii_blank_followers in (
+        ["", "Not Found"],
+        ["   ", "Not Found"],
+        ["\nNot Found"],
+    ):
+      for output in all_path_outputs(ascii_blank_followers).values():
+        self.assertIn("123", output)
+
+    for split_escape in (
+        rf"Not Found\n{secret}",
+        rf"Not Found\r{secret}",
+        rf"Not Found\\n{secret}",
+    ):
+      assert_digit_redacted([split_escape])
+
+    safe_peek = [
+        begin,
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+        "HTTP200",
+        " " * 5000,
+        "Zm9vYmFyYmF6cXV4cXV1eHh5eg+/abc",
+        "tail text",
+    ]
+    self.assertEqual(scrub_data(safe_peek), ["[REDACTED]", "tail text"])
+
+    observed_lengths: list[int] = []
+    bounded_follower = te_mod._bounded_pem_follower_from_strings
+
+    def record_bounded_input(
+        items: list[str], idx: int, **kwargs: object
+    ) -> str | None:
+      observed_lengths.extend(len(item) for item in items)
+      return bounded_follower(items, idx, **kwargs)
+
+    repeated_tail = "\n".join([begin, body, "123", "Not Found", "x" * 10_000])
+    with mock.patch.object(
+        te_mod,
+        "_bounded_pem_follower_from_strings",
+        side_effect=record_bounded_input,
+    ):
+      te_mod._scan_pem_truncated_tail_offset(repeated_tail, len(begin))
+    self.assertTrue(observed_lengths)
+    self.assertLessEqual(
+        max(observed_lengths), te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2
+    )
+
+    assert_digit_kept("\nNot Found" + " ab" * 1000)
+    assert_digit_redacted(["\nNot Found" + " ab" * 1400])
+
+    for boundary in ("\f", "\x1c", "\u2028"):
+      assert_digit_redacted([f"Not Found{boundary}{secret}"])
+
+    for output in all_path_outputs(["\n", "Not Found"]).values():
+      self.assertIn("123", output)
+      self.assertNotIn(body, output)
+    for output in all_path_outputs(["\r\n", "\n\n", "Not Found"]).values():
+      self.assertNotIn("123", output)
+      self.assertNotIn(body, output)
+
+    split_line_elems = [begin, body, "123\nError", ": details"]
+    split_line_expected = ["[REDACTED]\nError", ": details"]
+    self.assertEqual(scrub_data(split_line_elems), split_line_expected)
+    self.assertEqual(
+        json.loads(scrub_text(json.dumps(split_line_elems))),
+        split_line_expected,
+    )
+    split_line_large = json.loads(
+        scrub_text(json.dumps(padding + split_line_elems))
+    )
+    self.assertEqual(split_line_large[len(padding) :], split_line_expected)
+    self.assertEqual(
+        scrub_text("\n".join(split_line_elems)),
+        "\n".join(split_line_expected),
+    )
+
+  def test_pem_round_six_review_regressions_match_all_paths(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit_redacted(elems: list[str]) -> None:
+      outputs = all_path_outputs(elems)
+      allowed_body_count = sum(elem.count(body) for elem in elems[3:])
+      self.assertEqual(len(outputs), 10)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:70]):
+          self.assertNotIn("123", output)
+          self.assertLessEqual(output.count(body), allowed_body_count)
+
+    def assert_digit_kept(follower: str) -> None:
+      outputs = all_path_outputs([begin, body, "123", follower])
+      self.assertEqual(len(outputs), 10)
+      for path, output in outputs.items():
+        with self.subTest(path=path, follower=follower):
+          self.assertIn("123", output)
+          self.assertNotIn(body, output)
+
+    for follower in (
+        "Error: password:\nhunter2secret",
+        "Error: Authorization:\nBearer abcdefghijklmnop",
+        "Error: token=\nabcdefghijklmnop",
+        "Error: password:",
+        "Error: ghp_short",
+        "Error: Basic\ndXNlcjpwYXNz",
+        "[INFO] Basic\ndXNlcjpwYXNz",
+        'AB "; echo "hi\nnext"',
+        "Error: MIIEOWIBAAKCAQ=",
+    ):
+      assert_digit_redacted([begin, body, "123", follower])
+
+    for follower in (
+        "\n" + "Not Found" + (" " * 4087) + "\nmore",
+        ("\n" * 4088) + "Not Found\nmore",
+    ):
+      assert_digit_redacted([begin, body, "123", follower])
+
+    assert_digit_redacted([begin, body, "123\n" + ("\n" * 4088), "Not Found"])
+
+    for follower, digit_kept in (
+        ("[user:hunter2] failed", False),
+        ('open "/x/pass=abc": denied', False),
+        ("[user=hunter2] failed", False),
+        ("[api_key:abcdefghijklmnop] failed", False),
+        ("[Token] denied", False),
+        ("[10:32:01 worker/3] delayed", False),
+        ('open "/x/user:hunter2": denied', False),
+        ('open "/x/token=abcdefghijklmnop": denied', False),
+        ('open "/x/Basic": denied', False),
+        ('open "/etc/app.conf": permission denied', True),
+    ):
+      if digit_kept:
+        assert_digit_kept(follower)
+      else:
+        assert_digit_redacted([begin, body, "123", follower])
+
+    for diagnostic in (
+        "Not Found",
+        '"Not Found"',
+        "make: *** [deploy] Error 1",
+        'File "app.py", line 42',
+        "[ERROR] connection refused",
+        "[INFO] retry scheduled",
+        'POST "/api/auth" failed',
+        "Error: connection refused",
+        'open "/etc/app.conf": permission denied',
+    ):
+      assert_digit_kept(diagnostic)
+
+    long_follower = "A" * 65_536
+    scan_fallback = te_mod._scan_pem_fallback_line
+    with mock.patch.object(
+        te_mod, "_scan_pem_fallback_line", wraps=scan_fallback
+    ) as bounded_scan:
+      follower = te_mod._bounded_pem_fallback_follower(
+          long_follower, 0, escape_depth=0
+      )
+    self.assertIsNone(follower)
+    self.assertEqual(
+        bounded_scan.call_args.kwargs["stop"],
+        te_mod._MAX_PEM_FOLLOWER_LINE_CHARS + 2,
+    )
+
+  def test_pem_boundary_kv_operator_and_unicode_fallback_path_parity(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQ"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      large_member = json.loads(
+          scrub_text(json.dumps({"msg": direct_padding + "\n" + value}))
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "large_member_525k": large_member,
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit(elems: list[str], *, visible: bool) -> None:
+      outputs = all_path_outputs(elems)
+      self.assertEqual(len(outputs), 11)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:70]):
+          self.assertEqual("404" in output, visible)
+          self.assertNotIn(body, output)
+
+    assert_digit(
+        [begin, body, "404\n" + ("\n" * 2044) + "Not Found"],
+        visible=True,
+    )
+    exact_limit = "Not Found" + (" " * 4087)
+    assert_digit([begin, body, "404", exact_limit, "more"], visible=True)
+    assert_digit(
+        [f"{begin}\n{body}\n404", exact_limit],
+        visible=True,
+    )
+
+    for follower in (
+        "Error: password is\nhunter2secret",
+        "Error: credentials are\nhunter2secret",
+        'AB " && echo "hi\nnext"',
+        'AB " || echo "hi\nnext"',
+        'AB " | echo "hi\nnext"',
+        'AB ", echo "hi\nnext"',
+        'AB " + echo "hi\nnext"',
+        'AB """ + """hi\nnext"""',
+        "make: *** [sk-x] Error 1",
+        "make: *** [ghp_x] Error 1",
+    ):
+      assert_digit([begin, body, "404", follower], visible=False)
+
+    surrogate_follower = "Not Found" + (" " * 4086) + "\U0001f600"
+    assert_digit(
+        [begin, body, "404", surrogate_follower],
+        visible=True,
+    )
+    self.assertEqual(
+        te_mod._decode_one_json_escape_level(r"\ud83d\ude00"),
+        "\U0001f600",
+    )
+
+    unicode_blank_value = "\n".join([begin, body, "404", "\u00a0", "Not Found"])
+    oversized_payload = json.dumps(
+        {"msg": direct_padding + "\n" + unicode_blank_value}
+    )
+    oversized_output = json.loads(scrub_text(oversized_payload))["msg"]
+    self.assertNotIn("404", oversized_output)
+    self.assertNotIn(body, oversized_output)
+    self.assertIn("Not Found", oversized_output)
+    self.assertIn(direct_padding, oversized_output)
+
+    for diagnostic in (
+        "Not Found",
+        '"Not Found"',
+        "make: *** [deploy] Error 1",
+        'File "app.py", line 42',
+        "[ERROR] connection refused",
+        'POST "/api/auth" failed',
+        "Error: connection refused",
+    ):
+      assert_digit([begin, body, "404", diagnostic], visible=True)
+
+  def test_pem_oversized_unicode_quotes_and_tail_eol_path_parity(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str) -> str:
+      return json.dumps(value)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      large_member = json.loads(
+          scrub_text(json.dumps({"msg": direct_padding + "\n" + value}))
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "large_member_525k": large_member,
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit(elems: list[str], *, visible: bool) -> None:
+      outputs = all_path_outputs(elems)
+      self.assertEqual(len(outputs), 11)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:80]):
+          self.assertEqual("404" in output, visible)
+          self.assertNotIn(body, output)
+
+    for header_space in ("\u00a0", "\u2003"):
+      assert_digit(
+          [
+              f"-----BEGIN{header_space}PRIVATE KEY-----",
+              body,
+              "404",
+              header_space,
+              "Not Found",
+          ],
+          visible=False,
+      )
+      for header in (
+          f"-----BEGIN{header_space}RSA{header_space}PRIVATE KEY-----",
+          f"-----BEGIN RSA{header_space}PRIVATE KEY-----",
+          f"-----BEGIN PRIVATE{header_space}KEY-----",
+      ):
+        assert_digit(
+            [header, body, "404", header_space, "Not Found"],
+            visible=False,
+        )
+
+    odd_escape = r"-----BEGIN\u00a0RSA\u2003PRIVATE KEY-----"
+    self.assertEqual(
+        te_mod._normalize_pem_header_unicode_spaces(odd_escape),
+        "-----BEGIN RSA PRIVATE KEY-----",
+    )
+    even_escape = r"-----BEGIN\\u00a0RSA PRIVATE KEY-----"
+    self.assertEqual(
+        te_mod._normalize_pem_header_unicode_spaces(even_escape), even_escape
+    )
+
+    exact_limit = "Not Found" + (" " * 4087)
+    assert_digit([begin, body, "404\n", exact_limit], visible=False)
+    assert_digit([f"{begin}\n{body}\n404\n", exact_limit], visible=False)
+
+    for follower in (
+        "password is\nhunter2secret",
+        "credentials are\ntopsecret123",
+        '"password is"\nhunter2secret',
+        "Error: password\u00a0is\nhunter2secret",
+        'AB "), print("hi\nnext"',
+        'AB " or "hi',
+        "Error: Authorization\nBearer abcdefghijklmnop",
+        "Error: X-Api-Key\nabcdefghijklmnop",
+        "Error: MIIEOWIBAAKCAQ",
+    ):
+      assert_digit([begin, body, "404", follower], visible=False)
+
+    surrogate_follower = (
+        "Not Found " + ("\U0001f600" * 2048) + "  Bearer SUPERSECRETTOKEN"
+    )
+    assert_digit([begin, body, "404", surrogate_follower], visible=False)
+    assert_digit(
+        [begin, body, "404", 'File "app.py", line 42, in "main"'],
+        visible=True,
+    )
+
+    benign = (
+        direct_padding
+        + "\nhello\u00a0world\n"
+        + "Note: keys start with -----BEGIN and end cleanly.\nNot Found"
+    )
+    benign_output = json.loads(scrub_text(json.dumps({"msg": benign})))["msg"]
+    self.assertIn(direct_padding, benign_output)
+    self.assertIn("Not Found", benign_output)
+
+  def test_pem_complete_headers_surrogates_quotes_and_eol_path_parity(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_data = te_mod.scrub_sensitive_data
+    scrub_text = te_mod.scrub_sensitive_text
+    begin = "-----BEGIN PRIVATE KEY-----"
+    end = "-----END PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    padding = ["safe log row " + ("x" * 200) for _ in range(700)]
+    object_padding = "x" * 140_000
+    direct_padding = "x" * 525_312
+
+    def escape_json(value: str, *, ensure_ascii: bool = True) -> str:
+      return json.dumps(value, ensure_ascii=ensure_ascii)[1:-1]
+
+    def all_path_outputs(elems: list[str]) -> dict[str, str]:
+      value = "\n".join(elems)
+      large_arr = json.loads(scrub_text(json.dumps(padding + elems)))
+      escaped_raw = escape_json(json.dumps(padding + elems))
+      escaped_arr = json.loads(json.loads('"' + scrub_text(escaped_raw) + '"'))
+      small_utf8 = json.loads(scrub_text(json.dumps(elems, ensure_ascii=False)))
+      large_obj = json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"]
+      large_member_ascii = json.loads(
+          scrub_text(json.dumps({"msg": direct_padding + "\n" + value}))
+      )["msg"]
+      large_member_utf8 = json.loads(
+          scrub_text(
+              json.dumps(
+                  {"msg": direct_padding + "\n" + value},
+                  ensure_ascii=False,
+              )
+          )
+      )["msg"]
+      return {
+          "data": "\n".join(scrub_data(elems)),
+          "small_arr": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+          "small_arr_utf8": "\n".join(small_utf8),
+          "large_arr": "\n".join(large_arr[len(padding) :]),
+          "escaped_large_arr": "\n".join(escaped_arr[len(padding) :]),
+          "plain": scrub_text(value),
+          "small_obj": json.loads(scrub_text(json.dumps({"msg": value})))[
+              "msg"
+          ],
+          "large_obj": large_obj,
+          "direct_525k": scrub_text(direct_padding + "\n" + value),
+          "large_member_525k": large_member_ascii,
+          "large_member_525k_utf8": large_member_utf8,
+          "unclosed": scrub_text('{"msg": "' + escape_json(value)),
+          "double": scrub_text(
+              escape_json(escape_json(value)) + r"\",\"ok\":true}"
+          ),
+      }
+
+    def assert_digit(elems: list[str], *, visible: bool) -> None:
+      outputs = all_path_outputs(elems)
+      self.assertEqual(len(outputs), 13)
+      for path, output in outputs.items():
+        with self.subTest(path=path, elems=repr(elems)[:80]):
+          self.assertEqual("404" in output, visible)
+          self.assertNotIn(body, output)
+
+    for follower in (
+        'AB "+x+" ok\nnext',
+        'AB "&&echo" hi\nnext',
+        'AB "||echo" hi\nnext',
+        'AB "|cat" hi\nnext',
+        "AB '+x+' ok\nnext",
+        "AB ` + suffix\nnext",
+        'Status "password"\u00a0is\nhunter2secret',
+        'Error: "password"\u00a0is\nhunter2secret',
+        "Error: 'password'\u00a0is\nhunter2secret",
+        'Error: "secrets"\u00a0are\ntopsecret123',
+        "Error: Password\nhunter2secret",
+        "Error: Cookie\nsession=abcdefgh1234",
+    ):
+      assert_digit([begin, body, "404", follower], visible=False)
+
+    assert_digit(
+        [begin, body, "404", 'File "app.py", line 42, in "main"'],
+        visible=True,
+    )
+    for header in (
+        "-----BEGIN PRIVATE  KEY-----",
+        "-----BEGIN PRIVATE\u00a0\u00a0KEY-----",
+    ):
+      assert_digit([header, body, "404", "Not Found"], visible=True)
+
+    for line_sep in ("\u2028", "\u2029"):
+      assert_digit(
+          [begin, body, "404" + line_sep, "Not Found"],
+          visible=True,
+      )
+    assert_digit(
+        [begin, body, "404\r", "Not Found" + (" " * 4087)],
+        visible=False,
+    )
+
+    safe = "SAFE_LOG_MUST_SURVIVE"
+    second_body = "MIIE2_BODY_SECRET"
+    safe_outputs = all_path_outputs(
+        [
+            begin,
+            body,
+            safe,
+            "-----BEGIN\u00a0PRIVATE KEY-----",
+            second_body,
+            end,
+        ]
+    )
+    for path in ("data", "small_arr", "large_arr", "escaped_large_arr"):
+      output = safe_outputs[path]
+      self.assertIn(safe, output)
+      self.assertNotIn(body, output)
+      self.assertNotIn(second_body, output)
+
+    complete_blocks = (
+        f"{begin}\n# comment\n{body}\n-----END\u00a0PRIVATE KEY-----",
+        (
+            f"{begin}\n{body}\n404\nNot Found\n"
+            "SECOND_SECRET_KEY_BODY\n-----END\u00a0PRIVATE KEY-----"
+        ),
+    )
+    for complete in complete_blocks:
+      for ensure_ascii in (True, False):
+        payload = json.dumps(
+            {"msg": direct_padding + "\n" + complete},
+            ensure_ascii=ensure_ascii,
+        )
+        output = json.loads(scrub_text(payload))["msg"]
+        with self.subTest(complete=complete[:40], ensure_ascii=ensure_ascii):
+          self.assertEqual(output[len(direct_padding) :], "\n[REDACTED]")
+
+    for payload in (
+        "pass\U000e0001word: hunter2secret",
+        f"-----BEGIN\U000e0001 PRIVATE KEY-----\n{body}",
+    ):
+      for ensure_ascii in (True, False):
+        raw = json.dumps(
+            {"msg": direct_padding + "\n" + payload},
+            ensure_ascii=ensure_ascii,
+        )
+        output = json.loads(scrub_text(raw))["msg"]
+        with self.subTest(payload=payload[:20], ensure_ascii=ensure_ascii):
+          self.assertNotIn("hunter2secret", output)
+          self.assertNotIn(body, output)
+
+    self.assertTrue(
+        te_mod._has_disallowed_fallback_escapes(r"\u\ud83d\ude000026")
+    )
+    for label in (
+        "Password",
+        "Secret",
+        "Passphrase",
+        "Cookie",
+        "Set-Cookie",
+        "Api-Key",
+    ):
+      self.assertFalse(
+          te_mod._is_strict_pem_diagnostic_follower(f"Error: {label}")
+      )
+
+    odd_header = (
+        r"-----BEGIN\\\u00a0PRIVATE KEY-----\n"
+        r"MIIEvQSecretTail99\n-----END PRIVATE KEY-----"
+    )
+    self.assertEqual(
+        te_mod._scrub_complete_pem_blocks(odd_header), "[REDACTED]"
+    )
+    literal_header = r"-----BEGIN\\u00a0RSA PRIVATE KEY-----"
+    literal_doc = f"Note: regex {literal_header} is literal"
+    self.assertEqual(scrub_text(literal_doc), literal_doc)
+
+  def test_pem_nested_escapes_unicode_categories_and_header_depth_parity(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    scrub_text = te_mod.scrub_sensitive_text
+    direct_padding = "x" * 525_312
+    nested_html = (
+        '{"msg": "'
+        + direct_padding
+        + " note "
+        + ("\\" * 3)
+        + "u003cscript"
+        + ("\\" * 3)
+        + "u003e tail"
+        + '"}'
+    )
+    self.assertEqual(scrub_text(nested_html), '{"msg": "[REDACTED]"}')
+
+    for codepoint in (0xE0100, 0xF0000, 0x2FFFF):
+      char = chr(codepoint)
+      category = unicodedata.category(char)
+      self.assertNotIn(category[0], "LNPS")
+      for ensure_ascii in (True, False):
+        payload = json.dumps(
+            {"msg": direct_padding + "\npass" + char + "word: hunter2secret"},
+            ensure_ascii=ensure_ascii,
+        )
+        with self.subTest(codepoint=hex(codepoint), ensure_ascii=ensure_ascii):
+          output = json.loads(scrub_text(payload))["msg"]
+          self.assertEqual(output, "[REDACTED]")
+
+    emoji_pair = json.dumps("\U0001f600")[1:-1]
+    self.assertFalse(te_mod._has_disallowed_fallback_escapes(emoji_pair))
+
+    literal_doc = (
+        r"Note: regex -----BEGIN\\u00a0RSA PRIVATE KEY----- is literal; "
+        r"sep is \\n here"
+    )
+    self.assertEqual(scrub_text(literal_doc), literal_doc)
+    nested_block = (
+        r"-----BEGIN\\u00a0PRIVATE KEY-----\\n"
+        r"MIIEvQSecretTail99\\n-----END PRIVATE KEY-----"
+    )
+    self.assertEqual(scrub_text(nested_block), "[REDACTED]")
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    for digit_line in (
+        "12\u2028" + r"\\nError: x",
+        "12\u2029" + r"\\nError: x",
+        "12\u2028\r\nNot Found",
+        "12\u2029\r\nNot Found",
+    ):
+      value = "\n".join((begin, body, digit_line))
+      outputs = (
+          "\n".join(te_mod.scrub_sensitive_data([begin, body, digit_line])),
+          scrub_text(value),
+          json.loads(scrub_text(json.dumps({"msg": value})))["msg"],
+      )
+      for output in outputs:
+        with self.subTest(digit_line=repr(digit_line), output=output):
+          self.assertNotIn("12", output)
+          self.assertNotIn(body, output)
+
+  def test_non_ascii_kv_precheck_scales_linearly(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    payload = '{"msg": "\u00e9' + (" " * 600_000) + r'\u0026x"}'
+    output, elapsed = _timed_scrub_median_sec(
+        te_mod.scrub_sensitive_text, payload, trials=2
+    )
+    self.assertEqual(output, payload.replace(r"\u0026", "&"))
+    self.assertLess(elapsed, 2.0)
+
+    quoted_is = 'msg "\u00e9 this' + (" " * 20_000) + 'x" end'
+    output, elapsed = _timed_scrub_median_sec(
+        te_mod.scrub_sensitive_text, quoted_is, trials=2
+    )
+    self.assertEqual(output, quoted_is)
+    self.assertLess(elapsed, 2.0)
+    self.assertTrue(te_mod._might_contain_kv('"password"\u00a0is\nx'))
+    self.assertFalse(te_mod._might_contain_kv("\u00e9 this" + " " * 50))
+
+  def test_fallback_keeps_combining_marks_like_main(self) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    for text in ("cafe\u0301 here", "love \u2764\ufe0f"):
+      with self.subTest(text=text):
+        self.assertEqual(
+            te_mod._scrub_unescaped_fallback(
+                text, depth=3, fail_closed_escapes=False
+            ),
+            text,
+        )
+    self.assertTrue(
+        te_mod._has_disallowed_fallback_escapes(r"pass\udb40\udd00word")
+    )
+    self.assertFalse(
+        te_mod._has_disallowed_fallback_escapes(r"x \ud83d\ude00 y")
+    )
+
+  def test_shared_fallback_unicode_guards_and_fast_space_norm_parity(
+      self,
+  ) -> None:
+    import analytics.table_guard as tg_mod  # noqa: PLC0415
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    # Shared table_guard supplementary code-point guard (L/N/P/S only).
+    for safe_cp in (0x1F600, 0x1D400, 0x1D7CE, 0x10100):
+      self.assertTrue(
+          tg_mod.is_safe_fallback_supplementary_codepoint(safe_cp),
+          hex(safe_cp),
+      )
+    for unsafe_cp in (
+        0xE0001,
+        0xE0100,
+        0xE01EF,
+        0xF0000,
+        0x2FFFF,
+        0x11001,
+        0xD800,
+        0x0041,
+        0x110000,
+        -1,
+        True,
+    ):
+      self.assertFalse(
+          tg_mod.is_safe_fallback_supplementary_codepoint(unsafe_cp),
+          repr(unsafe_cp),
+      )
+
+    # Shared table_guard literal non-ASCII fail-closed guard.
+    for allowed_text in (
+        "plain ascii",
+        "cafe\u0301 here",
+        "love \u2764\ufe0f",
+        "line\u2028sep\u2029ok",
+        "emoji \U0001f600 ok",
+    ):
+      self.assertFalse(
+          tg_mod.has_disallowed_fallback_non_ascii_char(allowed_text),
+          repr(allowed_text),
+      )
+    for blocked_text in (
+        "a\u00a0b",
+        "a\u200bb",
+        "a\x85b",
+        "a\U000e0001b",
+        "a\U000e0100b",
+        "a\U000e01efb",
+        "a\U000f0000b",
+        "a\U0002ffffb",
+        "a\ud800b",
+    ):
+      self.assertTrue(
+          tg_mod.has_disallowed_fallback_non_ascii_char(blocked_text),
+          repr(blocked_text),
+      )
+
+    # Single-backslash ASCII fast path matches general Unicode space normalizer.
+    for raw_in, exp_out, exp_smug in (
+        (r"a\u00a0b\u2028c\u2029d", "a b\u2028c\u2029d", False),
+        (r"a\u00A0b\u3000c\u200A", "a b c ", False),
+        (r"a\U00a0b", "a b", False),
+        (r"a\\u00a0b", r"a\\u00a0b", False),
+        (r"a\\\u00a0b", "a\\\\ b", False),
+        (r"a\u0026b\u200bc", r"a\u0026b\u200bc", False),
+        ("a\\\u00a0b", "a\\ b", True),
+        ("a\\\u2028b", "a\\\u2028b", True),
+    ):
+      with self.subTest(raw_in=repr(raw_in)):
+        self.assertEqual(
+            te_mod._normalize_single_layer_unicode_spaces_with_meta(raw_in),
+            (exp_out, exp_smug),
+        )
+    self.assertEqual(
+        te_mod._normalize_single_layer_unicode_spaces_with_meta(
+            r"a\u00a0b\u2028", preserve_hws=True
+        ),
+        ("a\u00a0b\u2028", False),
+    )
+
+    # Fallback PEM header normalization still fails closed on nested escapes
+    # while scrubbing Unicode-spaced PEM blocks cleanly.
+    pem_unicode = (
+        r"-----BEGIN\u00a0PRIVATE\u3000KEY-----\n"
+        r"MIIEvQSecretTail99\n-----END\u00a0PRIVATE KEY-----\nINFO: ok"
+    )
+    self.assertEqual(
+        te_mod._scrub_unescaped_fallback(
+            pem_unicode, depth=3, fail_closed_escapes=False
+        ),
+        r"[REDACTED]\nINFO: ok",
+    )
+    pem_nested = (
+        r"-----BEGIN\\u00a0PRIVATE KEY-----\\n"
+        r"MIIEvQSecretTail99\\n-----END PRIVATE KEY-----"
+    )
+    self.assertEqual(
+        te_mod._scrub_unescaped_fallback(
+            pem_nested, depth=3, fail_closed_escapes=False
+        ),
+        "[REDACTED]",
+    )
+
   def test_pem_fragments_large_dup_keys_unicode_spaces_bare_jwt_and_bool_parity(
       self,
   ) -> None:
@@ -26131,6 +27588,140 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
               )[len(pem_pad_rows) :],
               ["[REDACTED]", trail],
           )
+
+    for digit_tail in ("1", "404", "500"):
+      with self.subTest(pem_digit_tail=digit_tail):
+        trail = "make: *** [deploy] Error 1"
+        t_elems = [
+            "-----BEGIN PRIVATE KEY-----",
+            "MIIEOWIBAAKCAQ",
+            digit_tail,
+            trail,
+        ]
+        expected = ["[REDACTED]", digit_tail, trail]
+        self.assertEqual(scrub_sensitive_data(t_elems), expected)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(t_elems))), expected
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(t_elems)),
+            f"[REDACTED]\n{digit_tail}\n{trail}",
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + t_elems))
+            )[len(pem_pad_rows) :],
+            expected,
+        )
+
+    for digit_case, digit_elems, expected in (
+        (
+            "footer_led_multiline_element",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEOWIBAAKCAQ",
+                "123",
+                "-----END PRIV\nmake: Error 1",
+            ],
+            ["[REDACTED]\nmake: Error 1"],
+        ),
+        (
+            "digit_at_end_of_begin_element",
+            [
+                "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQ\n404",
+                "make: *** Error 1",
+            ],
+            ["[REDACTED]\n404", "make: *** Error 1"],
+        ),
+        (
+            "blank_lines_before_digit_status",
+            [
+                "-----BEGIN PRIVATE KEY-----\n"
+                "MIIEOWIBAAKCAQ\n\n\n404\n"
+                "make: *** Error 1"
+            ],
+            ["[REDACTED]\n\n\n404\nmake: *** Error 1"],
+        ),
+    ):
+      with self.subTest(pem_digit_element_shape=digit_case):
+        self.assertEqual(scrub_sensitive_data(digit_elems), expected)
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(digit_elems))),
+            expected,
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(digit_elems)),
+            "\n".join(expected),
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + digit_elems))
+            )[len(pem_pad_rows) :],
+            expected,
+        )
+
+    for digit_case, digit_elems in (
+        (
+            "truncated_end",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEOWIBAAKCAQ",
+                "123",
+                "-----END PRIV",
+            ],
+        ),
+        (
+            "blank_then_full_end",
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEOWIBAAKCAQ",
+                "12",
+                "",
+                "-----END PRIVATE KEY-----",
+            ],
+        ),
+        (
+            "single_digit_at_end",
+            ["-----BEGIN PRIVATE KEY-----", "MIIEOWIBAAKCAQ", "7"],
+        ),
+        (
+            "three_digits_at_end",
+            ["-----BEGIN PRIVATE KEY-----", "MIIEOWIBAAKCAQ", "123"],
+        ),
+    ):
+      with self.subTest(pem_digit_redacted=digit_case):
+        self.assertEqual(scrub_sensitive_data(digit_elems), ["[REDACTED]"])
+        self.assertEqual(
+            json.loads(scrub_sensitive_text(json.dumps(digit_elems))),
+            ["[REDACTED]"],
+        )
+        self.assertEqual(
+            scrub_sensitive_text("\n".join(digit_elems)), "[REDACTED]"
+        )
+        self.assertEqual(
+            json.loads(
+                scrub_sensitive_text(json.dumps(pem_pad_rows + digit_elems))
+            )[len(pem_pad_rows) :],
+            ["[REDACTED]"],
+        )
+
+    embedded_digit_end = (
+        "-----BEGIN PRIVATE KEY-----\n" "MIIEOWIBAAKCAQ\n7\n-----END RSA PRIV"
+    )
+    self.assertEqual(scrub_sensitive_data([embedded_digit_end]), ["[REDACTED]"])
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps([embedded_digit_end]))),
+        ["[REDACTED]"],
+    )
+    self.assertEqual(scrub_sensitive_text(embedded_digit_end), "[REDACTED]")
+    self.assertEqual(
+        json.loads(
+            scrub_sensitive_text(
+                json.dumps(pem_pad_rows + [embedded_digit_end])
+            )
+        )[len(pem_pad_rows) :],
+        ["[REDACTED]"],
+    )
 
     tiny_with_end = [
         "-----BEGIN PRIVATE KEY-----",
