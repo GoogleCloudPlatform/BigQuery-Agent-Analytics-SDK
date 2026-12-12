@@ -986,6 +986,41 @@ class TestSpan:
     )
     assert span.tool_name is None
 
+  @pytest.mark.parametrize(
+      "event_type",
+      [None, pytest.param("pandas_na", id="pd.NA"), float("nan"), 5],
+  )
+  def test_direct_span_non_string_event_type_is_unknown(self, event_type):
+    if event_type == "pandas_na":
+      event_type = pytest.importorskip("pandas").NA
+    span = Span(
+        event_type=event_type,
+        agent="agent",
+        timestamp=datetime.now(timezone.utc),
+        content={"response": "answer", "tool": "not-a-tool"},
+        status="ERROR",
+    )
+
+    assert span.tool_name is None
+    assert span.label == "UNKNOWN [agent] ERROR"
+    assert span.summary == "answer"
+    assert span.failure_context == "UNKNOWN"
+
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.tool_calls == []
+    assert trace.errors()[0]["event_type"] == "UNKNOWN"
+
+  def test_direct_span_empty_event_type_is_unchanged(self):
+    span = Span(
+        event_type="",
+        agent=None,
+        timestamp=datetime.now(timezone.utc),
+        content={"response": "answer"},
+    )
+
+    assert span.label == ""
+    assert span.summary == "answer"
+
   def test_summary_with_text(self):
     span = Span(
         event_type="USER_MESSAGE_RECEIVED",

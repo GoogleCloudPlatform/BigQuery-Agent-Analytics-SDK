@@ -1135,6 +1135,11 @@ class Span:
     ) or has_error_signal(self.status, self.error_message)
 
   @property
+  def _event_type_text(self) -> str:
+    """Returns the event type text, or the loader's unknown-type default."""
+    return self.event_type if isinstance(self.event_type, str) else "UNKNOWN"
+
+  @property
   def is_error(self) -> bool:
     """Returns True if this span represents an error.
 
@@ -1160,7 +1165,7 @@ class Span:
     """
     if not self.is_error:
       return None
-    parts = [self.event_type]
+    parts = [self._event_type_text]
     if self.tool_name:
       parts.append(f"tool={self.tool_name}")
     if self.error_message:
@@ -1178,11 +1183,12 @@ class Span:
     carry a ``"tool"`` key — callers rely on this attribute
     meaning "this span invoked a tool."
     """
-    if self.event_type not in (
+    event_type = self._event_type_text
+    if event_type not in (
         "TOOL_STARTING",
         "TOOL_COMPLETED",
         "TOOL_ERROR",
-    ) and not self.event_type.startswith("HITL_"):
+    ) and not event_type.startswith("HITL_"):
       return None
     content = (
         self.content
@@ -1195,7 +1201,8 @@ class Span:
   @property
   def label(self) -> str:
     """Returns a human-readable label for this span."""
-    parts = [self.event_type]
+    event_type = self._event_type_text
+    parts = [event_type]
     content = (
         self.content
         if isinstance(self.content, collections.abc.Mapping)
@@ -1205,19 +1212,19 @@ class Span:
       parts.append(f"[{self.agent}]")
 
     # Add contextual detail
-    if self.event_type in ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR"):
+    if event_type in ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR"):
       tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
-    elif self.event_type == "LLM_REQUEST":
+    elif event_type == "LLM_REQUEST":
       model = self.attributes.get("model", "")
       if model:
         parts.append(f"({model})")
-    elif self.event_type.startswith("HITL_"):
+    elif event_type.startswith("HITL_"):
       tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
-    elif self.event_type == "STATE_DELTA":
+    elif event_type == "STATE_DELTA":
       pass  # No extra detail needed in label
 
     if self.is_error:
@@ -1235,11 +1242,12 @@ class Span:
     )
     if self.error_message:
       return self.error_message[:120]
+    event_type = self._event_type_text
 
     # HITL events: show tool name and args/result
-    if self.event_type.startswith("HITL_"):
+    if event_type.startswith("HITL_"):
       tool = content.get("tool", "")
-      if self.event_type.endswith("_COMPLETED"):
+      if event_type.endswith("_COMPLETED"):
         result = content.get("result", "")
         text = f"{tool}: {result}" if tool else str(result)
       else:
@@ -1252,7 +1260,7 @@ class Span:
     # STATE_DELTA: show keys changed
     # Plugin stores state delta in attributes.state_delta; fall back to
     # content.delta and then content itself for older formats.
-    if self.event_type == "STATE_DELTA":
+    if event_type == "STATE_DELTA":
       delta = self.attributes.get("state_delta")
       if not delta:
         delta = content.get("delta")
@@ -3743,10 +3751,11 @@ class Trace(_WeakrefableSlotted):
           if isinstance(span.content, collections.abc.Mapping)
           else {}
       )
-      if span.event_type == "TOOL_STARTING":
+      event_type = span._event_type_text
+      if event_type == "TOOL_STARTING":
         key = span.span_id or content.get("tool", "")
         starts[key] = span
-      elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+      elif event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
         key = span.span_id or content.get("tool", "")
         start = starts.pop(key, None)
         start_content = (
@@ -3812,7 +3821,7 @@ class Trace(_WeakrefableSlotted):
     for span in self.spans:
       if span.is_error:
         entry: dict[str, Any] = {
-            "event_type": span.event_type,
+            "event_type": span._event_type_text,
             "agent": span.agent,
             "span_id": span.span_id,
             "error_message": span.error_message,
