@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Streaming trigger parsing now treats pandas NA, NaN, and NaT trigger fields,
+  plus 0-d NumPy NaN and NaT values, as missing instead of raising or hashing
+  them. Missing optional trace and span IDs (pandas NA, NaN or NaT) become
+  `None`, while legacy falsy-value handling remains unchanged. (#796 / #804)
 - Streaming-evaluation trigger classification now handles nullable event,
   status, and error-message values without changing which strings launch an
   evaluation. (#623)
