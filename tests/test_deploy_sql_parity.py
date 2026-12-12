@@ -84,10 +84,14 @@ _URI_OPTION_RE = re.compile(
     r"\buri\s*=\s*(['\"])(?P<uri>[^'\"]+)\1", re.IGNORECASE
 )
 _TOPIC_URI_RE = re.compile(
-    r"https://pubsub\.googleapis\.com/projects/[^/?#\s]+/topics/[^/?#\s]+"
+    r"https://pubsub\.googleapis\.com/projects/"
+    r"(?:[^/?#\s<>]+|<[\w-]+>)/topics/"
+    r"(?:[^/?#\s<>]+|<[\w-]+>)"
 )
 _TOPIC_PLACEHOLDER_BLOCK_RE = re.compile(r"(?ms)\bTOPIC\b(?:(?!\n\n).)*")
-_DOCUMENTED_URL_RE = re.compile(r"https?://[^\s'\"`()<>]+")
+_DOCUMENTED_URL_RE = re.compile(
+    r"https?://(?:[^\s'\"`()<>]|(?<=/)<[\w-]+>)+", re.IGNORECASE
+)
 _BARE_TOPIC_PATH_DOCUMENTATION_RE = re.compile(
     r"(?ms)\bTOPIC\b(?:(?!\n\n).)*?(?<![/\w])projects/"
 )
@@ -426,6 +430,7 @@ AS SELECT 1;
             "http://pubsub.googleapis.com/projects/PROJECT/topics/"
             "agent-alerts"
         ),
+        "https://example.com/projects/PROJECT/topics/agent-alerts",
     ),
 )
 def test_documented_topic_uris_reject_malformed_urls(uri):
@@ -444,6 +449,81 @@ def test_documented_topic_uris_requires_url_in_topic_block():
 """
   assert _documented_topic_uris(_sql_comment_text(sql)) == []
   with pytest.raises(AssertionError, match="must be documented"):
+    _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+def test_documented_topic_uris_rejects_bare_path_beside_full_uri():
+  full_uri = (
+      "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  )
+  valid_sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {full_uri}
+"""
+  _assert_topic_placeholder_documented(valid_sql, "example.sql")
+
+  mixed_sql = valid_sql + "--   projects/PROJECT/topics/agent-alerts\n"
+  with pytest.raises(AssertionError, match="bare projects/ path"):
+    _assert_topic_placeholder_documented(mixed_sql, "example.sql")
+
+
+def test_documented_topic_uris_preserves_angle_bracket_placeholders():
+  uri = "https://pubsub.googleapis.com/projects/<project>/topics/<topic>"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {uri}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+  _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+def test_documented_topic_uris_extracts_outer_autolink():
+  uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   <{uri}>
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+  _assert_topic_placeholder_documented(sql, "example.sql")
+
+
+@pytest.mark.parametrize("suffix", ("**", "!", ","))
+def test_documented_topic_uris_extracts_autolink_before_suffix(suffix):
+  uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   <{uri}>{suffix}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+
+
+def test_documented_topic_uris_strips_period_inside_autolink():
+  uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   <{uri}.>
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [uri]
+
+
+def test_documented_topic_uris_extracts_uppercase_scheme():
+  # Documented URIs must use lowercase https.
+  valid_uri = (
+      "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  )
+  uppercase_uri = (
+      "HTTP://pubsub.googleapis.com/projects/PROJECT/topics/agent-errors"
+  )
+  sql = f"""-- Placeholders:
+--   TOPIC - full Pub/Sub topic URI, e.g.
+--   {valid_uri}
+--   {uppercase_uri}
+"""
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [
+      valid_uri,
+      uppercase_uri,
+  ]
+  with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
     _assert_topic_placeholder_documented(sql, "example.sql")
 
 
@@ -497,6 +577,7 @@ def test_pubsub_alerting_documents_expected_topic_uri():
     (
         "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-errors",
         "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts",
+        "https://pubsub.googleapis.com/projects/<project>/topics/<topic>",
     ),
 )
 def test_full_topic_uri_accepts_valid_shape(uri):
@@ -525,6 +606,19 @@ def test_full_topic_uri_accepts_valid_shape(uri):
         ),
         (
             "https://pubsubXgoogleapisXcom/projects/PROJECT/topics/"
+            "agent-alerts"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts>"
+        ),
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT/topics/"
+            "agent-alerts<br>"
+        ),
+        "https://pubsub.googleapis.com/projects/PROJECT/topics/<topic",
+        (
+            "https://pubsub.googleapis.com/projects/PROJECT>/topics/"
             "agent-alerts"
         ),
         "projects/PROJECT/topics/agent-alerts",
