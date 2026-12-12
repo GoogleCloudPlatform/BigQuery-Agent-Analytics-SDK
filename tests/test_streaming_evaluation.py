@@ -73,6 +73,7 @@ class _NumpySubmoduleUnequal:
 
 
 class _ForeignBoolWithRaisingItem:
+  ndim = 0
 
   @property
   def item(self):
@@ -97,6 +98,45 @@ class _NumpyUnequalWithoutItem:
   def __ne__(self, other):
     del other
     return _NumpyBoolWithoutItem()
+
+
+class _NumpyBoolMissingItemAttr:
+  __module__ = "numpy"
+  ndim = 0
+
+
+class _NumpyUnequalMissingItemAttr:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyBoolMissingItemAttr()
+
+
+class _NonStringModuleBool:
+  __module__ = None
+  ndim = 0
+
+
+class _NonStringModuleUnequal:
+
+  def __ne__(self, other):
+    del other
+    return _NonStringModuleBool()
+
+
+class _NumpyTruthyNonBool:
+  __module__ = "numpy"
+  ndim = 0
+
+  def item(self):
+    return 1
+
+
+class _NumpyUnequalTruthyNonBool:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyTruthyNonBool()
 
 
 def _trigger_payload(**overrides):
@@ -307,6 +347,15 @@ class TestHelpers:
 
   def test_is_missing_ignores_numpy_result_without_callable_item(self):
     assert _is_missing(_NumpyUnequalWithoutItem()) is False
+
+  def test_is_missing_ignores_numpy_result_missing_item_attribute(self):
+    assert _is_missing(_NumpyUnequalMissingItemAttr()) is False
+
+  def test_is_missing_ignores_non_string_result_module(self):
+    assert _is_missing(_NonStringModuleUnequal()) is False
+
+  def test_is_missing_rejects_truthy_non_bool_item_result(self):
+    assert _is_missing(_NumpyUnequalTruthyNonBool()) is False
 
   def test_is_missing_recognizes_numpy_zero_dimensional_missing_values(self):
     np = pytest.importorskip("numpy")
