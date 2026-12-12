@@ -2684,12 +2684,21 @@ class Client:
   def _ai_endpoint_location(self, endpoint: str) -> Optional[str]:
     """The query location that decides how *endpoint* is written in SQL.
 
-    Without a ``location``, BigQuery runs the query where the dataset is,
-    so the dataset is looked up, but only for a model name whose form
-    depends on the answer.
+    Queries go through ``bq_client`` with no per-job location, so BigQuery
+    runs them in that client's own ``location`` when it has one, even when
+    an injected client disagrees with ``location``. That is read first,
+    from ``_bq_client`` so the lazy client is not built just to ask, then
+    ``location``. Blank and non-string values count as unset. With neither,
+    BigQuery runs the query where the dataset is, so the dataset is looked
+    up, but only for a model name whose form depends on the answer.
     """
-    if self.location or self._dataset_location:
-      return self.location or self._dataset_location
+    for known in (
+        getattr(getattr(self, "_bq_client", None), "location", None),
+        self.location,
+        getattr(self, "_dataset_location", None),
+    ):
+      if isinstance(known, str) and known.strip():
+        return known.strip()
     if (
         resolve_ai_generate_endpoint(self.project_id, endpoint, "asia-south1")
         == endpoint
@@ -2702,9 +2711,10 @@ class Client:
     except Exception as e:
       logger.debug("Could not read the dataset location: %s", e)
       return None
-    if isinstance(dataset.location, str):
-      self._dataset_location = dataset.location
-    return self._dataset_location
+    if isinstance(dataset.location, str) and dataset.location.strip():
+      self._dataset_location = dataset.location.strip()
+      return self._dataset_location
+    return None
 
   def _resolve_ai_endpoint(self, endpoint: str) -> str:
     """*endpoint* as this client's AI.GENERATE SQL has to name it."""
