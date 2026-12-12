@@ -91,7 +91,7 @@ _TOPIC_URI_RE = re.compile(
 _TOPIC_PLACEHOLDER_BLOCK_RE = re.compile(r"(?ms)\bTOPIC\b(?:(?!\n\n).)*")
 _DOCUMENTED_URL_RE = re.compile(
     r"(?<!<)<(?P<autolink>https?://(?:[^\s'\"`()<>]|(?<=/)<[\w-]+>)+)>"
-    r"(?=['\"`().,;:*!_~\]?]*(?:$|[\s\u2013\u2014\u2026]))"
+    r"(?=['\"`),.;:*!_~\]?]*(?:$|[\s\u2013\u2014\u2026]))"
     r"|(?<!<)(?P<raw><*https?://[^\s'\"`()]+)",
     re.IGNORECASE,
 )
@@ -567,9 +567,11 @@ def test_documented_topic_uris_extracts_autolink_before_suffix(suffix):
         ("[", "]"),
         ("_[", "]_"),
         ("", "?"),
+        ("", "\u2013"),
         ("", "\u2014"),
         ("", "\u2014replace PROJECT"),
         ("", "\u2026"),
+        ("", " more text"),
     ),
 )
 def test_documented_topic_uris_accepts_autolink_wrappers(prefix, suffix):
@@ -583,18 +585,38 @@ def test_documented_topic_uris_accepts_autolink_wrappers(prefix, suffix):
 
 
 @pytest.mark.parametrize(
-    "follower",
-    ("?query", "#frag", "/extra", "<", ">", "x", "-", ".x", "?]x", "_x"),
+    ("follower", "trailing_text"),
+    (
+        ("?query", ""),
+        ("#frag", ""),
+        ("/extra", ""),
+        ("<", ""),
+        (">", ""),
+        ("x", ""),
+        ("-", ""),
+        (".x", ""),
+        ("?]x", ""),
+        ("_x", ""),
+        ("(x", ""),
+        ("*x", ""),
+        ("(", ""),
+        ("()", ""),
+        ("(", " more text"),
+        ("()", " more text"),
+    ),
 )
-def test_documented_topic_uris_rejects_autolink_followers(follower):
+def test_documented_topic_uris_rejects_autolink_followers(
+    follower, trailing_text
+):
   uri = "https://pubsub.googleapis.com/projects/PROJECT/topics/agent-alerts"
+  documented_uri = f"<{uri}>{follower}"
+  extracted_follower = "" if follower.startswith("(") else follower
+  extracted_uri = f"<{uri}>{extracted_follower}"
   sql = f"""-- Placeholders:
 --   TOPIC - full Pub/Sub topic URI, e.g.
---   <{uri}>{follower}
+--   {documented_uri}{trailing_text}
 """
-  assert _documented_topic_uris(_sql_comment_text(sql)) == [
-      f"<{uri}>{follower}"
-  ]
+  assert _documented_topic_uris(_sql_comment_text(sql)) == [extracted_uri]
   with pytest.raises(AssertionError, match="invalid Pub/Sub URI"):
     _assert_topic_placeholder_documented(sql, "example.sql")
 
