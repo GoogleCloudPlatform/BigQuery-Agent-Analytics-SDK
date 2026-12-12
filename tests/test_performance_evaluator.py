@@ -134,7 +134,10 @@ class TestTraceEvent:
 
     assert event.attributes == {}
 
-  @pytest.mark.parametrize("attributes", ["[]", "false", "null", "0", '""'])
+  @pytest.mark.parametrize(
+      "attributes",
+      ["[]", "false", "null", "0", '""', "[1]", "true", "1", '"text"'],
+  )
   def test_from_bigquery_row_normalizes_serialized_non_dict_attributes(
       self, attributes
   ):
