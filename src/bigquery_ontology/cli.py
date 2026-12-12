@@ -1173,6 +1173,33 @@ def import_dataplex_glossary_command(
             "[A-Za-z0-9_] become '_'. Defaults to the glossary ID."
         ),
     ),
+    include_links: bool = typer.Option(
+        False,
+        "--include-links",
+        help=(
+            "Also import synonym and related entry links between terms "
+            "(one LookupEntryLinks lookup per term; needs "
+            "google-cloud-dataplex>=2.17.0)."
+        ),
+    ),
+    include_definitions: bool = typer.Option(
+        False,
+        "--include-definitions",
+        help=(
+            "Also import definition entry links: the data assets linked to "
+            "each term, as dataplex:defined_assets (needs "
+            "google-cloud-dataplex>=2.17.0)."
+        ),
+    ),
+    max_links_per_term: int = typer.Option(
+        100,
+        "--max-links-per-term",
+        help=(
+            "Most entry links read per term, in pages of at most 10. A term "
+            "with more fails the import instead of being cut short. Used "
+            "only with --include-links or --include-definitions."
+        ),
+    ),
     output_path: str | None = typer.Option(
         None,
         "-o",
@@ -1192,6 +1219,10 @@ def import_dataplex_glossary_command(
   sufficient) and emits a validated ``ontology.yaml`` in which every
   category and term is an abstract, SKOS-annotated entity and category
   nesting becomes ``skos_broader`` relationships.
+
+  ``--include-links`` and ``--include-definitions`` also look up each
+  term's ``synonym`` / ``related`` and ``definition`` entry links, at most
+  ``--max-links-per-term`` per term.
 
   An import summary is printed to stderr once the YAML has been written.
   Requires the optional ``google-cloud-dataplex`` dependency.
@@ -1222,7 +1253,11 @@ def import_dataplex_glossary_command(
     raise typer.Exit(code=2)
 
   try:
-    validate_import_arguments(glossary, ontology_name=ontology_name)
+    validate_import_arguments(
+        glossary,
+        ontology_name=ontology_name,
+        max_links_per_term=max_links_per_term,
+    )
   except ValueError as exc:
     _emit_errors(
         [
@@ -1241,7 +1276,11 @@ def import_dataplex_glossary_command(
 
   try:
     yaml_text, summary = import_dataplex_glossary(
-        glossary, ontology_name=ontology_name
+        glossary,
+        ontology_name=ontology_name,
+        include_links=include_links,
+        include_definitions=include_definitions,
+        max_links_per_term=max_links_per_term,
     )
   except (MissingDataplexDependencyError, ImportError) as exc:
     _emit_errors(

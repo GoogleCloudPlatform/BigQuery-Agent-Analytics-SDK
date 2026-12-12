@@ -34,6 +34,7 @@
   - [Importing a glossary](#importing-a-glossary)
   - [Glossary mapping](#glossary-mapping)
   - [Entity names and collisions](#entity-names-and-collisions)
+  - [Entry links](#entry-links)
   - [From glossary to concept index](#from-glossary-to-concept-index)
 - [Scaffolding a New Project](#scaffolding-a-new-project)
 - [End-to-End Walkthrough](#end-to-end-walkthrough)
@@ -302,7 +303,7 @@ pip install bigquery-agent-analytics[owl]
 pip install -e '.[owl]'
 ```
 
-If you plan to use `gm import-dataplex-glossary`, install with the Dataplex extra (it adds `google-cloud-dataplex>=2.12.0`):
+If you plan to use `gm import-dataplex-glossary`, install with the Dataplex extra (it adds `google-cloud-dataplex>=2.17.0`; 2.12.0 or later is enough to import a glossary without its entry links):
 
 ```bash
 pip install 'bigquery-agent-analytics[dataplex]'
@@ -551,11 +552,11 @@ If every entity ends up abstract, the drop summary emits a hint: *"all entities 
 
 ### Importing from a Dataplex Business Glossary
 
-If your business vocabulary already lives in a Knowledge Catalog (formerly Dataplex Universal Catalog) **Business Glossary**, `gm import-dataplex-glossary` reads it through the read-only `dataplex.googleapis.com` v1 API and writes an `ontology.yaml`: the glossary becomes a SKOS concept scheme, every category and term becomes an abstract entity, and category nesting becomes `skos_broader` relationships.
+If your business vocabulary already lives in a Knowledge Catalog (formerly Dataplex Universal Catalog) **Business Glossary**, `gm import-dataplex-glossary` reads it through the read-only `dataplex.googleapis.com` v1 API and writes an `ontology.yaml`: the glossary becomes a SKOS concept scheme, every category and term becomes an abstract entity, and category nesting becomes `skos_broader` relationships. On request, it also imports the terms' entry links: synonyms, related terms, and the data assets a term defines (see [Entry links](#entry-links)).
 
 #### Dataplex prerequisites
 
-- Install the optional extra: `pip install 'bigquery-agent-analytics[dataplex]'` (`google-cloud-dataplex>=2.12.0`). Without it the command exits with code 2 (`cli-missing-dependency`).
+- Install the optional extra: `pip install 'bigquery-agent-analytics[dataplex]'` (`google-cloud-dataplex>=2.17.0`). Without it the command exits with code 2 (`cli-missing-dependency`). Importing a glossary without its entry links works with 2.12.0 or later, but `--include-links` and `--include-definitions` need `CatalogServiceClient.lookup_entry_links`, which first shipped in 2.17.0; with an older version they exit with code 2 (`cli-missing-dependency`) before any API call.
 - Credentials come from Application Default Credentials (for example `gcloud auth application-default login`).
 - The import is read-only: `roles/dataplex.catalogViewer` on the glossary's project is enough. Nothing is written back to the catalog.
 
@@ -569,7 +570,7 @@ gm import-dataplex-glossary \
 
 The command calls `GetGlossary`, checks that the response names the glossary you asked for (a response without a resource name is rejected; the name must have the same location and glossary ID, and the same project or its other form, project ID or number), and only then lists every category and term (all pages) under the glossary's canonical name. If any list page reports unreachable locations (even a blank entry), or a response page arrives without its `categories` or `terms` field, the import fails with `import-api-error` (exit 1) instead of writing a partial ontology. The YAML goes to stdout (or `-o`), and the import summary goes to stderr once the YAML has been written. With `-o`, a regular file, new or existing, is written to a temporary file in its real directory and then moved into place, so a failed write leaves an existing file untouched; that directory must be writable, and a read-only file is refused. Directories are resolved strictly, as opening the path would: `missing/../retail.ontology.yaml` fails instead of replacing `retail.ontology.yaml`, a path ending in `/` or `/.` names a directory (so `retail.ontology.yaml/` fails too), and a symlink, dangling or not, is followed to the file it names. Descriptor paths such as `/dev/stdout` or `/dev/fd/3`, and other destinations that are not regular files, such as `/dev/null` or a named pipe, are written directly; a directory is an error. `--ontology-name` overrides the ontology name, which defaults to the glossary ID; characters outside `[A-Za-z0-9_]` become `_`, and a leading digit gets a `_` prefix.
 
-From Python, `import_dataplex_glossary(glossary_name, glossary_client=...)` does the same. `map_dataplex_glossary(glossary, categories, terms)` maps records you have already fetched (the `google-cloud-dataplex` messages, or any objects or dicts with the same fields) without any network call; pass `project_alias=` when you have verified the glossary's project under its other form (see below):
+From Python, `import_dataplex_glossary(glossary_name, glossary_client=...)` does the same; `include_links=`, `include_definitions=` and `max_links_per_term=` work like the command's flags, and `catalog_client=` takes the `CatalogServiceClient` for the entry-link lookups (when it is omitted, one is created from Application Default Credentials, and only if links are requested). `map_dataplex_glossary(glossary, categories, terms)` maps records you have already fetched (the `google-cloud-dataplex` messages, or any objects or dicts with the same fields) without any network call; pass the `EntryLink` records that `LookupEntryLinks` returned as `entry_links=`, with `include_links=True`, `include_definitions=True` or both for the link types to import, and pass `project_alias=` when you have verified the glossary's project under its other form (see below):
 
 ```python
 from bigquery_ontology.dataplex_glossary_importer import map_dataplex_glossary
@@ -589,6 +590,7 @@ yaml_text, summary = map_dataplex_glossary(glossary, categories, terms)
 | `parent` is the glossary | `skos:topConceptOf` and `skos:inScheme` (the glossary name) |
 | `parent` is a category of the glossary | `skos:inScheme` plus an abstract `skos_broader` relationship from the child to the parent category |
 | Any other `parent` (an unknown category, another glossary or project, the category itself) | `skos:inScheme` plus `dataplex:orphan_parent`, counted in the summary |
+| Entry links (`synonym`, `related`, `definition`) | Imported only with `--include-links` or `--include-definitions`; see [Entry links](#entry-links) |
 
 Blank display names and descriptions are omitted. A parent is matched on its project, location, glossary ID and category ID, and the project must match exactly. A project ID and a project number count as the same project only when that pair has been verified: `gm import-dataplex-glossary` verifies it when you request the glossary by one form and `GetGlossary` answers with the other (for example, you request `projects/my-project/...` and the response names `projects/123456789012/...`), and from Python you pass the other form as `map_dataplex_glossary(..., project_alias=...)`. Without a verified pair, a parent written with the other form is an orphan, and the summary counts it on a separate line that suggests importing the glossary by that form. A different project ID, or a different project number, never matches.
 
@@ -607,6 +609,45 @@ Entity names come from the full resource identity, so the separate category and 
 Every character outside `[A-Za-z0-9_]` becomes `_`. If two resources of the **same** kind still end up with the same name (for example `terms/net-revenue` and `terms/net_revenue`), each of them gets a suffix made of the first 8 hex digits of `sha256(raw ID)`. If another entity already has that name, the suffix grows one digit at a time up to the full 64-digit digest, and then a `_2`, `_3`, … counter is appended. None of this depends on the order the API returns resources in. The raw ID is always kept in `skos:notation`, and the resource name in `dataplex:resource`.
 
 These rules are specific to this importer. `gm import-owl` does not replace characters in local names, fails on a name collision instead of adding a suffix, and leaves out SKOS hierarchy edges whose other end it did not import; `gm import-dataplex-glossary` sanitizes and disambiguates names, and keeps and reports orphan parents in its summary.
+
+#### Entry links
+
+A glossary term can have entry links: `synonym` and `related` links to other terms, and `definition` links to the data assets it describes, such as a table or one of its columns. They are imported only on request: `--include-links` imports `synonym` and `related` links, and `--include-definitions` imports `definition` links. The two flags can be combined:
+
+```bash
+gm import-dataplex-glossary \
+  projects/my-project/locations/us-central1/glossaries/retail \
+  --include-links --include-definitions \
+  -o retail.ontology.yaml
+```
+
+Without either flag, no lookup is made and the output is the same as without entry-link support. With one, once the categories and terms have been listed and checked, each term is looked up once with `LookupEntryLinks`, in resource-name order, as its catalog entry (`projects/<project>/locations/<location>/entryGroups/@dataplex/entries/<term resource name>`) in the glossary's location, filtered to the requested link types. Pages hold at most 10 links (the API maximum), and at most `--max-links-per-term` links (default 100) are read for one term: the page size is that limit plus one, at most 10, so a term with more links is noticed without reading them all. Such a term fails the import (exit 1, `import-api-error`) instead of being imported with only some of its links, because which links a cut-short lookup returns depends on the service's order; raise the limit to import it. A failed lookup fails the import too.
+
+| Entry link | `ontology.yaml` |
+|---|---|
+| `synonym` between two terms of the import | An abstract `skos_exactMatch` relationship, plus each term's display name in the other's `skos:altLabel` (a blank display name, or one equal to the other term's, is not added) |
+| `related` between two terms of the import | An abstract `skos_related` relationship |
+| `synonym` or `related` to anything else, such as a term of another glossary | A `skos:exactMatch` or `skos:relatedMatch` annotation on the term, naming the other end: its term resource name for a glossary term, else its catalog entry name |
+| `definition` linking a data asset to the term | A `dataplex:defined_assets` annotation on the term: the asset's catalog entry name, plus `#<path>` when the link names a column or other path inside it |
+| Any link whose other end you may not read | Not imported. The service masks that end as `*`; the link's resource name is kept in the term's `dataplex:redacted_entry_links` and counted in the summary, so the output never looks more complete than it is |
+
+A link end is a term of this import when it names one, as the term's catalog entry or as its term resource name, under the same project rules as parents. The link types are the system types `synonym`, `related` and `definition` of the Google-managed `dataplex-types` project: the lookups filter on that name, and a returned link is read the same when the service names the project by its number, `655216118709`. `skos_exactMatch` and `skos_related` are symmetric, so each linked pair gets one relationship, from the term whose entity name sorts first, and a link returned by the lookups of both of its terms is imported once. `OntologyRuntime.related()` reads a `skos_related` relationship from either end, and the concept index gives every `skos:altLabel` an `alt` row (see the next section). A link of a type that was not requested or is not one of those system types, a link without a resource name, without exactly two entry references or without a term of this import at either end, a term linked to itself, and a `definition` link between two terms are skipped and counted in the summary. Two records of one link with different fields fail the import (exit 1, `import-validation`). An annotation that comes from entry links is a string when it holds one value and a sorted list when it holds more, as in `gm import-owl`, so the output stays canonical whatever order the lookups return links in.
+
+For example, take the glossary of the next section with one more term under `metrics`, `ltv` ("Lifetime Value"), a `synonym` link between `clv` and `ltv`, and a `definition` link from the `clv` column of a BigQuery table to `clv`. With both flags, `term_clv` becomes:
+
+```yaml
+- name: term_clv
+  abstract: true
+  annotations:
+    dataplex:defined_assets: "projects/my-project/locations/us-central1/entryGroups/@bigquery/entries/bigquery.googleapis.com/projects/my-project/datasets/sales/tables/customers#Schema.clv"
+    dataplex:resource: projects/my-project/locations/us-central1/glossaries/retail/terms/clv
+    skos:altLabel: Lifetime Value
+    skos:inScheme: projects/my-project/locations/us-central1/glossaries/retail
+    skos:notation: clv
+    skos:prefLabel: Customer Lifetime Value
+```
+
+`term_ltv` gets `skos:altLabel: Customer Lifetime Value`, one abstract `skos_exactMatch` relationship joins the two terms, from `term_clv` to `term_ltv`, and the summary reports `Entry links imported: 1 synonym, 0 related, 1 definition`.
 
 #### From glossary to concept index
 
@@ -662,9 +703,9 @@ retail                      (glossary)
      -o retail_concept_index.sql
    ```
 
-   Because nothing is bound, the output starts with a bare `CREATE PROPERTY GRAPH retail;` header that has no node tables. Drop that statement and run the two `CREATE OR REPLACE TABLE` statements (the index and its `__meta` table). Each entity contributes a `name` row, a `pref` row (its display name, when set) and a `notation` row (its resource ID), all scoped to the glossary's scheme. From Python, `compile_concept_index(ontology, binding, output_table=..., compiler_version=...)` emits only those two statements, and `bigquery_ontology.concept_index.build_rows(...)` returns the rows themselves.
+   Because nothing is bound, the output starts with a bare `CREATE PROPERTY GRAPH retail;` header that has no node tables. Drop that statement and run the two `CREATE OR REPLACE TABLE` statements (the index and its `__meta` table). Each entity contributes a `name` row, a `pref` row (its display name, when set) and a `notation` row (its resource ID), all scoped to the glossary's scheme; with `--include-links`, each `skos:altLabel` adds an `alt` row too. From Python, `compile_concept_index(ontology, binding, output_table=..., compiler_version=...)` emits only those two statements, and `bigquery_ontology.concept_index.build_rows(...)` returns the rows themselves.
 
-4. Load the pair with `OntologyRuntime.from_files(ontology_path=..., binding_path=..., compiler_version=...)` for in-memory traversal (`schemes_for`, `in_scheme`, `broader`, `narrower`, `notation_for`, `labels_for`). To resolve labels against the emitted index with `LabelSynonymResolver`, also pass `concept_index_table=` and a BigQuery client, with the `compiler_version` the index was compiled with (`gm compile` defaults to `bigquery_ontology <installed version>`; pin it with `--compiler-version`). A display name then resolves as a `pref` match and a resource ID as a `notation` match.
+4. Load the pair with `OntologyRuntime.from_files(ontology_path=..., binding_path=..., compiler_version=...)` for in-memory traversal (`schemes_for`, `in_scheme`, `broader`, `narrower`, `related`, `notation_for`, `labels_for`). To resolve labels against the emitted index with `LabelSynonymResolver`, also pass `concept_index_table=` and a BigQuery client, with the `compiler_version` the index was compiled with (`gm compile` defaults to `bigquery_ontology <installed version>`; pin it with `--compiler-version`). A display name then resolves as a `pref` match and a resource ID as a `notation` match; with `--include-links`, a synonym's display name also returns the term it is linked to, as an `alt` match ranked after the `pref` match.
 
 ---
 
@@ -1065,21 +1106,26 @@ Requires `rdflib`. Install with `pip install 'bigquery-agent-analytics[owl]'`.
 #### `gm import-dataplex-glossary`
 
 ```
-gm import-dataplex-glossary <glossary> [--ontology-name <name>] [-o <out>] [--json]
+gm import-dataplex-glossary <glossary> [--ontology-name <name>]
+                            [--include-links] [--include-definitions]
+                            [--max-links-per-term <n>] [-o <out>] [--json]
 ```
 
 | Argument/Option | Required | Default | Description |
 |-----------------|----------|---------|-------------|
 | `glossary` | yes | — | Glossary resource name: `projects/<project>/locations/<location>/glossaries/<glossary_id>`. The project is a project number or a project ID: lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen (legacy domain-scoped IDs such as `example.com:my-project` are accepted). The location is lowercase in the same way, such as `us-central1` or `global`. |
 | `--ontology-name <name>` | no | glossary ID | Name for the emitted ontology. Characters outside `[A-Za-z0-9_]` become `_`; a leading digit gets a `_` prefix. |
+| `--include-links` | no | false | Also import `synonym` and `related` entry links, with one `LookupEntryLinks` lookup per term. Needs `google-cloud-dataplex>=2.17.0`. |
+| `--include-definitions` | no | false | Also import `definition` entry links as `dataplex:defined_assets`. Needs `google-cloud-dataplex>=2.17.0`. |
+| `--max-links-per-term <n>` | no | 100 | Most entry links read per term, in pages of at most 10. A term with more fails the import (`import-api-error`) instead of being cut short. Must be a positive integer, else exit 2 (`cli-usage`). Used only with `--include-links` or `--include-definitions`. |
 | `-o` / `--out <file>` | no | stdout | Write ontology YAML to file. A regular file is replaced atomically (its real directory must be writable and the file itself not read-only), so a failed write leaves an existing file untouched; directories are resolved strictly (a path ending in `/` names a directory) and symlinks are followed. Descriptor paths (`/dev/stdout`, `/dev/fd/<n>`), `/dev/null` and named pipes are written directly. |
-| `--json` | no | false | Emit structured JSON errors on stderr; on failure, stderr holds exactly one JSON document. Argument-parsing errors (a missing `glossary` or option value) are reported by the CLI framework in plain text, as for every `gm` command. |
+| `--json` | no | false | Emit structured JSON errors on stderr; on failure, stderr holds exactly one JSON document. Argument-parsing errors (a missing `glossary`, or a missing or malformed option value such as a non-integer `--max-links-per-term`) are reported by the CLI framework in plain text, as for every `gm` command. |
 
-Read-only: needs `roles/dataplex.catalogViewer` and Application Default Credentials. An import summary (category, term and `skos_broader` counts, plus sanitized or hash-suffixed names, orphan parents and deduplicated records) is printed to stderr regardless of `--json`, once the YAML has been written to stdout or the `-o` file. An invalid resource name or `--ontology-name` exits 2 (`cli-usage`), as does a missing `google-cloud-dataplex` (`cli-missing-dependency`). An empty or inconsistent glossary, or a `GetGlossary` response without a resource name or naming another glossary (`import-validation`), a Dataplex API, transport, credential or response-decoding failure, or a list page with unreachable locations or without its items (`import-api-error`), and an unwritable `-o` path or stdout (`cli-output-error`) exit 1. An unexpected error, including one raised while writing the output, exits 3; with `--json` it is reported as `cli-internal-error`.
+Read-only: needs `roles/dataplex.catalogViewer` and Application Default Credentials. An import summary (category, term, `skos_broader`, `skos_exactMatch` and `skos_related` counts, plus sanitized or hash-suffixed names, orphan parents and deduplicated records, and, with a link flag, the entry links imported of each requested type and those kept as `skos:exactMatch` / `skos:relatedMatch`, masked, or skipped) is printed to stderr regardless of `--json`, once the YAML has been written to stdout or the `-o` file. An invalid resource name or `--ontology-name`, or a `--max-links-per-term` below 1, exits 2 (`cli-usage`), as does a missing `google-cloud-dataplex`, or one older than 2.17.0 with `--include-links` or `--include-definitions` (`cli-missing-dependency`). An empty or inconsistent glossary, conflicting records for one entry link, or a `GetGlossary` response without a resource name or naming another glossary (`import-validation`), a Dataplex API, transport, credential or response-decoding failure, a list page with unreachable locations or without its items, an entry-link lookup that can't be read, or a term with more than `--max-links-per-term` entry links (`import-api-error`), and an unwritable `-o` path or stdout (`cli-output-error`) exit 1. An unexpected error, including one raised while writing the output, exits 3; with `--json` it is reported as `cli-internal-error`.
 
-See **Importing from a Dataplex Business Glossary** above for the mapping, the naming rules, and the path to a concept index.
+See **Importing from a Dataplex Business Glossary** above for the mapping, the naming rules, entry links, and the path to a concept index.
 
-Requires `google-cloud-dataplex>=2.12.0`. Install with `pip install 'bigquery-agent-analytics[dataplex]'`.
+Requires `google-cloud-dataplex>=2.17.0` (2.12.0 or later without `--include-links` and `--include-definitions`). Install with `pip install 'bigquery-agent-analytics[dataplex]'`.
 
 #### `gm scaffold`
 
@@ -1145,11 +1191,11 @@ Writes `table_ddl.sql` and `binding.yaml` to the output directory. Refuses to ov
 | `cli-unknown-kind` | File is neither ontology nor binding |
 | `cli-wrong-kind` | Compile invoked on a non-binding file |
 | `cli-output-error` | Cannot write the output file (or, for `gm import-dataplex-glossary`, stdout) |
-| `cli-missing-dependency` | Required optional dependency not installed (e.g. rdflib for OWL import, google-cloud-dataplex for glossary import) |
-| `cli-usage` | Invalid flag or argument value (e.g. bad `--naming`, bad `--format`, malformed glossary resource name) |
+| `cli-missing-dependency` | Required optional dependency not installed (e.g. rdflib for OWL import, google-cloud-dataplex for glossary import, or google-cloud-dataplex older than 2.17.0 for its entry links) |
+| `cli-usage` | Invalid flag or argument value (e.g. bad `--naming`, bad `--format`, malformed glossary resource name, `--max-links-per-term` below 1) |
 | `cli-non-empty-dir` | Scaffold output directory is not empty |
-| `import-validation` | Semantic error during OWL or Dataplex glossary import (e.g. name collision, empty glossary, a record from another glossary or project, a `GetGlossary` response without a resource name) |
-| `import-api-error` | Dataplex API, transport, credential, or response-decoding failure during glossary import, or a list response with unreachable locations or a page without its items |
+| `import-validation` | Semantic error during OWL or Dataplex glossary import (e.g. name collision, empty glossary, a record from another glossary or project, a `GetGlossary` response without a resource name, conflicting records for one entry link) |
+| `import-api-error` | Dataplex API, transport, credential, or response-decoding failure during glossary import, a list response with unreachable locations or a page without its items, or an entry-link lookup that can't be read or finds more links for a term than `--max-links-per-term` |
 | `cli-internal-error` | Unexpected error (exit 3), reported in this form by `gm import-dataplex-glossary --json` |
 | `scaffold-validation` | Scaffold-time validation (e.g. `extends`, endpoint-column collision) |
 
