@@ -1015,7 +1015,7 @@ class Span:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
         attributes = {}
-    elif not isinstance(attributes, dict):
+    if not isinstance(attributes, dict):
       attributes = {}
 
     # Correlation IDs (#312). A column projected by a per-event view wins
