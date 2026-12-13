@@ -35,6 +35,8 @@ error detection, and alerting in real time.
    `bigtable_dashboard.sql` also needs `BT_PROJECT`, `BT_INSTANCE`, `BT_TABLE`,
    and `BT_APP_PROFILE`. The app profile must use single-cluster routing and low
    request priority, and target a cluster in the dataset's region.
+   `realtime_error_analysis.sql` also needs `REMOTE_MODEL`, a remote model in
+   that dataset (the file header shows the `CREATE MODEL`).
 3. Run with the continuous flag:
 
 ```bash

@@ -233,9 +233,184 @@ def _extract_where_clause(sql):
   code = _without_full_line_comments(sql)
   parts = re.split(r"\bWHERE\b", code, flags=re.IGNORECASE)
   assert len(parts) == 2, "Expected exactly one WHERE clause outside comments"
-  condition, semicolon, _ = parts[1].partition(";")
-  assert semicolon, "Could not find the semicolon ending the WHERE clause"
-  return condition.strip()
+  assert ";" in parts[1], "Could not find the semicolon ending the WHERE clause"
+  # A WHERE inside the GENERATE_TEXT input ends at the subquery's ")",
+  # not at the statement semicolon.
+  return _where_condition(parts[1]).strip()
+
+
+def _where_condition(rest):
+  depth = 0
+  in_quote = False
+  out = []
+  for ch in rest:
+    if ch == "'":
+      in_quote = not in_quote
+      out.append(ch)
+      continue
+    if in_quote:
+      out.append(ch)
+      continue
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      if depth == 0:
+        break
+      depth -= 1
+    elif ch == ";" and depth == 0:
+      break
+    out.append(ch)
+  return "".join(out)
+
+
+def _matching_paren(text, open_index):
+  depth = 0
+  in_quote = False
+  for index in range(open_index, len(text)):
+    ch = text[index]
+    if ch == "'":
+      in_quote = not in_quote
+      continue
+    if in_quote:
+      continue
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+      if depth == 0:
+        return index
+  raise AssertionError("unbalanced '('")
+
+
+def _matching_open(text, close_index):
+  depth = 0
+  in_quote = False
+  for index in range(close_index, -1, -1):
+    ch = text[index]
+    if ch == "'":
+      in_quote = not in_quote
+      continue
+    if in_quote:
+      continue
+    if ch == ")":
+      depth += 1
+    elif ch == "(":
+      depth -= 1
+      if depth == 0:
+        return index
+  raise AssertionError("unbalanced ')'")
+
+
+def _split_top_level_args(body):
+  args = []
+  depth = 0
+  in_quote = False
+  start = 0
+  for index, ch in enumerate(body):
+    if ch == "'":
+      in_quote = not in_quote
+      continue
+    if in_quote:
+      continue
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+    elif ch == "," and depth == 0:
+      args.append(body[start:index])
+      start = index + 1
+  args.append(body[start:])
+  return args
+
+
+def _bq_concat(*parts):
+  # BigQuery CONCAT returns NULL when any argument is NULL.
+  if any(part is None for part in parts):
+    return None
+  return "".join(parts)
+
+
+def _prompt_expression(query):
+  matches = list(re.finditer(r"\bAS\s+prompt\b", query, re.IGNORECASE))
+  assert len(matches) == 1, "the input query must project one prompt column"
+  end = matches[0].start()
+  index = end
+  while index > 0 and query[index - 1].isspace():
+    index -= 1
+  assert query[index - 1] == ")", "prompt must be built by a function call"
+  open_index = _matching_open(query, index - 1)
+  name = open_index
+  while name > 0 and (query[name - 1].isalnum() or query[name - 1] == "_"):
+    name -= 1
+  return query[name:index].strip()
+
+
+def _assert_prompt_uses_event_type(expression):
+  connection = _sqlite_connection()
+  connection.create_function("CONCAT", -1, _bq_concat)
+  statement = (
+      f"SELECT {expression} FROM "
+      "(SELECT ? AS event_type, ? AS error_message, ? AS status) AS e"
+  )
+  # A hardcoded fallback such as COALESCE(error_message, 'LLM_ERROR')
+  # still fails the other type-only rows.
+  cases = (
+      (("LLM_ERROR", None, "OK"), "LLM_ERROR"),
+      (("AGENT_ERROR", None, "OK"), "AGENT_ERROR"),
+      (("INVOCATION_ERROR", None, "ERROR"), "INVOCATION_ERROR"),
+      (("TOOL_ERROR", "boom", "OK"), "boom"),
+  )
+  for row, expected in cases:
+    text = connection.execute(statement, row).fetchone()[0]
+    assert text is not None, f"NULL prompt for {row}"
+    assert expected in text, f"{row} prompt {text!r} lacks {expected!r}"
+  message = connection.execute(
+      statement, ("TOOL_ERROR", "boom", "OK")
+  ).fetchone()[0]
+  assert (
+      "TOOL_ERROR" not in message
+  ), "a present error_message must win over event_type"
+
+
+def _assert_realtime_error_analysis(sql):
+  code = _without_full_line_comments(sql)
+  calls = list(re.finditer(r"\bAI\.GENERATE_TEXT\s*\(", code))
+  assert len(calls) == 1, "expected one AI.GENERATE_TEXT call"
+  call = calls[0]
+  assert re.search(
+      r"\bFROM\s*$", code[: call.start()]
+  ), "AI.GENERATE_TEXT must be called in FROM, not as a scalar"
+  close = _matching_paren(code, call.end() - 1)
+  assert (
+      not code[close + 1 :].lstrip().startswith(".")
+  ), "do not read AI.GENERATE_TEXT(...).field; it is a table function"
+  args = _split_top_level_args(code[call.end() : close])
+  assert len(args) >= 2, "AI.GENERATE_TEXT needs a model and a prompt query"
+  model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
+  assert model, "pass a remote model, not a connection id"
+  parts = model.group(1).split(".")
+  assert (
+      len(parts) == 3 and parts[1].upper() == "DATASET"
+  ), f"MODEL must be project.dataset.model, got {model.group(1)}"
+  assert parts[2].upper() not in {
+      "CONNECTION",
+      "CONN",
+  }, "MODEL must be a remote model, not a connection id"
+  query = args[1]
+  assert re.search(
+      r"\(\s*SELECT\b", query, re.IGNORECASE
+  ), "the second argument must be a query with a prompt column"
+  for column in ("session_id", "timestamp", "error_message"):
+    assert re.search(rf"\b{column}\b", query), f"input query drops {column}"
+  _assert_prompt_uses_event_type(_prompt_expression(query))
+  assert re.search(
+      r"JSON_VALUE\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.result\s*,",
+      code,
+      re.IGNORECASE,
+  ), "read the generated text from the result column"
+  assert "ml_generate_text_llm_result" not in code.lower()
+  for key in ("$.category", "$.severity", "$.action"):
+    assert key in code
 
 
 def _extract_udf_blocks(sql):
@@ -378,6 +553,11 @@ def test_where_clause_error_semantics_match_kernel(relative_path):
   ):
     result = connection.execute(query, row).fetchone()[0]
     assert bool(result) is expected
+
+
+def test_realtime_error_analysis_uses_generate_text_table_function():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  _assert_realtime_error_analysis(_read_required(path))
 
 
 def test_continuous_query_alerting_severity_case():
