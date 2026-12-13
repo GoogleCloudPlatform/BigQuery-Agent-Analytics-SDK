@@ -1309,8 +1309,9 @@ class TraceReplayRunner:
     replay_context = ReplayContext()
 
     for event in trace.events:
+      event_type = _event_type_of(event)
       # Filter by mode
-      if replay_mode == "tool_only" and event.event_type not in [
+      if replay_mode == "tool_only" and event_type not in [
           "TOOL_STARTING",
           "TOOL_COMPLETED",
           "TOOL_ERROR",
@@ -1318,7 +1319,7 @@ class TraceReplayRunner:
         continue
 
       # Inject responses for replay
-      if event.event_type == "LLM_RESPONSE":
+      if event_type == "LLM_RESPONSE":
         content = event.content
         response_text = ""
         if isinstance(content, dict):
@@ -1329,7 +1330,7 @@ class TraceReplayRunner:
           response_text = _answer_text(content)
         replay_context.inject_llm_response(response_text)
 
-      elif event.event_type == "TOOL_COMPLETED":
+      elif event_type == "TOOL_COMPLETED":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)

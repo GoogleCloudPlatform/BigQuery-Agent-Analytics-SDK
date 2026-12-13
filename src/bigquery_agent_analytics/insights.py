@@ -522,24 +522,37 @@ WITH transcripts AS (
 SELECT
   session_id,
   transcript,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS facets_json
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      session_id,
+      transcript,
       CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript)
       AS prompt
-    ),
-    STRUCT(0.1 AS temperature, 1024 AS max_output_tokens)
-  ).ml_generate_text_result AS facets_json
-FROM transcripts
+    FROM transcripts
+  ),
+  STRUCT(
+    0.1 AS temperature,
+    1024 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 _LEGACY_ANALYSIS_QUERY = """\
 SELECT
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(@analysis_prompt AS prompt),
-    STRUCT(0.3 AS temperature, 2048 AS max_output_tokens)
-  ).ml_generate_text_result AS analysis
+  ml_generate_text_llm_result AS analysis
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (SELECT @analysis_prompt AS prompt),
+  STRUCT(
+    0.3 AS temperature,
+    2048 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 # Keep backward-compatible aliases.

@@ -141,12 +141,12 @@ _ENDPOINT_SINKS = {
 _MODEL_SINKS = {
     "generate_embeddings-embedding_model": (
         _embed_with_model,
-        ",\n      STRUCT(content AS content)\n",
+        ",\n    (SELECT content FROM UNNEST(@texts) as content)\n",
         "my-project.my_dataset.text_embedding",
     ),
     "build_embeddings_index-embedding_model": (
         _index_with_model,
-        ",\n      STRUCT(JSON_EXTRACT_SCALAR(e.content, ",
+        ",\n    (\n      SELECT\n        e.session_id,\n",
         "example.com:my-project.my_dataset.text_embedding",
     ),
 }

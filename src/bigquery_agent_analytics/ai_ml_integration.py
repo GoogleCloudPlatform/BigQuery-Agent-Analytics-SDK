@@ -191,11 +191,11 @@ class BigQueryAIClient:
   _LEGACY_GENERATE_EMBEDDING_QUERY = """
   SELECT
     content,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(content AS content)
-    ).ml_generate_embedding_result as embedding
-  FROM UNNEST(@texts) as content
+    ml_generate_embedding_result as embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (SELECT content FROM UNNEST(@texts) as content)
+  )
   """
 
   _DEFAULT_EMBEDDING_ENDPOINT = "text-embedding-005"
@@ -507,25 +507,34 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
   CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
   SELECT
-    e.session_id,
-    e.invocation_id,
-    e.event_type,
-    JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,
-    e.timestamp,
-    e.user_id,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(JSON_EXTRACT_SCALAR(e.content, '$.text_summary') AS content)
-    ).ml_generate_embedding_result as embedding
-  FROM `{project}.{dataset}.{source_table}` e
-  WHERE e.event_type IN (
-    'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
+    session_id,
+    invocation_id,
+    event_type,
+    content,
+    timestamp,
+    user_id,
+    ml_generate_embedding_result as embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (
+      SELECT
+        e.session_id,
+        e.invocation_id,
+        e.event_type,
+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,
+        e.timestamp,
+        e.user_id
+      FROM `{project}.{dataset}.{source_table}` e
+      WHERE e.event_type IN (
+        'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
+      )
+        AND COALESCE(
+          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          JSON_EXTRACT_SCALAR(e.content, '$.response')
+        ) IS NOT NULL
+        AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
+    )
   )
-    AND COALESCE(
-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
-      JSON_EXTRACT_SCALAR(e.content, '$.response')
-    ) IS NOT NULL
-    AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
   """
 
   def __init__(

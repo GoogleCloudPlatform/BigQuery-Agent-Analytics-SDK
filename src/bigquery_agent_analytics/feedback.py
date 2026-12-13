@@ -158,30 +158,36 @@ _LEGACY_SEMANTIC_DRIFT_QUERY = """\
 WITH golden AS (
   SELECT
     question,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(question AS content)
-    ).ml_generate_embedding_result AS embedding
-  FROM `{project}.{dataset}.{golden_table}`
+    ml_generate_embedding_result AS embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (
+      SELECT question, question AS content
+      FROM `{project}.{dataset}.{golden_table}`
+    )
+  )
 ),
 production AS (
   SELECT
     session_id,
-    JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(
-        JSON_EXTRACT_SCALAR(content, '$.text_summary')
-        AS content
-      )
-    ).ml_generate_embedding_result AS embedding
-  FROM `{project}.{dataset}.{table}`
-  WHERE event_type = 'USER_MESSAGE_RECEIVED'
-    AND JSON_EXTRACT_SCALAR(
-      content, '$.text_summary'
-    ) IS NOT NULL
-    AND {where}
-  LIMIT @trace_limit
+    question,
+    ml_generate_embedding_result AS embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (
+      SELECT
+        session_id,
+        JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
+        JSON_EXTRACT_SCALAR(content, '$.text_summary') AS content
+      FROM `{project}.{dataset}.{table}`
+      WHERE event_type = 'USER_MESSAGE_RECEIVED'
+        AND JSON_EXTRACT_SCALAR(
+          content, '$.text_summary'
+        ) IS NOT NULL
+        AND {where}
+      LIMIT @trace_limit
+    )
+  )
 )
 SELECT
   g.question AS golden_question,
@@ -371,19 +377,26 @@ WITH questions AS (
 )
 SELECT
   question,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS category
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      question,
       CONCAT(
         'Classify this question into exactly one category.\\n',
         'Categories: {categories}\\n',
         'Question: ', question, '\\n',
         'Respond with ONLY the category name.'
       ) AS prompt
-    ),
-    STRUCT(0.0 AS temperature, 50 AS max_output_tokens)
-  ).ml_generate_text_result AS category
-FROM questions
+    FROM questions
+  ),
+  STRUCT(
+    0.0 AS temperature,
+    50 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 
