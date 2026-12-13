@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
+  `event_type` such as pandas `NA` (follow-up to #830/#831).
 - A non-string `event_type` (for example pandas `NA`) no longer raises in
   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or

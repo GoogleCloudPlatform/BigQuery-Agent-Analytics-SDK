@@ -446,6 +446,59 @@ class TestSessionTrace:
     assert tool_calls[0].args == {"q": "weather"}
     assert tool_calls[0].result == {"sunny": True}
 
+  @pytest.mark.parametrize(
+      "event_type_factory",
+      [
+          pytest.param(lambda: None, id="none"),
+          pytest.param(lambda: float("nan"), id="nan"),
+          pytest.param(lambda: 7, id="int"),
+          pytest.param(
+              lambda: pytest.importorskip("pandas").NA, id="pandas-na"
+          ),
+      ],
+  )
+  def test_extract_tool_trajectory_ignores_non_string_event_type(
+      self, event_type_factory
+  ):
+    timestamp = datetime.now(timezone.utc)
+
+    def event(event_type, content, *, offset=0):
+      return TraceEvent(
+          event_type=event_type,
+          agent="agent",
+          timestamp=timestamp.replace(microsecond=offset),
+          content=content,
+          attributes={},
+          span_id="span-1",
+      )
+
+    bad_event_type = event_type_factory()
+    trace = SessionTrace(
+        session_id="sess-1",
+        user_id="user-1",
+        events=[
+            event(
+                "TOOL_STARTING",
+                {"tool": "search", "args": {"q": "weather"}},
+            ),
+            event(bad_event_type, {}, offset=1),
+            event(
+                "TOOL_COMPLETED",
+                {"tool": "search", "result": {"sunny": True}},
+                offset=2,
+            ),
+            event(bad_event_type, {}, offset=3),
+        ],
+    )
+
+    assert trace.extract_tool_trajectory() == [
+        ToolCall(
+            tool_name="search",
+            args={"q": "weather"},
+            result={"sunny": True},
+        )
+    ]
+
   @pytest.mark.parametrize("terminal_type", ["TOOL_COMPLETED", "TOOL_ERROR"])
   def test_extract_tool_trajectory_pairs_tied_terminal_before_start(
       self, terminal_type
