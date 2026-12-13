@@ -15,6 +15,7 @@
 """Parity tests for shipped deployment SQL."""
 
 from collections import Counter
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -186,6 +187,45 @@ def _cloud_pubsub_export_uris(sql):
     uri_match = _URI_OPTION_RE.search(options)
     uris.append(uri_match.group("uri") if uri_match else None)
   return uris
+
+
+def test_cloud_bigtable_export_is_well_formed():
+  sql = _read_required(
+      _ROOT / "deploy" / "continuous_queries" / "bigtable_dashboard.sql"
+  )
+  code = _without_full_line_comments(sql)
+  options = _EXPORT_OPTIONS_RE.search(code).group("options")
+
+  assert re.search(r"\bformat\s*=\s*'CLOUD_BIGTABLE'", options)
+  assert re.search(r"(?m)^  \S.* AS rowkey,$", code), "No rowkey column"
+
+  uri = _URI_OPTION_RE.search(options)
+  assert uri, "CLOUD_BIGTABLE export has no uri"
+  assert re.fullmatch(
+      r"https://bigtable\.googleapis\.com/projects/[\w-]+/instances/[\w-]+/"
+      r"appProfiles/[\w-]+/tables/[\w-]+",
+      uri.group("uri"),
+  )
+
+  config = json.loads(
+      re.search(r'bigtable_options\s*=\s*"""(.*?)"""', options, re.DOTALL)[1]
+  )
+  assert set(config) == {"columnFamilies"}
+  families = config["columnFamilies"]
+  for family in families:
+    assert set(family) <= {"familyId", "encoding", "columns"}
+
+  # Each column family is a STRUCT column; raw TIMESTAMP cells are rejected.
+  for family in families:
+    struct = re.search(
+        rf"(?ms)^  STRUCT\($(.*?)^  \) AS {family['familyId']}$", code
+    )
+    assert struct, f"No STRUCT column for family {family['familyId']}"
+    assert not re.search(r"(?m)^\s*timestamp,?$", struct[1])
+    assert re.search(
+        r"(?i)\bCAST\(\s*timestamp\s+AS\s+STRING\s*\)\s+AS\s+event_timestamp\b",
+        struct[1],
+    ), "event_timestamp must be the event time cast to STRING"
 
 
 def _extract_where_clause(sql):

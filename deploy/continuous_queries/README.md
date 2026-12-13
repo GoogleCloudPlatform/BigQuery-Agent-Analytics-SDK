@@ -26,12 +26,15 @@ error detection, and alerting in real time.
 | [session_scoring.sql](session_scoring.sql) | Live session quality scoring |
 | [realtime_error_analysis.sql](realtime_error_analysis.sql) | Real-time error detection and classification |
 | [pubsub_alerting.sql](pubsub_alerting.sql) | Pub/Sub event alerting |
-| [bigtable_dashboard.sql](bigtable_dashboard.sql) | Bigtable metrics aggregation for dashboards |
+| [bigtable_dashboard.sql](bigtable_dashboard.sql) | Per-event Bigtable metrics for dashboards |
 
 ## Activate a Template
 
 1. Set up the reservation ([setup_reservation.md](setup_reservation.md))
-2. Replace `PROJECT`, `DATASET`, and `REGION` placeholders in the chosen SQL file
+2. Replace `PROJECT`, `DATASET`, and `REGION` placeholders in the chosen SQL file.
+   `bigtable_dashboard.sql` also needs `BT_PROJECT`, `BT_INSTANCE`, `BT_TABLE`,
+   and `BT_APP_PROFILE`. The app profile must use single-cluster routing and low
+   request priority, and target a cluster in the dataset's region.
 3. Run with the continuous flag:
 
 ```bash
@@ -46,4 +49,4 @@ bq query --use_legacy_sql=false --continuous=true < session_scoring.sql
 | `session_scoring.sql` | Session quality scoring template |
 | `realtime_error_analysis.sql` | Error detection template |
 | `pubsub_alerting.sql` | Pub/Sub alerting template |
-| `bigtable_dashboard.sql` | Bigtable aggregation template |
+| `bigtable_dashboard.sql` | Bigtable per-event metrics template |
