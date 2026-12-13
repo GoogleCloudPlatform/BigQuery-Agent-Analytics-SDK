@@ -271,6 +271,12 @@ def _parse_model_turn(value: str) -> Optional[_ModelTurn]:
   return _TurnParser(text).parse()
 
 
+def _event_type_of(event: Any) -> str:
+  """Returns an event's type text, or the loader's unknown-type default."""
+  event_type = getattr(event, "event_type", None)
+  return event_type if isinstance(event_type, str) else "UNKNOWN"
+
+
 def _writes_verbatim(event: Any) -> bool:
   """Is this row's answer stored as written, not in the plugin's encoding?
 
@@ -285,7 +291,7 @@ def _writes_verbatim(event: Any) -> bool:
     attributes = {}
   if isinstance(attributes.get("writer"), collections.abc.Mapping):
     return True
-  return getattr(event, "event_type", None) == "AGENT_COMPLETED" and (
+  return _event_type_of(event) == "AGENT_COMPLETED" and (
       not isinstance(attributes.get("adk"), collections.abc.Mapping)
   )
 
@@ -370,7 +376,7 @@ def _turn_answer(event: Any) -> tuple[str, Optional[str]]:
     summary = summary if isinstance(summary, str) and summary.strip() else None
   else:
     value = content
-  if summary and getattr(event, "event_type", None) == "AGENT_RESPONSE":
+  if summary and _event_type_of(event) == "AGENT_RESPONSE":
     # The plugin's response_text_key fills it with the answer's text, and
     # its own eval views read it first.
     return "answer", summary
@@ -456,9 +462,7 @@ def _current_invocation(events: Sequence[Any]) -> list[Any]:
             for event, r in zip(reversed(events), reversed(roots))
             if r
             and (
-                adk
-                or counts[r] >= 2
-                or getattr(event, "event_type", None) in _RESPONSE_ROWS
+                adk or counts[r] >= 2 or _event_type_of(event) in _RESPONSE_ROWS
             )
         ),
         None,
@@ -472,7 +476,7 @@ def _current_invocation(events: Sequence[Any]) -> list[Any]:
     ]
   start = 0
   for index, event in enumerate(events):
-    if getattr(event, "event_type", None) == "USER_MESSAGE_RECEIVED":
+    if _event_type_of(event) == "USER_MESSAGE_RECEIVED":
       start = index + 1
   return list(events[start:])
 
@@ -504,7 +508,7 @@ def _final_answer(events: Sequence[Any]) -> Optional[str]:
       or _parent_invocation(event) not in present
   ]
   for event in reversed(rows):
-    if getattr(event, "event_type", None) not in _ANSWER_TURNS:
+    if _event_type_of(event) not in _ANSWER_TURNS:
       continue
     kind, text = _turn_answer(event)
     if kind == "answer":
@@ -512,7 +516,7 @@ def _final_answer(events: Sequence[Any]) -> Optional[str]:
     if kind == "call":
       break
   for event in reversed(rows):
-    if getattr(event, "event_type", None) == "AGENT_COMPLETED":
+    if _event_type_of(event) == "AGENT_COMPLETED":
       kind, text = _turn_answer(event)
       if kind == "answer":
         return text
@@ -1137,7 +1141,7 @@ class Span:
   @property
   def _event_type_text(self) -> str:
     """Returns the event type text, or the loader's unknown-type default."""
-    return self.event_type if isinstance(self.event_type, str) else "UNKNOWN"
+    return _event_type_of(self)
 
   @property
   def is_error(self) -> bool:
