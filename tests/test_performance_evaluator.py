@@ -529,6 +529,29 @@ class TestSessionTrace:
 
     assert response == "LLM says hello."
 
+  def test_extract_final_response_ignores_nullable_event_type(self):
+    pd = pytest.importorskip("pandas")
+    timestamp = datetime.now(timezone.utc)
+    events = [
+        TraceEvent(
+            event_type="LLM_RESPONSE",
+            agent="agent",
+            timestamp=timestamp,
+            content={"response": "answer"},
+            attributes={},
+        ),
+        TraceEvent(
+            event_type=pd.NA,
+            agent="agent",
+            timestamp=timestamp,
+            content={"response": "not an answer"},
+            attributes={},
+        ),
+    ]
+    trace = SessionTrace(session_id="sess-1", user_id="user-1", events=events)
+
+    assert trace.extract_final_response() == "answer"
+
   @staticmethod
   def _llm_turns(*contents):
     ts = datetime.now(timezone.utc)

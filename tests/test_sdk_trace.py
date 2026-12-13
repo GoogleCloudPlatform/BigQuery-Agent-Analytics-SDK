@@ -1008,7 +1008,29 @@ class TestSpan:
 
     trace = Trace(trace_id="trace", session_id="session", spans=[span])
     assert trace.tool_calls == []
+    assert trace.final_response is None
     assert trace.errors()[0]["event_type"] == "UNKNOWN"
+
+  def test_final_response_ignores_nullable_event_type(self):
+    pd = pytest.importorskip("pandas")
+    ts = datetime.now(timezone.utc)
+    spans = [
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="agent",
+            timestamp=ts,
+            content={"response": "answer"},
+        ),
+        Span(
+            event_type=pd.NA,
+            agent="agent",
+            timestamp=ts,
+            content={"response": "not an answer"},
+        ),
+    ]
+
+    trace = Trace(trace_id="trace", session_id="session", spans=spans)
+    assert trace.final_response == "answer"
 
   def test_direct_span_empty_event_type_is_unchanged(self):
     span = Span(
