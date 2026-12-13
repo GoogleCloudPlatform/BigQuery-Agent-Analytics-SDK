@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`bigtable_dashboard.sql` uses the `CLOUD_BIGTABLE` export shape (#814)** —
+  it now sets the required `uri`, keeps only `columnFamilies` in
+  `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,
+  with the event time cast to `STRING` as `event_timestamp`.
 - `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
   `event_type` such as pandas `NA` (follow-up to #830/#831; #836).
 - `TraceReplayRunner.replay_session()` no longer raises on a non-string

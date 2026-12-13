@@ -33,6 +33,9 @@
 --   BT_PROJECT   — Bigtable project (often same as PROJECT)
 --   BT_INSTANCE  — Bigtable instance ID
 --   BT_TABLE     — Bigtable table name
+--   BT_APP_PROFILE — Bigtable app profile ID (use single-cluster
+--                    routing and low request priority, with the
+--                    cluster in the dataset's region)
 --
 -- Start the continuous query:
 --   bq query --use_legacy_sql=false --continuous=true \
@@ -42,33 +45,32 @@ EXPORT DATA
 OPTIONS (
   format = 'CLOUD_BIGTABLE',
   overwrite = true,
+  uri = 'https://bigtable.googleapis.com/projects/BT_PROJECT/instances/BT_INSTANCE/appProfiles/BT_APP_PROFILE/tables/BT_TABLE',
   bigtable_options = """{
-    "projectId": "BT_PROJECT",
-    "instanceId": "BT_INSTANCE",
-    "tableId": "BT_TABLE",
     "columnFamilies": [{
-      "familyId": "metrics",
-      "onlyReadLatest": true
+      "familyId": "metrics"
     }]
   }"""
 )
 AS
 SELECT
   CONCAT(session_id, '#', CAST(timestamp AS STRING)) AS rowkey,
-  session_id,
-  event_type,
-  agent,
-  CAST(
-    JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64
-  ) AS latency_total_ms,
-  event_type = 'TOOL_STARTING' AS is_tool_call,
-  event_type = 'TOOL_ERROR' AS is_tool_error,
-  event_type = 'LLM_REQUEST' AS is_llm_call,
-  event_type = 'USER_MESSAGE_RECEIVED' AS is_user_turn,
-  (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
-   OR COALESCE(LOWER(TRIM(error_message)) NOT IN
-               ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
-   OR COALESCE(status = 'ERROR', FALSE)) AS is_error,
-  timestamp
+  STRUCT(
+    session_id,
+    event_type,
+    agent,
+    CAST(
+      JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64
+    ) AS latency_total_ms,
+    event_type = 'TOOL_STARTING' AS is_tool_call,
+    event_type = 'TOOL_ERROR' AS is_tool_error,
+    event_type = 'LLM_REQUEST' AS is_llm_call,
+    event_type = 'USER_MESSAGE_RECEIVED' AS is_user_turn,
+    (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
+     OR COALESCE(LOWER(TRIM(error_message)) NOT IN
+                 ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+     OR COALESCE(status = 'ERROR', FALSE)) AS is_error,
+    CAST(timestamp AS STRING) AS event_timestamp
+  ) AS metrics
 FROM
   APPENDS(TABLE `PROJECT.DATASET.agent_events`);
