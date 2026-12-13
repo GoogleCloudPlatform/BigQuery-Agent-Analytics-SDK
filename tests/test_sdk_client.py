@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 from google.api_core import exceptions as gcp_exceptions
 from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import make_bq_client
@@ -39,6 +40,7 @@ from bigquery_agent_analytics.evaluators import EvaluationReport
 from bigquery_agent_analytics.evaluators import LLMAsJudge
 from bigquery_agent_analytics.evaluators import SystemEvaluator
 from bigquery_agent_analytics.failure_judge import BigQueryJudgeBackend
+from bigquery_agent_analytics.failure_judge import JudgeRequest
 from bigquery_agent_analytics.feedback import AnalysisConfig
 from bigquery_agent_analytics.performance_evaluator import PerformanceEvaluator
 from bigquery_agent_analytics.trace import AmbiguousSessionError
@@ -3167,6 +3169,42 @@ class TestDefaultEndpointInSql:
 
   def test_judge_output_cap_leaves_room_for_thinking(self):
     assert '"maxOutputTokens": 2048' in self._judge(self._client("US"))
+
+  def test_dataset_free_failure_judge_keeps_default_job_location(self):
+    """No client location: global endpoint, no job location.
+
+    Pins what the _ai_endpoint_location docstring describes for a query
+    with no dataset reference. Explicit per-job location (#775) should
+    update this test on purpose.
+    """
+    bq_client = make_bq_client(
+        "test-project", location=None, credentials=AnonymousCredentials()
+    )
+    bq_client.get_dataset = MagicMock()
+    bq_client.get_dataset.return_value.location = "asia-south1"
+    client = Client(
+        project_id="test-project",
+        dataset_id="analytics",
+        verify_schema=False,
+        location=None,
+        bq_client=bq_client,
+    )
+    request = JudgeRequest(
+        key="one", system="system", prompt="prompt", output_schema={}
+    )
+
+    # Patch the base class so the SDK's labeled query() wrapper still runs.
+    with patch.object(bigquery.Client, "query") as query:
+      query.return_value.result.return_value = []
+      BigQueryJudgeBackend.from_client(client).complete([request])
+
+    sql = query.call_args.args[0]
+    assert "FROM UNNEST(@judge_inputs)" in sql
+    assert "test-project.analytics" not in sql
+    assert f"endpoint => '{_GLOBAL_URL}'" in sql
+    assert "location" not in query.call_args.kwargs
+    assert bq_client.location is None
+    bq_client.get_dataset.assert_called_once_with("test-project.analytics")
 
 
 _SHORT_NAME = "gemini-3.8-flash"

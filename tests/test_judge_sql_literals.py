@@ -37,7 +37,7 @@ from bigquery_agent_analytics.evaluators import render_ai_generate_judge_query
 _THEN_CONNECTION = ",\n      connection_id => '"
 _THEN_MODEL_PARAMS = ",\n      model_params => JSON '"
 # What follows the model reference in the legacy judge template.
-_THEN_STRUCT = ",\n    STRUCT(\n"
+_THEN_INPUT = ",\n  (\n    SELECT\n      session_id,\n      trace_text,\n"
 
 # Each value ended the endpoint literal early, or changed its value, in the
 # old renderer. The first is the audit's: it adds a second AI.GENERATE
@@ -252,7 +252,7 @@ class TestLegacyJudge:
     assert "ML.GENERATE_TEXT(" in sql
     value, end = _token_after(sql, "MODEL ")
     assert value == endpoint
-    assert sql[end:].startswith(_THEN_STRUCT)
+    assert sql[end:].startswith(_THEN_INPUT)
 
   @pytest.mark.parametrize(
       "endpoint",
@@ -264,4 +264,4 @@ class TestLegacyJudge:
   )
   def test_valid_model_reference_renders_unchanged(self, endpoint):
     sql = _judge_sql(endpoint)
-    assert f"MODEL `{endpoint}`{_THEN_STRUCT}" in sql
+    assert f"MODEL `{endpoint}`{_THEN_INPUT}" in sql
