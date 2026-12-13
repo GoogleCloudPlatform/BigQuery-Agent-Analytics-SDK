@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TraceReplayRunner.replay_session()` no longer raises on a non-string
   `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`;
   full and step replay pass the original event unchanged to `step_callback`;
-  `tool_only` replay skips it (follow-up to #836; #843).
+  `tool_only` replay skips it (follow-up to #836; #840, #843).
 - **Legacy BQML model paths compile again** — the judge, facet,
   analysis, semantic grouping, semantic drift and embedding templates called
   `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are
