@@ -31,9 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
   `event_type` such as pandas `NA` (follow-up to #830/#831; #836).
 - `TraceReplayRunner.replay_session()` no longer raises on a non-string
-  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`,
-  and `step_callback` still receives the event unchanged (follow-up to
-  #836).
+  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`;
+  full and step replay pass the original event unchanged to `step_callback`;
+  `tool_only` replay skips it (follow-up to #836; #843).
 - A non-string `event_type` (for example pandas `NA`) no longer raises in
   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
