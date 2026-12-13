@@ -325,7 +325,10 @@ class BigQueryAIClient:
       )
 
       if results:
-        return results[0].get("result", "")
+        row = results[0]
+        if row.get("status"):
+          logger.warning("AI.GENERATE status: %s", row.get("status"))
+        return row.get("result") or ""
       return ""
 
     except Exception as e:

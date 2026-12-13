@@ -7,15 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
-  compile (#812)** — the five templates called `AI.GENERATE` as a table
-  function and passed flat `model_params`. They now call it as a scalar
-  function in a subquery, nest the options under `generationConfig`, and pass
-  `output_schema` as a literal. Output token limits fixed in SQL are now 2048.
-  `BigQueryAIClient` and `BatchEvaluator` default to `gemini-3.8-flash`.
-
 ### Changed
 
 - **The Grafana efficiency trial is now the main dashboard (#661)** —
@@ -37,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
+  compile** — the five templates called `AI.GENERATE` as a table
+  function and passed flat `model_params`. They now call it as a scalar
+  function in a subquery, nest the options under `generationConfig`, and pass
+  `output_schema` as a literal. Output token limits fixed in SQL are now 2048;
+  `generate_text()` returns `""` and logs the status when the result is NULL.
+  `BigQueryAIClient` and `BatchEvaluator` default to `gemini-3.8-flash`. (#812)
 - A non-string `event_type` (for example pandas `NA`) no longer raises in
   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or

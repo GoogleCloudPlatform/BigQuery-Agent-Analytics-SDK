@@ -189,6 +189,21 @@ class TestBigQueryAIClient:
     assert "endpoint" in query_str
 
   @pytest.mark.asyncio
+  async def test_null_result_with_status(self, ai_client, mock_client, caplog):
+    """A row with a NULL result and a status must not surface as None."""
+    mock_query_job = MagicMock()
+    mock_query_job.result.return_value = [
+        {"result": None, "status": "quota exceeded"}
+    ]
+    mock_client.query.return_value = mock_query_job
+
+    assert await ai_client.generate_text("Test prompt") == ""
+    assert "quota exceeded" in caplog.text
+    assert await ai_client.analyze_trace("trace", "analyze") == {
+        "raw_analysis": ""
+    }
+
+  @pytest.mark.asyncio
   async def test_generate_text_empty_result(self, ai_client, mock_client):
     """Test text generation with empty result."""
     mock_query_job = MagicMock()
