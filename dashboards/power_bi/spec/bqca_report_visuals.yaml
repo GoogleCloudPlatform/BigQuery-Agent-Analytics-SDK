@@ -1,0 +1,515 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# BQCA Prompt & Response Logging PBIR report layout specification.
+# Consumed by tools/pbip_report.py alongside
+# dashboards/looker_studio/spec/bqca_chart_manifest.yaml and
+# dashboards/looker_studio/spec/bqca_product_contract.yaml.
+
+theme:
+  name: BQAA
+  data_colors:
+    - "#1A73E8"
+    - "#E52592"
+    - "#12B5CB"
+    - "#F9AB00"
+    - "#34A853"
+    - "#A142F4"
+    - "#FA7B17"
+    - "#5F6368"
+  foreground: "#202124"
+  foreground_neutral_secondary: "#5F6368"
+  background: "#FFFFFF"
+  background_light: "#F8F9FA"
+  table_accent: "#1A73E8"
+  bad: "#D93025"
+
+pages:
+  - name: token-consumption
+    display_name: Token Consumption
+    looker_page_id: p_539b9240
+    height: 720
+  - name: data-agents-and-turns
+    display_name: "Data Agents & Turns"
+    looker_page_id: p_a89cfece
+    height: 720
+  - name: llm-interactions
+    display_name: "LLM Interactions & Embedding Suggestions"
+    looker_page_id: p_97efe693
+    height: 720
+  - name: user-and-persona-analytics
+    display_name: "User & Persona Analytics"
+    looker_page_id: p_edf06c14
+    height: 720
+  - name: latency-and-fast-path
+    display_name: "Latency & Fast-Path ROI"
+    looker_page_id: p_08774fec
+    height: 720
+  - name: errors
+    display_name: "Errors (BQCA 3-Condition)"
+    looker_page_id: p_88bcf5f8
+    height: 720
+  - name: prompt-response-sql-inspector
+    display_name: "Prompt, Response & SQL Inspector"
+    looker_page_id: p_b87a335e
+    height: 720
+
+slicers:
+  - name: slicer-date
+    field: Date.Date
+    sync_group: bqca-date
+    mode: Between
+    display_name: Date
+  - name: slicer-data-agent
+    field: bqca_events_v1.data_agent_id
+    sync_group: bqca-data-agent
+    mode: Dropdown
+    display_name: Data Agent
+  - name: slicer-persona
+    field: bqca_events_v1.persona
+    sync_group: bqca-persona
+    mode: Dropdown
+    display_name: Persona
+  - name: slicer-fast-path
+    field: bqca_events_v1.fast_path_label
+    sync_group: bqca-fast-path
+    mode: Dropdown
+    display_name: Fast Path
+  - name: slicer-event-type
+    field: bqca_events_v1.event_type
+    sync_group: bqca-event-type
+    mode: Dropdown
+    display_name: Event Type
+
+header_controls:
+  reset_filters:
+    name: reset-filters
+    button_text: Reset filters
+    tooltip: Clear all slicer selections across every page
+    fill_color: "#F8F9FA"
+    font_color: "#202124"
+    outline_color: "#DADCE0"
+
+report_filters:
+  - name: bqaa-report-window
+    field: Date.Window
+    type: Categorical
+    values: ["Current"]
+    hidden: true
+    locked: true
+  - name: bqaa-report-conversation-id
+    field: bqca_events_v1.conversation_id
+    type: Categorical
+    hidden: false
+    locked: false
+  - name: bqaa-report-model-version
+    field: bqca_events_v1.model_version
+    type: Categorical
+    hidden: false
+    locked: false
+  - name: bqaa-report-user-id
+    field: bqca_events_v1.user_id
+    type: Categorical
+    hidden: false
+    locked: false
+
+parity_visuals:
+  # Page 1: Token Consumption (7 components)
+  - id: kpi_total_tokens
+    page: token-consumption
+    visual_type: cardVisual
+    title: Total Tokens
+    measures:
+      - KPI Total Tokens
+      - KPI Total Tokens Change %
+    geometry: {row: 0, col: 0, width: 5, height: 3}
+
+  - id: kpi_input_tokens
+    page: token-consumption
+    visual_type: cardVisual
+    title: Input Tokens
+    value_format: exact
+    measures:
+      - Input Tokens
+    geometry: {row: 0, col: 5, width: 5, height: 3}
+
+  - id: kpi_output_tokens
+    page: token-consumption
+    visual_type: cardVisual
+    title: Output Tokens
+    value_format: exact
+    measures:
+      - Output Tokens
+    geometry: {row: 0, col: 10, width: 5, height: 3}
+
+  - id: kpi_thoughts_tokens
+    page: token-consumption
+    visual_type: cardVisual
+    title: Thinking Tokens
+    value_format: exact
+    measures:
+      - Thinking Tokens
+    geometry: {row: 0, col: 15, width: 5, height: 3}
+
+  - id: kpi_cached_tokens
+    page: token-consumption
+    visual_type: cardVisual
+    title: Cached Tokens
+    value_format: exact
+    measures:
+      - Cached Tokens
+    geometry: {row: 0, col: 20, width: 4, height: 3}
+
+  - id: chart_tokens_by_agent
+    page: token-consumption
+    visual_type: clusteredBarChart
+    title: Token Usage by Data Agent
+    category: bqca_events_v1.data_agent_id
+    measures:
+      - Top 15 Data Agents by Tokens
+    top_n: 15
+    geometry: {row: 3, col: 0, width: 12, height: 11}
+
+  - id: chart_tokens_over_time
+    page: token-consumption
+    visual_type: clusteredColumnChart
+    title: Daily Token Usage (Input / Output / Thinking)
+    axis: Date.Date
+    measures:
+      - Input Tokens
+      - Output Tokens
+      - Thinking Tokens
+    geometry: {row: 3, col: 12, width: 12, height: 11}
+
+  # Page 2: Data Agents & Turns (6 components)
+  - id: kpi_distinct_agents
+    page: data-agents-and-turns
+    visual_type: cardVisual
+    title: Active Data Agents
+    value_format: exact
+    measures:
+      - Active Data Agents
+    geometry: {row: 0, col: 0, width: 6, height: 3}
+
+  - id: kpi_total_sessions
+    page: data-agents-and-turns
+    visual_type: cardVisual
+    title: Total Turns
+    measures:
+      - KPI Total Turns
+      - KPI Total Turns Change %
+    geometry: {row: 0, col: 6, width: 6, height: 3}
+
+  - id: kpi_turn_completes
+    page: data-agents-and-turns
+    visual_type: cardVisual
+    title: Completed Turns
+    value_format: exact
+    measures:
+      - Completed Turns
+    geometry: {row: 0, col: 12, width: 6, height: 3}
+
+  - id: kpi_extracted_sql_count
+    page: data-agents-and-turns
+    visual_type: cardVisual
+    title: Generated SQL Queries
+    value_format: exact
+    measures:
+      - Generated SQL Queries
+    geometry: {row: 0, col: 18, width: 6, height: 3}
+
+  - id: chart_turns_by_agent
+    page: data-agents-and-turns
+    visual_type: clusteredBarChart
+    title: Turns by Data Agent
+    category: bqca_events_v1.data_agent_id
+    measures:
+      - Top 15 Data Agents by Turns
+    top_n: 15
+    geometry: {row: 3, col: 0, width: 12, height: 11}
+
+  - id: chart_events_by_agent
+    page: data-agents-and-turns
+    visual_type: tableEx
+    title: "Data Agent Volume, Latency & Errors"
+    columns:
+      - bqca_events_v1.data_agent_id
+    measures:
+      - Total Turns
+      - Avg Turn Latency (ms)
+      - Total Tokens
+      - Error Events (3-Condition)
+    sort:
+      measure: Total Turns
+      direction: Descending
+    geometry: {row: 3, col: 12, width: 12, height: 11}
+
+  # Page 3: LLM Interactions & Embedding Suggestions (6 components)
+  - id: kpi_llm_calls
+    page: llm-interactions
+    visual_type: cardVisual
+    title: LLM Responses
+    measures:
+      - KPI LLM Responses
+      - KPI LLM Responses Change %
+    geometry: {row: 0, col: 0, width: 6, height: 3}
+
+  - id: kpi_llm_latency_avg
+    page: llm-interactions
+    visual_type: cardVisual
+    title: Avg LLM Call Latency (ms)
+    measures:
+      - Avg LLM Latency (ms)
+    geometry: {row: 0, col: 6, width: 6, height: 3}
+
+  - id: kpi_ttft_avg
+    page: llm-interactions
+    visual_type: cardVisual
+    title: Avg Time to First Token (ms)
+    measures:
+      - Avg Time to First Token (ms)
+    geometry: {row: 0, col: 12, width: 6, height: 3}
+
+  - id: kpi_similar_queries
+    page: llm-interactions
+    visual_type: cardVisual
+    title: Suggested Columns Proposed
+    value_format: exact
+    measures:
+      - Suggested Columns Proposed
+    geometry: {row: 0, col: 18, width: 6, height: 3}
+
+  - id: chart_tokens_by_model
+    page: llm-interactions
+    visual_type: clusteredBarChart
+    title: Tokens by Model Version
+    category: bqca_events_v1.model_version
+    measures:
+      - Top 15 Models by Tokens
+    top_n: 15
+    geometry: {row: 3, col: 0, width: 12, height: 11}
+
+  - id: chart_embedding_reasons
+    page: llm-interactions
+    visual_type: clusteredBarChart
+    title: Suggested Columns by Reason
+    category: bqca_events_v1.embedding_suggestion_reason
+    measures:
+      - Top 15 Suggestion Reasons
+    top_n: 15
+    geometry: {row: 3, col: 12, width: 12, height: 11}
+
+  # Page 4: User & Persona Analytics (5 components)
+  - id: kpi_distinct_personas
+    page: user-and-persona-analytics
+    visual_type: cardVisual
+    title: Distinct Personas
+    measures:
+      - KPI Distinct Personas
+      - KPI Distinct Personas Change %
+    geometry: {row: 0, col: 0, width: 8, height: 3}
+
+  - id: kpi_distinct_users
+    page: user-and-persona-analytics
+    visual_type: cardVisual
+    title: Distinct User IDs
+    value_format: exact
+    measures:
+      - Distinct User IDs
+    geometry: {row: 0, col: 8, width: 8, height: 3}
+
+  - id: kpi_distinct_conversations
+    page: user-and-persona-analytics
+    visual_type: cardVisual
+    title: Distinct Conversations
+    value_format: exact
+    measures:
+      - Distinct Conversations
+    geometry: {row: 0, col: 16, width: 8, height: 3}
+
+  - id: chart_turns_by_persona
+    page: user-and-persona-analytics
+    visual_type: clusteredBarChart
+    title: Turns by Persona
+    category: bqca_events_v1.persona
+    measures:
+      - Top 15 Personas by Turns
+    top_n: 15
+    geometry: {row: 3, col: 0, width: 12, height: 11}
+
+  - id: chart_persona_breakdown
+    page: user-and-persona-analytics
+    visual_type: tableEx
+    title: "Persona & Data Agent Activity"
+    columns:
+      - bqca_events_v1.persona
+      - bqca_events_v1.data_agent_id
+    measures:
+      - Total Turns
+      - Total Tokens
+      - Avg Turn Latency (ms)
+    sort:
+      measure: Total Turns
+      direction: Descending
+    geometry: {row: 3, col: 12, width: 12, height: 11}
+
+  # Page 5: Latency & Fast-Path ROI (5 components)
+  - id: kpi_turn_latency_avg
+    page: latency-and-fast-path
+    visual_type: cardVisual
+    title: Avg End-to-End Turn Latency (ms)
+    measures:
+      - KPI Avg Turn Latency (ms)
+      - KPI Avg Turn Latency (ms) Change %
+    geometry: {row: 0, col: 0, width: 8, height: 3}
+
+  - id: kpi_llm_latency_p5
+    page: latency-and-fast-path
+    visual_type: cardVisual
+    title: Avg LLM Latency (ms)
+    measures:
+      - Avg LLM Latency (ms)
+    geometry: {row: 0, col: 8, width: 8, height: 3}
+
+  - id: kpi_total_latency_avg
+    page: latency-and-fast-path
+    visual_type: cardVisual
+    title: Avg Event Latency (ms)
+    measures:
+      - Avg Event Latency (ms)
+    geometry: {row: 0, col: 16, width: 8, height: 3}
+
+  - id: chart_fast_path_pie
+    page: latency-and-fast-path
+    visual_type: donutChart
+    title: Fast-Path vs Standard NL2SQL Turns
+    category: bqca_events_v1.fast_path_label
+    measures:
+      - Total Turns
+    geometry: {row: 3, col: 0, width: 12, height: 11}
+
+  - id: chart_latency_by_fast_path
+    page: latency-and-fast-path
+    visual_type: clusteredBarChart
+    title: "Avg Turn Latency: Fast-Path vs Standard NL2SQL"
+    category: bqca_events_v1.fast_path_label
+    measures:
+      - Avg Turn Latency (ms)
+    geometry: {row: 3, col: 12, width: 12, height: 11}
+
+  # Page 6: Errors (BQCA 3-Condition) (4 components)
+  - id: kpi_total_errors
+    page: errors
+    visual_type: cardVisual
+    title: Error Events (3-Condition)
+    measures:
+      - KPI Error Events
+      - KPI Error Events Change %
+    geometry: {row: 0, col: 0, width: 12, height: 3}
+
+  - id: kpi_distinct_errors
+    page: errors
+    visual_type: cardVisual
+    title: Distinct Error Signatures
+    value_format: exact
+    measures:
+      - Distinct Error Signatures
+    geometry: {row: 0, col: 12, width: 12, height: 3}
+
+  - id: chart_errors_by_event_type
+    page: errors
+    visual_type: clusteredBarChart
+    title: Error Events by BQCA Event Type
+    category: bqca_events_v1.event_type
+    measures:
+      - Error Events by Event Type
+    top_n: 15
+    geometry: {row: 3, col: 0, width: 12, height: 11}
+
+  - id: chart_errors_by_agent
+    page: errors
+    visual_type: clusteredBarChart
+    title: Error Events by Data Agent
+    category: bqca_events_v1.data_agent_id
+    measures:
+      - Top 15 Data Agents by Errors
+    top_n: 15
+    geometry: {row: 3, col: 12, width: 12, height: 11}
+
+  # Page 7: Prompt, Response & SQL Inspector (1 component)
+  - id: tbl_prompt_response_sql
+    page: prompt-response-sql-inspector
+    visual_type: tableEx
+    title: "Event-Level Prompt, Response & Extracted SQL"
+    columns:
+      - bqca_events_v1.timestamp
+      - bqca_events_v1.event_date
+      - bqca_events_v1.session_id
+      - bqca_events_v1.data_agent_id
+      - bqca_events_v1.persona
+      - bqca_events_v1.event_type
+      - bqca_events_v1.fast_path_label
+      - bqca_events_v1.user_prompt_text
+      - bqca_events_v1.extracted_sql
+      - bqca_events_v1.summary_text
+      - bqca_events_v1.error_message
+      - bqca_events_v1.total_latency_ms
+      - bqca_events_v1.total_tokens
+    sort:
+      field: bqca_events_v1.timestamp
+      direction: Descending
+    geometry: {row: 0, col: 0, width: 24, height: 14}
+
+non_data_elements: []
+
+drillthrough:
+  page: prompt-details
+  display_name: Prompt Details
+  height: 720
+  binding_name: bqca-prompt-details-drillthrough
+  back_button:
+    name: drillthrough-back
+    button_text: Back
+    tooltip: Return to the previous report page
+    fill_color: "#F8F9FA"
+    font_color: "#202124"
+    outline_color: "#DADCE0"
+  fields:
+    - bqca_events_v1.data_agent_id
+    - bqca_events_v1.persona
+    - bqca_events_v1.fast_path_label
+    - bqca_events_v1.event_type
+    - bqca_events_v1.model_version
+    - Date.Date
+  inspector_table:
+    name: prompt-inspector-table
+    title: "Drilled-Through Prompt, Response & Extracted SQL"
+    geometry: {row: 0, col: 0, width: 24, height: 14}
+    columns:
+      - bqca_events_v1.timestamp
+      - bqca_events_v1.event_date
+      - bqca_events_v1.session_id
+      - bqca_events_v1.data_agent_id
+      - bqca_events_v1.persona
+      - bqca_events_v1.event_type
+      - bqca_events_v1.fast_path_label
+      - bqca_events_v1.user_prompt_text
+      - bqca_events_v1.extracted_sql
+      - bqca_events_v1.summary_text
+      - bqca_events_v1.error_message
+      - bqca_events_v1.total_latency_ms
+      - bqca_events_v1.total_tokens
+    sort:
+      field: bqca_events_v1.timestamp
+      direction: Descending

@@ -1,0 +1,616 @@
+/// BQCA Prompt & Response Logging projection over the BQAA event table.
+table bqca_events_v1
+	lineageTag: a95ff062-32fd-5a56-aad5-80fe2d93d675
+
+	/// measure Total Tokens — BQCA components: kpi_total_tokens, chart_tokens_by_agent, chart_events_by_agent, chart_tokens_by_model, chart_persona_breakdown
+	measure 'Total Tokens' = SUM('bqca_events_v1'[total_tokens])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 11ef1325-6635-557c-b17f-877fa1572eec
+
+	/// measure Input Tokens — BQCA components: kpi_input_tokens, chart_tokens_over_time
+	measure 'Input Tokens' = SUM('bqca_events_v1'[input_tokens])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 121e118f-5888-519f-9ae0-ff7f5de9893c
+
+	/// measure Output Tokens — BQCA components: kpi_output_tokens, chart_tokens_over_time
+	measure 'Output Tokens' = SUM('bqca_events_v1'[output_tokens])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: ec38e1cd-1784-5f96-98df-7e8f53e22ce4
+
+	/// measure Thinking Tokens — BQCA components: kpi_thoughts_tokens, chart_tokens_over_time
+	measure 'Thinking Tokens' = SUM('bqca_events_v1'[thoughts_tokens])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 60ee2394-78a0-5856-8657-6c0bfb2d1047
+
+	/// measure Cached Tokens — BQCA components: kpi_cached_tokens
+	measure 'Cached Tokens' = SUM('bqca_events_v1'[cached_tokens])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: e549ebca-fb21-5717-9bc4-df4e9d37a5d6
+
+	/// measure Active Data Agents — BQCA components: kpi_distinct_agents
+	measure 'Active Data Agents' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 7d738972-33b4-53f5-b5aa-0966ece55b40
+
+	/// measure Total Turns — BQCA components: kpi_total_sessions, chart_turns_by_agent, chart_events_by_agent, chart_turns_by_persona, chart_persona_breakdown, chart_fast_path_pie
+	measure 'Total Turns' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[invocation_id])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: c02d2a86-6c0d-538a-bdd4-1b2793d1cdbd
+
+	/// measure Completed Turns — BQCA components: kpi_turn_completes
+	measure 'Completed Turns' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 4de69df7-c005-5903-8d75-c98ac5c80a82
+
+	/// measure Generated SQL Queries — BQCA components: kpi_extracted_sql_count
+	measure 'Generated SQL Queries' = COUNTA('bqca_events_v1'[extracted_sql])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 3bf5fcad-db90-5f21-a62d-1a41b6ecb0b2
+
+	/// measure LLM Responses — BQCA components: kpi_llm_calls
+	measure 'LLM Responses' = COUNT('bqca_events_v1'[llm_latency_ms])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: e666160b-6b7b-5ac1-9ef1-471b11f9d058
+
+	/// measure Avg LLM Latency (ms) — BQCA components: kpi_llm_latency_avg, kpi_llm_latency_p5
+	measure 'Avg LLM Latency (ms)' = AVERAGE('bqca_events_v1'[llm_latency_ms])
+		formatString: #,0.0
+		displayFolder: Base
+		lineageTag: 6d72bdc1-8206-5a3e-9144-59c0698c9fc6
+
+	/// measure Avg Time to First Token (ms) — BQCA components: kpi_ttft_avg
+	measure 'Avg Time to First Token (ms)' = AVERAGE('bqca_events_v1'[ttft_ms])
+		formatString: #,0.0
+		displayFolder: Base
+		lineageTag: 698f8103-f1c6-5828-bb66-57ef3116732b
+
+	/// measure Suggested Columns Proposed — BQCA components: kpi_similar_queries, chart_embedding_reasons
+	measure 'Suggested Columns Proposed' = SUM('bqca_events_v1'[similar_queries_count])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 0f518e52-db02-59aa-8bce-bcf292299a45
+
+	/// measure Distinct Personas — BQCA components: kpi_distinct_personas
+	measure 'Distinct Personas' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[persona])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 882551f9-fcb4-5aa6-839b-238d34f05c4e
+
+	/// measure Distinct User IDs — BQCA components: kpi_distinct_users
+	measure 'Distinct User IDs' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 3e706887-5ba7-559d-83b9-fab9984cc468
+
+	/// measure Distinct Conversations — BQCA components: kpi_distinct_conversations
+	measure 'Distinct Conversations' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: 20fbfbac-5341-5214-bc8d-90029a5b0412
+
+	/// measure Avg Turn Latency (ms) — BQCA components: kpi_turn_latency_avg, chart_events_by_agent, chart_persona_breakdown, chart_latency_by_fast_path
+	measure 'Avg Turn Latency (ms)' = AVERAGE('bqca_events_v1'[turn_latency_ms])
+		formatString: #,0.0
+		displayFolder: Base
+		lineageTag: 1f8c6ece-6cde-52bd-9721-be076111971b
+
+	/// measure Avg Event Latency (ms) — BQCA components: kpi_total_latency_avg
+	measure 'Avg Event Latency (ms)' = AVERAGE('bqca_events_v1'[total_latency_ms])
+		formatString: #,0.0
+		displayFolder: Base
+		lineageTag: 5dbfdcdd-6378-593f-8302-42acce05626a
+
+	/// measure Error Events (3-Condition) — BQCA components: kpi_total_errors, chart_events_by_agent, chart_errors_by_event_type, chart_errors_by_agent
+	measure 'Error Events (3-Condition)' = COUNTA('bqca_events_v1'[error_message])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: ba6596a7-80c8-53b4-8808-059fc45372b3
+
+	/// measure Distinct Error Signatures — BQCA components: kpi_distinct_errors
+	measure 'Distinct Error Signatures' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message])
+		formatString: #,0
+		displayFolder: Base
+		lineageTag: a616b366-4bdc-56bb-8b87-560dae7758b9
+
+	/// measure KPI Total Tokens — BQCA components: kpi_total_tokens
+	measure 'KPI Total Tokens' = [Total Tokens]
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: 55943473-17db-52ac-b65b-ab4381187f8c
+
+	/// measure KPI Total Tokens Prior — BQCA components: kpi_total_tokens
+	measure 'KPI Total Tokens Prior' = VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE([Total Tokens], REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: d8ac093d-e2a0-542a-b185-cb7450418e3d
+
+	/// measure KPI Total Tokens Change % — BQCA components: kpi_total_tokens
+	measure 'KPI Total Tokens Change %' = VAR _cur = [Total Tokens] VAR _prev = [KPI Total Tokens Prior] RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(), DIVIDE(_cur - _prev, _prev))
+		formatString: +0.0%;-0.0%;0.0%
+		displayFolder: Scorecards
+		lineageTag: 0e4dbd41-9332-5d9f-a513-bb7a3877ace2
+
+	/// measure KPI Total Turns — BQCA components: kpi_total_sessions
+	measure 'KPI Total Turns' = COALESCE([Total Turns], 0)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: d4b04b94-4e1f-5367-9430-3e9a9472f988
+
+	/// measure KPI Total Turns Prior — BQCA components: kpi_total_sessions
+	measure 'KPI Total Turns Prior' = VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([Total Turns], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: e18f73eb-f68a-5462-a2fe-c4afd9dee473
+
+	/// measure KPI Total Turns Change % — BQCA components: kpi_total_sessions
+	measure 'KPI Total Turns Change %' = VAR _cur = [KPI Total Turns] VAR _prev = [KPI Total Turns Prior] RETURN DIVIDE(_cur - _prev, _prev)
+		formatString: +0.0%;-0.0%;0.0%
+		displayFolder: Scorecards
+		lineageTag: 17fbd4ee-7b41-5c3c-acc6-34635ff1aaf5
+
+	/// measure KPI LLM Responses — BQCA components: kpi_llm_calls
+	measure 'KPI LLM Responses' = COALESCE([LLM Responses], 0)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: f96d71a2-1853-5c29-b969-f1d5625d352f
+
+	/// measure KPI LLM Responses Prior — BQCA components: kpi_llm_calls
+	measure 'KPI LLM Responses Prior' = VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([LLM Responses], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: 1b377b1b-23d4-52ea-83ab-c0b4c03a281e
+
+	/// measure KPI LLM Responses Change % — BQCA components: kpi_llm_calls
+	measure 'KPI LLM Responses Change %' = VAR _cur = [KPI LLM Responses] VAR _prev = [KPI LLM Responses Prior] RETURN DIVIDE(_cur - _prev, _prev)
+		formatString: +0.0%;-0.0%;0.0%
+		displayFolder: Scorecards
+		lineageTag: 377936aa-934e-5f7d-8779-1b224eda0bc2
+
+	/// measure KPI Distinct Personas — BQCA components: kpi_distinct_personas
+	measure 'KPI Distinct Personas' = COALESCE([Distinct Personas], 0)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: 4239e22c-279e-5dc3-a45e-9a63ec7bd3dc
+
+	/// measure KPI Distinct Personas Prior — BQCA components: kpi_distinct_personas
+	measure 'KPI Distinct Personas Prior' = VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([Distinct Personas], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: ae96e78b-0546-5d91-b7bc-561004d939cb
+
+	/// measure KPI Distinct Personas Change % — BQCA components: kpi_distinct_personas
+	measure 'KPI Distinct Personas Change %' = VAR _cur = [KPI Distinct Personas] VAR _prev = [KPI Distinct Personas Prior] RETURN DIVIDE(_cur - _prev, _prev)
+		formatString: +0.0%;-0.0%;0.0%
+		displayFolder: Scorecards
+		lineageTag: 9305c0c2-1efe-5a8f-8917-37e76204acef
+
+	/// measure KPI Avg Turn Latency (ms) — BQCA components: kpi_turn_latency_avg
+	measure 'KPI Avg Turn Latency (ms)' = [Avg Turn Latency (ms)]
+		formatString: #,0.0
+		displayFolder: Scorecards
+		lineageTag: 1c8accf9-dcf5-5135-9080-81986276b7dd
+
+	/// measure KPI Avg Turn Latency (ms) Prior — BQCA components: kpi_turn_latency_avg
+	measure 'KPI Avg Turn Latency (ms) Prior' = VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE([Avg Turn Latency (ms)], REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)
+		formatString: #,0.0
+		displayFolder: Scorecards
+		lineageTag: b7ecc207-0eb1-5cc9-91e5-af26ecc7cd61
+
+	/// measure KPI Avg Turn Latency (ms) Change % — BQCA components: kpi_turn_latency_avg
+	measure 'KPI Avg Turn Latency (ms) Change %' = VAR _cur = [Avg Turn Latency (ms)] VAR _prev = [KPI Avg Turn Latency (ms) Prior] RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(), DIVIDE(_cur - _prev, _prev))
+		formatString: +0.0%;-0.0%;0.0%
+		displayFolder: Scorecards
+		lineageTag: 91d02820-f610-5804-bdd5-d3cfae74b603
+
+	/// measure KPI Error Events — BQCA components: kpi_total_errors
+	measure 'KPI Error Events' = COALESCE([Error Events (3-Condition)], 0)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: 5ed79536-646b-58b3-bddd-a5240b773159
+
+	/// measure KPI Error Events Prior — BQCA components: kpi_total_errors
+	measure 'KPI Error Events Prior' = VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([Error Events (3-Condition)], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)
+		formatString: #,0
+		displayFolder: Scorecards
+		lineageTag: 9a9351cc-0038-5ae3-840f-b36a385480f4
+
+	/// measure KPI Error Events Change % — BQCA components: kpi_total_errors
+	measure 'KPI Error Events Change %' = VAR _cur = [KPI Error Events] VAR _prev = [KPI Error Events Prior] RETURN DIVIDE(_cur - _prev, _prev)
+		formatString: +0.0%;-0.0%;0.0%
+		displayFolder: Scorecards
+		lineageTag: b9ee2838-61f7-5956-bf29-8218f103001b
+
+	/// measure Top 15 Data Agents by Tokens — BQCA components: chart_tokens_by_agent
+	measure 'Top 15 Data Agents by Tokens' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[data_agent_id]), NOT ISBLANK([Total Tokens])), [Total Tokens], DESC, 'bqca_events_v1'[data_agent_id], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: cd6e321c-9a53-513d-acf6-bff9d311015d
+
+	/// measure Top 15 Data Agents by Turns — BQCA components: chart_turns_by_agent
+	measure 'Top 15 Data Agents by Turns' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[data_agent_id]), NOT ISBLANK([Total Turns])), [Total Turns], DESC, 'bqca_events_v1'[data_agent_id], ASC) RETURN CALCULATE([Total Turns], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: ca1fb822-0250-5dd1-9142-6ff589b8d8ed
+
+	/// measure Top 15 Models by Tokens — BQCA components: chart_tokens_by_model
+	measure 'Top 15 Models by Tokens' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[model_version]), NOT ISBLANK([Total Tokens]) && NOT ISBLANK('bqca_events_v1'[model_version])), [Total Tokens], DESC, 'bqca_events_v1'[model_version], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: f7424aea-89a0-5a1c-89ee-1e692e921086
+
+	/// measure Top 15 Suggestion Reasons — BQCA components: chart_embedding_reasons
+	measure 'Top 15 Suggestion Reasons' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[embedding_suggestion_reason]), NOT ISBLANK([Suggested Columns Proposed]) && NOT ISBLANK('bqca_events_v1'[embedding_suggestion_reason])), [Suggested Columns Proposed], DESC, 'bqca_events_v1'[embedding_suggestion_reason], ASC) RETURN CALCULATE([Suggested Columns Proposed], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: 00526063-27a1-54a4-8f31-6e529406394f
+
+	/// measure Top 15 Personas by Turns — BQCA components: chart_turns_by_persona
+	measure 'Top 15 Personas by Turns' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[persona]), NOT ISBLANK([Total Turns])), [Total Turns], DESC, 'bqca_events_v1'[persona], ASC) RETURN CALCULATE([Total Turns], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: a070afdc-c463-5fed-b40a-0ff75b0f7bf1
+
+	/// measure Error Events by Event Type — BQCA components: chart_errors_by_event_type
+	measure 'Error Events by Event Type' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[event_type]), NOT ISBLANK([Error Events (3-Condition)])), [Error Events (3-Condition)], DESC, 'bqca_events_v1'[event_type], ASC) RETURN CALCULATE([Error Events (3-Condition)], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: 87ca99be-1086-5e19-9984-8d4f4ee431f3
+
+	/// measure Top 15 Data Agents by Errors — BQCA components: chart_errors_by_agent
+	measure 'Top 15 Data Agents by Errors' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[data_agent_id]), NOT ISBLANK([Error Events (3-Condition)])), [Error Events (3-Condition)], DESC, 'bqca_events_v1'[data_agent_id], ASC) RETURN CALCULATE([Error Events (3-Condition)], KEEPFILTERS(_top))
+		formatString: #,0
+		displayFolder: Charts
+		lineageTag: 9e8425ba-ca44-528f-bc06-42b23bcc0b20
+
+	/// Column timestamp — sourceColumn=timestamp dataType=dateTime
+	column timestamp
+		dataType: dateTime
+		formatString: yyyy-MM-dd HH:mm:ss
+		lineageTag: 68865e8c-8e83-5a60-95ee-1c4a0815f83d
+		summarizeBy: none
+		sourceColumn: timestamp
+
+	/// Column event_date — sourceColumn=event_date dataType=dateTime
+	column event_date
+		dataType: dateTime
+		formatString: yyyy-MM-dd
+		lineageTag: 7a5e16d4-33aa-5cda-9cbf-86da3de77374
+		summarizeBy: none
+		sourceColumn: event_date
+
+	/// Column event_hour — sourceColumn=event_hour dataType=dateTime
+	column event_hour
+		dataType: dateTime
+		formatString: yyyy-MM-dd HH:mm:ss
+		lineageTag: 6bc78cb9-a710-5a22-bc35-3cb3069e3416
+		summarizeBy: none
+		sourceColumn: event_hour
+
+	/// Column event_type — sourceColumn=event_type dataType=string
+	column event_type
+		dataType: string
+		lineageTag: f4a684a5-9788-534c-b303-ec2fc073c331
+		summarizeBy: none
+		sourceColumn: event_type
+
+	/// Column agent — sourceColumn=agent dataType=string
+	column agent
+		dataType: string
+		lineageTag: bf388b8d-c451-59d9-9577-2a4f46e55d15
+		summarizeBy: none
+		sourceColumn: agent
+
+	/// Column session_id — sourceColumn=session_id dataType=string
+	column session_id
+		dataType: string
+		lineageTag: ba6fa023-84d5-51e4-983f-b613ad5696ca
+		summarizeBy: none
+		sourceColumn: session_id
+
+	/// Column invocation_id — sourceColumn=invocation_id dataType=string
+	column invocation_id
+		dataType: string
+		lineageTag: 0ea86670-829b-5818-b6b9-263e15a40105
+		summarizeBy: none
+		sourceColumn: invocation_id
+
+	/// Column user_id — sourceColumn=user_id dataType=string
+	column user_id
+		dataType: string
+		lineageTag: 3b9a2b93-23a5-5630-ac97-e42e923c39f2
+		summarizeBy: none
+		sourceColumn: user_id
+
+	/// Column trace_id — sourceColumn=trace_id dataType=string
+	column trace_id
+		dataType: string
+		lineageTag: d3be9bf7-a7de-5531-bb8a-92fe13f90002
+		summarizeBy: none
+		sourceColumn: trace_id
+
+	/// Column span_id — sourceColumn=span_id dataType=string
+	column span_id
+		dataType: string
+		lineageTag: 3d5c44c8-d7a4-5a42-8445-1b417ab56ca5
+		summarizeBy: none
+		sourceColumn: span_id
+
+	/// Column parent_span_id — sourceColumn=parent_span_id dataType=string
+	column parent_span_id
+		dataType: string
+		lineageTag: e4a543a7-b66f-57fb-9b55-3541b0892738
+		summarizeBy: none
+		sourceColumn: parent_span_id
+
+	/// Column data_agent_id — sourceColumn=data_agent_id dataType=string
+	column data_agent_id
+		dataType: string
+		lineageTag: c0fb9097-0449-5432-8e47-f9fe8490dace
+		summarizeBy: none
+		sourceColumn: data_agent_id
+
+	/// Column conversation_id — sourceColumn=conversation_id dataType=string
+	column conversation_id
+		dataType: string
+		lineageTag: e5f35d41-3b58-59ce-ba8d-b81718c71bd1
+		summarizeBy: none
+		sourceColumn: conversation_id
+
+	/// Column persona — sourceColumn=persona dataType=string
+	column persona
+		dataType: string
+		lineageTag: 6dc5bcc9-9517-5cb4-9805-8a1f2ea98600
+		summarizeBy: none
+		sourceColumn: persona
+
+	/// Column fast_path — sourceColumn=fast_path dataType=boolean
+	column fast_path
+		dataType: boolean
+		lineageTag: d5fecd20-1996-541a-b307-a670285b6d2a
+		summarizeBy: none
+		sourceColumn: fast_path
+
+	/// Column status — sourceColumn=status dataType=string
+	column status
+		dataType: string
+		lineageTag: 5c87ea99-660e-5cc4-9578-e429fa185487
+		summarizeBy: none
+		sourceColumn: status
+
+	/// Column error_message — sourceColumn=error_message dataType=string
+	column error_message
+		dataType: string
+		lineageTag: bec89ee9-a5d9-5512-a7fc-c5394a9df5a2
+		summarizeBy: none
+		sourceColumn: error_message
+
+	/// Column is_error — sourceColumn=is_error dataType=boolean
+	column is_error
+		dataType: boolean
+		lineageTag: 0e09d1b7-7928-5c3f-acf1-528760a613d4
+		summarizeBy: none
+		sourceColumn: is_error
+
+	/// Column is_truncated — sourceColumn=is_truncated dataType=boolean
+	column is_truncated
+		dataType: boolean
+		lineageTag: e309d47f-69e0-5a14-b56e-ed12a1b10f22
+		summarizeBy: none
+		sourceColumn: is_truncated
+
+	/// Column is_turn_start — sourceColumn=is_turn_start dataType=boolean
+	column is_turn_start
+		dataType: boolean
+		lineageTag: 68d0687c-939b-5863-972c-36bda78b9657
+		summarizeBy: none
+		sourceColumn: is_turn_start
+
+	/// Column is_turn_complete — sourceColumn=is_turn_complete dataType=boolean
+	column is_turn_complete
+		dataType: boolean
+		lineageTag: 8141803d-87c3-5cde-900c-e6d56bf03f6e
+		summarizeBy: none
+		sourceColumn: is_turn_complete
+
+	/// Column completed_turn_id — sourceColumn=completed_turn_id dataType=string
+	column completed_turn_id
+		dataType: string
+		lineageTag: 81195e8a-7baa-55bd-bd19-038a6eccbc31
+		summarizeBy: none
+		sourceColumn: completed_turn_id
+
+	/// Column total_latency_ms — sourceColumn=total_latency_ms dataType=double
+	column total_latency_ms
+		dataType: double
+		lineageTag: eda6c5f5-652f-5cd5-a401-8401c972b481
+		summarizeBy: none
+		sourceColumn: total_latency_ms
+
+	/// Column ttft_ms — sourceColumn=ttft_ms dataType=double
+	column ttft_ms
+		dataType: double
+		lineageTag: 4f6ac6b5-75c7-5c73-9ac0-af6856e71b4a
+		summarizeBy: none
+		sourceColumn: ttft_ms
+
+	/// Column turn_latency_ms — sourceColumn=turn_latency_ms dataType=double
+	column turn_latency_ms
+		dataType: double
+		lineageTag: 87d56702-79de-55aa-9b11-65652bf074a9
+		summarizeBy: none
+		sourceColumn: turn_latency_ms
+
+	/// Column llm_latency_ms — sourceColumn=llm_latency_ms dataType=double
+	column llm_latency_ms
+		dataType: double
+		lineageTag: b2a24baf-cd22-5552-82ba-250619c95205
+		summarizeBy: none
+		sourceColumn: llm_latency_ms
+
+	/// Column model_name — sourceColumn=model_name dataType=string
+	column model_name
+		dataType: string
+		lineageTag: 8f3de814-0916-56bb-a2f8-0dff15c26512
+		summarizeBy: none
+		sourceColumn: model_name
+
+	/// Column model_version — sourceColumn=model_version dataType=string
+	column model_version
+		dataType: string
+		lineageTag: aaa87008-5213-5af5-8577-5491f24bfa29
+		summarizeBy: none
+		sourceColumn: model_version
+
+	/// Column input_tokens — sourceColumn=input_tokens dataType=int64
+	column input_tokens
+		dataType: int64
+		lineageTag: de4129eb-94d2-510c-a77e-b3db38d91734
+		summarizeBy: none
+		sourceColumn: input_tokens
+
+	/// Column output_tokens — sourceColumn=output_tokens dataType=int64
+	column output_tokens
+		dataType: int64
+		lineageTag: 74e28c1e-12b4-553a-b5e9-740b00586de5
+		summarizeBy: none
+		sourceColumn: output_tokens
+
+	/// Column thoughts_tokens — sourceColumn=thoughts_tokens dataType=int64
+	column thoughts_tokens
+		dataType: int64
+		lineageTag: b72d54e5-4940-5e0b-afa6-2234c45ac0ea
+		summarizeBy: none
+		sourceColumn: thoughts_tokens
+
+	/// Column cached_tokens — sourceColumn=cached_tokens dataType=int64
+	column cached_tokens
+		dataType: int64
+		lineageTag: b457b2e1-8a0b-559b-91c5-d5a6b7b9b898
+		summarizeBy: none
+		sourceColumn: cached_tokens
+
+	/// Column total_tokens — sourceColumn=total_tokens dataType=int64
+	column total_tokens
+		dataType: int64
+		lineageTag: e15eaaf4-f8a7-5b27-83b2-eb65c3746a7e
+		summarizeBy: none
+		sourceColumn: total_tokens
+
+	/// Column user_prompt_text — sourceColumn=user_prompt_text dataType=string
+	column user_prompt_text
+		dataType: string
+		lineageTag: 327cf7e1-188e-5e95-b4d4-e3d1bf5ca7c7
+		summarizeBy: none
+		sourceColumn: user_prompt_text
+
+	/// Column agent_response_text — sourceColumn=agent_response_text dataType=string
+	column agent_response_text
+		dataType: string
+		lineageTag: da74f453-02c4-5779-9b62-848404fb700a
+		summarizeBy: none
+		sourceColumn: agent_response_text
+
+	/// Column similar_queries_count — sourceColumn=similar_queries_count dataType=int64
+	column similar_queries_count
+		dataType: int64
+		lineageTag: a168de29-9934-5012-8c94-e1f882a10827
+		summarizeBy: none
+		sourceColumn: similar_queries_count
+
+	/// Column embedding_suggestion_reason — sourceColumn=embedding_suggestion_reason dataType=string
+	column embedding_suggestion_reason
+		dataType: string
+		lineageTag: e5479023-3db3-5bc1-b50d-a9ecf0c2804d
+		summarizeBy: none
+		sourceColumn: embedding_suggestion_reason
+
+	/// Column fast_path_label — sourceColumn=fast_path_label dataType=string
+	column fast_path_label
+		dataType: string
+		lineageTag: 3a4b07ec-69c2-5281-9be0-5d6b1541acf7
+		summarizeBy: none
+		sourceColumn: fast_path_label
+
+	/// Column is_embedding_hit — sourceColumn=is_embedding_hit dataType=boolean
+	column is_embedding_hit
+		dataType: boolean
+		lineageTag: 787da69a-7565-5ce8-b736-57194b591a3e
+		summarizeBy: none
+		sourceColumn: is_embedding_hit
+
+	/// Column extracted_sql — sourceColumn=extracted_sql dataType=string
+	column extracted_sql
+		dataType: string
+		lineageTag: 5826b1fe-ed80-5973-a950-9b88dbebe2fe
+		summarizeBy: none
+		sourceColumn: extracted_sql
+
+	/// Column summary_text — sourceColumn=summary_text dataType=string
+	column summary_text
+		dataType: string
+		lineageTag: 78fde7e9-844d-5bc1-959a-bdcabd030688
+		summarizeBy: none
+		sourceColumn: summary_text
+
+	partition bqca_events_v1 = m
+		mode: import
+		source =
+				let
+					Config = BQAA_Config,
+					Raw = Value.NativeQuery(Config[Nav], Config[EventsSql]),
+					Utc = Table.TransformColumns(Raw, {{"timestamp", each if _ is datetimezone then DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) else _, type datetime}, {"event_hour", each if _ is datetimezone then DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) else _, type datetime}}),
+					Typed = Table.TransformColumnTypes(Utc, {
+						{"timestamp", type datetime},
+						{"event_date", type date},
+						{"event_hour", type datetime},
+						{"event_type", type text},
+						{"agent", type text},
+						{"session_id", type text},
+						{"invocation_id", type text},
+						{"user_id", type text},
+						{"trace_id", type text},
+						{"span_id", type text},
+						{"parent_span_id", type text},
+						{"data_agent_id", type text},
+						{"conversation_id", type text},
+						{"persona", type text},
+						{"fast_path", type logical},
+						{"status", type text},
+						{"error_message", type text},
+						{"is_error", type logical},
+						{"is_truncated", type logical},
+						{"is_turn_start", type logical},
+						{"is_turn_complete", type logical},
+						{"completed_turn_id", type text},
+						{"total_latency_ms", type number},
+						{"ttft_ms", type number},
+						{"turn_latency_ms", type number},
+						{"llm_latency_ms", type number},
+						{"model_name", type text},
+						{"model_version", type text},
+						{"input_tokens", Int64.Type},
+						{"output_tokens", Int64.Type},
+						{"thoughts_tokens", Int64.Type},
+						{"cached_tokens", Int64.Type},
+						{"total_tokens", Int64.Type},
+						{"user_prompt_text", type text},
+						{"agent_response_text", type text},
+						{"similar_queries_count", Int64.Type},
+						{"embedding_suggestion_reason", type text},
+						{"fast_path_label", type text},
+						{"is_embedding_hit", type logical},
+						{"extracted_sql", type text},
+						{"summary_text", type text}
+					})
+				in
+					Typed

@@ -21,6 +21,7 @@ on:
       - "dashboards/power_bi/**"
       - "dashboards/looker_studio/spec/**"
       - "dashboards/looker_studio/sql/events_v1.sql.tmpl"
+      - "dashboards/looker_studio/sql/bqca_events_v1.sql.tmpl"
       - "dashboards/looker_studio/oracle/queries/**"
       - "tests/test_power_bi_*.py"
       - "pyproject.toml"
@@ -31,6 +32,7 @@ on:
       - "dashboards/power_bi/**"
       - "dashboards/looker_studio/spec/**"
       - "dashboards/looker_studio/sql/events_v1.sql.tmpl"
+      - "dashboards/looker_studio/sql/bqca_events_v1.sql.tmpl"
       - "dashboards/looker_studio/oracle/queries/**"
       - "tests/test_power_bi_*.py"
       - "pyproject.toml"
@@ -63,17 +65,19 @@ jobs:
 
       - name: Check generated files are in sync
         run: |
-          python3 dashboards/power_bi/tools/generate_pbip.py --check
+          python3 dashboards/power_bi/tools/generate_pbip.py --check --profile all
 
       - name: Fetch pinned PBIR schemas
         run: |
           python3 dashboards/power_bi/tools/validate_pbip.py \
-            --fetch-schemas "$RUNNER_TEMP/pbir-schemas"
+            --fetch-schemas "$RUNNER_TEMP/pbir-schemas" \
+            --profile all
 
       - name: Validate against pinned schemas
         run: |
           python3 dashboards/power_bi/tools/validate_pbip.py \
-            --schemas-dir "$RUNNER_TEMP/pbir-schemas"
+            --schemas-dir "$RUNNER_TEMP/pbir-schemas" \
+            --profile all
 
       - name: Run Power BI tests
         env:

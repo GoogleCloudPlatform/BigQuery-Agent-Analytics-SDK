@@ -31,6 +31,23 @@ MODEL_DIR: Path = POWER_BI_ROOT / "BQAA_Agent_Analytics.SemanticModel"
 REPORT_DIR: Path = POWER_BI_ROOT / "BQAA_Agent_Analytics.Report"
 DISPLAY_NAME: str = "BQAA Agent Analytics"
 
+VALID_PROFILES: tuple[str, ...] = ("adk", "bqca")
+BQCA_PROJECT_STEM: str = "BQAA_BQCA_Analytics"
+BQCA_MODEL_DIR: Path = POWER_BI_ROOT / f"{BQCA_PROJECT_STEM}.SemanticModel"
+BQCA_REPORT_DIR: Path = POWER_BI_ROOT / f"{BQCA_PROJECT_STEM}.Report"
+BQCA_DISPLAY_NAME: str = "BQAA BQCA Analytics"
+BQCA_ALLOWED_EVENT_TYPES: tuple[str, ...] = (
+    "INVOCATION_STARTING",
+    "USER_MESSAGE_RECEIVED",
+    "AGENT_RESPONSE",
+    "INVOCATION_COMPLETED",
+    "LLM_RESPONSE",
+    "EMBEDDING_SUGGESTION",
+    "INVOCATION_ERROR",
+    "AGENT_ERROR",
+    "LLM_ERROR",
+)
+
 PBIP_NAMESPACE: uuid.UUID = uuid.uuid5(
     uuid.NAMESPACE_URL,
     "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/tree/main/dashboards/power_bi",
@@ -78,6 +95,17 @@ HEADER_RECTS: dict[str, dict[str, int]] = {
     # report page; Back takes its place on the hidden drill-through page.
     # 44 px tall: Microsoft's actionButton render contract asks for 40-56 px
     # (44 px for an 11 pt label), as a shorter button clips its label.
+    "drillthrough-back": {"x": 1096, "y": 8, "width": 160, "height": 44},
+    "reset-filters": {"x": 1096, "y": 8, "width": 160, "height": 44},
+}
+
+BQCA_HEADER_RECTS: dict[str, dict[str, int]] = {
+    "page-heading": {"x": 16, "y": 8, "width": 640, "height": 48},
+    "slicer-date": {"x": 16, "y": 56, "width": 280, "height": 56},
+    "slicer-data-agent": {"x": 304, "y": 56, "width": 232, "height": 56},
+    "slicer-persona": {"x": 544, "y": 56, "width": 232, "height": 56},
+    "slicer-fast-path": {"x": 784, "y": 56, "width": 232, "height": 56},
+    "slicer-event-type": {"x": 1024, "y": 56, "width": 232, "height": 56},
     "drillthrough-back": {"x": 1096, "y": 8, "width": 160, "height": 44},
     "reset-filters": {"x": 1096, "y": 8, "width": 160, "height": 44},
 }
@@ -443,6 +471,122 @@ def load_contracts(looker_root: Path | str | None = None) -> Contracts:
       oracle_files=oracle_files,
   )
   validate_contracts(contracts)
+  return contracts
+
+
+class BqcaContracts:
+  """Loaded Looker Studio BQCA contracts consumed by the Power BI generator."""
+
+  def __init__(
+      self,
+      manifest: dict[str, Any],
+      product: dict[str, Any],
+      events_template: str,
+  ) -> None:
+    self.manifest = manifest
+    self.product = product
+    self.events_template = events_template
+
+
+def validate_bqca_contracts(contracts: BqcaContracts) -> None:
+  """Validate Looker Studio BQCA contracts fail-closed at generation time."""
+  manifest = contracts.manifest
+  product = contracts.product
+  if not isinstance(manifest, dict):
+    raise ValueError("bqca_chart_manifest.yaml must parse to a mapping")
+  if not isinstance(product, dict):
+    raise ValueError("bqca_product_contract.yaml must parse to a mapping")
+  if product.get("profile") != "bqca":
+    raise ValueError(
+        "bqca_product_contract.yaml profile must be 'bqca', got"
+        f" {product.get('profile')!r}"
+    )
+
+  allowed = tuple(product.get("allowed_event_types") or ())
+  if allowed != BQCA_ALLOWED_EVENT_TYPES:
+    raise ValueError(
+        "BQCA allowed_event_types mismatch: expected"
+        f" {BQCA_ALLOWED_EVENT_TYPES}, got {allowed}"
+    )
+
+  excluded = product.get("excluded_adk_surfaces") or {}
+  if (
+      excluded.get("tool_pages_included") is not False
+      or excluded.get("tool_scorecards_included") is not False
+      or excluded.get("tool_charts_included") is not False
+  ):
+    raise ValueError("BQCA contract must keep tool surfaces excluded")
+
+  product_pages = product.get("pages")
+  manifest_pages = manifest.get("pages")
+  if not isinstance(product_pages, list) or len(product_pages) != 7:
+    count = len(product_pages) if isinstance(product_pages, list) else 0
+    raise ValueError(
+        f"Expected 7 pages in bqca_product_contract.yaml, got {count}"
+    )
+  if not isinstance(manifest_pages, list) or len(manifest_pages) != 7:
+    count = len(manifest_pages) if isinstance(manifest_pages, list) else 0
+    raise ValueError(
+        f"Expected 7 pages in bqca_chart_manifest.yaml, got {count}"
+    )
+
+  components = manifest.get("components")
+  if not isinstance(components, list) or len(components) != 34:
+    count = len(components) if isinstance(components, list) else 0
+    raise ValueError(
+        f"Expected 34 components in bqca_chart_manifest.yaml, got {count}"
+    )
+
+  seen_ids: set[str] = set()
+  for comp in components:
+    if not isinstance(comp, Mapping):
+      raise ValueError("Component entry in bqca_chart_manifest.yaml invalid")
+    cid = comp.get("id")
+    if not isinstance(cid, str) or not cid:
+      raise ValueError("BQCA component missing string 'id'")
+    if len(cid) > 50:
+      raise ValueError(
+          f"BQCA component id '{cid}' exceeds 50 characters ({len(cid)})"
+      )
+    if cid in seen_ids:
+      raise ValueError(f"Duplicate BQCA component id '{cid}'")
+    if "tool" in cid.lower():
+      raise ValueError(f"BQCA manifest must not contain tool component '{cid}'")
+    seen_ids.add(cid)
+
+  tmpl = contracts.events_template
+  if (
+      "WITH trace_resolved AS (" not in tmpl
+      or "FROM `{{PROJECT}}.{{DATASET}}.{{TABLE}}`" not in tmpl
+      or "@DS_START_DATE" not in tmpl
+      or "@DS_END_DATE" not in tmpl
+  ):
+    raise ValueError(
+        "bqca_events_v1.sql.tmpl missing CTE, table placeholder, or date"
+        " window parameters"
+    )
+
+
+def load_bqca_contracts(looker_root: Path | str | None = None) -> BqcaContracts:
+  """Load and validate the Looker Studio BQCA contracts."""
+  root = Path(looker_root) if looker_root is not None else Path(LOOKER_ROOT)
+  manifest_path = root / "spec" / "bqca_chart_manifest.yaml"
+  product_path = root / "spec" / "bqca_product_contract.yaml"
+  template_path = root / "sql" / "bqca_events_v1.sql.tmpl"
+
+  with open(manifest_path, "r", encoding="utf-8") as f:
+    manifest = yaml.safe_load(f)
+  with open(product_path, "r", encoding="utf-8") as f:
+    product = yaml.safe_load(f)
+  with open(template_path, "r", encoding="utf-8") as f:
+    events_template = f.read()
+
+  contracts = BqcaContracts(
+      manifest=manifest,
+      product=product,
+      events_template=events_template,
+  )
+  validate_bqca_contracts(contracts)
   return contracts
 
 

@@ -1,0 +1,193 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.1.0/schema.json",
+  "name": "prompt-details",
+  "displayName": "Prompt Details",
+  "displayOption": "FitToWidth",
+  "height": 720,
+  "width": 1280,
+  "visibility": "HiddenInViewMode",
+  "pageBinding": {
+    "name": "bqca-prompt-details-drillthrough",
+    "type": "Drillthrough",
+    "parameters": [
+      {
+        "name": "bqaa-drillthrough-data-agent-id-parameter",
+        "boundFilter": "bqaa-drillthrough-data-agent-id",
+        "fieldExpr": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "data_agent_id"
+          }
+        }
+      },
+      {
+        "name": "bqaa-drillthrough-persona-parameter",
+        "boundFilter": "bqaa-drillthrough-persona",
+        "fieldExpr": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "persona"
+          }
+        }
+      },
+      {
+        "name": "bqaa-drillthrough-fast-path-label-parameter",
+        "boundFilter": "bqaa-drillthrough-fast-path-label",
+        "fieldExpr": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "fast_path_label"
+          }
+        }
+      },
+      {
+        "name": "bqaa-drillthrough-event-type-parameter",
+        "boundFilter": "bqaa-drillthrough-event-type",
+        "fieldExpr": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "event_type"
+          }
+        }
+      },
+      {
+        "name": "bqaa-drillthrough-model-version-parameter",
+        "boundFilter": "bqaa-drillthrough-model-version",
+        "fieldExpr": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "model_version"
+          }
+        }
+      },
+      {
+        "name": "bqaa-drillthrough-date-parameter",
+        "boundFilter": "bqaa-drillthrough-date",
+        "fieldExpr": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "Date"
+              }
+            },
+            "Property": "Date"
+          }
+        }
+      }
+    ]
+  },
+  "filterConfig": {
+    "filters": [
+      {
+        "name": "bqaa-drillthrough-data-agent-id",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "data_agent_id"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "Drillthrough"
+      },
+      {
+        "name": "bqaa-drillthrough-persona",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "persona"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "Drillthrough"
+      },
+      {
+        "name": "bqaa-drillthrough-fast-path-label",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "fast_path_label"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "Drillthrough"
+      },
+      {
+        "name": "bqaa-drillthrough-event-type",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "event_type"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "Drillthrough"
+      },
+      {
+        "name": "bqaa-drillthrough-model-version",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "model_version"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "Drillthrough"
+      },
+      {
+        "name": "bqaa-drillthrough-date",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "Date"
+              }
+            },
+            "Property": "Date"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "Drillthrough"
+      }
+    ]
+  }
+}
