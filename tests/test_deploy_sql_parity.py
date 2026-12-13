@@ -196,6 +196,9 @@ def test_cloud_bigtable_export_is_well_formed():
   code = _without_full_line_comments(sql)
   options = _EXPORT_OPTIONS_RE.search(code).group("options")
 
+  assert re.search(r"\bformat\s*=\s*'CLOUD_BIGTABLE'", options)
+  assert re.search(r"(?m)^  \S.* AS rowkey,$", code), "No rowkey column"
+
   uri = _URI_OPTION_RE.search(options)
   assert uri, "CLOUD_BIGTABLE export has no uri"
   assert re.fullmatch(
@@ -219,6 +222,10 @@ def test_cloud_bigtable_export_is_well_formed():
     )
     assert struct, f"No STRUCT column for family {family['familyId']}"
     assert not re.search(r"(?m)^\s*timestamp,?$", struct[1])
+    assert re.search(
+        r"(?i)\bCAST\(\s*timestamp\s+AS\s+STRING\s*\)\s+AS\s+event_timestamp\b",
+        struct[1],
+    ), "event_timestamp must be the event time cast to STRING"
 
 
 def _extract_where_clause(sql):

@@ -34,7 +34,8 @@
 --   BT_INSTANCE  — Bigtable instance ID
 --   BT_TABLE     — Bigtable table name
 --   BT_APP_PROFILE — Bigtable app profile ID (use single-cluster
---                    routing)
+--                    routing and low request priority, with the
+--                    cluster in the dataset's region)
 --
 -- Start the continuous query:
 --   bq query --use_legacy_sql=false --continuous=true \

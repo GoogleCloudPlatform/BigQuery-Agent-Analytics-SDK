@@ -33,7 +33,8 @@ error detection, and alerting in real time.
 1. Set up the reservation ([setup_reservation.md](setup_reservation.md))
 2. Replace `PROJECT`, `DATASET`, and `REGION` placeholders in the chosen SQL file.
    `bigtable_dashboard.sql` also needs `BT_PROJECT`, `BT_INSTANCE`, `BT_TABLE`,
-   and `BT_APP_PROFILE`
+   and `BT_APP_PROFILE`. The app profile must use single-cluster routing and low
+   request priority, and target a cluster in the dataset's region.
 3. Run with the continuous flag:
 
 ```bash
