@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`bigtable_dashboard.sql` uses the `CLOUD_BIGTABLE` export shape (#814)** —
+  it now sets the required `uri`, keeps only `columnFamilies` in
+  `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,
+  with the event time cast to `STRING` as `event_timestamp`.
 - A non-string `event_type` (for example pandas `NA`) no longer raises in
   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
