@@ -529,8 +529,15 @@ class TestSessionTrace:
 
     assert response == "LLM says hello."
 
-  def test_extract_final_response_ignores_nullable_event_type(self):
-    pd = pytest.importorskip("pandas")
+  @pytest.mark.parametrize(
+      "event_type",
+      [None, pytest.param("pandas_na", id="pd.NA"), float("nan"), 5],
+  )
+  def test_extract_final_response_ignores_non_string_event_type(
+      self, event_type
+  ):
+    if event_type == "pandas_na":
+      event_type = pytest.importorskip("pandas").NA
     timestamp = datetime.now(timezone.utc)
     events = [
         TraceEvent(
@@ -541,7 +548,7 @@ class TestSessionTrace:
             attributes={},
         ),
         TraceEvent(
-            event_type=pd.NA,
+            event_type=event_type,
             agent="agent",
             timestamp=timestamp,
             content={"response": "not an answer"},
