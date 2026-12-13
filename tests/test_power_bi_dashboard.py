@@ -2810,25 +2810,48 @@ class TestDocumentation:
 
   def test_public_template_guardrails_and_pbit_docs(self):
     """Power BI docs cover sample data, IAM/cost, .pbit, and disclaimer."""
-    for path in (POWER_BI / "README.md", POWER_BI / "USER_MANUAL.md"):
+    guardrail_sections = (
+        (
+            POWER_BI / "README.md",
+            "### BigQuery IAM and cost guardrails",
+            "## ",
+        ),
+        (
+            POWER_BI / "USER_MANUAL.md",
+            "### BigQuery permissions and cost guardrails",
+            "---",
+        ),
+    )
+    for path, heading, stop in guardrail_sections:
       text = path.read_text(encoding="utf-8")
       assert "bqaa seed-events" in text, path
-      assert "roles/bigquery.dataViewer" in text, path
-      assert "roles/bigquery.jobUser" in text, path
-      assert "roles/bigquery.readSessionUser" in text, path
-      assert "day-partition" in text.lower(), path
-      assert "2 × BQAA_LookbackDays" in text, path
-      assert "two metadata queries" in text, path
-      assert "MAX(timestamp)" in text, path
       assert ".pbit" in text, path
       assert "This is not an officially supported Google product." in text, path
+      assert "metadata query" not in " ".join(text.lower().split()), path
+      section = text.split(heading, 1)[1].split(stop, 1)[0]
+      assert "roles/bigquery.dataViewer" in section, path
+      assert "roles/bigquery.jobUser" in section, path
+      assert "roles/bigquery.readSessionUser" in section, path
+      assert "day-partition" in section.lower(), path
+      assert "two metadata queries" in section, path
+      assert "INFORMATION_SCHEMA.PARTITIONS" in section, path
+      assert "MAX(timestamp)" in section, path
+      assert "2 × BQAA_LookbackDays" in section, path
+      assert "unpartitioned" in section.lower(), path
     manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
-    heading = "### Refresh fails with a BigQuery permission error"
-    perm_section = manual.split(heading, 1)[1].split("### ", 1)[0]
+    perm_heading = "### Refresh fails with a BigQuery permission error"
+    perm_section = manual.split(perm_heading, 1)[1].split("### ", 1)[0]
     assert "roles/bigquery.readSessionUser" in perm_section
     opt_c_heading = "### Option C — Single-File `.pbit` Template"
     opt_c = manual.split(opt_c_heading, 1)[1].split("### ", 1)[0]
+    assert "BQAA_ProjectId" in opt_c
+    assert "BQAA_DatasetId" in opt_c
+    assert "BQAA_TableId" in opt_c
     assert "BQAA_BillingProjectId" in opt_c
+    assert "no fallback to `BQAA_ProjectId`" in opt_c
+    assert "`BQAA_WindowEndDate` (`auto`)" in opt_c
+    assert "`BQAA_LookbackDays` (`90`)" in opt_c
+    assert "`BQAA_UseStorageApi` (`true`)" in opt_c
     assert "optional" not in opt_c.lower()
     assert opt_c.index("**Load**") < opt_c.index("OAuth2")
     readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
@@ -2836,7 +2859,13 @@ class TestDocumentation:
     pbit_section = readme.split(pbit_heading, 1)[1].split("### ", 1)[0]
     assert "Ctrl+click" in pbit_section
     assert "Filters" in pbit_section
+    assert 'Date[Window] = "Current"' in pbit_section
     assert "no active filter values" not in pbit_section
+    html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
+    hint_start = 'id="billing-project-hint">'
+    billing_hint = html.split(hint_start, 1)[1].split("</span>", 1)[0]
+    assert "when packaging" in billing_hint.lower()
+    assert "optional" not in billing_hint.lower()
 
   def test_tool_series_are_not_described_as_stacked(self):
     """Tool Calls Over Time draws one line per tool, so no doc says stacked."""
