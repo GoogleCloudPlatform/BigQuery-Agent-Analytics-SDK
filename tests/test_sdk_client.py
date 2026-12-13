@@ -17,6 +17,7 @@
 import asyncio
 from datetime import datetime
 from datetime import timezone
+import re
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -3200,7 +3201,8 @@ class TestDefaultEndpointInSql:
 
     sql = query.call_args.args[0]
     assert "FROM UNNEST(@judge_inputs)" in sql
-    assert "test-project.analytics" not in sql
+    # Reject unquoted and separately quoted analytics dataset qualifiers.
+    assert not re.search(r"`?analytics`?\.", sql, re.IGNORECASE)
     assert f"endpoint => '{_GLOBAL_URL}'" in sql
     assert "location" not in query.call_args.kwargs
     assert bq_client.location is None

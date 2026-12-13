@@ -1386,7 +1386,7 @@ class TestTraceReplayRunner:
     assert callback_events == ["TOOL_COMPLETED"]
 
   @pytest.mark.asyncio
-  @pytest.mark.parametrize("replay_mode", ["full", "tool_only"])
+  @pytest.mark.parametrize("replay_mode", ["full", "step", "tool_only"])
   @pytest.mark.parametrize(
       "event_type_factory",
       [
@@ -1423,18 +1423,21 @@ class TestTraceReplayRunner:
     )
     valid_events = [llm_response, tool_starting, tool_completed]
     bad_event_type = event_type_factory()
+    malformed_events = [event(bad_event_type, {}) for _ in range(4)]
     events = [
-        event(bad_event_type, {}),
+        malformed_events[0],
         llm_response,
-        event(bad_event_type, {}),
+        malformed_events[1],
         tool_starting,
-        event(bad_event_type, {}),
+        malformed_events[2],
         tool_completed,
-        event(bad_event_type, {}),
+        malformed_events[3],
     ]
+    original_events = list(events)
     mock_evaluator.get_session_trace = AsyncMock(
         side_effect=[
             SessionTrace("baseline", "user-1", valid_events),
+            SessionTrace("with-bad-types", "user-1", events),
             SessionTrace("with-bad-types", "user-1", events),
         ]
     )
@@ -1446,16 +1449,34 @@ class TestTraceReplayRunner:
     replay = await replay_runner.replay_session(
         "with-bad-types",
         replay_mode=replay_mode,
-        step_callback=lambda current, context: callback_events.append(current),
+        step_callback=lambda current, context: callback_events.append(
+            (current, current.event_type)
+        ),
+    )
+    replay_without_callback = await replay_runner.replay_session(
+        "with-bad-types", replay_mode=replay_mode
     )
 
     assert replay.llm_responses == baseline.llm_responses
     assert replay.tool_responses == baseline.tool_responses
-    expected_events = events if replay_mode == "full" else valid_events[1:]
-    assert len(callback_events) == len(expected_events)
+    assert replay_without_callback.llm_responses == baseline.llm_responses
+    assert replay_without_callback.tool_responses == baseline.tool_responses
+    assert len(events) == len(original_events)
     assert all(
-        actual is expected
-        for actual, expected in zip(callback_events, expected_events)
+        stored is original for stored, original in zip(events, original_events)
+    )
+    expected_events = (
+        original_events if replay_mode in ["full", "step"] else valid_events[1:]
+    )
+    assert len(callback_events) == len(expected_events)
+    for (actual, recorded_type), expected in zip(
+        callback_events, expected_events
+    ):
+      assert actual is expected
+      if any(expected is malformed for malformed in malformed_events):
+        assert recorded_type is bad_event_type
+    assert all(
+        malformed.event_type is bad_event_type for malformed in malformed_events
     )
 
   @pytest.mark.asyncio
