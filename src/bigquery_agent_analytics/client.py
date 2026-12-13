@@ -646,8 +646,12 @@ class Client:
           *dataset_id*, or a wildcard read over sharded tables such as
           ``agent_events_*``. Pass ``"auto"`` to auto-detect (tries
           ``agent_events`` first, then ``agent_events_v2``).
-      location: BigQuery dataset location. When *None* (default),
-          the BigQuery client uses its own default (typically ``US``).
+      location: BigQuery location for the client the SDK creates when
+          *bq_client* is not given. When *None* (default), that client
+          uses its own default (typically ``US``). An injected
+          *bq_client* is used as is, so set the location on it: this
+          value is not applied to its jobs, though it is still read when
+          choosing the AI endpoint form if that client has no location.
       gcs_bucket_name: Optional GCS bucket name (reserved for future
           GCS-offloaded payload resolution; not yet implemented).
       verify_schema: Whether to verify the table schema on init.
@@ -2696,8 +2700,10 @@ class Client:
     The dataset location decides where the job runs only when the query
     references that dataset. A query with no dataset reference, such as the
     failure judge's ``UNNEST(@judge_inputs)``, can run in BigQuery's default
-    location instead, so give the client a location when the endpoint form
-    must match where such a job runs.
+    location instead. When the endpoint form must match where such a job
+    runs, set ``location`` on the BigQuery client that submits the job
+    (``bq_client``); if the SDK creates that client lazily, pass
+    ``Client(location=...)``.
     """
     for known in (
         getattr(getattr(self, "_bq_client", None), "location", None),
