@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
+  compile** — the five templates called `AI.GENERATE` as a table
+  function and passed flat `model_params`. They now call it as a scalar
+  function in a subquery, nest the options under `generationConfig`, and pass
+  `output_schema` as a literal. Output token limits fixed in SQL are now 2048;
+  `generate_text()` returns `""` and logs the status when the result is NULL.
+  `BigQueryAIClient` and `BatchEvaluator` default to `gemini-3.8-flash`. (#812)
 - **`bigtable_dashboard.sql` uses the `CLOUD_BIGTABLE` export shape (#814)** —
   it now sets the required `uri`, keeps only `columnFamilies` in
   `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,
@@ -35,9 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
   `event_type` such as pandas `NA` (follow-up to #830/#831; #836).
 - `TraceReplayRunner.replay_session()` no longer raises on a non-string
-  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`,
-  and `step_callback` still receives the event unchanged (follow-up to
-  #836).
+  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`;
+  full and step replay pass the original event unchanged to `step_callback`;
+  `tool_only` replay skips it (follow-up to #836; #840, #843).
 - **Legacy BQML model paths compile again** — the judge, facet,
   analysis, semantic grouping, semantic drift and embedding templates called
   `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are

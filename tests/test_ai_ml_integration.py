@@ -126,7 +126,7 @@ class TestBigQueryAIClient:
         dataset_id="d",
         client=mock_client,
     )
-    assert client.endpoint == "gemini-2.5-flash"
+    assert client.endpoint == "gemini-3.8-flash"
 
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""
@@ -187,6 +187,21 @@ class TestBigQueryAIClient:
     query_str = call_args[0][0]
     assert "AI.GENERATE" in query_str
     assert "endpoint" in query_str
+
+  @pytest.mark.asyncio
+  async def test_null_result_with_status(self, ai_client, mock_client, caplog):
+    """A row with a NULL result and a status must not surface as None."""
+    mock_query_job = MagicMock()
+    mock_query_job.result.return_value = [
+        {"result": None, "status": "quota exceeded"}
+    ]
+    mock_client.query.return_value = mock_query_job
+
+    assert await ai_client.generate_text("Test prompt") == ""
+    assert "quota exceeded" in caplog.text
+    assert await ai_client.analyze_trace("trace", "analyze") == {
+        "raw_analysis": ""
+    }
 
   @pytest.mark.asyncio
   async def test_generate_text_empty_result(self, ai_client, mock_client):
@@ -458,7 +473,7 @@ class TestBatchEvaluator:
         dataset_id="d",
         client=mock_client,
     )
-    assert ev.endpoint == "gemini-2.5-flash"
+    assert ev.endpoint == "gemini-3.8-flash"
 
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""

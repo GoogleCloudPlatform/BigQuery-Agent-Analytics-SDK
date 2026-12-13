@@ -340,19 +340,23 @@ WITH questions AS (
 )
 SELECT
   question,
-  result.category
-FROM questions,
-AI.GENERATE(
-  prompt => CONCAT(
-    'Classify this question into exactly one category.\\n',
-    'Categories: {categories}\\n',
-    'Question: ', question, '\\n',
-    'Respond with ONLY the category name.'
-  ),
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.0, "max_output_tokens": 50}}',
-  output_schema => 'category STRING'
-) AS result
+  gen.category AS category
+FROM (
+  SELECT
+    question,
+    AI.GENERATE(
+      prompt => CONCAT(
+        'Classify this question into exactly one category.\\n',
+        'Categories: {categories}\\n',
+        'Question: ', question, '\\n',
+        'Respond with ONLY the category name.'
+      ),
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.0, "maxOutputTokens": 2048}}}}',
+      output_schema => 'category STRING'
+    ) AS gen
+  FROM questions
+)
 """
 
 # Legacy template kept for backward compatibility with pre-created

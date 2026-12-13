@@ -267,14 +267,14 @@ class TestBigQueryFacetModel:
     _run(run, endpoint=_ENDPOINT, bq=bq)
     [(function, sql)] = _facet_queries(bq)
     assert function == "AI.GENERATE("
-    assert f"\n  endpoint => '{_ENDPOINT}',\n" in sql
+    assert f"\n      endpoint => '{_ENDPOINT}',\n" in sql
 
   def test_ai_generate_names_text_model_over_endpoint(self, run):
     bq = _bq_client(ai_generate_fails=False)
     _run(run, endpoint=_ENDPOINT, text_model=_TEXT_MODEL, bq=bq)
     [(function, sql)] = _facet_queries(bq)
     assert function == "AI.GENERATE("
-    assert f"\n  endpoint => '{_TEXT_MODEL}',\n" in sql
+    assert f"\n      endpoint => '{_TEXT_MODEL}',\n" in sql
 
   def test_bqml_text_model_goes_to_ml_generate_text(self, run):
     # AI.GENERATE cannot call a BigQuery ML model, so it is not tried.
