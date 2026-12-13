@@ -46,6 +46,19 @@ from bigquery_agent_analytics.trace_evaluator import TraceReplayRunner
 from bigquery_agent_analytics.trace_evaluator import TrajectoryMetrics
 
 
+class _AmbiguousEq:
+
+  def __eq__(self, other):
+    del other
+    return self
+
+  def __bool__(self):
+    raise TypeError("ambiguous truth value")
+
+
+_AMBIGUOUS_EQ = _AmbiguousEq()
+
+
 def _bigquery_row(**values):
   return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
 
@@ -452,6 +465,7 @@ class TestSessionTrace:
           pytest.param(lambda: None, id="none"),
           pytest.param(lambda: float("nan"), id="nan"),
           pytest.param(lambda: 7, id="int"),
+          pytest.param(lambda: _AMBIGUOUS_EQ, id="ambiguous-eq"),
           pytest.param(
               lambda: pytest.importorskip("pandas").NA, id="pandas-na"
           ),
@@ -477,6 +491,7 @@ class TestSessionTrace:
         session_id="sess-1",
         user_id="user-1",
         events=[
+            event(bad_event_type, {}, offset=0),
             event(
                 "TOOL_STARTING",
                 {"tool": "search", "args": {"q": "weather"}},
@@ -1369,6 +1384,79 @@ class TestTraceReplayRunner:
 
     # Only TOOL_COMPLETED should have triggered callback
     assert callback_events == ["TOOL_COMPLETED"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("replay_mode", ["full", "tool_only"])
+  @pytest.mark.parametrize(
+      "event_type_factory",
+      [
+          pytest.param(lambda: None, id="none"),
+          pytest.param(lambda: float("nan"), id="nan"),
+          pytest.param(lambda: 7, id="int"),
+          pytest.param(lambda: _AMBIGUOUS_EQ, id="ambiguous-eq"),
+          pytest.param(
+              lambda: pytest.importorskip("pandas").NA, id="pandas-na"
+          ),
+      ],
+  )
+  async def test_replay_session_ignores_non_string_event_type(
+      self, replay_runner, mock_evaluator, replay_mode, event_type_factory
+  ):
+    timestamp = datetime.now(timezone.utc)
+
+    def event(event_type, content):
+      return TraceEvent(
+          event_type=event_type,
+          agent="agent",
+          timestamp=timestamp,
+          content=content,
+          attributes={},
+      )
+
+    llm_response = event("LLM_RESPONSE", {"response": "Hello!"})
+    tool_starting = event(
+        "TOOL_STARTING", {"tool": "search", "args": {"q": "weather"}}
+    )
+    tool_completed = event(
+        "TOOL_COMPLETED",
+        {"tool": "search", "result": {"sunny": True}},
+    )
+    valid_events = [llm_response, tool_starting, tool_completed]
+    bad_event_type = event_type_factory()
+    events = [
+        event(bad_event_type, {}),
+        llm_response,
+        event(bad_event_type, {}),
+        tool_starting,
+        event(bad_event_type, {}),
+        tool_completed,
+        event(bad_event_type, {}),
+    ]
+    mock_evaluator.get_session_trace = AsyncMock(
+        side_effect=[
+            SessionTrace("baseline", "user-1", valid_events),
+            SessionTrace("with-bad-types", "user-1", events),
+        ]
+    )
+
+    baseline = await replay_runner.replay_session(
+        "baseline", replay_mode=replay_mode
+    )
+    callback_events = []
+    replay = await replay_runner.replay_session(
+        "with-bad-types",
+        replay_mode=replay_mode,
+        step_callback=lambda current, context: callback_events.append(current),
+    )
+
+    assert replay.llm_responses == baseline.llm_responses
+    assert replay.tool_responses == baseline.tool_responses
+    expected_events = events if replay_mode == "full" else valid_events[1:]
+    assert len(callback_events) == len(expected_events)
+    assert all(
+        actual is expected
+        for actual, expected in zip(callback_events, expected_events)
+    )
 
   @pytest.mark.asyncio
   async def test_replay_session_accepts_exact_selector(
