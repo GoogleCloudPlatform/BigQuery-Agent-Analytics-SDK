@@ -57,6 +57,55 @@ def _timed_scrub_median_sec(
   return out, sorted(times)[len(times) // 2]
 
 
+def _pem_all_path_outputs(module: types.ModuleType, elems: list[str]) -> dict:
+  """Returns one PEM value scrubbed through all 13 representation paths."""
+  scrub_data = module.scrub_sensitive_data
+  scrub_text = module.scrub_sensitive_text
+  value = "\n".join(elems)
+  rows = ["safe log row " + ("x" * 200) for _ in range(700)]
+  object_padding = "x" * 140_000
+  member_padding = "x" * 525_312
+
+  def escape_json(text: str, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(text, ensure_ascii=ensure_ascii)[1:-1]
+
+  large_array = json.loads(scrub_text(json.dumps(rows + elems)))
+  escaped_array_raw = escape_json(json.dumps(rows + elems))
+  escaped_array = json.loads(
+      json.loads('"' + scrub_text(escaped_array_raw) + '"')
+  )
+  return {
+      "data": "\n".join(scrub_data(elems)),
+      "small_array": "\n".join(json.loads(scrub_text(json.dumps(elems)))),
+      "small_array_utf8": "\n".join(
+          json.loads(scrub_text(json.dumps(elems, ensure_ascii=False)))
+      ),
+      "large_array": "\n".join(large_array[len(rows) :]),
+      "escaped_large_array": "\n".join(escaped_array[len(rows) :]),
+      "plaintext": scrub_text(value),
+      "small_object": json.loads(scrub_text(json.dumps({"msg": value})))["msg"],
+      "large_object": json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"],
+      "direct_525k": scrub_text(member_padding + "\n" + value),
+      "large_member_525k": json.loads(
+          scrub_text(json.dumps({"msg": member_padding + "\n" + value}))
+      )["msg"],
+      "large_member_525k_utf8": json.loads(
+          scrub_text(
+              json.dumps(
+                  {"msg": member_padding + "\n" + value},
+                  ensure_ascii=False,
+              )
+          )
+      )["msg"],
+      "unclosed_json": scrub_text('{"msg": "' + escape_json(value)),
+      "double_escaped": scrub_text(
+          escape_json(escape_json(value)) + r"\",\"ok\":true}"
+      ),
+  }
+
+
 def _make_bloated_trace(*, tail_error: str = "CARD_EXPIRED") -> dict:
   """Builds a realistic AgentData trace with ~7 KB system prompt + >25 KB payload."""
   long_instruction = ("Enterprise Customer Operations Policy. " * 220).strip()
@@ -26461,6 +26510,119 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     literal_header = r"-----BEGIN\\u00a0RSA PRIVATE KEY-----"
     literal_doc = f"Note: regex {literal_header} is literal"
     self.assertEqual(scrub_text(literal_doc), literal_doc)
+
+  def test_pem_cr_boundary_uses_matching_escape_depth_on_all_paths(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    elems = [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEOWIBAAKCAQEA",
+        "404",
+        "",
+        "\r\nNot Found",
+    ]
+    outputs = _pem_all_path_outputs(te_mod, elems)
+    self.assertEqual(len(outputs), 13)
+    for path, output in outputs.items():
+      with self.subTest(path=path):
+        self.assertNotIn("404", output)
+        self.assertNotIn("MIIEOWIBAAKCAQEA", output)
+
+  def test_pem_unicode_separator_inherits_block_depth_on_all_paths(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    for separator in ("\u2028", "\u2029"):
+      outputs = _pem_all_path_outputs(
+          te_mod, [begin, body, "404" + separator + "Not Found", "more"]
+      )
+      self.assertEqual(len(outputs), 13)
+      for path, output in outputs.items():
+        with self.subTest(separator=repr(separator), path=path):
+          self.assertIn("404", output)
+          self.assertNotIn(body, output)
+
+      malformed = (
+          '{"a": "-----BEGIN PRIVATE KEY-----\\n'
+          "MIIEOWIBAAKCAQEA\\n404" + separator + 'Error: "ok" failed'
+      )
+      self.assertEqual(
+          te_mod.scrub_sensitive_text(malformed),
+          '{"a": "[REDACTED]' + separator + 'Error: "ok" failed',
+      )
+
+      all_literal_quote_boundary_cases = {
+          "depth_1_all_literal_separators": (
+              '{"a": "',
+              'Error: "ok" failed',
+          ),
+          "depth_2_all_literal_separators": (
+              r"{\"a\": \"",
+              r"Error: \"ok\" failed",
+          ),
+      }
+      for case_name, (
+          prefix,
+          follower,
+      ) in all_literal_quote_boundary_cases.items():
+        all_literal = separator.join((prefix + begin, body, "404", follower))
+        expected = prefix + "[REDACTED]" + separator + follower
+        with self.subTest(case=case_name, separator=repr(separator)):
+          self.assertEqual(te_mod.scrub_sensitive_text(all_literal), expected)
+
+    for depth in (1, 2):
+      self.assertEqual(
+          te_mod._escaped_pem_line_break_depth(
+              "404\u2028", 4, block_escape_depth=depth
+          ),
+          depth,
+      )
+
+  def test_pem_sequence_preserves_unrelated_orphan_footer_spacing(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    orphan = "doc: -----END\u00a0PRIVATE KEY-----"
+    elems = [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEOWIBAAKCAQEA",
+        "-----END PRIVATE KEY-----",
+        orphan,
+    ]
+    expected = ["[REDACTED]", orphan]
+    self.assertEqual(te_mod.scrub_sensitive_data(elems), expected)
+    self.assertEqual(
+        json.loads(te_mod.scrub_sensitive_text(json.dumps(elems))), expected
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_text("\n".join(elems)), "\n".join(expected)
+    )
+
+  def test_pem_diagnostic_followers_reject_controls_on_all_paths(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    for follower in (
+        "Error: Be\u200barer S3CR3TTOKEN",
+        "Not Found\x00",
+        "Error: Be\tarer S3CR3TTOKEN",
+        "Not Found\tnow",
+    ):
+      outputs = _pem_all_path_outputs(te_mod, [begin, body, "404", follower])
+      self.assertEqual(len(outputs), 13)
+      for path, output in outputs.items():
+        with self.subTest(follower=repr(follower), path=path):
+          self.assertNotIn("404", output)
+          self.assertNotIn(body, output)
 
   def test_pem_nested_escapes_unicode_categories_and_header_depth_parity(
       self,

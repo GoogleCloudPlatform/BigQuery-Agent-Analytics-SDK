@@ -22052,11 +22052,17 @@ def _is_pem_digit_tail_before_text(
   return _is_strict_pem_diagnostic_follower(nxt)
 
 
-def _pem_follower_has_cr_boundary(text: str | None) -> bool:
+def _pem_follower_has_cr_boundary(
+    text: str | None, *, escape_depth: int = 0
+) -> bool:
   """Returns True when a follower starts with CR after synthetic LF joins."""
-  return text is not None and text.lstrip("\n").startswith(
-      ("\r", r"\r", r"\\r")
-  )
+  if text is None or escape_depth not in (0, 1, 2):
+    return False
+  lf_token = ("\n", r"\n", r"\\n")[escape_depth]
+  offset = 0
+  while text.startswith(lf_token, offset):
+    offset += len(lf_token)
+  return text.startswith(("\r", r"\r", r"\\r"), offset)
 
 
 _MAX_PEM_FOLLOWER_LINE_CHARS = 4096
@@ -22258,7 +22264,8 @@ def _is_strict_pem_diagnostic_follower(line: str) -> bool:
   if not text or "[REDACTED]" in text:
     return False
   if (
-      "\\" in text
+      any(unicodedata.category(char) in ("Cc", "Cf") for char in text)
+      or "\\" in text
       or "`" in text
       or text.rstrip(" \r").endswith((":", "="))
       or not _has_balanced_pem_follower_quotes(text)
@@ -22674,41 +22681,44 @@ def _classify_pem_array_cont_elem(
 
 def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
   """Collapses line-split PEM private key spans across sequence elements in O(N)."""
-  normalized_items = [
-      _normalize_pem_header_unicode_spaces(item)
-      if isinstance(item, str)
-      else item
-      for item in items
-  ]
   has_begin = False
-  for item in normalized_items:
+  for item in items:
+    normalized_item = (
+        _normalize_pem_header_unicode_spaces(item)
+        if isinstance(item, str)
+        else item
+    )
     if (
-        isinstance(item, str)
-        and "-----BEGIN" in item
-        and _PEM_BEGIN_RE.search(item) is not None
+        isinstance(normalized_item, str)
+        and "-----BEGIN" in normalized_item
+        and _PEM_BEGIN_RE.search(normalized_item) is not None
     ):
       has_begin = True
       break
   if not has_begin:
     return items
-  items = normalized_items
 
   out: list[Any] = []
   n = len(items)
   i = 0
   while i < n:
     item = items[i]
+    normalized_item = (
+        _normalize_pem_header_unicode_spaces(item)
+        if isinstance(item, str)
+        else item
+    )
     if not (
-        isinstance(item, str)
-        and "-----BEGIN" in item
-        and _PEM_BEGIN_RE.search(item) is not None
+        isinstance(normalized_item, str)
+        and "-----BEGIN" in normalized_item
+        and _PEM_BEGIN_RE.search(normalized_item) is not None
     ):
       out.append(item)
       i += 1
       continue
 
     parts: list[str] = []
-    cur_chunk = item
+    cur_chunk = normalized_item
     chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
     scan_off = 0
     next_idx = i + 1
@@ -22740,7 +22750,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
       if m_next_b_in_chunk is None:
         j = next_idx
         while j < n and isinstance(items[j], str):
-          elem_j = items[j]
+          elem_j = _normalize_pem_header_unicode_spaces(items[j])
           m_end = _PEM_END_RE.search(elem_j)
           m_next_b = _PEM_BEGIN_RE.search(elem_j)
           if m_end is not None and (
@@ -23312,14 +23322,12 @@ def _scan_pem_fallback_line(
   return n, n, True
 
 
-def _escaped_pem_line_break_depth(text: str, pos: int) -> int:
+def _escaped_pem_line_break_depth(
+    text: str, pos: int, *, block_escape_depth: int = 0
+) -> int:
   """Returns the JSON escape depth of the line break before ``pos``."""
-  if pos and text[pos - 1] in ("\u2028", "\u2029") and pos < len(text):
-    i = pos
-    while i < len(text) and text[i] == "\\":
-      i += 1
-    if i > pos and i < len(text) and text[i] in ("r", "n"):
-      return 1
+  if pos and text[pos - 1] in ("\u2028", "\u2029"):
+    return block_escape_depth
   if pos < 2 or text[pos - 1] not in ("r", "n"):
     return 0
   marker_pos = pos - 1
@@ -23335,7 +23343,11 @@ def _escaped_pem_line_break_depth(text: str, pos: int) -> int:
 
 
 def _bounded_pem_fallback_follower(
-    text: str, pos: int, *, escape_depth: int
+    text: str,
+    pos: int,
+    *,
+    escape_depth: int,
+    allow_plain_quotes: bool = True,
 ) -> str | None:
   """Returns a bounded raw follower while preserving skipped prefixes."""
   if escape_depth not in (0, 1, 2):
@@ -23349,7 +23361,7 @@ def _bounded_pem_fallback_follower(
         text,
         scan_pos,
         stop=stop,
-        allow_embedded_quotes=escape_depth == 0,
+        allow_embedded_quotes=escape_depth == 0 and allow_plain_quotes,
         allow_escaped_quotes=True,
         escape_depth=escape_depth,
     )
@@ -23379,6 +23391,7 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
       break
     last_end = m_begin.end()
     line_end, next_pos, hit_quote = _scan_pem_fallback_line(text, last_end)
+    block_escape_depth = _escaped_pem_line_break_depth(text, next_pos)
     rest = text[last_end:line_end]
     m_same_end = _PEM_END_RE.search(scan_text[last_end:line_end])
     stop_pos = next_pos
@@ -23403,6 +23416,11 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
       cur_pos = next_pos
       while cur_pos < n:
         l_end, nxt_pos, l_hit_quote = _scan_pem_fallback_line(text, cur_pos)
+        line_escape_depth = _escaped_pem_line_break_depth(
+            text, nxt_pos, block_escape_depth=block_escape_depth
+        )
+        if line_escape_depth:
+          block_escape_depth = line_escape_depth
         line_text = text[cur_pos:l_end]
         scan_line_text = scan_text[cur_pos:l_end]
         m_end = _PEM_END_RE.search(scan_line_text)
@@ -23427,16 +23445,25 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
           nxt_line: str | None = None
           escape_depth = 0
           if is_tiny_tail and not l_hit_quote:
-            escape_depth = _escaped_pem_line_break_depth(text, p2)
+            escape_depth = line_escape_depth
             nxt_line = _bounded_pem_fallback_follower(
-                text, p2, escape_depth=escape_depth
+                text,
+                p2,
+                escape_depth=escape_depth,
+                allow_plain_quotes=not (
+                    escape_depth == 0
+                    and p2 > 0
+                    and text[p2 - 1] in ("\u2028", "\u2029")
+                ),
             )
           if (
               is_tiny_tail
               and not (
                   text[l_end:nxt_pos].startswith("\r")
                   or "r" in text[l_end:nxt_pos]
-                  or _pem_follower_has_cr_boundary(nxt_line)
+                  or _pem_follower_has_cr_boundary(
+                      nxt_line, escape_depth=escape_depth
+                  )
               )
               and _is_pem_digit_tail_before_text(
                   s, nxt_line, escape_depth=escape_depth
