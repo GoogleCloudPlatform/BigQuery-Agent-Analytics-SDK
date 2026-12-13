@@ -28,9 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Directly constructed trace events with a non-string `event_type` now use
-  `UNKNOWN` in display and trace helpers, including `Trace.final_response` and
-  `SessionTrace.extract_final_response`, instead of raising. (#631 / #621)
+- A non-string `event_type` (for example pandas `NA`) no longer raises in
+  `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
+  `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
+  `SessionTrace.extract_final_response`; these read it as `UNKNOWN`.
+  (#631 / #621)
 - `Client` now resolves SQL `AI.CLASSIFY` and `AI.GENERATE` endpoints from an
   injected `bq_client.location` before falling back to `Client.location` and
   dataset metadata lookup, matching the effective BigQuery job location when

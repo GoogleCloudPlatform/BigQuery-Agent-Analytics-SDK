@@ -1011,8 +1011,13 @@ class TestSpan:
     assert trace.final_response is None
     assert trace.errors()[0]["event_type"] == "UNKNOWN"
 
-  def test_final_response_ignores_nullable_event_type(self):
-    pd = pytest.importorskip("pandas")
+  @pytest.mark.parametrize(
+      "event_type",
+      [None, pytest.param("pandas_na", id="pd.NA"), float("nan"), 5],
+  )
+  def test_final_response_ignores_non_string_event_type(self, event_type):
+    if event_type == "pandas_na":
+      event_type = pytest.importorskip("pandas").NA
     ts = datetime.now(timezone.utc)
     spans = [
         Span(
@@ -1022,7 +1027,7 @@ class TestSpan:
             content={"response": "answer"},
         ),
         Span(
-            event_type=pd.NA,
+            event_type=event_type,
             agent="agent",
             timestamp=ts,
             content={"response": "not an answer"},
