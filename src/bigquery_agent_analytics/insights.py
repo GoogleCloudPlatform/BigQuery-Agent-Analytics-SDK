@@ -467,34 +467,32 @@ WITH transcripts AS (
 SELECT
   session_id,
   transcript,
-  result.*
-FROM transcripts,
-AI.GENERATE(
-  prompt => CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript),
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.1, "max_output_tokens": 1024}}',
-  output_schema => CONCAT(
-    'goal_categories ARRAY<STRING>, ',
-    'outcome STRING, ',
-    'satisfaction STRING, ',
-    'friction_types ARRAY<STRING>, ',
-    'session_type STRING, ',
-    'agent_effectiveness INT64, ',
-    'primary_success BOOL, ',
-    'key_topics ARRAY<STRING>, ',
-    'summary STRING'
-  )
-) AS result
+  gen.*
+FROM (
+  SELECT
+    session_id,
+    transcript,
+    AI.GENERATE(
+      prompt => CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript),
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 2048}}}}',
+      output_schema => 'goal_categories ARRAY<STRING>, outcome STRING, satisfaction STRING, friction_types ARRAY<STRING>, session_type STRING, agent_effectiveness INT64, primary_success BOOL, key_topics ARRAY<STRING>, summary STRING'
+    ) AS gen
+  FROM transcripts
+)
 """
 
 _AI_GENERATE_ANALYSIS_QUERY = """\
 SELECT
-  result.*
-FROM AI.GENERATE(
-  prompt => @analysis_prompt,
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.3, "max_output_tokens": 2048}}'
-) AS result
+  gen.*
+FROM (
+  SELECT
+    AI.GENERATE(
+      prompt => @analysis_prompt,
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.3, "maxOutputTokens": 2048}}}}'
+    ) AS gen
+)
 """
 
 # Legacy templates kept for backward compatibility with pre-created

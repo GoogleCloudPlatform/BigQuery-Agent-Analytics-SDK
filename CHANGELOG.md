@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
+  compile (#812)** — the five templates called `AI.GENERATE` as a table
+  function and passed flat `model_params`. They now call it as a scalar
+  function in a subquery, nest the options under `generationConfig`, and pass
+  `output_schema` as a literal. Output token limits fixed in SQL are now 2048.
+  `BigQueryAIClient` and `BatchEvaluator` default to `gemini-3.8-flash`.
+
 ### Changed
 
 - **The Grafana efficiency trial is now the main dashboard (#661)** —

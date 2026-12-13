@@ -159,17 +159,20 @@ class BigQueryAIClient:
   ML functions for agent analytics use cases.
   """
 
-  _DEFAULT_ENDPOINT = "gemini-2.5-flash"
+  _DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
   # SQL for AI.GENERATE text analysis
   _AI_GENERATE_QUERY = """
   SELECT
-    result.*
-  FROM AI.GENERATE(
-    prompt => @prompt,
-    endpoint => '{endpoint}',
-    model_params => JSON '{{"temperature": {temperature}, "max_output_tokens": {max_tokens}}}'
-  ) AS result
+    gen.*
+  FROM (
+    SELECT
+      AI.GENERATE(
+        prompt => @prompt,
+        endpoint => '{endpoint}',
+        model_params => JSON '{{"generationConfig": {{"temperature": {temperature}, "maxOutputTokens": {max_tokens}}}}}'
+      ) AS gen
+  )
   """
 
   # SQL for embedding generation using AI.EMBED (primary, no model needed)
@@ -224,7 +227,7 @@ class BigQueryAIClient:
             *embedding_endpoint* is preferred.
         location: BigQuery location.
         endpoint: AI.GENERATE endpoint (default
-            ``gemini-2.5-flash``).
+            ``gemini-3.8-flash``).
         connection_id: Optional BigQuery connection resource ID.
         embedding_endpoint: Vertex AI endpoint for ``AI.EMBED``
             (default ``text-embedding-005``).
@@ -1370,7 +1373,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   ``output_schema`` for typed structured results.
   """
 
-  _DEFAULT_ENDPOINT = "gemini-2.5-flash"
+  _DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
   _BATCH_EVALUATION_QUERY = """
   WITH session_traces AS (
@@ -1403,20 +1406,25 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   SELECT
     session_id,
     trace_text,
-    result.*
-  FROM session_traces,
-  AI.GENERATE(
-    prompt => CONCAT(
-      'Evaluate this agent trace on a scale of 1-10 for:\\n',
-      '1. Task completion\\n',
-      '2. Efficiency\\n',
-      '3. Tool usage\\n',
-      'Trace:\\n', trace_text
-    ),
-    endpoint => '{endpoint}',
-    model_params => JSON '{{"temperature": 0.1, "max_output_tokens": 500}}',
-    output_schema => 'task_completion INT64, efficiency INT64, tool_usage INT64'
-  ) AS result
+    gen.*
+  FROM (
+    SELECT
+      session_id,
+      trace_text,
+      AI.GENERATE(
+        prompt => CONCAT(
+          'Evaluate this agent trace on a scale of 1-10 for:\\n',
+          '1. Task completion\\n',
+          '2. Efficiency\\n',
+          '3. Tool usage\\n',
+          'Trace:\\n', trace_text
+        ),
+        endpoint => '{endpoint}',
+        model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 2048}}}}',
+        output_schema => 'task_completion INT64, efficiency INT64, tool_usage INT64'
+      ) AS gen
+    FROM session_traces
+  )
   """
 
   def __init__(
@@ -1438,7 +1446,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         eval_model: Deprecated alias for *endpoint*. Kept for
             backward compatibility.
         endpoint: AI.GENERATE endpoint (default
-            ``gemini-2.5-flash``).
+            ``gemini-3.8-flash``).
 
     Raises:
         ValueError: If *project_id* or *dataset_id* fails the project or

@@ -126,7 +126,7 @@ class TestBigQueryAIClient:
         dataset_id="d",
         client=mock_client,
     )
-    assert client.endpoint == "gemini-2.5-flash"
+    assert client.endpoint == "gemini-3.8-flash"
 
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""
@@ -458,7 +458,7 @@ class TestBatchEvaluator:
         dataset_id="d",
         client=mock_client,
     )
-    assert ev.endpoint == "gemini-2.5-flash"
+    assert ev.endpoint == "gemini-3.8-flash"
 
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""

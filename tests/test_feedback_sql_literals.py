@@ -42,7 +42,7 @@ from tests.test_judge_sql_literals import _read_quoted
 # What follows each endpoint literal in drift's AI.EMBED query.
 _THEN_EMBEDDING = "\n    ).result AS embedding\n"
 # What follows the endpoint literal in the AI.GENERATE grouping query.
-_THEN_MODEL_PARAMS = ",\n  model_params => JSON '"
+_THEN_MODEL_PARAMS = ",\n      model_params => JSON '"
 # What follows the golden and the production MODEL in drift's legacy query.
 _THEN_GOLDEN_STRUCT = ",\n      STRUCT(question AS content)\n"
 _THEN_PRODUCTION_STRUCT = ",\n      STRUCT(\n        JSON_EXTRACT_SCALAR("

@@ -41,7 +41,7 @@ from tests.test_judge_sql_literals import _LEGACY_MODEL_PAYLOADS
 from tests.test_judge_sql_literals import _token_after
 
 # What follows the endpoint literal in the AI.GENERATE facet query.
-_THEN_MODEL_PARAMS = ",\n  model_params => JSON '"
+_THEN_MODEL_PARAMS = ",\n      model_params => JSON '"
 # What follows the model reference in the ML.GENERATE_TEXT facet query.
 _THEN_PROMPT = ",\n    STRUCT(\n      CONCAT(@facet_prompt, "
 
@@ -148,8 +148,8 @@ class TestAIGenerateFacets:
         run, "AI.GENERATE(", endpoint=_ENDPOINT_PAYLOADS["quote_adds_argument"]
     )
     assert (
-        "\n  endpoint => 'gemini-2.5-flash\\', request_type => \\'SHARED',"
-        "\n  model_params => JSON '"
+        "\n      endpoint => 'gemini-2.5-flash\\', request_type => \\'SHARED',"
+        "\n      model_params => JSON '"
     ) in sql
 
   @pytest.mark.parametrize(
@@ -158,7 +158,7 @@ class TestAIGenerateFacets:
   )
   def test_valid_endpoint_renders_unchanged(self, run, endpoint):
     sql = _facet_sql(run, "AI.GENERATE(", endpoint=endpoint)
-    assert f"\n  endpoint => '{endpoint}'{_THEN_MODEL_PARAMS}" in sql
+    assert f"\n      endpoint => '{endpoint}'{_THEN_MODEL_PARAMS}" in sql
 
 
 @pytest.mark.parametrize(
