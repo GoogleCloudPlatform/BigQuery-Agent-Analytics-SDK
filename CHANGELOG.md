@@ -29,7 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
-  `event_type` such as pandas `NA` (follow-up to #830/#831).
+  `event_type` such as pandas `NA` (follow-up to #830/#831; #836).
+- `TraceReplayRunner.replay_session()` no longer raises on a non-string
+  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`,
+  and `step_callback` still receives the event unchanged (follow-up to
+  #836).
 - **Legacy BQML model paths compile again** — the judge, facet,
   analysis, semantic grouping, semantic drift and embedding templates called
   `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are
