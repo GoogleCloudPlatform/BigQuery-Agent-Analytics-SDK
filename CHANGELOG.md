@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it now sets the required `uri`, keeps only `columnFamilies` in
   `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,
   with the event time cast to `STRING` as `event_timestamp`.
+- `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
+  `event_type` such as pandas `NA` (follow-up to #830/#831).
 - A non-string `event_type` (for example pandas `NA`) no longer raises in
   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
