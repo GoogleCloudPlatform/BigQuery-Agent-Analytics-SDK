@@ -2814,9 +2814,11 @@ _DOUBLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)+[nrtbf/']")
 _SINGLE_ESC_CTRL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[bf]")
 _DISALLOWED_UNICODE_ESC_RE = re.compile(r"\\u(?!00(?:26|3[cCeE]))")
 _JSON_SURROGATE_PAIR_RE = re.compile(
-    r"(?<!\\)(?:\\\\)*\\u(?P<hi>[dD][89aAbB][0-9a-fA-F]{2})"
-    r"(?<!\\)(?:\\\\)*\\u(?P<lo>[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"(?<!\\)(?P<prefix>(?:\\\\)*)"
+    r"(?P<core>\\u(?P<hi>[dD][89aAbB][0-9a-fA-F]{2})"
+    r"\\u(?P<lo>[dD][c-fC-F][0-9a-fA-F]{2}))"
 )
+_SURROGATE_SCAN_BOUNDARY_CHARS = ("~", "`", "^", "|", "!", "%", "?")
 
 _UNICODE_HWS_HEX_ALT = "|".join(
     f"{ord(c):04x}" for c in sorted(_NON_ASCII_UNICODE_HWS)
@@ -2998,7 +3000,7 @@ def _has_disallowed_fallback_escapes(text: str) -> bool:
     codepoint = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
     if not is_safe_fallback_supplementary_codepoint(codepoint):
       disallowed_pair = True
-    return " "
+    return match.group("prefix") + " "
 
   unicode_probe = (
       _JSON_SURROGATE_PAIR_RE.sub(replace_surrogate_pair, text)
@@ -3015,6 +3017,75 @@ def _has_disallowed_fallback_escapes(text: str) -> bool:
       )
       or has_disallowed_fallback_non_ascii_char(text)
   )
+
+
+def _surrogate_pair_boundary_scan_view(
+    text: str,
+) -> tuple[str, tuple[str, ...], str] | None:
+  """Masks safe single-layer surrogate pairs for secret-label scanning."""
+  if "\\u" not in text:
+    return text, (), ""
+  matches = tuple(_JSON_SURROGATE_PAIR_RE.finditer(text))
+  if not matches:
+    return text, (), ""
+  safe_matches = tuple(
+      match
+      for match in matches
+      if is_safe_fallback_supplementary_codepoint(
+          0x10000
+          + ((int(match.group("hi"), 16) - 0xD800) << 10)
+          + (int(match.group("lo"), 16) - 0xDC00)
+      )
+  )
+  if not safe_matches:
+    return text, (), ""
+  boundary_char = next(
+      (char for char in _SURROGATE_SCAN_BOUNDARY_CHARS if char not in text),
+      None,
+  )
+  if boundary_char is None:
+    return None
+  originals: list[str] = []
+
+  def replace_pair(match: re.Match[str]) -> str:
+    hi = int(match.group("hi"), 16)
+    lo = int(match.group("lo"), 16)
+    codepoint = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+    if not is_safe_fallback_supplementary_codepoint(codepoint):
+      return match.group(0)
+    original = match.group("core")
+    originals.append(original)
+    return match.group("prefix") + boundary_char * len(original)
+
+  scan_text = _JSON_SURROGATE_PAIR_RE.sub(replace_pair, text)
+  return scan_text, tuple(originals), boundary_char
+
+
+def _restore_surrogate_pair_scan_view(
+    text: str, originals: Sequence[str], boundary_char: str
+) -> str | None:
+  """Restores surviving masks and drops masks consumed by a redaction."""
+  if not originals:
+    return text
+  remaining_boundary_chars = text.count(boundary_char)
+  if remaining_boundary_chars == 0:
+    return text
+  if remaining_boundary_chars != sum(len(original) for original in originals):
+    return None
+  out: list[str] = []
+  emit_idx = 0
+  search_pos = 0
+  for original in originals:
+    boundary = boundary_char * len(original)
+    boundary_pos = text.find(boundary, search_pos)
+    if boundary_pos == -1:
+      return None
+    out.append(text[emit_idx:boundary_pos])
+    out.append(original)
+    emit_idx = boundary_pos + len(boundary)
+    search_pos = emit_idx
+  out.append(text[emit_idx:])
+  return "".join(out)
 
 
 def _consume_nested_json_budget(
@@ -3111,6 +3182,10 @@ def _scrub_unescaped_fallback(
   out = _unescape_safe_fallback_json_escapes(work_inner)
   if "-----BEGIN" in out:
     out = _scrub_json_array_pem_spans(out)
+  surrogate_view = _surrogate_pair_boundary_scan_view(out)
+  if surrogate_view is None:
+    return "[REDACTED]"
+  out, surrogate_originals, surrogate_boundary_char = surrogate_view
   out = _apply_escaped_json_secret_rules(out)
   if fallback_hops < 4 and _might_contain_kv(out):
     out = _scrub_sensitive_kv_in_text(
@@ -3122,6 +3197,12 @@ def _scrub_unescaped_fallback(
     )
   elif fallback_hops >= 4 and _might_contain_secret_or_kv(out):
     return "[REDACTED]"
+  restored = _restore_surrogate_pair_scan_view(
+      out, surrogate_originals, surrogate_boundary_char
+  )
+  if restored is None:
+    return "[REDACTED]"
+  out = restored
   if "-----BEGIN" in out:
     out = _scrub_complete_pem_blocks(out)
   if "-----BEGIN" in out:

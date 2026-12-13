@@ -34,6 +34,8 @@ import unicodedata
 import unittest
 from unittest import mock
 
+import pytest
+
 DEMO_DIR = Path(__file__).resolve().parents[1]
 if str(DEMO_DIR) not in sys.path:
   sys.path.insert(0, str(DEMO_DIR))
@@ -229,6 +231,222 @@ def _make_bloated_trace(*, tail_error: str = "CARD_EXPIRED") -> dict:
           }
       ],
   }
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_escaped_supplementary_before_credential_label_is_redacted(
+    batch: bool,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "ReviewCanary42"
+  label = "🔑Token: " + marker
+  if batch:
+    rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2100)]
+    rows.append(json.dumps({"msg": label}))
+    raw = json.dumps({"log": "\n".join(rows)})
+  else:
+    raw = json.dumps(
+        {"msg": "INFO request completed successfully\n" * 14500 + label}
+    )
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  assert (
+      marker in te_mod.scrub_sensitive_text(raw),
+      marker in te_mod.extract_s3_outcome_first(trace),
+  ) == (False, False)
+
+
+def test_surrogate_prefixed_labels_are_redacted() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  labels = (
+      "Token: ",
+      "Password: ",
+      "api_key: ",
+      "secret: ",
+      "Authorization: Bearer ",
+  )
+  for label in labels:
+    marker = "ReviewCanary" + label.split(":", 1)[0].replace("_", "")
+    raw = json.dumps({"msg": "🔑" + label + marker})
+    output = json.loads(te_mod.scrub_sensitive_text(raw))["msg"]
+    assert marker not in output
+    assert output.startswith("🔑" + label.split(":", 1)[0] + ":")
+
+  marker = "ReviewCanaryLargeLabels42"
+  value = "INFO request completed successfully\n" * 14500
+  value += "\n".join("🔑" + label + marker for label in labels)
+  raw = json.dumps({"msg": value})
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  assert marker not in te_mod.scrub_sensitive_text(raw)
+  assert marker not in te_mod.extract_s3_outcome_first(trace)
+
+
+def test_invalid_surrogates_match_main_fallback() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  prefixes = (
+      r"\ud83d",
+      r"\udd11",
+      r"\udd11\ud83d",
+      r"\ud83d\u0041",
+  )
+  # Upstream main preserves these double-escaped invalid sequences. None is
+  # interpreted as a single-layer credential boundary.
+  for prefix in prefixes:
+    value = prefix + " plain suffix"
+    raw = json.dumps({"msg": value})
+    assert te_mod.scrub_sensitive_text(raw) == raw
+
+  marker = "ReviewCanaryInvalidSurrogate42"
+  value = "INFO request completed successfully\n" * 14500
+  valid_raw = json.dumps({"msg": value + "🔑Token: " + marker})
+  assert marker not in te_mod.scrub_sensitive_text(valid_raw)
+  value += "\n".join(prefix + "Token: " + marker for prefix in prefixes)
+  assert marker not in te_mod.scrub_sensitive_text(json.dumps({"msg": value}))
+
+
+def test_surrogate_boundary_mask_avoids_text_collision() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  escaped = r"~/out \ud83d\udd11 done"
+  view = te_mod._surrogate_pair_boundary_scan_view(escaped)
+  assert view is not None
+  scan_text, originals, boundary_char = view
+  assert scan_text.startswith("~/out ")
+  assert boundary_char != "~"
+  assert (
+      te_mod._restore_surrogate_pair_scan_view(
+          scan_text, originals, boundary_char
+      )
+      == escaped
+  )
+  exhausted = "".join(te_mod._SURROGATE_SCAN_BOUNDARY_CHARS)
+  assert (
+      te_mod._surrogate_pair_boundary_scan_view(exhausted + r"\ud83d\udd11")
+      is None
+  )
+
+  rows = [json.dumps({"msg": f"job {i}"}) for i in range(2100)]
+  rows.append(json.dumps({"msg": "~/out 🔑 done"}))
+  raw = json.dumps({"log": "\n".join(rows)})
+  # Pinned upstream-main output: the large nested log remains unchanged.
+  assert te_mod.scrub_sensitive_text(raw) == raw
+
+
+@pytest.mark.parametrize("boundary_index", range(7))
+def test_surrogate_boundary_candidates_preserve_label_match(
+    boundary_index: int,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  candidates = te_mod._SURROGATE_SCAN_BOUNDARY_CHARS
+  for label in (
+      "Token: ",
+      "password: ",
+      "api_key: ",
+      "secret: ",
+      "Authorization: Bearer ",
+  ):
+    escaped = (
+        "".join(candidates[:boundary_index])
+        + r"\ud83d\udd11"
+        + label
+        + "BoundaryCanary42"
+    )
+    view = te_mod._surrogate_pair_boundary_scan_view(escaped)
+    assert view is not None
+    scan_text, originals, boundary_char = view
+    assert boundary_char == candidates[boundary_index]
+    secret_scrubbed = te_mod._apply_escaped_json_secret_rules(scan_text)
+    scrubbed = te_mod._scrub_sensitive_kv_in_text(
+        secret_scrubbed,
+        _depth=1,
+        fallback_hops=1,
+        allow_nested_decode=False,
+        in_escaped_json=True,
+    )
+    restored = te_mod._restore_surrogate_pair_scan_view(
+        scrubbed, originals, boundary_char
+    )
+    assert restored is not None
+    assert "BoundaryCanary42" not in restored
+
+
+def test_surrogate_mask_consumed_by_password_redaction_is_dropped() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  escaped = r"password: hunter\ud83d\udd112 and ok"
+  view = te_mod._surrogate_pair_boundary_scan_view(escaped)
+  assert view is not None
+  scan_text, originals, boundary_char = view
+  scrubbed = te_mod._scrub_sensitive_kv_in_text(
+      scan_text,
+      _depth=1,
+      fallback_hops=1,
+      allow_nested_decode=False,
+      in_escaped_json=True,
+  )
+  assert (
+      te_mod._restore_surrogate_pair_scan_view(
+          scrubbed, originals, boundary_char
+      )
+      == "password: [REDACTED] and ok"
+  )
+  assert (
+      te_mod._restore_surrogate_pair_scan_view(
+          boundary_char * 6, originals, boundary_char
+      )
+      is None
+  )
+
+  rows = [json.dumps({"msg": f"job {i}"}) for i in range(2100)]
+  rows.append(json.dumps({"msg": "password: hunter🔑2 and ok"}))
+  raw = json.dumps({"log": "\n".join(rows)})
+  output = json.loads(te_mod.scrub_sensitive_text(raw))["log"]
+  expected_rows = rows[:-1] + [
+      json.dumps({"msg": "password: [REDACTED] and ok"})
+  ]
+  # Pinned upstream-main output: only the password value is redacted.
+  assert output == "\n".join(expected_rows)
+
+
+@pytest.mark.parametrize("codepoint", [0xE0001, 0xF0000])
+def test_unsafe_supplementary_pairs_match_main(codepoint: int) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  escaped = json.dumps(chr(codepoint))[1:-1]
+  view = te_mod._surrogate_pair_boundary_scan_view("tag " + escaped + " done")
+  assert view == ("tag " + escaped + " done", (), "")
+
+  rows = [json.dumps({"msg": f"job {i}"}) for i in range(2100)]
+  rows.append(json.dumps({"msg": "tag " + chr(codepoint) + " done"}))
+  raw = json.dumps({"log": "\n".join(rows)})
+  # Upstream main preserves both the tag and supplementary-private-use cases.
+  assert te_mod.scrub_sensitive_text(raw) == raw
+
+
+def test_surrogate_mask_covers_only_adjacent_escape_core() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  escaped = r"\\\ud83d\udd11"
+  view = te_mod._surrogate_pair_boundary_scan_view(escaped)
+  assert view is not None
+  scan_text, originals, boundary_char = view
+  assert scan_text == r"\\" + boundary_char * 12
+  assert originals == (r"\ud83d\udd11",)
+  assert (
+      te_mod._restore_surrogate_pair_scan_view(
+          scan_text, originals, boundary_char
+      )
+      == escaped
+  )
+  separated = r"\ud83dX\udd11"
+  assert te_mod._surrogate_pair_boundary_scan_view(separated) == (
+      separated,
+      (),
+      "",
+  )
 
 
 class TrajectoryExtractorTest(unittest.TestCase):
