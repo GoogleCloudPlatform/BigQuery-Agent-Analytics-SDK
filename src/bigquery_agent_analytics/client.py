@@ -2689,8 +2689,15 @@ class Client:
     an injected client disagrees with ``location``. That is read first,
     from ``_bq_client`` so the lazy client is not built just to ask, then
     ``location``. Blank and non-string values count as unset. With neither,
-    BigQuery runs the query where the dataset is, so the dataset is looked
-    up, but only for a model name whose form depends on the answer.
+    the dataset location is used as a fallback hint: the cached value, else
+    a dataset lookup, which runs only for a model name whose form depends
+    on the answer.
+
+    The dataset location decides where the job runs only when the query
+    references that dataset. A query with no dataset reference, such as the
+    failure judge's ``UNNEST(@judge_inputs)``, can run in BigQuery's default
+    location instead, so give the client a location when the endpoint form
+    must match where such a job runs.
     """
     for known in (
         getattr(getattr(self, "_bq_client", None), "location", None),
