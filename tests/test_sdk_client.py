@@ -3150,6 +3150,8 @@ class TestDefaultEndpointInSql:
           (None, "asia-south1", _GLOBAL_URL),
           ("US", "asia-south1", _GLOBAL_URL),
           ("asia-south1", "US", "gemini-3.8-flash"),
+          ("EU", "asia-south1", _GLOBAL_URL),
+          ("asia-south1", "EU", "gemini-3.8-flash"),
       ],
   )
   def test_sql_endpoint_follows_bq_client_location(
@@ -3263,6 +3265,8 @@ class TestCategoricalEndpointLocation:
       [
           ("US", "asia-south1", _GLOBAL_URL),
           ("asia-south1", "US", _SHORT_NAME),
+          ("EU", "asia-south1", _GLOBAL_URL),
+          ("asia-south1", "EU", _SHORT_NAME),
       ],
   )
   def test_categorical_endpoint_location_disagreement(

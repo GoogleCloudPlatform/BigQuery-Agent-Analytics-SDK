@@ -64,6 +64,7 @@ from bigquery_agent_analytics.utils import strip_markdown_fences
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
+from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
 from .trace import _is_missing
@@ -198,8 +199,9 @@ class SessionTrace:
     """Extracts tool calls even when stable SQL ties put terminals first."""
     tool_calls = []
     tool_starts: dict[tuple[str, str], deque[TraceEvent]] = {}
-    for event in self.events:
-      if event.event_type == "TOOL_STARTING":
+    events = [(event, _event_type_of(event)) for event in self.events]
+    for event, event_type in events:
+      if event_type == "TOOL_STARTING":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)
@@ -209,8 +211,8 @@ class SessionTrace:
         key = ("span", event.span_id) if event.span_id else ("tool", tool_name)
         tool_starts.setdefault(key, deque()).append(event)
 
-    for event in self.events:
-      if event.event_type == "TOOL_COMPLETED":
+    for event, event_type in events:
+      if event_type == "TOOL_COMPLETED":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)
@@ -242,7 +244,7 @@ class SessionTrace:
             )
         )
 
-      elif event.event_type == "TOOL_ERROR":
+      elif event_type == "TOOL_ERROR":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)
