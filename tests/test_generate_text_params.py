@@ -110,7 +110,8 @@ def _model_params(**kwargs):
 def _rendered(temperature, max_tokens):
   return (
       "model_params => JSON"
-      f' \'{{"temperature": {temperature}, "max_output_tokens": {max_tokens}}}\''
+      ' \'{"generationConfig": '
+      f'{{"temperature": {temperature}, "maxOutputTokens": {max_tokens}}}}}\''
   )
 
 
