@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`,
   and `step_callback` still receives the event unchanged (follow-up to
   #836).
+- **Legacy BQML model paths compile again** — the judge, facet,
+  analysis, semantic grouping, semantic drift and embedding templates called
+  `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are
+  table-valued functions, so they now appear in `FROM`, and the text queries
+  read `ml_generate_text_llm_result` with `flatten_json_output`. (#813)
 - A non-string `event_type` (for example pandas `NA`) no longer raises in
   `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
   `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
