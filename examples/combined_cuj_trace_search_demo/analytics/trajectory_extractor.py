@@ -440,15 +440,28 @@ _ESCAPED_JSON_SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def _apply_escaped_json_secret_rules(text: str) -> str:
-  """Applies _SECRET_RULES and escaped-JSON-boundary secret patterns."""
+def _apply_escaped_json_secret_rules(
+    text: str, *, protected_char: str = ""
+) -> str | None:
+  """Applies _SECRET_RULES and escaped-JSON-boundary secret patterns.
+
+  With protected_char, returns None when a secret match covers that
+  character, so the caller can fail closed instead of letting a scan mask
+  join a credential and hide the label after it.
+  """
   out = _scrub_complete_pem_blocks(text)
   for pat, repl in _SECRET_RULES:
+    if protected_char:
+      if any(protected_char in m.group(0) for m in pat.finditer(out)):
+        return None
     out = pat.sub(repl, out)
   out = _scrub_bare_jwts_in_text(out, _BARE_JWT_RE, check_escaped_bs=False)
   if "\\" not in out:
     return out
   for pat, repl in _ESCAPED_JSON_SECRET_RULES:
+    if protected_char:
+      if any(protected_char in m.group(0) for m in pat.finditer(out)):
+        return None
 
     def _sub_match(m: re.Match[str], _repl: str = repl) -> str:
       pos = m.start()
@@ -3186,7 +3199,11 @@ def _scrub_unescaped_fallback(
   if surrogate_view is None:
     return "[REDACTED]"
   out, surrogate_originals, surrogate_boundary_char = surrogate_view
-  out = _apply_escaped_json_secret_rules(out)
+  out = _apply_escaped_json_secret_rules(
+      out, protected_char=surrogate_boundary_char
+  )
+  if out is None:
+    return "[REDACTED]"
   if fallback_hops < 4 and _might_contain_kv(out):
     out = _scrub_sensitive_kv_in_text(
         out,
@@ -22139,10 +22156,15 @@ def _pem_follower_has_cr_boundary(
   """Returns True when a follower starts with CR after synthetic LF joins."""
   if text is None or escape_depth not in (0, 1, 2):
     return False
-  lf_token = ("\n", r"\n", r"\\n")[escape_depth]
+  lf_tokens = ("\n", r"\n", r"\\n")[: escape_depth + 1]
   offset = 0
-  while text.startswith(lf_token, offset):
-    offset += len(lf_token)
+  while True:
+    for lf_token in reversed(lf_tokens):
+      if text.startswith(lf_token, offset):
+        offset += len(lf_token)
+        break
+    else:
+      break
   return text.startswith(("\r", r"\r", r"\\r"), offset)
 
 
@@ -22644,6 +22666,13 @@ def _scan_pem_truncated_tail_offset(
         )
       if (
           is_tiny_tail
+          # Match the scalar fallback: after a literal Unicode line separator,
+          # a quoted follower is not strong enough to expose a digit tail.
+          and not (
+              line_sep in ("\u2028", "\u2029")
+              and nxt_line is not None
+              and '"' in nxt_line
+          )
           and not line_sep.startswith("\r")
           and not _pem_follower_has_cr_boundary(nxt_line)
           and _is_pem_digit_tail_before_text(s, nxt_line)
@@ -23449,6 +23478,8 @@ def _bounded_pem_fallback_follower(
     candidate = text[scan_pos:line_end]
     if candidate.strip(" ") or hit_quote or next_pos <= scan_pos:
       if line_end == stop and stop < len(text):
+        return None
+      if hit_quote and line_end < stop and not allow_plain_quotes:
         return None
       return text[pos : min(next_pos, stop)]
     scan_pos = next_pos

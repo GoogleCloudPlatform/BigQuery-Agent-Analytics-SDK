@@ -108,6 +108,29 @@ def _pem_all_path_outputs(module: types.ModuleType, elems: list[str]) -> dict:
   }
 
 
+def _raw_text_path_outputs(module: types.ModuleType, value: str) -> dict:
+  """Returns one raw value scrubbed through the review's seven paths."""
+  scrub_data = module.scrub_sensitive_data
+  scrub_text = module.scrub_sensitive_text
+  object_padding = "x" * 140_000
+  member_padding = "x" * 525_312
+  return {
+      "plaintext": scrub_text(value),
+      "data_string": scrub_data(value),
+      "small_object": json.loads(scrub_text(json.dumps({"msg": value})))["msg"],
+      "large_object": json.loads(
+          scrub_text(json.dumps({"pad": object_padding, "msg": value}))
+      )["msg"],
+      "direct_525k": scrub_text(member_padding + "\n" + value),
+      "large_member_525k": json.loads(
+          scrub_text(json.dumps({"msg": member_padding + "\n" + value}))
+      )["msg"],
+      "utf8_object": json.loads(
+          scrub_text(json.dumps({"msg": value}, ensure_ascii=False))
+      )["msg"],
+  }
+
+
 def _make_bloated_trace(*, tail_error: str = "CARD_EXPIRED") -> dict:
   """Builds a realistic AgentData trace with ~7 KB system prompt + >25 KB payload."""
   long_instruction = ("Enterprise Customer Operations Policy. " * 220).strip()
@@ -256,6 +279,63 @@ def test_escaped_supplementary_before_credential_label_is_redacted(
   ) == (False, False)
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_auth_scheme_cannot_consume_surrogate_label_boundary(
+    batch: bool,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "ExampleMarker35"
+  message = "Auth scheme: Bearer\n🔑Token: " + marker
+  if batch:
+    rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2100)]
+    rows += [json.dumps({"msg": message})]
+    raw = json.dumps({"log": "\n".join(rows)})
+  else:
+    raw = json.dumps(
+        {"msg": "INFO request completed successfully\n" * 14500 + message}
+    )
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  assert marker not in te_mod.scrub_sensitive_text(raw)
+  assert marker not in te_mod.extract_s3_outcome_first(trace)
+
+
+def test_auth_schemes_preserve_surrogate_prefixed_label_for_scrubbing() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "SchemeBoundaryMarker35"
+  for scheme in ("Basic", "Token", "ApiKey"):
+    for line_break in ("\n", "\r\n"):
+      message = f"Auth scheme: {scheme}{line_break}🔑Token: {marker}"
+      rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2100)]
+      rows.append(json.dumps({"msg": message}))
+      raw = json.dumps({"log": "\n".join(rows)})
+      trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+      assert marker not in te_mod.scrub_sensitive_text(raw)
+      assert marker not in te_mod.extract_s3_outcome_first(trace)
+
+
+def test_auth_scheme_credential_after_surrogate_fails_closed() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "SchemeCredentialMarker35"
+  for message in (
+      f"Bearer 🔑{marker}",
+      f"Authorization: Bearer 🔑{marker}",
+      f"Basic 🔑{marker}",
+  ):
+    rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2100)]
+    rows.append(json.dumps({"msg": message}))
+    raw = json.dumps({"log": "\n".join(rows)})
+    trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+    scrubbed = te_mod.scrub_sensitive_text(raw)
+    assert marker not in scrubbed
+    assert json.loads(scrubbed)["log"].splitlines()[-1] == json.dumps(
+        {"msg": "[REDACTED]"}
+    )
+    assert marker not in te_mod.extract_s3_outcome_first(trace)
+
+
 def test_surrogate_prefixed_labels_are_redacted() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
@@ -330,7 +410,7 @@ def test_surrogate_boundary_mask_avoids_text_collision() -> None:
   rows = [json.dumps({"msg": f"job {i}"}) for i in range(2100)]
   rows.append(json.dumps({"msg": "~/out 🔑 done"}))
   raw = json.dumps({"log": "\n".join(rows)})
-  # Pinned upstream-main output: the large nested log remains unchanged.
+  # Pinned upstream-main output outside the budget fallback is unchanged.
   assert te_mod.scrub_sensitive_text(raw) == raw
 
 
@@ -419,11 +499,16 @@ def test_unsafe_supplementary_pairs_match_main(codepoint: int) -> None:
   view = te_mod._surrogate_pair_boundary_scan_view("tag " + escaped + " done")
   assert view == ("tag " + escaped + " done", (), "")
 
-  rows = [json.dumps({"msg": f"job {i}"}) for i in range(2100)]
+  rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2100)]
   rows.append(json.dumps({"msg": "tag " + chr(codepoint) + " done"}))
   raw = json.dumps({"log": "\n".join(rows)})
-  # Upstream main preserves both the tag and supplementary-private-use cases.
-  assert te_mod.scrub_sensitive_text(raw) == raw
+  expected_rows = rows[:-21] + [
+      json.dumps({"msg": "[REDACTED]"}) for _ in range(21)
+  ]
+  # Pinned upstream-main output: fallback redacts its last 21 rows.
+  assert json.loads(te_mod.scrub_sensitive_text(raw))["log"] == "\n".join(
+      expected_rows
+  )
 
 
 def test_surrogate_mask_covers_only_adjacent_escape_core() -> None:
@@ -26747,6 +26832,86 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       with self.subTest(path=path):
         self.assertNotIn("404", output)
         self.assertNotIn("MIIEOWIBAAKCAQEA", output)
+
+  def test_pem_mixed_depth_cr_boundary_redacts_digit_on_all_paths(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    repro = (
+        "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQEA\\n"
+        "MIIEOWIBAAKCAQEA\n404\u2028\n\r\nNot Found"
+    )
+    outputs = _raw_text_path_outputs(te_mod, repro)
+    self.assertEqual(len(outputs), 7)
+    for path, output in outputs.items():
+      with self.subTest(path=path):
+        self.assertNotIn("404", output)
+        self.assertNotIn("MIIEOWIBAAKCAQEA", output)
+
+  def test_pem_unicode_separator_quote_tail_redacts_digit_on_all_paths(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    followers = (
+        'Error: failed "ok" DEK-Info: AES-128-CBC',
+        'Not Found"unbalanced',
+    )
+    for follower in followers:
+      repro = f"{begin}\n{body}\n404\u2028{follower}"
+      outputs = _raw_text_path_outputs(te_mod, repro)
+      self.assertEqual(len(outputs), 7)
+      for path, output in outputs.items():
+        with self.subTest(follower=follower, path=path):
+          self.assertNotIn("404", output)
+          self.assertNotIn(body, output)
+          self.assertIn(follower, output)
+
+  def test_pem_unicode_separator_quoted_follower_list_path_parity(
+      self,
+  ) -> None:
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEA"
+    for separator in ("\u2028", "\u2029"):
+      for follower in (
+          'File "app.py", line 42',
+          'open "app.py": failed',
+          'Error: "ok" failed',
+      ):
+        value = f"{begin}\n{body}\n404{separator}{follower}"
+        expected = f"[REDACTED]{separator}{follower}"
+        escaped_array = json.dumps(json.dumps([value]))[1:-1]
+        outputs = {
+            "text": te_mod.scrub_sensitive_text(value),
+            "data_list": te_mod.scrub_sensitive_data([value])[0],
+            "json_array": json.loads(
+                te_mod.scrub_sensitive_text(json.dumps([value]))
+            )[0],
+            "escaped_json_array": json.loads(
+                json.loads(
+                    '"' + te_mod.scrub_sensitive_text(escaped_array) + '"'
+                )
+            )[0],
+        }
+        for path, output in outputs.items():
+          with self.subTest(
+              separator=repr(separator), follower=follower, path=path
+          ):
+            self.assertEqual(output, expected)
+            self.assertNotIn("404", output)
+            self.assertNotIn(body, output)
+
+      plain_value = f"{begin}\n{body}\n404{separator}Not Found"
+      plain_expected = f"[REDACTED]\n404{separator}Not Found"
+      self.assertEqual(te_mod.scrub_sensitive_text(plain_value), plain_expected)
+      self.assertEqual(
+          te_mod.scrub_sensitive_data([plain_value]), [plain_expected]
+      )
 
   def test_pem_unicode_separator_inherits_block_depth_on_all_paths(
       self,
