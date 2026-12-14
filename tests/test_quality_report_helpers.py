@@ -26,7 +26,7 @@ from datetime import timedelta
 from datetime import timezone
 from decimal import Decimal
 from fractions import Fraction
-import importlib
+import importlib.util
 import json
 import os
 import sys
@@ -42,6 +42,7 @@ from bigquery_agent_analytics.categorical_evaluator import CategoricalContextSou
 from bigquery_agent_analytics.categorical_evaluator import CategoricalEvaluationReport
 from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricResult
 from bigquery_agent_analytics.categorical_evaluator import CategoricalSessionResult
+from bigquery_agent_analytics.trace import ContentPart
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import Span
 from bigquery_agent_analytics.trace import Trace
@@ -88,17 +89,28 @@ def test_missing_sdk_mapping_helper_uses_equivalent_fallback(monkeypatch):
       "not-a-mapping",
       None,
   ]
+  module_name = f"_quality_report_fallback_{id(trace_stub)}"
+  script_path = os.path.join(
+      os.path.dirname(__file__), "..", "scripts", "quality_report.py"
+  )
+  spec = importlib.util.spec_from_file_location(module_name, script_path)
+  assert spec is not None
+  assert spec.loader is not None
+  fresh = importlib.util.module_from_spec(spec)
+  monkeypatch.setitem(sys.modules, "bigquery_agent_analytics.trace", trace_stub)
+  monkeypatch.setitem(sys.modules, module_name, fresh)
+  spec.loader.exec_module(fresh)
 
-  try:
-    with monkeypatch.context() as context:
-      context.setitem(sys.modules, "bigquery_agent_analytics.trace", trace_stub)
-      reloaded = importlib.reload(quality_report_module)
-
-      assert reloaded._as_get_mapping(values[0]) is values[0]
-      for value in values:
-        assert reloaded._as_get_mapping(value) == sdk_helper(value)
-  finally:
-    importlib.reload(quality_report_module)
+  assert fresh._as_get_mapping is not sdk_helper
+  assert fresh._as_get_mapping(values[0]) is values[0]
+  for value in values:
+    assert fresh._as_get_mapping(value) == sdk_helper(value)
+  assert fresh._user_text({"text": "How many?"}) == "How many?"
+  assert (
+      fresh._user_text(_RegisteredMapping({"text": "How many?"})) == "How many?"
+  )
+  assert fresh._model_turn_has_call("text: 'Let me check.' | call: lookup")
+  assert not fresh._model_turn_has_call("A plain response with no tool call.")
 
 
 # ---------------------------------------------------------------------------
@@ -2548,10 +2560,11 @@ class TestComputeMultiturnStats:
 class _FakeConvSpan:
   """Minimal span stub for conversation extraction tests."""
 
-  def __init__(self, event_type, content=None, agent=None):
+  def __init__(self, event_type, content=None, agent=None, content_parts=None):
     self.event_type = event_type
     self.content = content
     self.agent = agent
+    self.content_parts = content_parts or []
 
 
 class TestExtractConversation:
@@ -2707,6 +2720,174 @@ class TestExtractConversation:
         {"role": "user", "text": "Days left?"},
         {"role": "agent", "text": "Ten days left."},
     ]
+    assert resolved["response"] == "Ten days left."
+    assert resolved["answered_by"] == "policy_agent"
+
+  def test_attachment_only_user_turn_keeps_final_summary(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Summarize the attached report"},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Please upload the report first."},
+            agent="agent_a",
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": ""},
+            content_parts=[
+                ContentPart(
+                    mime_type="application/pdf",
+                    uri="gs://bucket/report.pdf",
+                )
+            ],
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report shows revenue grew 8%."},
+            agent="agent_b",
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="The report shows revenue grew 8%.",
+        total_latency_ms=None,
+        session_id="attachment-only-turn",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+    extraction = _extract_conversation(trace, with_details=True)
+
+    assert not extraction.dropped_trailing
+    assert resolved["response"] == "The report shows revenue grew 8%."
+    assert resolved["answered_by"] == "agent_b"
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "Summarize the attached report"},
+        {"role": "agent", "text": "Please upload the report first."},
+        {
+            "role": "user",
+            "text": "[application/pdf] gs://bucket/report.pdf",
+        },
+        {
+            "role": "agent",
+            "text": "The report shows revenue grew 8%.",
+        },
+    ]
+
+  def test_empty_retry_completes_pending_tool_call(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "How many tickets are open?"}
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Let me check.' | call: lookup"},
+            agent="root",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Twelve tickets are open."},
+            agent="support",
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="Twelve tickets are open.",
+        total_latency_ms=None,
+        session_id="pending-tool-retry",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+    extraction = _extract_conversation(trace, with_details=True)
+
+    assert not extraction.dropped_trailing
+    assert resolved["response"] == "Twelve tickets are open."
+    assert resolved["answered_by"] == "support"
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "How many tickets are open?"},
+        {"role": "agent", "text": "Twelve tickets are open."},
+    ]
+
+  def test_pending_tool_call_without_retry_keeps_conversation(self):
+    trace = _FakeTrace(
+        [
+            _FakeConvSpan(
+                "USER_MESSAGE_RECEIVED",
+                {"text": "How many tickets are open?"},
+            ),
+            _FakeConvSpan(
+                "LLM_RESPONSE",
+                {"response": "text: 'Let me check.' | call: lookup"},
+                agent="root",
+            ),
+        ]
+    )
+
+    assert _extract_conversation(trace) == [
+        {"role": "user", "text": "How many tickets are open?"},
+        {
+            "role": "agent",
+            "text": "text: 'Let me check.' | call: lookup",
+        },
+    ]
+
+  @pytest.mark.parametrize(
+      "parts, expected",
+      [
+          ([ContentPart(text="")], ""),
+          ([ContentPart(mime_type="text/plain")], ""),
+          ([ContentPart(mime_type="image/png")], "[attachment]"),
+          ([object(), ContentPart(text="hello")], "hello"),
+      ],
+  )
+  def test_content_parts_placeholder_only_for_attachments(
+      self, parts, expected
+  ):
+    span = _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, content_parts=parts)
+    assert quality_report_module._content_parts_user_text(span) == expected
+
+  def test_dropped_trailing_response_is_unwrapped_like_final_response(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Days left?"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Ten days left.'"},
+            agent="policy_agent",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Please upload the file.'"},
+            agent="upload_agent",
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="Please upload the file.",
+        total_latency_ms=None,
+        session_id="dropped-wrapped",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
     assert resolved["response"] == "Ten days left."
     assert resolved["answered_by"] == "policy_agent"
 

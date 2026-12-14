@@ -488,6 +488,38 @@ except ImportError:
       return None
 
 
+try:
+  from bigquery_agent_analytics.trace import _parse_model_turn  # noqa: E402
+except ImportError:
+  _parse_model_turn = None
+
+
+def _model_turn_has_call(text):
+  """Return whether an ADK model turn contains a pending tool call."""
+  if _parse_model_turn is not None:
+    try:
+      turn = _parse_model_turn(text)
+      return turn is not None and bool(turn.has_call)
+    except Exception:
+      return False
+
+  # Older SDKs lack the parser. Recognize only the plugin's simple part
+  # encoding, where a call is either the first part or follows `` | ``.
+  return any(part.startswith("call:") for part in text.split(" | "))
+
+
+def _model_turn_answer(text):
+  """Return the answer text of an ADK model turn, as final_response does."""
+  if _parse_model_turn is not None:
+    try:
+      turn = _parse_model_turn(text)
+      if turn is not None and not turn.has_call and turn.texts:
+        return "\n".join(turn.texts)
+    except Exception:
+      pass
+  return text
+
+
 def _inject_golden_summary(report, golden_metadata):
   """Enrich a quality-report dict with golden-match data.
 
@@ -822,6 +854,47 @@ class _ConversationExtraction(NamedTuple):
   dropped_trailing: bool
 
 
+def _content_parts_user_text(span):
+  """Render safe attachment parts as a placeholder for an empty user turn."""
+  try:
+    parts = getattr(span, "content_parts", ())
+    part_count = len(parts)
+  except Exception:
+    return ""
+  if part_count == 0:
+    return ""
+
+  try:
+    iterator = iter(parts)
+  except Exception:
+    return ""
+
+  has_attachment = False
+  try:
+    for part in iterator:
+      try:
+        text = part.text
+        uri = part.uri
+        mime_type = part.mime_type
+        object_ref = part.object_ref
+        if not _is_empty_text_value(text):
+          return str(text)
+        if _is_empty_text_value(uri) and object_ref is not None:
+          uri = object_ref.uri
+        if not _is_empty_text_value(uri):
+          mime = "file" if _is_empty_text_value(mime_type) else str(mime_type)
+          return f"[{mime}] {uri}"
+        if not _is_empty_text_value(mime_type) and not str(
+            mime_type
+        ).startswith("text/"):
+          has_attachment = True
+      except Exception:
+        continue
+  except Exception:
+    pass
+  return "[attachment]" if has_attachment else ""
+
+
 def _extract_conversation(trace, with_details=False):
   """Reconstruct the multi-turn conversation from trace spans.
 
@@ -833,7 +906,10 @@ def _extract_conversation(trace, with_details=False):
   user_msgs = []
   for i, span in enumerate(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED":
-      user_msgs.append((i, _user_text(span.content)))
+      user_text = _user_text(span.content)
+      if not user_text:
+        user_text = _content_parts_user_text(span)
+      user_msgs.append((i, user_text))
 
   if not user_msgs:
     result = _ConversationExtraction([], None, None, False)
@@ -842,6 +918,7 @@ def _extract_conversation(trace, with_details=False):
   turns = []
   final_agent_text = None
   final_agent = None
+  final_agent_pending = False
   dropped_trailing = False
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
     # Boundary: next user message or end of spans.
@@ -872,10 +949,22 @@ def _extract_conversation(trace, with_details=False):
         turns.append({"role": "agent", "text": response_text})
         final_agent_text = response_text
         final_agent = response_agent
+        final_agent_pending = _model_turn_has_call(response_text)
     elif response_text and turns and turns[-1]["role"] == "user":
       turns.append({"role": "agent", "text": response_text})
       final_agent_text = response_text
       final_agent = response_agent
+      final_agent_pending = _model_turn_has_call(response_text)
+    elif (
+        response_text
+        and turns
+        and turns[-1]["role"] == "agent"
+        and final_agent_pending
+    ):
+      turns[-1]["text"] = response_text
+      final_agent_text = response_text
+      final_agent = response_agent
+      final_agent_pending = _model_turn_has_call(response_text)
     elif response_text and msg_idx == len(user_msgs) - 1:
       dropped_trailing = True
 
@@ -1098,8 +1187,8 @@ def resolve_trace_responses(traces):
         and extraction.dropped_trailing
         and extraction.final_agent_text
     ):
-      response = extraction.final_agent_text
-      answered_by = extraction.final_agent or answered_by
+      response = _model_turn_answer(extraction.final_agent_text)
+      answered_by = extraction.final_agent
 
     # The conversation opener anchors the session's topic. `question` is the
     # *last* user message (aligned with the final response); golden matching
