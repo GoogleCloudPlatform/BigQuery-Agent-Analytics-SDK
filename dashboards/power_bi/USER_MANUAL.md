@@ -262,7 +262,12 @@ use **Back** to return to the page you came from.
 In the 7-page **BQCA Prompt & Response** template (`--profile bqca`),
 right-click a data agent, persona, execution path, or date bar and choose
 **Drill through → Prompt Details** to open the hidden 13-column prompt,
-response, and extracted SQL inspector table; use **Back** to return.
+response, and extracted SQL inspector table; use **Back** to return. The
+synced **Event Type** slicer (which stays visible in the header bar) and the
+visible-page **model_version** filter intentionally do not filter the
+**Prompt Details** table so user prompts (`USER_MESSAGE_RECEIVED`) and
+extracted SQL (`AGENT_RESPONSE`) stay visible when drilling from an error or
+model chart.
 
 ---
 

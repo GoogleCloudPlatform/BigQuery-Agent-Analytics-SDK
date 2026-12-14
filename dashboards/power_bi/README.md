@@ -70,6 +70,11 @@ Analytics (BQCA)** Prompt & Response Logging template
   `bqca_events_v1` Import table, and provides 45 DAX measures across all
   34 BQCA components plus 5 report-wide slicers (Date, Data Agent, Persona,
   Fast Path, Event Type).
+- **Page 7 raw-event inspector difference:** Page 7 (**Prompt, Response & SQL
+  Inspector**) intentionally renders one row per event sorted newest first by
+  `timestamp` with raw `total_latency_ms` and `total_tokens` columns (mirroring
+  ADK Page 8's Trace Inspector rather than grouping by dimensions with averaged
+  latency and summed tokens as Looker Studio's table does).
 - **Web Configurator & CLI support:** The committed `BQAA_BQCA_Analytics.pbip`
   defaults to the public BQCA sentinel table
   `test-project-0728-467323.bqaa_fixture_adk_1_27_0.sentinelbqaaevents`

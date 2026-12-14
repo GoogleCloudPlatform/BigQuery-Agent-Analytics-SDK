@@ -219,6 +219,35 @@ BQCA_CHART_MEASURES = {
     "chart_errors_by_event_type": ["Error Events by Event Type"],
     "chart_errors_by_agent": ["Top 15 Data Agents by Errors"],
 }
+BQCA_CHART_CATEGORIES = {
+    "chart_tokens_by_agent": [("bqca_events_v1", "data_agent_id")],
+    "chart_tokens_over_time": [("Date", "Date")],
+    "chart_turns_by_agent": [("bqca_events_v1", "data_agent_id")],
+    "chart_events_by_agent": [("bqca_events_v1", "data_agent_id")],
+    "chart_tokens_by_model": [("bqca_events_v1", "model_version")],
+    "chart_embedding_reasons": [
+        ("bqca_events_v1", "embedding_suggestion_reason")
+    ],
+    "chart_turns_by_persona": [("bqca_events_v1", "persona")],
+    "chart_persona_breakdown": [
+        ("bqca_events_v1", "persona"),
+        ("bqca_events_v1", "data_agent_id"),
+    ],
+    "chart_fast_path_pie": [("bqca_events_v1", "fast_path_label")],
+    "chart_latency_by_fast_path": [("bqca_events_v1", "fast_path_label")],
+    "chart_errors_by_event_type": [("bqca_events_v1", "event_type")],
+    "chart_errors_by_agent": [("bqca_events_v1", "data_agent_id")],
+}
+BQCA_COUNT_CARD_MEASURES = frozenset(
+    {
+        "Active Data Agents",
+        "Completed Turns",
+        "Generated SQL Queries",
+        "Distinct User IDs",
+        "Distinct Conversations",
+        "Distinct Error Signatures",
+    }
+)
 BQCA_MEASURE_NAMES = [
     "Total Tokens",
     "Input Tokens",
@@ -2694,6 +2723,12 @@ def validate_bqca_tmdl(power_bi_root=None):
               f"bqca_events_v1.tmdl: Top-N measure '{mname}' must use"
               f" TOPN({top_n}, ...) with KEEPFILTERS(_top)"
           )
+      if mname in BQCA_COUNT_CARD_MEASURES:
+        if not dax.startswith("COALESCE(") or not dax.endswith(", 0)"):
+          errors.append(
+              f"bqca_events_v1.tmdl: count card measure '{mname}' must wrap"
+              " its count in COALESCE(..., 0)"
+          )
 
   expr_text = tmdl_files.get("expressions.tmdl", "")
   if expr_text:
@@ -2868,7 +2903,9 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
             f"BQCA report page '{page}' must be visible and non-drillthrough"
         )
       page_filters = page_obj.get("filterConfig", {}).get("filters", [])
-      page_filter_names = [f.get("name", "") for f in page_filters]
+      page_filter_names = [
+          f.get("name", "") for f in page_filters if isinstance(f, dict)
+      ]
       for pf in BQCA_VISIBLE_PAGE_FILTERS:
         if pf not in page_filter_names:
           errors.append(
@@ -2957,29 +2994,61 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
                 f"BQCA card '{vname}' spec measures {spec.get('measures')!r}"
                 f" != {expected_bound!r}"
             )
-        elif vname in BQCA_CHART_MEASURES:
-          qstate = visual.get("query", {}).get("queryState", {})
-          if visual.get("visualType") == "tableEx":
-            projs = qstate.get("Values", {}).get("projections", [])
-            bound = [
-                p["field"]["Measure"].get("Property")
-                for p in projs
-                if isinstance(p, dict)
-                and isinstance((p.get("field") or {}).get("Measure"), dict)
-            ]
+        elif vname != "tbl_prompt_response_sql":
+          expected_bound = BQCA_CHART_MEASURES.get(vname)
+          expected_cats = BQCA_CHART_CATEGORIES.get(vname)
+          if expected_bound is None or expected_cats is None:
+            errors.append(
+                f"BQCA chart '{vname}' missing from"
+                " BQCA_CHART_MEASURES/BQCA_CHART_CATEGORIES"
+            )
           else:
-            projs = qstate.get("Y", {}).get("projections", [])
-            bound = [_projection_measure(p) for p in projs]
-          expected_bound = BQCA_CHART_MEASURES[vname]
-          if bound != expected_bound:
-            errors.append(
-                f"BQCA chart '{vname}' binds {bound}, expected {expected_bound}"
-            )
-          if spec is not None and spec.get("measures") != expected_bound:
-            errors.append(
-                f"BQCA chart '{vname}' spec measures {spec.get('measures')!r}"
-                f" != {expected_bound!r}"
-            )
+            qstate = visual.get("query", {}).get("queryState", {})
+            if visual.get("visualType") == "tableEx":
+              projs = qstate.get("Values", {}).get("projections", [])
+              bound = [
+                  p["field"]["Measure"].get("Property")
+                  for p in projs
+                  if isinstance(p, dict)
+                  and isinstance((p.get("field") or {}).get("Measure"), dict)
+              ]
+              cat_projs = [
+                  p
+                  for p in projs
+                  if isinstance(p, dict)
+                  and isinstance((p.get("field") or {}).get("Column"), dict)
+              ]
+            else:
+              projs = qstate.get("Y", {}).get("projections", [])
+              bound = [_projection_measure(p) for p in projs]
+              cat_projs = qstate.get("Category", {}).get("projections", [])
+            bound_cats = [
+                (
+                    (p.get("field") or {})
+                    .get("Column", {})
+                    .get("Expression", {})
+                    .get("SourceRef", {})
+                    .get("Entity"),
+                    (p.get("field") or {}).get("Column", {}).get("Property"),
+                )
+                for p in cat_projs
+                if isinstance(p, dict)
+            ]
+            if bound != expected_bound:
+              errors.append(
+                  f"BQCA chart '{vname}' binds {bound}, expected"
+                  f" {expected_bound}"
+              )
+            if bound_cats != expected_cats:
+              errors.append(
+                  f"BQCA chart '{vname}' categories {bound_cats}, expected"
+                  f" {expected_cats}"
+              )
+            if spec is not None and spec.get("measures") != expected_bound:
+              errors.append(
+                  f"BQCA chart '{vname}' spec measures"
+                  f" {spec.get('measures')!r} != {expected_bound!r}"
+              )
 
     for sg in BQCA_SYNC_GROUPS:
       if sg not in found_sync:

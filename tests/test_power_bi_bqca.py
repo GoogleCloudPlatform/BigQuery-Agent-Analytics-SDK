@@ -327,6 +327,27 @@ class TestBqcaSemanticModel:
     top_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
     assert any("Top-N measure" in e for e in top_errors), top_errors
 
+    bare_sig = "DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message])"
+    tmdl.write_text(
+        original.replace(f"COALESCE({bare_sig}, 0)", bare_sig, 1),
+        encoding="utf-8",
+    )
+    count_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("count card measure" in e for e in count_errors), count_errors
+
+  def test_bqca_sql_parts_fails_closed_on_extra_where_predicate(self):
+    pbip_model = _load_tool_module("pbip_model")
+    common = _load_tool_module("pbip_common")
+    contracts = common.load_bqca_contracts(looker_root=LOOKER)
+    mutated_sql = contracts.events_template.replace(
+        "    AND event_type IN (",
+        "    AND status != 'IGNORED'\n    AND event_type IN (",
+        1,
+    )
+    bad_contracts = mock.MagicMock(events_template=mutated_sql)
+    with pytest.raises(ValueError, match="Unexpected SQL between FROM"):
+      pbip_model.bqca_events_sql_parts(bad_contracts)
+
   def test_bqca_config_preamble_matches_adk_verbatim(self):
     adk_path = (
         POWER_BI
@@ -497,6 +518,9 @@ class TestBqcaSemanticModel:
       dax = by_name[top_name]
       assert f"TOPN({top_n}," in dax, top_name
       assert "KEEPFILTERS(_top)" in dax, top_name
+    for count_name in val_mod.BQCA_COUNT_CARD_MEASURES:
+      dax = by_name[count_name]
+      assert dax.startswith("COALESCE(") and dax.endswith(", 0)"), count_name
     assert (
         by_name["Generated SQL Queries"]
         == "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
@@ -601,6 +625,54 @@ class TestBqcaReportParity:
         "BQCA chart 'chart_tokens_by_agent' binds" in e for e in chart_errors
     ), chart_errors
 
+    chart_path.write_text(
+        chart_text.replace('"data_agent_id"', '"persona"'),
+        encoding="utf-8",
+    )
+    cat_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA chart 'chart_tokens_by_agent' categories" in e for e in cat_errors
+    ), cat_errors
+
+    errors_page_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "errors"
+        / "page.json"
+    )
+    errors_page = json.loads(errors_page_path.read_text(encoding="utf-8"))
+    errors_page["filterConfig"] = {"filters": []}
+    errors_page_path.write_text(
+        json.dumps(errors_page, indent=2) + "\n", encoding="utf-8"
+    )
+    vis_filter_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "missing page filter 'bqaa-page-model-version'" in e
+        for e in vis_filter_errors
+    ), vis_filter_errors
+
+    bad_model_filter = {
+        "name": "bqaa-bad-model",
+        "field": {
+            "Column": {
+                "Expression": {"SourceRef": {"Entity": "bqca_events_v1"}},
+                "Property": "model_version",
+            }
+        },
+        "type": "Categorical",
+        "howCreated": "User",
+    }
+    dt_obj["filterConfig"]["filters"].append(bad_model_filter)
+    dt_page_path.write_text(
+        json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    dt_model_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "must not include a model_version filter" in e for e in dt_model_errors
+    ), dt_model_errors
+
     report_path = (
         tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
     )
@@ -613,6 +685,23 @@ class TestBqcaReportParity:
     assert any(
         "BQCA report window filter values" in e for e in win_errors
     ), win_errors
+
+    report_obj = json.loads(report_text)
+    report_obj["filterConfig"]["filters"][0]["field"]["Column"][
+        "Property"
+    ] = "Date"
+    report_obj["filterConfig"]["filters"].append(bad_model_filter)
+    report_path.write_text(
+        json.dumps(report_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    rep_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA report window filter targets" in e for e in rep_errors
+    ), rep_errors
+    assert any(
+        "must not include report-level model_version filter" in e
+        for e in rep_errors
+    ), rep_errors
 
   def test_validate_bqca_parity_empty_root_and_dedup_schema_skip(
       self, tmp_path
@@ -780,13 +869,37 @@ class TestBqcaReportParity:
           out.append(row)
       return out
 
-    # Scenario 1: Active Event Type = LLM_ERROR on Errors page, drill on agent.
+    def _chart_category_prop(page_slug: str, chart_id: str) -> str:
+      vpath = (
+          report_def
+          / "pages"
+          / page_slug
+          / "visuals"
+          / chart_id
+          / "visual.json"
+      )
+      vobj = json.loads(vpath.read_text(encoding="utf-8"))
+      proj = vobj["visual"]["query"]["queryState"]["Category"]["projections"][0]
+      return proj["field"]["Column"]["Property"]
+
+    dt_bound_set = {
+        p["fieldExpr"]["Column"]["Property"]
+        for p in dt_page["pageBinding"]["parameters"]
+    }
+    err_chart_cat = _chart_category_prop("errors", "chart_errors_by_agent")
+    tok_chart_cat = _chart_category_prop(
+        "token-consumption", "chart_tokens_by_agent"
+    )
+    assert err_chart_cat in dt_bound_set
+    assert tok_chart_cat in dt_bound_set
+
+    # Scenario 1: Active Event Type = LLM_ERROR on Errors page, drill on chart.
     err_rows = _eval_inspector(
         report_obj,
         dt_page,
         active_slicer_by_group={"bqca-event-type": "LLM_ERROR"},
         active_page_filters={},
-        drill_prop="data_agent_id",
+        drill_prop=err_chart_cat,
         drill_val="sales-agent",
     )
     assert any(r["user_prompt_text"] for r in err_rows)
@@ -794,7 +907,7 @@ class TestBqcaReportParity:
     assert any(r["error_message"] == "DEADLINE_EXCEEDED" for r in err_rows)
     assert all(r["data_agent_id"] == "sales-agent" for r in err_rows)
 
-    # Scenario 2: Active page-scoped model_version filter, drill on agent.
+    # Scenario 2: Active page-scoped model_version filter, drill on chart.
     tok_page = json.loads(
         (report_def / "pages" / "token-consumption" / "page.json").read_text(
             encoding="utf-8"
@@ -810,7 +923,7 @@ class TestBqcaReportParity:
         dt_page,
         active_slicer_by_group={},
         active_page_filters={"model_version": "model-alpha"},
-        drill_prop="data_agent_id",
+        drill_prop=tok_chart_cat,
         drill_val="sales-agent",
     )
     assert any(r["user_prompt_text"] for r in model_rows)
@@ -823,7 +936,7 @@ class TestBqcaReportParity:
         broken_no_nf,
         active_slicer_by_group={"bqca-event-type": "LLM_ERROR"},
         active_page_filters={},
-        drill_prop="data_agent_id",
+        drill_prop=err_chart_cat,
         drill_val="sales-agent",
     )
     assert not any(r["user_prompt_text"] for r in broken_err_rows)

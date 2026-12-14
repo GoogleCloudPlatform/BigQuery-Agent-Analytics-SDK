@@ -411,6 +411,23 @@ def bqca_events_sql_parts(
         "Could not locate WITH ... FROM ... AND event_type IN block in"
         " bqca_events_v1.sql.tmpl"
     )
+  replaced_sql = re.sub(
+      r"\s+", " ", " ".join(raw_lines[from_idx:event_filter_idx])
+  ).strip()
+  replaced_sql = re.sub(r"\(\s+", "(", replaced_sql)
+  replaced_sql = re.sub(r"\s+\)", ")", replaced_sql)
+  expected_replaced = (
+      "FROM `{{PROJECT}}.{{DATASET}}.{{TABLE}}` "
+      "WHERE timestamp >= TIMESTAMP(PARSE_DATE('%Y%m%d', @DS_START_DATE),"
+      " 'UTC') "
+      "AND timestamp < TIMESTAMP(DATE_ADD(PARSE_DATE('%Y%m%d', @DS_END_DATE),"
+      " INTERVAL 1 DAY), 'UTC')"
+  )
+  if replaced_sql != expected_replaced:
+    raise ValueError(
+        "Unexpected SQL between FROM and event_type IN in"
+        f" bqca_events_v1.sql.tmpl: {replaced_sql!r}"
+    )
   prefix = raw_lines[cte_idx:from_idx]
   suffix = raw_lines[event_filter_idx:]
   for part_name, lines in (("prefix", prefix), ("suffix", suffix)):

@@ -255,7 +255,7 @@ measures:
     display_folder: Base
     format_string: "#,0"
     comparison_type: int
-    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id])"
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]), 0)"
     bqca_components:
       - kpi_distinct_agents
 
@@ -276,7 +276,7 @@ measures:
     display_folder: Base
     format_string: "#,0"
     comparison_type: int
-    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id])"
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id]), 0)"
     bqca_components:
       - kpi_turn_completes
 
@@ -334,7 +334,7 @@ measures:
     display_folder: Base
     format_string: "#,0"
     comparison_type: int
-    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id])"
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id]), 0)"
     bqca_components:
       - kpi_distinct_users
 
@@ -342,7 +342,7 @@ measures:
     display_folder: Base
     format_string: "#,0"
     comparison_type: int
-    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id])"
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id]), 0)"
     bqca_components:
       - kpi_distinct_conversations
 
@@ -380,7 +380,7 @@ measures:
     display_folder: Base
     format_string: "#,0"
     comparison_type: int
-    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message])"
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message]), 0)"
     bqca_components:
       - kpi_distinct_errors
 

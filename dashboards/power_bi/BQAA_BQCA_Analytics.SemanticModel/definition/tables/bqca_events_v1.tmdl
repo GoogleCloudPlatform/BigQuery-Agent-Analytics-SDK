@@ -33,7 +33,7 @@ table bqca_events_v1
 		lineageTag: e549ebca-fb21-5717-9bc4-df4e9d37a5d6
 
 	/// measure Active Data Agents — BQCA components: kpi_distinct_agents
-	measure 'Active Data Agents' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id])
+	measure 'Active Data Agents' = COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]), 0)
 		formatString: #,0
 		displayFolder: Base
 		lineageTag: 7d738972-33b4-53f5-b5aa-0966ece55b40
@@ -45,7 +45,7 @@ table bqca_events_v1
 		lineageTag: c02d2a86-6c0d-538a-bdd4-1b2793d1cdbd
 
 	/// measure Completed Turns — BQCA components: kpi_turn_completes
-	measure 'Completed Turns' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id])
+	measure 'Completed Turns' = COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id]), 0)
 		formatString: #,0
 		displayFolder: Base
 		lineageTag: 4de69df7-c005-5903-8d75-c98ac5c80a82
@@ -87,13 +87,13 @@ table bqca_events_v1
 		lineageTag: 882551f9-fcb4-5aa6-839b-238d34f05c4e
 
 	/// measure Distinct User IDs — BQCA components: kpi_distinct_users
-	measure 'Distinct User IDs' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id])
+	measure 'Distinct User IDs' = COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id]), 0)
 		formatString: #,0
 		displayFolder: Base
 		lineageTag: 3e706887-5ba7-559d-83b9-fab9984cc468
 
 	/// measure Distinct Conversations — BQCA components: kpi_distinct_conversations
-	measure 'Distinct Conversations' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id])
+	measure 'Distinct Conversations' = COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id]), 0)
 		formatString: #,0
 		displayFolder: Base
 		lineageTag: 20fbfbac-5341-5214-bc8d-90029a5b0412
@@ -117,7 +117,7 @@ table bqca_events_v1
 		lineageTag: ba6596a7-80c8-53b4-8808-059fc45372b3
 
 	/// measure Distinct Error Signatures — BQCA components: kpi_distinct_errors
-	measure 'Distinct Error Signatures' = DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message])
+	measure 'Distinct Error Signatures' = COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message]), 0)
 		formatString: #,0
 		displayFolder: Base
 		lineageTag: a616b366-4bdc-56bb-8b87-560dae7758b9
