@@ -43,22 +43,23 @@ class TestBigFramesEvaluatorInit:
     )
     assert ev.endpoint == "gemini-2.5-pro"
 
-  def test_custom_connection(self):
-    ev = BigFramesEvaluator(
-        project_id="proj",
-        dataset_id="ds",
-        connection_id="us.my-conn",
-    )
-    assert ev.connection_id == "us.my-conn"
-
-  @pytest.mark.parametrize("raw_conn", ["", "   ", "\t\n"])
-  def test_blank_connection_normalized_to_none(self, raw_conn):
+  @pytest.mark.parametrize(
+      ("raw_conn", "expected"),
+      [
+          ("us.my-conn", "us.my-conn"),
+          ("  us.my-conn  ", "us.my-conn"),
+          ("", None),
+          ("   ", None),
+          ("\t\n", None),
+      ],
+  )
+  def test_connection_normalization(self, raw_conn, expected):
     ev = BigFramesEvaluator(
         project_id="proj",
         dataset_id="ds",
         connection_id=raw_conn,
     )
-    assert ev.connection_id is None
+    assert ev.connection_id == expected
 
   def test_custom_table(self):
     ev = BigFramesEvaluator(
@@ -105,21 +106,57 @@ class _FakeTextSeries:
 
 
 class _FakeDataFrame:
-  """Minimal DataFrame stub supporting column assignment and selection."""
+  """Minimal DataFrame stub supporting column assignment, selection, and cache."""
 
-  def __init__(self, columns: dict):
+  def __init__(
+      self,
+      columns: dict,
+      *,
+      cached: bool = False,
+      cache_events: list["_FakeDataFrame"] | None = None,
+  ):
     self._columns = dict(columns)
+    self.cached = cached
+    self.cache_called = False
+    self.cache_events: list["_FakeDataFrame"] = (
+        cache_events if cache_events is not None else []
+    )
+    self.single_column_reads: list[str] = []
 
   @property
   def columns(self):
     return list(self._columns.keys())
+
+  def cache(self) -> "_FakeDataFrame":
+    self.cache_called = True
+    cached_cols = {}
+    for k, v in self._columns.items():
+      if isinstance(v, _FakeStructSeries):
+        v.mark_cached()
+        cached_cols[k] = v
+      elif isinstance(v, list):
+        cached_cols[k] = list(v)
+      else:
+        cached_cols[k] = v
+    cached_df = _FakeDataFrame(
+        cached_cols,
+        cached=True,
+        cache_events=self.cache_events,
+    )
+    self.cache_events.append(cached_df)
+    return cached_df
 
   def __getitem__(self, key):
     if isinstance(key, list):
       missing = [k for k in key if k not in self._columns]
       if missing:
         raise KeyError(missing)
-      return _FakeDataFrame({k: self._columns[k] for k in key})
+      return _FakeDataFrame(
+          {k: self._columns[k] for k in key},
+          cached=self.cached,
+          cache_events=self.cache_events,
+      )
+    self.single_column_reads.append(key)
     return self._columns[key]
 
   def __setitem__(self, key, value):
@@ -152,9 +189,12 @@ class _FakeStructSeries:
     self.cache_called = False
     self.struct = _FakeStructAccessor(fields, self.call_order)
 
-  def cache(self) -> "_FakeStructSeries":
+  def mark_cached(self) -> None:
     self.cache_called = True
     self.call_order.append("cache")
+
+  def cache(self) -> "_FakeStructSeries":
+    self.mark_cached()
     return self
 
   def __getitem__(self, key):
@@ -199,18 +239,28 @@ class TestBigFramesEvaluatorEvaluate:
       ev = BigFramesEvaluator(
           project_id="proj",
           dataset_id="ds",
+          endpoint="gemini-2.5-pro",
           connection_id="us.my-conn",
       )
       out = ev.evaluate_sessions(max_sessions=10)
 
       mock_bpd.read_gbq.assert_called_once()
       mock_bbq.ai.generate.assert_called_once()
+      gen_args = mock_bbq.ai.generate.call_args.args
       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
+      assert gen_args[0] is mock_df["prompt"]
+      assert gen_kwargs["endpoint"] == "gemini-2.5-pro"
       assert gen_kwargs["connection_id"] == "us.my-conn"
       assert "output_schema" in gen_kwargs
       schema = gen_kwargs["output_schema"]
       assert "score" in schema
       assert "justification" in schema
+      assert len(mock_df.cache_events) == 1
+      cached_df = mock_df.cache_events[0]
+      assert cached_df.columns == ["session_id", "_gen"]
+      assert "session_id" not in mock_df.single_column_reads
+      assert "session_id" in cached_df.single_column_reads
+      assert out["session_id"] is cached_df["session_id"]
       assert mock_result.cache_called
       assert mock_result.struct.explode_called
       assert mock_result.call_order == ["cache", "explode"]
@@ -284,6 +334,7 @@ class TestBigFramesEvaluatorFacets:
       ev = BigFramesEvaluator(
           project_id="proj",
           dataset_id="ds",
+          endpoint="gemini-2.5-pro",
           connection_id="us.facet-conn",
       )
       out = ev.extract_facets(session_ids=["s1", "s2"])
@@ -293,13 +344,19 @@ class TestBigFramesEvaluatorFacets:
       gen_args = mock_bbq.ai.generate.call_args.args
       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
       assert gen_args[0] is mock_df["prompt"]
-      assert gen_kwargs["endpoint"] == "gemini-2.5-flash"
+      assert gen_kwargs["endpoint"] == "gemini-2.5-pro"
       assert gen_kwargs["connection_id"] == "us.facet-conn"
       assert "output_schema" in gen_kwargs
       schema = gen_kwargs["output_schema"]
       assert "goal_categories" in schema
       assert "outcome" in schema
       assert "satisfaction" in schema
+      assert len(mock_df.cache_events) == 1
+      cached_df = mock_df.cache_events[0]
+      assert cached_df.columns == ["session_id", "_gen"]
+      assert "session_id" not in mock_df.single_column_reads
+      assert "session_id" in cached_df.single_column_reads
+      assert out["session_id"] is cached_df["session_id"]
       assert mock_result.cache_called
       assert mock_result.struct.explode_called
       assert mock_result.call_order == ["cache", "explode"]
@@ -361,6 +418,11 @@ class TestBigFramesEvaluatorFacets:
       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
       assert "connection_id" in gen_kwargs
       assert gen_kwargs["connection_id"] is None
+      assert len(mock_df.cache_events) == 1
+      cached_df = mock_df.cache_events[0]
+      assert cached_df.columns == ["session_id", "_gen"]
+      assert "session_id" not in mock_df.single_column_reads
+      assert "session_id" in cached_df.single_column_reads
       assert mock_result.cache_called
       assert mock_result.struct.explode_called
       assert mock_result.call_order == ["cache", "explode"]

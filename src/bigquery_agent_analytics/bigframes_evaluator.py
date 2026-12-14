@@ -99,10 +99,11 @@ class BigFramesEvaluator:
     Reads traces via ``bigframes.pandas.read_gbq``, constructs
     prompts, and calls ``bigframes.bigquery.ai.generate`` with
     ``output_schema`` for typed ``score`` and ``justification``
-    columns.  The generated struct ``Series`` is materialized via
-    ``.cache()`` (creating a temporary BigQuery table) before
-    ``.struct.explode()`` so ``AI.GENERATE`` runs once per session
-    rather than once per projected column.
+    columns.  A two-column frame holding ``session_id`` and the
+    generated struct is materialized via ``.cache()`` (creating a
+    temporary BigQuery table) before ``.struct.explode()`` so
+    ``AI.GENERATE`` runs once per session rather than once per
+    projected column.
 
     Note:
         The ``full_response`` and ``status`` struct fields from
@@ -140,7 +141,7 @@ class BigFramesEvaluator:
     df = bpd.read_gbq(query)
     df["prompt"] = prompt_prefix + df["trace_text"]
 
-    result = bbq.ai.generate(
+    df["_gen"] = bbq.ai.generate(
         df["prompt"],
         endpoint=self.endpoint,
         connection_id=self.connection_id,
@@ -150,9 +151,9 @@ class BigFramesEvaluator:
         },
     )
 
-    result = result.cache()
-    exploded = result.struct.explode()
-    exploded["session_id"] = df["session_id"]
+    cached = df[["session_id", "_gen"]].cache()
+    exploded = cached["_gen"].struct.explode()
+    exploded["session_id"] = cached["session_id"]
     return exploded[["session_id", "score", "justification"]]
 
   def extract_facets(
@@ -163,11 +164,11 @@ class BigFramesEvaluator:
     """Extracts structured facets for sessions.
 
     Uses ``output_schema`` with AI.GENERATE to produce typed
-    facet columns directly in the returned DataFrame.  The
-    generated struct ``Series`` is materialized via ``.cache()``
-    (creating a temporary BigQuery table) before
-    ``.struct.explode()`` so ``AI.GENERATE`` runs once per session
-    rather than once per facet column.
+    facet columns directly in the returned DataFrame.  A
+    two-column frame holding ``session_id`` and the generated
+    struct is materialized via ``.cache()`` (creating a temporary
+    BigQuery table) before ``.struct.explode()`` so ``AI.GENERATE``
+    runs once per session rather than once per facet column.
 
     Note:
         The ``full_response`` and ``status`` struct fields from
@@ -238,14 +239,14 @@ class BigFramesEvaluator:
         "key_topics": "ARRAY<STRING>",
         "summary": "STRING",
     }
-    result = bbq.ai.generate(
+    df["_gen"] = bbq.ai.generate(
         df["prompt"],
         endpoint=self.endpoint,
         connection_id=self.connection_id,
         output_schema=facet_schema,
     )
 
-    result = result.cache()
-    exploded = result.struct.explode()
-    exploded["session_id"] = df["session_id"]
+    cached = df[["session_id", "_gen"]].cache()
+    exploded = cached["_gen"].struct.explode()
+    exploded["session_id"] = cached["session_id"]
     return exploded[["session_id", *facet_schema]]

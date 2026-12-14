@@ -29,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now
-  materialize the struct `Series` returned by `bigframes.bigquery.ai.generate()`
-  via `.cache()` before unpacking with `.struct.explode()`, normalize and
+  materialize `session_id` together with the struct returned by
+  `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
+  `.struct.explode()` (so `AI.GENERATE` runs once per session), normalize and
   forward `connection_id`, and select explicit output columns (omitting
   `full_response` and `status`). (#857)
 - `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
