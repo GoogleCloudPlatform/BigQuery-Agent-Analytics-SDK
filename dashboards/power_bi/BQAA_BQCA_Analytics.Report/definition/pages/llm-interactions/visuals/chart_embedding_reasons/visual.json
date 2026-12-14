@@ -1,0 +1,145 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json",
+  "name": "chart_embedding_reasons",
+  "position": {
+    "x": 640,
+    "y": 248,
+    "z": 4005,
+    "height": 432,
+    "width": 616,
+    "tabOrder": 4005
+  },
+  "visual": {
+    "visualType": "clusteredBarChart",
+    "query": {
+      "queryState": {
+        "Category": {
+          "projections": [
+            {
+              "field": {
+                "Column": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "bqca_events_v1"
+                    }
+                  },
+                  "Property": "embedding_suggestion_reason"
+                }
+              },
+              "queryRef": "bqca_events_v1.embedding_suggestion_reason",
+              "nativeQueryRef": "embedding_suggestion_reason"
+            }
+          ]
+        },
+        "Y": {
+          "projections": [
+            {
+              "field": {
+                "Measure": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "bqca_events_v1"
+                    }
+                  },
+                  "Property": "Top 15 Suggestion Reasons"
+                }
+              },
+              "queryRef": "bqca_events_v1.Top 15 Suggestion Reasons",
+              "nativeQueryRef": "Top 15 Suggestion Reasons"
+            }
+          ]
+        }
+      },
+      "sortDefinition": {
+        "sort": [
+          {
+            "field": {
+              "Measure": {
+                "Expression": {
+                  "SourceRef": {
+                    "Entity": "bqca_events_v1"
+                  }
+                },
+                "Property": "Top 15 Suggestion Reasons"
+              }
+            },
+            "direction": "Descending"
+          }
+        ],
+        "isDefaultSort": false
+      }
+    },
+    "objects": {
+      "labels": [
+        {
+          "properties": {
+            "show": {
+              "expr": {
+                "Literal": {
+                  "Value": "true"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "visualContainerObjects": {
+      "title": [
+        {
+          "properties": {
+            "show": {
+              "expr": {
+                "Literal": {
+                  "Value": "true"
+                }
+              }
+            },
+            "text": {
+              "expr": {
+                "Literal": {
+                  "Value": "'Suggested Columns by Reason'"
+                }
+              }
+            },
+            "fontColor": {
+              "solid": {
+                "color": {
+                  "expr": {
+                    "Literal": {
+                      "Value": "'#202124'"
+                    }
+                  }
+                }
+              }
+            },
+            "fontSize": {
+              "expr": {
+                "Literal": {
+                  "Value": "12D"
+                }
+              }
+            },
+            "bold": {
+              "expr": {
+                "Literal": {
+                  "Value": "true"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "annotations": [
+    {
+      "name": "bqaa.chart_id",
+      "value": "chart_embedding_reasons"
+    },
+    {
+      "name": "bqaa.profile",
+      "value": "bqca"
+    }
+  ]
+}

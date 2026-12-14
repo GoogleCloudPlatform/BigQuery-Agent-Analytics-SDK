@@ -1,0 +1,33 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.1.0/schema.json",
+  "name": "latency-and-fast-path",
+  "displayName": "Latency & Fast-Path ROI",
+  "displayOption": "FitToWidth",
+  "height": 720,
+  "width": 1280,
+  "annotations": [
+    {
+      "name": "bqaa.looker_page_id",
+      "value": "p_08774fec"
+    }
+  ],
+  "filterConfig": {
+    "filters": [
+      {
+        "name": "bqaa-page-model-version-latency-and-fast-path",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "model_version"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "User"
+      }
+    ]
+  }
+}

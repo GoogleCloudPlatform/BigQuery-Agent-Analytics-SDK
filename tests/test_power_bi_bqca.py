@@ -1,0 +1,1504 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the 7-page tool-free BQCA Power BI PBIP template."""
+
+from __future__ import annotations
+
+import datetime
+import glob
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import typing
+from unittest import mock
+import urllib.parse
+import zipfile
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+POWER_BI = ROOT / "dashboards" / "power_bi"
+LOOKER = ROOT / "dashboards" / "looker_studio"
+TOOLS = POWER_BI / "tools"
+BQCA_EXPR_KEY = "BQAA_BQCA_Analytics.SemanticModel/definition/expressions.tmdl"
+
+
+def _load_tool_module(name: str):
+  mod_name = f"test_pbi_bqca_{name}"
+  if mod_name in sys.modules:
+    return sys.modules[mod_name]
+  path = TOOLS / f"{name}.py"
+  spec = importlib.util.spec_from_file_location(mod_name, path)
+  assert spec is not None and spec.loader is not None
+  mod = importlib.util.module_from_spec(spec)
+  sys.modules[mod_name] = mod
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def _node_binary() -> str:
+  node_bin = shutil.which("node")
+  if not node_bin:
+    nvm_nodes = sorted(
+        glob.glob(str(Path.home() / ".nvm/versions/node/*/bin/node"))
+        + glob.glob("/usr/local/nvm/versions/node/*/bin/node")
+    )
+    if nvm_nodes:
+      node_bin = nvm_nodes[-1]
+  assert node_bin is not None, "node binary required for configurator.mjs tests"
+  return node_bin
+
+
+def _run_node_bqca(body: str, *, data=None):
+  docs_dir = POWER_BI / "docs"
+  prelude = f"""
+import crypto from "node:crypto";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const cfg = await import({json.dumps((docs_dir / "configurator.mjs").as_uri())});
+
+function loadBundle(path) {{
+  const ctx = {{ window: {{}} }};
+  vm.runInNewContext(fs.readFileSync(path, "utf8"), ctx);
+  return ctx.window;
+}}
+
+const adkBundle = loadBundle({json.dumps(str(docs_dir / "pbip-bundle.js"))}).BQAA_PBIP_BUNDLE;
+const bqcaBundle = loadBundle({json.dumps(str(docs_dir / "bqca-pbip-bundle.js"))}).BQAA_BQCA_PBIP_BUNDLE;
+const data = {json.dumps(data)};
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const emit = (value) => process.stdout.write(JSON.stringify(value));
+
+function makeEl(id, defaults = {{}}) {{
+  const attrs = new Map();
+  const listeners = new Map();
+  const children = [];
+  const el = {{
+    id,
+    value: "",
+    checked: false,
+    disabled: false,
+    hidden: false,
+    placeholder: "",
+    textContent: "",
+    dataset: {{}},
+    children,
+    setAttribute(k, v) {{ attrs.set(k, String(v)); }},
+    getAttribute(k) {{ return attrs.get(k) ?? null; }},
+    removeAttribute(k) {{ attrs.delete(k); }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    async fire(type) {{
+      for (const fn of listeners.get(type) ?? []) await fn({{ target: el }});
+    }},
+    appendChild(child) {{ children.push(child); return child; }},
+    querySelectorAll() {{ return children; }},
+    click() {{}},
+    remove() {{}},
+    ...defaults,
+  }};
+  return el;
+}}
+
+function mountBqcaPage(href) {{
+  const els = {{
+    "configurator": makeEl("configurator"),
+    "table-id": makeEl("table-id"),
+    "billing-project": makeEl("billing-project"),
+    "window-end-date": makeEl("window-end-date", {{ value: "auto" }}),
+    "lookback-days": makeEl("lookback-days", {{ value: "90" }}),
+    "use-storage-api": makeEl("use-storage-api", {{ checked: true }}),
+    "use-demo-fixture": makeEl("use-demo-fixture"),
+    "demo-preset-row": makeEl("demo-preset-row"),
+    "bqca-table-hint": makeEl("bqca-table-hint", {{ hidden: true }}),
+    "profile-adk": makeEl("profile-adk"),
+    "profile-bqca": makeEl("profile-bqca"),
+    "hero-eyebrow": makeEl("hero-eyebrow"),
+    "facts-adk": makeEl("facts-adk"),
+    "facts-bqca": makeEl("facts-bqca", {{ hidden: true }}),
+    "card-intro-adk": makeEl("card-intro-adk"),
+    "card-intro-bqca": makeEl("card-intro-bqca", {{ hidden: true }}),
+    "preview-adk": makeEl("preview-adk"),
+    "preview-bqca": makeEl("preview-bqca", {{ hidden: true }}),
+    "bqca-page-tabs": makeEl("bqca-page-tabs"),
+    "bqca-preview-caption": makeEl("bqca-preview-caption"),
+    "bqca-page-grid": makeEl("bqca-page-grid"),
+    "download-pbip": makeEl("download-pbip", {{ disabled: true }}),
+    "copy-link": makeEl("copy-link"),
+    "form-status": makeEl("form-status"),
+    "cli-zip-cmd": makeEl("cli-zip-cmd"),
+    "fabric-deploy-cmd": makeEl("fabric-deploy-cmd"),
+    "step-pbip-file": makeEl("step-pbip-file", {{ textContent: "BQAA_Agent_Analytics.pbip" }}),
+    "step-model-dir": makeEl("step-model-dir", {{ textContent: "BQAA_Agent_Analytics.SemanticModel/" }}),
+    "step-report-dir": makeEl("step-report-dir", {{ textContent: "BQAA_Agent_Analytics.Report/" }}),
+    "step-open-pbip-file": makeEl("step-open-pbip-file", {{ textContent: "BQAA_Agent_Analytics.pbip" }}),
+    "table-id-error": makeEl("table-id-error"),
+    "billing-project-error": makeEl("billing-project-error"),
+    "window-end-date-error": makeEl("window-end-date-error"),
+    "lookback-days-error": makeEl("lookback-days-error"),
+  }};
+  const page = {{ els, blobs: [], anchors: [], copied: [] }};
+  const doc = {{
+    getElementById: (id) => els[id] ?? null,
+    createElement: (tag) => {{
+      const node = makeEl(tag);
+      if (tag === "a") {{
+        node.click = () => page.anchors.push({{ href: node.href, download: node.download }});
+      }}
+      return node;
+    }},
+    body: {{ appendChild() {{}} }},
+  }};
+  const url = new URL(href);
+  globalThis.window = {{
+    BQAA_PBIP_BUNDLE: adkBundle,
+    BQAA_BQCA_PBIP_BUNDLE: bqcaBundle,
+  }};
+  globalThis.location = {{ href: url.href, hash: url.hash, search: url.search }};
+  URL.createObjectURL = (blob) => {{
+    page.blobs.push(blob);
+    return `blob:test/${{page.blobs.length}}`;
+  }};
+  URL.revokeObjectURL = () => {{}};
+  Object.defineProperty(globalThis, "navigator", {{
+    configurable: true,
+    writable: true,
+    value: {{ clipboard: {{ writeText: async (text) => page.copied.push(text) }} }},
+  }});
+  cfg.initPowerBIConfigurator(doc);
+  return page;
+}}
+"""
+  proc = subprocess.run(
+      [_node_binary(), "--input-type=module", "-e", prelude + "\n" + body],
+      capture_output=True,
+      text=True,
+      check=False,
+      timeout=120,
+  )
+  assert proc.returncode == 0, f"Node script failed:\n{proc.stderr}"
+  return json.loads(proc.stdout)
+
+
+class TestBqcaContractAndDrift:
+  """Verify BQCA contracts, generated files, and drift detection."""
+
+  def test_bqca_contracts_load_and_exclude_tools(self):
+    common = _load_tool_module("pbip_common")
+    contracts = common.load_bqca_contracts(looker_root=LOOKER)
+    assert contracts.product["profile"] == "bqca"
+    assert len(contracts.product["pages"]) == 7
+    assert len(contracts.manifest["components"]) == 34
+    assert tuple(contracts.product["allowed_event_types"]) == (
+        common.BQCA_ALLOWED_EVENT_TYPES
+    )
+
+  def test_generate_check_bqca_and_all_pass(self):
+    for profile in ("bqca", "all"):
+      proc = subprocess.run(
+          [
+              sys.executable,
+              str(TOOLS / "generate_pbip.py"),
+              "--check",
+              "--profile",
+              profile,
+          ],
+          cwd=str(ROOT),
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      msg = f"--check --profile {profile} failed:\n{proc.stdout}\n{proc.stderr}"
+      assert proc.returncode == 0, msg
+
+  def test_bqca_drift_detected_on_modified_copy(self, tmp_path):
+    gen_mod = _load_tool_module("generate_pbip")
+    tmp_pbi = tmp_path / "power_bi"
+    shutil.copytree(
+        POWER_BI,
+        tmp_pbi,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    assert gen_mod.check_generated_files(tmp_pbi, LOOKER, profile="bqca") == []
+    target = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.SemanticModel"
+        / "definition"
+        / "model.tmdl"
+    )
+    target.write_text(
+        target.read_text(encoding="utf-8") + "\n// drift\n",
+        encoding="utf-8",
+    )
+    diffs = gen_mod.check_generated_files(tmp_pbi, LOOKER, profile="bqca")
+    assert diffs and any("model.tmdl" in d for d in diffs)
+
+  @pytest.mark.parametrize(
+      "missing",
+      ["bqca_semantic_model.yaml", "bqca_report_visuals.yaml"],
+  )
+  def test_missing_bqca_spec_fails_closed(self, tmp_path, missing):
+    gen_mod = _load_tool_module("generate_pbip")
+    tmp_pbi = tmp_path / "power_bi"
+    shutil.copytree(POWER_BI / "spec", tmp_pbi / "spec")
+    (tmp_pbi / "spec" / missing).unlink()
+    assert gen_mod.check_generated_files(
+        power_bi_root=tmp_pbi, profile="bqca"
+    ) == [f"MISSING: spec/{missing}"]
+    with pytest.raises(FileNotFoundError, match="Missing required spec"):
+      gen_mod.generate_all(power_bi_root=tmp_pbi, profile="bqca")
+
+  @pytest.mark.parametrize(
+      "rel",
+      [
+          "dashboards/power_bi/spec/bqca_semantic_model.yaml",
+          "dashboards/power_bi/spec/bqca_report_visuals.yaml",
+      ],
+  )
+  def test_bqca_specs_pass_whitespace_hygiene(self, rel):
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    assert text.endswith("\n") and not text.endswith("\n\n")
+    bad = [
+        num
+        for num, line in enumerate(text.splitlines(), 1)
+        if line != line.rstrip()
+    ]
+    assert not bad, f"{rel}: trailing whitespace on lines {bad}"
+
+
+class TestBqcaSemanticModel:
+  """Verify BQCA TMDL model, 41 columns, 45 measures, and SQL rendering."""
+
+  def test_validate_bqca_tmdl_passes_and_catches_regressions(self, tmp_path):
+    val_mod = _load_tool_module("validate_pbip")
+    assert val_mod.validate_bqca_tmdl(power_bi_root=POWER_BI) == []
+
+    tmp_model = tmp_path / "BQAA_BQCA_Analytics.SemanticModel"
+    shutil.copytree(POWER_BI / "BQAA_BQCA_Analytics.SemanticModel", tmp_model)
+    tmdl = tmp_model / "definition" / "tables" / "bqca_events_v1.tmdl"
+    original = tmdl.read_text(encoding="utf-8")
+
+    tmdl.write_text(
+        original.replace("DISTINCTCOUNTNOBLANK(", "DISTINCTCOUNT(", 1),
+        encoding="utf-8",
+    )
+    errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("DISTINCTCOUNT(" in e for e in errors), errors
+
+    tmdl.write_text(
+        original.replace("<= _start - 1", "<= _start", 1),
+        encoding="utf-8",
+    )
+    prior_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("prior measure" in e for e in prior_errors), prior_errors
+
+    tmdl.write_text(
+        original.replace("<= _start - 1", "<= _start - 10", 1),
+        encoding="utf-8",
+    )
+    prior_typo_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "prior measure" in e for e in prior_typo_errors
+    ), prior_typo_errors
+
+    tmdl.write_text(
+        original.replace("TOPN(15,", "TOPN(10,", 1),
+        encoding="utf-8",
+    )
+    top_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("Top-N measure" in e for e in top_errors), top_errors
+
+    bare_sig = "DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message])"
+    tmdl.write_text(
+        original.replace(f"COALESCE({bare_sig}, 0)", bare_sig, 1),
+        encoding="utf-8",
+    )
+    count_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("count card measure" in e for e in count_errors), count_errors
+
+    tmdl.write_text(
+        original.replace(
+            "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]),"
+            " 0)",
+            "COALESCE(COUNTA('bqca_events_v1'[data_agent_id]), 0)",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    swap_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "count card measure 'Active Data Agents'" in e for e in swap_errors
+    ), swap_errors
+
+  def test_bqca_sql_parts_fails_closed_on_extra_where_predicate(self):
+    pbip_model = _load_tool_module("pbip_model")
+    common = _load_tool_module("pbip_common")
+    contracts = common.load_bqca_contracts(looker_root=LOOKER)
+    mutated_sql = contracts.events_template.replace(
+        "    AND event_type IN (",
+        "    AND status != 'IGNORED'\n    AND event_type IN (",
+        1,
+    )
+    bad_contracts = mock.MagicMock(events_template=mutated_sql)
+    with pytest.raises(ValueError, match="Unexpected SQL between FROM"):
+      pbip_model.bqca_events_sql_parts(bad_contracts)
+
+  def test_bqca_config_preamble_matches_adk_verbatim(self):
+    adk_path = (
+        POWER_BI
+        / "BQAA_Agent_Analytics.SemanticModel"
+        / "definition"
+        / "expressions.tmdl"
+    )
+    adk_lines = adk_path.read_text(encoding="utf-8").splitlines()
+    bqca_path = POWER_BI / BQCA_EXPR_KEY
+    bqca_lines = bqca_path.read_text(encoding="utf-8").splitlines()
+
+    def _preamble(lines: list[str]) -> list[str]:
+      start = lines.index("\t\tlet")
+      end = next(
+          idx
+          for idx, line in enumerate(lines)
+          if line.startswith("\t\t\tDateLit =")
+      )
+      return lines[start : end + 1]
+
+    assert _preamble(bqca_lines) == _preamble(adk_lines)
+
+  def test_bqca_sql_rendering_matches_expressions_tmdl_and_cli(self):
+    pbip_model = _load_tool_module("pbip_model")
+    val_mod = _load_tool_module("validate_pbip")
+    load_start = datetime.date(2026, 4, 12)
+    anchor = datetime.date(2026, 10, 8)
+    sql = pbip_model.render_bqca_events_sql(
+        "my-proj-123",
+        "my_bqca_ds",
+        "bqca_prompt_response_logs",
+        load_start=load_start,
+        anchor=anchor,
+    )
+    assert "WITH trace_resolved AS (" in sql
+    assert "FROM `my-proj-123.my_bqca_ds.bqca_prompt_response_logs`" in sql
+    assert "DATE '2026-04-12'" in sql
+    assert "DATE '2026-10-08'" in sql
+    assert "@DS_START_DATE" not in sql
+    assert "@DS_END_DATE" not in sql
+    assert ";" not in sql and "#" not in sql
+    in_match = re.search(r"\bAND\s+event_type\s+IN\s*\(([^)]+)\)", sql)
+    assert in_match is not None, "event_type IN (...) tuple missing from SQL"
+    actual_evts = tuple(re.findall(r"'([^']+)'", in_match.group(1)))
+    assert actual_evts == (
+        "INVOCATION_STARTING",
+        "USER_MESSAGE_RECEIVED",
+        "AGENT_RESPONSE",
+        "INVOCATION_COMPLETED",
+        "LLM_RESPONSE",
+        "EMBEDDING_SUGGESTION",
+        "INVOCATION_ERROR",
+        "AGENT_ERROR",
+        "LLM_ERROR",
+    )
+
+    expr_text = (POWER_BI / BQCA_EXPR_KEY).read_text(encoding="utf-8")
+    assert 'expression BQAA_TableId = "sentinelbqaaevents" meta' in expr_text
+    expected_events_sql_line = (
+        '\t\t\tEventsSql = Text.Combine(EventsPrefixLines & {"  FROM " &'
+        " TableRef, "
+        '"  WHERE timestamp >= TIMESTAMP(" & DateLit(LoadStart) & ", \'UTC\')",'
+        ' "    AND timestamp < TIMESTAMP(DATE_ADD(" & DateLit(Anchor) &'
+        ' ", INTERVAL 1 DAY), \'UTC\')"} & EventsSuffixLines, "#(lf)")'
+    )
+    assert expected_events_sql_line in expr_text.splitlines()
+
+    prefix_match = re.search(r"\bEventsPrefixLines\s*=\s*\{", expr_text)
+    suffix_match = re.search(r"\bEventsSuffixLines\s*=\s*\{", expr_text)
+    events_sql_match = re.search(
+        r"EventsSql = Text\.Combine\(EventsPrefixLines & \{(.*?)\} &"
+        r' EventsSuffixLines, "#\(lf\)"\)',
+        expr_text,
+    )
+    assert prefix_match and suffix_match and events_sql_match
+    prefix_lits, p_err = val_mod._m_string_list(expr_text, prefix_match.end())
+    suffix_lits, s_err = val_mod._m_string_list(expr_text, suffix_match.end())
+    assert p_err is None and s_err is None
+
+    table_ref = "`my-proj-123.my_bqca_ds.bqca_prompt_response_logs`"
+    m_env = {
+        "TableRef": table_ref,
+        "DateLit(LoadStart)": "DATE '2026-04-12'",
+        "DateLit(Anchor)": "DATE '2026-10-08'",
+    }
+    raw_items: list[str] = []
+    buf: list[str] = []
+    in_str = False
+    for ch in events_sql_match.group(1):
+      if ch == '"':
+        in_str = not in_str
+      if ch == "," and not in_str:
+        raw_items.append("".join(buf).strip())
+        buf = []
+      else:
+        buf.append(ch)
+    if buf:
+      raw_items.append("".join(buf).strip())
+
+    middle_lines = []
+    for raw_item in raw_items:
+      parts = [p.strip() for p in raw_item.split("&")]
+      evaluated = []
+      for part in parts:
+        if part in m_env:
+          evaluated.append(m_env[part])
+        else:
+          assert part.startswith('"') and part.endswith('"'), part
+          evaluated.append(part[1:-1].replace('""', '"'))
+      middle_lines.append("".join(evaluated))
+
+    reconstructed = "\n".join(prefix_lits + middle_lines + suffix_lits)
+    assert reconstructed == sql
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "generate_pbip.py"),
+            "--print-sql",
+            "--profile",
+            "bqca",
+            "--project",
+            "my-proj-123",
+            "--dataset",
+            "my_bqca_ds",
+            "--window-end",
+            "2026-10-08",
+            "--lookback-days",
+            "90",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == sql.strip()
+
+  def test_bqca_events_partition_normalizes_timestamp_and_event_hour_utc(self):
+    tmdl = (
+        POWER_BI
+        / "BQAA_BQCA_Analytics.SemanticModel"
+        / "definition"
+        / "tables"
+        / "bqca_events_v1.tmdl"
+    ).read_text(encoding="utf-8")
+    for col in ("timestamp", "event_hour"):
+      expected = (
+          f'{{"{col}", each if _ is datetimezone then '
+          "DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) else _, "
+          "type datetime}"
+      )
+      assert expected in tmdl
+
+  def test_bqca_dax_prior_bounds_and_top_n_pins(self):
+    val_mod = _load_tool_module("validate_pbip")
+    tmdl = (
+        POWER_BI
+        / "BQAA_BQCA_Analytics.SemanticModel"
+        / "definition"
+        / "tables"
+        / "bqca_events_v1.tmdl"
+    ).read_text(encoding="utf-8")
+    by_name = {m["name"]: m["dax"] for m in val_mod._parse_tmdl_measures(tmdl)}
+    for prior_name in val_mod.BQCA_KPI_PRIOR_MEASURES:
+      dax = by_name[prior_name]
+      assert "REMOVEFILTERS('Date')" in dax, prior_name
+      assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(dax), prior_name
+    for top_name, top_n in val_mod.BQCA_TOP_N_CHART_MEASURES.items():
+      dax = by_name[top_name]
+      assert f"TOPN({top_n}," in dax, top_name
+      assert "KEEPFILTERS(_top)" in dax, top_name
+    for count_name, expected_dax in val_mod.BQCA_COUNT_CARD_MEASURES.items():
+      assert by_name[count_name] == expected_dax, count_name
+    models_dax = by_name["Top 15 Models by Tokens"]
+    reasons_dax = by_name["Top 15 Suggestion Reasons"]
+    assert "NOT ISBLANK('bqca_events_v1'[model_version])" not in models_dax
+    assert (
+        "NOT ISBLANK('bqca_events_v1'[embedding_suggestion_reason])"
+        not in reasons_dax
+    )
+    assert 'then "unknown" else [model_version]' in tmdl
+    assert 'then "unknown" else [embedding_suggestion_reason]' in tmdl
+
+
+class TestBqcaReportParity:
+  """Verify 7-page tool-free BQCA report structure, visuals, and schemas."""
+
+  def test_validate_bqca_parity_passes_and_catches_overlap(self, tmp_path):
+    val_mod = _load_tool_module("validate_pbip")
+    assert val_mod.validate_bqca_parity(power_bi_root=POWER_BI) == []
+
+    tmp_pbi = tmp_path / "power_bi"
+    shutil.copytree(
+        POWER_BI,
+        tmp_pbi,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    vpath = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "errors"
+        / "visuals"
+        / "kpi_distinct_errors"
+        / "visual.json"
+    )
+    vobj = json.loads(vpath.read_text(encoding="utf-8"))
+    vobj["position"]["x"] = 16
+    vpath.write_text(json.dumps(vobj, indent=2) + "\n", encoding="utf-8")
+    errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any("BQCA overlap on page 'errors'" in e for e in errors), errors
+
+    card_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "token-consumption"
+        / "visuals"
+        / "kpi_input_tokens"
+        / "visual.json"
+    )
+    card_text = card_path.read_text(encoding="utf-8")
+    card_path.write_text(
+        card_text.replace("Input Tokens", "Output Tokens"),
+        encoding="utf-8",
+    )
+    card_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA card 'kpi_input_tokens' binds" in e for e in card_errors
+    ), card_errors
+
+    dt_page_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "prompt-details"
+        / "page.json"
+    )
+    dt_obj = json.loads(dt_page_path.read_text(encoding="utf-8"))
+    dt_obj["pageBinding"].pop("acceptsFilterContext", None)
+    dt_obj.pop("visualInteractions", None)
+    dt_page_path.write_text(
+        json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    dt_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any("acceptsFilterContext" in e for e in dt_errors), dt_errors
+    assert any("NoFilter interaction" in e for e in dt_errors), dt_errors
+
+    chart_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "token-consumption"
+        / "visuals"
+        / "chart_tokens_by_agent"
+        / "visual.json"
+    )
+    chart_text = chart_path.read_text(encoding="utf-8")
+    chart_path.write_text(
+        chart_text.replace(
+            "Top 15 Data Agents by Tokens", "Top 15 Data Agents by Turns"
+        ),
+        encoding="utf-8",
+    )
+    chart_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA chart 'chart_tokens_by_agent' binds" in e for e in chart_errors
+    ), chart_errors
+
+    chart_path.write_text(
+        chart_text.replace('"data_agent_id"', '"persona"'),
+        encoding="utf-8",
+    )
+    cat_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA chart 'chart_tokens_by_agent' categories" in e for e in cat_errors
+    ), cat_errors
+
+    chart_path.write_text(
+        chart_text.replace(
+            '"Entity": "bqca_events_v1"', '"Entity": "events_v1"'
+        ),
+        encoding="utf-8",
+    )
+    chart_ent_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA chart 'chart_tokens_by_agent' binds" in e
+        for e in chart_ent_errors
+    ), chart_ent_errors
+
+    card_path.write_text(
+        card_text.replace(
+            '"Entity": "bqca_events_v1"', '"Entity": "events_v1"'
+        ),
+        encoding="utf-8",
+    )
+    card_ent_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA card 'kpi_input_tokens' binds" in e for e in card_ent_errors
+    ), card_ent_errors
+
+    insp_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "prompt-response-sql-inspector"
+        / "visuals"
+        / "tbl_prompt_response_sql"
+        / "visual.json"
+    )
+    insp_text = insp_path.read_text(encoding="utf-8")
+    insp_path.write_text(
+        insp_text.replace(
+            '"Entity": "bqca_events_v1"', '"Entity": "events_v1"', 1
+        ),
+        encoding="utf-8",
+    )
+    insp_ent_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "tbl_prompt_response_sql' columns" in e for e in insp_ent_errors
+    ), insp_ent_errors
+
+    errors_page_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "errors"
+        / "page.json"
+    )
+    errors_page = json.loads(errors_page_path.read_text(encoding="utf-8"))
+    errors_page["filterConfig"]["filters"][0]["field"]["Column"][
+        "Property"
+    ] = "persona"
+    errors_page_path.write_text(
+        json.dumps(errors_page, indent=2) + "\n", encoding="utf-8"
+    )
+    vis_target_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "must have exactly 1 page filter targeting" in e
+        for e in vis_target_errors
+    ), vis_target_errors
+
+    tok_page_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "token-consumption"
+        / "page.json"
+    )
+    tok_page_obj = json.loads(tok_page_path.read_text(encoding="utf-8"))
+    errors_page["filterConfig"]["filters"][0]["field"]["Column"][
+        "Property"
+    ] = "model_version"
+    errors_page["filterConfig"]["filters"][0]["name"] = tok_page_obj[
+        "filterConfig"
+    ]["filters"][0]["name"]
+    errors_page_path.write_text(
+        json.dumps(errors_page, indent=2) + "\n", encoding="utf-8"
+    )
+    dup_name_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "duplicate filter container name" in e for e in dup_name_errors
+    ), dup_name_errors
+
+    bad_model_filter = {
+        "name": "bqaa-bad-model",
+        "field": {
+            "Column": {
+                "Expression": {"SourceRef": {"Entity": "bqca_events_v1"}},
+                "Property": "model_version",
+            }
+        },
+        "type": "Categorical",
+        "howCreated": "User",
+    }
+    dt_obj["filterConfig"]["filters"].append(bad_model_filter)
+    dt_obj["pageBinding"]["parameters"][0]["boundFilter"] = "missing-filter"
+    dt_page_path.write_text(
+        json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    dt_model_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "must not include a model_version filter" in e for e in dt_model_errors
+    ), dt_model_errors
+    assert any(
+        "boundFilter 'missing-filter' missing" in e for e in dt_model_errors
+    ), dt_model_errors
+
+    report_path = (
+        tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
+    )
+    report_text = report_path.read_text(encoding="utf-8")
+    report_path.write_text(
+        report_text.replace("'Current'", "'Prior'"),
+        encoding="utf-8",
+    )
+    win_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA report window filter values" in e for e in win_errors
+    ), win_errors
+
+    report_obj = json.loads(report_text)
+    report_obj["filterConfig"]["filters"][0]["field"]["Column"][
+        "Property"
+    ] = "Date"
+    win_where = report_obj["filterConfig"]["filters"][0]["filter"]["Where"][0]
+    win_where["Condition"]["In"]["Expressions"][0]["Column"][
+        "Property"
+    ] = "Date"
+    report_obj["filterConfig"]["filters"].append(bad_model_filter)
+    report_path.write_text(
+        json.dumps(report_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    rep_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA report filter 'bqaa-report-window' targets" in e
+        for e in rep_errors
+    ), rep_errors
+    assert any(
+        "BQCA report window predicate targets" in e for e in rep_errors
+    ), rep_errors
+    assert any(
+        "must not include report-level model_version filter" in e
+        for e in rep_errors
+    ), rep_errors
+
+  def test_validate_bqca_parity_empty_root_and_dedup_schema_skip(
+      self, tmp_path
+  ):
+    val_mod = _load_tool_module("validate_pbip")
+    empty_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_path)
+    assert empty_errors and any(
+        "BQCA report pages directory missing" in e for e in empty_errors
+    ), empty_errors
+
+    run_errors = val_mod.run_validation(
+        schemas_dir=None, skip_schemas=False, profile="all"
+    )
+    skip_msg = "Schema validation skipped (no --schemas-dir provided)"
+    assert run_errors.count(skip_msg) == 1, run_errors
+
+  def test_bqca_drillthrough_excludes_model_version_and_event_type(self):
+    page_path = (
+        POWER_BI
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "prompt-details"
+        / "page.json"
+    )
+    page_obj = json.loads(page_path.read_text(encoding="utf-8"))
+    assert page_obj["pageBinding"].get("acceptsFilterContext") == "None"
+    dt_props = [
+        p["fieldExpr"]["Column"]["Property"]
+        for p in page_obj["pageBinding"]["parameters"]
+    ]
+    assert dt_props == [
+        "data_agent_id",
+        "persona",
+        "fast_path_label",
+        "Date",
+    ]
+    filter_props = [
+        f["field"]["Column"]["Property"]
+        for f in page_obj["filterConfig"]["filters"]
+    ]
+    assert "model_version" not in filter_props
+    assert "event_type" not in filter_props
+    cfg_text = (POWER_BI / "docs" / "configurator.mjs").read_text(
+        encoding="utf-8"
+    )
+    drill_line = next(
+        line
+        for line in cfg_text.splitlines()
+        if "Prompt Details (Hidden)" in line
+    )
+    assert "model version" not in drill_line.lower()
+    assert "event type" not in drill_line.lower()
+
+  def test_bqca_prompt_details_preserves_prompts_under_active_filters(self):
+    report_def = POWER_BI / "BQAA_BQCA_Analytics.Report" / "definition"
+    report_obj = json.loads(
+        (report_def / "report.json").read_text(encoding="utf-8")
+    )
+    dt_dir = report_def / "pages" / "prompt-details"
+    dt_page = json.loads((dt_dir / "page.json").read_text(encoding="utf-8"))
+
+    # Discover each slicer on Prompt Details -> its syncGroup + column property.
+    slicer_fields: dict[str, tuple[str, str]] = {}
+    for vdir in sorted((dt_dir / "visuals").iterdir()):
+      if not vdir.is_dir() or not vdir.name.startswith("slicer-"):
+        continue
+      vobj = json.loads((vdir / "visual.json").read_text(encoding="utf-8"))
+      vis = vobj["visual"]
+      group = vis["syncGroup"]["groupName"]
+      proj = vis["query"]["queryState"]["Values"]["projections"][0]
+      prop = proj["field"]["Column"]["Property"]
+      slicer_fields[vdir.name] = (group, prop)
+
+    # Multi-event BQCA turns: prompt on USER_MESSAGE_RECEIVED, model/tokens on
+    # LLM_RESPONSE, SQL on AGENT_RESPONSE, error on LLM_ERROR.
+    rows = [
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "USER_MESSAGE_RECEIVED",
+            "model_version": None,
+            "user_prompt_text": "Top 5 products by revenue",
+            "extracted_sql": None,
+            "error_message": None,
+        },
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "LLM_RESPONSE",
+            "model_version": "model-alpha",
+            "user_prompt_text": None,
+            "extracted_sql": None,
+            "error_message": None,
+        },
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "AGENT_RESPONSE",
+            "model_version": None,
+            "user_prompt_text": None,
+            "extracted_sql": "SELECT product FROM sales LIMIT 5",
+            "error_message": None,
+        },
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "LLM_ERROR",
+            "model_version": None,
+            "user_prompt_text": None,
+            "extracted_sql": None,
+            "error_message": "DEADLINE_EXCEEDED",
+        },
+        {
+            "data_agent_id": "ops-agent",
+            "event_type": "USER_MESSAGE_RECEIVED",
+            "model_version": None,
+            "user_prompt_text": "Open incidents",
+            "extracted_sql": None,
+            "error_message": None,
+        },
+    ]
+
+    def _eval_inspector(
+        rep_json,
+        page_json,
+        *,
+        active_slicer_by_group,
+        active_page_filters,
+        drill_prop,
+        drill_val,
+    ):
+      no_filter_slicers = {
+          i["source"]
+          for i in page_json.get("visualInteractions", [])
+          if i.get("target") == "prompt-inspector-table"
+          and i.get("type") == "NoFilter"
+      }
+      report_props = {
+          f["field"]["Column"]["Property"]
+          for f in rep_json.get("filterConfig", {}).get("filters", [])
+      }
+      dt_bound_props = {
+          p["fieldExpr"]["Column"]["Property"]
+          for p in page_json.get("pageBinding", {}).get("parameters", [])
+      }
+      accepts_ctx = (
+          page_json.get("pageBinding", {}).get("acceptsFilterContext") != "None"
+      )
+      out = []
+      for row in rows:
+        if drill_prop in dt_bound_props and row.get(drill_prop) != drill_val:
+          continue
+        skip = False
+        for sname, (group, prop) in slicer_fields.items():
+          if sname in no_filter_slicers:
+            continue
+          if group in active_slicer_by_group:
+            if row.get(prop) != active_slicer_by_group[group]:
+              skip = True
+              break
+        if skip:
+          continue
+        for prop, val in active_page_filters.items():
+          if (prop in report_props or accepts_ctx) and row.get(prop) != val:
+            skip = True
+            break
+        if not skip:
+          out.append(row)
+      return out
+
+    def _chart_category_prop(page_slug: str, chart_id: str) -> str:
+      vpath = (
+          report_def
+          / "pages"
+          / page_slug
+          / "visuals"
+          / chart_id
+          / "visual.json"
+      )
+      vobj = json.loads(vpath.read_text(encoding="utf-8"))
+      proj = vobj["visual"]["query"]["queryState"]["Category"]["projections"][0]
+      return proj["field"]["Column"]["Property"]
+
+    dt_bound_set = {
+        p["fieldExpr"]["Column"]["Property"]
+        for p in dt_page["pageBinding"]["parameters"]
+    }
+    err_chart_cat = _chart_category_prop("errors", "chart_errors_by_agent")
+    tok_chart_cat = _chart_category_prop(
+        "token-consumption", "chart_tokens_by_agent"
+    )
+    assert err_chart_cat in dt_bound_set
+    assert tok_chart_cat in dt_bound_set
+
+    # Scenario 1: Active Event Type = LLM_ERROR on Errors page, drill on chart.
+    err_rows = _eval_inspector(
+        report_obj,
+        dt_page,
+        active_slicer_by_group={"bqca-event-type": "LLM_ERROR"},
+        active_page_filters={},
+        drill_prop=err_chart_cat,
+        drill_val="sales-agent",
+    )
+    assert any(r["user_prompt_text"] for r in err_rows)
+    assert any(r["extracted_sql"] for r in err_rows)
+    assert any(r["error_message"] == "DEADLINE_EXCEEDED" for r in err_rows)
+    assert all(r["data_agent_id"] == "sales-agent" for r in err_rows)
+
+    # Scenario 2: Active page-scoped model_version filter, drill on chart.
+    tok_page = json.loads(
+        (report_def / "pages" / "token-consumption" / "page.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    tok_props = [
+        f["field"]["Column"]["Property"]
+        for f in tok_page.get("filterConfig", {}).get("filters", [])
+    ]
+    assert "model_version" in tok_props
+    model_rows = _eval_inspector(
+        report_obj,
+        dt_page,
+        active_slicer_by_group={},
+        active_page_filters={"model_version": "model-alpha"},
+        drill_prop=tok_chart_cat,
+        drill_val="sales-agent",
+    )
+    assert any(r["user_prompt_text"] for r in model_rows)
+    assert any(r["extracted_sql"] for r in model_rows)
+
+    # Prove the simulation catches regressions if either protection is removed.
+    broken_no_nf = {**dt_page, "visualInteractions": []}
+    broken_err_rows = _eval_inspector(
+        report_obj,
+        broken_no_nf,
+        active_slicer_by_group={"bqca-event-type": "LLM_ERROR"},
+        active_page_filters={},
+        drill_prop=err_chart_cat,
+        drill_val="sales-agent",
+    )
+    assert not any(r["user_prompt_text"] for r in broken_err_rows)
+    assert not any(r["extracted_sql"] for r in broken_err_rows)
+
+    extra_model_filter = {"field": {"Column": {"Property": "model_version"}}}
+    broken_filters = report_obj["filterConfig"]["filters"] + [
+        extra_model_filter
+    ]
+    broken_report_model = {
+        **report_obj,
+        "filterConfig": {"filters": broken_filters},
+    }
+    broken_model_rows = _eval_inspector(
+        broken_report_model,
+        dt_page,
+        active_slicer_by_group={},
+        active_page_filters={"model_version": "model-alpha"},
+        drill_prop="data_agent_id",
+        drill_val="sales-agent",
+    )
+    assert not any(r["user_prompt_text"] for r in broken_model_rows)
+    assert not any(r["extracted_sql"] for r in broken_model_rows)
+
+  def test_validate_bqca_schemas_when_schemas_dir_available(self):
+    schemas_dir = os.environ.get("BQAA_POWER_BI_SCHEMAS_DIR")
+    if not schemas_dir:
+      pytest.skip("BQAA_POWER_BI_SCHEMAS_DIR not set")
+    val_mod = _load_tool_module("validate_pbip")
+    assert (
+        val_mod.validate_schemas(
+            schemas_dir, power_bi_root=POWER_BI, profile="bqca"
+        )
+        == []
+    )
+
+  def test_validate_pbip_cli_no_schemas_bqca_and_all(self):
+    for profile in ("bqca", "all"):
+      proc = subprocess.run(
+          [
+              sys.executable,
+              str(TOOLS / "validate_pbip.py"),
+              "--no-schemas",
+              "--profile",
+              profile,
+          ],
+          cwd=str(ROOT),
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+  def test_bqca_report_visual_types_and_zero_tool_pages(self):
+    pages_dir = POWER_BI / "BQAA_BQCA_Analytics.Report" / "definition" / "pages"
+    page_dirs = sorted(p.name for p in pages_dir.iterdir() if p.is_dir())
+    assert "tool-usage" not in page_dirs
+    assert len(page_dirs) == 8  # 7 visible pages + hidden prompt-details
+
+    daily_tokens = json.loads(
+        (
+            pages_dir
+            / "token-consumption"
+            / "visuals"
+            / "chart_tokens_over_time"
+            / "visual.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert daily_tokens["visual"]["visualType"] == "clusteredColumnChart"
+    y_measures = [
+        p["nativeQueryRef"]
+        for p in daily_tokens["visual"]["query"]["queryState"]["Y"][
+            "projections"
+        ]
+    ]
+    assert y_measures == ["Input Tokens", "Output Tokens", "Thinking Tokens"]
+
+    fast_path = json.loads(
+        (
+            pages_dir
+            / "latency-and-fast-path"
+            / "visuals"
+            / "chart_fast_path_pie"
+            / "visual.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert fast_path["visual"]["visualType"] == "donutChart"
+
+    agent_table = json.loads(
+        (
+            pages_dir
+            / "data-agents-and-turns"
+            / "visuals"
+            / "chart_events_by_agent"
+            / "visual.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert agent_table["visual"]["visualType"] == "tableEx"
+    assert [
+        p["nativeQueryRef"]
+        for p in agent_table["visual"]["query"]["queryState"]["Values"][
+            "projections"
+        ]
+    ] == [
+        "data_agent_id",
+        "Total Turns",
+        "Avg Turn Latency (ms)",
+        "Total Tokens",
+        "Error Events (3-Condition)",
+    ]
+
+
+class TestBqcaCliAndDeploy:
+  """Verify CLI zip packaging, flag guards, and Fabric dry-run deploy."""
+
+  def test_cli_output_zip_bqca_defaults_and_rewrites(self, tmp_path):
+    out_zip = tmp_path / "bqca.zip"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "generate_pbip.py"),
+            "--output-zip",
+            str(out_zip),
+            "--profile",
+            "bqca",
+            "--project",
+            "my-org-proj-99",
+            "--dataset",
+            "prod_bqca",
+            "--billing-project",
+            "my-billing-proj-99",
+            "--window-end",
+            "2026-10-08",
+            "--lookback-days",
+            "30",
+            "--use-storage-api",
+            "false",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with zipfile.ZipFile(out_zip) as zf:
+      names = zf.namelist()
+      assert len(names) == 114
+      assert all(n.startswith("BQAA_BQCA_Analytics/") for n in names)
+      expr = zf.read(f"BQAA_BQCA_Analytics/{BQCA_EXPR_KEY}").decode("utf-8")
+      assert 'expression BQAA_ProjectId = "my-org-proj-99" meta' in expr
+      assert 'expression BQAA_DatasetId = "prod_bqca" meta' in expr
+      assert (
+          'expression BQAA_TableId = "bqca_prompt_response_logs" meta' in expr
+      )
+      assert (
+          'expression BQAA_BillingProjectId = "my-billing-proj-99" meta' in expr
+      )
+      assert 'expression BQAA_WindowEndDate = "2026-10-08" meta' in expr
+      assert "expression BQAA_LookbackDays = 30 meta" in expr
+      assert "expression BQAA_UseStorageApi = false meta" in expr
+
+  @pytest.mark.parametrize("profile", ["adk", "bqca"])
+  def test_write_pbip_zip_rejects_explicit_none_table(self, tmp_path, profile):
+    gen_mod = _load_tool_module("generate_pbip")
+    hints = typing.get_type_hints(gen_mod.write_pbip_zip)
+    assert "table" in hints
+    with pytest.raises(ValueError, match="table ID"):
+      gen_mod.write_pbip_zip(
+          tmp_path / f"{profile}.zip",
+          table=None,
+          profile=profile,
+      )
+
+  @pytest.mark.parametrize(
+      "args, expected",
+      [
+          (
+              ["--print-sql", "--profile", "all", "--window-end", "2026-10-08"],
+              "--profile all is only valid with --write or --check",
+          ),
+          (
+              ["--output-zip", "out.zip", "--profile", "all"],
+              "--profile all is only valid with --write or --check",
+          ),
+          (
+              ["--write", "--profile", "bqca", "--accept-oracle-changes"],
+              "--accept-oracle-changes is only valid with --profile adk/all",
+          ),
+      ],
+  )
+  def test_cli_flag_combinations_rejected(self, args, expected):
+    proc = subprocess.run(
+        [sys.executable, str(TOOLS / "generate_pbip.py"), *args],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert expected in proc.stderr
+
+  def test_deploy_fabric_bqca_explicit_and_autodetect(self, tmp_path):
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "deploy_fabric.py"),
+            "--workspace-id",
+            "11111111-1111-1111-1111-111111111111",
+            "--project-dir",
+            str(POWER_BI),
+            "--profile",
+            "bqca",
+            "--dry-run",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Semantic Model parts (7):" in proc.stdout
+    assert "Report parts (104):" in proc.stdout
+
+    # Auto-detect BQCA when a standalone extracted BQCA folder is passed.
+    solo = tmp_path / "BQAA_BQCA_Analytics"
+    shutil.copytree(
+        POWER_BI / "BQAA_BQCA_Analytics.SemanticModel",
+        solo / "BQAA_BQCA_Analytics.SemanticModel",
+    )
+    shutil.copytree(
+        POWER_BI / "BQAA_BQCA_Analytics.Report",
+        solo / "BQAA_BQCA_Analytics.Report",
+    )
+    auto = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "deploy_fabric.py"),
+            "--workspace-id",
+            "11111111-1111-1111-1111-111111111111",
+            "--project-dir",
+            str(solo),
+            "--dry-run",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert auto.returncode == 0, auto.stderr
+    assert "Semantic Model parts (7):" in auto.stdout
+    assert "Report parts (104):" in auto.stdout
+
+  def test_deploy_fabric_preserves_explicit_empty_display_name(self):
+    deploy_mod = _load_tool_module("deploy_fabric")
+    seen_names: list[str] = []
+
+    def _fake_deploy_item(
+        token, workspace_id, item_type, parts, display_name, update
+    ):
+      del token, workspace_id, parts, update
+      seen_names.append(display_name)
+      return (
+          "22222222-2222-2222-2222-222222222222"
+          if item_type == "semanticModels"
+          else "33333333-3333-3333-3333-333333333333"
+      )
+
+    argv = [
+        "--workspace-id",
+        "11111111-1111-1111-1111-111111111111",
+        "--project-dir",
+        str(POWER_BI),
+        "--profile",
+        "bqca",
+        "--display-name",
+        "",
+    ]
+    with (
+        mock.patch.object(deploy_mod, "get_token", return_value="tok"),
+        mock.patch.object(
+            deploy_mod, "deploy_item", side_effect=_fake_deploy_item
+        ),
+    ):
+      rc = deploy_mod.main(argv)
+    assert rc == 0
+    assert seen_names == ["", ""]
+
+
+class TestBqcaWebConfigurator:
+  """Verify the browser ADK/BQCA toggle, setup link, and ZIP packager."""
+
+  def test_bqca_browser_rewrite_matches_python_generator(self):
+    gen_mod = _load_tool_module("generate_pbip")
+    out = _run_node_bqca(
+        r"""
+const exprKey = cfg.PROFILE_META.bqca.expressionsKey;
+const base = bqcaBundle[exprKey];
+const custom = cfg.buildCustomPbipBundle(bqcaBundle, data.config, "bqca");
+emit({
+  base,
+  rewritten: custom[exprKey],
+  fileCount: Object.keys(custom).length,
+  cliZip: cfg.buildCliZipCommand(data.config),
+  fabricDeploy: cfg.buildFabricDeployCommand(data.config),
+});
+""",
+        data={
+            "config": {
+                "profile": "bqca",
+                "tableId": "my-org-proj-99.prod_bqca.bqca_prompt_response_logs",
+                "billingProject": "my-billing-proj-99",
+                "windowEndDate": "2026-10-08",
+                "lookbackDays": 30,
+                "useStorageApi": False,
+            }
+        },
+    )
+    expected = gen_mod.rewrite_expressions_parameters(
+        out["base"],
+        project="my-org-proj-99",
+        dataset="prod_bqca",
+        table="bqca_prompt_response_logs",
+        billing_project="my-billing-proj-99",
+        window_end="2026-10-08",
+        lookback_days=30,
+        use_storage_api=False,
+    )
+    assert out["rewritten"] == expected
+    assert out["fileCount"] == 114
+    assert "--profile bqca" in out["cliZip"]
+    expected_zip = (
+        "BQAA_BQCA_Analytics_my-org-proj-99_prod_bqca_"
+        "bqca_prompt_response_logs.zip"
+    )
+    assert expected_zip in out["cliZip"]
+    assert "--profile bqca" in out["fabricDeploy"]
+    assert '--display-name "BQAA BQCA Analytics"' in out["fabricDeploy"]
+
+  def test_bqca_toggle_and_fragment_link_round_trip(self):
+    out = _run_node_bqca(
+        r"""
+const page1 = mountBqcaPage("https://example.test/power-bi/");
+await page1.els["profile-bqca"].fire("click");
+page1.els["table-id"].value = "my-org-proj-99.prod_bqca.bqca_prompt_response_logs";
+await page1.els["table-id"].fire("input");
+await page1.els["copy-link"].fire("click");
+const copiedUrl = page1.copied[0];
+
+const page2 = mountBqcaPage(copiedUrl);
+const stepPbipBqca = page2.els["step-pbip-file"].textContent;
+const stepModelBqca = page2.els["step-model-dir"].textContent;
+const stepReportBqca = page2.els["step-report-dir"].textContent;
+const stepOpenPbipBqca = page2.els["step-open-pbip-file"].textContent;
+await page2.els["download-pbip"].fire("click");
+const pageZip = new Uint8Array(await page2.blobs[0].arrayBuffer());
+const direct = cfg.buildPkZip(
+  cfg.buildCustomPbipBundle(
+    bqcaBundle,
+    { tableId: "my-org-proj-99.prod_bqca.bqca_prompt_response_logs" },
+    "bqca",
+  ),
+  "BQAA_BQCA_Analytics",
+);
+
+await page2.els["profile-adk"].fire("click");
+
+emit({
+  copiedUrl,
+  bqcaPressed1: page1.els["profile-bqca"].getAttribute("aria-pressed"),
+  adkHidden1: page1.els["preview-adk"].hidden,
+  bqcaHidden1: page1.els["preview-bqca"].hidden,
+  bqcaTabCount: page1.els["bqca-page-tabs"].children.length,
+  downloadName: page2.anchors[0].download,
+  stepPbipBqca,
+  stepModelBqca,
+  stepReportBqca,
+  stepOpenPbipBqca,
+  pageZipSha: sha256(pageZip),
+  directZipSha: sha256(direct),
+  afterSwitchBackAdkPressed: page2.els["profile-adk"].getAttribute("aria-pressed"),
+  afterSwitchBackPreviewAdkHidden: page2.els["preview-adk"].hidden,
+  stepPbipAdk: page2.els["step-pbip-file"].textContent,
+});
+"""
+    )
+    parsed = urllib.parse.urlsplit(out["copiedUrl"])
+    assert parsed.query == ""
+    assert urllib.parse.parse_qs(parsed.fragment, strict_parsing=True) == {
+        "profile": ["bqca"],
+        "project": ["my-org-proj-99"],
+        "dataset": ["prod_bqca"],
+        "table": ["bqca_prompt_response_logs"],
+    }
+    assert out["bqcaPressed1"] == "true"
+    assert out["adkHidden1"] is True
+    assert out["bqcaHidden1"] is False
+    assert out["bqcaTabCount"] == 7
+    assert out["downloadName"] == (
+        "BQAA_BQCA_Analytics_my-org-proj-99_prod_bqca_"
+        "bqca_prompt_response_logs.zip"
+    )
+    assert out["stepPbipBqca"] == "BQAA_BQCA_Analytics.pbip"
+    assert out["stepModelBqca"] == "BQAA_BQCA_Analytics.SemanticModel/"
+    assert out["stepReportBqca"] == "BQAA_BQCA_Analytics.Report/"
+    assert out["stepOpenPbipBqca"] == "BQAA_BQCA_Analytics.pbip"
+    assert out["pageZipSha"] == out["directZipSha"]
+    assert out["afterSwitchBackAdkPressed"] == "true"
+    assert out["afterSwitchBackPreviewAdkHidden"] is False
+    assert out["stepPbipAdk"] == "BQAA_Agent_Analytics.pbip"
+
+  def test_bqca_switch_clears_adk_demo_table_and_uses_bqca_placeholders(self):
+    out = _run_node_bqca(
+        r"""
+const page = mountBqcaPage("https://example.test/power-bi/");
+await page.els["use-demo-fixture"].fire("click");
+const adkDemoVal = page.els["table-id"].value;
+await page.els["profile-bqca"].fire("click");
+emit({
+  adkDemoVal,
+  bqcaTableVal: page.els["table-id"].value,
+  bqcaDownloadDisabled: page.els["download-pbip"].disabled,
+  bqcaCliZip: page.els["cli-zip-cmd"].textContent,
+  bqcaFabricDeploy: page.els["fabric-deploy-cmd"].textContent,
+});
+"""
+    )
+    assert out["adkDemoVal"] == (
+        "test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events"
+    )
+    assert out["bqcaTableVal"] == ""
+    assert out["bqcaDownloadDisabled"] is True
+    assert "--project my-gcp-project" in out["bqcaCliZip"]
+    assert "--dataset my_bqca_dataset" in out["bqcaCliZip"]
+    assert "--table bqca_prompt_response_logs" in out["bqcaCliZip"]
+    assert "bqaa_fixture_adk_1_27_0" not in out["bqcaCliZip"]
+    assert "--profile bqca" in out["bqcaFabricDeploy"]
+
+  def test_bqca_switch_after_invalid_input_updates_commands(self):
+    out = _run_node_bqca(
+        r"""
+const page = mountBqcaPage("https://example.test/power-bi/");
+page.els["table-id"].value = "not-a-three-part-table";
+await page.els["table-id"].fire("input");
+await page.els["profile-bqca"].fire("click");
+emit({
+  downloadDisabled: page.els["download-pbip"].disabled,
+  cliZip: page.els["cli-zip-cmd"].textContent,
+  fabricDeploy: page.els["fabric-deploy-cmd"].textContent,
+});
+"""
+    )
+    assert out["downloadDisabled"] is True
+    assert "--profile bqca" in out["cliZip"]
+    assert "--table bqca_prompt_response_logs" in out["cliZip"]
+    assert "agent_events" not in out["cliZip"]
+    assert "--profile bqca" in out["fabricDeploy"]
+    assert "BQAA BQCA Analytics" in out["fabricDeploy"]
+
+  def test_docs_document_bqca_power_bi_profile(self):
+    for rel in (
+        "dashboards/power_bi/README.md",
+        "dashboards/power_bi/USER_MANUAL.md",
+        "dashboards/README.md",
+        "README.md",
+    ):
+      text = (ROOT / rel).read_text(encoding="utf-8")
+      assert "--profile bqca" in text, rel
+    index_html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
+    assert "./bqca-pbip-bundle.js" in index_html
+    assert 'id="profile-bqca"' in index_html
+    assert 'id="preview-bqca"' in index_html

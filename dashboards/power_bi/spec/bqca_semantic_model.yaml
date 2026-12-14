@@ -1,0 +1,615 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# BQCA Prompt & Response Logging semantic model specification for Power BI.
+# Consumed by tools/pbip_model.py alongside
+# dashboards/looker_studio/sql/bqca_events_v1.sql.tmpl and
+# dashboards/looker_studio/spec/bqca_product_contract.yaml.
+
+model:
+  database_name: bqaa-bqca-analytics
+  name: Model
+  compatibility_level: 1567
+  culture: en-US
+  default_power_bi_data_source_version: powerBI_V3
+
+parameters:
+  - name: BQAA_ProjectId
+    m_type: Text
+    default: test-project-0728-467323
+    description: "BigQuery project ID containing the BQCA prompt and response log table."
+  - name: BQAA_DatasetId
+    m_type: Text
+    default: bqaa_fixture_adk_1_27_0
+    description: "BigQuery dataset ID containing the BQCA prompt and response log table."
+  - name: BQAA_TableId
+    m_type: Text
+    default: sentinelbqaaevents
+    description: "BigQuery table ID containing BQCA prompt and response events."
+  - name: BQAA_BillingProjectId
+    m_type: Text
+    default: test-project-0728-467323
+    description: "BigQuery project ID billed for queries (defaults to the source project)."
+  - name: BQAA_WindowEndDate
+    m_type: Text
+    default: auto
+    description: "Anchor end date: 'auto' (newest partition) or explicit YYYY-MM-DD."
+  - name: BQAA_LookbackDays
+    m_type: Number
+    default: 90
+    description: "Lookback window length L in days (1..366). Loads 2L days for period-over-period comparisons."
+  - name: BQAA_UseStorageApi
+    m_type: Logical
+    default: true
+    description: "Whether GoogleBigQuery.Database uses the BigQuery Storage Read API."
+
+tables:
+  bqca_events_v1:
+    columns:
+      - name: timestamp
+        data_type: dateTime
+        m_type: "type datetime"
+        format_string: "yyyy-MM-dd HH:mm:ss"
+      - name: event_date
+        data_type: dateTime
+        m_type: "type date"
+        format_string: "yyyy-MM-dd"
+      - name: event_hour
+        data_type: dateTime
+        m_type: "type datetime"
+        format_string: "yyyy-MM-dd HH:mm:ss"
+      - name: event_type
+        data_type: string
+        m_type: "type text"
+      - name: agent
+        data_type: string
+        m_type: "type text"
+      - name: session_id
+        data_type: string
+        m_type: "type text"
+      - name: invocation_id
+        data_type: string
+        m_type: "type text"
+      - name: user_id
+        data_type: string
+        m_type: "type text"
+      - name: trace_id
+        data_type: string
+        m_type: "type text"
+      - name: span_id
+        data_type: string
+        m_type: "type text"
+      - name: parent_span_id
+        data_type: string
+        m_type: "type text"
+      - name: data_agent_id
+        data_type: string
+        m_type: "type text"
+      - name: conversation_id
+        data_type: string
+        m_type: "type text"
+      - name: persona
+        data_type: string
+        m_type: "type text"
+      - name: fast_path
+        data_type: boolean
+        m_type: "type logical"
+      - name: status
+        data_type: string
+        m_type: "type text"
+      - name: error_message
+        data_type: string
+        m_type: "type text"
+      - name: is_error
+        data_type: boolean
+        m_type: "type logical"
+      - name: is_truncated
+        data_type: boolean
+        m_type: "type logical"
+      - name: is_turn_start
+        data_type: boolean
+        m_type: "type logical"
+      - name: is_turn_complete
+        data_type: boolean
+        m_type: "type logical"
+      - name: completed_turn_id
+        data_type: string
+        m_type: "type text"
+      - name: total_latency_ms
+        data_type: double
+        m_type: "type number"
+      - name: ttft_ms
+        data_type: double
+        m_type: "type number"
+      - name: turn_latency_ms
+        data_type: double
+        m_type: "type number"
+      - name: llm_latency_ms
+        data_type: double
+        m_type: "type number"
+      - name: model_name
+        data_type: string
+        m_type: "type text"
+      - name: model_version
+        data_type: string
+        m_type: "type text"
+      - name: input_tokens
+        data_type: int64
+        m_type: "Int64.Type"
+      - name: output_tokens
+        data_type: int64
+        m_type: "Int64.Type"
+      - name: thoughts_tokens
+        data_type: int64
+        m_type: "Int64.Type"
+      - name: cached_tokens
+        data_type: int64
+        m_type: "Int64.Type"
+      - name: total_tokens
+        data_type: int64
+        m_type: "Int64.Type"
+      - name: user_prompt_text
+        data_type: string
+        m_type: "type text"
+      - name: agent_response_text
+        data_type: string
+        m_type: "type text"
+      - name: similar_queries_count
+        data_type: int64
+        m_type: "Int64.Type"
+      - name: embedding_suggestion_reason
+        data_type: string
+        m_type: "type text"
+      - name: fast_path_label
+        data_type: string
+        m_type: "type text"
+      - name: is_embedding_hit
+        data_type: boolean
+        m_type: "type logical"
+      - name: extracted_sql
+        data_type: string
+        m_type: "type text"
+      - name: summary_text
+        data_type: string
+        m_type: "type text"
+
+  Date:
+    data_category: Time
+    columns:
+      - name: Date
+        data_type: dateTime
+        m_type: "type date"
+        is_key: true
+        format_string: "yyyy-MM-dd"
+      - name: Window
+        data_type: string
+        m_type: "type text"
+
+relationships:
+  - from_table: bqca_events_v1
+    from_column: event_date
+    to_table: Date
+    to_column: Date
+
+measures:
+  # Base measures (20)
+  - name: Total Tokens
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "SUM('bqca_events_v1'[total_tokens])"
+    bqca_components:
+      - kpi_total_tokens
+      - chart_tokens_by_agent
+      - chart_events_by_agent
+      - chart_tokens_by_model
+      - chart_persona_breakdown
+
+  - name: Input Tokens
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "SUM('bqca_events_v1'[input_tokens])"
+    bqca_components:
+      - kpi_input_tokens
+      - chart_tokens_over_time
+
+  - name: Output Tokens
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "SUM('bqca_events_v1'[output_tokens])"
+    bqca_components:
+      - kpi_output_tokens
+      - chart_tokens_over_time
+
+  - name: Thinking Tokens
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "SUM('bqca_events_v1'[thoughts_tokens])"
+    bqca_components:
+      - kpi_thoughts_tokens
+      - chart_tokens_over_time
+
+  - name: Cached Tokens
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "SUM('bqca_events_v1'[cached_tokens])"
+    bqca_components:
+      - kpi_cached_tokens
+
+  - name: Active Data Agents
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]), 0)"
+    bqca_components:
+      - kpi_distinct_agents
+
+  - name: Total Turns
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[invocation_id])"
+    bqca_components:
+      - kpi_total_sessions
+      - chart_turns_by_agent
+      - chart_events_by_agent
+      - chart_turns_by_persona
+      - chart_persona_breakdown
+      - chart_fast_path_pie
+
+  - name: Completed Turns
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id]), 0)"
+    bqca_components:
+      - kpi_turn_completes
+
+  - name: Generated SQL Queries
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
+    bqca_components:
+      - kpi_extracted_sql_count
+
+  - name: LLM Responses
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COUNT('bqca_events_v1'[llm_latency_ms])"
+    bqca_components:
+      - kpi_llm_calls
+
+  - name: Avg LLM Latency (ms)
+    display_folder: Base
+    format_string: "#,0.0"
+    comparison_type: float
+    dax: "AVERAGE('bqca_events_v1'[llm_latency_ms])"
+    bqca_components:
+      - kpi_llm_latency_avg
+      - kpi_llm_latency_p5
+
+  - name: Avg Time to First Token (ms)
+    display_folder: Base
+    format_string: "#,0.0"
+    comparison_type: float
+    dax: "AVERAGE('bqca_events_v1'[ttft_ms])"
+    bqca_components:
+      - kpi_ttft_avg
+
+  - name: Suggested Columns Proposed
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "SUM('bqca_events_v1'[similar_queries_count])"
+    bqca_components:
+      - kpi_similar_queries
+      - chart_embedding_reasons
+
+  - name: Distinct Personas
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "DISTINCTCOUNTNOBLANK('bqca_events_v1'[persona])"
+    bqca_components:
+      - kpi_distinct_personas
+
+  - name: Distinct User IDs
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id]), 0)"
+    bqca_components:
+      - kpi_distinct_users
+
+  - name: Distinct Conversations
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id]), 0)"
+    bqca_components:
+      - kpi_distinct_conversations
+
+  - name: Avg Turn Latency (ms)
+    display_folder: Base
+    format_string: "#,0.0"
+    comparison_type: float
+    dax: "AVERAGE('bqca_events_v1'[turn_latency_ms])"
+    bqca_components:
+      - kpi_turn_latency_avg
+      - chart_events_by_agent
+      - chart_persona_breakdown
+      - chart_latency_by_fast_path
+
+  - name: Avg Event Latency (ms)
+    display_folder: Base
+    format_string: "#,0.0"
+    comparison_type: float
+    dax: "AVERAGE('bqca_events_v1'[total_latency_ms])"
+    bqca_components:
+      - kpi_total_latency_avg
+
+  - name: Error Events (3-Condition)
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COUNTA('bqca_events_v1'[error_message])"
+    bqca_components:
+      - kpi_total_errors
+      - chart_events_by_agent
+      - chart_errors_by_event_type
+      - chart_errors_by_agent
+
+  - name: Distinct Error Signatures
+    display_folder: Base
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message]), 0)"
+    bqca_components:
+      - kpi_distinct_errors
+
+  # Scorecard KPI measures (18 = 6 * 3)
+  - name: KPI Total Tokens
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "[Total Tokens]"
+    bqca_components:
+      - kpi_total_tokens
+
+  - name: KPI Total Tokens Prior
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE([Total Tokens], REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)"
+    bqca_components:
+      - kpi_total_tokens
+
+  - name: KPI Total Tokens Change %
+    display_folder: Scorecards
+    format_string: "+0.0%;-0.0%;0.0%"
+    comparison_type: float
+    dax: "VAR _cur = [Total Tokens] VAR _prev = [KPI Total Tokens Prior] RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(), DIVIDE(_cur - _prev, _prev))"
+    bqca_components:
+      - kpi_total_tokens
+
+  - name: KPI Total Turns
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE([Total Turns], 0)"
+    bqca_components:
+      - kpi_total_sessions
+
+  - name: KPI Total Turns Prior
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([Total Turns], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)"
+    bqca_components:
+      - kpi_total_sessions
+
+  - name: KPI Total Turns Change %
+    display_folder: Scorecards
+    format_string: "+0.0%;-0.0%;0.0%"
+    comparison_type: float
+    dax: "VAR _cur = [KPI Total Turns] VAR _prev = [KPI Total Turns Prior] RETURN DIVIDE(_cur - _prev, _prev)"
+    bqca_components:
+      - kpi_total_sessions
+
+  - name: KPI LLM Responses
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE([LLM Responses], 0)"
+    bqca_components:
+      - kpi_llm_calls
+
+  - name: KPI LLM Responses Prior
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([LLM Responses], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)"
+    bqca_components:
+      - kpi_llm_calls
+
+  - name: KPI LLM Responses Change %
+    display_folder: Scorecards
+    format_string: "+0.0%;-0.0%;0.0%"
+    comparison_type: float
+    dax: "VAR _cur = [KPI LLM Responses] VAR _prev = [KPI LLM Responses Prior] RETURN DIVIDE(_cur - _prev, _prev)"
+    bqca_components:
+      - kpi_llm_calls
+
+  - name: KPI Distinct Personas
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE([Distinct Personas], 0)"
+    bqca_components:
+      - kpi_distinct_personas
+
+  - name: KPI Distinct Personas Prior
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([Distinct Personas], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)"
+    bqca_components:
+      - kpi_distinct_personas
+
+  - name: KPI Distinct Personas Change %
+    display_folder: Scorecards
+    format_string: "+0.0%;-0.0%;0.0%"
+    comparison_type: float
+    dax: "VAR _cur = [KPI Distinct Personas] VAR _prev = [KPI Distinct Personas Prior] RETURN DIVIDE(_cur - _prev, _prev)"
+    bqca_components:
+      - kpi_distinct_personas
+
+  - name: KPI Avg Turn Latency (ms)
+    display_folder: Scorecards
+    format_string: "#,0.0"
+    comparison_type: float
+    dax: "[Avg Turn Latency (ms)]"
+    bqca_components:
+      - kpi_turn_latency_avg
+
+  - name: KPI Avg Turn Latency (ms) Prior
+    display_folder: Scorecards
+    format_string: "#,0.0"
+    comparison_type: float
+    dax: "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE([Avg Turn Latency (ms)], REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)"
+    bqca_components:
+      - kpi_turn_latency_avg
+
+  - name: KPI Avg Turn Latency (ms) Change %
+    display_folder: Scorecards
+    format_string: "+0.0%;-0.0%;0.0%"
+    comparison_type: float
+    dax: "VAR _cur = [Avg Turn Latency (ms)] VAR _prev = [KPI Avg Turn Latency (ms) Prior] RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(), DIVIDE(_cur - _prev, _prev))"
+    bqca_components:
+      - kpi_turn_latency_avg
+
+  - name: KPI Error Events
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "COALESCE([Error Events (3-Condition)], 0)"
+    bqca_components:
+      - kpi_total_errors
+
+  - name: KPI Error Events Prior
+    display_folder: Scorecards
+    format_string: "#,0"
+    comparison_type: int
+    dax: "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date]) VAR _days = INT(_end - _start) + 1 RETURN CALCULATE(COALESCE([Error Events (3-Condition)], 0), REMOVEFILTERS('Date'), 'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1)"
+    bqca_components:
+      - kpi_total_errors
+
+  - name: KPI Error Events Change %
+    display_folder: Scorecards
+    format_string: "+0.0%;-0.0%;0.0%"
+    comparison_type: float
+    dax: "VAR _cur = [KPI Error Events] VAR _prev = [KPI Error Events Prior] RETURN DIVIDE(_cur - _prev, _prev)"
+    bqca_components:
+      - kpi_total_errors
+
+  # Chart Top-15 measures (7)
+  - name: Top 15 Data Agents by Tokens
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_tokens_by_agent
+    top_n: 15
+    dimension: "'bqca_events_v1'[data_agent_id]"
+    base_measure: "[Total Tokens]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[data_agent_id]), NOT ISBLANK([Total Tokens])), [Total Tokens], DESC, 'bqca_events_v1'[data_agent_id], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_tokens_by_agent
+
+  - name: Top 15 Data Agents by Turns
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_turns_by_agent
+    top_n: 15
+    dimension: "'bqca_events_v1'[data_agent_id]"
+    base_measure: "[Total Turns]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[data_agent_id]), NOT ISBLANK([Total Turns])), [Total Turns], DESC, 'bqca_events_v1'[data_agent_id], ASC) RETURN CALCULATE([Total Turns], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_turns_by_agent
+
+  - name: Top 15 Models by Tokens
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_tokens_by_model
+    top_n: 15
+    dimension: "'bqca_events_v1'[model_version]"
+    base_measure: "[Total Tokens]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[model_version]), NOT ISBLANK([Total Tokens])), [Total Tokens], DESC, 'bqca_events_v1'[model_version], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_tokens_by_model
+
+  - name: Top 15 Suggestion Reasons
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_embedding_reasons
+    top_n: 15
+    dimension: "'bqca_events_v1'[embedding_suggestion_reason]"
+    base_measure: "[Suggested Columns Proposed]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[embedding_suggestion_reason]), NOT ISBLANK([Suggested Columns Proposed])), [Suggested Columns Proposed], DESC, 'bqca_events_v1'[embedding_suggestion_reason], ASC) RETURN CALCULATE([Suggested Columns Proposed], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_embedding_reasons
+
+  - name: Top 15 Personas by Turns
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_turns_by_persona
+    top_n: 15
+    dimension: "'bqca_events_v1'[persona]"
+    base_measure: "[Total Turns]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[persona]), NOT ISBLANK([Total Turns])), [Total Turns], DESC, 'bqca_events_v1'[persona], ASC) RETURN CALCULATE([Total Turns], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_turns_by_persona
+
+  - name: Error Events by Event Type
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_errors_by_event_type
+    top_n: 15
+    dimension: "'bqca_events_v1'[event_type]"
+    base_measure: "[Error Events (3-Condition)]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[event_type]), NOT ISBLANK([Error Events (3-Condition)])), [Error Events (3-Condition)], DESC, 'bqca_events_v1'[event_type], ASC) RETURN CALCULATE([Error Events (3-Condition)], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_errors_by_event_type
+
+  - name: Top 15 Data Agents by Errors
+    display_folder: Charts
+    format_string: "#,0"
+    comparison_type: int
+    chart_id: chart_errors_by_agent
+    top_n: 15
+    dimension: "'bqca_events_v1'[data_agent_id]"
+    base_measure: "[Error Events (3-Condition)]"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[data_agent_id]), NOT ISBLANK([Error Events (3-Condition)])), [Error Events (3-Condition)], DESC, 'bqca_events_v1'[data_agent_id], ASC) RETURN CALCULATE([Error Events (3-Condition)], KEEPFILTERS(_top))"
+    bqca_components:
+      - chart_errors_by_agent

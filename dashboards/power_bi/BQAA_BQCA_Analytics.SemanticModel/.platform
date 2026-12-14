@@ -1,0 +1,11 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "SemanticModel",
+    "displayName": "BQAA BQCA Analytics"
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "fa4f59b0-6bee-50ee-a26a-6c005a6ab053"
+  }
+}
