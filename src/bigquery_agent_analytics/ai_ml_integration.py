@@ -1537,6 +1537,25 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       evaluations = []
       for row in results:
         session_id = row.get("session_id", "unknown")
+        status = (row.get("status") or "").strip()
+        if status:
+          logger.warning(
+              "AI.GENERATE evaluation failed for session %s: %s",
+              session_id,
+              status,
+          )
+          evaluations.append(
+              BatchEvaluationResult(
+                  session_id=session_id,
+                  task_completion=0.0,
+                  efficiency=0.0,
+                  tool_usage=0.0,
+                  evaluation_text=None,
+                  error=f"AI.GENERATE error: {status}",
+              )
+          )
+          continue
+
         error = None
 
         # Read typed columns from AI.GENERATE output_schema

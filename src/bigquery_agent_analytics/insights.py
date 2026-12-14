@@ -169,6 +169,10 @@ class SessionFacet(BaseModel):
       default="",
       description="Brief session summary.",
   )
+  extraction_error: Optional[str] = Field(
+      default=None,
+      description="Error status when AI.GENERATE facet extraction failed.",
+  )
 
 
 class SessionMetadata(BaseModel):
@@ -195,6 +199,10 @@ class AggregatedInsights(BaseModel):
   """Aggregated facet distributions across all sessions."""
 
   total_sessions: int = Field(default=0)
+  failed_sessions: int = Field(
+      default=0,
+      description="Number of sessions excluded due to facet extraction failure.",
+  )
   goal_distribution: dict[str, int] = Field(
       default_factory=dict,
       description="Count per goal category.",
@@ -718,44 +726,53 @@ def aggregate_facets(
   Returns:
       AggregatedInsights with distributions and averages.
   """
-  total = len(facets)
-  if total == 0:
+  if not facets:
     return AggregatedInsights()
+
+  scored_facets = [f for f in facets if not f.extraction_error]
+  failed_count = len(facets) - len(scored_facets)
+  if failed_count:
+    logger.warning(
+        "Excluded %d failed facet row(s) from aggregated insights.",
+        failed_count,
+    )
+
+  total = len(scored_facets)
 
   # Goal distribution
   goal_counter: Counter = Counter()
-  for f in facets:
+  for f in scored_facets:
     for g in f.goal_categories:
       goal_counter[g] += 1
 
   # Outcome distribution
-  outcome_counter = Counter(f.outcome for f in facets)
+  outcome_counter = Counter(f.outcome for f in scored_facets)
 
   # Satisfaction distribution
-  satisfaction_counter = Counter(f.satisfaction for f in facets)
+  satisfaction_counter = Counter(f.satisfaction for f in scored_facets)
 
   # Friction distribution
   friction_counter: Counter = Counter()
-  for f in facets:
+  for f in scored_facets:
     for ft in f.friction_types:
       friction_counter[ft] += 1
 
   # Session type distribution
-  session_type_counter = Counter(f.session_type for f in facets)
+  session_type_counter = Counter(f.session_type for f in scored_facets)
 
   # Effectiveness and success
-  effectiveness_scores = [f.agent_effectiveness for f in facets]
+  effectiveness_scores = [f.agent_effectiveness for f in scored_facets]
   avg_eff = (
       sum(effectiveness_scores) / len(effectiveness_scores)
       if effectiveness_scores
       else 0.0
   )
-  success_count = sum(1 for f in facets if f.primary_success)
+  success_count = sum(1 for f in scored_facets if f.primary_success)
   success_rate = success_count / total if total else 0.0
 
   # Topics
   topic_counter: Counter = Counter()
-  for f in facets:
+  for f in scored_facets:
     for t in f.key_topics:
       topic_counter[t] += 1
 
@@ -783,6 +800,7 @@ def aggregate_facets(
 
   return AggregatedInsights(
       total_sessions=total,
+      failed_sessions=failed_count,
       goal_distribution=dict(goal_counter),
       outcome_distribution=dict(outcome_counter),
       satisfaction_distribution=dict(satisfaction_counter),
@@ -868,6 +886,13 @@ def parse_facet_from_ai_generate_row(
       SessionFacet with validated fields, falling back to
       defaults for any missing or invalid values.
   """
+  status = (row.get("status") or "").strip()
+  if status:
+    return SessionFacet(
+        session_id=session_id,
+        extraction_error=status,
+    )
+
   raw_goals = row.get("goal_categories") or []
   goals = [g for g in raw_goals if g in GOAL_CATEGORIES] or ["other"]
 
