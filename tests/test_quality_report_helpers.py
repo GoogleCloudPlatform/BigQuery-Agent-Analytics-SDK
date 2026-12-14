@@ -19,12 +19,16 @@ effects (logging.basicConfig, dotenv) have been moved into _configure_logging()
 and _load_dotenv() so the module is safe to import without triggering them.
 """
 
+from collections import deque
 from datetime import datetime
 from datetime import timezone
+from decimal import Decimal
+from fractions import Fraction
 import json
 import os
 import sys
 import tempfile
+from types import MappingProxyType
 from types import SimpleNamespace
 
 import pytest
@@ -58,8 +62,11 @@ from quality_report import _has_failure_attribution_data
 from quality_report import _inject_golden_summary
 from quality_report import _is_single_word_routing
 from quality_report import _load_eval_spec
+from quality_report import _response_text
+from quality_report import _user_text
 from quality_report import generate_quality_report
 from quality_report import get_a2a_response
+from quality_report import get_responding_agent
 from quality_report import get_user_input
 from quality_report import print_quality_report
 import quality_report as quality_report_module
@@ -1120,6 +1127,280 @@ class TestGetUserInput:
         ]
     )
     assert get_user_input(trace) == ""
+
+  @pytest.mark.parametrize(
+      "content,expected",
+      [
+          pytest.param(None, "", id="none"),
+          pytest.param(float("nan"), "", id="float-nan"),
+          pytest.param(10**400, str(10**400), id="huge-int"),
+          pytest.param("plain question", "plain question", id="plain-str"),
+          pytest.param(
+              MappingProxyType({"text": "mapped question"}),
+              "mapped question",
+              id="mapping-proxy",
+          ),
+          pytest.param(
+              {"text_summary": {}, "text": "fallback question"},
+              "fallback question",
+              id="empty-dict-summary",
+          ),
+          pytest.param(
+              {"text_summary": 0, "text": "fallback question"},
+              "fallback question",
+              id="zero-summary",
+          ),
+          pytest.param(
+              {"text_summary": False, "text": "fallback question"},
+              "fallback question",
+              id="false-summary",
+          ),
+          pytest.param(
+              {"text_summary": "", "text": "fallback question"},
+              "fallback question",
+              id="empty-str-summary",
+          ),
+          pytest.param(
+              {"text_summary": frozenset(), "text": "fallback question"},
+              "fallback question",
+              id="empty-frozenset-summary",
+          ),
+          pytest.param(
+              {"text_summary": bytearray(), "text": "fallback question"},
+              "fallback question",
+              id="empty-bytearray-summary",
+          ),
+          pytest.param(
+              {"text_summary": deque(), "text": "fallback question"},
+              "fallback question",
+              id="empty-deque-summary",
+          ),
+          pytest.param(
+              {"text_summary": range(0), "text": "fallback question"},
+              "fallback question",
+              id="empty-range-summary",
+          ),
+          pytest.param(
+              {
+                  "text_summary": MappingProxyType({}),
+                  "text": "fallback question",
+              },
+              "fallback question",
+              id="empty-mapping-proxy-summary",
+          ),
+          pytest.param(
+              {"text_summary": Decimal(0), "text": "fallback question"},
+              "fallback question",
+              id="decimal-zero-summary",
+          ),
+          pytest.param(
+              {"text_summary": 0j, "text": "fallback question"},
+              "fallback question",
+              id="complex-zero-summary",
+          ),
+          pytest.param(
+              {"text_summary": Fraction(0), "text": "fallback question"},
+              "fallback question",
+              id="fraction-zero-summary",
+          ),
+      ],
+  )
+  def test_all_user_readers_share_pure_python_rules(self, content, expected):
+    trace = _FakeTrace([_FakeSpan("USER_MESSAGE_RECEIVED", content)])
+
+    assert _user_text(content) == expected
+    assert get_user_input(trace) == expected
+    assert _extract_conversation(trace) == (
+        [{"role": "user", "text": expected}] if expected else []
+    )
+
+  @pytest.mark.parametrize(
+      "values,is_empty",
+      [
+          pytest.param([], True, id="zero-size"),
+          pytest.param(
+              ["array question", "second value"],
+              False,
+              id="non-empty",
+          ),
+      ],
+  )
+  def test_all_user_readers_handle_numpy_arrays(self, values, is_empty):
+    np = pytest.importorskip("numpy")
+    content = np.array(values)
+    expected = "" if is_empty else str(content)
+    trace = _FakeTrace([_FakeSpan("USER_MESSAGE_RECEIVED", content)])
+
+    assert _user_text(content) == expected
+    assert get_user_input(trace) == expected
+    assert _extract_conversation(trace) == (
+        [] if is_empty else [{"role": "user", "text": expected}]
+    )
+
+  @pytest.mark.parametrize(
+      "factory,expected",
+      [
+          pytest.param(lambda np: np.int64(0), "", id="int-zero"),
+          pytest.param(lambda np: np.bool_(False), "", id="bool-false"),
+          pytest.param(lambda np: np.float32("nan"), "", id="float-nan"),
+          pytest.param(
+              lambda np: np.datetime64("NaT", "ns"),
+              "",
+              id="datetime-nat",
+          ),
+          pytest.param(lambda np: np.str_(""), "", id="empty-str"),
+      ],
+  )
+  def test_all_user_readers_normalize_numpy_scalars(self, factory, expected):
+    np = pytest.importorskip("numpy")
+    content = factory(np)
+    trace = _FakeTrace([_FakeSpan("USER_MESSAGE_RECEIVED", content)])
+
+    assert _user_text(content) == expected
+    assert get_user_input(trace) == expected
+    assert _extract_conversation(trace) == []
+
+  @pytest.mark.parametrize("missing_name", ["NA", "NaT"], ids=str.lower)
+  def test_all_user_readers_skip_pandas_missing_values(self, missing_name):
+    pd = pytest.importorskip("pandas")
+    content = getattr(pd, missing_name)
+    trace = _FakeTrace([_FakeSpan("USER_MESSAGE_RECEIVED", content)])
+
+    assert _user_text(content) == ""
+    assert get_user_input(trace) == ""
+    assert _extract_conversation(trace) == []
+
+
+class TestResponseTextReaders:
+
+  @pytest.mark.parametrize(
+      "content,expected,agent",
+      [
+          pytest.param({"response": None}, "", "no_response", id="none"),
+          pytest.param(
+              {"response": float("nan")}, "", "no_response", id="float-nan"
+          ),
+          pytest.param(
+              {"response": "plain response with words"},
+              "plain response with words",
+              "agent",
+              id="plain-str",
+          ),
+          pytest.param(
+              MappingProxyType({"response": "mapped response with words"}),
+              "mapped response with words",
+              "agent",
+              id="mapping-proxy",
+          ),
+          pytest.param({"response": {}}, "", "no_response", id="empty-dict"),
+          pytest.param({"response": 0}, "", "no_response", id="zero"),
+          pytest.param({"response": False}, "", "no_response", id="false"),
+          pytest.param({"response": ""}, "", "no_response", id="empty-str"),
+      ],
+  )
+  def test_response_readers_share_pure_python_rules(
+      self, content, expected, agent
+  ):
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    assert _response_text(content) == expected
+    assert get_responding_agent(trace) == agent
+    assert _extract_conversation(trace) == [
+        {"role": "user", "text": "question with words"},
+        *([{"role": "agent", "text": expected}] if expected else []),
+    ]
+
+  def test_non_string_mapping_response_is_stringified(self):
+    content = {"response": ["answer", "with", "words"]}
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    assert _response_text(content) == str(content["response"])
+    assert get_responding_agent(trace) == "agent"
+    assert _extract_conversation(trace)[-1] == {
+        "role": "agent",
+        "text": str(content["response"]),
+    }
+
+  def test_plain_string_content_keeps_per_reader_behavior(self):
+    content = "plain response with words"
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    assert _response_text(content) == content
+    assert get_responding_agent(trace) == "no_response"
+    assert _extract_conversation(trace)[-1] == {
+        "role": "agent",
+        "text": content,
+    }
+
+  def test_response_readers_stringify_numpy_array_without_truth_test(self):
+    np = pytest.importorskip("numpy")
+    value = np.array(["array response", "second value"])
+    content = {"response": value}
+    expected = str(value)
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    assert _response_text(content) == expected
+    assert get_responding_agent(trace) == "agent"
+    assert _extract_conversation(trace)[-1]["text"] == expected
+
+  @pytest.mark.parametrize("missing_name", ["NA", "NaT"], ids=str.lower)
+  def test_response_readers_skip_pandas_missing_values(self, missing_name):
+    pd = pytest.importorskip("pandas")
+    content = {"response": getattr(pd, missing_name)}
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    assert _response_text(content) == ""
+    assert get_responding_agent(trace) == "no_response"
+    assert _extract_conversation(trace) == [
+        {"role": "user", "text": "question with words"}
+    ]
+
+
+def test_user_reader_consistency_including_judge_first_question():
+  pd = pytest.importorskip("pandas")
+  content = {"text_summary": pd.NA, "text": "same fallback question"}
+  trace = SimpleNamespace(
+      spans=[_FakeSpan("USER_MESSAGE_RECEIVED", content)],
+      final_response="answer with words",
+      total_latency_ms=None,
+      session_id="same-session",
+      identity=None,
+      scope=None,
+      scope_coverage=None,
+      start_time=None,
+      tool_calls=[],
+  )
+  turns = _extract_conversation(trace)
+  resolved = quality_report_module.resolve_trace_responses([trace])
+
+  assert len(resolved) == 1
+  assert resolved[0]["first_question"] == get_user_input(trace)
+  assert resolved[0]["first_question"] == turns[0]["text"]
 
 
 # ================================================================== #

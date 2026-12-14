@@ -52,12 +52,83 @@ warnings.filterwarnings("ignore")
 
 import argparse
 from collections import Counter
+from collections.abc import Mapping, Sized
 from datetime import datetime
 import json
 import logging
+import math
+from numbers import Integral
+from numbers import Number
+from numbers import Real
 import os
 import sys
 import time
+
+
+def _is_empty_text_value(value):
+  """Return whether a value matches the readers' old falsy fall-through."""
+  numpy = sys.modules.get("numpy")
+  numpy_generic = getattr(numpy, "generic", None)
+  if numpy_generic is not None and isinstance(value, numpy_generic):
+    try:
+      value = value.item()
+    except Exception:
+      return False
+
+  if value is None:
+    return True
+  pandas = sys.modules.get("pandas")
+  if pandas is not None and (
+      value is getattr(pandas, "NA", None)
+      or value is getattr(pandas, "NaT", None)
+  ):
+    return True
+
+  module_root = type(value).__module__.partition(".")[0]
+  if module_root == "numpy":
+    try:
+      return value.size == 0
+    except Exception:
+      return False
+  if module_root == "pandas":
+    return False
+
+  if isinstance(value, Real) and not isinstance(value, Integral):
+    try:
+      if math.isnan(value):
+        return True
+    except Exception:
+      pass
+  if isinstance(value, Number):
+    try:
+      return bool(value == 0)
+    except Exception:
+      return False
+  if isinstance(value, Sized):
+    try:
+      return len(value) == 0
+    except Exception:
+      return False
+  return False
+
+
+def _user_text(content):
+  """Read user text; ambiguous non-mappings are stringified untested."""
+  if isinstance(content, Mapping):
+    for key in ("text_summary", "text"):
+      value = content.get(key)
+      if not _is_empty_text_value(value):
+        return str(value)
+    return ""
+  return "" if _is_empty_text_value(content) else str(content)
+
+
+def _response_text(content):
+  """Read response text; ambiguous non-mappings are stringified untested."""
+  if isinstance(content, Mapping):
+    value = content.get("response")
+    return "" if _is_empty_text_value(value) else str(value)
+  return "" if _is_empty_text_value(content) else str(content)
 
 
 def _positive_int(value):
@@ -583,13 +654,7 @@ def get_user_input(trace) -> str:
   result = ""
   for span in trace.spans:
     if span.event_type == "USER_MESSAGE_RECEIVED":
-      c = span.content
-      if isinstance(c, dict):
-        text = c.get("text_summary") or c.get("text") or ""
-      elif c:
-        text = str(c)
-      else:
-        text = ""
+      text = _user_text(span.content)
       if text:
         result = text
   return result
@@ -598,11 +663,10 @@ def get_user_input(trace) -> str:
 def get_responding_agent(trace) -> str:
   for span in reversed(trace.spans):
     if span.event_type == "LLM_RESPONSE":
-      c = span.content
-      if isinstance(c, dict):
-        resp = c.get("response", "")
-        if resp and not resp.startswith("call:"):
-          return span.agent or "unknown"
+      content = span.content
+      resp = _response_text(content)
+      if isinstance(content, Mapping) and resp and not resp.startswith("call:"):
+        return span.agent or "unknown"
   return "no_response"
 
 
@@ -698,13 +762,7 @@ def _extract_conversation(trace):
   user_msgs = []
   for i, span in enumerate(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED":
-      c = span.content
-      if isinstance(c, dict):
-        text = c.get("text_summary") or c.get("text") or ""
-      elif c:
-        text = str(c)
-      else:
-        text = ""
+      text = _user_text(span.content)
       if text:
         user_msgs.append((i, text))
 
@@ -725,13 +783,7 @@ def _extract_conversation(trace):
     # Walk backwards to find the last substantive LLM_RESPONSE for this turn.
     for span in reversed(trace.spans[span_idx:end_idx]):
       if span.event_type == "LLM_RESPONSE":
-        c = span.content
-        if isinstance(c, dict):
-          text = c.get("response", "")
-        elif c:
-          text = str(c)
-        else:
-          text = ""
+        text = _response_text(span.content)
         if (
             text
             and not text.startswith("call:")
@@ -951,12 +1003,7 @@ def resolve_trace_responses(traces):
     first_question = question
     for span in trace.spans:
       if span.event_type == "USER_MESSAGE_RECEIVED":
-        c = span.content
-        text = (
-            (c.get("text_summary") or c.get("text") or "")
-            if isinstance(c, dict)
-            else (str(c) if c else "")
-        )
+        text = _user_text(span.content)
         if text:
           first_question = text
           break

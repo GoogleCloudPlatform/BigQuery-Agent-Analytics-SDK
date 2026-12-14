@@ -67,7 +67,9 @@ from .trace import _answer_text
 from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
+from .trace import _is_json_text
 from .trace import _is_missing
+from .trace import _is_zero_dimensional_numpy_array
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -123,7 +125,7 @@ class TraceEvent:
     """Creates a TraceEvent from a BigQuery row."""
     row_content = row.get("content")
     content = _from_numpy(row_content)
-    if isinstance(row_content, str):  # a NumPy str_ is a str too
+    if _is_json_text(row_content, content):
       try:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
@@ -131,8 +133,13 @@ class TraceEvent:
     if _is_missing(content):
       content = {}
 
-    attributes = row.get("attributes")
-    if isinstance(attributes, str):
+    row_attributes = row.get("attributes")
+    attributes = (
+        _from_numpy(row_attributes)
+        if _is_zero_dimensional_numpy_array(row_attributes)
+        else row_attributes
+    )
+    if _is_json_text(row_attributes, attributes):
       try:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):

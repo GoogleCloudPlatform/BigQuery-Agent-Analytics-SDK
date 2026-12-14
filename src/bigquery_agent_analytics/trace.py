@@ -310,8 +310,9 @@ def _from_numpy(value: Any) -> Any:
 
   Arrays become lists, scalars use ``item()``, NumPy floating NaNs become
   ``None``, and NumPy dates and durations become text (or ``None`` for NaT).
-  Nested dict, list, and tuple values follow the same rules without copying an
-  all-Python container.
+  Nested dict keys and values, list values, and tuple values follow the same
+  rules without copying an all-Python container. Converted key collisions use
+  last-wins semantics.
   """
   numpy = sys.modules.get("numpy")
   if numpy is None:
@@ -327,9 +328,14 @@ def _from_numpy(value: Any) -> Any:
       return None
     return value.item()
   if isinstance(value, dict):
-    converted = {key: _from_numpy(item) for key, item in value.items()}
-    if any(converted[key] is not item for key, item in value.items()):
-      return converted
+    converted = [
+        (_from_numpy(key), _from_numpy(item)) for key, item in value.items()
+    ]
+    if any(
+        new_key is not key or new_item is not item
+        for (key, item), (new_key, new_item) in zip(value.items(), converted)
+    ):
+      return dict(converted)
   elif isinstance(value, list):
     converted = [_from_numpy(item) for item in value]
     if any(new is not old for new, old in zip(converted, value)):
@@ -339,6 +345,22 @@ def _from_numpy(value: Any) -> Any:
     if any(new is not old for new, old in zip(converted, value)):
       return converted
   return value
+
+
+def _is_zero_dimensional_numpy_array(value: Any) -> bool:
+  """Returns whether value is a zero-dimensional NumPy array."""
+  numpy = sys.modules.get("numpy")
+  ndarray = getattr(numpy, "ndarray", ()) if numpy is not None else ()
+  return isinstance(value, ndarray) and value.ndim == 0
+
+
+def _is_json_text(value: Any, converted: Any) -> bool:
+  """Returns whether converted row input should use JSON text decoding."""
+  if not isinstance(converted, str):
+    return False
+  if isinstance(value, str):
+    return True
+  return _is_zero_dimensional_numpy_array(value) and isinstance(value[()], str)
 
 
 def _is_missing(value: Any) -> bool:
@@ -1005,7 +1027,7 @@ class Span:
     """
     row_content = row.get("content")
     content = _from_numpy(row_content)
-    if isinstance(row_content, str):  # a NumPy str_ is a str too
+    if _is_json_text(row_content, content):
       try:
         content = json.loads(content)
       except (json.JSONDecodeError, TypeError):
@@ -1013,8 +1035,13 @@ class Span:
     if _is_missing(content):
       content = {}
 
-    attributes = row.get("attributes")
-    if isinstance(attributes, str):
+    row_attributes = row.get("attributes")
+    attributes = (
+        _from_numpy(row_attributes)
+        if _is_zero_dimensional_numpy_array(row_attributes)
+        else row_attributes
+    )
+    if _is_json_text(row_attributes, attributes):
       try:
         attributes = json.loads(attributes)
       except (json.JSONDecodeError, TypeError):
