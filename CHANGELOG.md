@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
+  dictionary keys in `content` and decode JSON from zero-dimensional NumPy
+  string arrays in `content` and `attributes`. (#631)
 - `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
   on a remote model and keeps a prompt when `error_message` is NULL by
   falling back to `event_type`. (#623)
