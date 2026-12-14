@@ -1434,11 +1434,13 @@ class TestTraceReplayRunner:
         malformed_events[3],
     ]
     original_events = list(events)
+    callback_trace = SessionTrace("with-bad-types", "user-1", events)
+    no_callback_trace = SessionTrace("with-bad-types", "user-1", events)
     mock_evaluator.get_session_trace = AsyncMock(
         side_effect=[
             SessionTrace("baseline", "user-1", valid_events),
-            SessionTrace("with-bad-types", "user-1", events),
-            SessionTrace("with-bad-types", "user-1", events),
+            callback_trace,
+            no_callback_trace,
         ]
     )
 
@@ -1453,8 +1455,18 @@ class TestTraceReplayRunner:
             (current, current.event_type)
         ),
     )
+    assert len(callback_trace.events) == len(original_events)
+    assert all(
+        stored is original
+        for stored, original in zip(callback_trace.events, original_events)
+    )
     replay_without_callback = await replay_runner.replay_session(
         "with-bad-types", replay_mode=replay_mode
+    )
+    assert len(no_callback_trace.events) == len(original_events)
+    assert all(
+        stored is original
+        for stored, original in zip(no_callback_trace.events, original_events)
     )
 
     assert replay.llm_responses == baseline.llm_responses
