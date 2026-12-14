@@ -20,7 +20,9 @@ and _load_dotenv() so the module is safe to import without triggering them.
 """
 
 from collections import deque
+from collections.abc import Mapping
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -60,6 +62,7 @@ from quality_report import _group_by_category
 from quality_report import _has_dimension_data
 from quality_report import _has_failure_attribution_data
 from quality_report import _inject_golden_summary
+from quality_report import _is_empty_text_value
 from quality_report import _is_single_word_routing
 from quality_report import _load_eval_spec
 from quality_report import _response_text
@@ -88,6 +91,39 @@ class _FakeTrace:
 
   def __init__(self, spans):
     self.spans = spans
+
+
+class _RegisteredMapping:
+
+  def __init__(self, values):
+    self._values = values
+
+  def __getitem__(self, key):
+    return self._values[key]
+
+  def __iter__(self):
+    return iter(self._values)
+
+  def __len__(self):
+    return len(self._values)
+
+
+Mapping.register(_RegisteredMapping)
+
+
+class _FailingRegisteredMapping:
+
+  def __getitem__(self, key):
+    raise RuntimeError(key)
+
+  def __iter__(self):
+    return iter(("broken",))
+
+  def __len__(self):
+    return 1
+
+
+Mapping.register(_FailingRegisteredMapping)
 
 
 class _FakeMetric:
@@ -1270,6 +1306,114 @@ class TestGetUserInput:
     assert get_user_input(trace) == ""
     assert _extract_conversation(trace) == []
 
+  def test_registered_mapping_without_get_resolves_opener(self):
+    content = _RegisteredMapping({"text": "real opening question"})
+    trace = SimpleNamespace(
+        spans=[_FakeSpan("USER_MESSAGE_RECEIVED", content)],
+        final_response="answer with words",
+        total_latency_ms=None,
+        session_id="registered-mapping",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    assert _user_text(content) == "real opening question"
+    assert (
+        quality_report_module.resolve_trace_responses([trace])[0][
+            "first_question"
+        ]
+        == "real opening question"
+    )
+
+  def test_mapping_without_get_conversion_failure_is_empty(self):
+    content = _FailingRegisteredMapping()
+
+    assert _user_text(content) == ""
+    assert _response_text(content) == ""
+
+  @pytest.mark.parametrize(
+      "factory",
+      [
+          pytest.param(lambda np: np.longdouble(0), id="longdouble-zero"),
+          pytest.param(lambda np: np.clongdouble(0), id="clongdouble-zero"),
+          pytest.param(lambda np: np.longdouble("nan"), id="longdouble-nan"),
+      ],
+  )
+  def test_numpy_scalars_surviving_item_are_empty(self, factory):
+    np = pytest.importorskip("numpy")
+    value = factory(np)
+    content = {"text_summary": value, "text": "fallback question"}
+
+    assert _is_empty_text_value(value)
+    assert _user_text(content) == "fallback question"
+
+  def test_zero_numpy_timedelta_is_empty(self):
+    np = pytest.importorskip("numpy")
+    value = np.timedelta64(0, "D")
+
+    assert value.item() == timedelta(0)
+    assert _is_empty_text_value(value)
+
+  def test_external_empty_ndarray_subclass_uses_size(self):
+    np = pytest.importorskip("numpy")
+
+    class ExternalArray(np.ndarray):
+      pass
+
+    value = np.empty((1, 0)).view(ExternalArray)
+
+    assert _is_empty_text_value(value)
+
+  @pytest.mark.parametrize(
+      "factory",
+      [
+          pytest.param(lambda np: np.array(""), id="empty-string"),
+          pytest.param(
+              lambda np: np.array(None, dtype=object), id="none-object"
+          ),
+          pytest.param(lambda np: np.array(0), id="zero"),
+          pytest.param(lambda np: np.array(float("nan")), id="nan"),
+          pytest.param(lambda np: np.ma.masked, id="masked"),
+      ],
+  )
+  def test_zero_dimensional_numpy_values_are_empty(self, factory):
+    np = pytest.importorskip("numpy")
+
+    assert _is_empty_text_value(factory(np))
+
+  @pytest.mark.parametrize("value", [5, "masked text"])
+  def test_zero_dimensional_masked_array_falls_through_to_text(self, value):
+    np = pytest.importorskip("numpy")
+    content = {
+        "text_summary": np.ma.array(value, mask=True),
+        "text": "fallback question",
+    }
+
+    assert _user_text(content) == "fallback question"
+
+  @pytest.mark.parametrize(
+      "factory",
+      [
+          pytest.param(lambda np: complex("nan"), id="python-complex"),
+          pytest.param(
+              lambda np: np.complex128(complex("nan")), id="numpy-complex"
+          ),
+      ],
+  )
+  def test_complex_nan_is_empty(self, factory):
+    np = pytest.importorskip("numpy")
+    value = factory(np)
+    content = {"text_summary": value, "text": "fallback question"}
+
+    assert _is_empty_text_value(value)
+    assert _user_text(content) == "fallback question"
+
+  def test_decimal_nan_is_empty(self):
+    assert _is_empty_text_value(Decimal("NaN"))
+
 
 class TestResponseTextReaders:
 
@@ -1347,6 +1491,47 @@ class TestResponseTextReaders:
         "text": content,
     }
 
+  def test_registered_mapping_without_get_reads_response(self):
+    content = _RegisteredMapping(
+        {"response": "registered mapping response with words"}
+    )
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    assert _response_text(content) == "registered mapping response with words"
+    assert get_responding_agent(trace) == "agent"
+
+  def test_protobuf_struct_mapping_without_get(self):
+    struct_pb2 = pytest.importorskip("google.protobuf.struct_pb2")
+    user_content = struct_pb2.Struct()
+    user_content["text"] = "real opening question"
+    response_content = struct_pb2.Struct()
+    response_content["response"] = "protobuf response with words"
+    trace = SimpleNamespace(
+        spans=[
+            _FakeSpan("USER_MESSAGE_RECEIVED", user_content),
+            _FakeSpan("LLM_RESPONSE", response_content, agent="agent"),
+        ],
+        final_response="protobuf response with words",
+        total_latency_ms=None,
+        session_id="protobuf-struct",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])
+
+    assert resolved[0]["first_question"] == "real opening question"
+    assert _response_text(response_content) == "protobuf response with words"
+    assert get_responding_agent(trace) == "agent"
+
   def test_response_readers_stringify_numpy_array_without_truth_test(self):
     np = pytest.importorskip("numpy")
     value = np.array(["array response", "second value"])
@@ -1383,10 +1568,17 @@ class TestResponseTextReaders:
 
 def test_user_reader_consistency_including_judge_first_question():
   pd = pytest.importorskip("pandas")
-  content = {"text_summary": pd.NA, "text": "same fallback question"}
+  content = {"text_summary": pd.NA, "text": "fallback opening question"}
   trace = SimpleNamespace(
-      spans=[_FakeSpan("USER_MESSAGE_RECEIVED", content)],
-      final_response="answer with words",
+      spans=[
+          _FakeSpan("USER_MESSAGE_RECEIVED", content),
+          _FakeSpan("LLM_RESPONSE", {"response": "opening answer with words"}),
+          _FakeSpan("USER_MESSAGE_RECEIVED", {"text": "distinct follow-up"}),
+          _FakeSpan(
+              "LLM_RESPONSE", {"response": "follow-up answer with words"}
+          ),
+      ],
+      final_response="follow-up answer with words",
       total_latency_ms=None,
       session_id="same-session",
       identity=None,
@@ -1399,8 +1591,15 @@ def test_user_reader_consistency_including_judge_first_question():
   resolved = quality_report_module.resolve_trace_responses([trace])
 
   assert len(resolved) == 1
-  assert resolved[0]["first_question"] == get_user_input(trace)
-  assert resolved[0]["first_question"] == turns[0]["text"]
+  assert resolved[0]["first_question"] == "fallback opening question"
+  assert resolved[0]["question"] == "distinct follow-up"
+  assert resolved[0]["conversation"] == turns
+  assert turns == [
+      {"role": "user", "text": "fallback opening question"},
+      {"role": "agent", "text": "opening answer with words"},
+      {"role": "user", "text": "distinct follow-up"},
+      {"role": "agent", "text": "follow-up answer with words"},
+  ]
 
 
 # ================================================================== #
@@ -2350,6 +2549,93 @@ class TestExtractConversation:
     assert conv[1]["text"] == "20 days per year."
     assert conv[2]["text"] == "Are you sure?"
     assert conv[3]["text"] == "Yes, verified."
+
+  def test_empty_middle_prompt_keeps_first_turn_answer(self):
+    pd = pytest.importorskip("pandas")
+    rows = pd.DataFrame(
+        [
+            {
+                "event_type": "USER_MESSAGE_RECEIVED",
+                "content": {"text": "First question"},
+            },
+            {
+                "event_type": "LLM_RESPONSE",
+                "content": {"response": "First answer"},
+            },
+            {"event_type": "USER_MESSAGE_RECEIVED", "content": {}},
+            {
+                "event_type": "LLM_RESPONSE",
+                "content": {"response": "Middle answer"},
+            },
+            {
+                "event_type": "USER_MESSAGE_RECEIVED",
+                "content": {"text": "Last question"},
+            },
+            {
+                "event_type": "LLM_RESPONSE",
+                "content": {"response": "Last answer"},
+            },
+        ]
+    ).to_dict("records")
+    trace = _FakeTrace([Span.from_bigquery_row(row) for row in rows])
+
+    conversation = _extract_conversation(trace)
+
+    assert conversation == [
+        {"role": "user", "text": "First question"},
+        {"role": "agent", "text": "First answer"},
+        {"role": "user", "text": "Last question"},
+        {"role": "agent", "text": "Last answer"},
+    ]
+
+  def test_empty_retry_boundary_attaches_answer_to_unanswered_user(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q1"}),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Answer one"}),
+    ]
+
+    assert _extract_conversation(_FakeTrace(spans)) == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer one"},
+    ]
+
+  def test_empty_final_prompt_attaches_only_to_unanswered_user(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q1"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer one"}, agent="agent"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q2"}),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "final answer"}, agent="agent"
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="final answer",
+        total_latency_ms=None,
+        session_id="empty-final-prompt",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    conversation = [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer one"},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "final answer"},
+    ]
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert _extract_conversation(trace) == conversation
+    assert resolved["conversation"] == conversation
+    assert resolved["question"] == "Q2"
+    assert resolved["response"] == "final answer"
 
   def test_empty_trace(self):
     trace = type("T", (), {"spans": []})()

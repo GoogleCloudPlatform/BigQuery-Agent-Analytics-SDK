@@ -51,12 +51,16 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import argparse
+import cmath
 from collections import Counter
 from collections.abc import Mapping, Sized
 from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
 import json
 import logging
 import math
+from numbers import Complex
 from numbers import Integral
 from numbers import Number
 from numbers import Real
@@ -68,6 +72,22 @@ import time
 def _is_empty_text_value(value):
   """Return whether a value matches the readers' old falsy fall-through."""
   numpy = sys.modules.get("numpy")
+  numpy_array = getattr(numpy, "ndarray", None)
+  if numpy_array is not None and isinstance(value, numpy_array):
+    if value.size == 0:
+      return True
+    if value.ndim != 0:
+      return False
+    if numpy.ma.is_masked(value):
+      return True
+    try:
+      value = value.item()
+    except Exception:
+      return False
+
+  numpy_masked = getattr(getattr(numpy, "ma", None), "masked", None)
+  if numpy_masked is not None and value is numpy_masked:
+    return True
   numpy_generic = getattr(numpy, "generic", None)
   if numpy_generic is not None and isinstance(value, numpy_generic):
     try:
@@ -84,18 +104,33 @@ def _is_empty_text_value(value):
   ):
     return True
 
-  module_root = type(value).__module__.partition(".")[0]
-  if module_root == "numpy":
+  if isinstance(value, Decimal):
+    return value.is_nan() or value == 0
+  if isinstance(value, timedelta):
+    return value == timedelta(0)
+
+  if numpy_generic is not None and isinstance(value, numpy_generic):
     try:
-      return value.size == 0
+      missing = numpy.isnan(value)
+      if missing.item() is True:
+        return True
+      zero = value == 0
+      return zero.item() is True
     except Exception:
       return False
+  module_root = type(value).__module__.partition(".")[0]
   if module_root == "pandas":
     return False
 
   if isinstance(value, Real) and not isinstance(value, Integral):
     try:
       if math.isnan(value):
+        return True
+    except Exception:
+      pass
+  if isinstance(value, Complex) and not isinstance(value, Real):
+    try:
+      if cmath.isnan(value):
         return True
     except Exception:
       pass
@@ -115,6 +150,12 @@ def _is_empty_text_value(value):
 def _user_text(content):
   """Read user text; ambiguous non-mappings are stringified untested."""
   if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+    except Exception:
+      return ""
+    if content is None:
+      return ""
     for key in ("text_summary", "text"):
       value = content.get(key)
       if not _is_empty_text_value(value):
@@ -126,6 +167,12 @@ def _user_text(content):
 def _response_text(content):
   """Read response text; ambiguous non-mappings are stringified untested."""
   if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+    except Exception:
+      return ""
+    if content is None:
+      return ""
     value = content.get("response")
     return "" if _is_empty_text_value(value) else str(value)
   return "" if _is_empty_text_value(content) else str(content)
@@ -423,6 +470,7 @@ from bigquery_agent_analytics.golden_matching import DEFAULT_GOLDEN_THRESHOLD as
 from bigquery_agent_analytics.golden_matching import embed_texts as _embed_texts  # noqa: E402
 from bigquery_agent_analytics.golden_matching import EMBEDDING_MODEL  # noqa: E402,F401
 from bigquery_agent_analytics.golden_matching import match_golden_qa  # noqa: E402
+from bigquery_agent_analytics.trace import _as_get_mapping  # noqa: E402
 
 
 def _inject_golden_summary(report, golden_metadata):
@@ -758,21 +806,17 @@ def _extract_conversation(trace):
   Returns a list of ``{"role": "user"|"agent", "text": str}`` dicts
   representing the full conversation in chronological order.
   """
-  # Collect user messages with their span indices.
+  # Collect every user-message boundary before filtering empty text.
   user_msgs = []
   for i, span in enumerate(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED":
-      text = _user_text(span.content)
-      if text:
-        user_msgs.append((i, text))
+      user_msgs.append((i, _user_text(span.content)))
 
   if not user_msgs:
     return []
 
   turns = []
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
-    turns.append({"role": "user", "text": user_text})
-
     # Boundary: next user message or end of spans.
     end_idx = (
         user_msgs[msg_idx + 1][0]
@@ -780,6 +824,7 @@ def _extract_conversation(trace):
         else len(trace.spans)
     )
 
+    response_text = ""
     # Walk backwards to find the last substantive LLM_RESPONSE for this turn.
     for span in reversed(trace.spans[span_idx:end_idx]):
       if span.event_type == "LLM_RESPONSE":
@@ -789,8 +834,15 @@ def _extract_conversation(trace):
             and not text.startswith("call:")
             and not _is_single_word_routing(text)
         ):
-          turns.append({"role": "agent", "text": text})
+          response_text = text
           break
+
+    if user_text:
+      turns.append({"role": "user", "text": user_text})
+      if response_text:
+        turns.append({"role": "agent", "text": response_text})
+    elif response_text and turns and turns[-1]["role"] == "user":
+      turns.append({"role": "agent", "text": response_text})
 
   return turns
 
