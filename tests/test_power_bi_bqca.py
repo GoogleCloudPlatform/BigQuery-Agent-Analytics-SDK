@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+from unittest import mock
 import urllib.parse
 import zipfile
 
@@ -290,14 +291,50 @@ class TestBqcaSemanticModel:
     tmp_model = tmp_path / "BQAA_BQCA_Analytics.SemanticModel"
     shutil.copytree(POWER_BI / "BQAA_BQCA_Analytics.SemanticModel", tmp_model)
     tmdl = tmp_model / "definition" / "tables" / "bqca_events_v1.tmdl"
+    original = tmdl.read_text(encoding="utf-8")
+
     tmdl.write_text(
-        tmdl.read_text(encoding="utf-8").replace(
-            "DISTINCTCOUNTNOBLANK(", "DISTINCTCOUNT(", 1
-        ),
+        original.replace("DISTINCTCOUNTNOBLANK(", "DISTINCTCOUNT(", 1),
         encoding="utf-8",
     )
     errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
     assert any("DISTINCTCOUNT(" in e for e in errors), errors
+
+    tmdl.write_text(
+        original.replace("<= _start - 1", "<= _start", 1),
+        encoding="utf-8",
+    )
+    prior_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("prior measure" in e for e in prior_errors), prior_errors
+
+    tmdl.write_text(
+        original.replace("TOPN(15,", "TOPN(10,", 1),
+        encoding="utf-8",
+    )
+    top_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("Top-N measure" in e for e in top_errors), top_errors
+
+  def test_bqca_config_preamble_matches_adk_verbatim(self):
+    adk_path = (
+        POWER_BI
+        / "BQAA_Agent_Analytics.SemanticModel"
+        / "definition"
+        / "expressions.tmdl"
+    )
+    adk_lines = adk_path.read_text(encoding="utf-8").splitlines()
+    bqca_path = POWER_BI / BQCA_EXPR_KEY
+    bqca_lines = bqca_path.read_text(encoding="utf-8").splitlines()
+
+    def _preamble(lines: list[str]) -> list[str]:
+      start = lines.index("\t\tlet")
+      end = next(
+          idx
+          for idx, line in enumerate(lines)
+          if line.startswith("\t\t\tDateLit =")
+      )
+      return lines[start : end + 1]
+
+    assert _preamble(bqca_lines) == _preamble(adk_lines)
 
   def test_bqca_sql_rendering_matches_expressions_tmdl_and_cli(self):
     pbip_model = _load_tool_module("pbip_model")
@@ -332,24 +369,61 @@ class TestBqcaSemanticModel:
       assert f"'{evt}'" in sql
 
     expr_text = (POWER_BI / BQCA_EXPR_KEY).read_text(encoding="utf-8")
+    assert 'expression BQAA_TableId = "sentinelbqaaevents" meta' in expr_text
+    expected_events_sql_line = (
+        '\t\t\tEventsSql = Text.Combine(EventsPrefixLines & {"  FROM " &'
+        " TableRef, "
+        '"  WHERE timestamp >= TIMESTAMP(" & DateLit(LoadStart) & ", \'UTC\')",'
+        ' "    AND timestamp < TIMESTAMP(DATE_ADD(" & DateLit(Anchor) &'
+        ' ", INTERVAL 1 DAY), \'UTC\')"} & EventsSuffixLines, "#(lf)")'
+    )
+    assert expected_events_sql_line in expr_text.splitlines()
+
     prefix_match = re.search(r"\bEventsPrefixLines\s*=\s*\{", expr_text)
     suffix_match = re.search(r"\bEventsSuffixLines\s*=\s*\{", expr_text)
-    assert prefix_match and suffix_match
+    events_sql_match = re.search(
+        r"EventsSql = Text\.Combine\(EventsPrefixLines & \{(.*?)\} &"
+        r' EventsSuffixLines, "#\(lf\)"\)',
+        expr_text,
+    )
+    assert prefix_match and suffix_match and events_sql_match
     prefix_lits, p_err = val_mod._m_string_list(expr_text, prefix_match.end())
     suffix_lits, s_err = val_mod._m_string_list(expr_text, suffix_match.end())
     assert p_err is None and s_err is None
-    reconstructed = "\n".join(
-        prefix_lits
-        + [
-            "  FROM `my-proj-123.my_bqca_ds.bqca_prompt_response_logs`",
-            "  WHERE timestamp >= TIMESTAMP(DATE '2026-04-12', 'UTC')",
-            (
-                "    AND timestamp < TIMESTAMP(DATE_ADD(DATE '2026-10-08',"
-                " INTERVAL 1 DAY), 'UTC')"
-            ),
-        ]
-        + suffix_lits
-    )
+
+    table_ref = "`my-proj-123.my_bqca_ds.bqca_prompt_response_logs`"
+    m_env = {
+        "TableRef": table_ref,
+        "DateLit(LoadStart)": "DATE '2026-04-12'",
+        "DateLit(Anchor)": "DATE '2026-10-08'",
+    }
+    raw_items: list[str] = []
+    buf: list[str] = []
+    in_str = False
+    for ch in events_sql_match.group(1):
+      if ch == '"':
+        in_str = not in_str
+      if ch == "," and not in_str:
+        raw_items.append("".join(buf).strip())
+        buf = []
+      else:
+        buf.append(ch)
+    if buf:
+      raw_items.append("".join(buf).strip())
+
+    middle_lines = []
+    for raw_item in raw_items:
+      parts = [p.strip() for p in raw_item.split("&")]
+      evaluated = []
+      for part in parts:
+        if part in m_env:
+          evaluated.append(m_env[part])
+        else:
+          assert part.startswith('"') and part.endswith('"'), part
+          evaluated.append(part[1:-1].replace('""', '"'))
+      middle_lines.append("".join(evaluated))
+
+    reconstructed = "\n".join(prefix_lits + middle_lines + suffix_lits)
     assert reconstructed == sql
 
     proc = subprocess.run(
@@ -384,8 +458,32 @@ class TestBqcaSemanticModel:
         / "tables"
         / "bqca_events_v1.tmdl"
     ).read_text(encoding="utf-8")
-    assert '{"timestamp", each if _ is datetimezone' in tmdl
-    assert '{"event_hour", each if _ is datetimezone' in tmdl
+    for col in ("timestamp", "event_hour"):
+      expected = (
+          f'{{"{col}", each if _ is datetimezone then '
+          "DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) else _, "
+          "type datetime}"
+      )
+      assert expected in tmdl
+
+  def test_bqca_dax_prior_bounds_and_top_n_pins(self):
+    val_mod = _load_tool_module("validate_pbip")
+    tmdl = (
+        POWER_BI
+        / "BQAA_BQCA_Analytics.SemanticModel"
+        / "definition"
+        / "tables"
+        / "bqca_events_v1.tmdl"
+    ).read_text(encoding="utf-8")
+    by_name = {m["name"]: m["dax"] for m in val_mod._parse_tmdl_measures(tmdl)}
+    for prior_name in val_mod.BQCA_KPI_PRIOR_MEASURES:
+      dax = by_name[prior_name]
+      assert "REMOVEFILTERS('Date')" in dax, prior_name
+      assert val_mod.BQCA_KPI_PRIOR_WINDOW_PREDICATE in dax, prior_name
+    for top_name, top_n in val_mod.BQCA_TOP_N_CHART_MEASURES.items():
+      dax = by_name[top_name]
+      assert f"TOPN({top_n}," in dax, top_name
+      assert "KEEPFILTERS(_top)" in dax, top_name
 
 
 class TestBqcaReportParity:
@@ -416,6 +514,57 @@ class TestBqcaReportParity:
     vpath.write_text(json.dumps(vobj, indent=2) + "\n", encoding="utf-8")
     errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
     assert any("BQCA overlap on page 'errors'" in e for e in errors), errors
+
+  def test_validate_bqca_parity_empty_root_and_dedup_schema_skip(
+      self, tmp_path
+  ):
+    val_mod = _load_tool_module("validate_pbip")
+    empty_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_path)
+    assert empty_errors and any(
+        "BQCA report pages directory missing" in e for e in empty_errors
+    ), empty_errors
+
+    run_errors = val_mod.run_validation(
+        schemas_dir=None, skip_schemas=False, profile="all"
+    )
+    skip_msg = "Schema validation skipped (no --schemas-dir provided)"
+    assert run_errors.count(skip_msg) == 1, run_errors
+
+  def test_bqca_drillthrough_excludes_model_version(self):
+    page_path = (
+        POWER_BI
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "prompt-details"
+        / "page.json"
+    )
+    page_obj = json.loads(page_path.read_text(encoding="utf-8"))
+    dt_props = [
+        p["fieldExpr"]["Column"]["Property"]
+        for p in page_obj["pageBinding"]["parameters"]
+    ]
+    assert dt_props == [
+        "data_agent_id",
+        "persona",
+        "fast_path_label",
+        "event_type",
+        "Date",
+    ]
+    filter_props = [
+        f["field"]["Column"]["Property"]
+        for f in page_obj["filterConfig"]["filters"]
+    ]
+    assert "model_version" not in filter_props
+    cfg_text = (POWER_BI / "docs" / "configurator.mjs").read_text(
+        encoding="utf-8"
+    )
+    drill_line = next(
+        line
+        for line in cfg_text.splitlines()
+        if "Prompt Details (Hidden)" in line
+    )
+    assert "model version" not in drill_line.lower()
 
   def test_validate_bqca_schemas_when_schemas_dir_available(self):
     schemas_dir = os.environ.get("BQAA_POWER_BI_SCHEMAS_DIR")
@@ -633,6 +782,41 @@ class TestBqcaCliAndDeploy:
     assert "Semantic Model parts (7):" in auto.stdout
     assert "Report parts (104):" in auto.stdout
 
+  def test_deploy_fabric_preserves_explicit_empty_display_name(self):
+    deploy_mod = _load_tool_module("deploy_fabric")
+    seen_names: list[str] = []
+
+    def _fake_deploy_item(
+        token, workspace_id, item_type, parts, display_name, update
+    ):
+      del token, workspace_id, parts, update
+      seen_names.append(display_name)
+      return (
+          "22222222-2222-2222-2222-222222222222"
+          if item_type == "semanticModels"
+          else "33333333-3333-3333-3333-333333333333"
+      )
+
+    argv = [
+        "--workspace-id",
+        "11111111-1111-1111-1111-111111111111",
+        "--project-dir",
+        str(POWER_BI),
+        "--profile",
+        "bqca",
+        "--display-name",
+        "",
+    ]
+    with (
+        mock.patch.object(deploy_mod, "get_token", return_value="tok"),
+        mock.patch.object(
+            deploy_mod, "deploy_item", side_effect=_fake_deploy_item
+        ),
+    ):
+      rc = deploy_mod.main(argv)
+    assert rc == 0
+    assert seen_names == ["", ""]
+
 
 class TestBqcaWebConfigurator:
   """Verify the browser ADK/BQCA toggle, setup link, and ZIP packager."""
@@ -685,7 +869,8 @@ emit({
     assert '--display-name "BQAA BQCA Analytics"' in out["fabricDeploy"]
 
   def test_bqca_toggle_and_fragment_link_round_trip(self):
-    out = _run_node_bqca(r"""
+    out = _run_node_bqca(
+        r"""
 const page1 = mountBqcaPage("https://example.test/power-bi/");
 await page1.els["profile-bqca"].fire("click");
 page1.els["table-id"].value = "my-org-proj-99.prod_bqca.bqca_prompt_response_logs";
@@ -719,7 +904,8 @@ emit({
   afterSwitchBackAdkPressed: page2.els["profile-adk"].getAttribute("aria-pressed"),
   afterSwitchBackPreviewAdkHidden: page2.els["preview-adk"].hidden,
 });
-""")
+"""
+    )
     parsed = urllib.parse.urlsplit(out["copiedUrl"])
     assert parsed.query == ""
     assert urllib.parse.parse_qs(parsed.fragment, strict_parsing=True) == {
@@ -739,6 +925,33 @@ emit({
     assert out["pageZipSha"] == out["directZipSha"]
     assert out["afterSwitchBackAdkPressed"] == "true"
     assert out["afterSwitchBackPreviewAdkHidden"] is False
+
+  def test_bqca_switch_clears_adk_demo_table_and_uses_bqca_placeholders(self):
+    out = _run_node_bqca(
+        r"""
+const page = mountBqcaPage("https://example.test/power-bi/");
+await page.els["use-demo-fixture"].fire("click");
+const adkDemoVal = page.els["table-id"].value;
+await page.els["profile-bqca"].fire("click");
+emit({
+  adkDemoVal,
+  bqcaTableVal: page.els["table-id"].value,
+  bqcaDownloadDisabled: page.els["download-pbip"].disabled,
+  bqcaCliZip: page.els["cli-zip-cmd"].textContent,
+  bqcaFabricDeploy: page.els["fabric-deploy-cmd"].textContent,
+});
+"""
+    )
+    assert out["adkDemoVal"] == (
+        "test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events"
+    )
+    assert out["bqcaTableVal"] == ""
+    assert out["bqcaDownloadDisabled"] is True
+    assert "--project my-gcp-project" in out["bqcaCliZip"]
+    assert "--dataset my_bqca_dataset" in out["bqcaCliZip"]
+    assert "--table bqca_prompt_response_logs" in out["bqcaCliZip"]
+    assert "bqaa_fixture_adk_1_27_0" not in out["bqcaCliZip"]
+    assert "--profile bqca" in out["bqcaFabricDeploy"]
 
   def test_docs_document_bqca_power_bi_profile(self):
     for rel in (

@@ -112,7 +112,6 @@ BQCA_DRILLTHROUGH_FIELDS = [
     ("bqca_events_v1", "persona"),
     ("bqca_events_v1", "fast_path_label"),
     ("bqca_events_v1", "event_type"),
-    ("bqca_events_v1", "model_version"),
     ("Date", "Date"),
 ]
 BQCA_SYNC_GROUPS = [
@@ -222,6 +221,28 @@ BQCA_FLOAT_MEASURES = frozenset(
         "KPI Error Events Change %",
     }
 )
+BQCA_KPI_PRIOR_MEASURES = frozenset(
+    {
+        "KPI Total Tokens Prior",
+        "KPI Total Turns Prior",
+        "KPI LLM Responses Prior",
+        "KPI Distinct Personas Prior",
+        "KPI Avg Turn Latency (ms) Prior",
+        "KPI Error Events Prior",
+    }
+)
+BQCA_KPI_PRIOR_WINDOW_PREDICATE = (
+    "'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1"
+)
+BQCA_TOP_N_CHART_MEASURES = {
+    "Top 15 Data Agents by Tokens": 15,
+    "Top 15 Data Agents by Turns": 15,
+    "Top 15 Models by Tokens": 15,
+    "Top 15 Suggestion Reasons": 15,
+    "Top 15 Personas by Turns": 15,
+    "Error Events by Event Type": 15,
+    "Top 15 Data Agents by Errors": 15,
+}
 
 # Schema URL prefix used inside generated JSON files.
 SCHEMA_URL_PREFIX = "https://developer.microsoft.com/json-schemas/"
@@ -2591,6 +2612,23 @@ def validate_bqca_tmdl(power_bi_root=None):
             f"bqca_events_v1.tmdl: int measure '{mname}' must use"
             f" {INT_MEASURE_FORMAT!r}, found {formats[0]!r}"
         )
+      dax = measure.get("dax", "")
+      if mname in BQCA_KPI_PRIOR_MEASURES:
+        if (
+            "REMOVEFILTERS('Date')" not in dax
+            or BQCA_KPI_PRIOR_WINDOW_PREDICATE not in dax
+        ):
+          errors.append(
+              f"bqca_events_v1.tmdl: prior measure '{mname}' must filter"
+              f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE}"
+          )
+      if mname in BQCA_TOP_N_CHART_MEASURES:
+        top_n = BQCA_TOP_N_CHART_MEASURES[mname]
+        if f"TOPN({top_n}," not in dax or "KEEPFILTERS(_top)" not in dax:
+          errors.append(
+              f"bqca_events_v1.tmdl: Top-N measure '{mname}' must use"
+              f" TOPN({top_n}, ...) with KEEPFILTERS(_top)"
+          )
 
   expr_text = tmdl_files.get("expressions.tmdl", "")
   if expr_text:
@@ -2640,15 +2678,15 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
   common = _pbip_common()
   contracts = common.load_bqca_contracts(looker_root=lkr_root)
 
-  report_dir = (
-      pbi_root / "BQAA_BQCA_Analytics.Report"
-      if (pbi_root / "BQAA_BQCA_Analytics.Report" / "definition").exists()
-      else BQCA_REPORT_DIR
-  )
-  cand_model = pbi_root / "BQAA_BQCA_Analytics.SemanticModel"
-  model_dir = (
-      cand_model if (cand_model / "definition").exists() else BQCA_MODEL_DIR
-  )
+  if power_bi_root is None:
+    report_dir = BQCA_REPORT_DIR
+    model_dir = BQCA_MODEL_DIR
+  elif (pbi_root / "definition" / "pages").exists():
+    report_dir = pbi_root
+    model_dir = pbi_root.parent / BQCA_MODEL_DIR.name
+  else:
+    report_dir = pbi_root / BQCA_REPORT_DIR.name
+    model_dir = pbi_root / BQCA_MODEL_DIR.name
   pages_dir = report_dir / "definition" / "pages"
   if not pages_dir.exists():
     return [f"BQCA report pages directory missing: {pages_dir}"]
@@ -2937,14 +2975,12 @@ def run_validation(schemas_dir=None, skip_schemas=False, profile="adk"):
   all_errors = []
   profiles = ("adk", "bqca") if profile == "all" else (profile,)
 
+  if not skip_schemas and not schemas_dir:
+    all_errors.append("Schema validation skipped (no --schemas-dir provided)")
+
   for prof in profiles:
-    if not skip_schemas:
-      if schemas_dir:
-        all_errors.extend(validate_schemas(schemas_dir, profile=prof))
-      else:
-        all_errors.append(
-            "Schema validation skipped (no --schemas-dir provided)"
-        )
+    if not skip_schemas and schemas_dir:
+      all_errors.extend(validate_schemas(schemas_dir, profile=prof))
 
     if prof == "adk":
       all_errors.extend(validate_tmdl())

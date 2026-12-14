@@ -35,7 +35,7 @@ parameters:
     description: "BigQuery dataset ID containing the BQCA prompt and response log table."
   - name: BQAA_TableId
     m_type: Text
-    default: bqca_prompt_response_logs
+    default: sentinelbqaaevents
     description: "BigQuery table ID containing BQCA prompt and response events."
   - name: BQAA_BillingProjectId
     m_type: Text

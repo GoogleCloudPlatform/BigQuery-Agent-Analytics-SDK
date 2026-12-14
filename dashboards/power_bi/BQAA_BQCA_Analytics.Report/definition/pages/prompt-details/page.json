@@ -67,20 +67,6 @@
         }
       },
       {
-        "name": "bqaa-drillthrough-model-version-parameter",
-        "boundFilter": "bqaa-drillthrough-model-version",
-        "fieldExpr": {
-          "Column": {
-            "Expression": {
-              "SourceRef": {
-                "Entity": "bqca_events_v1"
-              }
-            },
-            "Property": "model_version"
-          }
-        }
-      },
-      {
         "name": "bqaa-drillthrough-date-parameter",
         "boundFilter": "bqaa-drillthrough-date",
         "fieldExpr": {
@@ -153,21 +139,6 @@
               }
             },
             "Property": "event_type"
-          }
-        },
-        "type": "Categorical",
-        "howCreated": "Drillthrough"
-      },
-      {
-        "name": "bqaa-drillthrough-model-version",
-        "field": {
-          "Column": {
-            "Expression": {
-              "SourceRef": {
-                "Entity": "bqca_events_v1"
-              }
-            },
-            "Property": "model_version"
           }
         },
         "type": "Categorical",

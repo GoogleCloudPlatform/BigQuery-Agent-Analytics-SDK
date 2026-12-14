@@ -7,7 +7,7 @@ expression BQAA_DatasetId = "bqaa_fixture_adk_1_27_0" meta [IsParameterQuery=tru
 	lineageTag: 5fad8506-4483-533b-bf75-c52114402760
 
 /// BigQuery table ID containing BQCA prompt and response events.
-expression BQAA_TableId = "bqca_prompt_response_logs" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+expression BQAA_TableId = "sentinelbqaaevents" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
 	lineageTag: a4f9d4ab-681e-5184-8fa3-2a29f9a2e6e8
 
 /// BigQuery project ID billed for queries (defaults to the source project).

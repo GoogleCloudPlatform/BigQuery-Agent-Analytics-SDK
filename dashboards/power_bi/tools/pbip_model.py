@@ -727,6 +727,153 @@ def _format_m_parameter_default(param: Mapping[str, Any]) -> str:
   raise ValueError(f"Unsupported M parameter type: {m_type!r}")
 
 
+def _bqaa_config_preamble_lines() -> list[str]:
+  """Return shared M lines for BQAA_Config validation and partition anchor."""
+  lines: list[str] = []
+  lines.append("\t\tlet")
+  lines.append('\t\t\tLower = Text.ToList("abcdefghijklmnopqrstuvwxyz"),')
+  lines.append('\t\t\tUpper = Text.ToList("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),')
+  lines.append('\t\t\tDigits = Text.ToList("0123456789"),')
+  lines.append(
+      "\t\t\tReject = (name as text) => error"
+      ' Error.Record("BQAA.InvalidParameter", name & " failed validation (see'
+      ' dashboards/power_bi/README.md#parameters)"),'
+  )
+  lines.append(
+      "\t\t\tOnly = (s as text, allowed as list) as logical =>"
+      " Text.Select(s, allowed) = s,"
+  )
+  lines.append(
+      "\t\t\tIsProject = (s as any) as logical => s is text and"
+      " Text.Length(s) >= 6 "
+      'and Text.Length(s) <= 30 and Only(s, Lower & Digits & {"-"}) '
+      'and List.Contains(Lower, Text.Start(s, 1)) and Text.End(s, 1) <> "-",'
+  )
+  lines.append(
+      "\t\t\tIsDataset = (s as any) as logical => s is text and"
+      " Text.Length(s) >= 1 "
+      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_"}) '
+      "and not List.Contains(Digits, Text.Start(s, 1)),"
+  )
+  lines.append(
+      "\t\t\tIsTable = (s as any) as logical => s is text and"
+      " Text.Length(s) >= 1 "
+      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_",'
+      ' "-"}) '
+      'and Text.Start(s, 1) <> "-",'
+  )
+  lines.append(
+      "\t\t\tIsLookback = (n as any) as logical => n is number "
+      "and Number.RoundDown(n) = n and n >= 1 and n <= 366,"
+  )
+  lines.append("\t\t\tIsLogical = (b as any) as logical => b is logical,")
+  lines.append(
+      "\t\t\tParseIsoDate = (raw as text) as nullable date => "
+      "let s = Text.Trim(raw), ok = Text.Length(s) = 10 "
+      'and Text.At(s, 4) = "-" and Text.At(s, 7) = "-" '
+      "and Only(Text.Range(s, 0, 4) & Text.Range(s, 5, 2) &"
+      " Text.Range(s, 8, 2), Digits), "
+      "d = if ok then try #date(Number.FromText(Text.Range(s, 0, 4)), "
+      "Number.FromText(Text.Range(s, 5, 2)),"
+      " Number.FromText(Text.Range(s, 8, 2))) "
+      "otherwise null else null in d,"
+  )
+  lines.append(
+      "\t\t\tIsWindowEnd = (s as any) as logical => s is text "
+      'and (Text.Lower(Text.Trim(s)) = "auto" or ParseIsoDate(s) <> null),'
+  )
+  # Validator lines (I3: raw parameter names appear ONLY on their declaration
+  # line and here).
+  lines.append(
+      "\t\t\tProject = if IsProject(BQAA_ProjectId) then BQAA_ProjectId else"
+      ' Reject("BQAA_ProjectId"),'
+  )
+  lines.append(
+      "\t\t\tBilling = if IsProject(BQAA_BillingProjectId) then"
+      ' BQAA_BillingProjectId else Reject("BQAA_BillingProjectId"),'
+  )
+  lines.append(
+      "\t\t\tDataset = if IsDataset(BQAA_DatasetId) then BQAA_DatasetId else"
+      ' Reject("BQAA_DatasetId"),'
+  )
+  lines.append(
+      "\t\t\tTable = if IsTable(BQAA_TableId) then BQAA_TableId else"
+      ' Reject("BQAA_TableId"),'
+  )
+  lines.append(
+      "\t\t\tLookback = if IsLookback(BQAA_LookbackDays) then"
+      ' BQAA_LookbackDays else Reject("BQAA_LookbackDays"),'
+  )
+  lines.append(
+      "\t\t\tUseStorageApi = if IsLogical(BQAA_UseStorageApi) then"
+      ' (BQAA_UseStorageApi = true) else Reject("BQAA_UseStorageApi"),'
+  )
+  lines.append(
+      "\t\t\tWindowEndRaw = if IsWindowEnd(BQAA_WindowEndDate) then"
+      ' Text.Trim(BQAA_WindowEndDate) else Reject("BQAA_WindowEndDate"),'
+  )
+  lines.append(
+      "\t\t\tNav = GoogleBigQuery.Database([BillingProject = Billing,"
+      " UseStorageApi = UseStorageApi]){[Name = Billing]}[Data],"
+  )
+  lines.append(
+      '\t\t\tTableRef = "`" & Project & "." & Dataset & "." & Table & "`",'
+  )
+  lines.append(
+      "\t\t\tUtcToday = Date.From(DateTimeZone.SwitchZone("
+      "DateTimeZone.UtcNow(), 0)),"
+  )
+  lines.append(
+      "\t\t\tAnchorSql = \"SELECT MAX(IF(partition_id NOT IN ('__NULL__',"
+      " '__UNPARTITIONED__') AND total_rows > 0, partition_id, NULL)) AS"
+      " newest_partition, "
+      "COUNTIF(partition_id = '__UNPARTITIONED__' AND total_rows > 0) AS"
+      " buffered_partitions "
+      'FROM `" & Project & "." & Dataset & ".INFORMATION_SCHEMA.PARTITIONS`'
+      ' WHERE table_name = \'" & Table & "\'",'
+  )
+  lines.append(
+      "\t\t\tParsePartitionDate = (pid as nullable text) as nullable date => "
+      "if pid <> null and Text.Length(pid) >= 8 and Only(Text.Start(pid, 8),"
+      " Digits) "
+      "then try #date(Number.FromText(Text.Range(pid, 0, 4)), "
+      "Number.FromText(Text.Range(pid, 4, 2)),"
+      " Number.FromText(Text.Range(pid, 6, 2))) "
+      "otherwise null else null,"
+  )
+  lines.append(
+      "\t\t\tFallbackAnchor = let fb = try Table.First(Value.NativeQuery(Nav, "
+      "\"SELECT DATE(MAX(timestamp), 'UTC') AS newest_date FROM \" & TableRef))"
+      " otherwise null, raw = if fb <> null then Record.FieldOrDefault(fb,"
+      ' "newest_date", null) '
+      "else null, d = if raw is date then raw else if raw is datetime then"
+      " Date.From(raw) "
+      "else null in if d <> null then d else UtcToday,"
+  )
+  lines.append(
+      "\t\t\tAutoAnchor = let metaRow = try Table.First("
+      "Value.NativeQuery(Nav, AnchorSql)) "
+      "otherwise null, partDate = if metaRow <> null then ParsePartitionDate("
+      'Record.FieldOrDefault(metaRow, "newest_partition", null)) else null, '
+      "buffered = if metaRow <> null then Record.FieldOrDefault(metaRow, "
+      '"buffered_partitions", 0) else 0, resolved = if partDate <> null then '
+      "(if buffered <> null and buffered > 0 and UtcToday > partDate then"
+      " UtcToday else partDate) "
+      "else FallbackAnchor in resolved,"
+  )
+  lines.append(
+      '\t\t\tAnchor = if Text.Lower(WindowEndRaw) = "auto" then AutoAnchor'
+      " else ParseIsoDate(WindowEndRaw),"
+  )
+  lines.append("\t\t\tCurrentStart = Date.AddDays(Anchor, -(Lookback - 1)),")
+  lines.append("\t\t\tLoadStart = Date.AddDays(CurrentStart, -Lookback),")
+  lines.append(
+      '\t\t\tDateLit = (d as date) as text => "DATE \'" &'
+      ' Date.ToText(d, [Format = "yyyy-MM-dd", Culture = "en-US"]) & "\'",'
+  )
+  return lines
+
+
 def _emit_expressions_tmdl(
     contracts: Any, model_spec: Mapping[str, Any]
 ) -> str:
@@ -760,117 +907,7 @@ def _emit_expressions_tmdl(
       "/// Shared configuration, parameter validation, partition anchor, and SQL builder."
   )
   lines.append("expression BQAA_Config =")
-  lines.append("\t\tlet")
-  lines.append('\t\t\tLower = Text.ToList("abcdefghijklmnopqrstuvwxyz"),')
-  lines.append('\t\t\tUpper = Text.ToList("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),')
-  lines.append('\t\t\tDigits = Text.ToList("0123456789"),')
-  lines.append(
-      '\t\t\tReject = (name as text) => error Error.Record("BQAA.InvalidParameter", '
-      'name & " failed validation (see dashboards/power_bi/README.md#parameters)"),'
-  )
-  lines.append(
-      "\t\t\tOnly = (s as text, allowed as list) as logical => Text.Select(s, allowed) = s,"
-  )
-  lines.append(
-      "\t\t\tIsProject = (s as any) as logical => s is text and Text.Length(s) >= 6 "
-      'and Text.Length(s) <= 30 and Only(s, Lower & Digits & {"-"}) '
-      'and List.Contains(Lower, Text.Start(s, 1)) and Text.End(s, 1) <> "-",'
-  )
-  lines.append(
-      "\t\t\tIsDataset = (s as any) as logical => s is text and Text.Length(s) >= 1 "
-      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_"}) '
-      "and not List.Contains(Digits, Text.Start(s, 1)),"
-  )
-  lines.append(
-      "\t\t\tIsTable = (s as any) as logical => s is text and Text.Length(s) >= 1 "
-      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_", "-"}) '
-      'and Text.Start(s, 1) <> "-",'
-  )
-  lines.append(
-      "\t\t\tIsLookback = (n as any) as logical => n is number "
-      "and Number.RoundDown(n) = n and n >= 1 and n <= 366,"
-  )
-  lines.append("\t\t\tIsLogical = (b as any) as logical => b is logical,")
-  lines.append(
-      "\t\t\tParseIsoDate = (raw as text) as nullable date => "
-      "let s = Text.Trim(raw), ok = Text.Length(s) = 10 "
-      'and Text.At(s, 4) = "-" and Text.At(s, 7) = "-" '
-      "and Only(Text.Range(s, 0, 4) & Text.Range(s, 5, 2) & Text.Range(s, 8, 2), Digits), "
-      "d = if ok then try #date(Number.FromText(Text.Range(s, 0, 4)), "
-      "Number.FromText(Text.Range(s, 5, 2)), Number.FromText(Text.Range(s, 8, 2))) "
-      "otherwise null else null in d,"
-  )
-  lines.append(
-      "\t\t\tIsWindowEnd = (s as any) as logical => s is text "
-      'and (Text.Lower(Text.Trim(s)) = "auto" or ParseIsoDate(s) <> null),'
-  )
-  # Validator lines (I3: raw parameter names appear ONLY on their declaration line and here).
-  lines.append(
-      '\t\t\tProject = if IsProject(BQAA_ProjectId) then BQAA_ProjectId else Reject("BQAA_ProjectId"),'
-  )
-  lines.append(
-      '\t\t\tBilling = if IsProject(BQAA_BillingProjectId) then BQAA_BillingProjectId else Reject("BQAA_BillingProjectId"),'
-  )
-  lines.append(
-      '\t\t\tDataset = if IsDataset(BQAA_DatasetId) then BQAA_DatasetId else Reject("BQAA_DatasetId"),'
-  )
-  lines.append(
-      '\t\t\tTable = if IsTable(BQAA_TableId) then BQAA_TableId else Reject("BQAA_TableId"),'
-  )
-  lines.append(
-      '\t\t\tLookback = if IsLookback(BQAA_LookbackDays) then BQAA_LookbackDays else Reject("BQAA_LookbackDays"),'
-  )
-  lines.append(
-      '\t\t\tUseStorageApi = if IsLogical(BQAA_UseStorageApi) then (BQAA_UseStorageApi = true) else Reject("BQAA_UseStorageApi"),'
-  )
-  lines.append(
-      '\t\t\tWindowEndRaw = if IsWindowEnd(BQAA_WindowEndDate) then Text.Trim(BQAA_WindowEndDate) else Reject("BQAA_WindowEndDate"),'
-  )
-  lines.append(
-      "\t\t\tNav = GoogleBigQuery.Database([BillingProject = Billing, UseStorageApi = UseStorageApi]){[Name = Billing]}[Data],"
-  )
-  lines.append(
-      '\t\t\tTableRef = "`" & Project & "." & Dataset & "." & Table & "`",'
-  )
-  lines.append(
-      "\t\t\tUtcToday = Date.From(DateTimeZone.SwitchZone(DateTimeZone.UtcNow(), 0)),"
-  )
-  lines.append(
-      "\t\t\tAnchorSql = \"SELECT MAX(IF(partition_id NOT IN ('__NULL__', '__UNPARTITIONED__') AND total_rows > 0, partition_id, NULL)) AS newest_partition, "
-      "COUNTIF(partition_id = '__UNPARTITIONED__' AND total_rows > 0) AS buffered_partitions "
-      'FROM `" & Project & "." & Dataset & ".INFORMATION_SCHEMA.PARTITIONS` WHERE table_name = \'" & Table & "\'",'
-  )
-  lines.append(
-      "\t\t\tParsePartitionDate = (pid as nullable text) as nullable date => "
-      "if pid <> null and Text.Length(pid) >= 8 and Only(Text.Start(pid, 8), Digits) "
-      "then try #date(Number.FromText(Text.Range(pid, 0, 4)), "
-      "Number.FromText(Text.Range(pid, 4, 2)), Number.FromText(Text.Range(pid, 6, 2))) "
-      "otherwise null else null,"
-  )
-  lines.append(
-      "\t\t\tFallbackAnchor = let fb = try Table.First(Value.NativeQuery(Nav, "
-      "\"SELECT DATE(MAX(timestamp), 'UTC') AS newest_date FROM \" & TableRef)) "
-      'otherwise null, raw = if fb <> null then Record.FieldOrDefault(fb, "newest_date", null) '
-      "else null, d = if raw is date then raw else if raw is datetime then Date.From(raw) "
-      "else null in if d <> null then d else UtcToday,"
-  )
-  lines.append(
-      "\t\t\tAutoAnchor = let metaRow = try Table.First(Value.NativeQuery(Nav, AnchorSql)) "
-      "otherwise null, partDate = if metaRow <> null then ParsePartitionDate("
-      'Record.FieldOrDefault(metaRow, "newest_partition", null)) else null, '
-      "buffered = if metaRow <> null then Record.FieldOrDefault(metaRow, "
-      '"buffered_partitions", 0) else 0, resolved = if partDate <> null then '
-      "(if buffered <> null and buffered > 0 and UtcToday > partDate then UtcToday else partDate) "
-      "else FallbackAnchor in resolved,"
-  )
-  lines.append(
-      '\t\t\tAnchor = if Text.Lower(WindowEndRaw) = "auto" then AutoAnchor else ParseIsoDate(WindowEndRaw),'
-  )
-  lines.append("\t\t\tCurrentStart = Date.AddDays(Anchor, -(Lookback - 1)),")
-  lines.append("\t\t\tLoadStart = Date.AddDays(CurrentStart, -Lookback),")
-  lines.append(
-      '\t\t\tDateLit = (d as date) as text => "DATE \'" & Date.ToText(d, [Format = "yyyy-MM-dd", Culture = "en-US"]) & "\'",'
-  )
+  lines.extend(_bqaa_config_preamble_lines())
   lines.append("\t\t\tEventsSelectLines = {")
   for idx, sline in enumerate(select_lines):
     comma = "," if idx < len(select_lines) - 1 else ""
@@ -1304,145 +1341,7 @@ def _emit_bqca_expressions_tmdl(
       " and SQL builder."
   )
   lines.append("expression BQAA_Config =")
-  lines.append("\t\tlet")
-  lines.append('\t\t\tLower = Text.ToList("abcdefghijklmnopqrstuvwxyz"),')
-  lines.append('\t\t\tUpper = Text.ToList("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),')
-  lines.append('\t\t\tDigits = Text.ToList("0123456789"),')
-  lines.append(
-      "\t\t\tReject = (name as text) => error"
-      ' Error.Record("BQAA.InvalidParameter", name & " failed validation (see'
-      ' dashboards/power_bi/README.md#parameters)"),'
-  )
-  lines.append(
-      "\t\t\tOnly = (s as text, allowed as list) as logical =>"
-      " Text.Select(s, allowed) = s,"
-  )
-  lines.append(
-      "\t\t\tIsProject = (s as any) as logical => s is text and"
-      " Text.Length(s) >= 6 "
-      'and Text.Length(s) <= 30 and Only(s, Lower & Digits & {"-"}) '
-      'and List.Contains(Lower, Text.Start(s, 1)) and Text.End(s, 1) <> "-",'
-  )
-  lines.append(
-      "\t\t\tIsDataset = (s as any) as logical => s is text and"
-      " Text.Length(s) >= 1 "
-      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_"}) '
-      "and not List.Contains(Digits, Text.Start(s, 1)),"
-  )
-  lines.append(
-      "\t\t\tIsTable = (s as any) as logical => s is text and"
-      " Text.Length(s) >= 1 "
-      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_",'
-      ' "-"}) '
-      'and Text.Start(s, 1) <> "-",'
-  )
-  lines.append(
-      "\t\t\tIsLookback = (n as any) as logical => n is number "
-      "and Number.RoundDown(n) = n and n >= 1 and n <= 366,"
-  )
-  lines.append("\t\t\tIsLogical = (b as any) as logical => b is logical,")
-  lines.append(
-      "\t\t\tParseIsoDate = (raw as text) as nullable date => "
-      "let s = Text.Trim(raw), ok = Text.Length(s) = 10 "
-      'and Text.At(s, 4) = "-" and Text.At(s, 7) = "-" '
-      "and Only(Text.Range(s, 0, 4) & Text.Range(s, 5, 2) &"
-      " Text.Range(s, 8, 2), Digits), "
-      "d = if ok then try #date(Number.FromText(Text.Range(s, 0, 4)), "
-      "Number.FromText(Text.Range(s, 5, 2)),"
-      " Number.FromText(Text.Range(s, 8, 2))) "
-      "otherwise null else null in d,"
-  )
-  lines.append(
-      "\t\t\tIsWindowEnd = (s as any) as logical => s is text "
-      'and (Text.Lower(Text.Trim(s)) = "auto" or ParseIsoDate(s) <> null),'
-  )
-  lines.append(
-      "\t\t\tProject = if IsProject(BQAA_ProjectId) then BQAA_ProjectId else"
-      ' Reject("BQAA_ProjectId"),'
-  )
-  lines.append(
-      "\t\t\tBilling = if IsProject(BQAA_BillingProjectId) then"
-      ' BQAA_BillingProjectId else Reject("BQAA_BillingProjectId"),'
-  )
-  lines.append(
-      "\t\t\tDataset = if IsDataset(BQAA_DatasetId) then BQAA_DatasetId else"
-      ' Reject("BQAA_DatasetId"),'
-  )
-  lines.append(
-      "\t\t\tTable = if IsTable(BQAA_TableId) then BQAA_TableId else"
-      ' Reject("BQAA_TableId"),'
-  )
-  lines.append(
-      "\t\t\tLookback = if IsLookback(BQAA_LookbackDays) then"
-      ' BQAA_LookbackDays else Reject("BQAA_LookbackDays"),'
-  )
-  lines.append(
-      "\t\t\tUseStorageApi = if IsLogical(BQAA_UseStorageApi) then"
-      ' (BQAA_UseStorageApi = true) else Reject("BQAA_UseStorageApi"),'
-  )
-  lines.append(
-      "\t\t\tWindowEndRaw = if IsWindowEnd(BQAA_WindowEndDate) then"
-      ' Text.Trim(BQAA_WindowEndDate) else Reject("BQAA_WindowEndDate"),'
-  )
-  lines.append(
-      "\t\t\tNav = GoogleBigQuery.Database([BillingProject = Billing,"
-      " UseStorageApi = UseStorageApi]){[Name = Billing]}[Data],"
-  )
-  lines.append(
-      '\t\t\tTableRef = "`" & Project & "." & Dataset & "." & Table & "`",'
-  )
-  lines.append(
-      "\t\t\tUtcToday = Date.From(DateTimeZone.SwitchZone("
-      "DateTimeZone.UtcNow(), 0)),"
-  )
-  lines.append(
-      "\t\t\tAnchorSql = \"SELECT MAX(IF(partition_id NOT IN ('__NULL__',"
-      " '__UNPARTITIONED__') AND total_rows > 0, partition_id, NULL)) AS"
-      " newest_partition, "
-      "COUNTIF(partition_id = '__UNPARTITIONED__' AND total_rows > 0) AS"
-      " buffered_partitions "
-      'FROM `" & Project & "." & Dataset & ".INFORMATION_SCHEMA.PARTITIONS`'
-      ' WHERE table_name = \'" & Table & "\'",'
-  )
-  lines.append(
-      "\t\t\tParsePartitionDate = (pid as nullable text) as nullable date => "
-      "if pid <> null and Text.Length(pid) >= 8 and Only(Text.Start(pid, 8),"
-      " Digits) "
-      "then try #date(Number.FromText(Text.Range(pid, 0, 4)), "
-      "Number.FromText(Text.Range(pid, 4, 2)),"
-      " Number.FromText(Text.Range(pid, 6, 2))) "
-      "otherwise null else null,"
-  )
-  lines.append(
-      "\t\t\tFallbackAnchor = let fb = try Table.First(Value.NativeQuery(Nav, "
-      "\"SELECT DATE(MAX(timestamp), 'UTC') AS newest_date FROM \" & TableRef))"
-      " otherwise null, raw = if fb <> null then Record.FieldOrDefault(fb,"
-      ' "newest_date", null) '
-      "else null, d = if raw is date then raw else if raw is datetime then"
-      " Date.From(raw) "
-      "else null in if d <> null then d else UtcToday,"
-  )
-  lines.append(
-      "\t\t\tAutoAnchor = let metaRow = try Table.First("
-      "Value.NativeQuery(Nav, AnchorSql)) "
-      "otherwise null, partDate = if metaRow <> null then ParsePartitionDate("
-      'Record.FieldOrDefault(metaRow, "newest_partition", null)) else null, '
-      "buffered = if metaRow <> null then Record.FieldOrDefault(metaRow, "
-      '"buffered_partitions", 0) else 0, resolved = if partDate <> null then '
-      "(if buffered <> null and buffered > 0 and UtcToday > partDate then"
-      " UtcToday else partDate) "
-      "else FallbackAnchor in resolved,"
-  )
-  lines.append(
-      '\t\t\tAnchor = if Text.Lower(WindowEndRaw) = "auto" then AutoAnchor'
-      " else ParseIsoDate(WindowEndRaw),"
-  )
-  lines.append("\t\t\tCurrentStart = Date.AddDays(Anchor, -(Lookback - 1)),")
-  lines.append("\t\t\tLoadStart = Date.AddDays(CurrentStart, -Lookback),")
-  lines.append(
-      '\t\t\tDateLit = (d as date) as text => "DATE \'" &'
-      ' Date.ToText(d, [Format = "yyyy-MM-dd", Culture = "en-US"]) & "\'",'
-  )
+  lines.extend(_bqaa_config_preamble_lines())
   lines.append("\t\t\tEventsPrefixLines = {")
   for idx, sline in enumerate(prefix_lines):
     comma = "," if idx < len(prefix_lines) - 1 else ""

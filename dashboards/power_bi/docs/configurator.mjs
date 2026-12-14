@@ -127,7 +127,7 @@ export const BQCA_PREVIEW_PAGES = Object.freeze([
       "Event-level inspection table with timestamp, session, data agent, persona, event type, execution path, user prompt, extracted SQL, response summary, error, latency, and tokens — plus a hidden Prompt Details drill-through page.",
     tiles: [
       { kind: "Inspector Table", title: "Event-Level Prompt, Response & Extracted SQL", detail: "13-column event table sorted newest first by timestamp across all 5 synced slicers." },
-      { kind: "Drill-Through Page", title: "Prompt Details (Hidden)", detail: "Right-click any data agent, persona, execution path, event type, model version, or date to inspect matching prompts and generated SQL." },
+      { kind: "Drill-Through Page", title: "Prompt Details (Hidden)", detail: "Right-click any data agent, persona, execution path, event type, or date to inspect matching prompts and generated SQL." },
     ],
   },
 ]);
@@ -780,9 +780,20 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
   }
 
   function applyProfileUi(nextProfile) {
+    const prevProfile = activeProfile;
     activeProfile = normalizeProfile(nextProfile);
     const meta = PROFILE_META[activeProfile];
     const isBqca = activeProfile === "bqca";
+    const adkDemoTableId = `${DEFAULT_DEMO_TABLE.project}.${DEFAULT_DEMO_TABLE.dataset}.${DEFAULT_DEMO_TABLE.table}`;
+    if (
+      isBqca &&
+      prevProfile !== "bqca" &&
+      tableInput &&
+      tableInput.value.trim() === adkDemoTableId
+    ) {
+      // Do not carry the ADK demo table ID over when switching to BQCA.
+      tableInput.value = "";
+    }
     if (profileAdkBtn) {
       profileAdkBtn.setAttribute("aria-pressed", isBqca ? "false" : "true");
     }
@@ -844,8 +855,14 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
       if (cliZipCode) {
         cliZipCode.textContent = buildCliZipCommand({
           profile: activeProfile,
-          project: DEFAULT_DEMO_TABLE.project,
-          dataset: DEFAULT_DEMO_TABLE.dataset,
+          project:
+            activeProfile === "bqca"
+              ? "my-gcp-project"
+              : DEFAULT_DEMO_TABLE.project,
+          dataset:
+            activeProfile === "bqca"
+              ? "my_bqca_dataset"
+              : DEFAULT_DEMO_TABLE.dataset,
           table:
             activeProfile === "bqca"
               ? "bqca_prompt_response_logs"
@@ -855,8 +872,14 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
       if (fabricDeployCode) {
         fabricDeployCode.textContent = buildFabricDeployCommand({
           profile: activeProfile,
-          project: DEFAULT_DEMO_TABLE.project,
-          dataset: DEFAULT_DEMO_TABLE.dataset,
+          project:
+            activeProfile === "bqca"
+              ? "my-gcp-project"
+              : DEFAULT_DEMO_TABLE.project,
+          dataset:
+            activeProfile === "bqca"
+              ? "my_bqca_dataset"
+              : DEFAULT_DEMO_TABLE.dataset,
           table:
             activeProfile === "bqca"
               ? "bqca_prompt_response_logs"

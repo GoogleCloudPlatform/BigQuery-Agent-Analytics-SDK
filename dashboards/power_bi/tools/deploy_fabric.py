@@ -468,7 +468,9 @@ def main(argv=None):
   model_dir, report_dir, default_name = resolve_project_dirs(
       args.project_dir, profile=args.profile
   )
-  display_name = args.display_name or default_name
+  display_name = (
+      default_name if args.display_name is None else args.display_name
+  )
 
   model_parts = collect_parts(model_dir)
 

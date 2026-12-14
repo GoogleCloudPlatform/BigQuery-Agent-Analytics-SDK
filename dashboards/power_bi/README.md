@@ -70,8 +70,12 @@ Analytics (BQCA)** Prompt & Response Logging template
   `bqca_events_v1` Import table, and provides 45 DAX measures across all
   34 BQCA components plus 5 report-wide slicers (Date, Data Agent, Persona,
   Fast Path, Event Type).
-- **Web Configurator & CLI support:** Switch to **BQCA Prompt & Response
-  (7 pages)** in the Web Configurator to package
+- **Web Configurator & CLI support:** The committed `BQAA_BQCA_Analytics.pbip`
+  defaults to the public BQCA sentinel table
+  `test-project-0728-467323.bqaa_fixture_adk_1_27_0.sentinelbqaaevents`
+  (matching the BQCA Looker Studio template binding), while CLI `--output-zip
+  --profile bqca` defaults `--table` to `bqca_prompt_response_logs`. Switch to
+  **BQCA Prompt & Response (7 pages)** in the Web Configurator to package
   `BQAA_BQCA_Analytics_<project>_<dataset>_<table>.zip` (114 files) or run:
 
 ```bash
