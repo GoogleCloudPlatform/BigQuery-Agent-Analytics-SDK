@@ -859,6 +859,8 @@ def _drillthrough_binding(dt_def):
       "type": "Drillthrough",
       "parameters": parameters,
   }
+  if dt_def.get("accepts_filter_context"):
+    binding["acceptsFilterContext"] = dt_def["accepts_filter_context"]
   return binding, {"filters": filters}
 
 

@@ -147,6 +147,10 @@ function mountBqcaPage(href) {{
     "form-status": makeEl("form-status"),
     "cli-zip-cmd": makeEl("cli-zip-cmd"),
     "fabric-deploy-cmd": makeEl("fabric-deploy-cmd"),
+    "step-pbip-file": makeEl("step-pbip-file", {{ textContent: "BQAA_Agent_Analytics.pbip" }}),
+    "step-model-dir": makeEl("step-model-dir", {{ textContent: "BQAA_Agent_Analytics.SemanticModel/" }}),
+    "step-report-dir": makeEl("step-report-dir", {{ textContent: "BQAA_Agent_Analytics.Report/" }}),
+    "step-open-pbip-file": makeEl("step-open-pbip-file", {{ textContent: "BQAA_Agent_Analytics.pbip" }}),
     "table-id-error": makeEl("table-id-error"),
     "billing-project-error": makeEl("billing-project-error"),
     "window-end-date-error": makeEl("window-end-date-error"),
@@ -497,6 +501,15 @@ class TestBqcaSemanticModel:
         by_name["Generated SQL Queries"]
         == "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
     )
+    models_dax = by_name["Top 15 Models by Tokens"]
+    reasons_dax = by_name["Top 15 Suggestion Reasons"]
+    assert "NOT ISBLANK('bqca_events_v1'[model_version])" not in models_dax
+    assert (
+        "NOT ISBLANK('bqca_events_v1'[embedding_suggestion_reason])"
+        not in reasons_dax
+    )
+    assert 'then "unknown" else [model_version]' in tmdl
+    assert 'then "unknown" else [embedding_suggestion_reason]' in tmdl
 
 
 class TestBqcaReportParity:
@@ -528,6 +541,42 @@ class TestBqcaReportParity:
     errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
     assert any("BQCA overlap on page 'errors'" in e for e in errors), errors
 
+    card_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "token-consumption"
+        / "visuals"
+        / "kpi_input_tokens"
+        / "visual.json"
+    )
+    card_text = card_path.read_text(encoding="utf-8")
+    card_path.write_text(
+        card_text.replace("Input Tokens", "Output Tokens"),
+        encoding="utf-8",
+    )
+    card_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA card 'kpi_input_tokens' binds" in e for e in card_errors
+    ), card_errors
+
+    dt_page_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "prompt-details"
+        / "page.json"
+    )
+    dt_obj = json.loads(dt_page_path.read_text(encoding="utf-8"))
+    dt_obj["pageBinding"].pop("acceptsFilterContext", None)
+    dt_page_path.write_text(
+        json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    dt_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any("acceptsFilterContext" in e for e in dt_errors), dt_errors
+
   def test_validate_bqca_parity_empty_root_and_dedup_schema_skip(
       self, tmp_path
   ):
@@ -553,6 +602,7 @@ class TestBqcaReportParity:
         / "page.json"
     )
     page_obj = json.loads(page_path.read_text(encoding="utf-8"))
+    assert page_obj["pageBinding"].get("acceptsFilterContext") == "None"
     dt_props = [
         p["fieldExpr"]["Column"]["Property"]
         for p in page_obj["pageBinding"]["parameters"]
@@ -716,6 +766,16 @@ class TestBqcaCliAndDeploy:
       assert 'expression BQAA_WindowEndDate = "2026-10-08" meta' in expr
       assert "expression BQAA_LookbackDays = 30 meta" in expr
       assert "expression BQAA_UseStorageApi = false meta" in expr
+
+  @pytest.mark.parametrize("profile", ["adk", "bqca"])
+  def test_write_pbip_zip_rejects_explicit_none_table(self, tmp_path, profile):
+    gen_mod = _load_tool_module("generate_pbip")
+    with pytest.raises(ValueError, match="table ID"):
+      gen_mod.write_pbip_zip(
+          tmp_path / f"{profile}.zip",
+          table=None,
+          profile=profile,
+      )
 
   @pytest.mark.parametrize(
       "args, expected",
@@ -893,6 +953,10 @@ await page1.els["copy-link"].fire("click");
 const copiedUrl = page1.copied[0];
 
 const page2 = mountBqcaPage(copiedUrl);
+const stepPbipBqca = page2.els["step-pbip-file"].textContent;
+const stepModelBqca = page2.els["step-model-dir"].textContent;
+const stepReportBqca = page2.els["step-report-dir"].textContent;
+const stepOpenPbipBqca = page2.els["step-open-pbip-file"].textContent;
 await page2.els["download-pbip"].fire("click");
 const pageZip = new Uint8Array(await page2.blobs[0].arrayBuffer());
 const direct = cfg.buildPkZip(
@@ -913,10 +977,15 @@ emit({
   bqcaHidden1: page1.els["preview-bqca"].hidden,
   bqcaTabCount: page1.els["bqca-page-tabs"].children.length,
   downloadName: page2.anchors[0].download,
+  stepPbipBqca,
+  stepModelBqca,
+  stepReportBqca,
+  stepOpenPbipBqca,
   pageZipSha: sha256(pageZip),
   directZipSha: sha256(direct),
   afterSwitchBackAdkPressed: page2.els["profile-adk"].getAttribute("aria-pressed"),
   afterSwitchBackPreviewAdkHidden: page2.els["preview-adk"].hidden,
+  stepPbipAdk: page2.els["step-pbip-file"].textContent,
 });
 """
     )
@@ -936,9 +1005,14 @@ emit({
         "BQAA_BQCA_Analytics_my-org-proj-99_prod_bqca_"
         "bqca_prompt_response_logs.zip"
     )
+    assert out["stepPbipBqca"] == "BQAA_BQCA_Analytics.pbip"
+    assert out["stepModelBqca"] == "BQAA_BQCA_Analytics.SemanticModel/"
+    assert out["stepReportBqca"] == "BQAA_BQCA_Analytics.Report/"
+    assert out["stepOpenPbipBqca"] == "BQAA_BQCA_Analytics.pbip"
     assert out["pageZipSha"] == out["directZipSha"]
     assert out["afterSwitchBackAdkPressed"] == "true"
     assert out["afterSwitchBackPreviewAdkHidden"] is False
+    assert out["stepPbipAdk"] == "BQAA_Agent_Analytics.pbip"
 
   def test_bqca_switch_clears_adk_demo_table_and_uses_bqca_placeholders(self):
     out = _run_node_bqca(

@@ -157,6 +157,35 @@ BQCA_KPI_SCORECARDS = {
     "kpi_turn_latency_avg": "KPI Avg Turn Latency (ms)",
     "kpi_total_errors": "KPI Error Events",
 }
+BQCA_CARD_MEASURES = {
+    "kpi_total_tokens": ["KPI Total Tokens", "KPI Total Tokens Change %"],
+    "kpi_input_tokens": ["Input Tokens"],
+    "kpi_output_tokens": ["Output Tokens"],
+    "kpi_thoughts_tokens": ["Thinking Tokens"],
+    "kpi_cached_tokens": ["Cached Tokens"],
+    "kpi_distinct_agents": ["Active Data Agents"],
+    "kpi_total_sessions": ["KPI Total Turns", "KPI Total Turns Change %"],
+    "kpi_turn_completes": ["Completed Turns"],
+    "kpi_extracted_sql_count": ["Generated SQL Queries"],
+    "kpi_llm_calls": ["KPI LLM Responses", "KPI LLM Responses Change %"],
+    "kpi_llm_latency_avg": ["Avg LLM Latency (ms)"],
+    "kpi_ttft_avg": ["Avg Time to First Token (ms)"],
+    "kpi_similar_queries": ["Suggested Columns Proposed"],
+    "kpi_distinct_personas": [
+        "KPI Distinct Personas",
+        "KPI Distinct Personas Change %",
+    ],
+    "kpi_distinct_users": ["Distinct User IDs"],
+    "kpi_distinct_conversations": ["Distinct Conversations"],
+    "kpi_turn_latency_avg": [
+        "KPI Avg Turn Latency (ms)",
+        "KPI Avg Turn Latency (ms) Change %",
+    ],
+    "kpi_llm_latency_p5": ["Avg LLM Latency (ms)"],
+    "kpi_total_latency_avg": ["Avg Event Latency (ms)"],
+    "kpi_total_errors": ["KPI Error Events", "KPI Error Events Change %"],
+    "kpi_distinct_errors": ["Distinct Error Signatures"],
+}
 BQCA_MEASURE_NAMES = [
     "Total Tokens",
     "Input Tokens",
@@ -2772,6 +2801,11 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
               f"BQCA drillthrough fields {dt_fields} !="
               f" {BQCA_DRILLTHROUGH_FIELDS}"
           )
+        if binding.get("acceptsFilterContext") != "None":
+          errors.append(
+              f"BQCA page '{page}' pageBinding.acceptsFilterContext must be"
+              f" 'None', got {binding.get('acceptsFilterContext')!r}"
+          )
     else:
       if hidden or binding is not None:
         errors.append(
@@ -2845,15 +2879,21 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
                 f" {projs[0].get('displayName') if projs else None!r} !="
                 f" {expected_title!r}"
             )
-          kpi_measure = BQCA_KPI_SCORECARDS.get(vname)
-          if kpi_measure is not None:
-            bound = [_projection_measure(p) for p in projs]
-            expected_bound = [kpi_measure, f"{kpi_measure} Change %"]
-            if bound != expected_bound:
-              errors.append(
-                  f"BQCA KPI card '{vname}' binds {bound}, expected"
-                  f" {expected_bound}"
-              )
+          bound = [_projection_measure(p) for p in projs]
+          expected_bound = BQCA_CARD_MEASURES.get(vname)
+          if expected_bound is None:
+            errors.append(
+                f"BQCA card '{vname}' missing from BQCA_CARD_MEASURES"
+            )
+          elif bound != expected_bound:
+            errors.append(
+                f"BQCA card '{vname}' binds {bound}, expected {expected_bound}"
+            )
+          if spec is not None and spec.get("measures") != expected_bound:
+            errors.append(
+                f"BQCA card '{vname}' spec measures {spec.get('measures')!r}"
+                f" != {expected_bound!r}"
+            )
 
     for sg in BQCA_SYNC_GROUPS:
       if sg not in found_sync:

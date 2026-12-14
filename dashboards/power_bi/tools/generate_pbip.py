@@ -339,12 +339,15 @@ def rewrite_expressions_parameters(
   return updated
 
 
+_DEFAULT_TABLE: Any = object()
+
+
 def write_pbip_zip(
     output_zip: Path | str,
     *,
     project: str = "test-project-0728-467323",
     dataset: str = "bqaa_fixture_adk_1_27_0",
-    table: str | None = None,
+    table: str = _DEFAULT_TABLE,
     billing_project: str | None = None,
     window_end: str = "auto",
     lookback_days: int = 90,
@@ -355,7 +358,7 @@ def write_pbip_zip(
 ) -> Path:
   """Generate a deterministic, pre-configured PBIP .zip archive."""
   cfg = _profile_config(profile)
-  resolved_table = cfg["default_table"] if table is None else table
+  resolved_table = cfg["default_table"] if table is _DEFAULT_TABLE else table
   all_files = generate_all(
       power_bi_root=power_bi_root,
       looker_root=looker_root,
@@ -871,11 +874,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
   try:
     if args.output_zip:
+      resolved_table = (
+          args.table
+          if args.table is not None
+          else _profile_config(args.profile)["default_table"]
+      )
       write_pbip_zip(
           args.output_zip,
           project=args.project,
           dataset=args.dataset,
-          table=args.table,
+          table=resolved_table,
           billing_project=args.billing_project or args.project,
           window_end=args.window_end or "auto",
           lookback_days=int(args.lookback_days),

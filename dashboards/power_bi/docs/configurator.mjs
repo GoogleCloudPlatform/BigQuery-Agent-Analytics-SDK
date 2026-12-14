@@ -741,6 +741,10 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
   const statusEl = doc.getElementById("form-status");
   const cliZipCode = doc.getElementById("cli-zip-cmd");
   const fabricDeployCode = doc.getElementById("fabric-deploy-cmd");
+  const stepPbipFile = doc.getElementById("step-pbip-file");
+  const stepModelDir = doc.getElementById("step-model-dir");
+  const stepReportDir = doc.getElementById("step-report-dir");
+  const stepOpenPbipFile = doc.getElementById("step-open-pbip-file");
 
   let activeProfile = "adk";
 
@@ -829,6 +833,18 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
     }
     if (tableInput) {
       tableInput.placeholder = meta.placeholder;
+    }
+    if (stepPbipFile) {
+      stepPbipFile.textContent = `${meta.stem}.pbip`;
+    }
+    if (stepModelDir) {
+      stepModelDir.textContent = `${meta.stem}.SemanticModel/`;
+    }
+    if (stepReportDir) {
+      stepReportDir.textContent = `${meta.stem}.Report/`;
+    }
+    if (stepOpenPbipFile) {
+      stepOpenPbipFile.textContent = `${meta.stem}.pbip`;
     }
   }
 

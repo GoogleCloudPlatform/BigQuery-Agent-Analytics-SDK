@@ -243,13 +243,13 @@ table bqca_events_v1
 		lineageTag: ca1fb822-0250-5dd1-9142-6ff589b8d8ed
 
 	/// measure Top 15 Models by Tokens — BQCA components: chart_tokens_by_model
-	measure 'Top 15 Models by Tokens' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[model_version]), NOT ISBLANK([Total Tokens]) && NOT ISBLANK('bqca_events_v1'[model_version])), [Total Tokens], DESC, 'bqca_events_v1'[model_version], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))
+	measure 'Top 15 Models by Tokens' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[model_version]), NOT ISBLANK([Total Tokens])), [Total Tokens], DESC, 'bqca_events_v1'[model_version], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))
 		formatString: #,0
 		displayFolder: Charts
 		lineageTag: f7424aea-89a0-5a1c-89ee-1e692e921086
 
 	/// measure Top 15 Suggestion Reasons — BQCA components: chart_embedding_reasons
-	measure 'Top 15 Suggestion Reasons' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[embedding_suggestion_reason]), NOT ISBLANK([Suggested Columns Proposed]) && NOT ISBLANK('bqca_events_v1'[embedding_suggestion_reason])), [Suggested Columns Proposed], DESC, 'bqca_events_v1'[embedding_suggestion_reason], ASC) RETURN CALCULATE([Suggested Columns Proposed], KEEPFILTERS(_top))
+	measure 'Top 15 Suggestion Reasons' = VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[embedding_suggestion_reason]), NOT ISBLANK([Suggested Columns Proposed])), [Suggested Columns Proposed], DESC, 'bqca_events_v1'[embedding_suggestion_reason], ASC) RETURN CALCULATE([Suggested Columns Proposed], KEEPFILTERS(_top))
 		formatString: #,0
 		displayFolder: Charts
 		lineageTag: 00526063-27a1-54a4-8f31-6e529406394f
@@ -569,7 +569,9 @@ table bqca_events_v1
 					Config = BQAA_Config,
 					Raw = Value.NativeQuery(Config[Nav], Config[EventsSql]),
 					Utc = Table.TransformColumns(Raw, {{"timestamp", each if _ is datetimezone then DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) else _, type datetime}, {"event_hour", each if _ is datetimezone then DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) else _, type datetime}}),
-					Typed = Table.TransformColumnTypes(Utc, {
+					WithUnknownModel = Table.ReplaceValue(Utc, each [model_version], each if ([model_version] = null or ([model_version] is text and Text.Trim([model_version]) = "")) and ([event_type] = "LLM_RESPONSE" or [total_tokens] <> null) then "unknown" else [model_version], Replacer.ReplaceValue, {"model_version"}),
+					WithUnknownReason = Table.ReplaceValue(WithUnknownModel, each [embedding_suggestion_reason], each if ([embedding_suggestion_reason] = null or ([embedding_suggestion_reason] is text and Text.Trim([embedding_suggestion_reason]) = "")) and ([event_type] = "EMBEDDING_SUGGESTION" or [similar_queries_count] <> null) then "unknown" else [embedding_suggestion_reason], Replacer.ReplaceValue, {"embedding_suggestion_reason"}),
+					Typed = Table.TransformColumnTypes(WithUnknownReason, {
 						{"timestamp", type datetime},
 						{"event_date", type date},
 						{"event_hour", type datetime},

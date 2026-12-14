@@ -478,6 +478,7 @@ drillthrough:
   display_name: Prompt Details
   height: 720
   binding_name: bqca-prompt-details-drillthrough
+  accepts_filter_context: "None"
   back_button:
     name: drillthrough-back
     button_text: Back

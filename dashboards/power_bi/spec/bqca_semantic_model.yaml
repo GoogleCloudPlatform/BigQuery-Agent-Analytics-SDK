@@ -562,7 +562,7 @@ measures:
     top_n: 15
     dimension: "'bqca_events_v1'[model_version]"
     base_measure: "[Total Tokens]"
-    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[model_version]), NOT ISBLANK([Total Tokens]) && NOT ISBLANK('bqca_events_v1'[model_version])), [Total Tokens], DESC, 'bqca_events_v1'[model_version], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[model_version]), NOT ISBLANK([Total Tokens])), [Total Tokens], DESC, 'bqca_events_v1'[model_version], ASC) RETURN CALCULATE([Total Tokens], KEEPFILTERS(_top))"
     bqca_components:
       - chart_tokens_by_model
 
@@ -574,7 +574,7 @@ measures:
     top_n: 15
     dimension: "'bqca_events_v1'[embedding_suggestion_reason]"
     base_measure: "[Suggested Columns Proposed]"
-    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[embedding_suggestion_reason]), NOT ISBLANK([Suggested Columns Proposed]) && NOT ISBLANK('bqca_events_v1'[embedding_suggestion_reason])), [Suggested Columns Proposed], DESC, 'bqca_events_v1'[embedding_suggestion_reason], ASC) RETURN CALCULATE([Suggested Columns Proposed], KEEPFILTERS(_top))"
+    dax: "VAR _top = TOPN(15, FILTER(ALLSELECTED('bqca_events_v1'[embedding_suggestion_reason]), NOT ISBLANK([Suggested Columns Proposed])), [Suggested Columns Proposed], DESC, 'bqca_events_v1'[embedding_suggestion_reason], ASC) RETURN CALCULATE([Suggested Columns Proposed], KEEPFILTERS(_top))"
     bqca_components:
       - chart_embedding_reasons
 

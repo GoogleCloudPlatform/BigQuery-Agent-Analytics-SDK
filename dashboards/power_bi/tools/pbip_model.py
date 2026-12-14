@@ -1442,7 +1442,26 @@ def _emit_bqca_events_v1_tmdl(model_spec: Mapping[str, Any]) -> str:
       " DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) "
       "else _, type datetime}}),"
   )
-  lines.append("\t\t\t\t\tTyped = Table.TransformColumnTypes(Utc, {")
+  lines.append(
+      "\t\t\t\t\tWithUnknownModel = Table.ReplaceValue(Utc, each"
+      " [model_version], each if ([model_version] = null or ([model_version]"
+      ' is text and Text.Trim([model_version]) = "")) and ([event_type] ='
+      ' "LLM_RESPONSE" or [total_tokens] <> null) then "unknown" else'
+      ' [model_version], Replacer.ReplaceValue, {"model_version"}),'
+  )
+  lines.append(
+      "\t\t\t\t\tWithUnknownReason = Table.ReplaceValue(WithUnknownModel,"
+      " each [embedding_suggestion_reason], each if"
+      " ([embedding_suggestion_reason] = null or"
+      " ([embedding_suggestion_reason] is text and"
+      ' Text.Trim([embedding_suggestion_reason]) = "")) and ([event_type] ='
+      ' "EMBEDDING_SUGGESTION" or [similar_queries_count] <> null) then'
+      ' "unknown" else [embedding_suggestion_reason], Replacer.ReplaceValue,'
+      ' {"embedding_suggestion_reason"}),'
+  )
+  lines.append(
+      "\t\t\t\t\tTyped = Table.TransformColumnTypes(WithUnknownReason, {"
+  )
   for idx, col in enumerate(columns):
     cname = col["name"]
     m_type = col["m_type"]
