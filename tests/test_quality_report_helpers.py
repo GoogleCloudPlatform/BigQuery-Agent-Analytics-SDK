@@ -26,11 +26,13 @@ from datetime import timedelta
 from datetime import timezone
 from decimal import Decimal
 from fractions import Fraction
+import importlib
 import json
 import os
 import sys
 import tempfile
 from types import MappingProxyType
+from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +75,31 @@ from quality_report import get_responding_agent
 from quality_report import get_user_input
 from quality_report import print_quality_report
 import quality_report as quality_report_module
+
+
+def test_missing_sdk_mapping_helper_uses_equivalent_fallback(monkeypatch):
+  from bigquery_agent_analytics.trace import _as_get_mapping as sdk_helper
+
+  trace_stub = ModuleType("bigquery_agent_analytics.trace")
+  values = [
+      {"key": "value"},
+      MappingProxyType({"key": "value"}),
+      [0, 1],
+      "not-a-mapping",
+      None,
+  ]
+
+  try:
+    with monkeypatch.context() as context:
+      context.setitem(sys.modules, "bigquery_agent_analytics.trace", trace_stub)
+      reloaded = importlib.reload(quality_report_module)
+
+      assert reloaded._as_get_mapping(values[0]) is values[0]
+      for value in values:
+        assert reloaded._as_get_mapping(value) == sdk_helper(value)
+  finally:
+    importlib.reload(quality_report_module)
+
 
 # ---------------------------------------------------------------------------
 # Lightweight stubs for report objects
@@ -1394,6 +1421,16 @@ class TestGetUserInput:
 
     assert _user_text(content) == "fallback question"
 
+  def test_structured_masked_scalar_falls_through_without_raising(self):
+    np = pytest.importorskip("numpy")
+    value = np.ma.array(
+        (1, 2),
+        mask=(True, False),
+        dtype=[("left", "i4"), ("right", "i4")],
+    )
+
+    assert not _is_empty_text_value(value)
+
   @pytest.mark.parametrize(
       "factory",
       [
@@ -2636,6 +2673,78 @@ class TestExtractConversation:
     assert resolved["conversation"] == conversation
     assert resolved["question"] == "Q2"
     assert resolved["response"] == "final answer"
+
+  def test_empty_final_prompt_drops_reply_from_summary_too(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Days left?"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Ten days left."},
+            agent="policy_agent",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Please upload the file."},
+            agent="upload_agent",
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="Please upload the file.",
+        total_latency_ms=None,
+        session_id="dropped-final-turn",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "Days left?"},
+        {"role": "agent", "text": "Ten days left."},
+    ]
+    assert resolved["response"] == "Ten days left."
+    assert resolved["answered_by"] == "policy_agent"
+
+  def test_normal_multi_turn_keeps_trace_summary_and_responding_agent(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "First question"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "First conversation answer"},
+            agent="summary_agent",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Second question"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            "Last conversation answer",
+            agent="span_agent",
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="Trace summary response",
+        total_latency_ms=None,
+        session_id="normal-multi-turn",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert resolved["conversation"][-1] == {
+        "role": "agent",
+        "text": "Last conversation answer",
+    }
+    assert resolved["response"] == "Trace summary response"
+    assert resolved["answered_by"] == "summary_agent"
 
   def test_empty_trace(self):
     trace = type("T", (), {"spans": []})()

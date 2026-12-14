@@ -67,6 +67,7 @@ from numbers import Real
 import os
 import sys
 import time
+from typing import NamedTuple
 
 
 def _is_empty_text_value(value):
@@ -78,9 +79,9 @@ def _is_empty_text_value(value):
       return True
     if value.ndim != 0:
       return False
-    if numpy.ma.is_masked(value):
-      return True
     try:
+      if numpy.ma.is_masked(value):
+        return True
       value = value.item()
     except Exception:
       return False
@@ -470,7 +471,21 @@ from bigquery_agent_analytics.golden_matching import DEFAULT_GOLDEN_THRESHOLD as
 from bigquery_agent_analytics.golden_matching import embed_texts as _embed_texts  # noqa: E402
 from bigquery_agent_analytics.golden_matching import EMBEDDING_MODEL  # noqa: E402,F401
 from bigquery_agent_analytics.golden_matching import match_golden_qa  # noqa: E402
-from bigquery_agent_analytics.trace import _as_get_mapping  # noqa: E402
+
+try:
+  from bigquery_agent_analytics.trace import _as_get_mapping  # noqa: E402
+except ImportError:
+
+  def _as_get_mapping(value):
+    """Return a mapping that supports ``get`` for older SDK releases."""
+    if callable(getattr(value, "get", None)):
+      return value
+    try:
+      if callable(getattr(value, "keys", None)):
+        return dict(value)
+      return {key: value[key] for key in value}
+    except (TypeError, ValueError, LookupError):
+      return None
 
 
 def _inject_golden_summary(report, golden_metadata):
@@ -800,11 +815,19 @@ def _count_trace_metrics(trace):
   return user_turns, tool_calls
 
 
-def _extract_conversation(trace):
+class _ConversationExtraction(NamedTuple):
+  turns: list
+  final_agent_text: str | None
+  final_agent: str | None
+  dropped_trailing: bool
+
+
+def _extract_conversation(trace, with_details=False):
   """Reconstruct the multi-turn conversation from trace spans.
 
   Returns a list of ``{"role": "user"|"agent", "text": str}`` dicts
-  representing the full conversation in chronological order.
+  representing the full conversation in chronological order. Internal callers
+  can request details about a discarded reply after an empty final prompt.
   """
   # Collect every user-message boundary before filtering empty text.
   user_msgs = []
@@ -813,9 +836,13 @@ def _extract_conversation(trace):
       user_msgs.append((i, _user_text(span.content)))
 
   if not user_msgs:
-    return []
+    result = _ConversationExtraction([], None, None, False)
+    return result if with_details else result.turns
 
   turns = []
+  final_agent_text = None
+  final_agent = None
+  dropped_trailing = False
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
     # Boundary: next user message or end of spans.
     end_idx = (
@@ -825,6 +852,7 @@ def _extract_conversation(trace):
     )
 
     response_text = ""
+    response_agent = None
     # Walk backwards to find the last substantive LLM_RESPONSE for this turn.
     for span in reversed(trace.spans[span_idx:end_idx]):
       if span.event_type == "LLM_RESPONSE":
@@ -835,16 +863,29 @@ def _extract_conversation(trace):
             and not _is_single_word_routing(text)
         ):
           response_text = text
+          response_agent = span.agent or "unknown"
           break
 
     if user_text:
       turns.append({"role": "user", "text": user_text})
       if response_text:
         turns.append({"role": "agent", "text": response_text})
+        final_agent_text = response_text
+        final_agent = response_agent
     elif response_text and turns and turns[-1]["role"] == "user":
       turns.append({"role": "agent", "text": response_text})
+      final_agent_text = response_text
+      final_agent = response_agent
+    elif response_text and msg_idx == len(user_msgs) - 1:
+      dropped_trailing = True
 
-  return turns
+  result = _ConversationExtraction(
+      turns,
+      final_agent_text,
+      final_agent,
+      dropped_trailing,
+  )
+  return result if with_details else result.turns
 
 
 def _infer_corrections(conversation, model):
@@ -1045,7 +1086,20 @@ def resolve_trace_responses(traces):
       latency_s = round(trace.total_latency_ms / 1000, 1)
 
     user_turns, tool_calls = _count_trace_metrics(trace)
-    conversation = _extract_conversation(trace) if user_turns > 1 else []
+    if user_turns > 1:
+      extraction = _extract_conversation(trace, with_details=True)
+      conversation = extraction.turns
+    else:
+      extraction = None
+      conversation = []
+    if (
+        not is_a2a
+        and extraction is not None
+        and extraction.dropped_trailing
+        and extraction.final_agent_text
+    ):
+      response = extraction.final_agent_text
+      answered_by = extraction.final_agent or answered_by
 
     # The conversation opener anchors the session's topic. `question` is the
     # *last* user message (aligned with the final response); golden matching
