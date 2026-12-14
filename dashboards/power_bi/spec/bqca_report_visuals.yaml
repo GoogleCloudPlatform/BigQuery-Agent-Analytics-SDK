@@ -113,13 +113,17 @@ report_filters:
     type: Categorical
     hidden: false
     locked: false
-  - name: bqaa-report-model-version
-    field: bqca_events_v1.model_version
+  - name: bqaa-report-user-id
+    field: bqca_events_v1.user_id
     type: Categorical
     hidden: false
     locked: false
-  - name: bqaa-report-user-id
-    field: bqca_events_v1.user_id
+
+# Scoped to the 7 visible pages only so filtering by model_version on a chart
+# page never strips prompt/SQL rows when drilling through to Prompt Details.
+visible_page_filters:
+  - name: bqaa-page-model-version
+    field: bqca_events_v1.model_version
     type: Categorical
     hidden: false
     locked: false
@@ -479,6 +483,8 @@ drillthrough:
   height: 720
   binding_name: bqca-prompt-details-drillthrough
   accepts_filter_context: "None"
+  no_filter_sources:
+    - slicer-event-type
   back_button:
     name: drillthrough-back
     button_text: Back

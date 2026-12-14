@@ -10,5 +10,24 @@
       "name": "bqaa.looker_page_id",
       "value": "p_97efe693"
     }
-  ]
+  ],
+  "filterConfig": {
+    "filters": [
+      {
+        "name": "bqaa-page-model-version",
+        "field": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "bqca_events_v1"
+              }
+            },
+            "Property": "model_version"
+          }
+        },
+        "type": "Categorical",
+        "howCreated": "User"
+      }
+    ]
+  }
 }

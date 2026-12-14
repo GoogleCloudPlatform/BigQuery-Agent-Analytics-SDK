@@ -131,9 +131,15 @@ BQCA_SEARCHABLE_SLICERS = frozenset(
 BQCA_REPORT_FILTERS = [
     "bqaa-report-window",
     "bqaa-report-conversation-id",
-    "bqaa-report-model-version",
     "bqaa-report-user-id",
 ]
+BQCA_VISIBLE_PAGE_FILTERS = [
+    "bqaa-page-model-version",
+]
+BQCA_DRILLTHROUGH_NO_FILTER = (
+    "slicer-event-type",
+    "prompt-inspector-table",
+)
 BQCA_INSPECTOR_COLUMNS = [
     "timestamp",
     "event_date",
@@ -185,6 +191,33 @@ BQCA_CARD_MEASURES = {
     "kpi_total_latency_avg": ["Avg Event Latency (ms)"],
     "kpi_total_errors": ["KPI Error Events", "KPI Error Events Change %"],
     "kpi_distinct_errors": ["Distinct Error Signatures"],
+}
+BQCA_CHART_MEASURES = {
+    "chart_tokens_by_agent": ["Top 15 Data Agents by Tokens"],
+    "chart_tokens_over_time": [
+        "Input Tokens",
+        "Output Tokens",
+        "Thinking Tokens",
+    ],
+    "chart_turns_by_agent": ["Top 15 Data Agents by Turns"],
+    "chart_events_by_agent": [
+        "Total Turns",
+        "Avg Turn Latency (ms)",
+        "Total Tokens",
+        "Error Events (3-Condition)",
+    ],
+    "chart_tokens_by_model": ["Top 15 Models by Tokens"],
+    "chart_embedding_reasons": ["Top 15 Suggestion Reasons"],
+    "chart_turns_by_persona": ["Top 15 Personas by Turns"],
+    "chart_persona_breakdown": [
+        "Total Turns",
+        "Total Tokens",
+        "Avg Turn Latency (ms)",
+    ],
+    "chart_fast_path_pie": ["Total Turns"],
+    "chart_latency_by_fast_path": ["Avg Turn Latency (ms)"],
+    "chart_errors_by_event_type": ["Error Events by Event Type"],
+    "chart_errors_by_agent": ["Top 15 Data Agents by Errors"],
 }
 BQCA_MEASURE_NAMES = [
     "Total Tokens",
@@ -2806,11 +2839,41 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
               f"BQCA page '{page}' pageBinding.acceptsFilterContext must be"
               f" 'None', got {binding.get('acceptsFilterContext')!r}"
           )
+      interactions = [
+          (i.get("source"), i.get("target"), i.get("type"))
+          for i in page_obj.get("visualInteractions", [])
+          if isinstance(i, dict)
+      ]
+      expected_nf = (
+          BQCA_DRILLTHROUGH_NO_FILTER[0],
+          BQCA_DRILLTHROUGH_NO_FILTER[1],
+          "NoFilter",
+      )
+      if expected_nf not in interactions:
+        errors.append(
+            f"BQCA page '{page}' missing NoFilter interaction {expected_nf}"
+        )
+      page_filter_props = [
+          (f.get("field") or {}).get("Column", {}).get("Property")
+          for f in page_obj.get("filterConfig", {}).get("filters", [])
+          if isinstance(f, dict)
+      ]
+      if "model_version" in page_filter_props:
+        errors.append(
+            f"BQCA page '{page}' must not include a model_version filter"
+        )
     else:
       if hidden or binding is not None:
         errors.append(
             f"BQCA report page '{page}' must be visible and non-drillthrough"
         )
+      page_filters = page_obj.get("filterConfig", {}).get("filters", [])
+      page_filter_names = [f.get("name", "") for f in page_filters]
+      for pf in BQCA_VISIBLE_PAGE_FILTERS:
+        if pf not in page_filter_names:
+          errors.append(
+              f"BQCA visible page '{page}' missing page filter '{pf}'"
+          )
 
     found_sync = set()
     rects = []
@@ -2894,6 +2957,29 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
                 f"BQCA card '{vname}' spec measures {spec.get('measures')!r}"
                 f" != {expected_bound!r}"
             )
+        elif vname in BQCA_CHART_MEASURES:
+          qstate = visual.get("query", {}).get("queryState", {})
+          if visual.get("visualType") == "tableEx":
+            projs = qstate.get("Values", {}).get("projections", [])
+            bound = [
+                p["field"]["Measure"].get("Property")
+                for p in projs
+                if isinstance(p, dict)
+                and isinstance((p.get("field") or {}).get("Measure"), dict)
+            ]
+          else:
+            projs = qstate.get("Y", {}).get("projections", [])
+            bound = [_projection_measure(p) for p in projs]
+          expected_bound = BQCA_CHART_MEASURES[vname]
+          if bound != expected_bound:
+            errors.append(
+                f"BQCA chart '{vname}' binds {bound}, expected {expected_bound}"
+            )
+          if spec is not None and spec.get("measures") != expected_bound:
+            errors.append(
+                f"BQCA chart '{vname}' spec measures {spec.get('measures')!r}"
+                f" != {expected_bound!r}"
+            )
 
     for sg in BQCA_SYNC_GROUPS:
       if sg not in found_sync:
@@ -2950,9 +3036,42 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
       if rf not in filter_names:
         errors.append(f"BQCA missing report filter: {rf}")
     for f in filters:
+      f_prop = (f.get("field") or {}).get("Column", {}).get("Property")
+      if f_prop == "model_version":
+        errors.append(
+            "BQCA report.json must not include report-level model_version"
+            " filter (scope to visible pages so Prompt Details stays intact)"
+        )
       if f.get("name") == "bqaa-report-window":
         if not f.get("isHiddenInViewMode") or not f.get("isLockedInViewMode"):
           errors.append("BQCA report window filter must be hidden and locked")
+        f_entity = (
+            (f.get("field") or {})
+            .get("Column", {})
+            .get("Expression", {})
+            .get("SourceRef", {})
+            .get("Entity")
+        )
+        if (f_entity, f_prop) != ("Date", "Window"):
+          errors.append(
+              f"BQCA report window filter targets {(f_entity, f_prop)!r},"
+              " expected ('Date', 'Window')"
+          )
+        where = (f.get("filter") or {}).get("Where") or []
+        vals = [
+            item.get("Literal", {}).get("Value")
+            for clause in where
+            for row in (
+                (clause.get("Condition") or {}).get("In", {}).get("Values")
+                or []
+            )
+            for item in row
+            if isinstance(item, dict)
+        ]
+        if vals != ["'Current'"]:
+          errors.append(
+              f"BQCA report window filter values {vals!r} != [\"'Current'\"]"
+          )
 
   errors.extend(_check_action_buttons(report_dir))
   errors.extend(_check_card_selectors(report_dir))

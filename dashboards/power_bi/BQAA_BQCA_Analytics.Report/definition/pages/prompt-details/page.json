@@ -132,5 +132,12 @@
         "howCreated": "Drillthrough"
       }
     ]
-  }
+  },
+  "visualInteractions": [
+    {
+      "source": "slicer-event-type",
+      "target": "prompt-inspector-table",
+      "type": "NoFilter"
+    }
+  ]
 }

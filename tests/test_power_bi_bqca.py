@@ -571,11 +571,48 @@ class TestBqcaReportParity:
     )
     dt_obj = json.loads(dt_page_path.read_text(encoding="utf-8"))
     dt_obj["pageBinding"].pop("acceptsFilterContext", None)
+    dt_obj.pop("visualInteractions", None)
     dt_page_path.write_text(
         json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8"
     )
     dt_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
     assert any("acceptsFilterContext" in e for e in dt_errors), dt_errors
+    assert any("NoFilter interaction" in e for e in dt_errors), dt_errors
+
+    chart_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "token-consumption"
+        / "visuals"
+        / "chart_tokens_by_agent"
+        / "visual.json"
+    )
+    chart_text = chart_path.read_text(encoding="utf-8")
+    chart_path.write_text(
+        chart_text.replace(
+            "Top 15 Data Agents by Tokens", "Top 15 Data Agents by Turns"
+        ),
+        encoding="utf-8",
+    )
+    chart_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA chart 'chart_tokens_by_agent' binds" in e for e in chart_errors
+    ), chart_errors
+
+    report_path = (
+        tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
+    )
+    report_text = report_path.read_text(encoding="utf-8")
+    report_path.write_text(
+        report_text.replace("'Current'", "'Prior'"),
+        encoding="utf-8",
+    )
+    win_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA report window filter values" in e for e in win_errors
+    ), win_errors
 
   def test_validate_bqca_parity_empty_root_and_dedup_schema_skip(
       self, tmp_path
@@ -629,6 +666,187 @@ class TestBqcaReportParity:
     )
     assert "model version" not in drill_line.lower()
     assert "event type" not in drill_line.lower()
+
+  def test_bqca_prompt_details_preserves_prompts_under_active_filters(self):
+    report_def = POWER_BI / "BQAA_BQCA_Analytics.Report" / "definition"
+    report_obj = json.loads(
+        (report_def / "report.json").read_text(encoding="utf-8")
+    )
+    dt_dir = report_def / "pages" / "prompt-details"
+    dt_page = json.loads((dt_dir / "page.json").read_text(encoding="utf-8"))
+
+    # Discover each slicer on Prompt Details -> its syncGroup + column property.
+    slicer_fields: dict[str, tuple[str, str]] = {}
+    for vdir in sorted((dt_dir / "visuals").iterdir()):
+      if not vdir.is_dir() or not vdir.name.startswith("slicer-"):
+        continue
+      vobj = json.loads((vdir / "visual.json").read_text(encoding="utf-8"))
+      vis = vobj["visual"]
+      group = vis["syncGroup"]["groupName"]
+      proj = vis["query"]["queryState"]["Values"]["projections"][0]
+      prop = proj["field"]["Column"]["Property"]
+      slicer_fields[vdir.name] = (group, prop)
+
+    # Multi-event BQCA turns: prompt on USER_MESSAGE_RECEIVED, model/tokens on
+    # LLM_RESPONSE, SQL on AGENT_RESPONSE, error on LLM_ERROR.
+    rows = [
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "USER_MESSAGE_RECEIVED",
+            "model_version": None,
+            "user_prompt_text": "Top 5 products by revenue",
+            "extracted_sql": None,
+            "error_message": None,
+        },
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "LLM_RESPONSE",
+            "model_version": "model-alpha",
+            "user_prompt_text": None,
+            "extracted_sql": None,
+            "error_message": None,
+        },
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "AGENT_RESPONSE",
+            "model_version": None,
+            "user_prompt_text": None,
+            "extracted_sql": "SELECT product FROM sales LIMIT 5",
+            "error_message": None,
+        },
+        {
+            "data_agent_id": "sales-agent",
+            "event_type": "LLM_ERROR",
+            "model_version": None,
+            "user_prompt_text": None,
+            "extracted_sql": None,
+            "error_message": "DEADLINE_EXCEEDED",
+        },
+        {
+            "data_agent_id": "ops-agent",
+            "event_type": "USER_MESSAGE_RECEIVED",
+            "model_version": None,
+            "user_prompt_text": "Open incidents",
+            "extracted_sql": None,
+            "error_message": None,
+        },
+    ]
+
+    def _eval_inspector(
+        rep_json,
+        page_json,
+        *,
+        active_slicer_by_group,
+        active_page_filters,
+        drill_prop,
+        drill_val,
+    ):
+      no_filter_slicers = {
+          i["source"]
+          for i in page_json.get("visualInteractions", [])
+          if i.get("target") == "prompt-inspector-table"
+          and i.get("type") == "NoFilter"
+      }
+      report_props = {
+          f["field"]["Column"]["Property"]
+          for f in rep_json.get("filterConfig", {}).get("filters", [])
+      }
+      dt_bound_props = {
+          p["fieldExpr"]["Column"]["Property"]
+          for p in page_json.get("pageBinding", {}).get("parameters", [])
+      }
+      accepts_ctx = (
+          page_json.get("pageBinding", {}).get("acceptsFilterContext") != "None"
+      )
+      out = []
+      for row in rows:
+        if drill_prop in dt_bound_props and row.get(drill_prop) != drill_val:
+          continue
+        skip = False
+        for sname, (group, prop) in slicer_fields.items():
+          if sname in no_filter_slicers:
+            continue
+          if group in active_slicer_by_group:
+            if row.get(prop) != active_slicer_by_group[group]:
+              skip = True
+              break
+        if skip:
+          continue
+        for prop, val in active_page_filters.items():
+          if (prop in report_props or accepts_ctx) and row.get(prop) != val:
+            skip = True
+            break
+        if not skip:
+          out.append(row)
+      return out
+
+    # Scenario 1: Active Event Type = LLM_ERROR on Errors page, drill on agent.
+    err_rows = _eval_inspector(
+        report_obj,
+        dt_page,
+        active_slicer_by_group={"bqca-event-type": "LLM_ERROR"},
+        active_page_filters={},
+        drill_prop="data_agent_id",
+        drill_val="sales-agent",
+    )
+    assert any(r["user_prompt_text"] for r in err_rows)
+    assert any(r["extracted_sql"] for r in err_rows)
+    assert any(r["error_message"] == "DEADLINE_EXCEEDED" for r in err_rows)
+    assert all(r["data_agent_id"] == "sales-agent" for r in err_rows)
+
+    # Scenario 2: Active page-scoped model_version filter, drill on agent.
+    tok_page = json.loads(
+        (report_def / "pages" / "token-consumption" / "page.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    tok_props = [
+        f["field"]["Column"]["Property"]
+        for f in tok_page.get("filterConfig", {}).get("filters", [])
+    ]
+    assert "model_version" in tok_props
+    model_rows = _eval_inspector(
+        report_obj,
+        dt_page,
+        active_slicer_by_group={},
+        active_page_filters={"model_version": "model-alpha"},
+        drill_prop="data_agent_id",
+        drill_val="sales-agent",
+    )
+    assert any(r["user_prompt_text"] for r in model_rows)
+    assert any(r["extracted_sql"] for r in model_rows)
+
+    # Prove the simulation catches regressions if either protection is removed.
+    broken_no_nf = {**dt_page, "visualInteractions": []}
+    broken_err_rows = _eval_inspector(
+        report_obj,
+        broken_no_nf,
+        active_slicer_by_group={"bqca-event-type": "LLM_ERROR"},
+        active_page_filters={},
+        drill_prop="data_agent_id",
+        drill_val="sales-agent",
+    )
+    assert not any(r["user_prompt_text"] for r in broken_err_rows)
+    assert not any(r["extracted_sql"] for r in broken_err_rows)
+
+    extra_model_filter = {"field": {"Column": {"Property": "model_version"}}}
+    broken_filters = report_obj["filterConfig"]["filters"] + [
+        extra_model_filter
+    ]
+    broken_report_model = {
+        **report_obj,
+        "filterConfig": {"filters": broken_filters},
+    }
+    broken_model_rows = _eval_inspector(
+        broken_report_model,
+        dt_page,
+        active_slicer_by_group={},
+        active_page_filters={"model_version": "model-alpha"},
+        drill_prop="data_agent_id",
+        drill_val="sales-agent",
+    )
+    assert not any(r["user_prompt_text"] for r in broken_model_rows)
+    assert not any(r["extracted_sql"] for r in broken_model_rows)
 
   def test_validate_bqca_schemas_when_schemas_dir_available(self):
     schemas_dir = os.environ.get("BQAA_POWER_BI_SCHEMAS_DIR")
