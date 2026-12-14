@@ -1010,7 +1010,9 @@ _TMDL_MEASURE_DECL_RE = re.compile(
 _TMDL_ANNOTATION_RE = re.compile(r"^\t\tannotation\s+(\S+)\s*=\s*(.*?)\s*$")
 _TMDL_FORMAT_STRING_RE = re.compile(r"^\t\tformatString:\s*(.*?)\s*$")
 _TMDL_REL_DECL_RE = re.compile(r"^relationship\s+(\S+)\s*$")
-_TMDL_REL_PROP_RE = re.compile(r"^\t(fromColumn|toColumn|isActive):\s*(.+?)\s*$")
+_TMDL_REL_PROP_RE = re.compile(
+    r"^\t(fromColumn|toColumn|isActive):\s*(.+?)\s*$"
+)
 # A line indented by exactly one tab starts the next table-level object.
 _TMDL_OBJECT_LINE_RE = re.compile(r"^\t\S")
 # An M text literal: double quotes, with "" as the escaped quote.
