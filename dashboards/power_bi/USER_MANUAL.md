@@ -126,10 +126,11 @@ BigQuery scan, then loads the data into the VertiPaq engine.
 > Studio's viewer-credential mode, this Power BI model imports events into
 > VertiPaq under the semantic model owner's BigQuery OAuth2 credentials and
 > defines no Row-Level Security roles. In particular, the BQCA template
-> imports raw `user_prompt_text`, `extracted_sql`, `summary_text`, and
-> `error_message` values for Page 7 (**Prompt, Response & SQL Inspector**)
-> and **Prompt Details**. Limit published workspace and report access to
-> people authorized to read the underlying raw BigQuery logs.
+> imports raw `user_prompt_text`, `extracted_sql`, `agent_response_text`,
+> `summary_text`, `user_id`, and `error_message` values into `bqca_events_v1`
+> (surfaced on Page 7, **Prompt, Response & SQL Inspector**, and **Prompt
+> Details**). Limit published workspace and report access to people authorized
+> to read the underlying raw BigQuery logs.
 
 ---
 

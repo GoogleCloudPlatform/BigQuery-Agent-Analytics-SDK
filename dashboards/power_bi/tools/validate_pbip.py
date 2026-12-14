@@ -366,16 +366,6 @@ BQCA_FLOAT_MEASURES = frozenset(
         "KPI Error Events Change %",
     }
 )
-BQCA_KPI_PRIOR_MEASURES = frozenset(
-    {
-        "KPI Total Tokens Prior",
-        "KPI Total Turns Prior",
-        "KPI LLM Responses Prior",
-        "KPI Distinct Personas Prior",
-        "KPI Avg Turn Latency (ms) Prior",
-        "KPI Error Events Prior",
-    }
-)
 BQCA_KPI_PRIOR_SPAN_EXPR = (
     "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date])"
     " VAR _days = INT(_end - _start) + 1"
@@ -383,15 +373,73 @@ BQCA_KPI_PRIOR_SPAN_EXPR = (
 BQCA_KPI_PRIOR_SPAN_RE = re.compile(
     r"\bVAR\s+_start\s*=\s*MIN\('Date'\[Date\]\)\s+"
     r"VAR\s+_end\s*=\s*MAX\('Date'\[Date\]\)\s+"
-    r"VAR\s+_days\s*=\s*INT\(_end\s*-\s*_start\)\s*\+\s*1(?![0-9])"
+    r"VAR\s+_days\s*=\s*INT\(_end\s*-\s*_start\)\s*\+\s*1"
+    r"(?=\s+(?:VAR|RETURN)\b)"
 )
 BQCA_KPI_PRIOR_WINDOW_PREDICATE = (
     "'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1"
 )
 BQCA_KPI_PRIOR_WINDOW_RE = re.compile(
     r"'Date'\[Date\] >= _start - _days && 'Date'\[Date\] <= _start - 1"
-    r"(?![0-9])"
+    r"(?=\s*[),]|$)"
 )
+BQCA_KPI_PRIOR_DAX = {
+    "KPI Total Tokens Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE([Total Tokens],"
+        f" REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Total Turns Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([Total Turns],"
+        f" 0), REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI LLM Responses Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([LLM Responses],"
+        f" 0), REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Distinct Personas Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([Distinct"
+        " Personas], 0), REMOVEFILTERS('Date'),"
+        f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Avg Turn Latency (ms) Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE([Avg Turn Latency (ms)],"
+        f" REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Error Events Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([Error Events"
+        " (3-Condition)], 0), REMOVEFILTERS('Date'),"
+        f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+}
+BQCA_KPI_PRIOR_MEASURES = frozenset(BQCA_KPI_PRIOR_DAX)
+BQCA_KPI_CHANGE_DAX = {
+    "KPI Total Tokens Change %": (
+        "VAR _cur = [Total Tokens] VAR _prev = [KPI Total Tokens Prior]"
+        " RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(),"
+        " DIVIDE(_cur - _prev, _prev))"
+    ),
+    "KPI Total Turns Change %": (
+        "VAR _cur = [KPI Total Turns] VAR _prev = [KPI Total Turns Prior]"
+        " RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+    "KPI LLM Responses Change %": (
+        "VAR _cur = [KPI LLM Responses] VAR _prev = [KPI LLM Responses Prior]"
+        " RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+    "KPI Distinct Personas Change %": (
+        "VAR _cur = [KPI Distinct Personas] VAR _prev = [KPI Distinct Personas"
+        " Prior] RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+    "KPI Avg Turn Latency (ms) Change %": (
+        "VAR _cur = [Avg Turn Latency (ms)] VAR _prev = [KPI Avg Turn Latency"
+        " (ms) Prior] RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(),"
+        " DIVIDE(_cur - _prev, _prev))"
+    ),
+    "KPI Error Events Change %": (
+        "VAR _cur = [KPI Error Events] VAR _prev = [KPI Error Events Prior]"
+        " RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+}
 BQCA_TOP_N_CHART_MEASURES = {
     "Top 15 Data Agents by Tokens": 15,
     "Top 15 Data Agents by Turns": 15,
@@ -756,7 +804,8 @@ def _iter_json_files(directory):
   definition.pbir / definition.pbism (also JSON without .json extension).
   """
   json_extensions = (".json", ".pbir", ".pbism", ".platform")
-  for root, _dirs, files in os.walk(directory):
+  for root, dirs, files in os.walk(directory):
+    dirs[:] = [d for d in dirs if d != "__MACOSX"]
     for fn in files:
       if fn.endswith(".json") or fn in (".platform",):
         full = Path(root) / fn
@@ -864,14 +913,61 @@ def _validate_file_against_schema(instance, schema, registry):
   return errors
 
 
-def validate_schemas(schemas_dir, power_bi_root=None, *, profile="adk"):
-  """Validate every generated JSON file against its declared $schema."""
+def _resolve_profiles(profile):
+  """Return a tuple of canonical profile names, or None if invalid."""
+  if not isinstance(profile, str):
+    return None
   if profile == "all":
-    stems = ("BQAA_Agent_Analytics", "BQAA_BQCA_Analytics")
-  elif profile in _PROFILE_STEMS:
-    stems = (_PROFILE_STEMS[profile],)
-  else:
+    return ("adk", "bqca")
+  if profile in _PROFILE_STEMS:
+    return (profile,)
+  return None
+
+
+def _stem_markers_present(base_dir, stem):
+  """Return True if any PBIP item for *stem* exists directly under base_dir."""
+  return any(
+      (base_dir / name).exists()
+      for name in (
+          f"{stem}.pbip",
+          f"{stem}.SemanticModel",
+          f"{stem}.Report",
+      )
+  )
+
+
+def _resolve_project_root(pbi_root, stem):
+  """Locate *stem* directly under pbi_root or one level down (ZIP extract)."""
+  if _stem_markers_present(pbi_root, stem):
+    return pbi_root
+  nested = pbi_root / stem
+  if nested.is_dir() and _stem_markers_present(nested, stem):
+    return nested
+  return pbi_root
+
+
+def _detect_profiles_under_root(pbi_root):
+  """Detect 'adk', 'bqca', or 'all' under pbi_root (including ZIP extracts)."""
+  found = [
+      prof
+      for prof, stem in _PROFILE_STEMS.items()
+      if _stem_markers_present(_resolve_project_root(pbi_root, stem), stem)
+  ]
+  if len(found) == len(_PROFILE_STEMS):
+    return "all"
+  if len(found) == 1:
+    return found[0]
+  return None
+
+
+def validate_schemas(
+    schemas_dir, power_bi_root=None, *, profile="adk", _allow_subtree=False
+):
+  """Validate every generated JSON file against its declared $schema."""
+  profiles = _resolve_profiles(profile)
+  if profiles is None:
     return [f"Unsupported profile: {profile!r}"]
+  stems = tuple(_PROFILE_STEMS[p] for p in profiles)
 
   pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
   lock = _load_lock()
@@ -913,43 +1009,50 @@ def validate_schemas(schemas_dir, power_bi_root=None, *, profile="adk"):
   ]
 
   for stem in stems:
-    model_dir = pbi_root / f"{stem}.SemanticModel"
-    report_dir = pbi_root / f"{stem}.Report"
+    stem_root = _resolve_project_root(pbi_root, stem)
+    model_dir = stem_root / f"{stem}.SemanticModel"
+    report_dir = stem_root / f"{stem}.Report"
 
     # Validate .pbip file at the project root.
     pbip_name = f"{stem}.pbip"
-    pbip_path = pbi_root / pbip_name
+    pbip_path = stem_root / pbip_name
     if pbip_path.exists():
       obj = _read_json(pbip_path)
       schema_url = obj.get("$schema", "")
-      if schema_url and schema_url in schema_by_url:
+      if not schema_url:
+        errors.append(f"{pbip_name}: missing $schema")
+      elif schema_url in schema_by_url:
         _lock_path, schema = schema_by_url[schema_url]
         file_errors = _validate_file_against_schema(obj, schema, registry)
         for e in file_errors:
           errors.append(f"{pbip_name}: {e.message}")
-      elif schema_url:
+      else:
         errors.append(f"{pbip_name}: $schema '{schema_url}' not in pinned lock")
+    elif not _allow_subtree:
+      errors.append(f"{pbip_name}: file missing under {stem_root}")
 
     # Validate all JSON files under both item folders (includes
     # .platform, definition.pbir, definition.pbism, report.json,
     # version.json, pages.json, page.json, visual.json).
-    item_dirs = [d for d in (model_dir, report_dir) if d.exists()]
-    if not item_dirs:
-      if (
-          profile != "all"
-          and pbi_root.exists()
-          and (
-              (pbi_root / "definition").exists()
-              or (pbi_root / ".platform").exists()
-          )
-      ):
+    item_dirs = []
+    for folder in (model_dir, report_dir):
+      if folder.exists():
+        item_dirs.append(folder)
+      elif not _allow_subtree:
+        errors.append(f"{folder.name}: directory missing under {stem_root}")
+    if _allow_subtree and not item_dirs:
+      if not pbi_root.exists():
+        errors.append(f"{stem}: directory missing: {pbi_root}")
+      elif any(True for _ in _iter_json_files(pbi_root)):
         item_dirs = [pbi_root]
       else:
         errors.append(
             f"{stem}: SemanticModel and Report directories missing under"
             f" {pbi_root}"
         )
+
     for item_dir in item_dirs:
+      prefix = "" if item_dir == pbi_root else f"{item_dir.name}/"
       for rel, obj in _iter_json_files(item_dir):
         # Skip the theme file (structural checks only, handled below).
         if str(rel).endswith("BQAA.json") or str(rel).endswith(
@@ -964,36 +1067,62 @@ def validate_schemas(schemas_dir, power_bi_root=None, *, profile="adk"):
                 "fabric/item/report/definition/versionMetadata/1.0.0"
             )
         if schema_url not in schema_by_url:
-          errors.append(f"{rel}: $schema '{schema_url}' not in pinned lock")
+          errors.append(
+              f"{prefix}{rel}: $schema '{schema_url}' not in pinned lock"
+          )
           continue
         _lock_path, schema = schema_by_url[schema_url]
         file_errors = _validate_file_against_schema(obj, schema, registry)
         for e in file_errors:
-          errors.append(f"{rel}: {e.message}")
+          errors.append(f"{prefix}{rel}: {e.message}")
 
     # Theme JSON gets structural checks only.
+    theme_dir = (
+        report_dir
+        if report_dir.exists()
+        else (
+            pbi_root
+            if _allow_subtree and item_dirs == [pbi_root]
+            else report_dir
+        )
+    )
     theme_path = (
-        report_dir / "StaticResources" / "RegisteredResources" / "BQAA.json"
+        theme_dir / "StaticResources" / "RegisteredResources" / "BQAA.json"
     )
     if theme_path.exists():
       theme = _read_json(theme_path)
       for key in required_theme_keys:
         if key not in theme:
-          errors.append(f"Theme missing key: {key}")
+          errors.append(f"{theme_dir.name}: Theme missing key: {key}")
       if "dataColors" in theme:
         for c in theme["dataColors"]:
           if not hex_re.match(c):
-            errors.append(f"Theme dataColors: invalid hex '{c}'")
+            errors.append(
+                f"{theme_dir.name}: Theme dataColors: invalid hex '{c}'"
+            )
 
   return errors
 
 
-def validate_json_schemas(power_bi_root_or_schemas_dir, schemas_dir=None):
+def validate_json_schemas(
+    power_bi_root_or_schemas_dir, schemas_dir=None, *, profile=None
+):
   """Validate JSON schemas under a root directory (or with schemas_dir only)."""
   if schemas_dir is None:
-    return validate_schemas(power_bi_root_or_schemas_dir)
+    return validate_schemas(
+        power_bi_root_or_schemas_dir,
+        profile="adk" if profile is None else profile,
+    )
+  if profile is None:
+    detected = _detect_profiles_under_root(Path(power_bi_root_or_schemas_dir))
+    effective_profile = detected if detected is not None else "adk"
+  else:
+    effective_profile = profile
   return validate_schemas(
-      schemas_dir, power_bi_root=power_bi_root_or_schemas_dir
+      schemas_dir,
+      power_bi_root=power_bi_root_or_schemas_dir,
+      profile=effective_profile,
+      _allow_subtree=True,
   )
 
 
@@ -1011,7 +1140,7 @@ _TMDL_ANNOTATION_RE = re.compile(r"^\t\tannotation\s+(\S+)\s*=\s*(.*?)\s*$")
 _TMDL_FORMAT_STRING_RE = re.compile(r"^\t\tformatString:\s*(.*?)\s*$")
 _TMDL_REL_DECL_RE = re.compile(r"^relationship\s+(\S+)\s*$")
 _TMDL_REL_PROP_RE = re.compile(
-    r"^\t(fromColumn|toColumn|isActive):\s*(.+?)\s*$"
+    r"^\t(fromColumn|toColumn|isActive):\s*(.*?)\s*$"
 )
 # A line indented by exactly one tab starts the next table-level object.
 _TMDL_OBJECT_LINE_RE = re.compile(r"^\t\S")
@@ -2609,6 +2738,8 @@ def validate_parity(power_bi_root=None, looker_root=None):
 
 def validate_drift(profile="adk"):
   """Run generate_pbip.py --check to detect drift."""
+  if _resolve_profiles(profile) is None:
+    return [f"Unsupported profile: {profile!r}"]
   gen_path = POWER_BI_ROOT / "tools" / "generate_pbip.py"
   if not gen_path.exists():
     return ["generate_pbip.py not found — cannot check drift"]
@@ -2690,9 +2821,18 @@ def _parse_tmdl_relationships(text):
     if pm:
       key, val = pm.group(1), pm.group(2).strip()
       if key == "isActive":
-        current["isActive"] = val.lower() != "false"
+        if val == "true":
+          current["isActive"] = True
+        elif val == "false":
+          current["isActive"] = False
+        else:
+          current["isActive"] = None
+          current["invalid_isActive"] = val
       else:
         current[key] = val
+    elif line.startswith("\t") and line.strip().startswith("isActive"):
+      current["isActive"] = None
+      current["invalid_isActive"] = line.strip()
     elif (
         line and not line.startswith("\t") and not line.lstrip().startswith("/")
     ):
@@ -2729,9 +2869,15 @@ def validate_bqca_tmdl(power_bi_root=None):
   rel_text = tmdl_files.get("relationships.tmdl")
   if rel_text is not None:
     parsed_rels = _parse_tmdl_relationships(rel_text)
+    for rel in parsed_rels:
+      if "invalid_isActive" in rel:
+        errors.append(
+            "BQCA relationships.tmdl: invalid isActive value"
+            f" {rel['invalid_isActive']!r}"
+        )
     expected_rel = ("bqca_events_v1.event_date", "Date.Date", True)
     actual_rels = [
-        (r.get("fromColumn"), r.get("toColumn"), r.get("isActive", True))
+        (r.get("fromColumn"), r.get("toColumn"), r.get("isActive"))
         for r in parsed_rels
     ]
     if actual_rels != [expected_rel]:
@@ -2851,6 +2997,19 @@ def validate_bqca_tmdl(power_bi_root=None):
               f"bqca_events_v1.tmdl: prior measure '{mname}' must compute"
               f" {BQCA_KPI_PRIOR_SPAN_EXPR} and filter"
               f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE}"
+          )
+        expected_prior = BQCA_KPI_PRIOR_DAX[mname]
+        if dax != expected_prior:
+          errors.append(
+              f"bqca_events_v1.tmdl: prior measure '{mname}' DAX"
+              f" {dax!r} != {expected_prior!r}"
+          )
+      if mname in BQCA_KPI_CHANGE_DAX:
+        expected_chg = BQCA_KPI_CHANGE_DAX[mname]
+        if dax != expected_chg:
+          errors.append(
+              f"bqca_events_v1.tmdl: KPI change measure '{mname}' DAX"
+              f" {dax!r} != {expected_chg!r}"
           )
       if mname in BQCA_TOP_N_CHART_MEASURES:
         top_n = BQCA_TOP_N_CHART_MEASURES[mname]
@@ -3395,75 +3554,136 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
         if not f.get("isHiddenInViewMode") or not f.get("isLockedInViewMode"):
           errors.append("BQCA report window filter must be hidden and locked")
         flt_def = f.get("filter")
-        if not isinstance(flt_def, dict):
-          flt_def = {}
-        raw_from = flt_def.get("From")
-        alias_map = {
-            src.get("Name"): src.get("Entity")
-            for src in (raw_from if isinstance(raw_from, list) else [])
-            if isinstance(src, dict)
-        }
-        raw_where = flt_def.get("Where")
-        where = raw_where if isinstance(raw_where, list) else []
+        alias_map = {}
         pred_targets = []
         vals = []
-        for clause in where:
-          if not isinstance(clause, dict):
-            continue
-          cond = clause.get("Condition")
-          if not isinstance(cond, dict):
-            continue
-          in_cond = cond.get("In")
-          if not isinstance(in_cond, dict):
-            continue
-          raw_exprs = in_cond.get("Expressions")
-          for expr in raw_exprs if isinstance(raw_exprs, list) else []:
-            if not isinstance(expr, dict):
-              continue
-            col = expr.get("Column")
-            if not isinstance(col, dict):
-              continue
-            col_expr = col.get("Expression")
-            src_ref = (
-                col_expr.get("SourceRef")
-                if isinstance(col_expr, dict)
+        valid_shape = True
+        if not isinstance(flt_def, dict):
+          valid_shape = False
+        else:
+          raw_from = flt_def.get("From")
+          if isinstance(raw_from, list):
+            for src in raw_from:
+              if (
+                  isinstance(src, dict)
+                  and isinstance(src.get("Name"), str)
+                  and isinstance(src.get("Entity"), str)
+              ):
+                alias_map[src["Name"]] = src["Entity"]
+          raw_where = flt_def.get("Where")
+          if not isinstance(raw_where, list) or len(raw_where) != 1:
+            valid_shape = False
+          else:
+            clause = raw_where[0]
+            cond = clause.get("Condition") if isinstance(clause, dict) else None
+            in_cond = (
+                cond.get("In")
+                if isinstance(cond, dict) and set(cond) == {"In"}
                 else None
             )
-            src_alias = (
-                src_ref.get("Source") if isinstance(src_ref, dict) else None
-            )
-            pred_targets.append((alias_map.get(src_alias), col.get("Property")))
-          raw_vals = in_cond.get("Values")
-          for row in raw_vals if isinstance(raw_vals, list) else []:
-            if not isinstance(row, list):
-              continue
-            for item in row:
-              if not isinstance(item, dict):
-                continue
-              lit = item.get("Literal")
-              if isinstance(lit, dict):
-                vals.append(lit.get("Value"))
-        if pred_targets != [("Date", "Window")]:
+            if not isinstance(in_cond, dict):
+              valid_shape = False
+            else:
+              raw_exprs = in_cond.get("Expressions")
+              if not isinstance(raw_exprs, list) or len(raw_exprs) != 1:
+                valid_shape = False
+              else:
+                expr = raw_exprs[0]
+                col = expr.get("Column") if isinstance(expr, dict) else None
+                col_expr = (
+                    col.get("Expression") if isinstance(col, dict) else None
+                )
+                src_ref = (
+                    col_expr.get("SourceRef")
+                    if isinstance(col_expr, dict)
+                    else None
+                )
+                src_alias = (
+                    src_ref.get("Source") if isinstance(src_ref, dict) else None
+                )
+                if isinstance(col, dict) and isinstance(src_alias, str):
+                  pred_targets.append(
+                      (alias_map.get(src_alias), col.get("Property"))
+                  )
+                else:
+                  valid_shape = False
+              raw_vals = in_cond.get("Values")
+              if (
+                  not isinstance(raw_vals, list)
+                  or len(raw_vals) != 1
+                  or not isinstance(raw_vals[0], list)
+                  or len(raw_vals[0]) != 1
+              ):
+                valid_shape = False
+              else:
+                item = raw_vals[0][0]
+                lit = (
+                    item.get("Literal")
+                    if isinstance(item, dict) and set(item) == {"Literal"}
+                    else None
+                )
+                if isinstance(lit, dict) and set(lit) == {"Value"}:
+                  vals.append(lit.get("Value"))
+                else:
+                  valid_shape = False
+        if not valid_shape or pred_targets != [("Date", "Window")]:
           errors.append(
               f"BQCA report window predicate targets {pred_targets!r},"
               " expected [('Date', 'Window')]"
           )
-        if vals != ["'Current'"]:
+        if not valid_shape or vals != ["'Current'"]:
           errors.append(
               f"BQCA report window filter values {vals!r} != [\"'Current'\"]"
           )
 
   events_tmdl_path = model_dir / "definition" / "tables" / "bqca_events_v1.tmdl"
-  if events_tmdl_path.exists():
+  if not events_tmdl_path.exists():
+    errors.append(
+        "BQCA model missing tables/bqca_events_v1.tmdl — cannot verify"
+        " scorecard parity"
+    )
+  else:
     parsed_measures = {
         m["name"]: m.get("dax", "")
         for m in _parse_tmdl_measures(_read_text(events_tmdl_path))
     }
-    for page_entry in contracts.product.get("pages") or []:
-      for sc in page_entry.get("scorecards") or []:
+    raw_pages = (
+        contracts.product.get("pages")
+        if isinstance(contracts.product, dict)
+        else None
+    )
+    if not isinstance(raw_pages, list):
+      errors.append("BQCA product contract missing list 'pages'")
+      raw_pages = []
+    seen_sc_ids = set()
+    for page_entry in raw_pages:
+      if not isinstance(page_entry, dict):
+        errors.append("BQCA product contract page entry must be a dict")
+        continue
+      raw_scs = page_entry.get("scorecards")
+      if raw_scs is not None and not isinstance(raw_scs, list):
+        errors.append("BQCA product contract page scorecards must be a list")
+        continue
+      for sc in raw_scs or []:
+        if not isinstance(sc, dict):
+          errors.append("BQCA product contract scorecard entry must be a dict")
+          continue
         sc_id = sc.get("id")
         expected_field = sc.get("field")
         expected_agg = sc.get("aggregation")
+        if (
+            not isinstance(sc_id, str)
+            or not isinstance(expected_field, str)
+            or not isinstance(expected_agg, str)
+        ):
+          errors.append(
+              f"BQCA product contract scorecard has invalid fields: {sc!r}"
+          )
+          continue
+        if sc_id in seen_sc_ids:
+          errors.append(f"BQCA product contract duplicate scorecard '{sc_id}'")
+          continue
+        seen_sc_ids.add(sc_id)
         allowed_funcs = _BQCA_CONTRACT_AGG_TO_DAX.get(expected_agg)
         bound = BQCA_CARD_MEASURES.get(sc_id)
         if not bound or allowed_funcs is None:
@@ -3491,6 +3711,14 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
               f" {actual_func}({actual_field}), contract requires"
               f" {expected_agg}({expected_field})"
           )
+    expected_sc_ids = set(BQCA_CARD_MEASURES)
+    if seen_sc_ids != expected_sc_ids:
+      missing_scs = sorted(expected_sc_ids - seen_sc_ids)
+      extra_scs = sorted(seen_sc_ids - expected_sc_ids)
+      errors.append(
+          f"BQCA contract scorecards mismatch (missing={missing_scs},"
+          f" extra={extra_scs})"
+      )
 
   errors.extend(_check_action_buttons(report_dir))
   errors.extend(_check_card_selectors(report_dir))
@@ -3553,11 +3781,8 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
 
 def run_validation(schemas_dir=None, skip_schemas=False, profile="adk"):
   """Run all validation checks and return a list of errors."""
-  if profile == "all":
-    profiles = ("adk", "bqca")
-  elif profile in _PROFILE_STEMS:
-    profiles = (profile,)
-  else:
+  profiles = _resolve_profiles(profile)
+  if profiles is None:
     return [f"Unsupported profile: {profile!r}"]
 
   all_errors = []
