@@ -25,13 +25,14 @@ from pathlib import Path
 import re
 import sys
 from types import ModuleType
-from typing import Sequence
+from typing import Any, Sequence
 import unicodedata
 import zipfile
 
 TOOLS_DIR = Path(__file__).resolve().parent
 
 BUNDLE_REL_PATH = "docs/pbip-bundle.js"
+BQCA_BUNDLE_REL_PATH = "docs/bqca-pbip-bundle.js"
 BUNDLE_HEADER = """\
 // Copyright 2026 Google LLC
 //
@@ -49,9 +50,13 @@ BUNDLE_HEADER = """\
 
 """
 BUNDLE_PREFIX = BUNDLE_HEADER + "window.BQAA_PBIP_BUNDLE = Object.freeze("
+BQCA_BUNDLE_PREFIX = (
+    BUNDLE_HEADER + "window.BQAA_BQCA_PBIP_BUNDLE = Object.freeze("
+)
 BUNDLE_SUFFIX = ");\n"
 ZIP_FIXED_DATETIME = (2026, 1, 1, 0, 0, 0)
 ZIP_ROOT_PREFIX = "BQAA_Agent_Analytics"
+BQCA_ZIP_ROOT_PREFIX = "BQAA_BQCA_Analytics"
 
 
 def _load_sibling_module(name: str) -> ModuleType | None:
@@ -103,26 +108,61 @@ PBIR_SCHEMA = (
 
 MODEL_FOLDER_NAME = "BQAA_Agent_Analytics.SemanticModel"
 REPORT_FOLDER_NAME = "BQAA_Agent_Analytics.Report"
+BQCA_MODEL_FOLDER_NAME = "BQAA_BQCA_Analytics.SemanticModel"
+BQCA_REPORT_FOLDER_NAME = "BQAA_BQCA_Analytics.Report"
 
 # Spec inputs the generator cannot run without.  A missing one is an error (or
 # drift), never a reason to silently skip half of the generated project.
 REQUIRED_SPEC_RELS = ("spec/semantic_model.yaml", "spec/report_visuals.yaml")
+BQCA_REQUIRED_SPEC_RELS = (
+    "spec/bqca_semantic_model.yaml",
+    "spec/bqca_report_visuals.yaml",
+)
 
 
-def build_core_files() -> dict[str, str]:
+def _profile_config(profile: str) -> dict[str, str]:
+  """Return folder, bundle, display name, and stem settings for *profile*."""
+  if profile == "adk":
+    return {
+        "stem": ZIP_ROOT_PREFIX,
+        "display_name": pbip_common.DISPLAY_NAME,
+        "model_folder": MODEL_FOLDER_NAME,
+        "report_folder": REPORT_FOLDER_NAME,
+        "bundle_rel": BUNDLE_REL_PATH,
+        "bundle_prefix": BUNDLE_PREFIX,
+        "default_table": "agent_events",
+    }
+  if profile == "bqca":
+    return {
+        "stem": BQCA_ZIP_ROOT_PREFIX,
+        "display_name": pbip_common.BQCA_DISPLAY_NAME,
+        "model_folder": BQCA_MODEL_FOLDER_NAME,
+        "report_folder": BQCA_REPORT_FOLDER_NAME,
+        "bundle_rel": BQCA_BUNDLE_REL_PATH,
+        "bundle_prefix": BQCA_BUNDLE_PREFIX,
+        "default_table": "bqca_prompt_response_logs",
+    }
+  raise ValueError(f"Unsupported profile {profile!r}; expected 'adk' or 'bqca'")
+
+
+def build_core_files(profile: str = "adk") -> dict[str, str]:
   """Build the root .pbip shortcut and item metadata (.platform, .pbism, .pbir)."""
-  display_name = pbip_common.DISPLAY_NAME
+  cfg = _profile_config(profile)
+  stem = cfg["stem"]
+  display_name = cfg["display_name"]
+  model_folder = cfg["model_folder"]
+  report_folder = cfg["report_folder"]
   files: dict[str, str] = {}
 
-  files["BQAA_Agent_Analytics.pbip"] = pbip_common.dump_json(
+  files[f"{stem}.pbip"] = pbip_common.dump_json(
       {
           "$schema": PBIP_SCHEMA,
           "version": "1.0",
-          "artifacts": [{"report": {"path": REPORT_FOLDER_NAME}}],
+          "artifacts": [{"report": {"path": report_folder}}],
       }
   )
 
-  files[f"{MODEL_FOLDER_NAME}/.platform"] = pbip_common.dump_json(
+  files[f"{model_folder}/.platform"] = pbip_common.dump_json(
       {
           "$schema": PLATFORM_SCHEMA,
           "metadata": {
@@ -132,13 +172,13 @@ def build_core_files() -> dict[str, str]:
           "config": {
               "version": "2.0",
               "logicalId": pbip_common.stable_uuid(
-                  "platform", "SemanticModel", "BQAA_Agent_Analytics"
+                  "platform", "SemanticModel", stem
               ),
           },
       }
   )
 
-  files[f"{MODEL_FOLDER_NAME}/definition.pbism"] = pbip_common.dump_json(
+  files[f"{model_folder}/definition.pbism"] = pbip_common.dump_json(
       {
           "$schema": PBISM_SCHEMA,
           "version": "4.0",
@@ -146,7 +186,7 @@ def build_core_files() -> dict[str, str]:
       }
   )
 
-  files[f"{REPORT_FOLDER_NAME}/.platform"] = pbip_common.dump_json(
+  files[f"{report_folder}/.platform"] = pbip_common.dump_json(
       {
           "$schema": PLATFORM_SCHEMA,
           "metadata": {
@@ -155,18 +195,16 @@ def build_core_files() -> dict[str, str]:
           },
           "config": {
               "version": "2.0",
-              "logicalId": pbip_common.stable_uuid(
-                  "platform", "Report", "BQAA_Agent_Analytics"
-              ),
+              "logicalId": pbip_common.stable_uuid("platform", "Report", stem),
           },
       }
   )
 
-  files[f"{REPORT_FOLDER_NAME}/definition.pbir"] = pbip_common.dump_json(
+  files[f"{report_folder}/definition.pbir"] = pbip_common.dump_json(
       {
           "$schema": PBIR_SCHEMA,
           "version": "4.0",
-          "datasetReference": {"byPath": {"path": f"../{MODEL_FOLDER_NAME}"}},
+          "datasetReference": {"byPath": {"path": f"../{model_folder}"}},
       }
   )
 
@@ -180,13 +218,16 @@ def _normalize_item_key(rel_path: str, item_folder: str) -> str:
   return f"{item_folder}/{clean}"
 
 
-def build_pbip_bundle_js(pbip_files: dict[str, str]) -> str:
-  """Build docs/pbip-bundle.js with the generated PBIP files for browser ZIP packaging."""
+def build_pbip_bundle_js(
+    pbip_files: dict[str, str], *, profile: str = "adk"
+) -> str:
+  """Build the browser ZIP-packaging JS bundle for the given profile."""
+  cfg = _profile_config(profile)
   ordered = {
-      k: pbip_files[k] for k in sorted(pbip_files) if k != BUNDLE_REL_PATH
+      k: pbip_files[k] for k in sorted(pbip_files) if k != cfg["bundle_rel"]
   }
   payload = json.dumps(ordered, indent=2, ensure_ascii=False)
-  return f"{BUNDLE_PREFIX}{payload}{BUNDLE_SUFFIX}"
+  return f"{cfg['bundle_prefix']}{payload}{BUNDLE_SUFFIX}"
 
 
 def rewrite_expressions_parameters(
@@ -298,29 +339,39 @@ def rewrite_expressions_parameters(
   return updated
 
 
+_DEFAULT_TABLE: Any = object()
+
+
 def write_pbip_zip(
     output_zip: Path | str,
     *,
     project: str = "test-project-0728-467323",
     dataset: str = "bqaa_fixture_adk_1_27_0",
-    table: str = "agent_events",
+    table: str = _DEFAULT_TABLE,
     billing_project: str | None = None,
     window_end: str = "auto",
     lookback_days: int = 90,
     use_storage_api: bool = True,
     power_bi_root: Path | None = None,
     looker_root: Path | None = None,
+    profile: str = "adk",
 ) -> Path:
   """Generate a deterministic, pre-configured PBIP .zip archive."""
-  all_files = generate_all(power_bi_root=power_bi_root, looker_root=looker_root)
-  pbip_files = {k: v for k, v in all_files.items() if k != BUNDLE_REL_PATH}
-  expr_key = f"{MODEL_FOLDER_NAME}/definition/expressions.tmdl"
+  cfg = _profile_config(profile)
+  resolved_table = cfg["default_table"] if table is _DEFAULT_TABLE else table
+  all_files = generate_all(
+      power_bi_root=power_bi_root,
+      looker_root=looker_root,
+      profile=profile,
+  )
+  pbip_files = {k: v for k, v in all_files.items() if k != cfg["bundle_rel"]}
+  expr_key = f"{cfg['model_folder']}/definition/expressions.tmdl"
   # Fail before the destination is touched if the generated project lacks a
   # file the archive cannot be correct without.  The parameter defaults are
   # rewritten in expressions.tmdl, so a project without it must not be zipped
   # as if it had been configured.
   missing_files = sorted(
-      (set(build_core_files()) | {expr_key}) - set(pbip_files)
+      (set(build_core_files(profile=profile)) | {expr_key}) - set(pbip_files)
   )
   if missing_files:
     raise FileNotFoundError(
@@ -331,7 +382,7 @@ def write_pbip_zip(
       pbip_files[expr_key],
       project=project,
       dataset=dataset,
-      table=table,
+      table=resolved_table,
       billing_project=billing_project,
       window_end=window_end,
       lookback_days=lookback_days,
@@ -344,7 +395,7 @@ def write_pbip_zip(
       out_path, mode="w", compression=zipfile.ZIP_DEFLATED
   ) as zf:
     for rel_path in sorted(pbip_files):
-      arcname = f"{ZIP_ROOT_PREFIX}/{rel_path}"
+      arcname = f"{cfg['stem']}/{rel_path}"
       info = zipfile.ZipInfo(filename=arcname, date_time=ZIP_FIXED_DATETIME)
       info.compress_type = zipfile.ZIP_DEFLATED
       info.external_attr = 0o644 << 16
@@ -355,11 +406,49 @@ def write_pbip_zip(
   return out_path
 
 
+def _generate_bqca_all(
+    pbi_root: Path,
+    lkr_root: Path,
+) -> dict[str, str]:
+  """Generate the complete BQCA PBIP file map (relative to pbi_root -> text)."""
+  for spec_rel in BQCA_REQUIRED_SPEC_RELS:
+    spec_path = pbi_root / spec_rel
+    if not spec_path.is_file():
+      raise FileNotFoundError(f"Missing required spec: {spec_path}")
+  pbip_model = _require_sibling_module("pbip_model")
+  pbip_report = _require_sibling_module("pbip_report")
+
+  contracts = pbip_common.load_bqca_contracts(looker_root=lkr_root)
+  files = build_core_files(profile="bqca")
+
+  model_spec = pbip_common.load_spec(
+      "bqca_semantic_model.yaml", power_bi_root=pbi_root
+  )
+  model_files = pbip_model.build_bqca_model(contracts, model_spec)
+  for k in sorted(model_files):
+    norm_k = _normalize_item_key(k, BQCA_MODEL_FOLDER_NAME)
+    files[norm_k] = model_files[k]
+
+  visuals_spec = pbip_common.load_spec(
+      "bqca_report_visuals.yaml", power_bi_root=pbi_root
+  )
+  report_files = pbip_report.build_bqca_report(
+      contracts, visuals_spec, model_spec
+  )
+  for k in sorted(report_files):
+    norm_k = _normalize_item_key(k, BQCA_REPORT_FOLDER_NAME)
+    files[norm_k] = report_files[k]
+
+  files[BQCA_BUNDLE_REL_PATH] = build_pbip_bundle_js(files, profile="bqca")
+  return {k: files[k] for k in sorted(files)}
+
+
 def generate_all(
     power_bi_root: Path | None = None,
     looker_root: Path | None = None,
     *,
     enforce_oracle_lock: bool = True,
+    profile: str = "adk",
 ) -> dict[str, str]:
   """Generate the complete PBIP file map (relative to power_bi_root -> text).
 
@@ -370,6 +459,7 @@ def generate_all(
     enforce_oracle_lock: Refuse to generate when the cited oracle SQL differs
       from the reviewed lock (spec/oracle_lock.json).  Only the drift check and
       the explicit --accept-oracle-changes flow turn this off.
+    profile: Which template profile to generate ('adk', 'bqca', or 'all').
 
   Returns:
     Relative path -> file text for every generated file.
@@ -385,6 +475,22 @@ def generate_all(
       looker_root if looker_root is not None else pbip_common.LOOKER_ROOT
   )
 
+  if profile == "bqca":
+    return _generate_bqca_all(pbi_root, lkr_root)
+  if profile == "all":
+    combined = generate_all(
+        power_bi_root=pbi_root,
+        looker_root=lkr_root,
+        enforce_oracle_lock=enforce_oracle_lock,
+        profile="adk",
+    )
+    combined.update(_generate_bqca_all(pbi_root, lkr_root))
+    return {k: combined[k] for k in sorted(combined)}
+  if profile != "adk":
+    raise ValueError(
+        f"Unsupported profile {profile!r}; expected 'adk', 'bqca', or 'all'"
+    )
+
   for spec_rel in REQUIRED_SPEC_RELS:
     spec_path = pbi_root / spec_rel
     if not spec_path.is_file():
@@ -393,7 +499,7 @@ def generate_all(
   pbip_report = _require_sibling_module("pbip_report")
 
   contracts = pbip_common.load_contracts(looker_root=lkr_root)
-  files = build_core_files()
+  files = build_core_files(profile="adk")
 
   model_spec = pbip_common.load_spec(
       "semantic_model.yaml", power_bi_root=pbi_root
@@ -417,32 +523,36 @@ def generate_all(
     norm_k = _normalize_item_key(k, REPORT_FOLDER_NAME)
     files[norm_k] = report_files[k]
 
-  files[BUNDLE_REL_PATH] = build_pbip_bundle_js(files)
+  files[BUNDLE_REL_PATH] = build_pbip_bundle_js(files, profile="adk")
 
   return {k: files[k] for k in sorted(files)}
 
 
-def _list_existing_item_files(pbi_root: Path) -> set[str]:
-  """List existing files under the two generated item folders (ignoring .pbi/)."""
+def _list_existing_item_files(pbi_root: Path, profile: str = "adk") -> set[str]:
+  """List existing files under the generated item folders (ignoring .pbi/)."""
+  profiles = ("adk", "bqca") if profile == "all" else (profile,)
   found: set[str] = set()
-  pbip_file = pbi_root / "BQAA_Agent_Analytics.pbip"
-  if pbip_file.is_file():
-    found.add("BQAA_Agent_Analytics.pbip")
-  bundle_file = pbi_root / BUNDLE_REL_PATH
-  if bundle_file.is_file():
-    found.add(BUNDLE_REL_PATH)
+  for prof in profiles:
+    cfg = _profile_config(prof)
+    pbip_name = f"{cfg['stem']}.pbip"
+    pbip_file = pbi_root / pbip_name
+    if pbip_file.is_file():
+      found.add(pbip_name)
+    bundle_file = pbi_root / cfg["bundle_rel"]
+    if bundle_file.is_file():
+      found.add(cfg["bundle_rel"])
 
-  for folder_name in (MODEL_FOLDER_NAME, REPORT_FOLDER_NAME):
-    item_dir = pbi_root / folder_name
-    if not item_dir.exists():
-      continue
-    for path in sorted(item_dir.rglob("*")):
-      if not path.is_file():
+    for folder_name in (cfg["model_folder"], cfg["report_folder"]):
+      item_dir = pbi_root / folder_name
+      if not item_dir.exists():
         continue
-      rel = path.relative_to(pbi_root).as_posix()
-      if ".pbi" in rel.split("/"):
-        continue
-      found.add(rel)
+      for path in sorted(item_dir.rglob("*")):
+        if not path.is_file():
+          continue
+        rel = path.relative_to(pbi_root).as_posix()
+        if ".pbi" in rel.split("/"):
+          continue
+        found.add(rel)
   return found
 
 
@@ -509,6 +619,7 @@ def write_generated_files(
     looker_root: Path | None = None,
     *,
     accept_oracle: bool = False,
+    profile: str = "adk",
 ) -> dict[str, str]:
   """Write all generated files and remove stale files under item folders.
 
@@ -518,6 +629,7 @@ def write_generated_files(
       checkout).
     accept_oracle: Re-record the reviewed oracle lock first.  Without it the
       write refuses to run when the oracle SQL differs from the lock.
+    profile: Which template profile to write ('adk', 'bqca', or 'all').
 
   Returns:
     Relative path -> text for every file written.
@@ -526,9 +638,15 @@ def write_generated_files(
       power_bi_root if power_bi_root is not None else pbip_common.POWER_BI_ROOT
   )
   if accept_oracle:
+    if profile == "bqca":
+      raise ValueError(
+          "--accept-oracle-changes does not apply to --profile bqca"
+      )
     accept_oracle_changes(power_bi_root=pbi_root, looker_root=looker_root)
-  expected = generate_all(power_bi_root=pbi_root, looker_root=looker_root)
-  existing = _list_existing_item_files(pbi_root)
+  expected = generate_all(
+      power_bi_root=pbi_root, looker_root=looker_root, profile=profile
+  )
+  existing = _list_existing_item_files(pbi_root, profile=profile)
 
   # Remove stale files under the generated item folders.
   for stale_rel in sorted(existing - set(expected)):
@@ -550,14 +668,25 @@ def write_generated_files(
 def check_generated_files(
     power_bi_root: Path | None = None,
     looker_root: Path | None = None,
+    *,
+    profile: str = "adk",
 ) -> list[str]:
   """Compare generated files against disk (CRLF normalized to LF). Return diff summaries."""
   pbi_root = Path(
       power_bi_root if power_bi_root is not None else pbip_common.POWER_BI_ROOT
   )
+  req_specs: list[str] = []
+  if profile in ("adk", "all"):
+    req_specs.extend(REQUIRED_SPEC_RELS)
+  if profile in ("bqca", "all"):
+    req_specs.extend(BQCA_REQUIRED_SPEC_RELS)
+  if not req_specs:
+    raise ValueError(
+        f"Unsupported profile {profile!r}; expected 'adk', 'bqca', or 'all'"
+    )
   missing_specs = [
       f"MISSING: {spec_rel}"
-      for spec_rel in REQUIRED_SPEC_RELS
+      for spec_rel in req_specs
       if not (pbi_root / spec_rel).is_file()
   ]
   if missing_specs:
@@ -565,12 +694,19 @@ def check_generated_files(
 
   # The reviewed oracle lock comes first so its findings survive the cap on
   # the number of reported differences below.
-  diffs: list[str] = oracle_lock_problems(pbi_root, looker_root)
+  diffs: list[str] = (
+      oracle_lock_problems(pbi_root, looker_root)
+      if profile in ("adk", "all")
+      else []
+  )
 
   expected = generate_all(
-      power_bi_root=pbi_root, looker_root=looker_root, enforce_oracle_lock=False
+      power_bi_root=pbi_root,
+      looker_root=looker_root,
+      enforce_oracle_lock=False,
+      profile=profile,
   )
-  existing = _list_existing_item_files(pbi_root)
+  existing = _list_existing_item_files(pbi_root, profile=profile)
 
   for missing_rel in sorted(set(expected) - existing):
     diffs.append(f"MISSING: {missing_rel}")
@@ -621,11 +757,21 @@ def main(argv: Sequence[str] | None = None) -> int:
   mode.add_argument(
       "--print-sql",
       action="store_true",
-      help="Print the rendered events_v1 BigQuery SQL for the given date window.",
+      help="Print the rendered events BigQuery SQL for the given date window.",
   )
   mode.add_argument(
       "--output-zip",
       help="Write a pre-configured PBIP .zip archive to the given file path.",
+  )
+  parser.add_argument(
+      "--profile",
+      choices=("adk", "bqca", "all"),
+      default="adk",
+      help=(
+          "Dashboard profile: 'adk' (8-page ADK template, default), 'bqca'"
+          " (7-page tool-free BQCA Prompt & Response Logging template), or"
+          " 'all' (with --write or --check)."
+      ),
   )
   parser.add_argument(
       "--window-end",
@@ -649,8 +795,11 @@ def main(argv: Sequence[str] | None = None) -> int:
   )
   parser.add_argument(
       "--table",
-      default="agent_events",
-      help="BigQuery table ID.",
+      default=None,
+      help=(
+          "BigQuery table ID (defaults to 'agent_events' for adk or"
+          " 'bqca_prompt_response_logs' for bqca)."
+      ),
   )
   parser.add_argument(
       "--billing-project",
@@ -661,7 +810,10 @@ def main(argv: Sequence[str] | None = None) -> int:
       "--use-storage-api",
       choices=("true", "false"),
       default="true",
-      help="Whether GoogleBigQuery.Database uses the Storage Read API (default: true).",
+      help=(
+          "Whether GoogleBigQuery.Database uses the Storage Read API"
+          " (default: true)."
+      ),
   )
   parser.add_argument(
       "--accept-oracle-changes",
@@ -677,6 +829,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
   if args.accept_oracle_changes and not args.write:
     parser.error("--accept-oracle-changes is only valid with --write")
+  if args.accept_oracle_changes and args.profile == "bqca":
+    parser.error("--accept-oracle-changes is only valid with --profile adk/all")
+  if args.profile == "all" and (args.print_sql or args.output_zip):
+    parser.error("--profile all is only valid with --write or --check")
 
   if args.print_sql:
     pbip_model = _require_sibling_module("pbip_model")
@@ -691,11 +847,21 @@ def main(argv: Sequence[str] | None = None) -> int:
       parser.error(f"--lookback-days must be in 1..366, got {lookback}")
     current_start = anchor - datetime.timedelta(days=lookback - 1)
     load_start = current_start - datetime.timedelta(days=lookback)
+    resolved_table = (
+        args.table
+        if args.table is not None
+        else _profile_config(args.profile)["default_table"]
+    )
+    render_fn = (
+        pbip_model.render_bqca_events_sql
+        if args.profile == "bqca"
+        else pbip_model.render_events_sql
+    )
     try:
-      sql = pbip_model.render_events_sql(
+      sql = render_fn(
           args.project,
           args.dataset,
-          args.table,
+          resolved_table,
           load_start=load_start,
           anchor=anchor,
       )
@@ -708,15 +874,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
   try:
     if args.output_zip:
+      resolved_table = (
+          args.table
+          if args.table is not None
+          else _profile_config(args.profile)["default_table"]
+      )
       write_pbip_zip(
           args.output_zip,
           project=args.project,
           dataset=args.dataset,
-          table=args.table,
+          table=resolved_table,
           billing_project=args.billing_project or args.project,
           window_end=args.window_end or "auto",
           lookback_days=int(args.lookback_days),
           use_storage_api=str(args.use_storage_api).lower() == "true",
+          profile=args.profile,
       )
       return 0
     if args.write:
@@ -728,10 +900,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         for change in changes:
           sys.stdout.write(f"  {change}\n")
-      write_generated_files()
+      write_generated_files(profile=args.profile)
       return 0
     if args.check:
-      diffs = check_generated_files()
+      diffs = check_generated_files(profile=args.profile)
       if diffs:
         sys.stderr.write(f"PBIP drift detected ({len(diffs)} difference(s)):\n")
         for item in diffs:
