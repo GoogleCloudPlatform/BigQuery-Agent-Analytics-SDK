@@ -3076,6 +3076,15 @@ _GLOBAL_URL = (
     "locations/global/publishers/google/models/gemini-3.8-flash"
 )
 
+# `analytics` as a whole name next to a qualifier dot on either side,
+# quoted or not (hyphens count as part of a name, as in project IDs): a
+# dataset reference in the SQL would tie the job to the dataset location.
+_ANALYTICS_DATASET_QUALIFIER_RE = re.compile(
+    r"(?:\.\s*`?analytics(?![A-Za-z0-9_-])|"
+    r"(?<![A-Za-z0-9_-])`?analytics`?\s*\.)",
+    re.IGNORECASE,
+)
+
 
 class TestDefaultEndpointInSql:
   """The endpoint each AI.GENERATE caller puts in its SQL, by location."""
@@ -3171,6 +3180,106 @@ class TestDefaultEndpointInSql:
   def test_judge_output_cap_leaves_room_for_thinking(self):
     assert '"maxOutputTokens": 2048' in self._judge(self._client("US"))
 
+  @pytest.mark.parametrize(
+      "sql, expected_match",
+      [
+          pytest.param(
+              "FROM test-project.analytics",
+              True,
+              id="dataset_only_unquoted",
+          ),
+          pytest.param(
+              "FROM `test-project.analytics`",
+              True,
+              id="dataset_only_quoted_path",
+          ),
+          pytest.param(
+              "FROM `test-project`.`analytics`",
+              True,
+              id="dataset_only_separate_quotes",
+          ),
+          pytest.param(
+              "FROM test-project.analytics .agent_events",
+              True,
+              id="spaced_dot_unquoted",
+          ),
+          pytest.param(
+              "FROM `test-project.analytics` .`agent_events`",
+              True,
+              id="spaced_dot_quoted_path",
+          ),
+          pytest.param(
+              "FROM analytics .agent_events",
+              True,
+              id="spaced_dot_two_part",
+          ),
+          pytest.param(
+              "FROM test-project.analytics.agent_events",
+              True,
+              id="three_part_unquoted",
+          ),
+          pytest.param(
+              "FROM `test-project`.`analytics`.agent_events",
+              True,
+              id="three_part_separate_quotes",
+          ),
+          pytest.param(
+              "FROM analytics.agent_events",
+              True,
+              id="two_part_unquoted",
+          ),
+          pytest.param(
+              "FROM `analytics`.agent_events",
+              True,
+              id="two_part_quoted_dataset",
+          ),
+          pytest.param(
+              "FROM ANALYTICS.AGENT_EVENTS",
+              True,
+              id="uppercase",
+          ),
+          pytest.param(
+              "FROM UNNEST(@judge_inputs)",
+              False,
+              id="judge_unnest",
+          ),
+          pytest.param(
+              "FROM my_analytics.agent_events",
+              False,
+              id="dataset_suffix",
+          ),
+          pytest.param(
+              "FROM analytics_v2.agent_events",
+              False,
+              id="dataset_version_suffix",
+          ),
+          pytest.param(
+              "FROM `analytics-v2`.t",
+              False,
+              id="hyphenated_quoted_dataset",
+          ),
+          pytest.param(
+              "FROM `test-project.analytics-v2`",
+              False,
+              id="hyphenated_dataset_after_dot",
+          ),
+          pytest.param(
+              "FROM acme-analytics.ds.t",
+              False,
+              id="hyphenated_project_suffix",
+          ),
+          pytest.param("SELECT 'analytics'", False, id="bare_string_literal"),
+          pytest.param("SELECT analytics_score", False, id="column_name"),
+          pytest.param(
+              "The analytics output has no dataset reference",
+              False,
+              id="prose_without_dot",
+          ),
+      ],
+  )
+  def test_analytics_dataset_qualifier_pattern(self, sql, expected_match):
+    assert bool(_ANALYTICS_DATASET_QUALIFIER_RE.search(sql)) is expected_match
+
   def test_dataset_free_failure_judge_keeps_default_job_location(self):
     """No client location: global endpoint, no job location.
 
@@ -3201,8 +3310,7 @@ class TestDefaultEndpointInSql:
 
     sql = query.call_args.args[0]
     assert "FROM UNNEST(@judge_inputs)" in sql
-    # Reject unquoted and separately quoted analytics dataset qualifiers.
-    assert not re.search(r"`?analytics`?\.", sql, re.IGNORECASE)
+    assert not _ANALYTICS_DATASET_QUALIFIER_RE.search(sql)
     assert f"endpoint => '{_GLOBAL_URL}'" in sql
     assert "location" not in query.call_args.kwargs
     assert bq_client.location is None
