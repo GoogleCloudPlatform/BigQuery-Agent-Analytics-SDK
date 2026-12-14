@@ -2821,6 +2821,101 @@ class TestExtractConversation:
         {"role": "agent", "text": "Twelve tickets are open."},
     ]
 
+  @pytest.mark.parametrize(
+      "pending_row",
+      [
+          "call: lookup",
+          "resp: lookup",
+          "text: ''",
+          "Executable code (PY): x",
+      ],
+  )
+  def test_empty_retry_completes_separate_pending_row(self, pending_row):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "How many tickets are open?"}
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Let me check.'"},
+            agent="root",
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"response": pending_row}, agent="root"),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Twelve tickets are open."},
+            agent="support",
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="Twelve tickets are open.",
+        total_latency_ms=None,
+        session_id="separate-pending-row",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert resolved["response"] == "Twelve tickets are open."
+    assert resolved["answered_by"] == "support"
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "How many tickets are open?"},
+        {"role": "agent", "text": "Twelve tickets are open."},
+    ]
+
+  def test_nullable_agents_do_not_break_multi_turn_resolution(self):
+    pd = pytest.importorskip("pandas")
+    agents = pd.Series(["root", "support"], dtype="string")
+    agents.iloc[0] = pd.NA
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "First question"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "First answer"}, agent=agents.iloc[0]
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Second question"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Second answer"},
+            agent=agents.iloc[1],
+        ),
+    ]
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response="Second answer",
+        total_latency_ms=None,
+        session_id="nullable-agent",
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert resolved["response"] == "Second answer"
+    assert resolved["answered_by"] == "support"
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "First question"},
+        {"role": "agent", "text": "First answer"},
+        {"role": "user", "text": "Second question"},
+        {"role": "agent", "text": "Second answer"},
+    ]
+    missing_agent_trace = SimpleNamespace(
+        spans=[
+            _FakeConvSpan(
+                "LLM_RESPONSE", {"response": "Answer"}, agent=agents.iloc[0]
+            )
+        ]
+    )
+    assert get_responding_agent(missing_agent_trace) == "unknown"
+
   def test_pending_tool_call_without_retry_keeps_conversation(self):
     trace = _FakeTrace(
         [

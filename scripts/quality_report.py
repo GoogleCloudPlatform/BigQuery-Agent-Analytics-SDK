@@ -520,6 +520,36 @@ def _model_turn_answer(text):
   return text
 
 
+def _model_turn_kind(text):
+  """Classify an ADK model turn as an answer, call, or empty row."""
+  if _parse_model_turn is not None:
+    try:
+      turn = _parse_model_turn(text)
+      if turn is not None:
+        if turn.has_call:
+          return "call"
+        return "answer" if any(part.strip() for part in turn.texts) else "empty"
+    except Exception:
+      pass
+
+  if _model_turn_has_call(text):
+    return "call"
+  parts = text.rstrip().split(" | ")
+  has_answer = False
+  for part in parts:
+    if part.startswith("text: '") and part.endswith("'"):
+      has_answer = has_answer or bool(part[len("text: '") : -1].strip())
+    elif part == "None" or part == "other" or part.startswith("resp:"):
+      continue
+    elif part.startswith("Executable code (") or part.startswith(
+        "Code execution result ("
+    ):
+      continue
+    else:
+      return "answer" if text.strip() else "empty"
+  return "answer" if has_answer else "empty"
+
+
 def _inject_golden_summary(report, golden_metadata):
   """Enrich a quality-report dict with golden-match data.
 
@@ -755,13 +785,18 @@ def get_user_input(trace) -> str:
   return result
 
 
+def _agent_name(agent) -> str:
+  """Return a usable agent name without truth-testing nullable scalars."""
+  return agent if isinstance(agent, str) and agent else "unknown"
+
+
 def get_responding_agent(trace) -> str:
   for span in reversed(trace.spans):
     if span.event_type == "LLM_RESPONSE":
       content = span.content
       resp = _response_text(content)
       if isinstance(content, Mapping) and resp and not resp.startswith("call:"):
-        return span.agent or "unknown"
+        return _agent_name(span.agent)
   return "no_response"
 
 
@@ -930,6 +965,12 @@ def _extract_conversation(trace, with_details=False):
 
     response_text = ""
     response_agent = None
+    response_pending = False
+    for span in trace.spans[span_idx:end_idx]:
+      if span.event_type == "LLM_RESPONSE":
+        text = _response_text(span.content)
+        response_pending = _model_turn_kind(text) != "answer"
+
     # Walk backwards to find the last substantive LLM_RESPONSE for this turn.
     for span in reversed(trace.spans[span_idx:end_idx]):
       if span.event_type == "LLM_RESPONSE":
@@ -940,7 +981,7 @@ def _extract_conversation(trace, with_details=False):
             and not _is_single_word_routing(text)
         ):
           response_text = text
-          response_agent = span.agent or "unknown"
+          response_agent = _agent_name(span.agent)
           break
 
     if user_text:
@@ -949,12 +990,12 @@ def _extract_conversation(trace, with_details=False):
         turns.append({"role": "agent", "text": response_text})
         final_agent_text = response_text
         final_agent = response_agent
-        final_agent_pending = _model_turn_has_call(response_text)
+        final_agent_pending = response_pending
     elif response_text and turns and turns[-1]["role"] == "user":
       turns.append({"role": "agent", "text": response_text})
       final_agent_text = response_text
       final_agent = response_agent
-      final_agent_pending = _model_turn_has_call(response_text)
+      final_agent_pending = response_pending
     elif (
         response_text
         and turns
@@ -964,7 +1005,7 @@ def _extract_conversation(trace, with_details=False):
       turns[-1]["text"] = response_text
       final_agent_text = response_text
       final_agent = response_agent
-      final_agent_pending = _model_turn_has_call(response_text)
+      final_agent_pending = response_pending
     elif response_text and msg_idx == len(user_msgs) - 1:
       dropped_trailing = True
 
