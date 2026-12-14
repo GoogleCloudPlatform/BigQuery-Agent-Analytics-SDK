@@ -115,9 +115,9 @@ and set the privacy level to **Organizational**.
 
 ### Step 4 — Refresh
 
-Click **Refresh now** on the semantic model. The first refresh runs
-the anchor metadata query and the Import-mode BigQuery scan, then loads
-the data into the VertiPaq engine.
+Click **Refresh now** on the semantic model. The first refresh runs up
+to two anchor metadata queries (in `auto` mode) and the Import-mode
+BigQuery scan, then loads the data into the VertiPaq engine.
 
 ---
 
@@ -302,7 +302,7 @@ setting `BQAA_WindowEndDate` to an explicit date that has data.
 
 The Import-mode model scans BigQuery once per refresh, loading 2× the
 lookback days of data. For large tables, reduce `BQAA_LookbackDays`
-or set an explicit `BQAA_WindowEndDate` to skip the metadata query.
+or set an explicit `BQAA_WindowEndDate` to skip the metadata queries.
 
 ---
 

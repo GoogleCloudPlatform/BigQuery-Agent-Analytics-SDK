@@ -584,9 +584,14 @@ SELECT
   session_id,
   trace_text,
   final_response,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS evaluation
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      session_id,
+      trace_text,
+      final_response,
       -- Same prefix/middle/suffix substitution as the AI.GENERATE
       -- path; preserves the full Python prompt_template.
       CONCAT(
@@ -594,10 +599,14 @@ SELECT
         @judge_prompt_middle, COALESCE(final_response, 'N/A'),
         @judge_prompt_suffix
       ) AS prompt
-    ),
-    STRUCT(0.1 AS temperature, 500 AS max_output_tokens)
-  ).ml_generate_text_result AS evaluation
-FROM session_traces
+    FROM session_traces
+  ),
+  STRUCT(
+    0.1 AS temperature,
+    500 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 )
 

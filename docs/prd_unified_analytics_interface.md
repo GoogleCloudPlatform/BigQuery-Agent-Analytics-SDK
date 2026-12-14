@@ -757,7 +757,7 @@ AS (
     STRUCT(
       base.session_id,
       base.agent,
-      base.timestamp,
+      CAST(base.timestamp AS STRING) AS event_timestamp,
       JSON_VALUE(analysis.ml_generate_text_llm_result, "$.quality_score") AS quality_score,
       JSON_VALUE(analysis.ml_generate_text_llm_result, "$.outcome") AS outcome,
       JSON_VALUE(analysis.ml_generate_text_llm_result, "$.summary") AS summary

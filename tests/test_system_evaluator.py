@@ -596,7 +596,7 @@ class TestAIGenerateJudgeBatchQuery:
 
   def test_legacy_template_uses_ml_generate_text(self):
     assert "ML.GENERATE_TEXT" in LLM_JUDGE_BATCH_QUERY
-    assert "ml_generate_text_result" in LLM_JUDGE_BATCH_QUERY
+    assert "ml_generate_text_llm_result" in LLM_JUDGE_BATCH_QUERY
 
 
 class TestSessionSummaryQuery:

@@ -222,9 +222,10 @@ escaping.
 
 ### Default behavior (`BQAA_WindowEndDate = auto`)
 
-M runs a metadata query against `INFORMATION_SCHEMA.PARTITIONS` to find
-the newest non-empty partition. If a streaming buffer exists
-(`__UNPARTITIONED__` rows), the anchor is `max(partition_date,
+M runs up to two metadata queries against `INFORMATION_SCHEMA.PARTITIONS`
+(one each for `events_v1` and `Date`, which evaluate `BQAA_Config`
+independently) to find the newest non-empty partition. If a streaming buffer
+exists (`__UNPARTITIONED__` rows), the anchor is `max(partition_date,
 CURRENT_DATE('UTC'))`. If no usable partition exists (unpartitioned or
 month/year partitioned table), it falls back to
 `DATE(MAX(timestamp), 'UTC')` from the table. If the table is empty, it
@@ -233,7 +234,7 @@ uses today (UTC).
 ### Explicit window
 
 Set `BQAA_WindowEndDate` to a `YYYY-MM-DD` date to skip the metadata
-query entirely. The anchor is that date.
+queries entirely. The anchor is that date.
 
 ### Load range
 
