@@ -32,6 +32,7 @@ import urllib.parse
 import zipfile
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 POWER_BI = ROOT / "dashboards" / "power_bi"
@@ -350,6 +351,115 @@ class TestBqcaSemanticModel:
         "count card measure 'Active Data Agents'" in e for e in swap_errors
     ), swap_errors
 
+    tmdl.write_text(
+        original.replace(
+            "DISTINCTCOUNTNOBLANK('bqca_events_v1'[invocation_id])",
+            "COUNTA('bqca_events_v1'[invocation_id])",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    turns_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "base measure 'Total Turns'" in e for e in turns_errors
+    ), turns_errors
+
+    tmdl.write_text(
+        original.replace(
+            "SUM('bqca_events_v1'[input_tokens])",
+            "SUM('bqca_events_v1'[output_tokens])",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    tok_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "base measure 'Input Tokens'" in e for e in tok_errors
+    ), tok_errors
+
+    tmdl.write_text(
+        original.replace(
+            "COALESCE([Total Turns], 0)",
+            "COALESCE([Active Data Agents], 0)",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    wrap_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "KPI wrapper measure 'KPI Total Turns'" in e for e in wrap_errors
+    ), wrap_errors
+
+    tmdl.write_text(
+        original.replace(
+            "VAR _days = INT(_end - _start) + 1",
+            "VAR _days = INT(_end - _start)",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    span_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any("prior measure" in e for e in span_errors), span_errors
+
+    tmdl.write_text(original, encoding="utf-8")
+    rel_path = tmp_model / "definition" / "relationships.tmdl"
+    rel_orig = rel_path.read_text(encoding="utf-8")
+
+    rel_path.write_text("", encoding="utf-8")
+    empty_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "BQCA relationships.tmdl" in e for e in empty_rel_errors
+    ), empty_rel_errors
+
+    rel_path.write_text(
+        rel_orig.replace(
+            "fromColumn: bqca_events_v1.event_date",
+            "fromColumn: bqca_events_v1.timestamp",
+        ),
+        encoding="utf-8",
+    )
+    wrong_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "BQCA relationships.tmdl" in e for e in wrong_rel_errors
+    ), wrong_rel_errors
+
+    rel_path.write_text(
+        rel_orig + "\tisActive: false\n",
+        encoding="utf-8",
+    )
+    inactive_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "BQCA relationships.tmdl" in e for e in inactive_rel_errors
+    ), inactive_rel_errors
+
+    rel_path.unlink()
+    missing_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "BQCA model missing relationships.tmdl" in e for e in missing_rel_errors
+    ), missing_rel_errors
+
+  def test_bqca_model_spec_rejects_missing_or_wrong_relationships(self):
+    pbip_model = _load_tool_module("pbip_model")
+    common = _load_tool_module("pbip_common")
+
+    contracts = common.load_bqca_contracts(looker_root=LOOKER)
+    spec_path = POWER_BI / "spec" / "bqca_semantic_model.yaml"
+    base_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+
+    empty_spec = {**base_spec, "relationships": []}
+    with pytest.raises(ValueError, match="BQCA relationships mismatch"):
+      pbip_model.build_bqca_model(contracts, empty_spec)
+
+    bad_rel_item = {
+        "from_table": "bqca_events_v1",
+        "from_column": "timestamp",
+        "to_table": "Date",
+        "to_column": "Date",
+    }
+    bad_spec = {**base_spec, "relationships": [bad_rel_item]}
+    with pytest.raises(ValueError, match="BQCA relationships mismatch"):
+      pbip_model.build_bqca_model(contracts, bad_spec)
+
   def test_bqca_sql_parts_fails_closed_on_extra_where_predicate(self):
     pbip_model = _load_tool_module("pbip_model")
     common = _load_tool_module("pbip_common")
@@ -530,13 +640,54 @@ class TestBqcaSemanticModel:
     for prior_name in val_mod.BQCA_KPI_PRIOR_MEASURES:
       dax = by_name[prior_name]
       assert "REMOVEFILTERS('Date')" in dax, prior_name
+      assert val_mod.BQCA_KPI_PRIOR_SPAN_RE.search(dax), prior_name
       assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(dax), prior_name
+
+    # Verify the pinned prior-period span formula (+ 1 inclusive day count)
+    # yields exact non-overlapping, equal-length prior intervals for 1-day
+    # and 90-day windows.
+    interval_cases = [
+        (
+            datetime.date(2026, 10, 8),
+            datetime.date(2026, 10, 8),
+            1,
+            datetime.date(2026, 10, 7),
+            datetime.date(2026, 10, 7),
+        ),
+        (
+            datetime.date(2026, 7, 11),
+            datetime.date(2026, 10, 8),
+            90,
+            datetime.date(2026, 4, 12),
+            datetime.date(2026, 7, 10),
+        ),
+    ]
+    for (
+        start,
+        end,
+        expected_days,
+        exp_prev_start,
+        exp_prev_end,
+    ) in interval_cases:
+      days = (end - start).days + 1
+      prev_start = start - datetime.timedelta(days=days)
+      prev_end = start - datetime.timedelta(days=1)
+      assert days == expected_days
+      assert prev_start == exp_prev_start
+      assert prev_end == exp_prev_end
+      assert (prev_end - prev_start).days + 1 == days
+      assert prev_end < start
+
     for top_name, top_n in val_mod.BQCA_TOP_N_CHART_MEASURES.items():
       dax = by_name[top_name]
       assert f"TOPN({top_n}," in dax, top_name
       assert "KEEPFILTERS(_top)" in dax, top_name
     for count_name, expected_dax in val_mod.BQCA_COUNT_CARD_MEASURES.items():
       assert by_name[count_name] == expected_dax, count_name
+    for base_name, expected_dax in val_mod.BQCA_BASE_MEASURES.items():
+      assert by_name[base_name] == expected_dax, base_name
+    for wrap_name, expected_dax in val_mod.BQCA_KPI_WRAPPER_MEASURES.items():
+      assert by_name[wrap_name] == expected_dax, wrap_name
     models_dax = by_name["Top 15 Models by Tokens"]
     reasons_dax = by_name["Top 15 Suggestion Reasons"]
     assert "NOT ISBLANK('bqca_events_v1'[model_version])" not in models_dax
@@ -812,6 +963,229 @@ class TestBqcaReportParity:
     skip_msg = "Schema validation skipped (no --schemas-dir provided)"
     assert run_errors.count(skip_msg) == 1, run_errors
 
+  def test_validate_bqca_parity_catches_contract_nulls_and_unlisted_chart(
+      self, tmp_path
+  ):
+    val_mod = _load_tool_module("validate_pbip")
+    assert val_mod._field_entity_prop(
+        {"Column": {"Expression": None, "Property": "x"}}, "Column"
+    ) == (None, "x")
+    assert val_mod._field_entity_prop(
+        {"Column": {"Expression": {"SourceRef": None}, "Property": "x"}},
+        "Column",
+    ) == (None, "x")
+
+    tmp_pbi = tmp_path / "power_bi"
+    shutil.copytree(
+        POWER_BI,
+        tmp_pbi,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    # Contract scorecard field & aggregation cross-check catches wrong column
+    # or wrong aggregation in bqca_events_v1.tmdl.
+    tmdl_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.SemanticModel"
+        / "definition"
+        / "tables"
+        / "bqca_events_v1.tmdl"
+    )
+    tmdl_orig = tmdl_path.read_text(encoding="utf-8")
+    tmdl_path.write_text(
+        tmdl_orig.replace(
+            "SUM('bqca_events_v1'[input_tokens])",
+            "SUM('bqca_events_v1'[output_tokens])",
+            1,
+        ).replace(
+            "DISTINCTCOUNTNOBLANK('bqca_events_v1'[invocation_id])",
+            "COUNTA('bqca_events_v1'[invocation_id])",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    contract_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA scorecard 'kpi_input_tokens'" in e for e in contract_errors
+    ), contract_errors
+    assert any(
+        "BQCA scorecard 'kpi_total_sessions'" in e for e in contract_errors
+    ), contract_errors
+    tmdl_path.write_text(tmdl_orig, encoding="utf-8")
+
+    # Explicit JSON nulls inside bqaa-report-window produce clean validation
+    # errors rather than AttributeError/TypeError.
+    report_path = (
+        tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
+    )
+    report_orig = report_path.read_text(encoding="utf-8")
+    report_obj = json.loads(report_orig)
+    win_filter = next(
+        f
+        for f in report_obj["filterConfig"]["filters"]
+        if f.get("name") == "bqaa-report-window"
+    )
+    win_filter["filter"] = {
+        "From": [None, {"Name": "d", "Entity": "Date"}],
+        "Where": [
+            None,
+            {"Condition": None},
+            {
+                "Condition": {
+                    "In": {
+                        "Expressions": [
+                            None,
+                            {"Column": {"Expression": None, "Property": "x"}},
+                        ],
+                        "Values": [None, [None, {"Literal": None}]],
+                    }
+                }
+            },
+        ],
+    }
+    report_path.write_text(
+        json.dumps(report_obj, indent=2) + "\n", encoding="utf-8"
+    )
+    null_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA report window predicate targets" in e for e in null_errors
+    ), null_errors
+    assert any(
+        "BQCA report window filter values" in e for e in null_errors
+    ), null_errors
+    report_path.write_text(report_orig, encoding="utf-8")
+
+    # Unlisted chart visual (not present in BQCA_CHART_MEASURES) is rejected.
+    shrunk_charts = {
+        k: v
+        for k, v in val_mod.BQCA_CHART_MEASURES.items()
+        if k != "chart_tokens_by_agent"
+    }
+    with mock.patch.object(val_mod, "BQCA_CHART_MEASURES", shrunk_charts):
+      unlisted_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    missing_chart_msg = (
+        "BQCA chart 'chart_tokens_by_agent' missing from"
+        " BQCA_CHART_MEASURES/BQCA_CHART_CATEGORIES"
+    )
+    assert any(missing_chart_msg in e for e in unlisted_errors), unlisted_errors
+
+  def test_validate_schemas_profile_validation_and_all_expansion(
+      self, tmp_path
+  ):
+    val_mod = _load_tool_module("validate_pbip")
+    assert val_mod.validate_schemas(tmp_path, profile="typo") == [
+        "Unsupported profile: 'typo'"
+    ]
+    with mock.patch.object(val_mod, "validate_schemas") as mock_vs:
+      run_errs = val_mod.run_validation(
+          schemas_dir=str(tmp_path), skip_schemas=False, profile="typo"
+      )
+    assert run_errs == ["Unsupported profile: 'typo'"]
+    mock_vs.assert_not_called()
+
+    # Offline verification of profile="all" expansion with mocked schema lock.
+    schemas_dir = tmp_path / "schemas"
+    lock_entries = []
+    seen_urls: set[str] = set()
+    for base_dir in (
+        POWER_BI / "BQAA_Agent_Analytics.SemanticModel",
+        POWER_BI / "BQAA_Agent_Analytics.Report",
+        POWER_BI / "BQAA_BQCA_Analytics.SemanticModel",
+        POWER_BI / "BQAA_BQCA_Analytics.Report",
+    ):
+      for _rel, obj in val_mod._iter_json_files(base_dir):
+        url = obj.get("$schema", "")
+        if url.startswith(val_mod.SCHEMA_URL_PREFIX):
+          seen_urls.add(url)
+    for stem in ("BQAA_Agent_Analytics", "BQAA_BQCA_Analytics"):
+      url = json.loads((POWER_BI / f"{stem}.pbip").read_text(encoding="utf-8"))[
+          "$schema"
+      ]
+      if url.startswith(val_mod.SCHEMA_URL_PREFIX):
+        seen_urls.add(url)
+    seen_urls.add(
+        val_mod.SCHEMA_URL_PREFIX
+        + "fabric/item/report/definition/versionMetadata/1.0.0"
+    )
+    for url in sorted(seen_urls):
+      rel_path = url[len(val_mod.SCHEMA_URL_PREFIX) :]
+      if not rel_path.endswith(".json"):
+        rel_path = f"{rel_path}/schema.json"
+      dest = schemas_dir / rel_path
+      dest.parent.mkdir(parents=True, exist_ok=True)
+      dest.write_text(json.dumps({"$id": url}), encoding="utf-8")
+      lock_entries.append({"path": rel_path})
+
+    tmp_pbi = tmp_path / "power_bi"
+    tmp_pbi.mkdir(parents=True, exist_ok=True)
+    for item in (
+        "BQAA_Agent_Analytics.pbip",
+        "BQAA_BQCA_Analytics.pbip",
+    ):
+      shutil.copy2(POWER_BI / item, tmp_pbi / item)
+    for folder in (
+        "BQAA_Agent_Analytics.SemanticModel",
+        "BQAA_Agent_Analytics.Report",
+        "BQAA_BQCA_Analytics.SemanticModel",
+        "BQAA_BQCA_Analytics.Report",
+    ):
+      shutil.copytree(POWER_BI / folder, tmp_pbi / folder)
+
+    fake_lock = {"files": lock_entries}
+    with (
+        mock.patch.object(val_mod, "_load_lock", return_value=fake_lock),
+        mock.patch.object(val_mod, "_build_registry", return_value=None),
+        mock.patch.object(
+            val_mod, "_validate_file_against_schema", return_value=[]
+        ),
+    ):
+      assert (
+          val_mod.validate_schemas(
+              schemas_dir, power_bi_root=tmp_pbi, profile="all"
+          )
+          == []
+      )
+      bqca_rep = (
+          tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
+      )
+      bqca_orig = bqca_rep.read_text(encoding="utf-8")
+      bqca_obj = json.loads(bqca_orig)
+      bqca_obj["$schema"] = "https://bogus.example.test/bqca-schema"
+      bqca_rep.write_text(
+          json.dumps(bqca_obj, indent=2) + "\n", encoding="utf-8"
+      )
+      all_bqca_errs = val_mod.validate_schemas(
+          schemas_dir, power_bi_root=tmp_pbi, profile="all"
+      )
+      assert any(
+          "not in pinned lock" in e for e in all_bqca_errs
+      ), all_bqca_errs
+      bqca_rep.write_text(bqca_orig, encoding="utf-8")
+
+      adk_rep = (
+          tmp_pbi / "BQAA_Agent_Analytics.Report" / "definition" / "report.json"
+      )
+      adk_orig = adk_rep.read_text(encoding="utf-8")
+      adk_obj = json.loads(adk_orig)
+      adk_obj["$schema"] = "https://bogus.example.test/adk-schema"
+      adk_rep.write_text(json.dumps(adk_obj, indent=2) + "\n", encoding="utf-8")
+      all_adk_errs = val_mod.validate_schemas(
+          schemas_dir, power_bi_root=tmp_pbi, profile="all"
+      )
+      assert any("not in pinned lock" in e for e in all_adk_errs), all_adk_errs
+      adk_rep.write_text(adk_orig, encoding="utf-8")
+
+      shutil.rmtree(tmp_pbi / "BQAA_BQCA_Analytics.SemanticModel")
+      shutil.rmtree(tmp_pbi / "BQAA_BQCA_Analytics.Report")
+      missing_bqca_errs = val_mod.validate_schemas(
+          schemas_dir, power_bi_root=tmp_pbi, profile="all"
+      )
+      assert any(
+          "BQAA_BQCA_Analytics: SemanticModel and Report directories missing"
+          in e
+          for e in missing_bqca_errs
+      ), missing_bqca_errs
+
   def test_bqca_drillthrough_excludes_model_version_and_event_type(self):
     page_path = (
         POWER_BI
@@ -1063,6 +1437,12 @@ class TestBqcaReportParity:
     assert (
         val_mod.validate_schemas(
             schemas_dir, power_bi_root=POWER_BI, profile="bqca"
+        )
+        == []
+    )
+    assert (
+        val_mod.validate_schemas(
+            schemas_dir, power_bi_root=POWER_BI, profile="all"
         )
         == []
     )
@@ -1489,6 +1869,87 @@ emit({
     assert "--profile bqca" in out["fabricDeploy"]
     assert "BQAA BQCA Analytics" in out["fabricDeploy"]
 
+  def test_validate_power_bi_config_preserves_normalized_profile_for_builders(
+      self,
+  ):
+    out = _run_node_bqca(
+        r"""
+const pageUrl = "https://example.test/power-bi/";
+const combined = { ...adkBundle, ...bqcaBundle };
+const adkExprKey = cfg.PROFILE_META.adk.expressionsKey;
+const bqcaExprKey = cfg.PROFILE_META.bqca.expressionsKey;
+
+const rawBqca = {
+  profile: "  BQCA ",
+  tableId: "my-org-proj-99.prod_bqca.bqca_prompt_response_logs",
+  billingProject: "my-billing-proj-99",
+  windowEndDate: "2026-10-08",
+  lookbackDays: 30,
+  useStorageApi: false,
+};
+const validBqca = cfg.validatePowerBIConfig(rawBqca);
+
+const rawAdk = {
+  profile: "ADK",
+  tableId: "my-org-proj-99.prod_adk.agent_events",
+};
+const validAdk = cfg.validatePowerBIConfig(rawAdk);
+
+const rawOmitted = {
+  tableId: "my-org-proj-99.prod_bqca.bqca_prompt_response_logs",
+};
+const validOmitted = cfg.validatePowerBIConfig(rawOmitted);
+
+const bqcaBundleRaw = cfg.buildCustomPbipBundle(combined, rawBqca);
+const bqcaBundleValid = cfg.buildCustomPbipBundle(combined, validBqca);
+const adkBundleRaw = cfg.buildCustomPbipBundle(combined, rawAdk);
+const adkBundleValid = cfg.buildCustomPbipBundle(combined, validAdk);
+const autoBundleRaw = cfg.buildCustomPbipBundle(bqcaBundle, rawOmitted);
+const autoBundleValid = cfg.buildCustomPbipBundle(bqcaBundle, validOmitted);
+
+emit({
+  bqcaProfile: validBqca.profile,
+  adkProfile: validAdk.profile,
+  omittedHasProfile: "profile" in validOmitted,
+  bqcaUrlRaw: cfg.buildSetupUrl(rawBqca, pageUrl),
+  bqcaUrlValid: cfg.buildSetupUrl(validBqca, pageUrl),
+  bqcaCliRaw: cfg.buildCliZipCommand(rawBqca),
+  bqcaCliValid: cfg.buildCliZipCommand(validBqca),
+  bqcaFabricRaw: cfg.buildFabricDeployCommand(rawBqca),
+  bqcaFabricValid: cfg.buildFabricDeployCommand(validBqca),
+  bqcaBundleMatch: bqcaBundleValid[bqcaExprKey] === bqcaBundleRaw[bqcaExprKey],
+  bqcaLeftAdkUntouched: bqcaBundleValid[adkExprKey] === combined[adkExprKey],
+  adkUrlMatch:
+    cfg.buildSetupUrl(validAdk, pageUrl) === cfg.buildSetupUrl(rawAdk, pageUrl),
+  adkCliMatch:
+    cfg.buildCliZipCommand(validAdk) === cfg.buildCliZipCommand(rawAdk),
+  adkFabricMatch:
+    cfg.buildFabricDeployCommand(validAdk) ===
+    cfg.buildFabricDeployCommand(rawAdk),
+  adkBundleMatch: adkBundleValid[adkExprKey] === adkBundleRaw[adkExprKey],
+  autoBundleMatch: autoBundleValid[bqcaExprKey] === autoBundleRaw[bqcaExprKey],
+});
+"""
+    )
+    assert out["bqcaProfile"] == "bqca"
+    assert out["adkProfile"] == "adk"
+    assert out["omittedHasProfile"] is False
+    assert out["bqcaUrlValid"] == out["bqcaUrlRaw"]
+    assert "profile=bqca" in out["bqcaUrlValid"]
+    assert out["bqcaCliValid"] == out["bqcaCliRaw"]
+    assert "--profile bqca" in out["bqcaCliValid"]
+    assert "BQAA_BQCA_Analytics_" in out["bqcaCliValid"]
+    assert out["bqcaFabricValid"] == out["bqcaFabricRaw"]
+    assert "--profile bqca" in out["bqcaFabricValid"]
+    assert "./BQAA_BQCA_Analytics" in out["bqcaFabricValid"]
+    assert out["bqcaBundleMatch"] is True
+    assert out["bqcaLeftAdkUntouched"] is True
+    assert out["adkUrlMatch"] is True
+    assert out["adkCliMatch"] is True
+    assert out["adkFabricMatch"] is True
+    assert out["adkBundleMatch"] is True
+    assert out["autoBundleMatch"] is True
+
   def test_docs_document_bqca_power_bi_profile(self):
     for rel in (
         "dashboards/power_bi/README.md",
@@ -1498,7 +1959,15 @@ emit({
     ):
       text = (ROOT / rel).read_text(encoding="utf-8")
       assert "--profile bqca" in text, rel
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    assert "chart_tokens_over_time" in readme
+    assert "90 rows" in readme and "100 rows" in readme
+    assert "Row-Level Security" in readme
+    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
+    assert "Row-Level Security" in manual
+    assert "user_prompt_text" in manual
     index_html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
     assert "./bqca-pbip-bundle.js" in index_html
     assert 'id="profile-bqca"' in index_html
     assert 'id="preview-bqca"' in index_html
+    assert "Row-Level Security" in index_html

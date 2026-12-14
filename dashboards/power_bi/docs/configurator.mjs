@@ -410,7 +410,7 @@ export function validatePowerBIConfig(input) {
             String(input.useStorageApi).toLowerCase() === "true",
         );
 
-  return Object.freeze({
+  const validated = {
     project,
     dataset,
     table,
@@ -418,7 +418,11 @@ export function validatePowerBIConfig(input) {
     windowEndDate,
     lookbackDays,
     useStorageApi,
-  });
+  };
+  if (input?.profile !== undefined) {
+    validated.profile = normalizeProfile(input.profile);
+  }
+  return Object.freeze(validated);
 }
 
 export function rewriteExpressionsTmdl(exprText, config) {
@@ -499,8 +503,8 @@ export function buildCustomPbipBundle(bundle, config, profile = undefined) {
   const resolvedProfile =
     profile !== undefined
       ? normalizeProfile(profile)
-      : config?.profile !== undefined
-        ? normalizeProfile(config.profile)
+      : valid.profile !== undefined
+        ? valid.profile
         : PROFILE_META.bqca.expressionsKey in bundle &&
             !(PROFILE_META.adk.expressionsKey in bundle)
           ? "bqca"
@@ -634,7 +638,7 @@ export function buildPkZip(fileMap, rootPrefix = "BQAA_Agent_Analytics") {
 
 export function buildSetupUrl(input, pageUrl) {
   const valid = validatePowerBIConfig(input);
-  const profile = normalizeProfile(input?.profile);
+  const profile = normalizeProfile(valid.profile);
   const url = new URL(pageUrl);
   const params = new URLSearchParams();
   if (profile === "bqca") {
@@ -665,7 +669,7 @@ export function buildSetupUrl(input, pageUrl) {
 
 export function buildCliZipCommand(input) {
   const valid = validatePowerBIConfig(input);
-  const profile = normalizeProfile(input?.profile);
+  const profile = normalizeProfile(valid.profile);
   const meta = PROFILE_META[profile];
   const args = [
     "python dashboards/power_bi/tools/generate_pbip.py",
@@ -695,8 +699,8 @@ export function buildCliZipCommand(input) {
 }
 
 export function buildFabricDeployCommand(input) {
-  validatePowerBIConfig(input);
-  const profile = normalizeProfile(input?.profile);
+  const valid = validatePowerBIConfig(input);
+  const profile = normalizeProfile(valid.profile);
   const meta = PROFILE_META[profile];
   const args = [
     "python dashboards/power_bi/tools/deploy_fabric.py",

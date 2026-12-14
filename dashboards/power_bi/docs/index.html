@@ -96,7 +96,10 @@ limitations under the License.
             Enter your BQCA prompt &amp; response log table (typically
             <code>project.dataset.bqca_prompt_response_logs</code>). Reads only
             the 9 BQCA event types and resolves Data Agent, Persona, Fast-Path,
-            and extracted SQL automatically.
+            and extracted SQL automatically. <strong>Import-mode access:</strong>
+            this model imports prompt text, SQL, and response summaries with no
+            Row-Level Security roles — restrict any published Power BI / Fabric
+            workspace to people authorized to read the raw logs.
           </p>
 
           <label for="table-id">Fully qualified BQAA table ID</label>
