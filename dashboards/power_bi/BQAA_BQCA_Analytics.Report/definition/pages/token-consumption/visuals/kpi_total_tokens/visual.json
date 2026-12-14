@@ -1,0 +1,103 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json",
+  "name": "kpi_total_tokens",
+  "position": {
+    "x": 16,
+    "y": 128,
+    "z": 4000,
+    "height": 112,
+    "width": 252,
+    "tabOrder": 4000
+  },
+  "visual": {
+    "visualType": "cardVisual",
+    "query": {
+      "queryState": {
+        "Data": {
+          "projections": [
+            {
+              "field": {
+                "Measure": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "bqca_events_v1"
+                    }
+                  },
+                  "Property": "KPI Total Tokens"
+                }
+              },
+              "queryRef": "bqca_events_v1.KPI Total Tokens",
+              "nativeQueryRef": "KPI Total Tokens",
+              "displayName": "Total Tokens"
+            },
+            {
+              "field": {
+                "Measure": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "bqca_events_v1"
+                    }
+                  },
+                  "Property": "KPI Total Tokens Change %"
+                }
+              },
+              "queryRef": "bqca_events_v1.KPI Total Tokens Change %",
+              "nativeQueryRef": "KPI Total Tokens Change %",
+              "displayName": "vs previous period"
+            }
+          ]
+        }
+      }
+    },
+    "objects": {
+      "layout": [
+        {
+          "properties": {
+            "orientation": {
+              "expr": {
+                "Literal": {
+                  "Value": "1D"
+                }
+              }
+            }
+          },
+          "selector": {
+            "id": "default"
+          }
+        }
+      ]
+    },
+    "visualContainerObjects": {
+      "title": [
+        {
+          "properties": {
+            "show": {
+              "expr": {
+                "Literal": {
+                  "Value": "false"
+                }
+              }
+            },
+            "text": {
+              "expr": {
+                "Literal": {
+                  "Value": "'Total Tokens'"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "annotations": [
+    {
+      "name": "bqaa.chart_id",
+      "value": "kpi_total_tokens"
+    },
+    {
+      "name": "bqaa.profile",
+      "value": "bqca"
+    }
+  ]
+}

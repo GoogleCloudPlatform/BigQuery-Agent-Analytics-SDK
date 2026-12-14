@@ -1,0 +1,19 @@
+{
+  "name": "BQAA",
+  "dataColors": [
+    "#1A73E8",
+    "#E52592",
+    "#12B5CB",
+    "#F9AB00",
+    "#34A853",
+    "#A142F4",
+    "#FA7B17",
+    "#5F6368"
+  ],
+  "foreground": "#202124",
+  "foregroundNeutralSecondary": "#5F6368",
+  "background": "#FFFFFF",
+  "backgroundLight": "#F8F9FA",
+  "tableAccent": "#1A73E8",
+  "bad": "#D93025"
+}
