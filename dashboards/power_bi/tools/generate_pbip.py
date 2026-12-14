@@ -25,7 +25,7 @@ from pathlib import Path
 import re
 import sys
 from types import ModuleType
-from typing import Sequence
+from typing import Any, Sequence
 import unicodedata
 import zipfile
 

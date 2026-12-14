@@ -1317,10 +1317,7 @@ def build_bqca_report(contracts, visuals_spec, model_spec=None):
       visuals_spec, common, header_rects=common.BQCA_HEADER_RECTS
   )
   drill = visuals_spec.get("drillthrough")
-  visible_page_filters = [
-      _build_report_filter(f)
-      for f in visuals_spec.get("visible_page_filters", [])
-  ]
+  visible_page_filter_specs = visuals_spec.get("visible_page_filters", [])
 
   for p in pages:
     pname = p["name"]
@@ -1358,8 +1355,13 @@ def build_bqca_report(contracts, visuals_spec, model_spec=None):
             }
             for src in no_filter_sources
         ]
-    elif visible_page_filters:
-      page_json["filterConfig"] = {"filters": visible_page_filters}
+    elif visible_page_filter_specs:
+      page_json["filterConfig"] = {
+          "filters": [
+              _build_report_filter({**f, "name": f"{f['name']}-{pslug}"})
+              for f in visible_page_filter_specs
+          ]
+      }
     files[os.path.join(pdir, "page.json")] = common.dump_json(page_json)
 
     visuals = _collect_visuals_for_page(

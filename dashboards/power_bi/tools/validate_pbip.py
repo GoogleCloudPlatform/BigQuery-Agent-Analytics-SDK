@@ -133,8 +133,13 @@ BQCA_REPORT_FILTERS = [
     "bqaa-report-conversation-id",
     "bqaa-report-user-id",
 ]
-BQCA_VISIBLE_PAGE_FILTERS = [
-    "bqaa-page-model-version",
+BQCA_REPORT_FILTER_TARGETS = {
+    "bqaa-report-window": ("Date", "Window"),
+    "bqaa-report-conversation-id": ("bqca_events_v1", "conversation_id"),
+    "bqaa-report-user-id": ("bqca_events_v1", "user_id"),
+}
+BQCA_VISIBLE_PAGE_FILTER_TARGETS = [
+    ("bqca_events_v1", "model_version"),
 ]
 BQCA_DRILLTHROUGH_NO_FILTER = (
     "slicer-event-type",
@@ -238,16 +243,26 @@ BQCA_CHART_CATEGORIES = {
     "chart_errors_by_event_type": [("bqca_events_v1", "event_type")],
     "chart_errors_by_agent": [("bqca_events_v1", "data_agent_id")],
 }
-BQCA_COUNT_CARD_MEASURES = frozenset(
-    {
-        "Active Data Agents",
-        "Completed Turns",
-        "Generated SQL Queries",
-        "Distinct User IDs",
-        "Distinct Conversations",
-        "Distinct Error Signatures",
-    }
-)
+BQCA_COUNT_CARD_MEASURES = {
+    "Active Data Agents": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]), 0)"
+    ),
+    "Completed Turns": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id]), 0)"
+    ),
+    "Generated SQL Queries": (
+        "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
+    ),
+    "Distinct User IDs": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id]), 0)"
+    ),
+    "Distinct Conversations": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id]), 0)"
+    ),
+    "Distinct Error Signatures": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message]), 0)"
+    ),
+}
 BQCA_MEASURE_NAMES = [
     "Total Tokens",
     "Input Tokens",
@@ -2724,10 +2739,11 @@ def validate_bqca_tmdl(power_bi_root=None):
               f" TOPN({top_n}, ...) with KEEPFILTERS(_top)"
           )
       if mname in BQCA_COUNT_CARD_MEASURES:
-        if not dax.startswith("COALESCE(") or not dax.endswith(", 0)"):
+        expected_dax = BQCA_COUNT_CARD_MEASURES[mname]
+        if dax != expected_dax:
           errors.append(
-              f"bqca_events_v1.tmdl: count card measure '{mname}' must wrap"
-              " its count in COALESCE(..., 0)"
+              f"bqca_events_v1.tmdl: count card measure '{mname}' DAX"
+              f" {dax!r} != {expected_dax!r}"
           )
 
   expr_text = tmdl_files.get("expressions.tmdl", "")
@@ -2768,6 +2784,35 @@ def validate_bqca_tmdl(power_bi_root=None):
       uuids.add(uid)
 
   return errors
+
+
+def _field_entity_prop(field_obj, kind):
+  """Return (entity, property) for a PBIR Measure or Column field dict."""
+  if not isinstance(field_obj, dict):
+    return None, None
+  node = field_obj.get(kind)
+  if not isinstance(node, dict):
+    return None, None
+  entity = node.get("Expression", {}).get("SourceRef", {}).get("Entity")
+  return entity, node.get("Property")
+
+
+def _record_filter_names(filters, location, seen_names, errors):
+  """Track filter container names across the whole report for uniqueness."""
+  for flt in filters:
+    if not isinstance(flt, dict):
+      continue
+    fname = flt.get("name")
+    if not isinstance(fname, str) or not fname.strip():
+      errors.append(f"BQCA {location}: filter missing non-empty name")
+      continue
+    if fname in seen_names:
+      errors.append(
+          f"BQCA duplicate filter container name '{fname}' in"
+          f" {seen_names[fname]} and {location}"
+      )
+    else:
+      seen_names[fname] = location
 
 
 def validate_bqca_parity(power_bi_root=None, looker_root=None):
@@ -2835,11 +2880,20 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
       "prompt-inspector-table",
   }
   visual_names = set()
+  seen_filter_names = {}
   for page_dir in sorted(p for p in pages_dir.iterdir() if p.is_dir()):
     page = page_dir.name
     page_obj = _read_json(page_dir / "page.json")
     hidden = page_obj.get("visibility") == "HiddenInViewMode"
     binding = page_obj.get("pageBinding")
+    page_filters = [
+        f
+        for f in page_obj.get("filterConfig", {}).get("filters", [])
+        if isinstance(f, dict)
+    ]
+    _record_filter_names(
+        page_filters, f"pages/{page}/page.json", seen_filter_names, errors
+    )
     if page == BQCA_DRILLTHROUGH_PAGE:
       if not hidden:
         errors.append(
@@ -2853,17 +2907,50 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
       if not isinstance(binding, dict) or binding.get("type") != "Drillthrough":
         errors.append(f"BQCA page '{page}' missing Drillthrough pageBinding")
       else:
-        dt_fields = [
-            (
-                (p.get("fieldExpr") or {})
-                .get("Column", {})
-                .get("Expression", {})
-                .get("SourceRef", {})
-                .get("Entity"),
-                (p.get("fieldExpr") or {}).get("Column", {}).get("Property"),
-            )
-            for p in binding.get("parameters", [])
+        filters_by_name = {f.get("name"): f for f in page_filters}
+        params = [
+            p for p in binding.get("parameters", []) if isinstance(p, dict)
         ]
+        param_names = [p.get("name") for p in params]
+        dup_params = sorted(
+            {str(n) for n in param_names if param_names.count(n) > 1}
+        )
+        if dup_params:
+          errors.append(
+              f"BQCA page '{page}' duplicate drillthrough parameters"
+              f" {dup_params}"
+          )
+        unbound = [f.get("name") for f in page_filters]
+        for p in params:
+          bf = p.get("boundFilter")
+          if bf in unbound:
+            unbound.remove(bf)
+        for fname in unbound:
+          errors.append(
+              f"BQCA page '{page}' filter '{fname}' is bound to no"
+              " drillthrough parameter"
+          )
+        dt_fields = []
+        for p in params:
+          bf = p.get("boundFilter")
+          flt = filters_by_name.get(bf)
+          if flt is None:
+            errors.append(
+                f"BQCA page '{page}' drillthrough parameter '{p.get('name')}'"
+                f" boundFilter '{bf}' missing from filterConfig"
+            )
+            continue
+          if flt.get("howCreated") != "Drillthrough":
+            errors.append(
+                f"BQCA page '{page}' filter '{bf}' must have"
+                " howCreated='Drillthrough'"
+            )
+          if flt.get("field") != p.get("fieldExpr"):
+            errors.append(
+                f"BQCA page '{page}' filter '{bf}' field disagrees with"
+                f" parameter '{p.get('name')}' fieldExpr"
+            )
+          dt_fields.append(_field_entity_prop(flt.get("field"), "Column"))
         if dt_fields != BQCA_DRILLTHROUGH_FIELDS:
           errors.append(
               f"BQCA drillthrough fields {dt_fields} !="
@@ -2889,9 +2976,7 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
             f"BQCA page '{page}' missing NoFilter interaction {expected_nf}"
         )
       page_filter_props = [
-          (f.get("field") or {}).get("Column", {}).get("Property")
-          for f in page_obj.get("filterConfig", {}).get("filters", [])
-          if isinstance(f, dict)
+          _field_entity_prop(f.get("field"), "Column")[1] for f in page_filters
       ]
       if "model_version" in page_filter_props:
         errors.append(
@@ -2902,14 +2987,15 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
         errors.append(
             f"BQCA report page '{page}' must be visible and non-drillthrough"
         )
-      page_filters = page_obj.get("filterConfig", {}).get("filters", [])
-      page_filter_names = [
-          f.get("name", "") for f in page_filters if isinstance(f, dict)
+      page_targets = [
+          _field_entity_prop(f.get("field"), "Column") for f in page_filters
       ]
-      for pf in BQCA_VISIBLE_PAGE_FILTERS:
-        if pf not in page_filter_names:
+      for target in BQCA_VISIBLE_PAGE_FILTER_TARGETS:
+        count = page_targets.count(target)
+        if count != 1:
           errors.append(
-              f"BQCA visible page '{page}' missing page filter '{pf}'"
+              f"BQCA visible page '{page}' must have exactly 1 page filter"
+              f" targeting {target!r}, found {count}"
           )
 
     found_sync = set()
@@ -2921,6 +3007,14 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
       vobj = _read_json(vdir / "visual.json")
       vname = vobj.get("name", vdir.name)
       visual_names.add(vname)
+      v_filters = vobj.get("filterConfig", {}).get("filters", [])
+      if v_filters:
+        _record_filter_names(
+            v_filters,
+            f"pages/{page}/visuals/{vname}/visual.json",
+            seen_filter_names,
+            errors,
+        )
       if len(vname) > 50:
         errors.append(f"BQCA visual name > 50 chars: '{vname}'")
       pos = vobj.get("position", {})
@@ -2979,16 +3073,23 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
                 f" {projs[0].get('displayName') if projs else None!r} !="
                 f" {expected_title!r}"
             )
-          bound = [_projection_measure(p) for p in projs]
+          bound_refs = [
+              _field_entity_prop(p.get("field"), "Measure")
+              for p in projs
+              if isinstance(p, dict)
+          ]
           expected_bound = BQCA_CARD_MEASURES.get(vname)
           if expected_bound is None:
             errors.append(
                 f"BQCA card '{vname}' missing from BQCA_CARD_MEASURES"
             )
-          elif bound != expected_bound:
-            errors.append(
-                f"BQCA card '{vname}' binds {bound}, expected {expected_bound}"
-            )
+          else:
+            expected_refs = [("bqca_events_v1", m) for m in expected_bound]
+            if bound_refs != expected_refs:
+              errors.append(
+                  f"BQCA card '{vname}' binds {bound_refs}, expected"
+                  f" {expected_refs}"
+              )
           if spec is not None and spec.get("measures") != expected_bound:
             errors.append(
                 f"BQCA card '{vname}' spec measures {spec.get('measures')!r}"
@@ -3006,8 +3107,8 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
             qstate = visual.get("query", {}).get("queryState", {})
             if visual.get("visualType") == "tableEx":
               projs = qstate.get("Values", {}).get("projections", [])
-              bound = [
-                  p["field"]["Measure"].get("Property")
+              bound_refs = [
+                  _field_entity_prop(p.get("field"), "Measure")
                   for p in projs
                   if isinstance(p, dict)
                   and isinstance((p.get("field") or {}).get("Measure"), dict)
@@ -3020,24 +3121,22 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
               ]
             else:
               projs = qstate.get("Y", {}).get("projections", [])
-              bound = [_projection_measure(p) for p in projs]
+              bound_refs = [
+                  _field_entity_prop(p.get("field"), "Measure")
+                  for p in projs
+                  if isinstance(p, dict)
+              ]
               cat_projs = qstate.get("Category", {}).get("projections", [])
             bound_cats = [
-                (
-                    (p.get("field") or {})
-                    .get("Column", {})
-                    .get("Expression", {})
-                    .get("SourceRef", {})
-                    .get("Entity"),
-                    (p.get("field") or {}).get("Column", {}).get("Property"),
-                )
+                _field_entity_prop(p.get("field"), "Column")
                 for p in cat_projs
                 if isinstance(p, dict)
             ]
-            if bound != expected_bound:
+            expected_refs = [("bqca_events_v1", m) for m in expected_bound]
+            if bound_refs != expected_refs:
               errors.append(
-                  f"BQCA chart '{vname}' binds {bound}, expected"
-                  f" {expected_bound}"
+                  f"BQCA chart '{vname}' binds {bound_refs}, expected"
+                  f" {expected_refs}"
               )
             if bound_cats != expected_cats:
               errors.append(
@@ -3085,13 +3184,18 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
           .get("Values", {})
           .get("projections", [])
       )
-      col_names = [
-          p.get("nativeQueryRef", "") for p in projs if isinstance(p, dict)
+      col_refs = [
+          _field_entity_prop(p.get("field"), "Column")
+          for p in projs
+          if isinstance(p, dict)
       ]
-      if col_names != BQCA_INSPECTOR_COLUMNS:
+      expected_col_refs = [
+          ("bqca_events_v1", col) for col in BQCA_INSPECTOR_COLUMNS
+      ]
+      if col_refs != expected_col_refs:
         errors.append(
-            f"BQCA '{page_name}/{tbl_name}' columns {col_names} !="
-            f" {BQCA_INSPECTOR_COLUMNS}"
+            f"BQCA '{page_name}/{tbl_name}' columns {col_refs} !="
+            f" {expected_col_refs}"
         )
 
   report_json_path = report_dir / "definition" / "report.json"
@@ -3099,13 +3203,27 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
     errors.append("BQCA report missing definition/report.json")
   else:
     report_obj = _read_json(report_json_path)
-    filters = report_obj.get("filterConfig", {}).get("filters", [])
-    filter_names = [f.get("name", "") for f in filters]
-    for rf in BQCA_REPORT_FILTERS:
-      if rf not in filter_names:
+    filters = [
+        f
+        for f in report_obj.get("filterConfig", {}).get("filters", [])
+        if isinstance(f, dict)
+    ]
+    _record_filter_names(filters, "report.json", seen_filter_names, errors)
+    filters_by_name = {f.get("name", ""): f for f in filters}
+    for rf, expected_target in BQCA_REPORT_FILTER_TARGETS.items():
+      if rf not in filters_by_name:
         errors.append(f"BQCA missing report filter: {rf}")
+      else:
+        actual_target = _field_entity_prop(
+            filters_by_name[rf].get("field"), "Column"
+        )
+        if actual_target != expected_target:
+          errors.append(
+              f"BQCA report filter '{rf}' targets {actual_target!r}, expected"
+              f" {expected_target!r}"
+          )
     for f in filters:
-      f_prop = (f.get("field") or {}).get("Column", {}).get("Property")
+      f_entity, f_prop = _field_entity_prop(f.get("field"), "Column")
       if f_prop == "model_version":
         errors.append(
             "BQCA report.json must not include report-level model_version"
@@ -3114,29 +3232,32 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
       if f.get("name") == "bqaa-report-window":
         if not f.get("isHiddenInViewMode") or not f.get("isLockedInViewMode"):
           errors.append("BQCA report window filter must be hidden and locked")
-        f_entity = (
-            (f.get("field") or {})
-            .get("Column", {})
-            .get("Expression", {})
-            .get("SourceRef", {})
-            .get("Entity")
-        )
-        if (f_entity, f_prop) != ("Date", "Window"):
-          errors.append(
-              f"BQCA report window filter targets {(f_entity, f_prop)!r},"
-              " expected ('Date', 'Window')"
-          )
-        where = (f.get("filter") or {}).get("Where") or []
-        vals = [
-            item.get("Literal", {}).get("Value")
-            for clause in where
-            for row in (
-                (clause.get("Condition") or {}).get("In", {}).get("Values")
-                or []
+        flt_def = f.get("filter") or {}
+        alias_map = {
+            src.get("Name"): src.get("Entity")
+            for src in flt_def.get("From") or []
+            if isinstance(src, dict)
+        }
+        where = flt_def.get("Where") or []
+        pred_targets = []
+        vals = []
+        for clause in where:
+          in_cond = (clause.get("Condition") or {}).get("In") or {}
+          for expr in in_cond.get("Expressions") or []:
+            col = (expr.get("Column") or {}) if isinstance(expr, dict) else {}
+            src_alias = (
+                col.get("Expression", {}).get("SourceRef", {}).get("Source")
             )
-            for item in row
-            if isinstance(item, dict)
-        ]
+            pred_targets.append((alias_map.get(src_alias), col.get("Property")))
+          for row in in_cond.get("Values") or []:
+            for item in row:
+              if isinstance(item, dict):
+                vals.append(item.get("Literal", {}).get("Value"))
+        if pred_targets != [("Date", "Window")]:
+          errors.append(
+              f"BQCA report window predicate targets {pred_targets!r},"
+              " expected [('Date', 'Window')]"
+          )
         if vals != ["'Current'"]:
           errors.append(
               f"BQCA report window filter values {vals!r} != [\"'Current'\"]"

@@ -14,7 +14,7 @@
   "filterConfig": {
     "filters": [
       {
-        "name": "bqaa-page-model-version",
+        "name": "bqaa-page-model-version-data-agents-and-turns",
         "field": {
           "Column": {
             "Expression": {

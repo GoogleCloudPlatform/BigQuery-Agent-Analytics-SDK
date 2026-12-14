@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import typing
 from unittest import mock
 import urllib.parse
 import zipfile
@@ -335,6 +336,20 @@ class TestBqcaSemanticModel:
     count_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
     assert any("count card measure" in e for e in count_errors), count_errors
 
+    tmdl.write_text(
+        original.replace(
+            "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]),"
+            " 0)",
+            "COALESCE(COUNTA('bqca_events_v1'[data_agent_id]), 0)",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    swap_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "count card measure 'Active Data Agents'" in e for e in swap_errors
+    ), swap_errors
+
   def test_bqca_sql_parts_fails_closed_on_extra_where_predicate(self):
     pbip_model = _load_tool_module("pbip_model")
     common = _load_tool_module("pbip_common")
@@ -389,7 +404,10 @@ class TestBqcaSemanticModel:
     assert "@DS_START_DATE" not in sql
     assert "@DS_END_DATE" not in sql
     assert ";" not in sql and "#" not in sql
-    for evt in (
+    in_match = re.search(r"\bAND\s+event_type\s+IN\s*\(([^)]+)\)", sql)
+    assert in_match is not None, "event_type IN (...) tuple missing from SQL"
+    actual_evts = tuple(re.findall(r"'([^']+)'", in_match.group(1)))
+    assert actual_evts == (
         "INVOCATION_STARTING",
         "USER_MESSAGE_RECEIVED",
         "AGENT_RESPONSE",
@@ -399,8 +417,7 @@ class TestBqcaSemanticModel:
         "INVOCATION_ERROR",
         "AGENT_ERROR",
         "LLM_ERROR",
-    ):
-      assert f"'{evt}'" in sql
+    )
 
     expr_text = (POWER_BI / BQCA_EXPR_KEY).read_text(encoding="utf-8")
     assert 'expression BQAA_TableId = "sentinelbqaaevents" meta' in expr_text
@@ -518,13 +535,8 @@ class TestBqcaSemanticModel:
       dax = by_name[top_name]
       assert f"TOPN({top_n}," in dax, top_name
       assert "KEEPFILTERS(_top)" in dax, top_name
-    for count_name in val_mod.BQCA_COUNT_CARD_MEASURES:
-      dax = by_name[count_name]
-      assert dax.startswith("COALESCE(") and dax.endswith(", 0)"), count_name
-    assert (
-        by_name["Generated SQL Queries"]
-        == "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
-    )
+    for count_name, expected_dax in val_mod.BQCA_COUNT_CARD_MEASURES.items():
+      assert by_name[count_name] == expected_dax, count_name
     models_dax = by_name["Top 15 Models by Tokens"]
     reasons_dax = by_name["Top 15 Suggestion Reasons"]
     assert "NOT ISBLANK('bqca_events_v1'[model_version])" not in models_dax
@@ -634,6 +646,51 @@ class TestBqcaReportParity:
         "BQCA chart 'chart_tokens_by_agent' categories" in e for e in cat_errors
     ), cat_errors
 
+    chart_path.write_text(
+        chart_text.replace(
+            '"Entity": "bqca_events_v1"', '"Entity": "events_v1"'
+        ),
+        encoding="utf-8",
+    )
+    chart_ent_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA chart 'chart_tokens_by_agent' binds" in e
+        for e in chart_ent_errors
+    ), chart_ent_errors
+
+    card_path.write_text(
+        card_text.replace(
+            '"Entity": "bqca_events_v1"', '"Entity": "events_v1"'
+        ),
+        encoding="utf-8",
+    )
+    card_ent_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA card 'kpi_input_tokens' binds" in e for e in card_ent_errors
+    ), card_ent_errors
+
+    insp_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "prompt-response-sql-inspector"
+        / "visuals"
+        / "tbl_prompt_response_sql"
+        / "visual.json"
+    )
+    insp_text = insp_path.read_text(encoding="utf-8")
+    insp_path.write_text(
+        insp_text.replace(
+            '"Entity": "bqca_events_v1"', '"Entity": "events_v1"', 1
+        ),
+        encoding="utf-8",
+    )
+    insp_ent_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "tbl_prompt_response_sql' columns" in e for e in insp_ent_errors
+    ), insp_ent_errors
+
     errors_page_path = (
         tmp_pbi
         / "BQAA_BQCA_Analytics.Report"
@@ -643,15 +700,40 @@ class TestBqcaReportParity:
         / "page.json"
     )
     errors_page = json.loads(errors_page_path.read_text(encoding="utf-8"))
-    errors_page["filterConfig"] = {"filters": []}
+    errors_page["filterConfig"]["filters"][0]["field"]["Column"][
+        "Property"
+    ] = "persona"
     errors_page_path.write_text(
         json.dumps(errors_page, indent=2) + "\n", encoding="utf-8"
     )
-    vis_filter_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    vis_target_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
     assert any(
-        "missing page filter 'bqaa-page-model-version'" in e
-        for e in vis_filter_errors
-    ), vis_filter_errors
+        "must have exactly 1 page filter targeting" in e
+        for e in vis_target_errors
+    ), vis_target_errors
+
+    tok_page_path = (
+        tmp_pbi
+        / "BQAA_BQCA_Analytics.Report"
+        / "definition"
+        / "pages"
+        / "token-consumption"
+        / "page.json"
+    )
+    tok_page_obj = json.loads(tok_page_path.read_text(encoding="utf-8"))
+    errors_page["filterConfig"]["filters"][0]["field"]["Column"][
+        "Property"
+    ] = "model_version"
+    errors_page["filterConfig"]["filters"][0]["name"] = tok_page_obj[
+        "filterConfig"
+    ]["filters"][0]["name"]
+    errors_page_path.write_text(
+        json.dumps(errors_page, indent=2) + "\n", encoding="utf-8"
+    )
+    dup_name_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "duplicate filter container name" in e for e in dup_name_errors
+    ), dup_name_errors
 
     bad_model_filter = {
         "name": "bqaa-bad-model",
@@ -665,12 +747,16 @@ class TestBqcaReportParity:
         "howCreated": "User",
     }
     dt_obj["filterConfig"]["filters"].append(bad_model_filter)
+    dt_obj["pageBinding"]["parameters"][0]["boundFilter"] = "missing-filter"
     dt_page_path.write_text(
         json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8"
     )
     dt_model_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
     assert any(
         "must not include a model_version filter" in e for e in dt_model_errors
+    ), dt_model_errors
+    assert any(
+        "boundFilter 'missing-filter' missing" in e for e in dt_model_errors
     ), dt_model_errors
 
     report_path = (
@@ -690,13 +776,21 @@ class TestBqcaReportParity:
     report_obj["filterConfig"]["filters"][0]["field"]["Column"][
         "Property"
     ] = "Date"
+    win_where = report_obj["filterConfig"]["filters"][0]["filter"]["Where"][0]
+    win_where["Condition"]["In"]["Expressions"][0]["Column"][
+        "Property"
+    ] = "Date"
     report_obj["filterConfig"]["filters"].append(bad_model_filter)
     report_path.write_text(
         json.dumps(report_obj, indent=2) + "\n", encoding="utf-8"
     )
     rep_errors = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
     assert any(
-        "BQCA report window filter targets" in e for e in rep_errors
+        "BQCA report filter 'bqaa-report-window' targets" in e
+        for e in rep_errors
+    ), rep_errors
+    assert any(
+        "BQCA report window predicate targets" in e for e in rep_errors
     ), rep_errors
     assert any(
         "must not include report-level model_version filter" in e
@@ -1101,6 +1195,8 @@ class TestBqcaCliAndDeploy:
   @pytest.mark.parametrize("profile", ["adk", "bqca"])
   def test_write_pbip_zip_rejects_explicit_none_table(self, tmp_path, profile):
     gen_mod = _load_tool_module("generate_pbip")
+    hints = typing.get_type_hints(gen_mod.write_pbip_zip)
+    assert "table" in hints
     with pytest.raises(ValueError, match="table ID"):
       gen_mod.write_pbip_zip(
           tmp_path / f"{profile}.zip",

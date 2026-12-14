@@ -14,7 +14,7 @@
   "filterConfig": {
     "filters": [
       {
-        "name": "bqaa-page-model-version",
+        "name": "bqaa-page-model-version-prompt-response-sql-inspector",
         "field": {
           "Column": {
             "Expression": {

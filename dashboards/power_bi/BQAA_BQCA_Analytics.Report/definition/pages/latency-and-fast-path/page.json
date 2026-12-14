@@ -14,7 +14,7 @@
   "filterConfig": {
     "filters": [
       {
-        "name": "bqaa-page-model-version",
+        "name": "bqaa-page-model-version-latency-and-fast-path",
         "field": {
           "Column": {
             "Expression": {
