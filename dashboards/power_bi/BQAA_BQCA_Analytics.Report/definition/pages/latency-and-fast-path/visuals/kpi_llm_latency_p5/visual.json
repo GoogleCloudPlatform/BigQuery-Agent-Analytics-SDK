@@ -1,0 +1,70 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json",
+  "name": "kpi_llm_latency_p5",
+  "position": {
+    "x": 432,
+    "y": 128,
+    "z": 4001,
+    "height": 112,
+    "width": 408,
+    "tabOrder": 4001
+  },
+  "visual": {
+    "visualType": "cardVisual",
+    "query": {
+      "queryState": {
+        "Data": {
+          "projections": [
+            {
+              "field": {
+                "Measure": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "bqca_events_v1"
+                    }
+                  },
+                  "Property": "Avg LLM Latency (ms)"
+                }
+              },
+              "queryRef": "bqca_events_v1.Avg LLM Latency (ms)",
+              "nativeQueryRef": "Avg LLM Latency (ms)",
+              "displayName": "Avg LLM Latency (ms)"
+            }
+          ]
+        }
+      }
+    },
+    "visualContainerObjects": {
+      "title": [
+        {
+          "properties": {
+            "show": {
+              "expr": {
+                "Literal": {
+                  "Value": "false"
+                }
+              }
+            },
+            "text": {
+              "expr": {
+                "Literal": {
+                  "Value": "'Avg LLM Latency (ms)'"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "annotations": [
+    {
+      "name": "bqaa.chart_id",
+      "value": "kpi_llm_latency_p5"
+    },
+    {
+      "name": "bqaa.profile",
+      "value": "bqca"
+    }
+  ]
+}

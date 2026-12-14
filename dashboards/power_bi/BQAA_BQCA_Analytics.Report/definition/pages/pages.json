@@ -1,0 +1,14 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/pagesMetadata/1.0.0/schema.json",
+  "pageOrder": [
+    "token-consumption",
+    "data-agents-and-turns",
+    "llm-interactions",
+    "user-and-persona-analytics",
+    "latency-and-fast-path",
+    "errors",
+    "prompt-response-sql-inspector",
+    "prompt-details"
+  ],
+  "activePageName": "token-consumption"
+}
