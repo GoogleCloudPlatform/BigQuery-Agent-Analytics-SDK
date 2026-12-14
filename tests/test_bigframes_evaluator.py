@@ -51,6 +51,15 @@ class TestBigFramesEvaluatorInit:
     )
     assert ev.connection_id == "us.my-conn"
 
+  @pytest.mark.parametrize("raw_conn", ["", "   ", "\t\n"])
+  def test_blank_connection_normalized_to_none(self, raw_conn):
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        connection_id=raw_conn,
+    )
+    assert ev.connection_id is None
+
   def test_custom_table(self):
     ev = BigFramesEvaluator(
         project_id="proj",
@@ -120,12 +129,14 @@ class _FakeDataFrame:
 class _FakeStructAccessor:
   """Minimal BigFrames Series.struct accessor stub."""
 
-  def __init__(self, fields: dict):
+  def __init__(self, fields: dict, call_order: list[str]):
     self._fields = fields
+    self._call_order = call_order
     self.explode_called = False
 
   def explode(self) -> _FakeDataFrame:
     self.explode_called = True
+    self._call_order.append("explode")
     return _FakeDataFrame(self._fields)
 
 
@@ -137,7 +148,14 @@ class _FakeStructSeries:
   """
 
   def __init__(self, fields: dict):
-    self.struct = _FakeStructAccessor(fields)
+    self.call_order: list[str] = []
+    self.cache_called = False
+    self.struct = _FakeStructAccessor(fields, self.call_order)
+
+  def cache(self) -> "_FakeStructSeries":
+    self.cache_called = True
+    self.call_order.append("cache")
+    return self
 
   def __getitem__(self, key):
     raise TypeError(
@@ -193,7 +211,9 @@ class TestBigFramesEvaluatorEvaluate:
       schema = gen_kwargs["output_schema"]
       assert "score" in schema
       assert "justification" in schema
+      assert mock_result.cache_called
       assert mock_result.struct.explode_called
+      assert mock_result.call_order == ["cache", "explode"]
       assert out.columns == ["session_id", "score", "justification"]
       assert out["session_id"] == ["s1", "s2"]
       assert out["score"] == [8, 9]
@@ -270,16 +290,33 @@ class TestBigFramesEvaluatorFacets:
 
       mock_bpd.read_gbq.assert_called_once()
       mock_bbq.ai.generate.assert_called_once()
+      gen_args = mock_bbq.ai.generate.call_args.args
       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
+      assert gen_args[0] is mock_df["prompt"]
+      assert gen_kwargs["endpoint"] == "gemini-2.5-flash"
       assert gen_kwargs["connection_id"] == "us.facet-conn"
       assert "output_schema" in gen_kwargs
       schema = gen_kwargs["output_schema"]
       assert "goal_categories" in schema
       assert "outcome" in schema
       assert "satisfaction" in schema
+      assert mock_result.cache_called
       assert mock_result.struct.explode_called
-      assert out.columns == ["session_id", *schema]
+      assert mock_result.call_order == ["cache", "explode"]
+      assert out.columns == [
+          "session_id",
+          "goal_categories",
+          "outcome",
+          "satisfaction",
+          "friction_types",
+          "session_type",
+          "agent_effectiveness",
+          "primary_success",
+          "key_topics",
+          "summary",
+      ]
       assert "full_response" not in out.columns
+      assert "status" not in out.columns
       assert out["session_id"] == ["s1", "s2"]
 
   def test_extract_facets_no_session_ids(self):
@@ -324,5 +361,7 @@ class TestBigFramesEvaluatorFacets:
       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
       assert "connection_id" in gen_kwargs
       assert gen_kwargs["connection_id"] is None
+      assert mock_result.cache_called
       assert mock_result.struct.explode_called
+      assert mock_result.call_order == ["cache", "explode"]
       assert out["session_id"] == ["s1"]

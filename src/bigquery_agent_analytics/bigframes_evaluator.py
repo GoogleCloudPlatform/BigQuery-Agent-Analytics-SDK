@@ -87,7 +87,7 @@ class BigFramesEvaluator:
     self.dataset_id = dataset_id
     self.table_id = table_id
     self.endpoint = endpoint or _DEFAULT_ENDPOINT
-    self.connection_id = connection_id
+    self.connection_id = (connection_id or "").strip() or None
 
   def evaluate_sessions(
       self,
@@ -99,7 +99,16 @@ class BigFramesEvaluator:
     Reads traces via ``bigframes.pandas.read_gbq``, constructs
     prompts, and calls ``bigframes.bigquery.ai.generate`` with
     ``output_schema`` for typed ``score`` and ``justification``
-    columns.
+    columns.  The generated struct ``Series`` is materialized via
+    ``.cache()`` (creating a temporary BigQuery table) before
+    ``.struct.explode()`` so ``AI.GENERATE`` runs once per session
+    rather than once per projected column.
+
+    Note:
+        The ``full_response`` and ``status`` struct fields from
+        ``AI.GENERATE`` are omitted from the returned DataFrame,
+        so per-row inference errors surface as ``NULL`` values in
+        ``score`` and ``justification``.
 
     Args:
         max_sessions: Maximum sessions to evaluate.
@@ -141,6 +150,7 @@ class BigFramesEvaluator:
         },
     )
 
+    result = result.cache()
     exploded = result.struct.explode()
     exploded["session_id"] = df["session_id"]
     return exploded[["session_id", "score", "justification"]]
@@ -153,7 +163,17 @@ class BigFramesEvaluator:
     """Extracts structured facets for sessions.
 
     Uses ``output_schema`` with AI.GENERATE to produce typed
-    facet columns directly in the returned DataFrame.
+    facet columns directly in the returned DataFrame.  The
+    generated struct ``Series`` is materialized via ``.cache()``
+    (creating a temporary BigQuery table) before
+    ``.struct.explode()`` so ``AI.GENERATE`` runs once per session
+    rather than once per facet column.
+
+    Note:
+        The ``full_response`` and ``status`` struct fields from
+        ``AI.GENERATE`` are omitted from the returned DataFrame,
+        so per-row inference errors surface as ``NULL`` facet
+        values.
 
     Args:
         session_ids: Optional list of session IDs.  If ``None``,
@@ -162,8 +182,11 @@ class BigFramesEvaluator:
             ``None``.
 
     Returns:
-        A ``bigframes.dataframe.DataFrame`` with typed facet
-        columns.
+        A ``bigframes.dataframe.DataFrame`` with columns
+        ``session_id``, ``goal_categories``, ``outcome``,
+        ``satisfaction``, ``friction_types``, ``session_type``,
+        ``agent_effectiveness``, ``primary_success``,
+        ``key_topics``, and ``summary``.
     """
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
@@ -222,6 +245,7 @@ class BigFramesEvaluator:
         output_schema=facet_schema,
     )
 
+    result = result.cache()
     exploded = result.struct.explode()
     exploded["session_id"] = df["session_id"]
     return exploded[["session_id", *facet_schema]]

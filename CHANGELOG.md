@@ -28,10 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now unpack
-  the struct `Series` returned by `bigframes.bigquery.ai.generate()` via
-  `.struct.explode()`, forward `connection_id=self.connection_id`, and select
-  explicit output columns. (#857)
+- `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now
+  materialize the struct `Series` returned by `bigframes.bigquery.ai.generate()`
+  via `.cache()` before unpacking with `.struct.explode()`, normalize and
+  forward `connection_id`, and select explicit output columns (omitting
+  `full_response` and `status`). (#857)
 - `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
   on a remote model and keeps a prompt when `error_message` is NULL by
   falling back to `event_type`. (#623)
