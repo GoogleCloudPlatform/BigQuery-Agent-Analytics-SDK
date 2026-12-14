@@ -85,110 +85,244 @@ def _install_mock_bigframes():
   return modules, mock_bpd, mock_bbq
 
 
+class _FakeTextSeries:
+  """Minimal string Series stub supporting ``str + series``."""
+
+  def __init__(self, values: list[str]):
+    self.values = list(values)
+
+  def __radd__(self, prefix: str) -> "_FakeTextSeries":
+    return _FakeTextSeries([prefix + v for v in self.values])
+
+
+class _FakeDataFrame:
+  """Minimal DataFrame stub supporting column assignment and selection."""
+
+  def __init__(self, columns: dict):
+    self._columns = dict(columns)
+
+  @property
+  def columns(self):
+    return list(self._columns.keys())
+
+  def __getitem__(self, key):
+    if isinstance(key, list):
+      missing = [k for k in key if k not in self._columns]
+      if missing:
+        raise KeyError(missing)
+      return _FakeDataFrame({k: self._columns[k] for k in key})
+    return self._columns[key]
+
+  def __setitem__(self, key, value):
+    self._columns[key] = value
+
+
+class _FakeStructAccessor:
+  """Minimal BigFrames Series.struct accessor stub."""
+
+  def __init__(self, fields: dict):
+    self._fields = fields
+    self.explode_called = False
+
+  def explode(self) -> _FakeDataFrame:
+    self.explode_called = True
+    return _FakeDataFrame(self._fields)
+
+
+class _FakeStructSeries:
+  """Minimal BigFrames struct Series stub returned by bbq.ai.generate().
+
+  Rejects direct DataFrame-style column assignment/selection so tests catch
+  regressions that treat the struct Series as a DataFrame.
+  """
+
+  def __init__(self, fields: dict):
+    self.struct = _FakeStructAccessor(fields)
+
+  def __getitem__(self, key):
+    raise TypeError(
+        "Struct Series must be unpacked via .struct.explode() before column"
+        " selection"
+    )
+
+  def __setitem__(self, key, value):
+    raise TypeError(
+        "Struct Series does not support column assignment; call"
+        " .struct.explode() first"
+    )
+
+
 class TestBigFramesEvaluatorEvaluate:
   """Tests for BigFramesEvaluator.evaluate_sessions()."""
 
   def test_evaluate_sessions(self):
-    """Test evaluate_sessions calls bigframes correctly."""
+    """Test evaluate_sessions unpacks struct Series and forwards connection_id."""
     modules, mock_bpd, mock_bbq = _install_mock_bigframes()
 
-    mock_df = MagicMock()
-    mock_df.__getitem__ = MagicMock(return_value=MagicMock())
-    mock_df.__setitem__ = MagicMock()
-
-    mock_result = MagicMock()
-    mock_result.__getitem__ = MagicMock(
-        return_value=mock_result,
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1", "s2"],
+            "trace_text": _FakeTextSeries(["trace 1", "trace 2"]),
+        }
     )
-    mock_result.__setitem__ = MagicMock()
+    mock_result = _FakeStructSeries(
+        {
+            "score": [8, 9],
+            "justification": ["good", "great"],
+            "full_response": ["{}", "{}"],
+            "status": ["", ""],
+        }
+    )
 
     mock_bpd.read_gbq = MagicMock(return_value=mock_df)
-    mock_bbq.ai.generate = MagicMock(
-        return_value=mock_result,
-    )
+    mock_bbq.ai.generate = MagicMock(return_value=mock_result)
 
     with patch.dict(sys.modules, modules):
       ev = BigFramesEvaluator(
           project_id="proj",
           dataset_id="ds",
+          connection_id="us.my-conn",
       )
-      ev.evaluate_sessions(max_sessions=10)
+      out = ev.evaluate_sessions(max_sessions=10)
 
       mock_bpd.read_gbq.assert_called_once()
       mock_bbq.ai.generate.assert_called_once()
-      # Verify output_schema was passed
-      gen_kwargs = mock_bbq.ai.generate.call_args
-      assert "output_schema" in gen_kwargs.kwargs
-      schema = gen_kwargs.kwargs["output_schema"]
+      gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
+      assert gen_kwargs["connection_id"] == "us.my-conn"
+      assert "output_schema" in gen_kwargs
+      schema = gen_kwargs["output_schema"]
       assert "score" in schema
       assert "justification" in schema
+      assert mock_result.struct.explode_called
+      assert out.columns == ["session_id", "score", "justification"]
+      assert out["session_id"] == ["s1", "s2"]
+      assert out["score"] == [8, 9]
+
+  def test_evaluate_sessions_default_connection_id_none(self):
+    """Test evaluate_sessions passes connection_id=None when unset."""
+    modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1"],
+            "trace_text": _FakeTextSeries(["trace 1"]),
+        }
+    )
+    mock_result = _FakeStructSeries(
+        {
+            "score": [7],
+            "justification": ["ok"],
+            "full_response": ["{}"],
+            "status": [""],
+        }
+    )
+
+    mock_bpd.read_gbq = MagicMock(return_value=mock_df)
+    mock_bbq.ai.generate = MagicMock(return_value=mock_result)
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      ev.evaluate_sessions(max_sessions=5)
+
+      gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
+      assert "connection_id" in gen_kwargs
+      assert gen_kwargs["connection_id"] is None
 
 
 class TestBigFramesEvaluatorFacets:
   """Tests for BigFramesEvaluator.extract_facets()."""
 
   def test_extract_facets(self):
-    """Test extract_facets calls bigframes correctly."""
+    """Test extract_facets unpacks struct Series and forwards connection_id."""
     modules, mock_bpd, mock_bbq = _install_mock_bigframes()
 
-    mock_df = MagicMock()
-    mock_df.__getitem__ = MagicMock(return_value=MagicMock())
-    mock_df.__setitem__ = MagicMock()
-
-    mock_result = MagicMock()
-    mock_result.__getitem__ = MagicMock(
-        return_value=mock_result,
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1", "s2"],
+            "transcript": _FakeTextSeries(["t1", "t2"]),
+        }
     )
-    mock_result.__setitem__ = MagicMock()
+    facet_fields = {
+        "goal_categories": [["g1"], ["g2"]],
+        "outcome": ["success", "partial"],
+        "satisfaction": ["high", "medium"],
+        "friction_types": [[], ["retry"]],
+        "session_type": ["qa", "debug"],
+        "agent_effectiveness": [9, 7],
+        "primary_success": [True, False],
+        "key_topics": [["sql"], ["python"]],
+        "summary": ["done", "partial"],
+        "full_response": ["{}", "{}"],
+        "status": ["", ""],
+    }
+    mock_result = _FakeStructSeries(facet_fields)
 
     mock_bpd.read_gbq = MagicMock(return_value=mock_df)
-    mock_bbq.ai.generate = MagicMock(
-        return_value=mock_result,
-    )
+    mock_bbq.ai.generate = MagicMock(return_value=mock_result)
 
     with patch.dict(sys.modules, modules):
       ev = BigFramesEvaluator(
           project_id="proj",
           dataset_id="ds",
+          connection_id="us.facet-conn",
       )
-      ev.extract_facets(session_ids=["s1", "s2"])
+      out = ev.extract_facets(session_ids=["s1", "s2"])
 
       mock_bpd.read_gbq.assert_called_once()
       mock_bbq.ai.generate.assert_called_once()
-      # Verify facet output_schema
-      gen_kwargs = mock_bbq.ai.generate.call_args
-      assert "output_schema" in gen_kwargs.kwargs
-      schema = gen_kwargs.kwargs["output_schema"]
+      gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
+      assert gen_kwargs["connection_id"] == "us.facet-conn"
+      assert "output_schema" in gen_kwargs
+      schema = gen_kwargs["output_schema"]
       assert "goal_categories" in schema
       assert "outcome" in schema
       assert "satisfaction" in schema
+      assert mock_result.struct.explode_called
+      assert out.columns == ["session_id", *schema]
+      assert "full_response" not in out.columns
+      assert out["session_id"] == ["s1", "s2"]
 
   def test_extract_facets_no_session_ids(self):
     """Test extract_facets without specific session IDs."""
     modules, mock_bpd, mock_bbq = _install_mock_bigframes()
 
-    mock_df = MagicMock()
-    mock_df.__getitem__ = MagicMock(return_value=MagicMock())
-    mock_df.__setitem__ = MagicMock()
-
-    mock_result = MagicMock()
-    mock_result.__getitem__ = MagicMock(
-        return_value=mock_result,
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1"],
+            "transcript": _FakeTextSeries(["t1"]),
+        }
     )
-    mock_result.__setitem__ = MagicMock()
+    mock_result = _FakeStructSeries(
+        {
+            "goal_categories": [["g1"]],
+            "outcome": ["success"],
+            "satisfaction": ["high"],
+            "friction_types": [[]],
+            "session_type": ["qa"],
+            "agent_effectiveness": [9],
+            "primary_success": [True],
+            "key_topics": [["sql"]],
+            "summary": ["done"],
+            "full_response": ["{}"],
+            "status": [""],
+        }
+    )
 
     mock_bpd.read_gbq = MagicMock(return_value=mock_df)
-    mock_bbq.ai.generate = MagicMock(
-        return_value=mock_result,
-    )
+    mock_bbq.ai.generate = MagicMock(return_value=mock_result)
 
     with patch.dict(sys.modules, modules):
       ev = BigFramesEvaluator(
           project_id="proj",
           dataset_id="ds",
       )
-      ev.extract_facets(max_sessions=25)
+      out = ev.extract_facets(max_sessions=25)
 
       # Verify read_gbq was called with WHERE TRUE
       call_args = mock_bpd.read_gbq.call_args[0][0]
       assert "TRUE" in call_args
+      gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
+      assert "connection_id" in gen_kwargs
+      assert gen_kwargs["connection_id"] is None
+      assert mock_result.struct.explode_called
+      assert out["session_id"] == ["s1"]

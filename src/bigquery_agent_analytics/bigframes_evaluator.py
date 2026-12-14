@@ -134,14 +134,16 @@ class BigFramesEvaluator:
     result = bbq.ai.generate(
         df["prompt"],
         endpoint=self.endpoint,
+        connection_id=self.connection_id,
         output_schema={
             "score": "INT64",
             "justification": "STRING",
         },
     )
 
-    result["session_id"] = df["session_id"]
-    return result[["session_id", "score", "justification"]]
+    exploded = result.struct.explode()
+    exploded["session_id"] = df["session_id"]
+    return exploded[["session_id", "score", "justification"]]
 
   def extract_facets(
       self,
@@ -202,21 +204,24 @@ class BigFramesEvaluator:
     df = bpd.read_gbq(query)
     df["prompt"] = _FACET_PROMPT + df["transcript"]
 
+    facet_schema = {
+        "goal_categories": "ARRAY<STRING>",
+        "outcome": "STRING",
+        "satisfaction": "STRING",
+        "friction_types": "ARRAY<STRING>",
+        "session_type": "STRING",
+        "agent_effectiveness": "INT64",
+        "primary_success": "BOOL",
+        "key_topics": "ARRAY<STRING>",
+        "summary": "STRING",
+    }
     result = bbq.ai.generate(
         df["prompt"],
         endpoint=self.endpoint,
-        output_schema={
-            "goal_categories": "ARRAY<STRING>",
-            "outcome": "STRING",
-            "satisfaction": "STRING",
-            "friction_types": "ARRAY<STRING>",
-            "session_type": "STRING",
-            "agent_effectiveness": "INT64",
-            "primary_success": "BOOL",
-            "key_topics": "ARRAY<STRING>",
-            "summary": "STRING",
-        },
+        connection_id=self.connection_id,
+        output_schema=facet_schema,
     )
 
-    result["session_id"] = df["session_id"]
-    return result
+    exploded = result.struct.explode()
+    exploded["session_id"] = df["session_id"]
+    return exploded[["session_id", *facet_schema]]
