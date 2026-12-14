@@ -1178,8 +1178,8 @@ def import_dataplex_glossary_command(
         "--include-links",
         help=(
             "Also import synonym and related entry links between terms "
-            "(one LookupEntryLinks lookup per term; needs "
-            "google-cloud-dataplex>=2.17.0)."
+            "(one LookupEntryLinks lookup per term in each location "
+            "searched; needs google-cloud-dataplex>=2.17.0)."
         ),
     ),
     include_definitions: bool = typer.Option(
@@ -1195,9 +1195,22 @@ def import_dataplex_glossary_command(
         100,
         "--max-links-per-term",
         help=(
-            "Most entry links read per term, in pages of at most 10. A term "
-            "with more fails the import instead of being cut short. Used "
-            "only with --include-links or --include-definitions."
+            "Most entry links read per term in each location searched, in "
+            "pages of at most 10. A term with more in one location fails "
+            "the import instead of being cut short. Used only with "
+            "--include-links or --include-definitions."
+        ),
+    ),
+    link_locations: list[str] | None = typer.Option(
+        None,
+        "--link-location",
+        help=(
+            "Location to look entry links up in, such as 'global' or 'us'; "
+            "repeat for several. A lookup finds only the links stored in "
+            "its location, and a definition link is stored in its data "
+            "asset's location. Defaults to the glossary's location, which "
+            "is otherwise searched only if listed. Used only with "
+            "--include-links or --include-definitions."
         ),
     ),
     output_path: str | None = typer.Option(
@@ -1221,8 +1234,9 @@ def import_dataplex_glossary_command(
   nesting becomes ``skos_broader`` relationships.
 
   ``--include-links`` and ``--include-definitions`` also look up each
-  term's ``synonym`` / ``related`` and ``definition`` entry links, at most
-  ``--max-links-per-term`` per term.
+  term's ``synonym`` / ``related`` and ``definition`` entry links in the
+  glossary's location, or in each ``--link-location`` given, at most
+  ``--max-links-per-term`` per term in each location.
 
   An import summary is printed to stderr once the YAML has been written.
   Requires the optional ``google-cloud-dataplex`` dependency.
@@ -1257,6 +1271,7 @@ def import_dataplex_glossary_command(
         glossary,
         ontology_name=ontology_name,
         max_links_per_term=max_links_per_term,
+        link_locations=link_locations,
     )
   except ValueError as exc:
     _emit_errors(
@@ -1281,6 +1296,7 @@ def import_dataplex_glossary_command(
         include_links=include_links,
         include_definitions=include_definitions,
         max_links_per_term=max_links_per_term,
+        link_locations=link_locations,
     )
   except (MissingDataplexDependencyError, ImportError) as exc:
     _emit_errors(

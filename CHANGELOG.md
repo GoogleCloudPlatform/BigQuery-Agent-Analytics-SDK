@@ -12,27 +12,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`gm import-dataplex-glossary` entry links (#612)** — opt-in
   `--include-links` imports a glossary's `synonym` and `related` entry
   links and `--include-definitions` its `definition` links, with one
-  `LookupEntryLinks` lookup per term. A synonym between two terms of the
-  glossary adds each term's display name to the other's `skos:altLabel`
-  and one abstract `skos_exactMatch` relationship, and a related link one
-  abstract `skos_related` relationship; a link to anything else, such as
-  a term of another glossary, is kept on the term as `skos:exactMatch` or
-  `skos:relatedMatch`, and a definition keeps its data asset (with
-  `#<path>` for a column) in `dataplex:defined_assets`. A link whose other
-  end the caller may not read, which the service masks as `*`, is not
-  imported: it is listed in `dataplex:redacted_entry_links` and counted in
-  the summary. A link type is read the same whether the service gives the
-  project of the system link types as `dataplex-types` or as its number.
-  `--max-links-per-term` (default 100) caps the links read per term, in
-  pages of at most 10, and a term with more fails the import
-  (`import-api-error`) instead of producing a partial ontology. Without
-  either flag no lookup is made and the output is unchanged. From Python,
+  `LookupEntryLinks` lookup per term in each location searched. A lookup
+  finds only the links stored in its location (a definition link is
+  stored in its data asset's location), so the repeatable
+  `--link-location` lists the locations to search, by default the
+  glossary's own (a `global` glossary whose terms define BigQuery tables
+  in `us` needs `--link-location global --link-location us`), and the
+  summary lists the locations searched. A synonym between two terms of
+  the glossary adds each term's display name to the other's
+  `skos:altLabel` and one abstract `skos_exactMatch` relationship, and a
+  related link one abstract `skos_related` relationship; a link to
+  anything else, such as a term of another glossary, is kept on the term
+  as `skos:exactMatch` or `skos:relatedMatch`, and a definition keeps its
+  data asset (with `#<path>` for a column) in `dataplex:defined_assets`.
+  A link whose other end the caller may not read, which the service
+  masks as `*`, is not imported: it is listed in
+  `dataplex:redacted_entry_links` and counted in the summary. A link type
+  is read the same whether the service gives the project of the system
+  link types as `dataplex-types` or as its number.
+  `--max-links-per-term` (default 100) caps the links read per term in
+  each location, in pages of at most 10, and a term with more fails the
+  import (`import-api-error`) instead of producing a partial ontology, as
+  does a lookup that returns the same page token twice. Without either
+  flag no lookup is made and the output is unchanged. From Python,
   `import_dataplex_glossary()` takes `include_links=`,
-  `include_definitions=`, `max_links_per_term=` and `catalog_client=`, and
-  `map_dataplex_glossary()` takes the fetched links as `entry_links=`. The
-  `[dataplex]` extra now requires `google-cloud-dataplex>=2.17.0`, the
-  first release with `CatalogServiceClient.lookup_entry_links`; a glossary
-  without its entry links still imports with 2.12.0 or later.
+  `include_definitions=`, `max_links_per_term=`, `link_locations=` and
+  `catalog_client=`, and `map_dataplex_glossary()` takes the fetched
+  links as `entry_links=` (and the locations searched, for the summary,
+  as `link_locations=`). The `[dataplex]` extra now requires
+  `google-cloud-dataplex>=2.17.0`, the first release with
+  `CatalogServiceClient.lookup_entry_links`; a glossary without its entry
+  links still imports with 2.12.0 or later.
 
 ### Changed
 

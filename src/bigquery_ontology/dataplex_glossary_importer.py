@@ -23,13 +23,14 @@ deterministic, SKOS-aligned ``ontology.yaml``. The module has two layers:
   entry links to ontology YAML and a human-readable summary.
 * :func:`import_dataplex_glossary` — a thin wrapper that fetches those
   records with ``GetGlossary``, ``ListGlossaryCategories`` and
-  ``ListGlossaryTerms`` (plus one ``LookupEntryLinks`` lookup per term
-  when entry links are requested) and hands them to
-  :func:`map_dataplex_glossary`. It checks that ``GetGlossary`` returned
-  the requested glossary (a response without a resource name is
-  rejected) before listing anything, and fails instead of emitting a
-  partial ontology when a list page reports unreachable locations or
-  can't be read, or a lookup fails or finds more links than allowed.
+  ``ListGlossaryTerms`` (plus, when entry links are requested, one
+  ``LookupEntryLinks`` lookup per term in each location searched) and
+  hands them to :func:`map_dataplex_glossary`. It checks that
+  ``GetGlossary`` returned the requested glossary (a response without a
+  resource name is rejected) before listing anything, and fails instead
+  of emitting a partial ontology when a list page reports unreachable
+  locations or can't be read, or a lookup fails, repeats a page token or
+  finds more links than allowed.
 
 Mapping:
 
@@ -90,10 +91,20 @@ project; a returned link type naming that project by its number,
 
 A link-derived annotation is written as a string when it holds one value
 and as a sorted list otherwise, as ``gm import-owl`` writes its SKOS
-annotations. Lookups read at most ``max_links_per_term`` links per term,
-at most 10 per page (the API maximum). A term with more fails the import
-instead of being cut short, since which links a truncated lookup returns
-depends on the service's order and would make the output unstable.
+annotations. Lookups read at most ``max_links_per_term`` links per term
+in each location searched, at most 10 per page (the API maximum). A term
+with more fails the import instead of being cut short, since which links
+a truncated lookup returns depends on the service's order and would make
+the output unstable.
+
+``LookupEntryLinks`` finds only the links stored in the location it is
+asked about: a ``definition`` link is stored in its data asset's
+location, and a ``synonym`` or ``related`` link in the location of the
+term it was created from. Lookups search the glossary's own location, or
+instead the locations ``link_locations`` lists (for example ``global``
+and ``us`` for a ``global`` glossary whose terms define BigQuery tables
+in the ``us`` multi-region), and the summary lists the locations
+searched; a link stored anywhere else is not found.
 
 ``google-cloud-dataplex`` is an optional dependency (install
 ``bigquery-agent-analytics[dataplex]``). It is imported lazily, and only
@@ -259,6 +270,7 @@ _GLOSSARY_PREFIX = (
 # All patterns are applied with ``fullmatch`` so a trailing newline can't
 # slip through the way it does with ``re.match`` and ``$``.
 _PROJECT_RE = re.compile(_PROJECT_SEGMENT)
+_LOCATION_RE = re.compile(_LOCATION_SEGMENT)
 _GLOSSARY_NAME_RE = re.compile(_GLOSSARY_PREFIX)
 _CATEGORY_NAME_RE = re.compile(
     rf"{_GLOSSARY_PREFIX}/categories/(?P<leaf_id>{_ID_SEGMENT})"
@@ -466,6 +478,7 @@ def validate_import_arguments(
     *,
     ontology_name: str | None = None,
     max_links_per_term: int = _DEFAULT_MAX_LINKS_PER_TERM,
+    link_locations: Iterable[str] | None = None,
 ) -> None:
   """Validate caller-supplied arguments without calling any API.
 
@@ -478,10 +491,29 @@ def validate_import_arguments(
           project number or a lowercase project ID, optionally
           domain-scoped; a lowercase location such as ``us-central1``;
           and a glossary ID without ``/`` or whitespace),
-          ``ontology_name`` is blank or has no ASCII letter or digit, or
-          ``max_links_per_term`` is not a positive integer.
+          ``ontology_name`` is blank or has no ASCII letter or digit,
+          ``max_links_per_term`` is not a positive integer, or
+          ``link_locations`` is a string or not a collection, or holds
+          anything but lowercase location IDs such as ``us``.
   """
-  _parse_glossary_name(glossary_name)
+  _checked_arguments(
+      glossary_name, ontology_name, max_links_per_term, link_locations
+  )
+
+
+def _checked_arguments(
+    glossary_name: Any,
+    ontology_name: Any,
+    max_links_per_term: Any,
+    link_locations: Any,
+) -> tuple[_GlossaryRef, tuple[str, ...]]:
+  """Run the checks of :func:`validate_import_arguments`.
+
+  Returns the parsed glossary name and the locations to look entry links
+  up in (see :func:`_link_locations`), by default the glossary's own.
+  ``link_locations`` is read once, so it may be an iterator.
+  """
+  glossary = _parse_glossary_name(glossary_name)
   if ontology_name is not None:
     _normalize_ontology_name(ontology_name)
   if (
@@ -493,6 +525,43 @@ def validate_import_arguments(
         "max_links_per_term must be a positive integer, got "
         f"{max_links_per_term!r}."
     )
+  return glossary, _link_locations(link_locations, (glossary.location,))
+
+
+def _link_locations(
+    link_locations: Any, default: tuple[str, ...]
+) -> tuple[str, ...]:
+  """``link_locations`` sorted and without duplicates, or ``default``.
+
+  ``default`` stands in for ``None`` and for an empty collection. Every
+  location must be a location ID, as in a glossary resource name.
+
+  Raises:
+      ValueError: ``link_locations`` is a string or not a collection, or
+          holds anything but location IDs.
+  """
+  if link_locations is None:
+    return default
+  values = None
+  if not isinstance(link_locations, (str, bytes, bytearray)):
+    try:
+      values = list(link_locations)
+    except TypeError:
+      pass
+  if values is None:
+    raise ValueError(
+        "link_locations must be a collection of location IDs, such as "
+        f"['global', 'us'], got {link_locations!r}."
+    )
+  for value in values:
+    if not isinstance(value, str) or not _LOCATION_RE.fullmatch(value):
+      raise ValueError(
+          "link_locations must hold location IDs (lowercase letters, "
+          "digits and hyphens, starting with a letter and not ending with "
+          "a hyphen, such as 'global', 'us' or 'us-central1'), got "
+          f"{value!r}."
+      )
+  return tuple(sorted(set(values))) or default
 
 
 def _link_kinds(
@@ -570,6 +639,7 @@ class _Summary:
   unpaired_project_parents: int = 0
   repeated_records: int = 0
   link_kinds: tuple[str, ...] = ()
+  link_locations: tuple[str, ...] = ()
   imported_links: dict[str, int] = dataclasses.field(default_factory=dict)
   external_link_ends: int = 0
   redacted_links: int = 0
@@ -1069,6 +1139,10 @@ def _format_summary(summary: _Summary) -> str:
             for kind in summary.link_kinds
         )
     )
+    if summary.link_locations:
+      lines.append(
+          "Entry link locations searched: " + ", ".join(summary.link_locations)
+      )
   if summary.external_link_ends:
     lines.append(
         "Synonym and related links to entries outside this import, kept as "
@@ -1137,6 +1211,7 @@ def map_dataplex_glossary(
     entry_links: Iterable[EntryLinkProtocol] = (),
     include_links: bool = False,
     include_definitions: bool = False,
+    link_locations: Iterable[str] | None = None,
 ) -> tuple[str, str]:
   """Map a Business Glossary and its categories and terms to ontology YAML.
 
@@ -1164,10 +1239,16 @@ def map_dataplex_glossary(
           other project is an orphan.
       entry_links: ``EntryLink`` records referencing the glossary's terms,
           as ``LookupEntryLinks`` returns them; a link returned for both
-          of its terms may appear twice. See the module docstring for the
+          of its terms, or by lookups in more than one location, may
+          appear more than once. See the module docstring for the
           mapping.
       include_links: Import ``synonym`` and ``related`` links.
       include_definitions: Import ``definition`` links.
+      link_locations: The locations ``entry_links`` were looked up in,
+          as location IDs such as ``global`` or ``us``. With
+          ``include_links`` or ``include_definitions`` the summary lists
+          them, sorted and without duplicates. Mapping is unchanged; by
+          default no location is listed.
 
   Returns:
       A ``(yaml_text, summary)`` tuple. ``yaml_text`` is an ontology that
@@ -1176,14 +1257,16 @@ def map_dataplex_glossary(
       orphan.
 
   Raises:
-      ValueError: Invalid ``ontology_name``, ``project_alias`` or glossary
-          name, a category or term record that is unparseable, outside the
-          glossary, or in conflict with another record of the same ID, an
-          entry link record in conflict with another of the same name, or
-          a glossary with no categories and no terms.
+      ValueError: Invalid ``ontology_name``, ``project_alias``,
+          ``link_locations`` or glossary name, a category or term record
+          that is unparseable, outside the glossary, or in conflict with
+          another record of the same ID, an entry link record in conflict
+          with another of the same name, or a glossary with no categories
+          and no terms.
   """
   glossary_ref = _parse_glossary_name(_field(glossary, "name").strip())
   projects = _allowed_projects(glossary_ref, project_alias)
+  locations = _link_locations(link_locations, ())
   if ontology_name is not None:
     name = _normalize_ontology_name(ontology_name)
     name_source = ontology_name.strip()
@@ -1196,6 +1279,7 @@ def map_dataplex_glossary(
       ontology_name=name,
       ontology_name_source=name_source,
       link_kinds=_link_kinds(include_links, include_definitions),
+      link_locations=locations,
   )
   category_map = _collect_concepts(
       categories, _CATEGORY, glossary_ref, projects, summary
@@ -1502,6 +1586,27 @@ def _page_entry_links(page: Any) -> Iterable[Any]:
   return _plain_page_items("LookupEntryLinks", page.entry_links or ())
 
 
+def _next_page_token(page: Any, tokens: set[str]) -> str:
+  """A lookup page's ``next_page_token``, checked against ``tokens``.
+
+  A token is added to ``tokens`` the first time it is seen. A token seen
+  before would request a page already read, again and again, so it
+  raises instead.
+
+  Raises:
+      DataplexImportError: The token is in ``tokens`` already.
+  """
+  token = _field(page, "next_page_token")
+  if token:
+    if token in tokens:
+      raise DataplexImportError(
+          "Dataplex LookupEntryLinks returned the same page token twice; "
+          "refusing to emit a partial ontology."
+      )
+    tokens.add(token)
+  return token
+
+
 def _entry_link_pages(
     client: Any, request: Mapping[str, Any]
 ) -> Iterator[Iterable[Any]]:
@@ -1512,12 +1617,18 @@ def _entry_link_pages(
   repeating the request otherwise unchanged, as the API requires. Any
   other result must be a plain collection of links, read as one page.
 
+  Each page's ``next_page_token`` is checked as the page arrives, before
+  its links are read: a token that repeats fails the lookup before it is
+  requested again (a pager would follow it forever), and before the
+  repeated links could be mistaken for more links than the limit.
+
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
           ``entry_links``, a page token repeats, or the result is not a
           collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
+  tokens: set[str] = set()
   pages = getattr(result, "pages", _NO_PAGES)
   if pages is not _NO_PAGES:
     try:
@@ -1528,23 +1639,17 @@ def _entry_link_pages(
           "iterated; refusing to emit a partial ontology."
       ) from None
     for page in pages:
+      _next_page_token(page, tokens)
       yield _page_entry_links(page)
     return
   if not hasattr(result, "entry_links"):
     yield _plain_page_items("LookupEntryLinks", result)
     return
-  tokens: set[str] = set()
   while True:
+    token = _next_page_token(result, tokens)
     yield _page_entry_links(result)
-    token = _field(result, "next_page_token")
     if not token:
       return
-    if token in tokens:
-      raise DataplexImportError(
-          "Dataplex LookupEntryLinks returned the same page token twice; "
-          "refusing to emit a partial ontology."
-      )
-    tokens.add(token)
     result = client.lookup_entry_links(request={**request, "page_token": token})
 
 
@@ -1571,49 +1676,55 @@ def _lookup_term_links(
     term_ids: Iterable[str],
     kinds: tuple[str, ...],
     max_links_per_term: int,
+    link_locations: tuple[str, ...],
 ) -> list[Any]:
   """Look up the entry links of every term, in term ID order.
 
-  Each term is looked up as its catalog entry, in the glossary's
-  location, filtered to the link types of ``kinds``. One link past
-  ``max_links_per_term`` is requested, so a page tells a complete lookup
-  from a truncated one: the page size is ``max_links_per_term + 1``, at
-  most 10 (the API maximum).
+  ``LookupEntryLinks`` finds only the links stored in the location it is
+  asked about, so each term is looked up once in each of
+  ``link_locations``, in that order, always as its own catalog entry,
+  which is in the glossary's location, and filtered to the link types of
+  ``kinds``. One link past ``max_links_per_term`` is requested, so a page
+  tells a complete lookup from a truncated one: the page size is
+  ``max_links_per_term + 1``, at most 10 (the API maximum).
 
   Raises:
       DataplexImportError: A lookup failed or could not be read, or a term
-          has more than ``max_links_per_term`` links.
+          has more than ``max_links_per_term`` links in one location.
   """
-  location = f"projects/{glossary.project}/locations/{glossary.location}"
+  entry_location = f"projects/{glossary.project}/locations/{glossary.location}"
   link_types = [_ENTRY_LINK_TYPE_PREFIX + kind for kind in kinds]
   page_size = min(_LOOKUP_PAGE_SIZE_LIMIT, max_links_per_term + 1)
   links: list[Any] = []
   for term_id in sorted(term_ids):
     term_name = f"{glossary.name}/terms/{term_id}"
-    request = {
-        "name": location,
-        "entry": (
-            f"{location}/entryGroups/{_GLOSSARY_ENTRY_GROUP}/entries/"
-            f"{term_name}"
-        ),
-        "entry_link_types": list(link_types),
-        "page_size": page_size,
-    }
-    found = _call_api(
-        "LookupEntryLinks",
-        functools.partial(
-            _read_entry_links, catalog_client, request, max_links_per_term + 1
-        ),
+    entry = (
+        f"{entry_location}/entryGroups/{_GLOSSARY_ENTRY_GROUP}/entries/"
+        f"{term_name}"
     )
-    if len(found) > max_links_per_term:
-      raise DataplexImportError(
-          f"Dataplex LookupEntryLinks found more than {max_links_per_term} "
-          f"entry links for term {term_name!r}, the limit per term "
-          "(max_links_per_term, --max-links-per-term), so its links would "
-          "be incomplete; refusing to emit a partial ontology. Raise the "
-          "limit to import them all."
+    for location in link_locations:
+      request = {
+          "name": f"projects/{glossary.project}/locations/{location}",
+          "entry": entry,
+          "entry_link_types": list(link_types),
+          "page_size": page_size,
+      }
+      found = _call_api(
+          "LookupEntryLinks",
+          functools.partial(
+              _read_entry_links, catalog_client, request, max_links_per_term + 1
+          ),
       )
-    links.extend(found)
+      if len(found) > max_links_per_term:
+        raise DataplexImportError(
+            f"Dataplex LookupEntryLinks found more than {max_links_per_term} "
+            f"entry links for term {term_name!r} in location {location!r}, "
+            "the limit per term and location (max_links_per_term, "
+            "--max-links-per-term), so its links would be incomplete; "
+            "refusing to emit a partial ontology. Raise the limit to import "
+            "them all."
+        )
+      links.extend(found)
   return links
 
 
@@ -1664,6 +1775,7 @@ def import_dataplex_glossary(
     include_links: bool = False,
     include_definitions: bool = False,
     max_links_per_term: int = _DEFAULT_MAX_LINKS_PER_TERM,
+    link_locations: Iterable[str] | None = None,
     glossary_client: BusinessGlossaryClientProtocol | None = None,
     catalog_client: CatalogServiceClientProtocol | None = None,
 ) -> tuple[str, str]:
@@ -1679,11 +1791,14 @@ def import_dataplex_glossary(
 
   With ``include_links`` or ``include_definitions``, the category and term
   records are checked first, and then each term's entry links are looked
-  up with ``LookupEntryLinks``: one lookup per term, in resource-name
-  order, filtered to the requested link types, reading at most
-  ``max_links_per_term`` links in pages of at most 10. A term with more
-  links fails the import. Without either flag no lookup is made and no
-  catalog client is built.
+  up with ``LookupEntryLinks``: one lookup per term in each location of
+  ``link_locations`` (by default only the glossary's location), in term
+  resource-name order and then location order, filtered to the requested
+  link types, reading at most ``max_links_per_term`` links per lookup in
+  pages of at most 10. A term with more links in one location fails the
+  import. A link stored in a location that is not searched is not found,
+  so the summary lists the locations searched. Without either flag no
+  lookup is made and no catalog client is built.
 
   Mapping, YAML emission, and validation are delegated to
   :func:`map_dataplex_glossary`. Read-only:
@@ -1695,8 +1810,19 @@ def import_dataplex_glossary(
       ontology_name: See :func:`map_dataplex_glossary`.
       include_links: Import ``synonym`` and ``related`` entry links.
       include_definitions: Import ``definition`` entry links.
-      max_links_per_term: Most entry links read per term; a term with
-          more fails the import instead of being cut short.
+      max_links_per_term: Most entry links read per term in each location;
+          a term with more fails the import instead of being cut short.
+      link_locations: The locations to look entry links up in, as
+          location IDs such as ``global``, ``us`` or ``us-central1``;
+          each is searched once, in sorted order, in the glossary's
+          project. ``LookupEntryLinks`` finds only the links stored in
+          the location it is asked about: a ``definition`` link is stored
+          in its data asset's location, and a ``synonym`` or ``related``
+          link in the location of the term it was created from, which may
+          belong to another glossary. Defaults to the glossary's location
+          when ``None`` or empty; when given, the glossary's location is
+          searched only if it is listed. Used only with ``include_links``
+          or ``include_definitions``.
       glossary_client: Optional ``BusinessGlossaryServiceClient`` or a
           compatible fake. When omitted, one is created from Application
           Default Credentials (requires ``google-cloud-dataplex``).
@@ -1719,14 +1845,11 @@ def import_dataplex_glossary(
       DataplexImportError: A Dataplex API, transport, or authentication
           call failed, a list page reported unreachable locations or
           could not be read, a lookup could not be read, or a term has
-          more than ``max_links_per_term`` entry links.
+          more than ``max_links_per_term`` entry links in one location.
   """
-  validate_import_arguments(
-      glossary_name,
-      ontology_name=ontology_name,
-      max_links_per_term=max_links_per_term,
+  requested, locations = _checked_arguments(
+      glossary_name, ontology_name, max_links_per_term, link_locations
   )
-  requested = _parse_glossary_name(glossary_name)
   kinds = _link_kinds(include_links, include_definitions)
   # The catalog client comes first: an SDK without lookup_entry_links is
   # reported there, whether or not credentials are available to build the
@@ -1788,7 +1911,12 @@ def import_dataplex_glossary(
     _collect_concepts(categories, _CATEGORY, returned, projects, _Summary())
     term_map = _collect_concepts(terms, _TERM, returned, projects, _Summary())
     entry_links = _lookup_term_links(
-        catalog_client, returned, term_map, kinds, max_links_per_term
+        catalog_client,
+        returned,
+        term_map,
+        kinds,
+        max_links_per_term,
+        locations,
     )
   return map_dataplex_glossary(
       record,
@@ -1799,4 +1927,5 @@ def import_dataplex_glossary(
       entry_links=entry_links,
       include_links=include_links,
       include_definitions=include_definitions,
+      link_locations=locations,
   )

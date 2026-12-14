@@ -39,8 +39,11 @@ the real GAPIC client accepts, so neither GCP credentials nor
   (``skos:exactMatch`` / ``skos:relatedMatch``), masked ends, skipped and
   conflicting links, list-valued annotations, order independence, the
   flags, bounded ``LookupEntryLinks`` paging (at most 10 per page, a term
-  over ``max_links_per_term`` fails), no lookup without a flag, the
-  2.17.0 dependency check, and the CLI flags.
+  over ``max_links_per_term`` fails, a repeated page token fails before it
+  is requested again, on a pager and on raw responses), the lookup
+  locations (``link_locations`` / ``--link-location``, against a fake that
+  serves each link only from its own location), no lookup without a
+  flag, the 2.17.0 dependency check, and the CLI flags.
 * Downstream parity: ``concept_index.build_rows``,
   ``compile_concept_index``, ``OntologyRuntime`` and
   ``LabelSynonymResolver``, with and without entry links.
@@ -2906,8 +2909,21 @@ _BQ_TABLES = (
 )
 
 
-def _link_name(link_id: str) -> str:
-  return f"{_LOCATION_NAME}/entryGroups/links/entryLinks/{link_id}"
+def _link_name(link_id: str, location: str = _LOCATION) -> str:
+  return (
+      f"projects/{_PROJECT}/locations/{location}/entryGroups/links/"
+      f"entryLinks/{link_id}"
+  )
+
+
+def _stored_location(name: str) -> str:
+  """The location ID in a resource name, ``projects/<p>/locations/<id>``
+  or a resource under it: where an entry link is stored, or where a
+  lookup searches."""
+  parts = name.split("/")
+  assert len(parts) >= 4 and parts[0] == "projects", name
+  assert parts[2] == "locations", name
+  return parts[3]
 
 
 def _term_entry(term_id: str, glossary: str = _GLOSSARY) -> str:
@@ -3002,11 +3018,14 @@ class FakeLinksPager:
 class FakeCatalogClient:
   """In-memory ``CatalogServiceClient``.
 
-  ``lookup_entry_links`` serves the links that name the requested entry
-  and have a requested type, ``page_size`` (at most 10) at a time: as a
-  GAPIC-style pager, or with ``raw_responses`` as one
-  ``LookupEntryLinksResponse`` per call. Every page served is recorded
-  in ``calls``, so tests can count requests.
+  ``lookup_entry_links`` serves the links that name the requested entry,
+  have a requested type and are stored in the requested location (the
+  ``locations/<id>`` of the request's ``name``), ``page_size`` (at most
+  10) at a time: as a GAPIC-style pager, or with ``raw_responses`` as one
+  ``LookupEntryLinksResponse`` per call. A link is stored in the location
+  its resource name gives, as in the service, where a lookup finds only
+  the links of its own location. Every page served is recorded in
+  ``calls``, so tests can count requests.
   """
 
   def __init__(
@@ -3020,19 +3039,24 @@ class FakeCatalogClient:
     self.raw_responses = raw_responses
     self.errors = errors or {}
     self.calls: list[dict] = []
+    # Fail on a link that names no location, rather than never serve it.
+    for link in self.links:
+      _stored_location(link.name)
 
   def fetch(self, request):
     self.calls.append(copy.deepcopy(dict(request)))
     entry = request["entry"]
     if entry in self.errors:
       raise self.errors[entry]
+    location = _stored_location(request["name"])
     # Compare system types under one form of their project, so a link
     # stored in number form still matches the ID-form filter.
     types = [_alias_form(t) for t in request.get("entry_link_types") or []]
     matching = [
         link
         for link in self.links
-        if (not types or _alias_form(link.entry_link_type) in types)
+        if _stored_location(link.name) == location
+        and (not types or _alias_form(link.entry_link_type) in types)
         and any(ref.name == entry for ref in link.entry_references)
     ]
     start = int(request.get("page_token") or 0)
@@ -3049,7 +3073,8 @@ class FakeCatalogClient:
 
 
 def _lookup(term_id: str, link_types=None, page_size=10, page_token=None):
-  """The request ``import_dataplex_glossary`` sends for one term."""
+  """The request ``import_dataplex_glossary`` sends for one term, in the
+  glossary's location (the default)."""
   request = {
       "name": _LOCATION_NAME,
       "entry": _term_entry(term_id),
@@ -3238,6 +3263,22 @@ def _summary_line(summary: str, prefix: str) -> str:
   matches = [line for line in summary.splitlines() if line.startswith(prefix)]
   assert len(matches) == 1, summary
   return matches[0]
+
+
+def _with_link_locations(summary: str, *locations: str) -> str:
+  """``summary`` plus the line listing the entry link locations searched,
+  which follows the counts of imported links."""
+  lines = summary.split("\n")
+  counts = lines.index(_summary_line(summary, "Entry links imported: "))
+  lines.insert(
+      counts + 1, "Entry link locations searched: " + ", ".join(locations)
+  )
+  return "\n".join(lines)
+
+
+# What import_dataplex_glossary reports for the same links: it searched
+# the glossary's location, the default.
+_LINKS_IMPORT_SUMMARY = _with_link_locations(_LINKS_EXPECTED_SUMMARY, _LOCATION)
 
 
 # --------------------------------------------------------------------- #
@@ -3663,6 +3704,37 @@ def test_link_flags_without_links_change_only_the_summary():
   )
 
 
+def test_link_locations_are_listed_after_the_link_counts():
+  yaml_text, summary = _map_links(link_locations=["us", "global", "us"])
+
+  assert yaml_text == _LINKS_EXPECTED_YAML
+  # Sorted, each once, right after the imported link counts.
+  assert summary.splitlines()[5:7] == [
+      "Entry links imported: 2 synonym, 2 related, 2 definition",
+      "Entry link locations searched: global, us",
+  ]
+  assert summary == _with_link_locations(
+      _LINKS_EXPECTED_SUMMARY, "global", "us"
+  )
+
+
+@pytest.mark.parametrize("link_locations", [None, [], ()])
+def test_without_link_locations_the_summary_lists_none(link_locations):
+  assert _map_links(link_locations=link_locations) == (
+      _LINKS_EXPECTED_YAML,
+      _LINKS_EXPECTED_SUMMARY,
+  )
+
+
+def test_link_locations_without_a_link_flag_change_nothing():
+  plain = _map_links([], include_links=False, include_definitions=False)
+
+  assert plain == _map_links(
+      [], include_links=False, include_definitions=False, link_locations=["us"]
+  )
+  assert "Entry link" not in plain[1]
+
+
 def test_repeated_link_records_are_imported_once():
   link = _link("s", _SYNONYM, _ref("clv-2024"), _ref("ltv"))
   reversed_link = _link("s", _SYNONYM, _ref("ltv"), _ref("clv-2024"))
@@ -3760,7 +3832,7 @@ def test_import_looks_up_every_term_once_in_name_order():
       catalog_client=catalog,
   )
 
-  assert result == (_LINKS_EXPECTED_YAML, _LINKS_EXPECTED_SUMMARY)
+  assert result == (_LINKS_EXPECTED_YAML, _LINKS_IMPORT_SUMMARY)
   assert catalog.calls == [
       _lookup("churn"),
       _lookup("clv-2024"),
@@ -3771,6 +3843,21 @@ def test_import_looks_up_every_term_once_in_name_order():
       "get_glossary",
       "list_glossary_categories",
       "list_glossary_terms",
+  ]
+
+
+def test_import_summary_lists_the_glossary_location_by_default():
+  _, summary = import_dataplex_glossary(
+      _GLOSSARY,
+      include_links=True,
+      include_definitions=True,
+      glossary_client=_links_glossary_client(),
+      catalog_client=FakeCatalogClient(_retail_links()),
+  )
+
+  assert summary.splitlines()[5:7] == [
+      "Entry links imported: 2 synonym, 2 related, 2 definition",
+      "Entry link locations searched: us-central1",
   ]
 
 
@@ -3785,7 +3872,7 @@ def test_import_reads_links_that_the_service_names_by_project_number():
       catalog_client=catalog,
   )
 
-  assert result == (_LINKS_EXPECTED_YAML, _LINKS_EXPECTED_SUMMARY)
+  assert result == (_LINKS_EXPECTED_YAML, _LINKS_IMPORT_SUMMARY)
   # The lookups still filter on the documented project ID form.
   assert catalog.calls == [
       _lookup("churn"),
@@ -3821,6 +3908,7 @@ def test_import_requests_only_the_selected_link_types(flags, link_types):
       include_links=flags.get("include_links", False),
       include_definitions=flags.get("include_definitions", False),
       links=[l for l in _retail_links() if l.entry_link_type in link_types],
+      link_locations=[_LOCATION],
   )
   assert "Entry links skipped" not in summary
 
@@ -3927,9 +4015,10 @@ def test_more_links_than_the_limit_fail_the_import(
 
   assert str(info.value) == (
       f"Dataplex LookupEntryLinks found more than {limit} entry links for "
-      f"term {_term_name('ltv')!r}, the limit per term (max_links_per_term, "
-      "--max-links-per-term), so its links would be incomplete; refusing to "
-      "emit a partial ontology. Raise the limit to import them all."
+      f"term {_term_name('ltv')!r} in location {_LOCATION!r}, the limit per "
+      "term and location (max_links_per_term, --max-links-per-term), so its "
+      "links would be incomplete; refusing to emit a partial ontology. Raise "
+      "the limit to import them all."
   )
   # Terms are looked up in name order, and reading stops at the first page
   # holding the link past the limit.
@@ -3994,7 +4083,7 @@ def test_plain_link_lists_are_read_as_one_page():
       catalog_client=catalog,
   )
 
-  assert result == (_LINKS_EXPECTED_YAML, _LINKS_EXPECTED_SUMMARY)
+  assert result == (_LINKS_EXPECTED_YAML, _LINKS_IMPORT_SUMMARY)
   assert len(catalog.calls) == 4
 
 
@@ -4030,10 +4119,29 @@ class _PagesPager:
     self.pages = pages
 
 
-class _RepeatingTokenClient:
+class _RepeatingPageClient:
+  """Serves one page, always with the same ``next_page_token``: as a
+  GAPIC-style pager, whose ``pages`` requests the next page only when
+  advanced, or with ``raw_responses`` as one response per call. A third
+  request would follow the repeated token again, which never ends, so it
+  fails instead."""
+
+  def __init__(self, links=(), *, raw_responses: bool = False) -> None:
+    self.links = list(links)
+    self.raw_responses = raw_responses
+    self.calls: list[dict] = []
+
+  def fetch(self, request):
+    self.calls.append(copy.deepcopy(dict(request)))
+    if len(self.calls) > 2:
+      raise AssertionError("the repeated page token was requested again")
+    return FakeLinksResponse(list(self.links), "same-token")
 
   def lookup_entry_links(self, request=None, **kwargs):
-    return FakeLinksResponse([], "same-token")
+    response = self.fetch(request)
+    if self.raw_responses:
+      return response
+    return FakeLinksPager(self, request, response)
 
 
 @pytest.mark.parametrize(
@@ -4048,7 +4156,11 @@ class _RepeatingTokenClient:
             _ListCatalogClient(_PagesPager([FakeLinksResponse(entry_links=7)])),
             "not a collection of items",
         ),
-        (_RepeatingTokenClient(), "the same page token twice"),
+        (_RepeatingPageClient(), "the same page token twice"),
+        (
+            _RepeatingPageClient(raw_responses=True),
+            "the same page token twice",
+        ),
         (_ListCatalogClient(None), "not a collection of items"),
         (_ListCatalogClient({"entry_links": []}), "not a collection of items"),
         (_ListCatalogClient("links"), "not a collection of items"),
@@ -4057,7 +4169,8 @@ class _RepeatingTokenClient:
         "pages_not_iterable",
         "page_without_entry_links",
         "entry_links_not_a_collection",
-        "repeated_token",
+        "repeated_token_pager",
+        "repeated_token_raw",
         "none",
         "mapping",
         "string",
@@ -4072,6 +4185,42 @@ def test_unreadable_lookup_results_fail_the_import(catalog, problem):
         catalog_client=catalog,
     )
   assert "LookupEntryLinks" in str(info.value)
+
+
+@pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
+@pytest.mark.parametrize(
+    "count", [0, 1, 10], ids=["empty_pages", "one_link", "full_pages"]
+)
+def test_a_repeated_page_token_fails_before_it_is_requested_again(
+    raw_responses, count
+):
+  """A GAPIC pager follows ``next_page_token`` for as long as it is set,
+  so a repeated token is caught as its page arrives: an empty page never
+  reaches the limit, and a full one is not taken for more links than the
+  limit."""
+  catalog = _RepeatingPageClient(
+      _definitions("churn", count), raw_responses=raw_responses
+  )
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_definitions=True,
+        max_links_per_term=10,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+
+  assert str(info.value) == (
+      "Dataplex LookupEntryLinks returned the same page token twice; "
+      "refusing to emit a partial ontology."
+  )
+  # The first term's lookup fails on its second page, the one that
+  # repeats the token, and the token is not requested a third time.
+  assert catalog.calls == [
+      _lookup("churn", [_DEFINITION]),
+      _lookup("churn", [_DEFINITION], page_token="same-token"),
+  ]
 
 
 def test_lookup_errors_are_wrapped_with_the_iam_hint():
@@ -4237,6 +4386,380 @@ def test_max_links_per_term_accepts_any_positive_integer():
   validate_import_arguments(_GLOSSARY, max_links_per_term=10**6)
 
 
+# --------------------------------------------------------------------- #
+# import_dataplex_glossary: lookup locations                             #
+# --------------------------------------------------------------------- #
+
+# A global glossary whose links are stored in three locations: a synonym
+# between two of its terms in global, a definition from a BigQuery table
+# in the us multi-region, and a related link created from a term of a
+# glossary in europe-west1.
+_GLOBAL_GLOSSARY = (
+    f"projects/{_PROJECT}/locations/global/glossaries/{_GLOSSARY_ID}"
+)
+_EU_GLOSSARY = f"projects/{_PROJECT}/locations/europe-west1/glossaries/finance"
+_US_TABLES = (
+    f"projects/{_PROJECT}/locations/us/entryGroups/@bigquery/entries/"
+    f"bigquery.googleapis.com/projects/{_PROJECT}/datasets/sales/tables"
+)
+_GLOBAL_TERM_IDS = ("churn", "clv", "ltv")
+
+
+def _global_terms() -> list[FakeConcept]:
+  return [
+      FakeConcept(
+          name=_term_name(term_id, _GLOBAL_GLOSSARY),
+          parent=_GLOBAL_GLOSSARY,
+          display_name=display_name,
+      )
+      for term_id, display_name in zip(
+          _GLOBAL_TERM_IDS,
+          ("Churn", "Customer Lifetime Value", "Lifetime Value"),
+      )
+  ]
+
+
+def _global_glossary_client() -> FakeGlossaryClient:
+  return FakeGlossaryClient(
+      glossary=FakeGlossary(name=_GLOBAL_GLOSSARY), terms=_global_terms()
+  )
+
+
+def _global_links() -> list[FakeEntryLink]:
+  return [
+      FakeEntryLink(
+          _link_name("syn-clv-ltv", "global"),
+          _SYNONYM,
+          [_ref("clv", _GLOBAL_GLOSSARY), _ref("ltv", _GLOBAL_GLOSSARY)],
+      ),
+      FakeEntryLink(
+          _link_name("def-orders-clv", "us"),
+          _DEFINITION,
+          [
+              FakeEntryReference(f"{_US_TABLES}/orders", "Schema.clv"),
+              _ref("clv", _GLOBAL_GLOSSARY),
+          ],
+      ),
+      FakeEntryLink(
+          _link_name("rel-attrition-churn", "europe-west1"),
+          _RELATED,
+          [_ref("attrition", _EU_GLOSSARY), _ref("churn", _GLOBAL_GLOSSARY)],
+      ),
+  ]
+
+
+def _global_lookups(
+    *locations: str, link_types=None, page_size: int = 10
+) -> list[dict]:
+  """The requests for every term of the global glossary, in each of
+  ``locations``; a term's own entry is always in global."""
+  return [
+      {
+          "name": f"projects/{_PROJECT}/locations/{location}",
+          "entry": _term_entry(term_id, _GLOBAL_GLOSSARY),
+          "entry_link_types": list(link_types or _ALL_LINK_TYPES),
+          "page_size": page_size,
+      }
+      for term_id in _GLOBAL_TERM_IDS
+      for location in locations
+  ]
+
+
+def _import_global(**kwargs):
+  """Import the global glossary with both link flags; returns the result
+  and the lookups made."""
+  catalog = FakeCatalogClient(_global_links())
+  result = import_dataplex_glossary(
+      _GLOBAL_GLOSSARY,
+      include_links=True,
+      include_definitions=True,
+      glossary_client=_global_glossary_client(),
+      catalog_client=catalog,
+      **kwargs,
+  )
+  return result, catalog.calls
+
+
+def _map_global(**kwargs):
+  return map_dataplex_glossary(
+      FakeGlossary(name=_GLOBAL_GLOSSARY),
+      [],
+      _global_terms(),
+      entry_links=_global_links(),
+      include_links=True,
+      include_definitions=True,
+      **kwargs,
+  )
+
+
+def test_lookups_search_only_the_glossary_location_by_default():
+  (yaml_text, summary), calls = _import_global()
+
+  assert calls == _global_lookups("global")
+  ontology = load_ontology_from_string(yaml_text)
+  # Only the synonym is stored in global; nothing shows the other two.
+  assert _relationships(ontology) == [
+      ("skos_exactMatch", "term_clv", "term_ltv")
+  ]
+  assert "dataplex:defined_assets" not in (
+      _entity(ontology, "term_clv").annotations
+  )
+  assert "skos:relatedMatch" not in _entity(ontology, "term_churn").annotations
+  assert _summary_line(summary, "Entry links imported") == (
+      "Entry links imported: 1 synonym, 0 related, 0 definition"
+  )
+  assert _summary_line(summary, "Entry link locations") == (
+      "Entry link locations searched: global"
+  )
+
+
+def test_each_link_location_is_searched_once_for_every_term():
+  (yaml_text, summary), calls = _import_global(
+      link_locations=["us", "global", "europe-west1", "us"]
+  )
+
+  # Locations sorted and each once, after the term order.
+  assert calls == _global_lookups("europe-west1", "global", "us")
+  assert (yaml_text, summary) == _map_global(
+      link_locations=["europe-west1", "global", "us"]
+  )
+  annotations = {
+      e.name: e.annotations
+      for e in load_ontology_from_string(yaml_text).entities
+  }
+  assert annotations["term_clv"]["dataplex:defined_assets"] == (
+      f"{_US_TABLES}/orders#Schema.clv"
+  )
+  assert annotations["term_churn"]["skos:relatedMatch"] == _term_name(
+      "attrition", _EU_GLOSSARY
+  )
+  assert _summary_line(summary, "Entry links imported") == (
+      "Entry links imported: 1 synonym, 1 related, 1 definition"
+  )
+  assert _summary_line(summary, "Entry link locations") == (
+      "Entry link locations searched: europe-west1, global, us"
+  )
+
+
+def test_listed_link_locations_replace_the_glossary_location():
+  (_, summary), calls = _import_global(link_locations=("us",))
+
+  assert calls == _global_lookups("us")
+  assert _summary_line(summary, "Entry links imported") == (
+      "Entry links imported: 0 synonym, 0 related, 1 definition"
+  )
+  assert _summary_line(summary, "Entry link locations") == (
+      "Entry link locations searched: us"
+  )
+
+
+@pytest.mark.parametrize("link_locations", [[], ()])
+def test_empty_link_locations_mean_the_glossary_location(link_locations):
+  assert _import_global(link_locations=link_locations) == _import_global()
+
+
+def test_link_locations_may_be_any_collection_and_are_read_once():
+  expected = _import_global(link_locations=["global", "us"])
+
+  assert _import_global(link_locations=iter(["us", "global"])) == expected
+  assert _import_global(link_locations={"us", "global"}) == expected
+  assert _import_global(link_locations=("global", "us", "global")) == expected
+
+
+def test_a_link_returned_in_several_locations_is_imported_once():
+  """Were a lookup to return the links stored in other locations too, each
+  would come back once per location searched; they are deduplicated by
+  name."""
+  links = _global_links()
+  catalog = _ListCatalogClient(
+      lambda request: [
+          link
+          for link in links
+          if any(ref.name == request["entry"] for ref in link.entry_references)
+      ]
+  )
+
+  result = import_dataplex_glossary(
+      _GLOBAL_GLOSSARY,
+      include_links=True,
+      include_definitions=True,
+      link_locations=["global", "us"],
+      glossary_client=_global_glossary_client(),
+      catalog_client=catalog,
+  )
+
+  assert len(catalog.calls) == 6
+  assert result == _map_global(link_locations=["global", "us"])
+  assert "Entry links skipped" not in result[1]
+
+
+def test_link_locations_are_searched_in_the_canonical_project():
+  requested = _glossary_in("project-a")
+  returned = _glossary_in(_PROJECT_NUMBER)
+  catalog = FakeCatalogClient()
+  client = FakeGlossaryClient(
+      glossary=FakeGlossary(name=returned),
+      terms=[FakeConcept(name=_term_name("a", returned), parent=returned)],
+  )
+
+  import_dataplex_glossary(
+      requested,
+      include_links=True,
+      link_locations=["us", "global"],
+      glossary_client=client,
+      catalog_client=catalog,
+  )
+
+  number_form = f"projects/{_PROJECT_NUMBER}/locations"
+  assert [(c["name"], c["entry"]) for c in catalog.calls] == [
+      (f"{number_form}/global", _term_entry("a", returned)),
+      (f"{number_form}/us", _term_entry("a", returned)),
+  ]
+
+
+def _clv_definitions(location: str, count: int) -> list[FakeEntryLink]:
+  return [
+      FakeEntryLink(
+          _link_name(f"def-{location}-{i}", location),
+          _DEFINITION,
+          [
+              FakeEntryReference(f"{_US_TABLES}/t{i}"),
+              _ref("clv", _GLOBAL_GLOSSARY),
+          ],
+      )
+      for i in range(count)
+  ]
+
+
+def test_max_links_per_term_applies_to_each_location_on_its_own():
+  links = _clv_definitions("global", 3) + _clv_definitions("us", 3)
+
+  # Six links for clv, but no more than three in either location.
+  _, summary = import_dataplex_glossary(
+      _GLOBAL_GLOSSARY,
+      include_definitions=True,
+      max_links_per_term=3,
+      link_locations=["global", "us"],
+      glossary_client=_global_glossary_client(),
+      catalog_client=FakeCatalogClient(links),
+  )
+  assert _summary_line(summary, "Entry links imported") == (
+      "Entry links imported: 6 definition"
+  )
+
+  catalog = FakeCatalogClient(links + _clv_definitions("us", 4)[3:])
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOBAL_GLOSSARY,
+        include_definitions=True,
+        max_links_per_term=3,
+        link_locations=["global", "us"],
+        glossary_client=_global_glossary_client(),
+        catalog_client=catalog,
+    )
+  assert str(info.value) == (
+      "Dataplex LookupEntryLinks found more than 3 entry links for term "
+      f"{_term_name('clv', _GLOBAL_GLOSSARY)!r} in location 'us', the limit "
+      "per term and location (max_links_per_term, --max-links-per-term), so "
+      "its links would be incomplete; refusing to emit a partial ontology. "
+      "Raise the limit to import them all."
+  )
+  # Reading stops at the lookup over the limit: ltv is never looked up.
+  # The page size is the limit plus one.
+  expected = _global_lookups(
+      "global", "us", link_types=[_DEFINITION], page_size=4
+  )
+  assert catalog.calls == expected[:4]
+
+
+def test_link_locations_without_a_link_flag_make_no_lookup(monkeypatch):
+  def _unexpected():
+    raise AssertionError("no catalog client may be built without link flags")
+
+  monkeypatch.setattr(importer, "_create_default_catalog_client", _unexpected)
+  catalog = FakeCatalogClient(_global_links())
+  expected = map_dataplex_glossary(
+      FakeGlossary(name=_GLOBAL_GLOSSARY), [], _global_terms()
+  )
+
+  for kwargs in ({"catalog_client": catalog}, {}):
+    result = import_dataplex_glossary(
+        _GLOBAL_GLOSSARY,
+        link_locations=["us", "europe-west1"],
+        glossary_client=_global_glossary_client(),
+        **kwargs,
+    )
+    assert result == expected
+  assert catalog.calls == []
+  assert "Entry link" not in expected[1]
+
+
+def test_validate_import_arguments_accepts_link_locations():
+  for link_locations in (
+      None,
+      [],
+      ["global"],
+      ("global", "us", "us-central1", "europe-west1", "us"),
+      iter(["asia-northeast3"]),
+  ):
+    validate_import_arguments(_GLOSSARY, link_locations=link_locations)
+
+
+@pytest.mark.parametrize(
+    "link_locations",
+    [
+        "us",
+        b"us",
+        7,
+        ["US"],
+        [""],
+        [" us"],
+        ["us\n"],
+        ["us-"],
+        ["1us"],
+        ["us_central1"],
+        ["us/central1"],
+        ["projects/demo-project/locations/us"],
+        ["global", None],
+        ["global", 7],
+        [b"us"],
+    ],
+)
+def test_invalid_link_locations_are_rejected_before_any_client(
+    monkeypatch, link_locations
+):
+  def _unexpected():
+    raise AssertionError("no client may be built for invalid arguments")
+
+  monkeypatch.setattr(importer, "_create_default_glossary_client", _unexpected)
+  monkeypatch.setattr(importer, "_create_default_catalog_client", _unexpected)
+
+  with pytest.raises(ValueError, match="^link_locations must"):
+    validate_import_arguments(_GLOSSARY, link_locations=link_locations)
+  with pytest.raises(ValueError, match="^link_locations must"):
+    import_dataplex_glossary(
+        _GLOSSARY, include_links=True, link_locations=link_locations
+    )
+  with pytest.raises(ValueError, match="^link_locations must"):
+    _map_links(link_locations=link_locations)
+
+
+def test_invalid_link_location_messages_name_the_value():
+  with pytest.raises(ValueError) as info:
+    validate_import_arguments(_GLOSSARY, link_locations="us")
+  assert str(info.value) == (
+      "link_locations must be a collection of location IDs, such as "
+      "['global', 'us'], got 'us'."
+  )
+  with pytest.raises(ValueError) as info:
+    validate_import_arguments(_GLOSSARY, link_locations=["global", "US"])
+  assert str(info.value) == (
+      "link_locations must hold location IDs (lowercase letters, digits and "
+      "hyphens, starting with a letter and not ending with a hyphen, such "
+      "as 'global', 'us' or 'us-central1'), got 'US'."
+  )
+
+
 def _fake_links_dataplex_module(
     glossary_client_cls, catalog_client_cls=None
 ) -> types.ModuleType:
@@ -4277,7 +4800,7 @@ def test_default_catalog_client_is_built_only_for_links(monkeypatch):
   result = import_dataplex_glossary(
       _GLOSSARY, include_links=True, include_definitions=True
   )
-  assert result == (_LINKS_EXPECTED_YAML, _LINKS_EXPECTED_SUMMARY)
+  assert result == (_LINKS_EXPECTED_YAML, _LINKS_IMPORT_SUMMARY)
   assert len(built) == 1
   assert len(built[0].calls) == 4
 
@@ -4463,7 +4986,7 @@ def test_real_entry_link_messages_and_pagers_are_supported():
     )
 
   assert run(_retail_links() + _definitions("churn", 23)) == _map_links(
-      _retail_links() + _definitions("churn", 23)
+      _retail_links() + _definitions("churn", 23), link_locations=[_LOCATION]
   )
   assert [token for entry, token, _ in served if "churn" in entry] == [
       "",
@@ -4477,6 +5000,123 @@ def test_real_entry_link_messages_and_pagers_are_supported():
   assert served == [
       (_term_entry("churn"), "", 10),
       (_term_entry("churn"), "10", 10),
+  ]
+
+
+def _real_dataplex_v1():
+  """``google.cloud.dataplex_v1`` and its catalog pagers, 2.17.0 or later."""
+  dataplex_v1 = pytest.importorskip("google.cloud.dataplex_v1")
+  if not hasattr(dataplex_v1, "LookupEntryLinksRequest"):
+    pytest.skip("google-cloud-dataplex<2.17.0 has no LookupEntryLinks")
+  pagers = pytest.importorskip(
+      "google.cloud.dataplex_v1.services.catalog_service.pagers"
+  )
+  return dataplex_v1, pagers
+
+
+def _real_links(dataplex_v1, links) -> list:
+  reference = dataplex_v1.EntryLink.EntryReference
+  return [
+      dataplex_v1.EntryLink(
+          name=link.name,
+          entry_link_type=link.entry_link_type,
+          entry_references=[
+              reference(name=ref.name, path=ref.path)
+              for ref in link.entry_references
+          ],
+      )
+      for link in links
+  ]
+
+
+@pytest.mark.parametrize("count", [0, 10], ids=["empty_pages", "full_pages"])
+def test_real_pager_repeated_page_token_fails_before_it_is_requested_again(
+    count,
+):
+  """The real ``LookupEntryLinksPager.pages`` requests pages for as long as
+  ``next_page_token`` is set, without checking it for repeats."""
+  dataplex_v1, pagers = _real_dataplex_v1()
+  links = _real_links(dataplex_v1, _definitions("churn", count))
+  served = []
+
+  def page(request):
+    served.append(request.page_token)
+    if len(served) > 2:
+      raise AssertionError("the repeated page token was requested again")
+    return dataplex_v1.LookupEntryLinksResponse(
+        entry_links=links, next_page_token="same-token"
+    )
+
+  class RealCatalogClient:
+
+    def lookup_entry_links(self, request=None, **kwargs):
+      request = dataplex_v1.LookupEntryLinksRequest(request)
+      return pagers.LookupEntryLinksPager(
+          method=lambda next_request, **kwargs: page(next_request),
+          request=request,
+          response=page(request),
+      )
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_definitions=True,
+        max_links_per_term=10,
+        glossary_client=_links_glossary_client(),
+        catalog_client=RealCatalogClient(),
+    )
+
+  assert str(info.value) == (
+      "Dataplex LookupEntryLinks returned the same page token twice; "
+      "refusing to emit a partial ontology."
+  )
+  assert served == ["", "same-token"]
+
+
+def test_real_lookups_search_each_link_location():
+  """Parity with the real request, message and pager types: one lookup
+  per term and location, each served the links stored in its location."""
+  dataplex_v1, pagers = _real_dataplex_v1()
+  stored = _real_links(dataplex_v1, _global_links())
+  served = []
+
+  def page(request):
+    location = _stored_location(request.name)
+    served.append((location, request.entry))
+    return dataplex_v1.LookupEntryLinksResponse(
+        entry_links=[
+            link
+            for link in stored
+            if _stored_location(link.name) == location
+            and any(ref.name == request.entry for ref in link.entry_references)
+        ]
+    )
+
+  class RealCatalogClient:
+
+    def lookup_entry_links(self, request=None, **kwargs):
+      request = dataplex_v1.LookupEntryLinksRequest(request)
+      return pagers.LookupEntryLinksPager(
+          method=lambda next_request, **kwargs: page(next_request),
+          request=request,
+          response=page(request),
+      )
+
+  locations = ["us", "global", "europe-west1"]
+  result = import_dataplex_glossary(
+      _GLOBAL_GLOSSARY,
+      include_links=True,
+      include_definitions=True,
+      link_locations=locations,
+      glossary_client=_global_glossary_client(),
+      catalog_client=RealCatalogClient(),
+  )
+
+  assert result == _map_global(link_locations=locations)
+  assert served == [
+      (location, _term_entry(term_id, _GLOBAL_GLOSSARY))
+      for term_id in _GLOBAL_TERM_IDS
+      for location in ("europe-west1", "global", "us")
   ]
 
 
@@ -4592,7 +5232,7 @@ def test_cli_link_flags_reach_the_lookups(monkeypatch):
 
   assert result.exit_code == 0, result.stderr
   assert result.stdout == _LINKS_EXPECTED_YAML
-  assert result.stderr == _LINKS_EXPECTED_SUMMARY + "\n"
+  assert result.stderr == _LINKS_IMPORT_SUMMARY + "\n"
   assert catalog.calls == [_lookup(t, page_size=6) for t in _TERM_IDS]
 
 
@@ -4684,6 +5324,105 @@ def test_cli_term_over_the_limit_is_an_api_error(monkeypatch):
   assert [e["rule"] for e in errors] == ["import-api-error"]
   assert errors[0]["file"] == _GLOSSARY
   assert "more than 2 entry links" in errors[0]["message"]
+
+
+def test_cli_link_locations_reach_the_lookups(monkeypatch):
+  catalog = FakeCatalogClient(_global_links())
+  _use_fake_clients(monkeypatch, _global_glossary_client(), catalog)
+
+  result = _CLI.invoke(
+      app,
+      [
+          "import-dataplex-glossary",
+          _GLOBAL_GLOSSARY,
+          "--include-links",
+          "--include-definitions",
+          "--link-location",
+          "us",
+          "--link-location",
+          "global",
+          "--link-location",
+          "us",
+      ],
+  )
+
+  # The links stored in global and us, as the Python API imports them.
+  expected, lookups = _import_global(link_locations=["global", "us"])
+  assert result.exit_code == 0, result.stderr
+  assert result.stdout == expected[0]
+  assert result.stderr == expected[1] + "\n"
+  assert (
+      "\nEntry links imported: 1 synonym, 0 related, 1 definition\n"
+      "Entry link locations searched: global, us\n"
+  ) in result.stderr
+  assert catalog.calls == lookups == _global_lookups("global", "us")
+
+
+def test_cli_default_link_location_is_the_glossary_location(monkeypatch):
+  catalog = FakeCatalogClient(_global_links())
+  _use_fake_clients(monkeypatch, _global_glossary_client(), catalog)
+
+  result = _CLI.invoke(
+      app,
+      ["import-dataplex-glossary", _GLOBAL_GLOSSARY, "--include-definitions"],
+  )
+
+  assert result.exit_code == 0, result.stderr
+  assert "\nEntry link locations searched: global\n" in result.stderr
+  assert catalog.calls == _global_lookups("global", link_types=[_DEFINITION])
+
+
+@pytest.mark.parametrize(
+    "flags", [["--include-links"], []], ids=["with_links", "without_links"]
+)
+@pytest.mark.parametrize("value", ["US", "", "us_central1", "-us", "us 1"])
+def test_cli_rejects_an_invalid_link_location(monkeypatch, flags, value):
+  def _unexpected():
+    raise AssertionError("no client may be built for invalid arguments")
+
+  monkeypatch.setattr(importer, "_create_default_glossary_client", _unexpected)
+  monkeypatch.setattr(importer, "_create_default_catalog_client", _unexpected)
+
+  result = _CLI.invoke(
+      app,
+      [
+          "import-dataplex-glossary",
+          _GLOSSARY,
+          *flags,
+          "--link-location",
+          "global",
+          f"--link-location={value}",
+          "--json",
+      ],
+  )
+
+  assert result.exit_code == 2
+  assert result.stdout == ""
+  errors = json.loads(result.stderr)
+  assert [e["rule"] for e in errors] == ["cli-usage"]
+  assert errors[0]["message"] == (
+      "link_locations must hold location IDs (lowercase letters, digits and "
+      "hyphens, starting with a letter and not ending with a hyphen, such "
+      f"as 'global', 'us' or 'us-central1'), got {value!r}."
+  )
+
+
+def test_cli_link_location_without_link_flags_builds_no_catalog_client(
+    monkeypatch,
+):
+  _use_fake_clients(monkeypatch, _global_glossary_client())
+
+  result = _CLI.invoke(
+      app,
+      ["import-dataplex-glossary", _GLOBAL_GLOSSARY, "--link-location", "us"],
+  )
+
+  yaml_text, summary = map_dataplex_glossary(
+      FakeGlossary(name=_GLOBAL_GLOSSARY), [], _global_terms()
+  )
+  assert result.exit_code == 0, result.stderr
+  assert result.stdout == yaml_text
+  assert result.stderr == summary + "\n"
 
 
 def test_cli_old_sdk_without_lookup_entry_links_exits_2(monkeypatch):
