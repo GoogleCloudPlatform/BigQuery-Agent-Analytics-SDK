@@ -427,3 +427,91 @@ class TestBigFramesEvaluatorFacets:
       assert mock_result.struct.explode_called
       assert mock_result.call_order == ["cache", "explode"]
       assert out["session_id"] == ["s1"]
+
+
+class TestBigFramesEvaluatorSqlPlan:
+  """SQL-level regression tests using BigFrames' real query planner."""
+
+  @staticmethod
+  def _make_mock_session(table_schema):
+    import datetime
+
+    bigframes_mocks = pytest.importorskip("bigframes.testing.mocks")
+    bigquery = pytest.importorskip("google.cloud.bigquery")
+
+    session = bigframes_mocks.create_bigquery_session(
+        table_schema=table_schema,
+        location="US",
+        ordering_mode="partial",
+    )
+    bqclient = session.bqclient
+    default_table = bqclient.get_table.return_value
+    cached_ref = bigquery.TableReference(
+        bigquery.DatasetReference("test_project", "_anonymous_ds"),
+        "cached_eval_table",
+    )
+    executed_sqls: list[str] = []
+
+    def _get_table(table_ref, **kwargs):
+      if str(table_ref) == str(cached_ref):
+        t = bigquery.Table(cached_ref)
+        t.created = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        t.modified = t.created
+        return t
+      return default_table
+
+    def _query(sql, job_config=None, **kwargs):
+      executed_sqls.append(sql)
+      job = MagicMock(spec=bigquery.QueryJob)
+      job.job_id = f"mock-job-{len(executed_sqls)}"
+      job.destination = (
+          job_config.destination
+          if job_config and job_config.destination
+          else cached_ref
+      )
+      iterator = MagicMock()
+      iterator._is_almost_completely_cached.return_value = False
+      iterator.location = "US"
+      iterator.total_rows = 2
+      job.result.return_value = iterator
+      job.error_result = None
+      job.errors = None
+      return job
+
+    bqclient.get_table.side_effect = _get_table
+    bqclient.query.side_effect = _query
+    return session, executed_sqls
+
+  @pytest.mark.parametrize(
+      ("method_name", "input_col"),
+      [
+          ("evaluate_sessions", "trace_text"),
+          ("extract_facets", "transcript"),
+      ],
+  )
+  def test_returned_dataframe_reads_cached_table_without_ai_generate(
+      self, method_name, input_col
+  ):
+    """Compiled SQL for the returned DataFrame reuses the cached temp table."""
+    bpd = pytest.importorskip("bigframes.pandas")
+    bigquery = pytest.importorskip("google.cloud.bigquery")
+
+    schema = [
+        bigquery.SchemaField("session_id", "STRING"),
+        bigquery.SchemaField(input_col, "STRING"),
+    ]
+    session, executed_sqls = self._make_mock_session(schema)
+    df = session.read_gbq("test_project.test_dataset.test_table")
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        connection_id="us.my-conn",
+    )
+
+    with patch.object(bpd, "read_gbq", return_value=df):
+      out = getattr(ev, method_name)()
+
+    assert any(sql.count("AI.GENERATE(") == 1 for sql in executed_sqls)
+    compiled_sql = out.sql
+    assert "cached_eval_table" in compiled_sql
+    assert compiled_sql.count("AI.GENERATE(") == 0

@@ -172,9 +172,13 @@ class BigFramesEvaluator:
 
     Note:
         The ``full_response`` and ``status`` struct fields from
-        ``AI.GENERATE`` are omitted from the returned DataFrame,
-        so per-row inference errors surface as ``NULL`` facet
-        values.
+        ``AI.GENERATE`` are omitted from the returned DataFrame.
+        Per-row inference errors surface as ``NULL`` for scalar
+        facet columns, while the three ``ARRAY`` facet columns
+        (``goal_categories``, ``friction_types``, ``key_topics``)
+        surface as empty arrays (``[]``) in BigQuery, which
+        without ``status`` are indistinguishable from valid empty
+        lists.
 
     Args:
         session_ids: Optional list of session IDs.  If ``None``,
