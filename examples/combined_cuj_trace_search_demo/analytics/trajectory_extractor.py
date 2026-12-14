@@ -362,7 +362,52 @@ def _scrub_complete_pem_blocks(text: str) -> str:
   return "".join(out)
 
 
-_SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+_SCHEME_HWS_RE = rf"[ \t{_UNICODE_CONN_WS_CLASS}]"
+_ESCAPED_SCHEME_WS_RE = rf"(?:{_SCHEME_HWS_RE}|[\r\n]|\\[trn])"
+
+
+def _scheme_candidate_is_sensitive_label(
+    match: re.Match[str], *, escaped: bool = False
+) -> bool:
+  """Returns whether a scheme credential match is really a KV label."""
+  candidate = match.group(0)[len(match.group(1)) :]
+  if candidate.endswith("="):
+    candidate = candidate[:-1]
+  else:
+    following = match.string[match.end() :]
+    hws_re = _ESCAPED_SCHEME_WS_RE if escaped else _SCHEME_HWS_RE
+    if re.match(rf"{hws_re}*[:=]", following) is None:
+      return False
+  return is_sensitive_key(candidate)
+
+
+def _redact_authorization_scheme_match(match: re.Match[str]) -> str:
+  if _scheme_candidate_is_sensitive_label(match):
+    return match.group(0)
+  return match.group(1) + "[REDACTED]"
+
+
+def _redact_bare_scheme_match(match: re.Match[str]) -> str:
+  if _scheme_candidate_is_sensitive_label(match):
+    return match.group(0)
+  return match.group(1) + "[REDACTED]"
+
+
+def _redact_escaped_authorization_scheme_match(match: re.Match[str]) -> str:
+  if _scheme_candidate_is_sensitive_label(match, escaped=True):
+    return match.group(0)
+  return match.group(1) + "[REDACTED]"
+
+
+def _redact_escaped_bare_scheme_match(match: re.Match[str]) -> str:
+  if _scheme_candidate_is_sensitive_label(match, escaped=True):
+    return match.group(0)
+  return match.group(1) + "[REDACTED]"
+
+
+_SECRET_RULES: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
     (
         re.compile(
             r"(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)"
@@ -371,15 +416,15 @@ _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
             r"[^\s\"',;)}\]\\]+)",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        _redact_authorization_scheme_match,
     ),
     (
         re.compile(
-            r"\b(Bearer|Basic)\s+"
+            r"\b((?:Bearer|Basic)\s+)"
             r"[A-Za-z0-9._~+/=-]{6,}=*(?![A-Za-z0-9._~+/=-])",
             re.IGNORECASE,
         ),
-        r"\1 [REDACTED]",
+        _redact_bare_scheme_match,
     ),
     (re.compile(r"\bya29\.[A-Za-z0-9._-]+\b"), "[REDACTED]"),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
@@ -392,27 +437,30 @@ _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_ESCAPED_JSON_SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+_ESCAPED_JSON_SECRET_RULES: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
     (
         re.compile(
             r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
-            r"(Authorization(?:[ \t\r\n]|\\[trn])*:(?:[ \t\r\n]|\\[trn])*"
-            r"(?:Bearer|Basic|Token)(?:[ \t\r\n]|\\[trn])+)"
+            rf"(Authorization{_ESCAPED_SCHEME_WS_RE}*:"
+            rf"{_ESCAPED_SCHEME_WS_RE}*(?:Bearer|Basic|Token)"
+            rf"{_ESCAPED_SCHEME_WS_RE}+)"
             r"(?:\[REDACTED\][^\s\"',;)}\]\\]+|"
             r"(?!\[REDACTED\](?=$|[\s\"',;)}\]\\]))"
             r"[^\s\"',;)}\]\\]+)",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        _redact_escaped_authorization_scheme_match,
     ),
     (
         re.compile(
             r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
-            r"((?:Bearer|Basic)(?:[ \t\r\n]|\\[trn])+)"
+            rf"((?:Bearer|Basic){_ESCAPED_SCHEME_WS_RE}+)"
             r"[A-Za-z0-9._~+/=-]{6,}=*(?![A-Za-z0-9._~+/=-])",
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]",
+        _redact_escaped_bare_scheme_match,
     ),
     (
         re.compile(
@@ -463,7 +511,10 @@ def _apply_escaped_json_secret_rules(
       if any(protected_char in m.group(0) for m in pat.finditer(out)):
         return None
 
-    def _sub_match(m: re.Match[str], _repl: str = repl) -> str:
+    def _sub_match(
+        m: re.Match[str],
+        _repl: str | Callable[[re.Match[str]], str] = repl,
+    ) -> str:
       pos = m.start()
       src = m.string
       if pos >= 2 and src[pos - 2 : pos] in ("\\n", "\\t", "\\r"):
@@ -474,6 +525,8 @@ def _apply_escaped_json_secret_rules(
           p -= 1
         if bs % 2 == 0:
           return m.group(0)
+      if callable(_repl):
+        return _repl(m)
       return m.expand(_repl)
 
     out = pat.sub(_sub_match, out)
@@ -3020,8 +3073,17 @@ def _has_disallowed_fallback_escapes(text: str) -> bool:
       if "\\u" in text
       else text
   )
+  surrogate_view = _surrogate_pair_boundary_scan_view(text)
+  split_sensitive_kv = (
+      surrogate_view is not None
+      and bool(surrogate_view[2])
+      and _surrogate_pair_splits_sensitive_kv(
+          surrogate_view[0], surrogate_view[2]
+      )
+  )
   return (
       disallowed_pair
+      or split_sensitive_kv
       or _has_escaped_nested_json(text)
       or ("\\" in text and _SINGLE_ESC_CTRL_RE.search(text) is not None)
       or (
@@ -3099,6 +3161,63 @@ def _restore_surrogate_pair_scan_view(
     search_pos = emit_idx
   out.append(text[emit_idx:])
   return "".join(out)
+
+
+def _surrogate_pair_splits_sensitive_kv(text: str, boundary_char: str) -> bool:
+  """Returns True when a scan mask separates a sensitive key and connector."""
+  search_pos = 0
+  n = len(text)
+  while True:
+    mask_start = text.find(boundary_char, search_pos)
+    if mask_start == -1:
+      return False
+    mask_end = mask_start + 1
+    while mask_end < n and text[mask_end] == boundary_char:
+      mask_end += 1
+    conn_pos = mask_end
+    while conn_pos < n and text[conn_pos] in " \t":
+      conn_pos += 1
+    if conn_pos < n and text[conn_pos] in ":=":
+      key_end = mask_start
+      while key_end and text[key_end - 1] in " \t":
+        key_end -= 1
+      key_start = key_end
+      while key_start and text[key_start - 1] in _WORD_CHARS:
+        key_start -= 1
+      if key_start < key_end and is_sensitive_key(text[key_start:key_end]):
+        return True
+    search_pos = mask_end
+
+
+def _surrogate_pair_precedes_sensitive_kv(
+    text: str, boundary_char: str
+) -> bool:
+  """Returns True when a scan mask is glued to a sensitive key + connector."""
+  search_pos = 0
+  n = len(text)
+  while True:
+    mask_start = text.find(boundary_char, search_pos)
+    if mask_start == -1:
+      return False
+    key_start = mask_start + 1
+    while key_start < n and text[key_start] == boundary_char:
+      key_start += 1
+    while key_start < n and text[key_start] in " \t":
+      key_start += 1
+    key_end = key_start
+    while key_end < n and text[key_end] in _WORD_CHARS:
+      key_end += 1
+    conn_pos = key_end
+    while conn_pos < n and text[conn_pos] in " \t":
+      conn_pos += 1
+    if (
+        key_start < key_end
+        and conn_pos < n
+        and text[conn_pos] in ":="
+        and is_sensitive_key(text[key_start:key_end])
+    ):
+      return True
+    search_pos = key_start
 
 
 def _consume_nested_json_budget(
@@ -3199,6 +3318,10 @@ def _scrub_unescaped_fallback(
   if surrogate_view is None:
     return "[REDACTED]"
   out, surrogate_originals, surrogate_boundary_char = surrogate_view
+  if surrogate_boundary_char and _surrogate_pair_splits_sensitive_kv(
+      out, surrogate_boundary_char
+  ):
+    return "[REDACTED]"
   out = _apply_escaped_json_secret_rules(
       out, protected_char=surrogate_boundary_char
   )
@@ -3211,6 +3334,7 @@ def _scrub_unescaped_fallback(
         fallback_hops=fallback_hops + 1,
         allow_nested_decode=False,
         in_escaped_json=True,
+        protected_char=surrogate_boundary_char,
     )
   elif fallback_hops >= 4 and _might_contain_secret_or_kv(out):
     return "[REDACTED]"
@@ -20872,6 +20996,7 @@ def _scrub_sensitive_kv_in_text(
     allow_nested_decode: bool = True,
     in_escaped_json: bool = False,
     _cookie_depth: int = 0,
+    protected_char: str = "",
 ) -> str:
   """Redacts sensitive key=value / key: value / key is value pairs in O(N)."""
   token = _QUOTE_KV_FAIL_UNTIL.set({})
@@ -20879,7 +21004,7 @@ def _scrub_sensitive_kv_in_text(
   cont_token = _ENCLOSING_CONT_MEMO.set({})
   hdr_token = _UNQUOTED_SENS_HDR_CACHE.set({})
   try:
-    return _scrub_sensitive_kv_in_text_impl(
+    scrubbed = _scrub_sensitive_kv_in_text_impl(
         text,
         _depth=_depth,
         fallback_hops=fallback_hops,
@@ -20888,6 +21013,13 @@ def _scrub_sensitive_kv_in_text(
         in_escaped_json=in_escaped_json,
         _cookie_depth=_cookie_depth,
     )
+    if (
+        protected_char
+        and scrubbed.count(protected_char) != text.count(protected_char)
+        and _surrogate_pair_precedes_sensitive_kv(text, protected_char)
+    ):
+      return "[REDACTED]"
+    return scrubbed
   finally:
     _UNQUOTED_SENS_HDR_CACHE.reset(hdr_token)
     _ENCLOSING_CONT_MEMO.reset(cont_token)
@@ -22094,6 +22226,13 @@ def _is_pem_truncated_cont_line(line: str, *, saw_body: bool = False) -> bool:
     return True
   if _is_pem_unpadded_short_token(s):
     return _is_pem_tiny_b64_tail_line(s, saw_body=saw_body)
+  if "\f" in s or "\x85" in s:
+    fragments = re.split("[\f\x85]", s)
+    if len(fragments) > 1 and all(
+        fragment and _PEM_B64_LINE_RE.fullmatch(fragment) is not None
+        for fragment in fragments
+    ):
+      s = "".join(fragments)
   if _PEM_B64_LINE_RE.fullmatch(s) is None:
     return False
   if _CRITICAL_ERROR_MARKERS_RE.fullmatch(s) is not None:
@@ -22671,7 +22810,7 @@ def _scan_pem_truncated_tail_offset(
           and not (
               line_sep in ("\u2028", "\u2029")
               and nxt_line is not None
-              and '"' in nxt_line
+              and any(quote in nxt_line for quote in ('"', "'"))
           )
           and not line_sep.startswith("\r")
           and not _pem_follower_has_cr_boundary(nxt_line)
@@ -23475,17 +23614,44 @@ def _bounded_pem_fallback_follower(
         allow_escaped_quotes=True,
         escape_depth=escape_depth,
     )
+    if not allow_plain_quotes:
+      single_quote_pos = text.find("'", scan_pos, line_end)
+      if single_quote_pos != -1:
+        line_end = single_quote_pos
+        next_pos = single_quote_pos
+        hit_quote = True
     candidate = text[scan_pos:line_end]
     if candidate.strip(" ") or hit_quote or next_pos <= scan_pos:
       if line_end == stop and stop < len(text):
         return None
-      if hit_quote and line_end < stop and not allow_plain_quotes:
+      if (
+          hit_quote
+          and line_end < stop
+          and (escape_depth >= 1 or not allow_plain_quotes)
+          and not _pem_quote_is_clean_json_termination(text, line_end, stop)
+      ):
         return None
       return text[pos : min(next_pos, stop)]
     scan_pos = next_pos
   if stop < len(text):
     return None
   return text[pos:stop]
+
+
+def _pem_quote_is_clean_json_termination(
+    text: str, line_end: int, stop: int
+) -> bool:
+  """Returns whether a follower quote cleanly ends a JSON string value."""
+  quote_pos = text.find('"', line_end, min(stop, line_end + 4))
+  if quote_pos == -1:
+    return False
+  remainder = text[quote_pos + 1 : stop]
+  if _PEM_DIAGNOSTIC_FORBIDDEN_RE.search(remainder) is not None:
+    return False
+  structural_pos = 0
+  while structural_pos < len(remainder) and remainder[structural_pos] in " \t":
+    structural_pos += 1
+  return structural_pos < len(remainder) and remainder[structural_pos] in ",}]"
 
 
 def _scrub_truncated_pem_lines_fallback(text: str) -> str:
@@ -23563,9 +23729,7 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
                 p2,
                 escape_depth=escape_depth,
                 allow_plain_quotes=not (
-                    escape_depth == 0
-                    and p2 > 0
-                    and text[p2 - 1] in ("\u2028", "\u2029")
+                    p2 > 0 and text[p2 - 1] in ("\u2028", "\u2029")
                 ),
             )
           if (
@@ -23678,6 +23842,20 @@ def _scrub_text_at_depth(
       pos = end_pos
     else:
       scrubbed_chunk = chunk
+      surrogate_view = _surrogate_pair_boundary_scan_view(scrubbed_chunk)
+      if (
+          surrogate_view is not None
+          and bool(surrogate_view[2])
+          and (
+              _surrogate_pair_splits_sensitive_kv(
+                  surrogate_view[0], surrogate_view[2]
+              )
+              or _surrogate_pair_precedes_sensitive_kv(
+                  surrogate_view[0], surrogate_view[2]
+              )
+          )
+      ):
+        scrubbed_chunk = "[REDACTED]"
       if "-----BEGIN" in scrubbed_chunk:
         scrubbed_chunk = _scrub_json_array_pem_spans(scrubbed_chunk)
       if "-----BEGIN" in scrubbed_chunk:

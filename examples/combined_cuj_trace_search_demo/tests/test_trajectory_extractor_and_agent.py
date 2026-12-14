@@ -256,6 +256,164 @@ def _make_bloated_trace(*, tail_error: str = "CARD_EXPIRED") -> dict:
   }
 
 
+def _round_13_large_log_payload(message: str) -> str:
+  """Builds the reviewer's 2,100-row fallback fixture."""
+  rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2099)]
+  rows.append(json.dumps({"msg": message}))
+  return json.dumps({"log": "\n".join(rows)})
+
+
+def test_round_13_auth_scheme_line_break_redacts_next_secret_value() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  labels = (
+      "Password",
+      "access_token",
+      "client_secret",
+      "session_token",
+      "auth_token",
+      "secret_key",
+      "x-api-key",
+      "aws_secret_access_key",
+  )
+  for prefix in ("", "🔐 ", "🔑 "):
+    for scheme in ("Basic", "Bearer"):
+      for label in labels:
+        marker = f"R13SchemeCanary{scheme}{label}"
+        message = f"{prefix}Auth scheme: {scheme}\n{label}: {marker}"
+        raw = _round_13_large_log_payload(message)
+        trace = {
+            "turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]
+        }
+        outputs = {
+            "text": te_mod.scrub_sensitive_text(raw),
+            "data": te_mod.scrub_sensitive_data(raw),
+            "s3": te_mod.extract_s3_outcome_first(trace),
+        }
+        for path, output in outputs.items():
+          assert marker not in output, (prefix, scheme, label, path)
+
+
+def test_round_14b_rails_token_header_redacts_token_on_all_paths() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = 'Authorization: Token token="abc", nonce="x"'
+  for path, output in _raw_text_path_outputs(te_mod, value).items():
+    assert "abc" not in output, path
+
+
+def test_round_13_unicode_separator_single_quoted_follower_redacts_status() -> (
+    None
+):
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  body = "MIIEOWIBAAKCAQEA"
+  for separator in ("\u2028", "\u2029"):
+    value = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        f"{body}\n404{separator}File 'app.py', line 42"
+    )
+    for path, output in _raw_text_path_outputs(te_mod, value).items():
+      assert "404" not in output, (repr(separator), path)
+      assert body not in output, (repr(separator), path)
+      assert "File 'app.py', line 42" in output, (repr(separator), path)
+
+
+def test_round_13_pem_fragments_accept_form_feed_and_nel_boundaries() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  for separator in ("\f", "\x85"):
+    body = f"MIIEOWIB{separator}AAKCAQEA"
+    value = f"-----BEGIN PRIVATE KEY-----\n{body}"
+    outputs = {
+        "text": te_mod.scrub_sensitive_text(value),
+        "data": te_mod.scrub_sensitive_data(value),
+        "json": json.loads(
+            te_mod.scrub_sensitive_text(json.dumps({"msg": value}))
+        )["msg"],
+    }
+    for path, output in outputs.items():
+      assert "MIIEOWIB" not in output, (repr(separator), path)
+      assert "AAKCAQEA" not in output, (repr(separator), path)
+
+
+def test_round_13_supplementary_key_connector_split_fails_closed() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R13KeyConnectorCanary"
+  raw = _round_13_large_log_payload(f"password 🔑: {marker}")
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  assert marker not in te_mod.scrub_sensitive_text(raw)
+  assert marker not in te_mod.scrub_sensitive_data(raw)
+  assert marker not in te_mod.extract_s3_outcome_first(trace)
+
+
+def test_round_14_escaped_pem_quote_truncation_redacts_status_all_paths() -> (
+    None
+):
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  begin = "-----BEGIN PRIVATE KEY-----"
+  body = "MIIEOWIBAAKCAQEA"
+  prefixes = {
+      "depth_1_first_break": f"{begin}\\n{body}\n404",
+      "depth_1_all_breaks": f"{begin}\\n{body}\\n404",
+      "depth_2_first_break": f"{begin}\\\\n{body}\n404",
+      "depth_2_all_breaks": f"{begin}\\\\n{body}\\\\n404",
+  }
+  separators = (r"\n", r"\\n", "\u2028", "\u2029")
+  followers = (
+      'Error: failed "ok" DEK-Info: AES-128-CBC',
+      'Error: failed "ok" Proc-Type: 4,ENCRYPTED',
+      'Not Found"unbalanced',
+  )
+  for case_name, prefix in prefixes.items():
+    for separator in separators:
+      for follower in followers:
+        value = prefix + separator + follower
+        outputs = _raw_text_path_outputs(te_mod, value)
+        assert len(outputs) == 7
+        for path, output in outputs.items():
+          assert "404" not in output, (
+              case_name,
+              repr(separator),
+              follower,
+              path,
+          )
+          assert body not in output, (
+              case_name,
+              repr(separator),
+              follower,
+              path,
+          )
+
+  value = f"{begin}\\n{body}\n404\u2028Not Found"
+  raw = json.dumps({"pad": "x" * 140_000, "msg": value}, ensure_ascii=False)
+  output = json.loads(te_mod.scrub_sensitive_text(raw))["msg"]
+  assert "404" in output
+  assert body not in output
+  assert output.endswith("Not Found")
+
+
+def test_round_14_fallback_kv_protected_boundary_fails_closed() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R14ProtectedKvCanary"
+  for message in (
+      f"password: hunter🔑Token: {marker}",
+      f"Authorization: Basic🔑Token: {marker}",
+  ):
+    raw = _round_13_large_log_payload(message)
+    trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+    outputs = {
+        "text": te_mod.scrub_sensitive_text(raw),
+        "data": te_mod.scrub_sensitive_data(raw),
+        "s3": te_mod.extract_s3_outcome_first(trace),
+    }
+    for path, output in outputs.items():
+      assert marker not in output, (message, path)
+
+
 @pytest.mark.parametrize("batch", [False, True])
 def test_escaped_supplementary_before_credential_label_is_redacted(
     batch: bool,
@@ -26838,16 +26996,21 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
   ) -> None:
     import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
-    repro = (
+    repros = (
         "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQEA\\n"
-        "MIIEOWIBAAKCAQEA\n404\u2028\n\r\nNot Found"
+        "MIIEOWIBAAKCAQEA\n404\u2028\n\r\nNot Found",
+        "-----BEGIN PRIVATE KEY-----\\nMIIEOWIBAAKCAQEA\\n"
+        "404\u2028\n\\n\r\nNot Found",
+        "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQEA\n"
+        "404\u2028\n\n\r\nNot Found",
     )
-    outputs = _raw_text_path_outputs(te_mod, repro)
-    self.assertEqual(len(outputs), 7)
-    for path, output in outputs.items():
-      with self.subTest(path=path):
-        self.assertNotIn("404", output)
-        self.assertNotIn("MIIEOWIBAAKCAQEA", output)
+    for repro in repros:
+      outputs = _raw_text_path_outputs(te_mod, repro)
+      self.assertEqual(len(outputs), 7)
+      for path, output in outputs.items():
+        with self.subTest(repro=repr(repro), path=path):
+          self.assertNotIn("404", output)
+          self.assertNotIn("MIIEOWIBAAKCAQEA", output)
 
   def test_pem_unicode_separator_quote_tail_redacts_digit_on_all_paths(
       self,
