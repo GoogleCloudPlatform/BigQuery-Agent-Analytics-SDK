@@ -51,7 +51,7 @@ table bqca_events_v1
 		lineageTag: 4de69df7-c005-5903-8d75-c98ac5c80a82
 
 	/// measure Generated SQL Queries — BQCA components: kpi_extracted_sql_count
-	measure 'Generated SQL Queries' = COUNTA('bqca_events_v1'[extracted_sql])
+	measure 'Generated SQL Queries' = COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)
 		formatString: #,0
 		displayFolder: Base
 		lineageTag: 3bf5fcad-db90-5f21-a62d-1a41b6ecb0b2

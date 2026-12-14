@@ -127,7 +127,7 @@ export const BQCA_PREVIEW_PAGES = Object.freeze([
       "Event-level inspection table with timestamp, session, data agent, persona, event type, execution path, user prompt, extracted SQL, response summary, error, latency, and tokens — plus a hidden Prompt Details drill-through page.",
     tiles: [
       { kind: "Inspector Table", title: "Event-Level Prompt, Response & Extracted SQL", detail: "13-column event table sorted newest first by timestamp across all 5 synced slicers." },
-      { kind: "Drill-Through Page", title: "Prompt Details (Hidden)", detail: "Right-click any data agent, persona, execution path, event type, or date to inspect matching prompts and generated SQL." },
+      { kind: "Drill-Through Page", title: "Prompt Details (Hidden)", detail: "Right-click any data agent, persona, execution path, or date to inspect matching prompts and generated SQL." },
     ],
   },
 ]);
@@ -837,6 +837,30 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
     return globalThis.window?.[meta.bundleGlobal];
   }
 
+  function renderPlaceholderCommands() {
+    const placeholderCfg = {
+      profile: activeProfile,
+      project:
+        activeProfile === "bqca"
+          ? "my-gcp-project"
+          : DEFAULT_DEMO_TABLE.project,
+      dataset:
+        activeProfile === "bqca"
+          ? "my_bqca_dataset"
+          : DEFAULT_DEMO_TABLE.dataset,
+      table:
+        activeProfile === "bqca"
+          ? "bqca_prompt_response_logs"
+          : DEFAULT_DEMO_TABLE.table,
+    };
+    if (cliZipCode) {
+      cliZipCode.textContent = buildCliZipCommand(placeholderCfg);
+    }
+    if (fabricDeployCode) {
+      fabricDeployCode.textContent = buildFabricDeployCommand(placeholderCfg);
+    }
+  }
+
   function refreshState() {
     clearErrors();
     const raw = currentRawInput();
@@ -852,40 +876,7 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
             ? "Enter your BQCA project.dataset.table ID above (for example project.dataset.bqca_prompt_response_logs)."
             : "Enter your project.dataset.table ID or click 'Use public demo fixture' above.";
       }
-      if (cliZipCode) {
-        cliZipCode.textContent = buildCliZipCommand({
-          profile: activeProfile,
-          project:
-            activeProfile === "bqca"
-              ? "my-gcp-project"
-              : DEFAULT_DEMO_TABLE.project,
-          dataset:
-            activeProfile === "bqca"
-              ? "my_bqca_dataset"
-              : DEFAULT_DEMO_TABLE.dataset,
-          table:
-            activeProfile === "bqca"
-              ? "bqca_prompt_response_logs"
-              : DEFAULT_DEMO_TABLE.table,
-        });
-      }
-      if (fabricDeployCode) {
-        fabricDeployCode.textContent = buildFabricDeployCommand({
-          profile: activeProfile,
-          project:
-            activeProfile === "bqca"
-              ? "my-gcp-project"
-              : DEFAULT_DEMO_TABLE.project,
-          dataset:
-            activeProfile === "bqca"
-              ? "my_bqca_dataset"
-              : DEFAULT_DEMO_TABLE.dataset,
-          table:
-            activeProfile === "bqca"
-              ? "bqca_prompt_response_logs"
-              : DEFAULT_DEMO_TABLE.table,
-        });
-      }
+      renderPlaceholderCommands();
       return null;
     }
     try {
@@ -911,6 +902,7 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
       if (downloadBtn) {
         downloadBtn.disabled = true;
       }
+      renderPlaceholderCommands();
       const field = err instanceof ConfigurationError ? err.field : "tableId";
       if (fieldErrors[field]) {
         fieldErrors[field].textContent = err.message;

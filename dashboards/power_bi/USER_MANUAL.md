@@ -259,6 +259,11 @@ Details is hidden from the page tabs and opens only this way, so a
 drill-through never leaves a filter behind on the Trace Inspector page;
 use **Back** to return to the page you came from.
 
+In the 7-page **BQCA Prompt & Response** template (`--profile bqca`),
+right-click a data agent, persona, execution path, or date bar and choose
+**Drill through → Prompt Details** to open the hidden 13-column prompt,
+response, and extracted SQL inspector table; use **Back** to return.
+
 ---
 
 ## Troubleshooting

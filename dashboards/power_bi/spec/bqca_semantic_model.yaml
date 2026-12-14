@@ -284,7 +284,7 @@ measures:
     display_folder: Base
     format_string: "#,0"
     comparison_type: int
-    dax: "COUNTA('bqca_events_v1'[extracted_sql])"
+    dax: "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
     bqca_components:
       - kpi_extracted_sql_count
 

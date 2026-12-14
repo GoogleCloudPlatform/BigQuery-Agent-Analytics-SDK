@@ -111,7 +111,6 @@ BQCA_DRILLTHROUGH_FIELDS = [
     ("bqca_events_v1", "data_agent_id"),
     ("bqca_events_v1", "persona"),
     ("bqca_events_v1", "fast_path_label"),
-    ("bqca_events_v1", "event_type"),
     ("Date", "Date"),
 ]
 BQCA_SYNC_GROUPS = [
@@ -233,6 +232,10 @@ BQCA_KPI_PRIOR_MEASURES = frozenset(
 )
 BQCA_KPI_PRIOR_WINDOW_PREDICATE = (
     "'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1"
+)
+BQCA_KPI_PRIOR_WINDOW_RE = re.compile(
+    r"'Date'\[Date\] >= _start - _days && 'Date'\[Date\] <= _start - 1"
+    r"(?![0-9])"
 )
 BQCA_TOP_N_CHART_MEASURES = {
     "Top 15 Data Agents by Tokens": 15,
@@ -2616,7 +2619,7 @@ def validate_bqca_tmdl(power_bi_root=None):
       if mname in BQCA_KPI_PRIOR_MEASURES:
         if (
             "REMOVEFILTERS('Date')" not in dax
-            or BQCA_KPI_PRIOR_WINDOW_PREDICATE not in dax
+            or not BQCA_KPI_PRIOR_WINDOW_RE.search(dax)
         ):
           errors.append(
               f"bqca_events_v1.tmdl: prior measure '{mname}' must filter"

@@ -489,7 +489,6 @@ drillthrough:
     - bqca_events_v1.data_agent_id
     - bqca_events_v1.persona
     - bqca_events_v1.fast_path_label
-    - bqca_events_v1.event_type
     - Date.Date
   inspector_table:
     name: prompt-inspector-table

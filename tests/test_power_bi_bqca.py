@@ -308,6 +308,15 @@ class TestBqcaSemanticModel:
     assert any("prior measure" in e for e in prior_errors), prior_errors
 
     tmdl.write_text(
+        original.replace("<= _start - 1", "<= _start - 10", 1),
+        encoding="utf-8",
+    )
+    prior_typo_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "prior measure" in e for e in prior_typo_errors
+    ), prior_typo_errors
+
+    tmdl.write_text(
         original.replace("TOPN(15,", "TOPN(10,", 1),
         encoding="utf-8",
     )
@@ -479,11 +488,15 @@ class TestBqcaSemanticModel:
     for prior_name in val_mod.BQCA_KPI_PRIOR_MEASURES:
       dax = by_name[prior_name]
       assert "REMOVEFILTERS('Date')" in dax, prior_name
-      assert val_mod.BQCA_KPI_PRIOR_WINDOW_PREDICATE in dax, prior_name
+      assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(dax), prior_name
     for top_name, top_n in val_mod.BQCA_TOP_N_CHART_MEASURES.items():
       dax = by_name[top_name]
       assert f"TOPN({top_n}," in dax, top_name
       assert "KEEPFILTERS(_top)" in dax, top_name
+    assert (
+        by_name["Generated SQL Queries"]
+        == "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
+    )
 
 
 class TestBqcaReportParity:
@@ -530,7 +543,7 @@ class TestBqcaReportParity:
     skip_msg = "Schema validation skipped (no --schemas-dir provided)"
     assert run_errors.count(skip_msg) == 1, run_errors
 
-  def test_bqca_drillthrough_excludes_model_version(self):
+  def test_bqca_drillthrough_excludes_model_version_and_event_type(self):
     page_path = (
         POWER_BI
         / "BQAA_BQCA_Analytics.Report"
@@ -548,7 +561,6 @@ class TestBqcaReportParity:
         "data_agent_id",
         "persona",
         "fast_path_label",
-        "event_type",
         "Date",
     ]
     filter_props = [
@@ -556,6 +568,7 @@ class TestBqcaReportParity:
         for f in page_obj["filterConfig"]["filters"]
     ]
     assert "model_version" not in filter_props
+    assert "event_type" not in filter_props
     cfg_text = (POWER_BI / "docs" / "configurator.mjs").read_text(
         encoding="utf-8"
     )
@@ -565,6 +578,7 @@ class TestBqcaReportParity:
         if "Prompt Details (Hidden)" in line
     )
     assert "model version" not in drill_line.lower()
+    assert "event type" not in drill_line.lower()
 
   def test_validate_bqca_schemas_when_schemas_dir_available(self):
     schemas_dir = os.environ.get("BQAA_POWER_BI_SCHEMAS_DIR")
@@ -952,6 +966,27 @@ emit({
     assert "--table bqca_prompt_response_logs" in out["bqcaCliZip"]
     assert "bqaa_fixture_adk_1_27_0" not in out["bqcaCliZip"]
     assert "--profile bqca" in out["bqcaFabricDeploy"]
+
+  def test_bqca_switch_after_invalid_input_updates_commands(self):
+    out = _run_node_bqca(
+        r"""
+const page = mountBqcaPage("https://example.test/power-bi/");
+page.els["table-id"].value = "not-a-three-part-table";
+await page.els["table-id"].fire("input");
+await page.els["profile-bqca"].fire("click");
+emit({
+  downloadDisabled: page.els["download-pbip"].disabled,
+  cliZip: page.els["cli-zip-cmd"].textContent,
+  fabricDeploy: page.els["fabric-deploy-cmd"].textContent,
+});
+"""
+    )
+    assert out["downloadDisabled"] is True
+    assert "--profile bqca" in out["cliZip"]
+    assert "--table bqca_prompt_response_logs" in out["cliZip"]
+    assert "agent_events" not in out["cliZip"]
+    assert "--profile bqca" in out["fabricDeploy"]
+    assert "BQAA BQCA Analytics" in out["fabricDeploy"]
 
   def test_docs_document_bqca_power_bi_profile(self):
     for rel in (
