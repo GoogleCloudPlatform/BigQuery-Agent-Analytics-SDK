@@ -294,6 +294,83 @@ def test_round_13_auth_scheme_line_break_redacts_next_secret_value() -> None:
           assert marker not in output, (prefix, scheme, label, path)
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    (
+        "🔐 Request headers\nAuthorization: Bearer\r\nX-Api-Key: ",
+        "🔐 Auth scheme: Basic\nPassword is ",
+        "API key 🔑: ",
+    ),
+)
+def test_round_15_large_log_cross_line_and_spaced_label_redacts(
+    prefix: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R15LargeLogCanary739X"
+  raw = _round_13_large_log_payload(prefix + marker)
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  outputs = {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }
+  for path, output in outputs.items():
+    assert marker not in output, (prefix, path)
+
+
+def test_round_15_large_log_numeric_metric_keeps_following_error() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [json.dumps({"step": i}) for i in range(32)]
+  rows.extend(
+      (
+          json.dumps({"msg": "📊 token_count: 1500"}),
+          json.dumps({"error": "CARD_EXPIRED"}),
+      )
+  )
+  raw = "\n".join(rows)
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  outputs = {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }
+  for path, output in outputs.items():
+    assert "CARD_EXPIRED" in output, path
+
+
+def test_round_15_scheme_credentials_need_structural_label_evidence() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  cases = (
+      ("Authorization: Basic dXNlcjpwd2QxMjM=", "dXNlcjpwd2QxMjM="),
+      ("sent Bearer xAuth9mQr7Lk2= upstream", "xAuth9mQr7Lk2="),
+      ("Bearer abcSecret1xyz: 401 Unauthorized", "abcSecret1xyz"),
+  )
+  for value, credential in cases:
+    for path, output in _raw_text_path_outputs(te_mod, value).items():
+      assert credential not in output, (value, path)
+
+
+@pytest.mark.parametrize(
+    ("value", "credential"),
+    (
+        ("Authorization: Bearer\nabcd_password=", "abcd_password"),
+        ("Authorization: Basic\nxyz_secret==", "xyz_secret"),
+        (r"Authorization: Bearer\nabcd_password=", "abcd_password"),
+        (r"Authorization: Basic\nxyz_secret==", "xyz_secret"),
+    ),
+)
+def test_round_15b_cross_line_label_connector_requires_value(
+    value: str, credential: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  for path, output in _raw_text_path_outputs(te_mod, value).items():
+    assert credential not in output, (repr(value), path)
+
+
 def test_round_14b_rails_token_header_redacts_token_on_all_paths() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
@@ -360,6 +437,8 @@ def test_round_14_escaped_pem_quote_truncation_redacts_status_all_paths() -> (
       "depth_1_all_breaks": f"{begin}\\n{body}\\n404",
       "depth_2_first_break": f"{begin}\\\\n{body}\n404",
       "depth_2_all_breaks": f"{begin}\\\\n{body}\\\\n404",
+      "malformed_json_depth_1": f'{{"a": "{begin}\\n{body}\\n404',
+      "malformed_json_depth_2": f'{{"a": "{begin}\\\\n{body}\\\\n404',
   }
   separators = (r"\n", r"\\n", "\u2028", "\u2029")
   followers = (
@@ -395,6 +474,46 @@ def test_round_14_escaped_pem_quote_truncation_redacts_status_all_paths() -> (
   assert output.endswith("Not Found")
 
 
+def test_round_15_pem_clean_termination_rejects_escaped_markers() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  begin = "-----BEGIN PRIVATE KEY-----"
+  body = "MIIEOWIBAAKCAQEA"
+  values = (
+      begin
+      + r"\n"
+      + body
+      + r"\n404\n"
+      + 'Not Found", "x": "line\\nDEK-Info: AES-128-CBC"',
+      begin
+      + "\n"
+      + body
+      + "\n404\u2028"
+      + 'Not Found", "x": "line\\nDEK-Info: AES-128-CBC"',
+      begin
+      + r"\\n"
+      + body
+      + r"\\n404\\n"
+      + 'Not Found\\", \\"x\\": \\"line\\\\u000aProc-Type: 4,ENCRYPTED\\"',
+  )
+  for value in values:
+    for path, output in _raw_text_path_outputs(te_mod, value).items():
+      assert "404" not in output, (repr(value), path)
+      assert body not in output, (repr(value), path)
+
+
+@pytest.mark.parametrize("marker", ("token", "bearer"))
+def test_round_15b_pem_marker_scan_preserves_escaped_backslash_word(
+    marker: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  remainder = rf'", "x": "\\{marker}"'
+  assert not te_mod._pem_quote_is_clean_json_termination(
+      remainder, 0, len(remainder)
+  )
+
+
 def test_round_14_fallback_kv_protected_boundary_fails_closed() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
@@ -412,6 +531,29 @@ def test_round_14_fallback_kv_protected_boundary_fails_closed() -> None:
     }
     for path, output in outputs.items():
       assert marker not in output, (message, path)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    (
+        ("password🔑: R15SplitCanary", "password🔑: [REDACTED]"),
+        ("🔑 password: R15PrecedesCanary", "🔑 password: [REDACTED]"),
+        (
+            "event=🔑 password: R15PrecedesCanary status=ok",
+            "event=🔑 password: [REDACTED] status=ok",
+        ),
+    ),
+)
+def test_round_15_large_json_supplementary_kv_is_value_scoped(
+    message: str, expected: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  raw = json.dumps({"pad": "x" * 140_000, "msg": message})
+  output = te_mod.scrub_sensitive_text(raw)
+  parsed = json.loads(output)
+  assert parsed["pad"] == "x" * 140_000
+  assert parsed["msg"] == expected
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -26063,7 +26205,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     escaped_boundary_secret = r"Not\tghp_abcdefghijklmnopqrstuvwxyzABCDEF"
     assert_all_paths(
         [begin, body, "123", escaped_boundary_secret],
-        ["[REDACTED]", escaped_boundary_secret],
+        ["[REDACTED]", r"Not\t[REDACTED]"],
     )
 
     multiline_follower = "Not Found\nghp_abcdefghijklmnopqrstuvwxyzABCDEF"
@@ -26093,16 +26235,22 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         )
         assert_direct_paths(leading_break, keeps_digit=keeps_digit)
 
-    for literal_escape in (
-        r"Not Found\rghp_abcdefghijklmnopqrstuvwxyzABCDEF",
-        r"\nMIIEabcdefgh[MIIEabcdefgh",
-        r"\n\nFoundghp_abcdefghijklmnopqrstuvwxyzABCDEF",
-        r"\n[Not{",
+    for literal_escape, expected_literal in (
+        (
+            r"Not Found\rghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+            r"Not Found\r[REDACTED]",
+        ),
+        (r"\nMIIEabcdefgh[MIIEabcdefgh", r"\nMIIEabcdefgh[MIIEabcdefgh"),
+        (
+            r"\n\nFoundghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+            r"\n\nFoundghp_abcdefghijklmnopqrstuvwxyzABCDEF",
+        ),
+        (r"\n[Not{", r"\n[Not{"),
     ):
       with self.subTest(literal_escape=literal_escape[:16]):
         assert_all_paths(
             [begin, body, "123", literal_escape],
-            ["[REDACTED]", literal_escape],
+            ["[REDACTED]", expected_literal],
         )
         assert_direct_paths(literal_escape, keeps_digit=False)
 
