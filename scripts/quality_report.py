@@ -550,6 +550,57 @@ def _model_turn_kind(text):
   return "answer" if has_answer else "empty"
 
 
+def _span_invocation(span):
+  """Return a span's usable invocation id."""
+  invocation = getattr(span, "invocation_id", None)
+  return invocation if isinstance(invocation, str) and invocation else None
+
+
+def _span_parent_invocation(span):
+  """Return the ADK parent invocation id for a span."""
+  attributes = getattr(span, "attributes", None)
+  adk = attributes.get("adk") if isinstance(attributes, Mapping) else None
+  if not isinstance(adk, Mapping):
+    return None
+  parent = adk.get("parent_invocation_id")
+  return parent if isinstance(parent, str) and parent else None
+
+
+def _answer_invocation_spans(spans):
+  """Skip child invocation rows when their parent is in the interval."""
+  present = {_span_invocation(span) for span in spans}
+  return [
+      span
+      for span in spans
+      if _span_parent_invocation(span) in (None, _span_invocation(span))
+      or _span_parent_invocation(span) not in present
+  ]
+
+
+def _span_answer_text(span):
+  """Read the visible answer text from an SDK answer row."""
+  content = span.content
+  if span.event_type == "AGENT_RESPONSE" and isinstance(content, Mapping):
+    summary = content.get("text_summary")
+    if isinstance(summary, str) and summary.strip():
+      return summary
+  return _response_text(content)
+
+
+def _long_running_tool_id(span):
+  """Return the ADK id that pairs a paused tool with its completion."""
+  if span.event_type not in ("TOOL_PAUSED", "TOOL_COMPLETED"):
+    return None
+  attributes = getattr(span, "attributes", None)
+  adk = attributes.get("adk") if isinstance(attributes, Mapping) else None
+  if not isinstance(adk, Mapping):
+    return None
+  function_call_id = adk.get("function_call_id")
+  if isinstance(function_call_id, str) and function_call_id:
+    return function_call_id
+  return None
+
+
 def _inject_golden_summary(report, golden_metadata):
   """Enrich a quality-report dict with golden-match data.
 
@@ -791,11 +842,12 @@ def _agent_name(agent) -> str:
 
 
 def get_responding_agent(trace) -> str:
-  for span in reversed(trace.spans):
-    if span.event_type == "LLM_RESPONSE":
-      content = span.content
-      resp = _response_text(content)
-      if isinstance(content, Mapping) and resp and not resp.startswith("call:"):
+  for span in reversed(_answer_invocation_spans(trace.spans)):
+    if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
+      if not isinstance(span.content, Mapping):
+        continue
+      resp = _span_answer_text(span)
+      if resp and not resp.startswith("call:"):
         return _agent_name(span.agent)
   return "no_response"
 
@@ -955,6 +1007,7 @@ def _extract_conversation(trace, with_details=False):
   final_agent = None
   final_agent_pending = False
   dropped_trailing = False
+  paused_tools = set()
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
     # Boundary: next user message or end of spans.
     end_idx = (
@@ -963,18 +1016,28 @@ def _extract_conversation(trace, with_details=False):
         else len(trace.spans)
     )
 
+    interval = _answer_invocation_spans(trace.spans[span_idx:end_idx])
     response_text = ""
     response_agent = None
     response_pending = False
-    for span in trace.spans[span_idx:end_idx]:
-      if span.event_type == "LLM_RESPONSE":
-        text = _response_text(span.content)
+    for span in interval:
+      if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
+        text = _span_answer_text(span)
+        if not text:
+          continue
         response_pending = _model_turn_kind(text) != "answer"
+      elif span.event_type == "TOOL_PAUSED":
+        function_call_id = _long_running_tool_id(span)
+        if function_call_id:
+          paused_tools.add(function_call_id)
+      elif span.event_type == "TOOL_COMPLETED":
+        paused_tools.discard(_long_running_tool_id(span))
+    response_pending = response_pending or bool(paused_tools)
 
-    # Walk backwards to find the last substantive LLM_RESPONSE for this turn.
-    for span in reversed(trace.spans[span_idx:end_idx]):
-      if span.event_type == "LLM_RESPONSE":
-        text = _response_text(span.content)
+    # Walk backwards to find the last substantive answer row for this turn.
+    for span in reversed(interval):
+      if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
+        text = _span_answer_text(span)
         if (
             text
             and not text.startswith("call:")
@@ -1007,7 +1070,9 @@ def _extract_conversation(trace, with_details=False):
       final_agent = response_agent
       final_agent_pending = response_pending
     elif response_text and msg_idx == len(user_msgs) - 1:
-      dropped_trailing = True
+      # Override the trace summary only for a reply discarded after a
+      # confirmed answer. Pending calls and pauses keep the turn unanswered.
+      dropped_trailing = bool(final_agent_text and not final_agent_pending)
 
   result = _ConversationExtraction(
       turns,

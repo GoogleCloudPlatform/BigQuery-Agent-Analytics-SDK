@@ -2560,14 +2560,41 @@ class TestComputeMultiturnStats:
 class _FakeConvSpan:
   """Minimal span stub for conversation extraction tests."""
 
-  def __init__(self, event_type, content=None, agent=None, content_parts=None):
+  def __init__(
+      self,
+      event_type,
+      content=None,
+      agent=None,
+      content_parts=None,
+      invocation_id=None,
+      attributes=None,
+  ):
     self.event_type = event_type
     self.content = content
     self.agent = agent
     self.content_parts = content_parts or []
+    self.invocation_id = invocation_id
+    self.attributes = attributes or {}
 
 
 class TestExtractConversation:
+
+  @staticmethod
+  def _sdk_trace(session_id, now, spans):
+    return Trace(
+        trace_id=f"trace-{session_id}",
+        session_id=session_id,
+        user_id="user",
+        identity=TraceIdentity(
+            session_id=session_id,
+            user_id="user",
+            root_agent_name="root",
+        ),
+        scope=TraceScope(),
+        spans=spans,
+        start_time=now,
+        end_time=now,
+    )
 
   def test_single_turn(self):
     spans = [
@@ -2820,6 +2847,355 @@ class TestExtractConversation:
         {"role": "user", "text": "How many tickets are open?"},
         {"role": "agent", "text": "Twelve tickets are open."},
     ]
+
+  def test_empty_retry_ignores_child_reply_for_parent_pending_state(self):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    child_attributes = {"adk": {"parent_invocation_id": "root-inv"}}
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={"text": "How many tickets are open?"},
+            span_id="user",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "call: counter"},
+            span_id="call",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="counter",
+            timestamp=now,
+            content={"response": "Raw count is 15."},
+            span_id="child",
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="support",
+            timestamp=now,
+            content={"response": "Twelve tickets are open."},
+            span_id="answer",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+    ]
+    trace = self._sdk_trace("delegated-pending", now, spans)
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert trace.final_response == "Twelve tickets are open."
+    assert resolved["response"] == trace.final_response
+    assert resolved["answered_by"] == "support"
+
+  def test_empty_retry_keeps_paused_tool_pending_until_completion(self):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    tool_attributes = {
+        "adk": {"function_call_id": "ticket-count", "pause_kind": "tool"}
+    }
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={"text": "How many tickets are open?"},
+            span_id="user",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "Let me check."},
+            span_id="progress",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="TOOL_PAUSED",
+            agent="root",
+            timestamp=now,
+            content={"tool": "ticket_count", "args": {}},
+            span_id="pause",
+            invocation_id="root-inv",
+            attributes=tool_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="TOOL_COMPLETED",
+            agent="root",
+            timestamp=now,
+            content={"tool": "ticket_count", "result": 12},
+            span_id="complete",
+            invocation_id="root-inv",
+            attributes=tool_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="support",
+            timestamp=now,
+            content={"response": "Twelve tickets are open."},
+            span_id="answer",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+    ]
+    trace = self._sdk_trace("paused-pending", now, spans)
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert trace.final_response == "Twelve tickets are open."
+    assert resolved["response"] == trace.final_response
+    assert resolved["answered_by"] == "support"
+
+  def test_empty_retries_keep_paused_tool_pending_across_intervals(self):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    tool_attributes = {
+        "adk": {"function_call_id": "ticket-count", "pause_kind": "tool"}
+    }
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={"text": "How many tickets are open?"},
+            span_id="user",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "call: ticket_count"},
+            span_id="call",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="TOOL_PAUSED",
+            agent="root",
+            timestamp=now,
+            content={"tool": "ticket_count", "args": {}},
+            span_id="pause",
+            invocation_id="root-inv",
+            attributes=tool_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="first-retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "Still working."},
+            span_id="still-working",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="second-retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="TOOL_COMPLETED",
+            agent="root",
+            timestamp=now,
+            content={"tool": "ticket_count", "result": 12},
+            span_id="complete",
+            invocation_id="root-inv",
+            attributes=tool_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="support",
+            timestamp=now,
+            content={"response": "Twelve tickets are open."},
+            span_id="answer",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+    ]
+    trace = self._sdk_trace("paused-across-retries", now, spans)
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert trace.final_response == "Twelve tickets are open."
+    assert resolved["response"] == trace.final_response
+    assert resolved["answered_by"] == "support"
+
+  def test_paused_tool_completion_confirms_intermediate_reply(self):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    tool_attributes = {
+        "adk": {"function_call_id": "ticket-count", "pause_kind": "tool"}
+    }
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={"text": "How many tickets are open?"},
+            span_id="user",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "call: ticket_count"},
+            span_id="call",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="TOOL_PAUSED",
+            agent="root",
+            timestamp=now,
+            content={"tool": "ticket_count", "args": {}},
+            span_id="pause",
+            invocation_id="root-inv",
+            attributes=tool_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="first-retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="TOOL_COMPLETED",
+            agent="root",
+            timestamp=now,
+            content={"tool": "ticket_count", "result": 12},
+            span_id="complete",
+            invocation_id="root-inv",
+            attributes=tool_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "Still working."},
+            span_id="still-working",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="second-retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="support",
+            timestamp=now,
+            content={"response": "Twelve tickets are open."},
+            span_id="answer",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+    ]
+    trace = self._sdk_trace("completed-before-reply", now, spans)
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert trace.final_response == "Twelve tickets are open."
+    assert resolved["response"] == "Still working."
+    assert resolved["answered_by"] == "root"
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "How many tickets are open?"},
+        {"role": "agent", "text": "Still working."},
+    ]
+
+  def test_child_reply_does_not_replace_parent_answer(self):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={"text": "How many tickets are open?"},
+            span_id="user",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="support",
+            timestamp=now,
+            content={"response": "Twelve tickets are open."},
+            span_id="answer",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="counter",
+            timestamp=now,
+            content={"response": "Raw count is 15."},
+            span_id="child",
+            invocation_id="child-inv",
+            attributes={"adk": {"parent_invocation_id": "root-inv"}},
+        ),
+    ]
+    trace = self._sdk_trace("delegated-answer", now, spans)
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert trace.final_response == "Twelve tickets are open."
+    assert resolved["response"] == trace.final_response
+    assert resolved["answered_by"] == "support"
 
   @pytest.mark.parametrize(
       "pending_row",
