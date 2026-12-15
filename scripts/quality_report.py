@@ -569,12 +569,12 @@ def _span_parent_invocation(span):
 def _answer_invocation_indices(spans):
   """Return answer-row indices that belong to the trace's outer run."""
   present = {_span_invocation(span) for span in spans}
-  return {
-      index
-      for index, span in enumerate(spans)
-      if _span_parent_invocation(span) in (None, _span_invocation(span))
-      or _span_parent_invocation(span) not in present
-  }
+  kept = set()
+  for index, span in enumerate(spans):
+    parent = _span_parent_invocation(span)
+    if parent in (None, _span_invocation(span)) or parent not in present:
+      kept.add(index)
+  return kept
 
 
 def _answer_invocation_spans(spans):
@@ -627,13 +627,76 @@ def _long_running_tool_id(span):
 
 def _long_running_pause_kind(span):
   """Return the pause kind used by TOOL_COMPLETED-paired pauses."""
-  if span.event_type != "TOOL_PAUSED":
+  if span.event_type not in ("TOOL_PAUSED", "TOOL_COMPLETED"):
     return None
   adk = _span_adk_attributes(span)
   if adk is None:
     return None
   pause_kind = adk.get("pause_kind")
   return pause_kind if isinstance(pause_kind, str) else None
+
+
+def _long_running_tool_name(span):
+  """Return the tool name used to disambiguate pause pairs."""
+  content = getattr(span, "content", None)
+  if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+      tool_name = content.get("tool") if content is not None else None
+      if isinstance(tool_name, str) and tool_name:
+        return tool_name
+    except Exception:
+      pass
+  for attribute in ("tool_name", "name"):
+    tool_name = getattr(span, attribute, None)
+    if isinstance(tool_name, str) and tool_name:
+      return tool_name
+  return None
+
+
+def _pause_kind_matches(open_kind, completed_kind):
+  """Return whether a completion kind can resume an open pause kind."""
+  if completed_kind == "tool":
+    return open_kind in (None, "tool")
+  return open_kind == completed_kind
+
+
+def _pop_compatible_pause(
+    paused_tools,
+    function_call_id,
+    tool_name,
+    pause_kind,
+    child_only=False,
+):
+  """Remove one unambiguously compatible open pause."""
+  if function_call_id is not None:
+    exact = [
+        index
+        for index, entry in enumerate(paused_tools)
+        if entry[0] == function_call_id
+    ]
+    if exact:
+      paused_tools.pop(exact[0])
+      return
+
+  compatible = []
+  for index, (call_id, open_tool, is_child, open_kind) in enumerate(
+      paused_tools
+  ):
+    if function_call_id is not None and call_id is not None:
+      continue
+    if child_only and not is_child:
+      continue
+    if tool_name and open_tool and tool_name != open_tool:
+      continue
+    if pause_kind is not None and not _pause_kind_matches(
+        open_kind, pause_kind
+    ):
+      continue
+    compatible.append(index)
+
+  if len(compatible) == 1:
+    paused_tools.pop(compatible[0])
 
 
 def _inject_golden_summary(report, golden_metadata):
@@ -1046,7 +1109,7 @@ def _extract_conversation(trace, with_details=False):
   final_agent = None
   final_agent_pending = False
   dropped_trailing = False
-  paused_tools = set()
+  paused_tools = []
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
     if user_text:
       paused_tools.clear()
@@ -1078,18 +1141,60 @@ def _extract_conversation(trace, with_details=False):
           response_agent = _agent_name(span.agent)
           response_pending = row_pending or bool(paused_tools)
       elif span.event_type == "TOOL_PAUSED":
-        if _long_running_pause_kind(span) in (None, "tool"):
-          paused_tools.add(_long_running_tool_id(span))
+        pause_kind = _long_running_pause_kind(span)
+        if pause_kind in (
+            None,
+            "tool",
+            "hitl_confirmation",
+            "hitl_credential",
+            "hitl_input",
+            "human_approval",
+            "confirmation",
+        ):
+          paused_tools.append(
+              (
+                  _long_running_tool_id(span),
+                  _long_running_tool_name(span),
+                  index not in kept,
+                  pause_kind,
+              )
+          )
           if response_text:
             response_pending = True
       elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
         function_call_id = _long_running_tool_id(span)
-        if function_call_id is not None:
-          paused_tools.discard(function_call_id)
-        elif None in paused_tools:
-          paused_tools.discard(None)
-        elif len(paused_tools) == 1:
-          paused_tools.clear()
+        pause_kind = _long_running_pause_kind(span)
+        if function_call_id is not None or pause_kind is not None:
+          _pop_compatible_pause(
+              paused_tools,
+              function_call_id,
+              _long_running_tool_name(span),
+              pause_kind,
+          )
+        elif index in kept:
+          _pop_compatible_pause(
+              paused_tools,
+              None,
+              _long_running_tool_name(span),
+              None,
+              child_only=True,
+          )
+      elif span.event_type in (
+          "HITL_CONFIRMATION_REQUEST_COMPLETED",
+          "HITL_CREDENTIAL_REQUEST_COMPLETED",
+          "HITL_INPUT_REQUEST_COMPLETED",
+      ):
+        hitl_kind = {
+            "HITL_CONFIRMATION_REQUEST_COMPLETED": "hitl_confirmation",
+            "HITL_CREDENTIAL_REQUEST_COMPLETED": "hitl_credential",
+            "HITL_INPUT_REQUEST_COMPLETED": "hitl_input",
+        }[span.event_type]
+        _pop_compatible_pause(
+            paused_tools,
+            None,
+            _long_running_tool_name(span),
+            hitl_kind,
+        )
 
     if user_text:
       turns.append({"role": "user", "text": user_text})
@@ -1345,7 +1450,7 @@ def resolve_trace_responses(traces):
     # pushback text ("I thought it was 10, right?") and never finds its
     # golden pair -- the conversations-file path already matches on turns[0].
     first_question = question
-    for span in trace.spans:
+    for span in _answer_invocation_spans(trace.spans):
       if span.event_type == "USER_MESSAGE_RECEIVED":
         text = _user_text(span.content)
         if text:
@@ -3211,8 +3316,13 @@ def _segment_trace_by_turns(trace, conversation, sub_trajectories):
     return []
 
   user_msg_spans = sorted(
-      [s for s in trace.spans if s.event_type == "USER_MESSAGE_RECEIVED"],
-      key=lambda s: s.timestamp,
+      [
+          span
+          for span in _answer_invocation_spans(trace.spans)
+          if span.event_type == "USER_MESSAGE_RECEIVED"
+          and (_user_text(span.content) or _content_parts_user_text(span))
+      ],
+      key=lambda span: span.timestamp,
   )
   if not user_msg_spans:
     return []

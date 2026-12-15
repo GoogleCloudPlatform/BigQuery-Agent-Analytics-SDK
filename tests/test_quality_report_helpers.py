@@ -1705,6 +1705,52 @@ def test_user_reader_consistency_including_judge_first_question():
   ]
 
 
+def test_judge_first_question_skips_child_instruction_after_empty_opener():
+  root_attributes = {"adk": {}}
+  child_attributes = {"adk": {"parent_invocation_id": "root-inv"}}
+  trace = SimpleNamespace(
+      spans=[
+          _FakeConvSpan(
+              "USER_MESSAGE_RECEIVED",
+              {},
+              invocation_id="root-inv",
+              attributes=root_attributes,
+          ),
+          _FakeConvSpan(
+              "USER_MESSAGE_RECEIVED",
+              {"text": "helper request: summarize"},
+              invocation_id="child-inv",
+              attributes=child_attributes,
+          ),
+          _FakeConvSpan(
+              "USER_MESSAGE_RECEIVED",
+              {"text": "What changed this week?"},
+              invocation_id="root-inv",
+              attributes=root_attributes,
+          ),
+          _FakeConvSpan(
+              "LLM_RESPONSE",
+              {"response": "Three incidents were resolved."},
+              invocation_id="root-inv",
+              attributes=root_attributes,
+          ),
+      ],
+      final_response="Three incidents were resolved.",
+      total_latency_ms=None,
+      session_id="child-before-question",
+      identity=None,
+      scope=None,
+      scope_coverage=None,
+      start_time=None,
+      tool_calls=[],
+  )
+
+  resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+  assert get_user_input(trace) == "What changed this week?"
+  assert resolved["first_question"] == "What changed this week?"
+
+
 # ================================================================== #
 # get_a2a_response                                                     #
 # ================================================================== #
@@ -3267,7 +3313,10 @@ class TestExtractConversation:
                       attributes={"adk": {"function_call_id": "fc-1"}},
                   ),
                   _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
-                  _FakeConvSpan("TOOL_COMPLETED", attributes={"adk": {}}),
+                  _FakeConvSpan(
+                      "TOOL_COMPLETED",
+                      attributes={"adk": {"pause_kind": "tool"}},
+                  ),
                   _FakeConvSpan(
                       "LLM_RESPONSE",
                       {"response": "Ticket 42 is open."},
@@ -3330,6 +3379,335 @@ class TestExtractConversation:
 
     assert resolved["response"] == expected_response
     assert resolved["answered_by"] == expected_agent
+
+  @pytest.mark.parametrize("ordinary_event", ["TOOL_COMPLETED", "TOOL_ERROR"])
+  def test_ordinary_tool_result_does_not_complete_parent_pause(
+      self, ordinary_event
+  ):
+    pause_attributes = {
+        "adk": {"function_call_id": "export-1", "pause_kind": "tool"}
+    }
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Export the report"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            attributes=pause_attributes,
+        ),
+        _FakeConvSpan("TOOL_STARTING", {"tool": "export_report"}),
+        _FakeConvSpan(
+            ordinary_event,
+            {"tool": "export_report"},
+            attributes={"adk": {}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The export is still running."},
+            agent="root",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "export_report"},
+            attributes=pause_attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Your export is ready."},
+            agent="reports",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        f"ordinary-{ordinary_event}", spans, "Unrelated trailing reply."
+    )
+
+    assert resolved["response"] == "Your export is ready."
+    assert resolved["answered_by"] == "reports"
+
+  def test_hitl_control_resume_replaces_waiting_reply(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Reserve the table"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "reserve_table"},
+            attributes={
+                "adk": {
+                    "function_call_id": "confirm-1",
+                    "pause_kind": "hitl_confirmation",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Waiting for your approval."},
+            agent="root",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "reserve_table", "result": {"confirmed": True}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Your reservation is confirmed."},
+            agent="reservations",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "hitl-control-resume", spans, "Unrelated trailing reply."
+    )
+
+    assert resolved["response"] == "Your reservation is confirmed."
+    assert resolved["answered_by"] == "reservations"
+
+  def test_hitl_completion_does_not_clear_tool_pause(self):
+    tool_attributes = {
+        "adk": {"function_call_id": "export-1", "pause_kind": "tool"}
+    }
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Export the report"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            attributes=tool_attributes,
+        ),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "export_report", "result": {"confirmed": True}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The export is still running."},
+            agent="root",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "export_report"},
+            attributes=tool_attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Your export is ready."},
+            agent="reports",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "unrelated-hitl-completion", spans, "Your export is ready."
+    )
+
+    assert resolved["response"] == "Your export is ready."
+
+  def test_concurrent_idless_pauses_resume_one_at_a_time(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run both jobs"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "build_index"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "export_report"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The export is ready."},
+            agent="reports",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "build_index"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Both jobs are ready."},
+            agent="jobs",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "concurrent-idless", spans, "Both jobs are ready."
+    )
+
+    assert resolved["response"] == "Both jobs are ready."
+    assert resolved["answered_by"] == "jobs"
+
+  def test_exact_ids_disambiguate_same_named_pauses(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run both jobs"}),
+        *[
+            _FakeConvSpan(
+                "TOOL_PAUSED",
+                {"tool": "run_job"},
+                attributes={
+                    "adk": {
+                        "function_call_id": call_id,
+                        "pause_kind": "tool",
+                    }
+                },
+            )
+            for call_id in ("job-a", "job-b")
+        ],
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={
+                "adk": {
+                    "function_call_id": "job-b",
+                    "pause_kind": "tool",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Job B finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={
+                "adk": {
+                    "function_call_id": "job-a",
+                    "pause_kind": "tool",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Both jobs finished."},
+            agent="jobs",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "same-name-exact-ids", spans, "Unrelated trailing reply."
+    )
+
+    assert resolved["response"] == "Both jobs finished."
+
+  def test_idless_resume_does_not_guess_between_same_named_pauses(self):
+    def pause(call_id):
+      return _FakeConvSpan(
+          "TOOL_PAUSED",
+          {"tool": "run_job"},
+          attributes={
+              "adk": {"function_call_id": call_id, "pause_kind": "tool"}
+          },
+      )
+
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run both jobs"}),
+        pause("job-a"),
+        pause("job-b"),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={
+                "adk": {
+                    "function_call_id": "job-b",
+                    "pause_kind": "tool",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Job B finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Job A is still running."},
+            agent="jobs",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "ambiguous-idless-resume", spans, "Job A is still running."
+    )
+
+    assert resolved["response"] == "Job A is still running."
+
+  @pytest.mark.parametrize(
+      "pause_id,completion_id",
+      [(None, "job-1"), ("job-1", None)],
+  )
+  def test_pause_id_mismatch_falls_back_when_unambiguous(
+      self, pause_id, completion_id
+  ):
+    pause_adk = {"pause_kind": "tool"}
+    completion_adk = {"pause_kind": "tool"}
+    if pause_id is not None:
+      pause_adk["function_call_id"] = pause_id
+    if completion_id is not None:
+      completion_adk["function_call_id"] = completion_id
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run the job"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "run_job"},
+            attributes={"adk": pause_adk},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={"adk": completion_adk},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "The job finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "pause-id-mismatch", spans, "Unrelated trailing reply."
+    )
+
+    assert resolved["response"] == "The job finished."
+    assert resolved["answered_by"] == "jobs"
 
   def test_cross_slice_child_user_and_reply_are_filtered_trace_wide(self):
     now = datetime.now(tz=timezone.utc)
@@ -3411,40 +3789,267 @@ class TestExtractConversation:
     spans = [
         _FakeConvSpan(
             "USER_MESSAGE_RECEIVED",
-            {"text": "How many tickets are open?"},
+            {"text": "Export this report"},
             invocation_id="root-inv",
         ),
         _FakeConvSpan(
-            "TOOL_PAUSED",
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Create the delegated export"},
             invocation_id="child-inv",
             attributes=child_attributes,
         ),
         _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "quick_lookup"},
+            invocation_id="root-inv",
+            attributes={"adk": {}},
+        ),
+        _FakeConvSpan(
             "LLM_RESPONSE",
-            {"response": "Still working."},
+            {"response": "The export is running."},
             agent="root",
             invocation_id="root-inv",
         ),
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
         _FakeConvSpan(
             "TOOL_COMPLETED",
+            {"tool": "export_report"},
             invocation_id="child-inv",
             attributes=child_attributes,
         ),
         _FakeConvSpan(
             "LLM_RESPONSE",
-            {"response": "Twelve tickets are open."},
-            agent="support",
+            {"response": "Your export is ready."},
+            agent="reports",
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
             invocation_id="root-inv",
         ),
     ]
 
     resolved = self._resolved_trace(
-        "delegated-pause", spans, "Twelve tickets are open."
+        "delegated-pause", spans, "Unrelated trailing reply."
     )
 
-    assert resolved["response"] == "Twelve tickets are open."
-    assert resolved["answered_by"] == "support"
+    assert get_user_input(SimpleNamespace(spans=spans)) == "Export this report"
+    assert resolved["response"] == "Your export is ready."
+    assert resolved["answered_by"] == "reports"
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "Export this report"},
+        {"role": "agent", "text": "Your export is ready."},
+    ]
+
+  def test_parent_agent_tool_completion_clears_child_pause(self):
+    child_attributes = {
+        "adk": {
+            "parent_invocation_id": "root-inv",
+            "pause_kind": "tool",
+        }
+    }
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Ask the reports agent"},
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "reports_agent"},
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "reports_agent"},
+            invocation_id="root-inv",
+            attributes={"adk": {}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The reports agent finished."},
+            agent="root",
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
+            invocation_id="root-inv",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "agent-tool-completion", spans, "Unrelated trailing reply."
+    )
+
+    assert resolved["response"] == "The reports agent finished."
+    assert resolved["answered_by"] == "root"
+
+  def test_child_ordinary_completion_does_not_clear_its_pause(self):
+    child_attributes = {
+        "adk": {
+            "parent_invocation_id": "root-inv",
+            "function_call_id": "export-1",
+            "pause_kind": "tool",
+        }
+    }
+    ordinary_child_attributes = {"adk": {"parent_invocation_id": "root-inv"}}
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Export the report"},
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "export_report"},
+            invocation_id="child-inv",
+            attributes=ordinary_child_attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The export is running."},
+            agent="root",
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "export_report"},
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Your export is ready."},
+            agent="reports",
+            invocation_id="root-inv",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "child-ordinary-completion", spans, "Your export is ready."
+    )
+
+    assert resolved["response"] == "Your export is ready."
+    assert resolved["answered_by"] == "reports"
+
+  def test_correction_segments_skip_nonempty_child_prompt(self, monkeypatch):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    child_attributes = {"adk": {"parent_invocation_id": "root-inv"}}
+
+    def span(
+        event_type,
+        seconds,
+        span_id,
+        content,
+        invocation_id="root-inv",
+        attributes=root_attributes,
+    ):
+      return Span(
+          event_type=event_type,
+          agent="root",
+          timestamp=now + timedelta(seconds=seconds),
+          content=content,
+          span_id=span_id,
+          invocation_id=invocation_id,
+          attributes=attributes,
+      )
+
+    spans = [
+        span(
+            "USER_MESSAGE_RECEIVED",
+            0,
+            "question",
+            {"text": "What is the ticket count?"},
+        ),
+        span(
+            "USER_MESSAGE_RECEIVED",
+            1,
+            "child-prompt",
+            {"text": "Look up the raw ticket count"},
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        span(
+            "LLM_RESPONSE",
+            2,
+            "child-answer",
+            {"response": "Raw count: 15"},
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        span(
+            "LLM_RESPONSE",
+            3,
+            "wrong-answer",
+            {"response": "There are 15 open tickets."},
+        ),
+        span(
+            "USER_MESSAGE_RECEIVED",
+            4,
+            "correction",
+            {"text": "Exclude closed tickets."},
+        ),
+        span(
+            "LLM_RESPONSE",
+            5,
+            "corrected-answer",
+            {"response": "There are 12 open tickets."},
+        ),
+    ]
+    trace = Trace(
+        trace_id="trace-correction-segments",
+        session_id="correction-segments",
+        spans=spans,
+        start_time=now,
+        end_time=now + timedelta(seconds=6),
+    )
+    conversation = _extract_conversation(trace)
+    monkeypatch.setattr(
+        quality_report_module,
+        "_render_trace",
+        lambda segment, header=False: ",".join(
+            item.span_id for item in segment.spans
+        ),
+    )
+
+    segments = quality_report_module._segment_trace_by_turns(
+        trace,
+        conversation,
+        [
+            {"start_turn": 0, "end_turn": 1, "outcome": "wrong"},
+            {"start_turn": 2, "end_turn": 3, "outcome": "recovered"},
+        ],
+    )
+
+    assert conversation == [
+        {"role": "user", "text": "What is the ticket count?"},
+        {"role": "agent", "text": "There are 15 open tickets."},
+        {"role": "user", "text": "Exclude closed tickets."},
+        {"role": "agent", "text": "There are 12 open tickets."},
+    ]
+    assert segments[1]["trace"] == "correction,corrected-answer"
 
   def test_paused_tool_completion_confirms_intermediate_reply(self):
     now = datetime.now(tz=timezone.utc)
