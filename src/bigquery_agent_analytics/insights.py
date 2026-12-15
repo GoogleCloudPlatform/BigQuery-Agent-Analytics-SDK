@@ -467,34 +467,32 @@ WITH transcripts AS (
 SELECT
   session_id,
   transcript,
-  result.*
-FROM transcripts,
-AI.GENERATE(
-  prompt => CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript),
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.1, "max_output_tokens": 1024}}',
-  output_schema => CONCAT(
-    'goal_categories ARRAY<STRING>, ',
-    'outcome STRING, ',
-    'satisfaction STRING, ',
-    'friction_types ARRAY<STRING>, ',
-    'session_type STRING, ',
-    'agent_effectiveness INT64, ',
-    'primary_success BOOL, ',
-    'key_topics ARRAY<STRING>, ',
-    'summary STRING'
-  )
-) AS result
+  gen.*
+FROM (
+  SELECT
+    session_id,
+    transcript,
+    AI.GENERATE(
+      prompt => CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript),
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 2048}}}}',
+      output_schema => 'goal_categories ARRAY<STRING>, outcome STRING, satisfaction STRING, friction_types ARRAY<STRING>, session_type STRING, agent_effectiveness INT64, primary_success BOOL, key_topics ARRAY<STRING>, summary STRING'
+    ) AS gen
+  FROM transcripts
+)
 """
 
 _AI_GENERATE_ANALYSIS_QUERY = """\
 SELECT
-  result.*
-FROM AI.GENERATE(
-  prompt => @analysis_prompt,
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.3, "max_output_tokens": 2048}}'
-) AS result
+  gen.*
+FROM (
+  SELECT
+    AI.GENERATE(
+      prompt => @analysis_prompt,
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.3, "maxOutputTokens": 2048}}}}'
+    ) AS gen
+)
 """
 
 # Legacy templates kept for backward compatibility with pre-created
@@ -524,24 +522,37 @@ WITH transcripts AS (
 SELECT
   session_id,
   transcript,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS facets_json
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      session_id,
+      transcript,
       CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript)
       AS prompt
-    ),
-    STRUCT(0.1 AS temperature, 1024 AS max_output_tokens)
-  ).ml_generate_text_result AS facets_json
-FROM transcripts
+    FROM transcripts
+  ),
+  STRUCT(
+    0.1 AS temperature,
+    1024 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 _LEGACY_ANALYSIS_QUERY = """\
 SELECT
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(@analysis_prompt AS prompt),
-    STRUCT(0.3 AS temperature, 2048 AS max_output_tokens)
-  ).ml_generate_text_result AS analysis
+  ml_generate_text_llm_result AS analysis
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (SELECT @analysis_prompt AS prompt),
+  STRUCT(
+    0.3 AS temperature,
+    2048 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 # Keep backward-compatible aliases.

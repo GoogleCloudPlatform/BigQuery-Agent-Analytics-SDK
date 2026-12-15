@@ -46,6 +46,19 @@ from bigquery_agent_analytics.trace_evaluator import TraceReplayRunner
 from bigquery_agent_analytics.trace_evaluator import TrajectoryMetrics
 
 
+class _AmbiguousEq:
+
+  def __eq__(self, other):
+    del other
+    return self
+
+  def __bool__(self):
+    raise TypeError("ambiguous truth value")
+
+
+_AMBIGUOUS_EQ = _AmbiguousEq()
+
+
 def _bigquery_row(**values):
   return Row(tuple(values.values()), {key: i for i, key in enumerate(values)})
 
@@ -264,6 +277,81 @@ class TestTraceEvent:
         "response": {"score": None}
     }
 
+  def test_from_bigquery_row_normalizes_numpy_dict_keys(self):
+    np = pytest.importorskip("numpy")
+
+    event = TraceEvent.from_bigquery_row(
+        {"content": {np.str_("outer"): {np.int64(1): "value"}}}
+    )
+
+    assert event.content == {"outer": {1: "value"}}
+    assert type(next(iter(event.content))) is str
+    assert type(next(iter(event.content["outer"]))) is int
+
+  @pytest.mark.parametrize(
+      ("text", "expected"),
+      [
+          ('{"text": "hi"}', {"text": "hi"}),
+          ("not JSON", {"raw": "not JSON"}),
+      ],
+      ids=("json-object", "non-json-text"),
+  )
+  def test_from_bigquery_row_decodes_zero_dimensional_numpy_content(
+      self, text, expected
+  ):
+    np = pytest.importorskip("numpy")
+
+    event = TraceEvent.from_bigquery_row({"content": np.array(text)})
+
+    assert event.content == expected
+
+  def test_from_bigquery_row_decodes_zero_dimensional_numpy_json_number(self):
+    np = pytest.importorskip("numpy")
+
+    array_content = TraceEvent.from_bigquery_row({"content": np.array("5")})
+    string_content = TraceEvent.from_bigquery_row({"content": "5"})
+
+    assert array_content.content == string_content.content == 5
+
+  def test_from_bigquery_row_keeps_zero_dimensional_numpy_datetime_content(
+      self,
+  ):
+    np = pytest.importorskip("numpy")
+
+    event = TraceEvent.from_bigquery_row(
+        {"content": np.array("2024-01-01", dtype="datetime64[D]")}
+    )
+
+    assert event.content == "2024-01-01"
+
+  def test_from_bigquery_row_decodes_zero_dimensional_numpy_attributes(self):
+    np = pytest.importorskip("numpy")
+
+    event = TraceEvent.from_bigquery_row(
+        {"attributes": np.array('{"source": "numpy"}')}
+    )
+
+    assert event.attributes == {"source": "numpy"}
+
+  @pytest.mark.parametrize("kind", ("matrix", "recursive"))
+  def test_from_bigquery_row_keeps_numpy_attributes(self, kind):
+    np = pytest.importorskip("numpy")
+    if kind == "matrix":
+      value = np.matrix([[1, 2]])
+      key = "m"
+    else:
+      value = []
+      value.append(value)
+      key = "recursive"
+    row_attributes = {key: value}
+
+    event = TraceEvent.from_bigquery_row({"attributes": row_attributes})
+
+    assert event.attributes is row_attributes
+    assert event.attributes[key] is value
+    if kind == "recursive":
+      assert event.attributes[key][0] is value
+
   @pytest.mark.parametrize(
       ("earlier_response", "expected"),
       [(None, None), ("first answer", "first answer")],
@@ -300,11 +388,16 @@ class TestTraceEvent:
     assert trace.extract_final_response() == expected
 
   def test_from_bigquery_row_keeps_plain_python_content_object(self):
+    pytest.importorskip("numpy")
     row_content = {"text": "hello"}
+    row_attributes = {"model": "test"}
 
-    event = TraceEvent.from_bigquery_row({"content": row_content})
+    event = TraceEvent.from_bigquery_row(
+        {"content": row_content, "attributes": row_attributes}
+    )
 
     assert event.content is row_content
+    assert event.attributes is row_attributes
 
   def test_from_bigquery_row_normalizes_nullable_values(self):
     pd = pytest.importorskip("pandas")
@@ -446,6 +539,61 @@ class TestSessionTrace:
     assert tool_calls[0].args == {"q": "weather"}
     assert tool_calls[0].result == {"sunny": True}
 
+  @pytest.mark.parametrize(
+      "event_type_factory",
+      [
+          pytest.param(lambda: None, id="none"),
+          pytest.param(lambda: float("nan"), id="nan"),
+          pytest.param(lambda: 7, id="int"),
+          pytest.param(lambda: _AMBIGUOUS_EQ, id="ambiguous-eq"),
+          pytest.param(
+              lambda: pytest.importorskip("pandas").NA, id="pandas-na"
+          ),
+      ],
+  )
+  def test_extract_tool_trajectory_ignores_non_string_event_type(
+      self, event_type_factory
+  ):
+    timestamp = datetime.now(timezone.utc)
+
+    def event(event_type, content, *, offset=0):
+      return TraceEvent(
+          event_type=event_type,
+          agent="agent",
+          timestamp=timestamp.replace(microsecond=offset),
+          content=content,
+          attributes={},
+          span_id="span-1",
+      )
+
+    bad_event_type = event_type_factory()
+    trace = SessionTrace(
+        session_id="sess-1",
+        user_id="user-1",
+        events=[
+            event(bad_event_type, {}, offset=0),
+            event(
+                "TOOL_STARTING",
+                {"tool": "search", "args": {"q": "weather"}},
+            ),
+            event(bad_event_type, {}, offset=1),
+            event(
+                "TOOL_COMPLETED",
+                {"tool": "search", "result": {"sunny": True}},
+                offset=2,
+            ),
+            event(bad_event_type, {}, offset=3),
+        ],
+    )
+
+    assert trace.extract_tool_trajectory() == [
+        ToolCall(
+            tool_name="search",
+            args={"q": "weather"},
+            result={"sunny": True},
+        )
+    ]
+
   @pytest.mark.parametrize("terminal_type", ["TOOL_COMPLETED", "TOOL_ERROR"])
   def test_extract_tool_trajectory_pairs_tied_terminal_before_start(
       self, terminal_type
@@ -529,8 +677,15 @@ class TestSessionTrace:
 
     assert response == "LLM says hello."
 
-  def test_extract_final_response_ignores_nullable_event_type(self):
-    pd = pytest.importorskip("pandas")
+  @pytest.mark.parametrize(
+      "event_type",
+      [None, pytest.param("pandas_na", id="pd.NA"), float("nan"), 5],
+  )
+  def test_extract_final_response_ignores_non_string_event_type(
+      self, event_type
+  ):
+    if event_type == "pandas_na":
+      event_type = pytest.importorskip("pandas").NA
     timestamp = datetime.now(timezone.utc)
     events = [
         TraceEvent(
@@ -541,7 +696,7 @@ class TestSessionTrace:
             attributes={},
         ),
         TraceEvent(
-            event_type=pd.NA,
+            event_type=event_type,
             agent="agent",
             timestamp=timestamp,
             content={"response": "not an answer"},
@@ -1309,6 +1464,112 @@ class TestTraceReplayRunner:
 
     # Only TOOL_COMPLETED should have triggered callback
     assert callback_events == ["TOOL_COMPLETED"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("replay_mode", ["full", "step", "tool_only"])
+  @pytest.mark.parametrize(
+      "event_type_factory",
+      [
+          pytest.param(lambda: None, id="none"),
+          pytest.param(lambda: float("nan"), id="nan"),
+          pytest.param(lambda: 7, id="int"),
+          pytest.param(lambda: _AMBIGUOUS_EQ, id="ambiguous-eq"),
+          pytest.param(
+              lambda: pytest.importorskip("pandas").NA, id="pandas-na"
+          ),
+      ],
+  )
+  async def test_replay_session_ignores_non_string_event_type(
+      self, replay_runner, mock_evaluator, replay_mode, event_type_factory
+  ):
+    timestamp = datetime.now(timezone.utc)
+
+    def event(event_type, content):
+      return TraceEvent(
+          event_type=event_type,
+          agent="agent",
+          timestamp=timestamp,
+          content=content,
+          attributes={},
+      )
+
+    llm_response = event("LLM_RESPONSE", {"response": "Hello!"})
+    tool_starting = event(
+        "TOOL_STARTING", {"tool": "search", "args": {"q": "weather"}}
+    )
+    tool_completed = event(
+        "TOOL_COMPLETED",
+        {"tool": "search", "result": {"sunny": True}},
+    )
+    valid_events = [llm_response, tool_starting, tool_completed]
+    bad_event_type = event_type_factory()
+    malformed_events = [event(bad_event_type, {}) for _ in range(4)]
+    events = [
+        malformed_events[0],
+        llm_response,
+        malformed_events[1],
+        tool_starting,
+        malformed_events[2],
+        tool_completed,
+        malformed_events[3],
+    ]
+    original_events = list(events)
+    callback_trace = SessionTrace("with-bad-types", "user-1", events)
+    no_callback_trace = SessionTrace("with-bad-types", "user-1", events)
+    mock_evaluator.get_session_trace = AsyncMock(
+        side_effect=[
+            SessionTrace("baseline", "user-1", valid_events),
+            callback_trace,
+            no_callback_trace,
+        ]
+    )
+
+    baseline = await replay_runner.replay_session(
+        "baseline", replay_mode=replay_mode
+    )
+    callback_events = []
+    replay = await replay_runner.replay_session(
+        "with-bad-types",
+        replay_mode=replay_mode,
+        step_callback=lambda current, context: callback_events.append(
+            (current, current.event_type)
+        ),
+    )
+    assert len(callback_trace.events) == len(original_events)
+    assert all(
+        stored is original
+        for stored, original in zip(callback_trace.events, original_events)
+    )
+    replay_without_callback = await replay_runner.replay_session(
+        "with-bad-types", replay_mode=replay_mode
+    )
+    assert len(no_callback_trace.events) == len(original_events)
+    assert all(
+        stored is original
+        for stored, original in zip(no_callback_trace.events, original_events)
+    )
+
+    assert replay.llm_responses == baseline.llm_responses
+    assert replay.tool_responses == baseline.tool_responses
+    assert replay_without_callback.llm_responses == baseline.llm_responses
+    assert replay_without_callback.tool_responses == baseline.tool_responses
+    assert len(events) == len(original_events)
+    assert all(
+        stored is original for stored, original in zip(events, original_events)
+    )
+    expected_events = (
+        original_events if replay_mode in ["full", "step"] else valid_events[1:]
+    )
+    assert len(callback_events) == len(expected_events)
+    for (actual, recorded_type), expected in zip(
+        callback_events, expected_events
+    ):
+      assert actual is expected
+      if any(expected is malformed for malformed in malformed_events):
+        assert recorded_type is bad_event_type
+    assert all(
+        malformed.event_type is bad_event_type for malformed in malformed_events
+    )
 
   @pytest.mark.asyncio
   async def test_replay_session_accepts_exact_selector(

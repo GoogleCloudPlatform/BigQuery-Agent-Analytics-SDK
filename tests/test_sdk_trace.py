@@ -857,6 +857,81 @@ class TestSpan:
     output = json.loads(format_output(span), parse_constant=reject_constant)
     assert output["content"]["response"]["score"] is None
 
+  def test_from_bigquery_row_normalizes_numpy_dict_keys(self):
+    np = pytest.importorskip("numpy")
+
+    span = Span.from_bigquery_row(
+        {"content": {np.str_("outer"): {np.int64(1): "value"}}}
+    )
+
+    assert span.content == {"outer": {1: "value"}}
+    assert type(next(iter(span.content))) is str
+    assert type(next(iter(span.content["outer"]))) is int
+
+  @pytest.mark.parametrize(
+      ("text", "expected"),
+      [
+          ('{"text": "hi"}', {"text": "hi"}),
+          ("not JSON", {"raw": "not JSON"}),
+      ],
+      ids=("json-object", "non-json-text"),
+  )
+  def test_from_bigquery_row_decodes_zero_dimensional_numpy_content(
+      self, text, expected
+  ):
+    np = pytest.importorskip("numpy")
+
+    span = Span.from_bigquery_row({"content": np.array(text)})
+
+    assert span.content == expected
+
+  def test_from_bigquery_row_decodes_zero_dimensional_numpy_json_number(self):
+    np = pytest.importorskip("numpy")
+
+    array_content = Span.from_bigquery_row({"content": np.array("5")})
+    string_content = Span.from_bigquery_row({"content": "5"})
+
+    assert array_content.content == string_content.content == 5
+
+  def test_from_bigquery_row_keeps_zero_dimensional_numpy_datetime_content(
+      self,
+  ):
+    np = pytest.importorskip("numpy")
+
+    span = Span.from_bigquery_row(
+        {"content": np.array("2024-01-01", dtype="datetime64[D]")}
+    )
+
+    assert span.content == "2024-01-01"
+
+  def test_from_bigquery_row_decodes_zero_dimensional_numpy_attributes(self):
+    np = pytest.importorskip("numpy")
+
+    span = Span.from_bigquery_row(
+        {"attributes": np.array('{"source": "numpy"}')}
+    )
+
+    assert span.attributes == {"source": "numpy"}
+
+  @pytest.mark.parametrize("kind", ("matrix", "recursive"))
+  def test_from_bigquery_row_keeps_numpy_attributes(self, kind):
+    np = pytest.importorskip("numpy")
+    if kind == "matrix":
+      value = np.matrix([[1, 2]])
+      key = "m"
+    else:
+      value = []
+      value.append(value)
+      key = "recursive"
+    row_attributes = {key: value}
+
+    span = Span.from_bigquery_row({"attributes": row_attributes})
+
+    assert span.attributes is row_attributes
+    assert span.attributes[key] is value
+    if kind == "recursive":
+      assert span.attributes[key][0] is value
+
   @pytest.mark.parametrize(
       ("earlier_response", "expected"),
       [(None, None), ("first answer", "first answer")],
@@ -891,14 +966,17 @@ class TestSpan:
     assert trace.final_response == expected
 
   def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
+    pytest.importorskip("numpy")
     row_content = {"text": "hello"}
+    row_attributes = {"model": "test"}
     span = Span.from_bigquery_row(
-        {"content": row_content, "attributes": {"model": "test"}}
+        {"content": row_content, "attributes": row_attributes}
     )
 
     assert span.content == {"text": "hello"}
     assert span.content is row_content
     assert span.attributes == {"model": "test"}
+    assert span.attributes is row_attributes
 
   def test_label_tool_event(self):
     span = Span(
@@ -1011,8 +1089,13 @@ class TestSpan:
     assert trace.final_response is None
     assert trace.errors()[0]["event_type"] == "UNKNOWN"
 
-  def test_final_response_ignores_nullable_event_type(self):
-    pd = pytest.importorskip("pandas")
+  @pytest.mark.parametrize(
+      "event_type",
+      [None, pytest.param("pandas_na", id="pd.NA"), float("nan"), 5],
+  )
+  def test_final_response_ignores_non_string_event_type(self, event_type):
+    if event_type == "pandas_na":
+      event_type = pytest.importorskip("pandas").NA
     ts = datetime.now(timezone.utc)
     spans = [
         Span(
@@ -1022,7 +1105,7 @@ class TestSpan:
             content={"response": "answer"},
         ),
         Span(
-            event_type=pd.NA,
+            event_type=event_type,
             agent="agent",
             timestamp=ts,
             content={"response": "not an answer"},

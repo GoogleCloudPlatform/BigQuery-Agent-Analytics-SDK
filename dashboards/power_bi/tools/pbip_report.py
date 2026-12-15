@@ -70,6 +70,7 @@ _REPORT_DIR = "BQAA_Agent_Analytics.Report"
 _DEF_DIR = os.path.join(_REPORT_DIR, "definition")
 _PAGES_DIR = os.path.join(_DEF_DIR, "pages")
 _THEME_DIR = os.path.join(_REPORT_DIR, "StaticResources", "RegisteredResources")
+_BQCA_REPORT_DIR = "BQAA_BQCA_Analytics.Report"
 # The theme's RegisteredResources item name.  report.json references the theme
 # by this name in both themeCollection and resourcePackages.
 _THEME_RESOURCE_NAME = "BQAA.json"
@@ -172,10 +173,12 @@ def _title_objects(title_text, show=True):
   return {"title": [{"properties": properties}]}
 
 
-def _annotations(chart_id, is_parity=True):
-  """Build visual annotations for chart id and oracle query."""
+def _annotations(chart_id, is_parity=True, profile="adk"):
+  """Build visual annotations for chart id and profile/oracle metadata."""
   anns = [{"name": "bqaa.chart_id", "value": chart_id}]
-  if is_parity:
+  if profile == "bqca":
+    anns.append({"name": "bqaa.profile", "value": "bqca"})
+  elif is_parity:
     anns.append(
         {
             "name": "bqaa.oracle_query",
@@ -185,7 +188,7 @@ def _annotations(chart_id, is_parity=True):
   return anns
 
 
-def _build_card_visual(vdef, model_spec):
+def _build_card_visual(vdef, model_spec, entity="events_v1"):
   """Build a cardVisual visual.json dict.
 
   The first measure is the headline value and carries the chart title as its
@@ -201,8 +204,6 @@ def _build_card_visual(vdef, model_spec):
   """
   measures = vdef.get("measures", [])
   title = vdef.get("title")
-  # Use events_v1 as the entity for all measures
-  entity = "events_v1"
   data_role = {
       "projections": [
           _projection(
@@ -253,9 +254,8 @@ def _build_card_visual(vdef, model_spec):
   return visual
 
 
-def _build_bar_visual(vdef, model_spec):
+def _build_bar_visual(vdef, model_spec, entity="events_v1"):
   """Build a clusteredBarChart visual.json dict."""
-  entity = "events_v1"
   cat_field = vdef.get("category", "")
   parts = cat_field.split(".")
   cat_entity = parts[0] if len(parts) > 1 else entity
@@ -288,20 +288,96 @@ def _build_bar_visual(vdef, model_spec):
   return visual
 
 
-def _build_time_series_visual(vdef, visual_type):
+def _build_column_visual(vdef, model_spec, entity="events_v1"):
+  """Build a clusteredColumnChart over an axis with one or more measures."""
+  del model_spec
+  axis_field = vdef.get("axis", "Date.Date")
+  parts = axis_field.split(".")
+  axis_entity = parts[0] if len(parts) > 1 else entity
+  axis_prop = parts[-1]
+
+  axis_proj = _projection(axis_entity, axis_prop, kind="Column")
+  measure_projs = [
+      _projection(entity, m, kind="Measure") for m in vdef["measures"]
+  ]
+  objects = {}
+  if len(measure_projs) > 1:
+    objects["legend"] = [{"properties": {"show": _lit("true")}}]
+  visual = {
+      "visualType": "clusteredColumnChart",
+      "query": {
+          "queryState": {
+              "Category": {"projections": [axis_proj]},
+              "Y": {"projections": measure_projs},
+          },
+          "sortDefinition": {
+              "sort": [
+                  {
+                      "field": _col_expr(axis_entity, axis_prop),
+                      "direction": "Ascending",
+                  }
+              ],
+              "isDefaultSort": False,
+          },
+      },
+      "visualContainerObjects": _title_objects(vdef["title"]),
+  }
+  if objects:
+    visual["objects"] = objects
+  return visual
+
+
+def _build_donut_visual(vdef, model_spec, entity="events_v1"):
+  """Build a donutChart visual.json dict."""
+  del model_spec
+  cat_field = vdef.get("category", "")
+  parts = cat_field.split(".")
+  cat_entity = parts[0] if len(parts) > 1 else entity
+  cat_prop = parts[-1]
+
+  cat_proj = _projection(cat_entity, cat_prop, kind="Column")
+  measure_proj = _projection(entity, vdef["measures"][0], kind="Measure")
+
+  return {
+      "visualType": "donutChart",
+      "query": {
+          "queryState": {
+              "Category": {"projections": [cat_proj]},
+              "Y": {"projections": [measure_proj]},
+          },
+          "sortDefinition": {
+              "sort": [
+                  {
+                      "field": _measure_expr(entity, vdef["measures"][0]),
+                      "direction": "Descending",
+                  }
+              ],
+              "isDefaultSort": False,
+          },
+      },
+      "objects": {
+          "legend": [{"properties": {"show": _lit("true")}}],
+          "labels": [{"properties": {"show": _lit("true")}}],
+      },
+      "visualContainerObjects": _title_objects(vdef["title"]),
+  }
+
+
+def _build_time_series_visual(vdef, visual_type, entity="events_v1"):
   """Build an areaChart or lineChart over Date.Date (optionally by series)."""
-  entity = "events_v1"
   axis_field = vdef.get("axis", "Date.Date")
   parts = axis_field.split(".")
   axis_entity = parts[0]
   axis_prop = parts[1]
 
   axis_proj = _projection(axis_entity, axis_prop, kind="Column")
-  measure_proj = _projection(entity, vdef["measures"][0], kind="Measure")
+  measure_projs = [
+      _projection(entity, m, kind="Measure") for m in vdef["measures"]
+  ]
 
   query_state = {
       "Category": {"projections": [axis_proj]},
-      "Y": {"projections": [measure_proj]},
+      "Y": {"projections": measure_projs},
   }
 
   # Series (pivot): one area or line per series value, not a stack
@@ -325,14 +401,16 @@ def _build_time_series_visual(vdef, visual_type):
   return visual
 
 
-def _build_area_visual(vdef, model_spec):
+def _build_area_visual(vdef, model_spec, entity="events_v1"):
   """Build an areaChart visual.json dict."""
-  return _build_time_series_visual(vdef, "areaChart")
+  del model_spec
+  return _build_time_series_visual(vdef, "areaChart", entity=entity)
 
 
-def _build_line_visual(vdef, model_spec):
+def _build_line_visual(vdef, model_spec, entity="events_v1"):
   """Build a lineChart visual.json dict (README D15)."""
-  return _build_time_series_visual(vdef, "lineChart")
+  del model_spec
+  return _build_time_series_visual(vdef, "lineChart", entity=entity)
 
 
 def _build_slicer_visual(slicer_def):
@@ -547,26 +625,33 @@ def _build_header_button(bdef, action):
   )
 
 
-def _build_table_visual(ti_def):
-  """Build a tableEx visual for the Trace Inspector."""
-  cols = ti_def["columns"]
+def _build_table_visual(ti_def, entity="events_v1"):
+  """Build a tableEx visual from columns and optional measures."""
+  cols = ti_def.get("columns", [])
   projections = []
   for col_path in cols:
     parts = col_path.split(".")
-    entity = parts[0]
-    prop = parts[1]
-    projections.append(_projection(entity, prop, kind="Column"))
+    col_entity = parts[0] if len(parts) > 1 else entity
+    prop = parts[-1]
+    projections.append(_projection(col_entity, prop, kind="Column"))
+
+  for mname in ti_def.get("measures", []):
+    projections.append(_projection(entity, mname, kind="Measure"))
 
   sort_def = None
   if ti_def.get("sort"):
     s = ti_def["sort"]
-    sparts = s["field"].split(".")
-    s_entity = sparts[0]
-    s_prop = sparts[1]
+    if "measure" in s:
+      sort_field = _measure_expr(entity, s["measure"])
+    else:
+      sparts = s["field"].split(".")
+      s_entity = sparts[0] if len(sparts) > 1 else entity
+      s_prop = sparts[-1]
+      sort_field = _col_expr(s_entity, s_prop)
     sort_def = {
         "sort": [
             {
-                "field": _col_expr(s_entity, s_prop),
+                "field": sort_field,
                 "direction": s["direction"],
             }
         ],
@@ -579,6 +664,8 @@ def _build_table_visual(ti_def):
   }
   if sort_def:
     visual["query"]["sortDefinition"] = sort_def
+  if ti_def.get("title"):
+    visual["visualContainerObjects"] = _title_objects(ti_def["title"])
   return visual
 
 
@@ -772,6 +859,8 @@ def _drillthrough_binding(dt_def):
       "type": "Drillthrough",
       "parameters": parameters,
   }
+  if dt_def.get("accepts_filter_context"):
+    binding["acceptsFilterContext"] = dt_def["accepts_filter_context"]
   return binding, {"filters": filters}
 
 
@@ -803,12 +892,22 @@ def _listener_matrix(visuals_spec, page_name=None):
   return no_filter
 
 
-def _collect_visuals_for_page(page_name, visuals_spec, model_spec, common):
+def _collect_visuals_for_page(
+    page_name,
+    visuals_spec,
+    model_spec,
+    common,
+    *,
+    entity="events_v1",
+    header_rects=None,
+    profile="adk",
+):
   """Collect all visual containers for a page, sorted by z/tabOrder."""
+  rects_map = header_rects if header_rects is not None else common.HEADER_RECTS
   visuals = []
 
   # Page heading
-  heading_rect = common.HEADER_RECTS["page-heading"]
+  heading_rect = rects_map["page-heading"]
   heading_visual = _build_page_heading(
       _page_display_name(page_name, visuals_spec)
   )
@@ -825,7 +924,7 @@ def _collect_visuals_for_page(page_name, visuals_spec, model_spec, common):
   # Slicers (5 per page)
   for i, sdef in enumerate(visuals_spec["slicers"]):
     sname = sdef["name"]
-    srect = common.HEADER_RECTS[sname]
+    srect = rects_map[sname]
     svisual = _build_slicer_visual(sdef)
     visuals.append(
         _build_visual_container(sname, srect, 2000 + i, 2000 + i, svisual)
@@ -849,11 +948,11 @@ def _collect_visuals_for_page(page_name, visuals_spec, model_spec, common):
   for i, (bname, bvisual) in enumerate(header_buttons):
     visuals.append(
         _build_visual_container(
-            bname, common.HEADER_RECTS[bname], 2100 + i, 2100 + i, bvisual
+            bname, rects_map[bname], 2100 + i, 2100 + i, bvisual
         )
     )
 
-  # Body visuals: parity charts, non-data, trace inspector
+  # Body visuals: parity charts, non-data, trace/drill-through inspector
   body_visuals = []
   idx = 0
 
@@ -864,16 +963,22 @@ def _collect_visuals_for_page(page_name, visuals_spec, model_spec, common):
     rect = common.canvas_rect(vdef["geometry"])
     vtype = vdef["visual_type"]
     if vtype == "cardVisual":
-      visual = _build_card_visual(vdef, model_spec)
+      visual = _build_card_visual(vdef, model_spec, entity=entity)
     elif vtype == "clusteredBarChart":
-      visual = _build_bar_visual(vdef, model_spec)
+      visual = _build_bar_visual(vdef, model_spec, entity=entity)
+    elif vtype == "clusteredColumnChart":
+      visual = _build_column_visual(vdef, model_spec, entity=entity)
+    elif vtype == "donutChart":
+      visual = _build_donut_visual(vdef, model_spec, entity=entity)
     elif vtype == "areaChart":
-      visual = _build_area_visual(vdef, model_spec)
+      visual = _build_area_visual(vdef, model_spec, entity=entity)
     elif vtype == "lineChart":
-      visual = _build_line_visual(vdef, model_spec)
+      visual = _build_line_visual(vdef, model_spec, entity=entity)
+    elif vtype == "tableEx":
+      visual = _build_table_visual(vdef, entity=entity)
     else:
       raise ValueError(f"{vdef['id']}: unsupported visual_type {vtype!r}")
-    annotations = _annotations(vdef["id"])
+    annotations = _annotations(vdef["id"], profile=profile)
     vc = _build_visual_container(
         vdef["id"],
         rect,
@@ -906,25 +1011,43 @@ def _collect_visuals_for_page(page_name, visuals_spec, model_spec, common):
         3000 + idx,
         3000 + idx,
         visual,
-        annotations=_annotations(ndef["id"], is_parity=False),
+        annotations=_annotations(ndef["id"], is_parity=False, profile=profile),
     )
     body_visuals.append((ndef["geometry"], vc))
     idx += 1
 
-  # Trace Inspector table, repeated on the drill-through page
+  # Trace Inspector table (ADK), repeated on the drill-through page
   ti = visuals_spec.get("trace_inspector")
   if _shows_trace_table(page_name, visuals_spec):
     rect = common.canvas_rect(ti["geometry"])
-    visual = _build_table_visual(ti)
+    visual = _build_table_visual(ti, entity=entity)
     vc = _build_visual_container(
         ti["name"],
         rect,
         3000 + idx,
         3000 + idx,
         visual,
-        annotations=_annotations(ti["name"], is_parity=False),
+        annotations=_annotations(ti["name"], is_parity=False, profile=profile),
     )
     body_visuals.append((ti["geometry"], vc))
+    idx += 1
+
+  # Drill-through inspector table (BQCA)
+  if drill and drill["page"] == page_name and drill.get("inspector_table"):
+    dt_tbl = drill["inspector_table"]
+    rect = common.canvas_rect(dt_tbl["geometry"])
+    visual = _build_table_visual(dt_tbl, entity=entity)
+    vc = _build_visual_container(
+        dt_tbl["name"],
+        rect,
+        3000 + idx,
+        3000 + idx,
+        visual,
+        annotations=_annotations(
+            dt_tbl["name"], is_parity=False, profile=profile
+        ),
+    )
+    body_visuals.append((dt_tbl["geometry"], vc))
     idx += 1
 
   # Sort body visuals by (row, col) for z/tabOrder
@@ -975,9 +1098,11 @@ def _page_display_name(page_name, visuals_spec):
   return page_name
 
 
-def _page_heights(visuals_spec, common):
+def _page_heights(visuals_spec, common, header_rects=None):
   """Compute page heights from body rects + spec override."""
+  rects_map = header_rects if header_rects is not None else common.HEADER_RECTS
   heights = {}
+  drill = visuals_spec.get("drillthrough")
   for p in _report_pages(visuals_spec):
     pname = p["name"]
     # Collect body rects for this page
@@ -992,8 +1117,10 @@ def _page_heights(visuals_spec, common):
       rects.append(
           common.canvas_rect(visuals_spec["trace_inspector"]["geometry"])
       )
+    if drill and drill["page"] == pname and drill.get("inspector_table"):
+      rects.append(common.canvas_rect(drill["inspector_table"]["geometry"]))
     # Include header rects
-    for hr in common.HEADER_RECTS.values():
+    for hr in rects_map.values():
       rects.append(hr)
     computed = common.page_height(rects)
     # Use the spec override if it's larger (spec heights are
@@ -1105,6 +1232,153 @@ def build_report(contracts, visuals_spec, model_spec=None):
 
   # Theme JSON
   files[os.path.join(_THEME_DIR, _THEME_RESOURCE_NAME)] = common.dump_json(
+      _theme_json(visuals_spec)
+  )
+
+  return files
+
+
+def build_bqca_report(contracts, visuals_spec, model_spec=None):
+  """Build the full PBIR report definition for the 7-page BQCA template.
+
+  Args:
+    contracts: Looker Studio BQCA contracts (from
+      pbip_common.load_bqca_contracts).
+    visuals_spec: The bqca_report_visuals.yaml dict.
+    model_spec: Optional bqca_semantic_model.yaml dict for measure validation.
+
+  Returns:
+    A dict mapping relative file paths under BQAA_BQCA_Analytics.Report/ to
+    serialized file content strings.
+  """
+  import importlib.util
+
+  common_path = os.path.join(
+      os.path.dirname(os.path.abspath(__file__)),
+      "pbip_common.py",
+  )
+  _mod_spec = importlib.util.spec_from_file_location("pbip_common", common_path)
+  common = importlib.util.module_from_spec(_mod_spec)
+  _mod_spec.loader.exec_module(common)
+
+  common.validate_bqca_contracts(contracts)
+
+  if model_spec is not None:
+    known_measures = {m["name"] for m in model_spec.get("measures", [])}
+    for vdef in visuals_spec["parity_visuals"]:
+      for mname in vdef.get("measures", []):
+        if mname not in known_measures:
+          raise ValueError(
+              f"BQCA visual {vdef['id']!r} references unknown measure {mname!r}"
+          )
+      sort_cfg = vdef.get("sort") or {}
+      if "measure" in sort_cfg and sort_cfg["measure"] not in known_measures:
+        raise ValueError(
+            f"BQCA visual {vdef['id']!r} sorts by unknown measure"
+            f" {sort_cfg['measure']!r}"
+        )
+
+  def_dir = os.path.join(_BQCA_REPORT_DIR, "definition")
+  pages_dir = os.path.join(def_dir, "pages")
+  theme_dir = os.path.join(
+      _BQCA_REPORT_DIR, "StaticResources", "RegisteredResources"
+  )
+  files = {}
+
+  files[os.path.join(def_dir, "version.json")] = common.dump_json(
+      {
+          "$schema": _VERSION_SCHEMA,
+          "version": "2.0.0",
+      }
+  )
+
+  report_json = {
+      "$schema": _REPORT_SCHEMA,
+      "themeCollection": _theme_collection(),
+      "resourcePackages": _resource_packages(),
+      "filterConfig": {
+          "filters": [
+              _build_report_filter(f) for f in visuals_spec["report_filters"]
+          ]
+      },
+  }
+  files[os.path.join(def_dir, "report.json")] = common.dump_json(report_json)
+
+  pages = _report_pages(visuals_spec)
+  page_order = [p["name"] for p in pages]
+  pages_json = {
+      "$schema": _PAGES_SCHEMA,
+      "pageOrder": page_order,
+      "activePageName": "token-consumption",
+  }
+  files[os.path.join(pages_dir, "pages.json")] = common.dump_json(pages_json)
+
+  page_heights = _page_heights(
+      visuals_spec, common, header_rects=common.BQCA_HEADER_RECTS
+  )
+  drill = visuals_spec.get("drillthrough")
+  visible_page_filter_specs = visuals_spec.get("visible_page_filters", [])
+
+  for p in pages:
+    pname = p["name"]
+    pslug = _slug(pname)
+    pdir = os.path.join(pages_dir, pslug)
+
+    page_json = {
+        "$schema": _PAGE_SCHEMA,
+        "name": pname,
+        "displayName": p["display_name"],
+        "displayOption": "FitToWidth",
+        "height": page_heights[pname],
+        "width": 1280,
+    }
+    if "looker_page_id" in p:
+      page_json["annotations"] = [
+          {
+              "name": "bqaa.looker_page_id",
+              "value": p["looker_page_id"],
+          }
+      ]
+    if drill and drill["page"] == pname:
+      page_json["visibility"] = "HiddenInViewMode"
+      page_json["pageBinding"], page_json["filterConfig"] = (
+          _drillthrough_binding(drill)
+      )
+      no_filter_sources = drill.get("no_filter_sources") or []
+      if no_filter_sources:
+        target_name = drill["inspector_table"]["name"]
+        page_json["visualInteractions"] = [
+            {
+                "source": src,
+                "target": target_name,
+                "type": "NoFilter",
+            }
+            for src in no_filter_sources
+        ]
+    elif visible_page_filter_specs:
+      page_json["filterConfig"] = {
+          "filters": [
+              _build_report_filter({**f, "name": f"{f['name']}-{pslug}"})
+              for f in visible_page_filter_specs
+          ]
+      }
+    files[os.path.join(pdir, "page.json")] = common.dump_json(page_json)
+
+    visuals = _collect_visuals_for_page(
+        pname,
+        visuals_spec,
+        model_spec,
+        common,
+        entity="bqca_events_v1",
+        header_rects=common.BQCA_HEADER_RECTS,
+        profile="bqca",
+    )
+    for vc in visuals:
+      vname = vc["name"]
+      vdir = os.path.join(pdir, "visuals", vname)
+      files[os.path.join(vdir, "visual.json")] = common.dump_json(vc)
+
+  files[os.path.join(theme_dir, _THEME_RESOURCE_NAME)] = common.dump_json(
       _theme_json(visuals_spec)
   )
 

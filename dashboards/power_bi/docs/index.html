@@ -41,37 +41,66 @@ limitations under the License.
             <a class="surface-option" href="../">Looker Studio</a>
             <a class="surface-option" href="./" aria-current="page">Power BI (PBIP)</a>
           </nav>
-          <div class="eyebrow">BigQuery Agent Analytics · Power BI Port</div>
+          <div class="eyebrow" id="hero-eyebrow">BigQuery Agent Analytics · Power BI Port</div>
           <h1>1-click Power BI template.</h1>
-          <p class="lede">
+          <p class="lede" id="hero-lede">
             Enter your fully qualified BQAA event table ID and download a
             ready-to-open <strong>Power BI Project (<code>.pbip</code>)</strong>
             bundle pre-configured with your BigQuery project, dataset, and table
-            parameters — or explore the interactive 8-page dashboard preview
-            below.
+            parameters — for either the 8-page ADK template or the 7-page
+            tool-free BQCA Prompt &amp; Response template.
           </p>
-          <ul class="facts" aria-label="Power BI dashboard facts">
+          <ul class="facts" id="facts-adk" aria-label="Power BI ADK dashboard facts">
             <li>37 parity charts</li>
             <li>8 report pages</li>
             <li>50 DAX measures</li>
+            <li>100% client-side ZIP packager</li>
+          </ul>
+          <ul class="facts" id="facts-bqca" aria-label="Power BI BQCA dashboard facts" hidden>
+            <li>34 BQCA-native charts &amp; KPIs</li>
+            <li>7 tool-free report pages</li>
+            <li>45 DAX measures</li>
             <li>100% client-side ZIP packager</li>
           </ul>
         </div>
 
         <form class="card" id="configurator" novalidate>
           <h2>Package your Power BI project</h2>
-          <p class="card-intro">
+          <div class="surface-toggle profile-toggle" role="group" aria-label="Power BI template profile">
+            <button type="button" class="surface-option" id="profile-adk" data-profile="adk" aria-pressed="true">
+              ADK Agent Events (8 pages)
+            </button>
+            <button type="button" class="surface-option" id="profile-bqca" data-profile="bqca" aria-pressed="false">
+              BQCA Prompt &amp; Response (7 pages)
+            </button>
+          </div>
+          <p class="card-intro" id="card-intro-adk">
             Generates a self-contained <code>BQAA_Agent_Analytics.pbip</code> +
             <code>SemanticModel</code> (TMDL) + <code>Report</code> (PBIR)
             archive in your browser with your parameters pre-populated in
             <code>expressions.tmdl</code>.
           </p>
+          <p class="card-intro" id="card-intro-bqca" hidden>
+            Generates a self-contained <code>BQAA_BQCA_Analytics.pbip</code> +
+            <code>SemanticModel</code> (TMDL) + <code>Report</code> (PBIR)
+            archive for BigQuery Conversational Analytics (BQCA) prompt &amp;
+            response logs, with zero ADK tool-usage pages.
+          </p>
 
-          <div class="preset-row">
+          <div class="preset-row" id="demo-preset-row">
             <button type="button" class="chip-button" id="use-demo-fixture">
               Use public demo fixture (test-project-0728-467323)
             </button>
           </div>
+          <p class="bqca-note" id="bqca-table-hint" hidden>
+            Enter your BQCA prompt &amp; response log table (typically
+            <code>project.dataset.bqca_prompt_response_logs</code>). Reads only
+            the 9 BQCA event types and resolves Data Agent, Persona, Fast-Path,
+            and extracted SQL automatically. <strong>Import-mode access:</strong>
+            this model imports prompt text, SQL, and response summaries with no
+            Row-Level Security roles — restrict any published Power BI / Fabric
+            workspace to people authorized to read the raw logs.
+          </p>
 
           <label for="table-id">Fully qualified BQAA table ID</label>
           <input
@@ -98,11 +127,11 @@ limitations under the License.
               id="billing-project"
               name="billingProject"
               autocomplete="off"
-              placeholder="Defaults to the source project"
+              placeholder="Defaults to the source project when packaging"
               aria-describedby="billing-project-hint billing-project-error"
             >
             <span class="field-hint" id="billing-project-hint">
-              Optional. Leave blank to bill BigQuery metadata and scan jobs to the source project.
+              Defaults to the source project when packaging the ZIP (written into <code>BQAA_BillingProjectId</code>; leave blank to bill BigQuery metadata and scan jobs to the source project).
             </span>
             <span class="field-error" id="billing-project-error" aria-live="polite"></span>
 
@@ -171,7 +200,7 @@ limitations under the License.
         </form>
       </section>
 
-      <section class="preview-section" aria-labelledby="preview-heading">
+      <section class="preview-section" id="preview-adk" aria-labelledby="preview-heading">
         <div class="preview-header">
           <div>
             <div class="eyebrow">Interactive 8-Page Dashboard Tour</div>
@@ -197,6 +226,27 @@ limitations under the License.
         </div>
       </section>
 
+      <section class="preview-section" id="preview-bqca" aria-labelledby="bqca-preview-title" hidden>
+        <div class="preview-header">
+          <div>
+            <div class="eyebrow">Interactive 7-Page BQCA Dashboard Guide</div>
+            <h2 id="bqca-preview-title">Tool-free BQCA Prompt &amp; Response Logging template (34 components + Prompt Details drill-through)</h2>
+          </div>
+        </div>
+        <div
+          class="page-tabs"
+          id="bqca-page-tabs"
+          role="tablist"
+          aria-label="BQCA Power BI report pages"
+        ></div>
+        <p class="preview-caption" id="bqca-preview-caption">
+          Monitor total, input, output, thinking, and cached tokens across BQCA data agents and over time.
+        </p>
+        <div class="preview-frame">
+          <div class="bqca-page-grid" id="bqca-page-grid"></div>
+        </div>
+      </section>
+
       <section class="how" aria-label="How Power BI setup works">
         <article class="step">
           <span class="step-number">01</span>
@@ -204,9 +254,9 @@ limitations under the License.
           <p>
             Enter your <code>project.dataset.table</code> above and click
             <strong>Download pre-configured PBIP (.zip)</strong>. Unzip the
-            archive to get <code>BQAA_Agent_Analytics.pbip</code>,
-            <code>BQAA_Agent_Analytics.SemanticModel/</code>, and
-            <code>BQAA_Agent_Analytics.Report/</code>.
+            archive to get <code id="step-pbip-file">BQAA_Agent_Analytics.pbip</code>,
+            <code id="step-model-dir">BQAA_Agent_Analytics.SemanticModel/</code>, and
+            <code id="step-report-dir">BQAA_Agent_Analytics.Report/</code>.
           </p>
         </article>
         <article class="step">
@@ -215,7 +265,7 @@ limitations under the License.
           <p>
             In <strong>Power BI Desktop</strong> (with
             <em>PBIP / TMDL / PBIR preview features</em> enabled), open
-            <code>BQAA_Agent_Analytics.pbip</code>. Or deploy directly to a
+            <code id="step-open-pbip-file">BQAA_Agent_Analytics.pbip</code>. Or deploy directly to a
             Power BI Service / Microsoft Fabric workspace using
             <code>deploy_fabric.py</code> below.
           </p>
@@ -248,6 +298,7 @@ limitations under the License.
     </main>
 
     <script src="./pbip-bundle.js"></script>
+    <script src="./bqca-pbip-bundle.js"></script>
     <script type="module" src="./configurator.mjs"></script>
   </body>
 </html>

@@ -1,0 +1,3 @@
+relationship 133b96e7-a758-55be-a444-ba53d7bc67fa
+	fromColumn: bqca_events_v1.event_date
+	toColumn: Date.Date

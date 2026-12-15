@@ -46,6 +46,71 @@ slicers, and any bar or day can be drilled through to **Trace Details**:
 a hidden page with the same slicers, a **Back** button, and the
 16-column Trace Inspector table filtered to that member (D12, D15–D17).
 
+### BQCA Prompt & Response Logging profile (`--profile bqca`)
+
+In addition to the 8-page ADK template (`BQAA_Agent_Analytics.pbip`), this
+directory ships a dedicated 7-page tool-free **BigQuery Conversational
+Analytics (BQCA)** Prompt & Response Logging template
+(`BQAA_BQCA_Analytics.pbip`, generated from
+`dashboards/looker_studio/spec/bqca_product_contract.yaml`,
+`dashboards/looker_studio/spec/bqca_chart_manifest.yaml`, and
+`dashboards/looker_studio/sql/bqca_events_v1.sql.tmpl`):
+
+- **7 visible pages + 1 hidden drill-through page:** Token Consumption,
+  Data Agents & Turns, LLM Interactions & Embedding Suggestions, User &
+  Persona Analytics, Latency & Fast-Path ROI, Errors (BQCA 3-Condition),
+  Prompt, Response & SQL Inspector, and hidden **Prompt Details**
+  drill-through (with **Back** button and 13-column event inspector).
+- **Tool-free BQCA semantics:** Reads only the 9 BQCA event types
+  (`INVOCATION_STARTING`, `USER_MESSAGE_RECEIVED`, `AGENT_RESPONSE`,
+  `INVOCATION_COMPLETED`, `LLM_RESPONSE`, `EMBEDDING_SUGGESTION`,
+  `INVOCATION_ERROR`, `AGENT_ERROR`, `LLM_ERROR`), omits ADK tool-usage
+  pages/measures, resolves `data_agent_id`, `conversation_id`, `persona`,
+  `fast_path_label`, and `extracted_sql` verbatim in the 41-column
+  `bqca_events_v1` Import table, and provides 45 DAX measures across all
+  34 BQCA components plus 5 report-wide slicers (Date, Data Agent, Persona,
+  Fast Path, Event Type).
+- **Page 7 raw-event inspector difference:** Page 7 (**Prompt, Response & SQL
+  Inspector**) intentionally renders one row per event sorted newest first by
+  `timestamp` with raw `total_latency_ms` and `total_tokens` columns (mirroring
+  ADK Page 8's Trace Inspector rather than grouping by dimensions with averaged
+  latency and summed tokens as Looker Studio's table does).
+- **Row-cap differences vs. Looker Studio:** The Looker Studio BQCA chart
+  manifest caps `chart_tokens_over_time` at 90 rows and
+  `chart_events_by_agent`, `chart_persona_breakdown`, and
+  `tbl_prompt_response_sql` at 100 rows. Power BI renders all matching rows in
+  the active date window for those four visuals without 90- or 100-row limits
+  (while the seven `Top 15` bar charts keep their explicit 15-category `TOPN`
+  limits).
+- **Shared-workspace visibility (Import mode):** Unlike Looker Studio's
+  `VIEWERS` credential mode, `BQAA_BQCA_Analytics` uses Import mode with no
+  Row-Level Security roles and loads raw `user_prompt_text`, `extracted_sql`,
+  `summary_text`, and `error_message` fields for Page 7 and **Prompt Details**.
+  Anyone granted access to the published Power BI or Fabric workspace can read
+  those imported logs without BigQuery IAM permissions — restrict workspace
+  access to users authorized to read the raw BQCA logs.
+- **Web Configurator & CLI support:** The committed `BQAA_BQCA_Analytics.pbip`
+  defaults to the public BQCA sentinel table
+  `test-project-0728-467323.bqaa_fixture_adk_1_27_0.sentinelbqaaevents`
+  (matching the BQCA Looker Studio template binding), while CLI `--output-zip
+  --profile bqca` defaults `--table` to `bqca_prompt_response_logs`. Switch to
+  **BQCA Prompt & Response (7 pages)** in the Web Configurator to package
+  `BQAA_BQCA_Analytics_<project>_<dataset>_<table>.zip` (114 files) or run:
+
+```bash
+python dashboards/power_bi/tools/generate_pbip.py \
+  --output-zip BQAA_BQCA_Analytics.zip \
+  --profile bqca \
+  --project <your-gcp-project> \
+  --dataset <your_dataset> \
+  --table bqca_prompt_response_logs
+```
+
+Deploy the BQCA project to Fabric with `deploy_fabric.py --profile bqca`
+and validate both profiles offline with
+`generate_pbip.py --check --profile all` and
+`validate_pbip.py --schemas-dir <dir> --profile all`.
+
 ### One BigQuery scan per refresh
 
 The semantic model uses Import mode with a single
@@ -171,9 +236,10 @@ escaping.
 
 ### Default behavior (`BQAA_WindowEndDate = auto`)
 
-M runs a metadata query against `INFORMATION_SCHEMA.PARTITIONS` to find
-the newest non-empty partition. If a streaming buffer exists
-(`__UNPARTITIONED__` rows), the anchor is `max(partition_date,
+M runs up to two metadata queries against `INFORMATION_SCHEMA.PARTITIONS`
+(one each for `events_v1` and `Date`, which evaluate `BQAA_Config`
+independently) to find the newest non-empty partition. If a streaming buffer
+exists (`__UNPARTITIONED__` rows), the anchor is `max(partition_date,
 CURRENT_DATE('UTC'))`. If no usable partition exists (unpartitioned or
 month/year partitioned table), it falls back to
 `DATE(MAX(timestamp), 'UTC')` from the table. If the table is empty, it
@@ -182,7 +248,7 @@ uses today (UTC).
 ### Explicit window
 
 Set `BQAA_WindowEndDate` to a `YYYY-MM-DD` date to skip the metadata
-query entirely. The anchor is that date.
+queries entirely. The anchor is that date.
 
 ### Load range
 

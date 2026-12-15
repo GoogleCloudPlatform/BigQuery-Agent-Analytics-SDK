@@ -39,7 +39,7 @@ from tests.test_judge_sql_literals import _LEGACY_MODEL_PAYLOADS
 from tests.test_judge_sql_literals import _token_after
 
 # What follows the endpoint literal in both AI.GENERATE queries.
-_THEN_MODEL_PARAMS = ",\n    model_params => JSON '"
+_THEN_MODEL_PARAMS = ",\n        model_params => JSON '"
 
 
 def _batch_evaluator(bq, **options):
@@ -141,12 +141,12 @@ _ENDPOINT_SINKS = {
 _MODEL_SINKS = {
     "generate_embeddings-embedding_model": (
         _embed_with_model,
-        ",\n      STRUCT(content AS content)\n",
+        ",\n    (SELECT content FROM UNNEST(@texts) as content)\n",
         "my-project.my_dataset.text_embedding",
     ),
     "build_embeddings_index-embedding_model": (
         _index_with_model,
-        ",\n      STRUCT(JSON_EXTRACT_SCALAR(e.content, ",
+        ",\n    (\n      SELECT\n        e.session_id,\n",
         "example.com:my-project.my_dataset.text_embedding",
     ),
 }
@@ -212,6 +212,6 @@ def test_batch_evaluator_audit_payload_renders_escaped():
       _evaluate_with_endpoint, _ENDPOINT_PAYLOADS["quote_adds_argument"]
   )
   assert (
-      "\n    endpoint => 'gemini-2.5-flash\\', request_type => \\'SHARED',"
-      "\n    model_params => JSON '"
+      "\n        endpoint => 'gemini-2.5-flash\\', request_type => \\'SHARED',"
+      "\n        model_params => JSON '"
   ) in sql

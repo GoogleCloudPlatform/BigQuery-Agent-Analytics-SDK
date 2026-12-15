@@ -110,9 +110,61 @@ main {
   background: var(--action-soft);
 }
 
-.surface-option[aria-current="page"] {
+.surface-option[aria-current="page"],
+.surface-option[aria-pressed="true"] {
   color: white;
   background: var(--action);
+}
+
+.profile-toggle {
+  margin: 0 0 14px;
+}
+
+.bqca-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(25, 103, 210, 0.22);
+  border-radius: 10px;
+  background: var(--action-soft);
+  color: var(--action-dark);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.bqca-page-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  padding: 18px;
+}
+
+.bqca-tile {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+}
+
+.bqca-tile-kind {
+  color: var(--action);
+  font-size: 0.7rem;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.bqca-tile-title {
+  margin: 4px 0 6px;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.bqca-tile-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.45;
 }
 
 h1 {

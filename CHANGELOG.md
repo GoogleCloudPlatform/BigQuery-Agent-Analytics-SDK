@@ -65,9 +65,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Directly constructed trace events with a non-string `event_type` now use
-  `UNKNOWN` in display and trace helpers, including `Trace.final_response` and
-  `SessionTrace.extract_final_response`, instead of raising. (#631 / #621)
+- `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now
+  materialize `session_id` together with the struct returned by
+  `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
+  `.struct.explode()` (so `AI.GENERATE` runs once per session), normalize and
+  forward `connection_id`, and select explicit output columns (omitting
+  `full_response` and `status`; in `extract_facets()`, failed rows surface
+  as `NULL` for scalar facets and `[]` for `ARRAY` facets). (#857)
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
+  dictionary keys in `content` and decode JSON from zero-dimensional NumPy
+  string arrays in `content` and `attributes`. (#631)
+- `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
+  on a remote model and keeps a prompt when `error_message` is NULL by
+  falling back to `event_type`. (#623)
+- **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
+  compile** — the five templates called `AI.GENERATE` as a table
+  function and passed flat `model_params`. They now call it as a scalar
+  function in a subquery, nest the options under `generationConfig`, and pass
+  `output_schema` as a literal. Output token limits fixed in SQL are now 2048;
+  `generate_text()` returns `""` and logs the status when the result is NULL.
+  `BigQueryAIClient` and `BatchEvaluator` default to `gemini-3.8-flash`. (#812)
+- **`bigtable_dashboard.sql` uses the `CLOUD_BIGTABLE` export shape (#814)** —
+  it now sets the required `uri`, keeps only `columnFamilies` in
+  `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,
+  with the event time cast to `STRING` as `event_timestamp`.
+- `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
+  `event_type` such as pandas `NA` (follow-up to #830/#831; #836).
+- `TraceReplayRunner.replay_session()` no longer raises on a non-string
+  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`;
+  full and step replay pass the original event unchanged to `step_callback`;
+  `tool_only` replay skips it (follow-up to #836; #840, #843).
+- **Legacy BQML model paths compile again** — the judge, facet,
+  analysis, semantic grouping, semantic drift and embedding templates called
+  `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are
+  table-valued functions, so they now appear in `FROM`, and the text queries
+  read `ml_generate_text_llm_result` with `flatten_json_output`. (#813)
+- A non-string `event_type` (for example pandas `NA`) no longer raises in
+  `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
+  `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
+  `SessionTrace.extract_final_response`; these read it as `UNKNOWN`.
+  (#631 / #621)
 - `Client` now resolves SQL `AI.CLASSIFY` and `AI.GENERATE` endpoints from an
   injected `bq_client.location` before falling back to `Client.location` and
   dataset metadata lookup, matching the effective BigQuery job location when

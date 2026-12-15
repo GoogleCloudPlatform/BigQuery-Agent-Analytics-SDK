@@ -1,0 +1,32 @@
+/// Contiguous UTC calendar covering the 2L loaded window.
+table Date
+	lineageTag: d0a600f3-af90-5b37-8163-8cedf26949e5
+	dataCategory: Time
+
+	/// Column Date — sourceColumn=Date dataType=dateTime
+	column Date
+		dataType: dateTime
+		isKey
+		formatString: yyyy-MM-dd
+		lineageTag: f21ef161-1ffb-564f-88f1-869eeb9b5cec
+		summarizeBy: none
+		sourceColumn: Date
+
+	/// Column Window — sourceColumn=Window dataType=string
+	column Window
+		dataType: string
+		lineageTag: d144423d-c881-56b3-9b76-fd39d091ddc5
+		summarizeBy: none
+		sourceColumn: Window
+
+	partition Date = m
+		mode: import
+		source =
+				let
+					Config = BQAA_Config,
+					Days = Duration.Days(Config[Anchor] - Config[LoadStart]) + 1,
+					Dates = List.Dates(Config[LoadStart], Days, #duration(1, 0, 0, 0)),
+					T = Table.FromList(Dates, Splitter.SplitByNothing(), type table [Date = date]),
+					W = Table.AddColumn(T, "Window", each if [Date] >= Config[CurrentStart] then "Current" else "Prior", type text)
+				in
+					W

@@ -8,11 +8,14 @@ need to write SQL or read the rest of this repository. If you want to
 change or validate the dashboard itself, see the
 [contributor README](README.md) instead.
 
-**What you get:** your own copy of an 8-page Power BI dashboard — token
-consumption, sessions, tool usage, LLM calls, user analytics, latency,
-tool errors, and a trace inspector — built on the `agent_events` table
-your agents already write. Your copy is private, reads your data with
-your credentials, and bills your project.
+**What you get:** your own copy of either the 8-page **ADK Agent Events**
+Power BI dashboard (`BQAA_Agent_Analytics.pbip` over `agent_events`) or
+the 7-page tool-free **BQCA Prompt & Response Logging** Power BI dashboard
+(`BQAA_BQCA_Analytics.pbip` over `bqca_prompt_response_logs`). Your copy
+refreshes from BigQuery with your configured OAuth2 credentials and bills your
+project; because the semantic model uses Import mode with no Row-Level Security
+roles, anyone granted access to a published Power BI or Fabric workspace can
+view all imported rows without needing BigQuery IAM permissions.
 
 ---
 
@@ -60,7 +63,9 @@ bqaa seed-events --scenario retail-returns \
 
 To share your settings with a teammate, click **Copy setup link**. The link keeps them in the URL fragment (the part of the address after `#`), which browsers never send to the server in HTTP requests, so share copied links deliberately.
 
-You can also generate the same pre-configured `.zip` bundle from the CLI:
+You can also generate the same pre-configured `.zip` bundle from the CLI
+(add `--profile bqca` and `--table bqca_prompt_response_logs` for BigQuery
+Conversational Analytics prompt & response logs):
 
 ```bash
 python dashboards/power_bi/tools/generate_pbip.py \
@@ -113,9 +118,18 @@ and set the privacy level to **Organizational**.
 
 ### Step 4 — Refresh
 
-Click **Refresh now** on the semantic model. The first refresh runs
-the anchor metadata query and the Import-mode BigQuery scan, then loads
-the data into the VertiPaq engine.
+Click **Refresh now** on the semantic model. The first refresh runs up
+to two anchor metadata queries (in `auto` mode) and the Import-mode
+BigQuery scan, then loads the data into the VertiPaq engine.
+
+> **Workspace access & raw log visibility (Import mode):** Unlike Looker
+> Studio's viewer-credential mode, this Power BI model imports events into
+> VertiPaq under the semantic model owner's BigQuery OAuth2 credentials and
+> defines no Row-Level Security roles. In particular, the BQCA template
+> imports raw `user_prompt_text`, `extracted_sql`, `summary_text`, and
+> `error_message` values for Page 7 (**Prompt, Response & SQL Inspector**)
+> and **Prompt Details**. Limit published workspace and report access to
+> people authorized to read the underlying raw BigQuery logs.
 
 ---
 
@@ -190,6 +204,23 @@ user, trace ID, or span ID using the slicers at the top. To see only the
 events behind a chart, drill through from it instead (see
 [Drill-through](#drill-through)).
 
+### BQCA Prompt & Response Logging (7 pages, `--profile bqca`)
+
+If you select **BQCA Prompt & Response (7 pages)** in the Web Configurator
+or pass `--profile bqca` to `generate_pbip.py`, you receive a dedicated
+tool-free `BQAA_BQCA_Analytics.pbip` project with 7 visible pages — **1.
+Token Consumption** (input/output/thinking/cached tokens), **2. Data Agents
+& Turns** (active agents, turns, generated SQL queries), **3. LLM
+Interactions & Embedding Suggestions**, **4. User & Persona Analytics**,
+**5. Latency & Fast-Path ROI** (`fast_path` vs `standard_nl2sql`), **6.
+Errors (BQCA 3-Condition)**, and **7. Prompt, Response & SQL Inspector** —
+plus a hidden **Prompt Details** drill-through page and 5 report-wide
+slicers (Date, Data Agent, Persona, Fast Path, Event Type). Because the
+BQCA model uses Import mode without Row-Level Security roles and displays
+raw prompts, extracted SQL, and response summaries on Page 7 and **Prompt
+Details**, publish it only to workspaces restricted to users allowed to
+read those raw logs.
+
 ---
 
 ## Using the dashboard
@@ -244,6 +275,16 @@ Details is hidden from the page tabs and opens only this way, so a
 drill-through never leaves a filter behind on the Trace Inspector page;
 use **Back** to return to the page you came from.
 
+In the 7-page **BQCA Prompt & Response** template (`--profile bqca`),
+right-click a data agent, persona, execution path, or date bar and choose
+**Drill through → Prompt Details** to open the hidden 13-column prompt,
+response, and extracted SQL inspector table; use **Back** to return. The
+synced **Event Type** slicer (which stays visible in the header bar) and the
+visible-page **model_version** filter intentionally do not filter the
+**Prompt Details** table so user prompts (`USER_MESSAGE_RECEIVED`) and
+extracted SQL (`AGENT_RESPONSE`) stay visible when drilling from an error or
+model chart.
+
 ---
 
 ## Troubleshooting
@@ -277,7 +318,7 @@ setting `BQAA_WindowEndDate` to an explicit date that has data.
 
 The Import-mode model scans BigQuery once per refresh, loading 2× the
 lookback days of data. For large tables, reduce `BQAA_LookbackDays`
-or set an explicit `BQAA_WindowEndDate` to skip the metadata query.
+or set an explicit `BQAA_WindowEndDate` to skip the metadata queries.
 
 ---
 

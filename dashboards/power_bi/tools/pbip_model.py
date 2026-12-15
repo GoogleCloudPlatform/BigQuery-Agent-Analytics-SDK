@@ -129,6 +129,101 @@ MEASURE_NAMES: tuple[str, ...] = (
     "Top 5 Agents by LLM Calls",
 )
 
+BQCA_EVENT_COLUMN_NAMES: tuple[str, ...] = (
+    "timestamp",
+    "event_date",
+    "event_hour",
+    "event_type",
+    "agent",
+    "session_id",
+    "invocation_id",
+    "user_id",
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "data_agent_id",
+    "conversation_id",
+    "persona",
+    "fast_path",
+    "status",
+    "error_message",
+    "is_error",
+    "is_truncated",
+    "is_turn_start",
+    "is_turn_complete",
+    "completed_turn_id",
+    "total_latency_ms",
+    "ttft_ms",
+    "turn_latency_ms",
+    "llm_latency_ms",
+    "model_name",
+    "model_version",
+    "input_tokens",
+    "output_tokens",
+    "thoughts_tokens",
+    "cached_tokens",
+    "total_tokens",
+    "user_prompt_text",
+    "agent_response_text",
+    "similar_queries_count",
+    "embedding_suggestion_reason",
+    "fast_path_label",
+    "is_embedding_hit",
+    "extracted_sql",
+    "summary_text",
+)
+
+BQCA_MEASURE_NAMES: tuple[str, ...] = (
+    # Base (20)
+    "Total Tokens",
+    "Input Tokens",
+    "Output Tokens",
+    "Thinking Tokens",
+    "Cached Tokens",
+    "Active Data Agents",
+    "Total Turns",
+    "Completed Turns",
+    "Generated SQL Queries",
+    "LLM Responses",
+    "Avg LLM Latency (ms)",
+    "Avg Time to First Token (ms)",
+    "Suggested Columns Proposed",
+    "Distinct Personas",
+    "Distinct User IDs",
+    "Distinct Conversations",
+    "Avg Turn Latency (ms)",
+    "Avg Event Latency (ms)",
+    "Error Events (3-Condition)",
+    "Distinct Error Signatures",
+    # Scorecards (18)
+    "KPI Total Tokens",
+    "KPI Total Tokens Prior",
+    "KPI Total Tokens Change %",
+    "KPI Total Turns",
+    "KPI Total Turns Prior",
+    "KPI Total Turns Change %",
+    "KPI LLM Responses",
+    "KPI LLM Responses Prior",
+    "KPI LLM Responses Change %",
+    "KPI Distinct Personas",
+    "KPI Distinct Personas Prior",
+    "KPI Distinct Personas Change %",
+    "KPI Avg Turn Latency (ms)",
+    "KPI Avg Turn Latency (ms) Prior",
+    "KPI Avg Turn Latency (ms) Change %",
+    "KPI Error Events",
+    "KPI Error Events Prior",
+    "KPI Error Events Change %",
+    # Charts (7)
+    "Top 15 Data Agents by Tokens",
+    "Top 15 Data Agents by Turns",
+    "Top 15 Models by Tokens",
+    "Top 15 Suggestion Reasons",
+    "Top 15 Personas by Turns",
+    "Error Events by Event Type",
+    "Top 15 Data Agents by Errors",
+)
+
 PARAMETER_NAMES: tuple[str, ...] = (
     "BQAA_ProjectId",
     "BQAA_DatasetId",
@@ -275,6 +370,123 @@ def render_events_sql(
   if ";" in sql or '"' in sql or "#" in sql:
     raise ValueError(
         'Rendered events_v1 SQL contains forbidden character (;, ", or #)'
+    )
+  return sql
+
+
+def bqca_events_sql_parts(
+    contracts: Any = None,
+) -> tuple[list[str], list[str]]:
+  """Split bqca_events_v1.sql.tmpl around its FROM and date-range WHERE block."""
+  if contracts is None:
+    contracts = pbip_common.load_bqca_contracts()
+  raw_lines = contracts.events_template.replace("\r\n", "\n").splitlines()
+  cte_idx: int | None = None
+  from_idx: int | None = None
+  event_filter_idx: int | None = None
+  for idx, line in enumerate(raw_lines):
+    if cte_idx is None and line.strip() == "WITH trace_resolved AS (":
+      cte_idx = idx
+    elif (
+        cte_idx is not None
+        and from_idx is None
+        and line.strip() == "FROM `{{PROJECT}}.{{DATASET}}.{{TABLE}}`"
+    ):
+      from_idx = idx
+    elif (
+        from_idx is not None
+        and event_filter_idx is None
+        and line.strip() == "AND event_type IN ("
+    ):
+      event_filter_idx = idx
+      break
+  if (
+      cte_idx is None
+      or from_idx is None
+      or event_filter_idx is None
+      or from_idx <= cte_idx
+      or event_filter_idx <= from_idx
+  ):
+    raise ValueError(
+        "Could not locate WITH ... FROM ... AND event_type IN block in"
+        " bqca_events_v1.sql.tmpl"
+    )
+  replaced_sql = re.sub(
+      r"\s+", " ", " ".join(raw_lines[from_idx:event_filter_idx])
+  ).strip()
+  replaced_sql = re.sub(r"\(\s+", "(", replaced_sql)
+  replaced_sql = re.sub(r"\s+\)", ")", replaced_sql)
+  expected_replaced = (
+      "FROM `{{PROJECT}}.{{DATASET}}.{{TABLE}}` "
+      "WHERE timestamp >= TIMESTAMP(PARSE_DATE('%Y%m%d', @DS_START_DATE),"
+      " 'UTC') "
+      "AND timestamp < TIMESTAMP(DATE_ADD(PARSE_DATE('%Y%m%d', @DS_END_DATE),"
+      " INTERVAL 1 DAY), 'UTC')"
+  )
+  if replaced_sql != expected_replaced:
+    raise ValueError(
+        "Unexpected SQL between FROM and event_type IN in"
+        f" bqca_events_v1.sql.tmpl: {replaced_sql!r}"
+    )
+  prefix = raw_lines[cte_idx:from_idx]
+  suffix = raw_lines[event_filter_idx:]
+  for part_name, lines in (("prefix", prefix), ("suffix", suffix)):
+    for line in lines:
+      if ";" in line or "#" in line:
+        raise ValueError(
+            f"Forbidden character (; or #) in bqca_events_v1 {part_name}"
+            f" line: {line!r}"
+        )
+  return prefix, suffix
+
+
+def render_bqca_events_sql(
+    project: str,
+    dataset: str,
+    table: str,
+    load_start: datetime.date,
+    anchor: datetime.date,
+    contracts: Any = None,
+) -> str:
+  """Render the exact BigQuery SQL executed by the bqca_events_v1 M partition."""
+  if not isinstance(project, str) or not pbip_common.PROJECT_RE.fullmatch(
+      project
+  ):
+    raise ValueError(f"Invalid BigQuery project ID: {project!r}")
+  if not isinstance(dataset, str) or not pbip_common.DATASET_RE.fullmatch(
+      dataset
+  ):
+    raise ValueError(f"Invalid BigQuery dataset ID: {dataset!r}")
+  if not isinstance(table, str) or not pbip_common.TABLE_RE.fullmatch(table):
+    raise ValueError(f"Invalid BigQuery table ID: {table!r}")
+  if (
+      not isinstance(load_start, datetime.date)
+      or isinstance(load_start, datetime.datetime)
+      or not isinstance(anchor, datetime.date)
+      or isinstance(anchor, datetime.datetime)
+  ):
+    raise ValueError("load_start and anchor must be datetime.date instances")
+
+  span_days = (anchor - load_start).days + 1
+  if span_days < 1 or span_days > 732:
+    raise ValueError(
+        f"Invalid date window [{load_start}, {anchor}] ({span_days} days;"
+        " must be 1..732)"
+    )
+
+  prefix_lines, suffix_lines = bqca_events_sql_parts(contracts)
+  where_lines = [
+      f"  FROM `{project}.{dataset}.{table}`",
+      f"  WHERE timestamp >= TIMESTAMP(DATE '{load_start.isoformat()}', 'UTC')",
+      (
+          "    AND timestamp < TIMESTAMP(DATE_ADD("
+          f"DATE '{anchor.isoformat()}', INTERVAL 1 DAY), 'UTC')"
+      ),
+  ]
+  sql = "\n".join(prefix_lines + where_lines + suffix_lines)
+  if ";" in sql or "#" in sql:
+    raise ValueError(
+        "Rendered bqca_events_v1 SQL contains forbidden character (; or #)"
     )
   return sql
 
@@ -532,6 +744,153 @@ def _format_m_parameter_default(param: Mapping[str, Any]) -> str:
   raise ValueError(f"Unsupported M parameter type: {m_type!r}")
 
 
+def _bqaa_config_preamble_lines() -> list[str]:
+  """Return shared M lines for BQAA_Config validation and partition anchor."""
+  lines: list[str] = []
+  lines.append("\t\tlet")
+  lines.append('\t\t\tLower = Text.ToList("abcdefghijklmnopqrstuvwxyz"),')
+  lines.append('\t\t\tUpper = Text.ToList("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),')
+  lines.append('\t\t\tDigits = Text.ToList("0123456789"),')
+  lines.append(
+      "\t\t\tReject = (name as text) => error"
+      ' Error.Record("BQAA.InvalidParameter", name & " failed validation (see'
+      ' dashboards/power_bi/README.md#parameters)"),'
+  )
+  lines.append(
+      "\t\t\tOnly = (s as text, allowed as list) as logical =>"
+      " Text.Select(s, allowed) = s,"
+  )
+  lines.append(
+      "\t\t\tIsProject = (s as any) as logical => s is text and"
+      " Text.Length(s) >= 6 "
+      'and Text.Length(s) <= 30 and Only(s, Lower & Digits & {"-"}) '
+      'and List.Contains(Lower, Text.Start(s, 1)) and Text.End(s, 1) <> "-",'
+  )
+  lines.append(
+      "\t\t\tIsDataset = (s as any) as logical => s is text and"
+      " Text.Length(s) >= 1 "
+      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_"}) '
+      "and not List.Contains(Digits, Text.Start(s, 1)),"
+  )
+  lines.append(
+      "\t\t\tIsTable = (s as any) as logical => s is text and"
+      " Text.Length(s) >= 1 "
+      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_",'
+      ' "-"}) '
+      'and Text.Start(s, 1) <> "-",'
+  )
+  lines.append(
+      "\t\t\tIsLookback = (n as any) as logical => n is number "
+      "and Number.RoundDown(n) = n and n >= 1 and n <= 366,"
+  )
+  lines.append("\t\t\tIsLogical = (b as any) as logical => b is logical,")
+  lines.append(
+      "\t\t\tParseIsoDate = (raw as text) as nullable date => "
+      "let s = Text.Trim(raw), ok = Text.Length(s) = 10 "
+      'and Text.At(s, 4) = "-" and Text.At(s, 7) = "-" '
+      "and Only(Text.Range(s, 0, 4) & Text.Range(s, 5, 2) &"
+      " Text.Range(s, 8, 2), Digits), "
+      "d = if ok then try #date(Number.FromText(Text.Range(s, 0, 4)), "
+      "Number.FromText(Text.Range(s, 5, 2)),"
+      " Number.FromText(Text.Range(s, 8, 2))) "
+      "otherwise null else null in d,"
+  )
+  lines.append(
+      "\t\t\tIsWindowEnd = (s as any) as logical => s is text "
+      'and (Text.Lower(Text.Trim(s)) = "auto" or ParseIsoDate(s) <> null),'
+  )
+  # Validator lines (I3: raw parameter names appear ONLY on their declaration
+  # line and here).
+  lines.append(
+      "\t\t\tProject = if IsProject(BQAA_ProjectId) then BQAA_ProjectId else"
+      ' Reject("BQAA_ProjectId"),'
+  )
+  lines.append(
+      "\t\t\tBilling = if IsProject(BQAA_BillingProjectId) then"
+      ' BQAA_BillingProjectId else Reject("BQAA_BillingProjectId"),'
+  )
+  lines.append(
+      "\t\t\tDataset = if IsDataset(BQAA_DatasetId) then BQAA_DatasetId else"
+      ' Reject("BQAA_DatasetId"),'
+  )
+  lines.append(
+      "\t\t\tTable = if IsTable(BQAA_TableId) then BQAA_TableId else"
+      ' Reject("BQAA_TableId"),'
+  )
+  lines.append(
+      "\t\t\tLookback = if IsLookback(BQAA_LookbackDays) then"
+      ' BQAA_LookbackDays else Reject("BQAA_LookbackDays"),'
+  )
+  lines.append(
+      "\t\t\tUseStorageApi = if IsLogical(BQAA_UseStorageApi) then"
+      ' (BQAA_UseStorageApi = true) else Reject("BQAA_UseStorageApi"),'
+  )
+  lines.append(
+      "\t\t\tWindowEndRaw = if IsWindowEnd(BQAA_WindowEndDate) then"
+      ' Text.Trim(BQAA_WindowEndDate) else Reject("BQAA_WindowEndDate"),'
+  )
+  lines.append(
+      "\t\t\tNav = GoogleBigQuery.Database([BillingProject = Billing,"
+      " UseStorageApi = UseStorageApi]){[Name = Billing]}[Data],"
+  )
+  lines.append(
+      '\t\t\tTableRef = "`" & Project & "." & Dataset & "." & Table & "`",'
+  )
+  lines.append(
+      "\t\t\tUtcToday = Date.From(DateTimeZone.SwitchZone("
+      "DateTimeZone.UtcNow(), 0)),"
+  )
+  lines.append(
+      "\t\t\tAnchorSql = \"SELECT MAX(IF(partition_id NOT IN ('__NULL__',"
+      " '__UNPARTITIONED__') AND total_rows > 0, partition_id, NULL)) AS"
+      " newest_partition, "
+      "COUNTIF(partition_id = '__UNPARTITIONED__' AND total_rows > 0) AS"
+      " buffered_partitions "
+      'FROM `" & Project & "." & Dataset & ".INFORMATION_SCHEMA.PARTITIONS`'
+      ' WHERE table_name = \'" & Table & "\'",'
+  )
+  lines.append(
+      "\t\t\tParsePartitionDate = (pid as nullable text) as nullable date => "
+      "if pid <> null and Text.Length(pid) >= 8 and Only(Text.Start(pid, 8),"
+      " Digits) "
+      "then try #date(Number.FromText(Text.Range(pid, 0, 4)), "
+      "Number.FromText(Text.Range(pid, 4, 2)),"
+      " Number.FromText(Text.Range(pid, 6, 2))) "
+      "otherwise null else null,"
+  )
+  lines.append(
+      "\t\t\tFallbackAnchor = let fb = try Table.First(Value.NativeQuery(Nav, "
+      "\"SELECT DATE(MAX(timestamp), 'UTC') AS newest_date FROM \" & TableRef))"
+      " otherwise null, raw = if fb <> null then Record.FieldOrDefault(fb,"
+      ' "newest_date", null) '
+      "else null, d = if raw is date then raw else if raw is datetime then"
+      " Date.From(raw) "
+      "else null in if d <> null then d else UtcToday,"
+  )
+  lines.append(
+      "\t\t\tAutoAnchor = let metaRow = try Table.First("
+      "Value.NativeQuery(Nav, AnchorSql)) "
+      "otherwise null, partDate = if metaRow <> null then ParsePartitionDate("
+      'Record.FieldOrDefault(metaRow, "newest_partition", null)) else null, '
+      "buffered = if metaRow <> null then Record.FieldOrDefault(metaRow, "
+      '"buffered_partitions", 0) else 0, resolved = if partDate <> null then '
+      "(if buffered <> null and buffered > 0 and UtcToday > partDate then"
+      " UtcToday else partDate) "
+      "else FallbackAnchor in resolved,"
+  )
+  lines.append(
+      '\t\t\tAnchor = if Text.Lower(WindowEndRaw) = "auto" then AutoAnchor'
+      " else ParseIsoDate(WindowEndRaw),"
+  )
+  lines.append("\t\t\tCurrentStart = Date.AddDays(Anchor, -(Lookback - 1)),")
+  lines.append("\t\t\tLoadStart = Date.AddDays(CurrentStart, -Lookback),")
+  lines.append(
+      '\t\t\tDateLit = (d as date) as text => "DATE \'" &'
+      ' Date.ToText(d, [Format = "yyyy-MM-dd", Culture = "en-US"]) & "\'",'
+  )
+  return lines
+
+
 def _emit_expressions_tmdl(
     contracts: Any, model_spec: Mapping[str, Any]
 ) -> str:
@@ -565,117 +924,7 @@ def _emit_expressions_tmdl(
       "/// Shared configuration, parameter validation, partition anchor, and SQL builder."
   )
   lines.append("expression BQAA_Config =")
-  lines.append("\t\tlet")
-  lines.append('\t\t\tLower = Text.ToList("abcdefghijklmnopqrstuvwxyz"),')
-  lines.append('\t\t\tUpper = Text.ToList("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),')
-  lines.append('\t\t\tDigits = Text.ToList("0123456789"),')
-  lines.append(
-      '\t\t\tReject = (name as text) => error Error.Record("BQAA.InvalidParameter", '
-      'name & " failed validation (see dashboards/power_bi/README.md#parameters)"),'
-  )
-  lines.append(
-      "\t\t\tOnly = (s as text, allowed as list) as logical => Text.Select(s, allowed) = s,"
-  )
-  lines.append(
-      "\t\t\tIsProject = (s as any) as logical => s is text and Text.Length(s) >= 6 "
-      'and Text.Length(s) <= 30 and Only(s, Lower & Digits & {"-"}) '
-      'and List.Contains(Lower, Text.Start(s, 1)) and Text.End(s, 1) <> "-",'
-  )
-  lines.append(
-      "\t\t\tIsDataset = (s as any) as logical => s is text and Text.Length(s) >= 1 "
-      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_"}) '
-      "and not List.Contains(Digits, Text.Start(s, 1)),"
-  )
-  lines.append(
-      "\t\t\tIsTable = (s as any) as logical => s is text and Text.Length(s) >= 1 "
-      'and Text.Length(s) <= 1024 and Only(s, Lower & Upper & Digits & {"_", "-"}) '
-      'and Text.Start(s, 1) <> "-",'
-  )
-  lines.append(
-      "\t\t\tIsLookback = (n as any) as logical => n is number "
-      "and Number.RoundDown(n) = n and n >= 1 and n <= 366,"
-  )
-  lines.append("\t\t\tIsLogical = (b as any) as logical => b is logical,")
-  lines.append(
-      "\t\t\tParseIsoDate = (raw as text) as nullable date => "
-      "let s = Text.Trim(raw), ok = Text.Length(s) = 10 "
-      'and Text.At(s, 4) = "-" and Text.At(s, 7) = "-" '
-      "and Only(Text.Range(s, 0, 4) & Text.Range(s, 5, 2) & Text.Range(s, 8, 2), Digits), "
-      "d = if ok then try #date(Number.FromText(Text.Range(s, 0, 4)), "
-      "Number.FromText(Text.Range(s, 5, 2)), Number.FromText(Text.Range(s, 8, 2))) "
-      "otherwise null else null in d,"
-  )
-  lines.append(
-      "\t\t\tIsWindowEnd = (s as any) as logical => s is text "
-      'and (Text.Lower(Text.Trim(s)) = "auto" or ParseIsoDate(s) <> null),'
-  )
-  # Validator lines (I3: raw parameter names appear ONLY on their declaration line and here).
-  lines.append(
-      '\t\t\tProject = if IsProject(BQAA_ProjectId) then BQAA_ProjectId else Reject("BQAA_ProjectId"),'
-  )
-  lines.append(
-      '\t\t\tBilling = if IsProject(BQAA_BillingProjectId) then BQAA_BillingProjectId else Reject("BQAA_BillingProjectId"),'
-  )
-  lines.append(
-      '\t\t\tDataset = if IsDataset(BQAA_DatasetId) then BQAA_DatasetId else Reject("BQAA_DatasetId"),'
-  )
-  lines.append(
-      '\t\t\tTable = if IsTable(BQAA_TableId) then BQAA_TableId else Reject("BQAA_TableId"),'
-  )
-  lines.append(
-      '\t\t\tLookback = if IsLookback(BQAA_LookbackDays) then BQAA_LookbackDays else Reject("BQAA_LookbackDays"),'
-  )
-  lines.append(
-      '\t\t\tUseStorageApi = if IsLogical(BQAA_UseStorageApi) then (BQAA_UseStorageApi = true) else Reject("BQAA_UseStorageApi"),'
-  )
-  lines.append(
-      '\t\t\tWindowEndRaw = if IsWindowEnd(BQAA_WindowEndDate) then Text.Trim(BQAA_WindowEndDate) else Reject("BQAA_WindowEndDate"),'
-  )
-  lines.append(
-      "\t\t\tNav = GoogleBigQuery.Database([BillingProject = Billing, UseStorageApi = UseStorageApi]){[Name = Billing]}[Data],"
-  )
-  lines.append(
-      '\t\t\tTableRef = "`" & Project & "." & Dataset & "." & Table & "`",'
-  )
-  lines.append(
-      "\t\t\tUtcToday = Date.From(DateTimeZone.SwitchZone(DateTimeZone.UtcNow(), 0)),"
-  )
-  lines.append(
-      "\t\t\tAnchorSql = \"SELECT MAX(IF(partition_id NOT IN ('__NULL__', '__UNPARTITIONED__') AND total_rows > 0, partition_id, NULL)) AS newest_partition, "
-      "COUNTIF(partition_id = '__UNPARTITIONED__' AND total_rows > 0) AS buffered_partitions "
-      'FROM `" & Project & "." & Dataset & ".INFORMATION_SCHEMA.PARTITIONS` WHERE table_name = \'" & Table & "\'",'
-  )
-  lines.append(
-      "\t\t\tParsePartitionDate = (pid as nullable text) as nullable date => "
-      "if pid <> null and Text.Length(pid) >= 8 and Only(Text.Start(pid, 8), Digits) "
-      "then try #date(Number.FromText(Text.Range(pid, 0, 4)), "
-      "Number.FromText(Text.Range(pid, 4, 2)), Number.FromText(Text.Range(pid, 6, 2))) "
-      "otherwise null else null,"
-  )
-  lines.append(
-      "\t\t\tFallbackAnchor = let fb = try Table.First(Value.NativeQuery(Nav, "
-      "\"SELECT DATE(MAX(timestamp), 'UTC') AS newest_date FROM \" & TableRef)) "
-      'otherwise null, raw = if fb <> null then Record.FieldOrDefault(fb, "newest_date", null) '
-      "else null, d = if raw is date then raw else if raw is datetime then Date.From(raw) "
-      "else null in if d <> null then d else UtcToday,"
-  )
-  lines.append(
-      "\t\t\tAutoAnchor = let metaRow = try Table.First(Value.NativeQuery(Nav, AnchorSql)) "
-      "otherwise null, partDate = if metaRow <> null then ParsePartitionDate("
-      'Record.FieldOrDefault(metaRow, "newest_partition", null)) else null, '
-      "buffered = if metaRow <> null then Record.FieldOrDefault(metaRow, "
-      '"buffered_partitions", 0) else 0, resolved = if partDate <> null then '
-      "(if buffered <> null and buffered > 0 and UtcToday > partDate then UtcToday else partDate) "
-      "else FallbackAnchor in resolved,"
-  )
-  lines.append(
-      '\t\t\tAnchor = if Text.Lower(WindowEndRaw) = "auto" then AutoAnchor else ParseIsoDate(WindowEndRaw),'
-  )
-  lines.append("\t\t\tCurrentStart = Date.AddDays(Anchor, -(Lookback - 1)),")
-  lines.append("\t\t\tLoadStart = Date.AddDays(CurrentStart, -Lookback),")
-  lines.append(
-      '\t\t\tDateLit = (d as date) as text => "DATE \'" & Date.ToText(d, [Format = "yyyy-MM-dd", Culture = "en-US"]) & "\'",'
-  )
+  lines.extend(_bqaa_config_preamble_lines())
   lines.append("\t\t\tEventsSelectLines = {")
   for idx, sline in enumerate(select_lines):
     comma = "," if idx < len(select_lines) - 1 else ""
@@ -894,6 +1143,446 @@ def build_model(
           contracts, model_spec
       ),
       "definition/tables/Date.tmdl": _emit_date_tmdl(model_spec),
+  }
+  _assert_tmdl_hygiene(files)
+  return files
+
+
+def _validate_parameters(model_spec: Mapping[str, Any]) -> None:
+  """Validate the 7 shared BQAA_* M parameters."""
+  params = model_spec.get("parameters")
+  if not isinstance(params, list) or len(params) != 7:
+    raise ValueError("Model spec must declare 7 M parameters")
+  param_names = tuple(p.get("name") for p in params)
+  if param_names != PARAMETER_NAMES:
+    raise ValueError(
+        f"Parameter names/order mismatch: expected {PARAMETER_NAMES},"
+        f" got {param_names}"
+    )
+  for p in params:
+    pname = p["name"]
+    default_val = p["default"]
+    if pname in ("BQAA_ProjectId", "BQAA_BillingProjectId"):
+      if not isinstance(
+          default_val, str
+      ) or not pbip_common.PROJECT_RE.fullmatch(default_val):
+        raise ValueError(
+            f"Default for {pname} fails PROJECT_RE: {default_val!r}"
+        )
+    elif pname == "BQAA_DatasetId":
+      if not isinstance(
+          default_val, str
+      ) or not pbip_common.DATASET_RE.fullmatch(default_val):
+        raise ValueError(
+            f"Default for {pname} fails DATASET_RE: {default_val!r}"
+        )
+    elif pname == "BQAA_TableId":
+      if not isinstance(default_val, str) or not pbip_common.TABLE_RE.fullmatch(
+          default_val
+      ):
+        raise ValueError(f"Default for {pname} fails TABLE_RE: {default_val!r}")
+    elif pname == "BQAA_WindowEndDate":
+      if default_val != "auto":
+        if not isinstance(default_val, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", default_val
+        ):
+          raise ValueError(
+              f"Default for {pname} must be 'auto' or YYYY-MM-DD:"
+              f" {default_val!r}"
+          )
+        try:
+          datetime.date.fromisoformat(default_val)
+        except ValueError:
+          raise ValueError(
+              f"Default for {pname} is not a real calendar date:"
+              f" {default_val!r}"
+          ) from None
+    elif pname == "BQAA_LookbackDays":
+      if (
+          not isinstance(default_val, int)
+          or isinstance(default_val, bool)
+          or not (1 <= default_val <= 366)
+      ):
+        raise ValueError(
+            f"Default for {pname} must be integer 1..366: {default_val!r}"
+        )
+    elif pname == "BQAA_UseStorageApi":
+      if not isinstance(default_val, bool):
+        raise ValueError(
+            f"Default for {pname} must be boolean: {default_val!r}"
+        )
+
+
+def _validate_bqca_model_spec(
+    contracts: Any, model_spec: Mapping[str, Any]
+) -> None:
+  """Validate bqca_semantic_model.yaml against bqca_chart_manifest.yaml."""
+  _validate_parameters(model_spec)
+
+  tables = model_spec.get("tables", {})
+  events_tbl = tables.get("bqca_events_v1", {})
+  cols = events_tbl.get("columns", [])
+  col_names = tuple(c.get("name") for c in cols)
+  if col_names != BQCA_EVENT_COLUMN_NAMES:
+    raise ValueError(
+        "bqca_events_v1 columns mismatch: expected 41 columns"
+        f" {BQCA_EVENT_COLUMN_NAMES}, got {col_names}"
+    )
+  for c in cols:
+    dt = c.get("data_type")
+    if dt not in VALID_TMDL_DATA_TYPES:
+      raise ValueError(
+          f"Invalid TMDL dataType {dt!r} on column {c.get('name')!r}"
+      )
+
+  expected_rel = {
+      "from_table": "bqca_events_v1",
+      "from_column": "event_date",
+      "to_table": "Date",
+      "to_column": "Date",
+  }
+  expected_rels = [expected_rel]
+  rels = model_spec.get("relationships")
+  if rels != expected_rels:
+    raise ValueError(
+        f"BQCA relationships mismatch: expected {expected_rels}, got {rels!r}"
+    )
+
+  measures = model_spec.get("measures")
+  if not isinstance(measures, list) or len(measures) != len(BQCA_MEASURE_NAMES):
+    count = len(measures) if isinstance(measures, list) else 0
+    raise ValueError(
+        f"Expected {len(BQCA_MEASURE_NAMES)} measures in"
+        f" bqca_semantic_model.yaml, got {count}"
+    )
+  m_names = tuple(m.get("name") for m in measures)
+  if m_names != BQCA_MEASURE_NAMES:
+    raise ValueError(
+        f"BQCA measure names/order mismatch: expected {BQCA_MEASURE_NAMES},"
+        f" got {m_names}"
+    )
+
+  manifest_comp_ids = {
+      c["id"] for c in contracts.manifest.get("components", []) if "id" in c
+  }
+  for m in measures:
+    mname = m["name"]
+    dax = m.get("dax", "")
+    if not isinstance(dax, str) or not dax.strip() or "\n" in dax:
+      raise ValueError(
+          f"Measure {mname!r} must have a non-empty single-line DAX expression"
+      )
+    if "DISTINCTCOUNT(" in dax:
+      raise ValueError(
+          f"Measure {mname!r} uses DISTINCTCOUNT(; must use"
+          " DISTINCTCOUNTNOBLANK("
+      )
+    if "tool" in mname.lower():
+      raise ValueError(f"BQCA model must not define tool measure {mname!r}")
+    folder = m.get("display_folder")
+    if folder not in ("Base", "Scorecards", "Charts"):
+      raise ValueError(
+          f"Measure {mname!r} has invalid display_folder {folder!r}"
+      )
+    comps = m.get("bqca_components")
+    if not isinstance(comps, list) or not comps:
+      raise ValueError(
+          f"Measure {mname!r} must cite at least one bqca_components id"
+      )
+    for cid in comps:
+      if cid not in manifest_comp_ids:
+        raise ValueError(
+            f"Measure {mname!r} cites unknown BQCA component {cid!r}"
+        )
+
+  inferred_types = infer_comparison_types(measures)
+  for m in measures:
+    mname = m["name"]
+    ctype = m.get("comparison_type")
+    if ctype not in COMPARISON_TYPES:
+      raise ValueError(
+          f"Measure {mname!r} must declare comparison_type 'int' or 'float',"
+          f" got {ctype!r}"
+      )
+    fmt = m.get("format_string")
+    allowed = (INT_FORMAT_STRING,) if ctype == "int" else FLOAT_FORMAT_STRINGS
+    if fmt not in allowed:
+      raise ValueError(
+          f"Measure {mname!r} has comparison_type {ctype!r} but format_string"
+          f" {fmt!r}; expected one of {allowed}"
+      )
+    if inferred_types[mname] != ctype:
+      raise ValueError(
+          f"Measure {mname!r} declares comparison_type {ctype!r}, but its DAX"
+          f" is {inferred_types[mname]!r}-shaped"
+      )
+
+
+def _emit_bqca_model_tmdl(model_spec: Mapping[str, Any]) -> str:
+  model_cfg = model_spec.get("model", {})
+  model_name = model_cfg.get("name", "Model")
+  culture = model_cfg.get("culture", "en-US")
+  ds_version = model_cfg.get(
+      "default_power_bi_data_source_version", "powerBI_V3"
+  )
+  lines = [
+      f"model {_quote_tmdl_name(model_name)}",
+      f"\tculture: {culture}",
+      f"\tdefaultPowerBIDataSourceVersion: {ds_version}",
+      "",
+      "ref table bqca_events_v1",
+      "ref table Date",
+  ]
+  return "\n".join(lines) + "\n"
+
+
+def _emit_bqca_expressions_tmdl(
+    contracts: Any, model_spec: Mapping[str, Any]
+) -> str:
+  """Emit expressions.tmdl for the BQCA semantic model."""
+  lines: list[str] = []
+  for param in model_spec["parameters"]:
+    pname = param["name"]
+    m_type = param["m_type"]
+    default_lit = _format_m_parameter_default(param)
+    desc = param.get("description", "")
+    for raw_p in PARAMETER_NAMES:
+      if raw_p in desc:
+        raise ValueError(
+            f"Parameter description must not contain raw parameter name {raw_p}"
+        )
+    if desc:
+      lines.append(f"/// {desc}")
+    lines.append(
+        f"expression {pname} = {default_lit} meta "
+        f'[IsParameterQuery=true, Type="{m_type}",'
+        " IsParameterQueryRequired=true]"
+    )
+    lines.append(
+        f"\tlineageTag: {pbip_common.stable_uuid('bqca-expression', pname)}"
+    )
+    lines.append("")
+
+  prefix_lines, suffix_lines = bqca_events_sql_parts(contracts)
+  config_tag = pbip_common.stable_uuid("bqca-expression", "BQAA_Config")
+
+  lines.append(
+      "/// Shared BQCA configuration, parameter validation, partition anchor,"
+      " and SQL builder."
+  )
+  lines.append("expression BQAA_Config =")
+  lines.extend(_bqaa_config_preamble_lines())
+  lines.append("\t\t\tEventsPrefixLines = {")
+  for idx, sline in enumerate(prefix_lines):
+    comma = "," if idx < len(prefix_lines) - 1 else ""
+    lines.append(f'\t\t\t\t"{escape_m_string(sline)}"{comma}')
+  lines.append("\t\t\t},")
+  lines.append("\t\t\tEventsSuffixLines = {")
+  for idx, sline in enumerate(suffix_lines):
+    comma = "," if idx < len(suffix_lines) - 1 else ""
+    lines.append(f'\t\t\t\t"{escape_m_string(sline)}"{comma}')
+  lines.append("\t\t\t},")
+  lines.append(
+      '\t\t\tEventsSql = Text.Combine(EventsPrefixLines & {"  FROM " &'
+      " TableRef, "
+      '"  WHERE timestamp >= TIMESTAMP(" & DateLit(LoadStart) & ", \'UTC\')", '
+      '"    AND timestamp < TIMESTAMP(DATE_ADD(" & DateLit(Anchor) &'
+      ' ", INTERVAL 1 DAY), \'UTC\')"} & EventsSuffixLines, "#(lf)")'
+  )
+  lines.append("\t\tin")
+  lines.append(
+      "\t\t\t[Nav = Nav, TableRef = TableRef, Anchor = Anchor, "
+      "CurrentStart = CurrentStart, LoadStart = LoadStart, "
+      "Lookback = Lookback, EventsSql = EventsSql]"
+  )
+  lines.append(f"\tlineageTag: {config_tag}")
+
+  return "\n".join(lines) + "\n"
+
+
+def _emit_bqca_events_v1_tmdl(model_spec: Mapping[str, Any]) -> str:
+  """Emit tables/bqca_events_v1.tmdl with 41 columns and 45 measures."""
+  events_tbl = model_spec["tables"]["bqca_events_v1"]
+  columns = events_tbl["columns"]
+  measures = model_spec["measures"]
+
+  table_tag = pbip_common.stable_uuid("bqca-table", "bqca_events_v1")
+  lines: list[str] = [
+      (
+          "/// BQCA Prompt & Response Logging projection over the BQAA event"
+          " table."
+      ),
+      "table bqca_events_v1",
+      f"\tlineageTag: {table_tag}",
+      "",
+  ]
+
+  for m in measures:
+    mname = m["name"]
+    dax = m["dax"]
+    fmt = m["format_string"]
+    folder = m["display_folder"]
+    comps = ", ".join(m["bqca_components"])
+    lines.append(f"\t/// measure {mname} — BQCA components: {comps}")
+    lines.append(f"\tmeasure {_quote_tmdl_name(mname)} = {dax}")
+    lines.append(f"\t\tformatString: {fmt}")
+    lines.append(f"\t\tdisplayFolder: {folder}")
+    lines.append(
+        "\t\tlineageTag:"
+        f" {pbip_common.stable_uuid('bqca-measure', 'bqca_events_v1', mname)}"
+    )
+    lines.append("")
+
+  for col in columns:
+    cname = col["name"]
+    dtype = col["data_type"]
+    fmt = col.get("format_string")
+    is_hidden = bool(col.get("is_hidden", False))
+    lines.append(
+        f"\t/// Column {cname} — sourceColumn={cname} dataType={dtype}"
+    )
+    lines.append(f"\tcolumn {_quote_tmdl_name(cname)}")
+    lines.append(f"\t\tdataType: {dtype}")
+    if is_hidden:
+      lines.append("\t\tisHidden")
+    if fmt:
+      lines.append(f"\t\tformatString: {fmt}")
+    lines.append(
+        "\t\tlineageTag:"
+        f" {pbip_common.stable_uuid('bqca-column', 'bqca_events_v1', cname)}"
+    )
+    lines.append("\t\tsummarizeBy: none")
+    lines.append(f"\t\tsourceColumn: {cname}")
+    lines.append("")
+
+  lines.append("\tpartition bqca_events_v1 = m")
+  lines.append("\t\tmode: import")
+  lines.append("\t\tsource =")
+  lines.append("\t\t\t\tlet")
+  lines.append("\t\t\t\t\tConfig = BQAA_Config,")
+  lines.append(
+      "\t\t\t\t\tRaw = Value.NativeQuery(Config[Nav], Config[EventsSql]),"
+  )
+  lines.append(
+      '\t\t\t\t\tUtc = Table.TransformColumns(Raw, {{"timestamp", '
+      "each if _ is datetimezone then"
+      " DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) "
+      'else _, type datetime}, {"event_hour", '
+      "each if _ is datetimezone then"
+      " DateTimeZone.RemoveZone(DateTimeZone.ToUtc(_)) "
+      "else _, type datetime}}),"
+  )
+  lines.append(
+      "\t\t\t\t\tWithUnknownModel = Table.ReplaceValue(Utc, each"
+      " [model_version], each if ([model_version] = null or ([model_version]"
+      ' is text and Text.Trim([model_version]) = "")) and ([event_type] ='
+      ' "LLM_RESPONSE" or [total_tokens] <> null) then "unknown" else'
+      ' [model_version], Replacer.ReplaceValue, {"model_version"}),'
+  )
+  lines.append(
+      "\t\t\t\t\tWithUnknownReason = Table.ReplaceValue(WithUnknownModel,"
+      " each [embedding_suggestion_reason], each if"
+      " ([embedding_suggestion_reason] = null or"
+      " ([embedding_suggestion_reason] is text and"
+      ' Text.Trim([embedding_suggestion_reason]) = "")) and ([event_type] ='
+      ' "EMBEDDING_SUGGESTION" or [similar_queries_count] <> null) then'
+      ' "unknown" else [embedding_suggestion_reason], Replacer.ReplaceValue,'
+      ' {"embedding_suggestion_reason"}),'
+  )
+  lines.append(
+      "\t\t\t\t\tTyped = Table.TransformColumnTypes(WithUnknownReason, {"
+  )
+  for idx, col in enumerate(columns):
+    cname = col["name"]
+    m_type = col["m_type"]
+    comma = "," if idx < len(columns) - 1 else ""
+    lines.append(f'\t\t\t\t\t\t{{"{cname}", {m_type}}}{comma}')
+  lines.append("\t\t\t\t\t})")
+  lines.append("\t\t\t\tin")
+  lines.append("\t\t\t\t\tTyped")
+
+  return "\n".join(lines) + "\n"
+
+
+def _emit_bqca_date_tmdl(model_spec: Mapping[str, Any]) -> str:
+  """Emit tables/Date.tmdl for BQCA with distinct deterministic UUIDs."""
+  date_tbl = model_spec["tables"]["Date"]
+  columns = date_tbl["columns"]
+  lines: list[str] = [
+      "/// Contiguous UTC calendar covering the 2L loaded window.",
+      "table Date",
+      f"\tlineageTag: {pbip_common.stable_uuid('bqca-table', 'Date')}",
+      f"\tdataCategory: {date_tbl.get('data_category', 'Time')}",
+      "",
+  ]
+
+  for col in columns:
+    cname = col["name"]
+    dtype = col["data_type"]
+    fmt = col.get("format_string")
+    is_key = bool(col.get("is_key", False))
+    lines.append(
+        f"\t/// Column {cname} — sourceColumn={cname} dataType={dtype}"
+    )
+    lines.append(f"\tcolumn {_quote_tmdl_name(cname)}")
+    lines.append(f"\t\tdataType: {dtype}")
+    if is_key:
+      lines.append("\t\tisKey")
+    if fmt:
+      lines.append(f"\t\tformatString: {fmt}")
+    lines.append(
+        "\t\tlineageTag:"
+        f" {pbip_common.stable_uuid('bqca-column', 'Date', cname)}"
+    )
+    lines.append("\t\tsummarizeBy: none")
+    lines.append(f"\t\tsourceColumn: {cname}")
+    lines.append("")
+
+  lines.append("\tpartition Date = m")
+  lines.append("\t\tmode: import")
+  lines.append("\t\tsource =")
+  lines.append("\t\t\t\tlet")
+  lines.append("\t\t\t\t\tConfig = BQAA_Config,")
+  lines.append(
+      "\t\t\t\t\tDays = Duration.Days(Config[Anchor] - Config[LoadStart]) + 1,"
+  )
+  lines.append(
+      "\t\t\t\t\tDates = List.Dates(Config[LoadStart], Days,"
+      " #duration(1, 0, 0, 0)),"
+  )
+  lines.append(
+      "\t\t\t\t\tT = Table.FromList(Dates, Splitter.SplitByNothing(),"
+      " type table [Date = date]),"
+  )
+  lines.append(
+      '\t\t\t\t\tW = Table.AddColumn(T, "Window", '
+      'each if [Date] >= Config[CurrentStart] then "Current" else "Prior",'
+      " type text)"
+  )
+  lines.append("\t\t\t\tin")
+  lines.append("\t\t\t\t\tW")
+
+  return "\n".join(lines) + "\n"
+
+
+def build_bqca_model(
+    contracts: Any, model_spec: Mapping[str, Any]
+) -> dict[str, str]:
+  """Build all TMDL files for BQAA_BQCA_Analytics.SemanticModel/definition/."""
+  pbip_common.validate_bqca_contracts(contracts)
+  _validate_bqca_model_spec(contracts, model_spec)
+
+  files: dict[str, str] = {
+      "definition/database.tmdl": _emit_database_tmdl(model_spec),
+      "definition/model.tmdl": _emit_bqca_model_tmdl(model_spec),
+      "definition/expressions.tmdl": _emit_bqca_expressions_tmdl(
+          contracts, model_spec
+      ),
+      "definition/relationships.tmdl": _emit_relationships_tmdl(model_spec),
+      "definition/tables/bqca_events_v1.tmdl": _emit_bqca_events_v1_tmdl(
+          model_spec
+      ),
+      "definition/tables/Date.tmdl": _emit_bqca_date_tmdl(model_spec),
   }
   _assert_tmdl_hygiene(files)
   return files
