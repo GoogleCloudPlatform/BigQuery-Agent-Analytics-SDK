@@ -256,9 +256,12 @@ def _make_bloated_trace(*, tail_error: str = "CARD_EXPIRED") -> dict:
   }
 
 
-def _round_13_large_log_payload(message: str) -> str:
+def _round_13_large_log_payload(
+    message: str, *, ascii_padding: bool = False
+) -> str:
   """Builds the reviewer's 2,100-row fallback fixture."""
-  rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2099)]
+  prefix = "job" if ascii_padding else "✅ job"
+  rows = [json.dumps({"msg": f"{prefix} {i}"}) for i in range(2099)]
   rows.append(json.dumps({"msg": message}))
   return json.dumps({"log": "\n".join(rows)})
 
@@ -302,13 +305,16 @@ def test_round_13_auth_scheme_line_break_redacts_next_secret_value() -> None:
         "API key 🔑: ",
     ),
 )
+@pytest.mark.parametrize("ascii_padding", (False, True))
 def test_round_15_large_log_cross_line_and_spaced_label_redacts(
-    prefix: str,
+    prefix: str, ascii_padding: bool
 ) -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
   marker = "R15LargeLogCanary739X"
-  raw = _round_13_large_log_payload(prefix + marker)
+  raw = _round_13_large_log_payload(
+      prefix + marker, ascii_padding=ascii_padding
+  )
   trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
   outputs = {
       "text": te_mod.scrub_sensitive_text(raw),
@@ -414,11 +420,16 @@ def test_round_13_pem_fragments_accept_form_feed_and_nel_boundaries() -> None:
       assert "AAKCAQEA" not in output, (repr(separator), path)
 
 
-def test_round_13_supplementary_key_connector_split_fails_closed() -> None:
+@pytest.mark.parametrize("ascii_padding", (False, True))
+def test_round_13_supplementary_key_connector_split_fails_closed(
+    ascii_padding: bool,
+) -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
   marker = "R13KeyConnectorCanary"
-  raw = _round_13_large_log_payload(f"password 🔑: {marker}")
+  raw = _round_13_large_log_payload(
+      f"password 🔑: {marker}", ascii_padding=ascii_padding
+  )
   trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
   assert marker not in te_mod.scrub_sensitive_text(raw)
   assert marker not in te_mod.scrub_sensitive_data(raw)
@@ -536,11 +547,40 @@ def test_round_14_fallback_kv_protected_boundary_fails_closed() -> None:
 @pytest.mark.parametrize(
     ("message", "expected"),
     (
-        ("password🔑: R15SplitCanary", "password🔑: [REDACTED]"),
-        ("🔑 password: R15PrecedesCanary", "🔑 password: [REDACTED]"),
+        ("password🔑: R15SplitCanary", "[REDACTED]"),
+        ("🔑 password: R15PrecedesCanary", "[REDACTED]"),
         (
             "event=🔑 password: R15PrecedesCanary status=ok",
-            "event=🔑 password: [REDACTED] status=ok",
+            "event=[REDACTED]",
+        ),
+        (
+            "Authorization 🔑: Bearer R16BearerCanary",
+            "[REDACTED]",
+        ),
+        (
+            r"Authorization 🔑: Bearer abc\/R16SlashTail",
+            "[REDACTED]",
+        ),
+        (
+            "Proxy-Authorization🔑: Basic UjE2QmFzaWNDYW5hcnk=",
+            "[REDACTED]",
+        ),
+        (
+            "password🔑: Bearer R16PasswordSchemeCanary",
+            "[REDACTED]",
+        ),
+        (
+            "api_key🔑: Basic UjE2QXBpS2V5Q2FuYXJ5",
+            "[REDACTED]",
+        ),
+        (
+            "X-Api-Key🔑: Bearer R16XApiSchemeCanary",
+            "[REDACTED]",
+        ),
+        (
+            "password🔑: -----BEGIN PRIVATE KEY-----\n"
+            "MIIEOWIBAAKCAQEA\n-----END PRIVATE KEY-----",
+            "[REDACTED]",
         ),
     ),
 )
@@ -554,6 +594,757 @@ def test_round_15_large_json_supplementary_kv_is_value_scoped(
   parsed = json.loads(output)
   assert parsed["pad"] == "x" * 140_000
   assert parsed["msg"] == expected
+
+
+@pytest.mark.parametrize(
+    "following",
+    (
+        r"X-Api-Key:\tR16NextLabelSecret",
+        r"Password is\tR16NextLabelSecret",
+        "API key: R16NextLabelSecret",
+        "Credentials are R16NextLabelSecret",
+    ),
+)
+@pytest.mark.parametrize("scheme", ("Bearer", "Basic"))
+def test_round_16_empty_scheme_preserves_and_scrubs_full_next_label(
+    following: str, scheme: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = rf"Authorization: {scheme}\r\n{following}"
+  for path, output in _raw_text_path_outputs(te_mod, value).items():
+    assert "R16NextLabelSecret" not in output, (scheme, following, path)
+  raw = _round_13_large_log_payload(value, ascii_padding=True)
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  for path, output in {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }.items():
+    assert "R16NextLabelSecret" not in output, (scheme, following, path)
+
+
+def test_round_16_json_escaped_slash_stays_inside_bearer_token() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [json.dumps({"step": i}) for i in range(33)]
+  rows.append(json.dumps({"msg": r"Bearer abc\/R16SlashTokenTail"}))
+  raw = "\n".join(rows)
+  assert "R16SlashTokenTail" not in te_mod.scrub_sensitive_text(raw)
+
+
+@pytest.mark.parametrize(
+    ("message", "secret"),
+    (
+        ("Authorization 🔑: Bearer R16RecordBearer", "R16RecordBearer"),
+        ("Authorization 🔑: Basic UjE2UmVjb3JkQmFzaWM=", "UjE2UmVjb3Jk"),
+        (
+            "password🔑: -----BEGIN PRIVATE KEY-----\n"
+            "MIIEOWIBAAKCAQEA\n-----END PRIVATE KEY-----",
+            "MIIEOWIBAAKCAQEA",
+        ),
+    ),
+)
+def test_round_16_record_threshold_scheme_and_pem_spans_redact(
+    message: str, secret: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [json.dumps({"step": i}) for i in range(33)]
+  rows.append(json.dumps({"msg": message}))
+  output = te_mod.scrub_sensitive_text("\n".join(rows))
+  assert secret not in output
+  assert len(output.splitlines()) == 34
+
+
+def test_round_16_nested_json_emoji_scheme_escaped_slash_redacts() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  raw = json.dumps(
+      {
+          "msg": json.dumps(
+              {"v": r"Proxy-Authorization🔑: Bearer nested\/R16NestedTail"}
+          )
+      }
+  )
+  output = te_mod.scrub_sensitive_text(raw)
+  assert "R16NestedTail" not in output
+  assert json.loads(json.loads(output)["msg"])["v"] == "[REDACTED]"
+
+
+def test_round_16_empty_emoji_field_keeps_following_json_record() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [json.dumps({"step": i}) for i in range(32)]
+  rows.extend(
+      (
+          json.dumps({"msg": "API key 🔑:"}),
+          json.dumps({"error": "CARD_EXPIRED"}),
+      )
+  )
+  output = te_mod.scrub_sensitive_text("\n".join(rows))
+  parsed = [json.loads(row) for row in output.splitlines()]
+  assert parsed[-2] == {"msg": "API key 🔑:"}
+  assert parsed[-1] == {"error": "CARD_EXPIRED"}
+
+
+def test_round_16_escaped_scheme_keeps_status_assignment() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = r"Auth scheme: Basic\nstatus=CARD_EXPIRED"
+  for path, output in _raw_text_path_outputs(te_mod, value).items():
+    if path == "large_member_525k":
+      continue
+    assert "status=CARD_EXPIRED" in output, path
+
+
+@pytest.mark.parametrize(
+    "message",
+    (
+        "password🔑\t:\tR16EmojiTabSecret",
+        "password🔑 is R16EmojiWordSecret",
+        "API key 🔑 is R16EmojiWordSecret",
+    ),
+)
+def test_round_16_large_emoji_label_connectors_redact(message: str) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  raw = json.dumps({"pad": "x" * 525_312, "msg": message})
+  output = json.loads(te_mod.scrub_sensitive_text(raw))
+  assert "R16Emoji" not in output["msg"]
+  assert output["pad"] == "x" * 525_312
+
+
+def test_round_16_cross_line_scheme_credential_uses_anchored_label_gate() -> (
+    None
+):
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  credential = "dXNlcjpwd2QxMjM="
+  value = "padding " * 40 + f"Authorization: Basic\n{credential} expired"
+  assert credential not in te_mod.scrub_sensitive_text(value)
+  with mock.patch.object(
+      te_mod,
+      "_is_anchored_sensitive_scheme_label",
+      te_mod.is_sensitive_key,
+  ):
+    assert credential in te_mod.scrub_sensitive_text(value)
+
+
+def test_round_16_double_escaped_pem_truncation_drops_numeric_tail() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = (
+      r"{\"a\": \"-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQEA\n"
+      r"404\nError: failed \"ok\" DEK-Info: AES-128-CBC"
+  )
+  output = te_mod.scrub_sensitive_text(value)
+  assert "MIIEOWIBAAKCAQEA" not in output
+  assert "404" not in output
+  assert "Error: failed" in output
+
+
+@pytest.mark.parametrize("separator", ("\f", "\x85"))
+def test_round_16_pem_boundary_before_diagnostic_drops_fragment(
+    separator: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = (
+      "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQEA"
+      + separator
+      + "Error: failed"
+  )
+  for path, output in _raw_text_path_outputs(te_mod, value).items():
+    assert "MIIEOWIBAAKCAQEA" not in output, (repr(separator), path)
+    if path == "large_member_525k":
+      continue
+    assert "Error: failed" in output, (repr(separator), path)
+
+
+def test_round_16_repository_qualified_import_uses_sibling_package() -> None:
+  source_root = DEMO_DIR.parents[1]
+  module_name = (
+      "examples.combined_cuj_trace_search_demo.analytics.trajectory_extractor"
+  )
+  env = os.environ.copy()
+  env["PYTHONPATH"] = str(source_root)
+  result = subprocess.run(
+      [sys.executable, "-c", f"import {module_name}"],
+      cwd=tempfile.gettempdir(),
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
+
+
+def test_round_16_pem_quote_backslash_runs_are_linear() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  for size in (20_000, 50_000):
+    value = (
+        'log: -----BEGIN PRIVATE KEY-----\\nMIIEOWIBAAKCAQEA\\n404\\nError: failed"'
+        + "\\" * size
+        + "z"
+    )
+    output, elapsed = _timed_scrub_median_sec(
+        te_mod.scrub_sensitive_text, value, trials=1
+    )
+    assert "MIIEOWIBAAKCAQEA" not in output
+    assert elapsed < 2.0, (size, elapsed)
+
+
+def test_round_16_long_word_before_emoji_label_is_bounded() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = ("w " * 64) + ("x" * (1024 * 1024)) + r"\ud83d\udd11: v"
+  _, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert elapsed < 5.0, elapsed
+
+
+def test_round_16_dense_words_and_emoji_labels_are_bounded() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  parts: list[str] = []
+  total = 0
+  state = 1
+  while total < 1024 * 1024:
+    words: list[str] = []
+    for _ in range(48):
+      state = (state * 1_103_515_245 + 12_345) & 0x7FFFFFFF
+      words.append(chr(97 + state % 26) + chr(97 + (state // 26) % 26))
+    line = " ".join(words) + r" k\ud83d\udd11: v\n"
+    parts.append(line)
+    total += len(line)
+  value = "".join(parts)[: 1024 * 1024]
+  _, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert elapsed < 5.0, elapsed
+
+
+@pytest.mark.parametrize(
+    "message",
+    (
+        "Bearer abcdef🔑password: R16bEscapedSchemeSecret",
+        "Bearer abcdef🔑secret is R16bEscapedSchemeSecret",
+        r"Bearer abcdef\/🔑password: R16bEscapedSchemeSecret",
+    ),
+)
+def test_round_16b_escaped_scheme_token_stops_before_surrogate_label(
+    message: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [json.dumps({"step": i}) for i in range(33)]
+  rows.append(json.dumps({"msg": message}))
+  output = te_mod.scrub_sensitive_text("\n".join(rows))
+  assert "R16bEscapedSchemeSecret" not in output
+
+
+def test_round_16b_large_fallback_protects_surrogate_before_scheme_rules() -> (
+    None
+):
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  message = "Authorization: Bearer abc🔑password: R16bFallbackSecret"
+  raw = _round_13_large_log_payload(message, ascii_padding=True)
+  assert "R16bFallbackSecret" not in te_mod.scrub_sensitive_text(raw)
+
+
+def test_round_16b_cross_line_scheme_label_check_is_anchored() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R16bCrossLineToken123"
+  value = "padding " * 40 + f"Authorization: Bearer\r\n{marker} note token: abc"
+  assert marker not in te_mod.scrub_sensitive_text(value)
+
+
+@pytest.mark.parametrize("separator", ("\f", "\x85"))
+def test_round_16b_pem_soft_separator_runs_are_linear(separator: str) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "-----BEGIN PRIVATE KEY-----\nMIIEOWIBAAKCAQEA" + separator * 40_000
+  output, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert "MIIEOWIBAAKCAQEA" not in output
+  assert elapsed < 2.0, (repr(separator), elapsed)
+
+
+@pytest.mark.parametrize(
+    "remainder",
+    (
+        r'", "b": "\\nPassword',
+        r'", "b": "\\nBearer x',
+        r'", "b": "\\\\nToken',
+        r'", "b": "\\tSecret',
+    ),
+)
+def test_round_16b_pem_quote_even_escape_runs_expose_markers(
+    remainder: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  text = "MIIEOWIBAAKCAQEA" + remainder
+  assert not te_mod._pem_quote_is_clean_json_termination(text, 16, len(text))
+
+
+def test_round_16b_overlong_surrogate_split_label_fails_closed() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R16bLongLabelSecret"
+  value = "padding " * 40 + "x" * 200 + rf"_password\ud83d\udd11: {marker}"
+  assert marker not in te_mod.scrub_sensitive_text(value)
+
+
+def test_round_16b_scheme_following_status_allowlist_is_value_scoped() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  secret = "R16bStateSecret"
+  value = "padding " * 40 + f"Authorization: Bearer\r\nstate={secret}"
+  assert secret not in te_mod.scrub_sensitive_text(value)
+
+  lowercase_secret = "topsecret"
+  value = "padding " * 40 + (
+      f"Authorization: Bearer\r\nstatus={lowercase_secret}"
+  )
+  assert lowercase_secret not in te_mod.scrub_sensitive_text(value)
+
+  diagnostic = "padding " * 40 + "Authorization: Bearer\r\nstatus=CARD_EXPIRED"
+  assert "status=CARD_EXPIRED" in te_mod.scrub_sensitive_text(diagnostic)
+
+
+def test_round_16b_escaped_unicode_scheme_keeps_authorization_prefix() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = r"Authorization: Bearer abcdef\ud83d\udd11 done"
+  output = te_mod.scrub_sensitive_text(value)
+  assert output == "[REDACTED]"
+
+
+def test_round_16b_raw_emoji_scheme_token_keeps_following_label_scannable() -> (
+    None
+):
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R16bRawEmojiSecret"
+  value = f"Authorization: Bearer abc🔑password: {marker}"
+  output = te_mod.scrub_sensitive_text(value)
+  assert marker not in output
+  assert output == "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "credential",
+    (
+        "Authorization: Token user:R16dColonSecret",
+        "Authorization: Bearer abc%R16dPercentSecret",
+        "Authorization: Token tok@R16dAtSecret",
+        "Authorization: Bearer abcdéR16dUnicodeSecret",
+    ),
+)
+def test_round_16d_scheme_tokens_run_to_structural_delimiter(
+    credential: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  assert "R16d" not in te_mod.scrub_sensitive_text(credential)
+  rows = [json.dumps({"step": i}) for i in range(33)]
+  rows.append(json.dumps({"msg": credential}))
+  assert "R16d" not in te_mod.scrub_sensitive_text("\n".join(rows))
+
+
+def test_round_16d_scheme_equals_run_is_linear() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "Bearer abcdef" + "=" * 32_000 + r"\/R16dEqTail"
+  output, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert "R16dEqTail" not in output
+  assert elapsed < 2.0, elapsed
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "Authorization: Bearer\r\nR16dCrossLine password: hunter2",
+        "Authorization: Bearer\\r\\nR16dEscapedCross api_key=abc",
+        "Authorization: Basic\nR16dSecretCross secret is abc",
+    ),
+)
+def test_round_16d_cross_line_candidate_is_not_a_later_label(
+    value: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  assert "R16d" not in te_mod.scrub_sensitive_text(value)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    (
+        "status=JBSWY3DPEHPK3PXPR9",
+        "error=R16DUPPERSECRETTOKEN",
+        "reason=ABCDEFGHIJKLMNOP",
+    ),
+)
+def test_round_16d_status_allowlist_rejects_secret_shaped_values(
+    assignment: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  output = te_mod.scrub_sensitive_text(
+      "padding " * 40 + "Authorization: Bearer\r\n" + assignment
+  )
+  assert assignment not in output
+  safe = "padding " * 40 + "Authorization: Bearer\r\nstatus=CARD_EXPIRED"
+  assert "status=CARD_EXPIRED" in te_mod.scrub_sensitive_text(safe)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        r"Bearer R16dUnicodeSecretABC\u00e9 done",
+        r"Authorization: Bearer R16dAuthSecretABC\u0041 done",
+    ),
+)
+def test_round_16d_unicode_escape_terminates_scheme_token(value: str) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  assert "R16d" not in te_mod.scrub_sensitive_text(value)
+
+
+def test_round_16d_surrogate_mask_exhaustion_fails_closed() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R16dMaskExhaustionSecret"
+  value = "padding " * 40 + rf"password\ud83d\udd11: {marker} `^|!%?&"
+  assert marker not in te_mod.scrub_sensitive_text(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "Authorization: Bearer eyJsecretTOKENvalue_password: x",
+        "Bearer abcdefghij🔑password: hunter2",
+    ),
+)
+def test_round_16e_scheme_label_gate_requires_an_exact_label(
+    value: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  output = te_mod.scrub_sensitive_text(value)
+  assert "eyJsecretTOKENvalue" not in output
+  assert "hunter2" not in output
+
+
+def test_round_16e_private_use_character_is_not_a_token_delimiter() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "R16ePrivateUseSecret"
+  output = te_mod.scrub_sensitive_text(
+      f"Authorization: Bearer abc\ue000{marker}"
+  )
+  assert marker not in output
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    (
+        ("Basic auth failed for user", "Basic auth failed for user"),
+        ("Bearer token is invalid", "Bearer token is [REDACTED]"),
+        ("Bearer of bad news", "Bearer of bad news"),
+        ("Bearer [REDACTED].", "Bearer [REDACTED]."),
+    ),
+)
+def test_round_16e_bare_scheme_prose_uses_head_token_rule(
+    value: str, expected: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  assert te_mod.scrub_sensitive_text(value) == expected
+
+
+def test_round_16e_surrogate_scheme_redaction_preserves_surrounding_text() -> (
+    None
+):
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "status ok 😀 Bearer abcdef😀x"
+  assert te_mod.scrub_sensitive_text(value) == "status ok 😀 [REDACTED]"
+
+
+def test_round_16e_cross_line_multiword_probe_is_linear() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "Bearer\nx" + " " * 400_000
+  output, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert output.startswith("Bearer\nx")
+  assert elapsed < 2.0, elapsed
+
+
+def test_round_16e_pem_soft_separator_lines_are_linear() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "-----BEGIN RSA PRIVATE KEY-----\n" + (("MIIB\f" * 819 + "\n") * 40)
+  output, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert "-----BEGIN RSA PRIVATE KEY-----" not in output
+  assert elapsed < 2.0, elapsed
+
+
+def test_round_16e_status_exception_uses_explicit_known_codes() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  secret = "status=SECRETTOKENA"
+  output = te_mod.scrub_sensitive_text(
+      "padding " * 40 + "Authorization: Bearer\r\n" + secret
+  )
+  assert secret not in output
+  safe = "padding " * 40 + "Authorization: Bearer\r\nstatus=CARD_EXPIRED"
+  assert "status=CARD_EXPIRED" in te_mod.scrub_sensitive_text(safe)
+
+
+def test_round_16e_bare_scheme_stops_before_raw_emoji() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "Bearer abcdefgh🔑following word"
+  assert te_mod.scrub_sensitive_text(value) == "[REDACTED]"
+
+
+@pytest.mark.parametrize("row_count", (34, 2100))
+def test_round_16f_empty_scheme_head_keeps_all_json_rows(
+    row_count: int,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  message = "Use Bearer 🔑 tokens; build passed 😀 ok"
+  rows = [json.dumps({"step": i}) for i in range(row_count)]
+  rows[32] = json.dumps({"msg": message})
+  output_rows = [
+      json.loads(row)
+      for row in te_mod.scrub_sensitive_text("\n".join(rows)).splitlines()
+  ]
+  assert len(output_rows) == row_count
+  assert output_rows == [json.loads(row) for row in rows]
+
+
+def test_round_16f_empty_scheme_head_keeps_escaped_prose() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = r"Use Bearer \ud83d\udd11 tokens for auth status=ok"
+  assert te_mod.scrub_sensitive_text(value) == value
+
+
+def test_round_16f_non_label_surrogate_tail_is_redacted() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  marker = "xyzSecretTail"
+  rows = [json.dumps({"msg": f"✅ job {i}"}) for i in range(2100)]
+  rows.append(json.dumps({"msg": f"Authorization: Bearer abc🔑{marker}"}))
+  assert marker not in te_mod.scrub_sensitive_text("\n".join(rows))
+
+
+def test_round_16f_scheme_sensitive_suffix_scan_is_bounded() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "Authorization: Bearer " + "😀a" * 20_000 + " x"
+  output, elapsed = _timed_scrub_median_sec(
+      te_mod.scrub_sensitive_text, value, trials=1
+  )
+  assert "😀a" not in output
+  assert output == "[REDACTED]"
+  assert elapsed < 2.0, elapsed
+
+
+@pytest.mark.parametrize("ascii_padding", (True, False))
+@pytest.mark.parametrize("ensure_ascii", (True, False))
+@pytest.mark.parametrize(
+    "message",
+    (
+        "Authorization: Bearer abc😀R17J1_token=",
+        'password🔑: ",R17J2"',
+        "Authorization: Bearer abc😀db_password: R17J4",
+        "Authorization: Token [REDACTED]R17J5🔑",
+        "Authorization 🔑: Bearer R17P1EAuth",
+        "Proxy-Authorization🔑: Basic UjE3UDEtRQ==R17P1EProxy",
+        "password🔑: Bearer R17P1EPassword",
+        "api_key🔑: Basic R17P1EApiKey",
+        "X-Api-Key🔑: Bearer R17P1EXApiKey",
+    ),
+)
+def test_round_17_surrogate_credentials_redact_record_on_all_paths(
+    message: str, ensure_ascii: bool, ascii_padding: bool
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  prefix = "job" if ascii_padding else "✅ job"
+  rows = [
+      json.dumps({"msg": f"{prefix} {i}"}, ensure_ascii=ensure_ascii)
+      for i in range(33)
+  ]
+  rows.append(json.dumps({"msg": message}, ensure_ascii=ensure_ascii))
+  rows.append(json.dumps({"status": "R17_TAIL_OK"}))
+  raw = "\n".join(rows)
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  outputs = {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }
+  for path, output in outputs.items():
+    assert "R17J" not in output and "R17P1E" not in output, path
+    assert "R17_TAIL_OK" in output, path
+  parsed = [json.loads(row) for row in outputs["text"].splitlines()]
+  assert parsed[-2] == {"msg": "[REDACTED]"}
+  assert parsed[-1] == {"status": "R17_TAIL_OK"}
+  for prose in (
+      "Basic plan enabled",
+      "Basic plan🚀 enabled",
+      "Bearer of good news",
+      "Bearer of🎉 good news",
+      "Use Bearer tokens",
+      "Use Bearer 🔑 tokens",
+  ):
+    assert te_mod.scrub_sensitive_text(prose) == prose
+    assert te_mod.scrub_sensitive_data(prose) == prose
+
+
+@pytest.mark.parametrize("row_count", (34, 2100))
+@pytest.mark.parametrize("ascii_padding", (True, False))
+def test_round_17_rows_after_redacted_record_survive(
+    row_count: int, ascii_padding: bool
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  prefix = "job" if ascii_padding else "✅ job"
+  rows = [json.dumps({"msg": f"{prefix} {i}"}) for i in range(row_count)]
+  rows[32] = json.dumps({"msg": "Authorization: Bearer abc🔑R17RowSecret"})
+  output_rows = [
+      json.loads(row)
+      for row in te_mod.scrub_sensitive_text("\n".join(rows)).splitlines()
+  ]
+  assert len(output_rows) == row_count
+  assert output_rows[32] == {"msg": "[REDACTED]"}
+  assert output_rows[-1] == json.loads(rows[-1])
+
+
+@pytest.mark.parametrize(
+    "label", ("passwd", "pwd", "passphrase", "cookie", "session_id")
+)
+@pytest.mark.parametrize("layout", ("large_json", "ascii_rows", "emoji_rows"))
+def test_round_17b_all_sensitive_surrogate_labels_are_record_scoped(
+    label: str, layout: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  secret = f"R17B_{label.upper()}_SECRET"
+  message = f"{label}🔑: {secret}"
+  if layout == "large_json":
+    raw = json.dumps({"pad": "x" * 140_000, "msg": message})
+  else:
+    prefix = "job" if layout == "ascii_rows" else "✅ job"
+    rows = [json.dumps({"msg": f"{prefix} {i}"}) for i in range(2100)]
+    rows[50] = json.dumps({"msg": message})
+    raw = "\n".join(rows)
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  outputs = {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }
+  for path, output in outputs.items():
+    assert secret not in output, path
+  assert "[REDACTED]" in outputs["text"]
+  assert "[REDACTED]" in outputs["data"]
+
+
+def test_round_17b_even_backslash_run_keeps_following_json_member() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  raw = (
+      '{"pad": "'
+      + "x" * 140_000
+      + '", "msg": "password\\ud83d\\udd11: abc\\\\", '
+      + '"status": "CARD_EXPIRED"}'
+  )
+  output = te_mod.scrub_sensitive_text(raw)
+  parsed = json.loads(output)
+  assert parsed["msg"] == "[REDACTED]"
+  assert parsed["status"] == "CARD_EXPIRED"
+
+
+def test_round_17b_plain_log_quotes_do_not_create_json_member_scope() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [f'job "before", "ok" {i}' for i in range(2100)]
+  rows[50] = "password🔑: R17BPlainSecret"
+  rows[51] = "status=CARD_EXPIRED"
+  rows[52] = 'event "after", "ok"'
+  output = te_mod.scrub_sensitive_text("\n".join(rows))
+  output_rows = output.splitlines()
+  assert "R17BPlainSecret" not in output
+  assert output_rows[50] == "[REDACTED]"
+  assert output_rows[51] == "status=CARD_EXPIRED"
+  assert output_rows[52] == rows[52]
+  assert len(output_rows) == len(rows)
+
+
+@pytest.mark.parametrize("line_break", ("\n", "\r\n", "\u2028", "\u2029"))
+def test_round_17c_raw_line_break_ends_surrogate_json_member_scope(
+    line_break: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  secret = "R17C_RAW_SECRET"
+  raw = line_break.join((f'status: "password🔑: {secret}', "NEXT_ROW", 'end"}'))
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  outputs = {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }
+  for path, output in outputs.items():
+    assert secret not in output, path
+    assert "NEXT_ROW" in output, path
+  assert outputs["text"] == line_break.join(
+      ('status: "[REDACTED]', "NEXT_ROW", 'end"}')
+  )
+  assert outputs["data"] == outputs["text"]
+
+
+def test_round_17c_json_escaped_newline_stays_in_surrogate_member() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  secret = "R17C_ESCAPED_SECRET"
+  raw = json.dumps(
+      {"status": f"password🔑: {secret}\nend", "next": "NEXT_ROW"},
+      ensure_ascii=False,
+  )
+  trace = {"turns": [{"events": [{"content": {"parts": [{"text": raw}]}}]}]}
+  outputs = {
+      "text": te_mod.scrub_sensitive_text(raw),
+      "data": te_mod.scrub_sensitive_data(raw),
+      "s3": te_mod.extract_s3_outcome_first(trace),
+  }
+  for path, output in outputs.items():
+    assert secret not in output, path
+    assert "NEXT_ROW" in output, path
+  for path in ("text", "data"):
+    assert json.loads(outputs[path]) == {
+        "status": "[REDACTED]\nend",
+        "next": "NEXT_ROW",
+    }
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -651,7 +1442,7 @@ def test_surrogate_prefixed_labels_are_redacted() -> None:
     raw = json.dumps({"msg": "🔑" + label + marker})
     output = json.loads(te_mod.scrub_sensitive_text(raw))["msg"]
     assert marker not in output
-    assert output.startswith("🔑" + label.split(":", 1)[0] + ":")
+    assert output == "[REDACTED]"
 
   marker = "ReviewCanaryLargeLabels42"
   value = "INFO request completed successfully\n" * 14500

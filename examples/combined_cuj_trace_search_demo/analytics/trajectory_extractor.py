@@ -31,8 +31,12 @@ from typing import Any, NamedTuple
 import unicodedata
 import urllib.parse
 
-from analytics.table_guard import has_disallowed_fallback_non_ascii_char
-from analytics.table_guard import is_safe_fallback_supplementary_codepoint
+if __package__:
+  from .table_guard import has_disallowed_fallback_non_ascii_char
+  from .table_guard import is_safe_fallback_supplementary_codepoint
+else:  # Standalone file loaders have no package context.
+  from analytics.table_guard import has_disallowed_fallback_non_ascii_char
+  from analytics.table_guard import is_safe_fallback_supplementary_codepoint
 
 DEFAULT_S3_MAX_CHARS = 4800
 
@@ -369,7 +373,7 @@ _SCHEME_RAW_FOLLOWING_CONNECTOR_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 _SCHEME_ESCAPED_FOLLOWING_CONNECTOR_VALUE_RE = re.compile(
-    rf"{_SCHEME_HWS_RE}*(?::|=|is\b){_SCHEME_HWS_RE}*"
+    rf"{_SCHEME_HWS_RE}*(?::|=|(?:is|are)\b){_SCHEME_HWS_RE}*"
     r"(?!(?:\s|\\[trn]))(?=.)",
     re.IGNORECASE,
 )
@@ -379,6 +383,28 @@ _SCHEME_ESCAPED_FOLLOWING_VALUE_RE = re.compile(
 )
 _SCHEME_RAILS_QUOTE_RE = re.compile(r'(?:"|\\")')
 _SCHEME_LINE_BREAK_RE = re.compile(r"[\r\n\u2028\u2029]|\\[rn]")
+_SCHEME_SAFE_FOLLOWING_ASSIGNMENT_RE = re.compile(
+    r"(?P<key>(?i:status|reason|error|error_code|status_code|tail_code))"
+    rf"{_SCHEME_HWS_RE}*={_SCHEME_HWS_RE}*"
+    r"(?P<value>[A-Za-z_]{1,32})"
+    r"(?=$|[\s,;)}\]\"']|\\[trn])",
+)
+_SAFE_SCHEME_DIAGNOSTIC_CODES = frozenset(
+    {
+        "ACCESS_DENIED",
+        "AUTH_FAILED",
+        "CARD_EXPIRED",
+        "CREDENTIALS_INVALID",
+        "NOT_FOUND",
+        "REQUEST_TIMEOUT",
+        "TOKEN_EXPIRED",
+    }
+)
+_SCHEME_TOKEN_DELIMITERS_RE = r"\s\"\',;)}\]\\"
+_RAW_SCHEME_TOKEN_RE = rf"[^{_SCHEME_TOKEN_DELIMITERS_RE}]+"
+_ESCAPED_SCHEME_TOKEN_RE = rf"(?:\\/|[^{_SCHEME_TOKEN_DELIMITERS_RE}])+"
+_BARE_SCHEME_TOKEN_RE = r"[A-Za-z0-9._~+/=-]{6,}"
+_ESCAPED_BARE_SCHEME_TOKEN_RE = r"(?:[A-Za-z0-9._~+/=-]|\\/){6,}"
 
 
 def _is_anchored_sensitive_scheme_label(candidate: str) -> bool:
@@ -389,12 +415,67 @@ def _is_anchored_sensitive_scheme_label(candidate: str) -> bool:
   )
 
 
+def _is_exact_sensitive_scheme_label(candidate: str) -> bool:
+  """Returns whether a whole candidate is an exact sensitive label."""
+  return _normalize_key_name(candidate) in _CANONICAL_SENSITIVE_KEY_EXACT
+
+
+def _scheme_multiword_label_at(text: str, start: int) -> tuple[str, int] | None:
+  """Returns a bounded exact multiword sensitive label and connector end."""
+  limit = min(len(text), start + 129)
+  pos = start
+  while pos < limit:
+    connector = _QUOTED_CONN_RE.match(text, pos, limit)
+    if connector is not None:
+      label = text[start:pos].rstrip(" \t")
+      if " " in label or "\t" in label:
+        norm = _normalize_key_name(label)
+        if norm in _CANONICAL_SENSITIVE_KEY_EXACT:
+          return label, connector.end()
+      return None
+    if text[pos] in "\r\n" or text.startswith(("\\r", "\\n"), pos):
+      return None
+    pos += 1
+  return None
+
+
 def _scheme_candidate_is_sensitive_label(
     match: re.Match[str], *, escaped: bool = False
 ) -> bool:
   """Returns whether a scheme credential match is really a KV label."""
   candidate = match.group(0)[len(match.group(1)) :]
   if _SCHEME_LINE_BREAK_RE.search(match.group(1)) is not None:
+    candidate_start = match.start() + len(match.group(1))
+    multiword_label = _scheme_multiword_label_at(match.string, candidate_start)
+    if multiword_label is not None:
+      _, connector_end = multiword_label
+      val_start, _ = _skip_kv_whitespace(match.string, connector_end)
+      if val_start < len(match.string):
+        return True
+    kv_match = _BARE_KV_RE.match(
+        match.string,
+        candidate_start,
+        min(len(match.string), candidate_start + 129),
+    )
+    if kv_match is not None:
+      matched_key, _, val_start, _, _ = _resolve_bare_or_path_kv(
+          match.string, kv_match
+      )
+      if (
+          matched_key is not None
+          and _is_anchored_sensitive_scheme_label(matched_key)
+          and val_start < len(match.string)
+          and match.string[val_start] not in ":="
+      ):
+        return True
+    safe_assignment = _SCHEME_SAFE_FOLLOWING_ASSIGNMENT_RE.match(
+        match.string, candidate_start
+    )
+    if safe_assignment is not None and (
+        safe_assignment["value"] in _SAFE_SCHEME_DIAGNOSTIC_CODES
+        or safe_assignment["value"].lower() in _SAFE_AUTH_STATUS_VALUES
+    ):
+      return True
     has_connector = candidate.endswith((":", "="))
     label = candidate[:-1] if has_connector else candidate
     if not label or not _is_anchored_sensitive_scheme_label(label):
@@ -414,8 +495,18 @@ def _scheme_candidate_is_sensitive_label(
     )
     return following_re.match(match.string, match.end()) is not None
 
-  # The only supported same-line label shape is Rails' Token token="...".
-  # Base64 padding and message colons are credential syntax, not label proof.
+  # A complete sensitive label plus connector remains available to the KV
+  # scrubber. Base64 padding and internal message colons are not label proof.
+  if candidate.endswith((":", "=")):
+    label = candidate[:-1]
+    if _is_exact_sensitive_scheme_label(label):
+      following_re = (
+          _SCHEME_ESCAPED_FOLLOWING_VALUE_RE
+          if escaped
+          else _SCHEME_FOLLOWING_VALUE_RE
+      )
+      if following_re.match(match.string, match.end()) is not None:
+        return True
   if candidate.lower() != "token=":
     return False
   return _SCHEME_RAILS_QUOTE_RE.match(match.string, match.end()) is not None
@@ -429,6 +520,9 @@ def _redact_authorization_scheme_match(match: re.Match[str]) -> str:
 
 def _redact_bare_scheme_match(match: re.Match[str]) -> str:
   if _scheme_candidate_is_sensitive_label(match):
+    return match.group(0)
+  candidate = match.group(0)[len(match.group(1)) :]
+  if candidate.lower() == "tokens":
     return match.group(0)
   return match.group(1) + "[REDACTED]"
 
@@ -451,9 +545,9 @@ _SECRET_RULES: tuple[
     (
         re.compile(
             r"(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)"
-            r"(?:\[REDACTED\][^\s\"',;)}\]\\]+|"
-            r"(?!\[REDACTED\](?=$|[\s\"',;)}\]\\]))"
-            r"[^\s\"',;)}\]\\]+)",
+            rf"(?:\[REDACTED\]{_ESCAPED_SCHEME_TOKEN_RE}|"
+            rf"(?!\[REDACTED\](?=$|[{_SCHEME_TOKEN_DELIMITERS_RE}]))"
+            rf"{_ESCAPED_SCHEME_TOKEN_RE})",
             re.IGNORECASE,
         ),
         _redact_authorization_scheme_match,
@@ -461,7 +555,9 @@ _SECRET_RULES: tuple[
     (
         re.compile(
             r"\b((?:Bearer|Basic)\s+)"
-            r"[A-Za-z0-9._~+/=-]{6,}=*(?![A-Za-z0-9._~+/=-])",
+            r"(?!\[REDACTED\])"
+            rf"{_ESCAPED_BARE_SCHEME_TOKEN_RE}"
+            r"(?![A-Za-z0-9._~+/=-]|\/)",
             re.IGNORECASE,
         ),
         _redact_bare_scheme_match,
@@ -486,9 +582,9 @@ _ESCAPED_JSON_SECRET_RULES: tuple[
             rf"(Authorization{_ESCAPED_SCHEME_WS_RE}*:"
             rf"{_ESCAPED_SCHEME_WS_RE}*(?:Bearer|Basic|Token)"
             rf"{_ESCAPED_SCHEME_WS_RE}+)"
-            r"(?:\[REDACTED\][^\s\"',;)}\]\\]+|"
-            r"(?!\[REDACTED\](?=$|[\s\"',;)}\]\\]))"
-            r"[^\s\"',;)}\]\\]+)",
+            rf"(?:\[REDACTED\]{_ESCAPED_SCHEME_TOKEN_RE}|"
+            rf"(?!\[REDACTED\](?=$|[{_SCHEME_TOKEN_DELIMITERS_RE}]))"
+            rf"{_ESCAPED_SCHEME_TOKEN_RE})",
             re.IGNORECASE,
         ),
         _redact_escaped_authorization_scheme_match,
@@ -497,7 +593,9 @@ _ESCAPED_JSON_SECRET_RULES: tuple[
         re.compile(
             r"(?:^|(?<=\\[trn])|(?<![A-Za-z0-9_]))"
             rf"((?:Bearer|Basic){_ESCAPED_SCHEME_WS_RE}+)"
-            r"[A-Za-z0-9._~+/=-]{6,}=*(?![A-Za-z0-9._~+/=-])",
+            r"(?!\[REDACTED\])"
+            rf"{_ESCAPED_BARE_SCHEME_TOKEN_RE}"
+            r"(?![A-Za-z0-9._~+/=-]|\\/)",
             re.IGNORECASE,
         ),
         _redact_escaped_bare_scheme_match,
@@ -542,7 +640,20 @@ def _apply_escaped_json_secret_rules(
     if protected_char:
       if any(protected_char in m.group(0) for m in pat.finditer(out)):
         return None
-    out = pat.sub(repl, out)
+
+      def _protected_sub_match(
+          m: re.Match[str],
+          _repl: str | Callable[[re.Match[str]], str] = repl,
+      ) -> str:
+        if protected_char in m.group(0):
+          return m.group(0)
+        if callable(_repl):
+          return _repl(m)
+        return m.expand(_repl)
+
+      out = pat.sub(_protected_sub_match, out)
+    else:
+      out = pat.sub(repl, out)
   out = _scrub_bare_jwts_in_text(out, _BARE_JWT_RE, check_escaped_bs=False)
   if "\\" not in out:
     return out
@@ -557,6 +668,8 @@ def _apply_escaped_json_secret_rules(
     ) -> str:
       pos = m.start()
       src = m.string
+      if protected_char and protected_char in m.group(0):
+        return m.group(0)
       if pos >= 2 and src[pos - 2 : pos] in ("\\n", "\\t", "\\r"):
         p = pos - 2
         bs = 0
@@ -2924,7 +3037,9 @@ _JSON_SURROGATE_PAIR_RE = re.compile(
     r"(?P<core>\\u(?P<hi>[dD][89aAbB][0-9a-fA-F]{2})"
     r"\\u(?P<lo>[dD][c-fC-F][0-9a-fA-F]{2}))"
 )
-_SURROGATE_SCAN_BOUNDARY_CHARS = ("~", "`", "^", "|", "!", "%", "?")
+_SURROGATE_SCAN_BOUNDARY_CHARS = tuple(
+    chr(code) for code in range(0xE000, 0xE010)
+)
 
 _UNICODE_HWS_HEX_ALT = "|".join(
     f"{ord(c):04x}" for c in sorted(_NON_ASCII_UNICODE_HWS)
@@ -3203,6 +3318,296 @@ def _restore_surrogate_pair_scan_view(
   return "".join(out)
 
 
+def _surrogate_record_end(text: str, start: int) -> int:
+  """Returns the end of one logical line or enclosing JSON string member."""
+  n = len(text)
+  # Prefer an enclosing JSON member boundary. Escaped newlines are content in
+  # that member, and stopping at one could expose the rest of a PEM value.
+  record_start = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+  quote_search_end = start
+  while True:
+    quote = text.rfind('"', record_start, quote_search_end)
+    if quote == -1:
+      break
+    slash_start = quote
+    while slash_start > record_start and text[slash_start - 1] == "\\":
+      slash_start -= 1
+    if (quote - slash_start) % 2:
+      quote_search_end = slash_start
+      continue
+    structural = quote - 1
+    while structural >= record_start and text[structural] in " \t":
+      structural -= 1
+    if structural >= record_start and text[structural] not in ":[,{":
+      quote = -1
+    break
+  if quote != -1:
+    pos = start
+    while pos < n:
+      if text[pos] in "\r\n\u2028\u2029":
+        return pos
+      if text[pos] == "\\":
+        run_start = pos
+        while pos < n and text[pos] == "\\":
+          pos += 1
+        if pos < n and (pos - run_start) % 2:
+          pos += 1
+        continue
+      if text[pos] == '"':
+        structural = pos + 1
+        while structural < n and text[structural] in " \t":
+          structural += 1
+        is_member_end = structural >= n or text[structural] in "}]"
+        if structural < n and text[structural] == ",":
+          follower = structural + 1
+          while follower < n and text[follower] in " \t":
+            follower += 1
+          is_member_end = follower >= n or text[follower] in '"\\{['
+        if is_member_end:
+          return pos
+      pos += 1
+  pos = start
+  while pos < n:
+    char = text[pos]
+    if char in "\r\n":
+      return pos
+    if char == "\\":
+      run_start = pos
+      while pos < n and text[pos] == "\\":
+        pos += 1
+      if pos < n and (pos - run_start) % 2 and text[pos] in "rn":
+        return run_start
+      if pos < n and (pos - run_start) % 2:
+        pos += 1
+      continue
+    pos += 1
+  return n
+
+
+_SURROGATE_SENSITIVE_LABEL_HINTS = (
+    "auth",
+    "pass",
+    "pwd",
+    "secret",
+    "key",
+    "dsn",
+    "cookie",
+    "jwt",
+    "oauth",
+    "token",
+    "credential",
+    "connection",
+    "database",
+    "session",
+)
+_SURROGATE_CREDENTIAL_HINTS = _SURROGATE_SENSITIVE_LABEL_HINTS + (
+    "bearer",
+    "basic",
+    "-----begin",
+)
+
+
+def _surrogate_sensitive_label_start(
+    text: str, mask_start: int, mask_end: int, marker: str
+) -> int | None:
+  """Returns a bounded sensitive label touched by one surrogate mask."""
+  limit = min(len(text), mask_end + _MAX_SURROGATE_SPLIT_LABEL_CHARS)
+  connector_starts: set[int] = set()
+  connector_window = text[mask_end:limit].lower()
+  for needle in (":", "=", " is", " are"):
+    pos = connector_window.find(needle)
+    if pos != -1:
+      connector_starts.add(mask_end + pos)
+  floor = max(0, mask_start - _MAX_SURROGATE_SPLIT_LABEL_CHARS)
+  for key_end in sorted(connector_starts):
+    connector = _QUOTED_CONN_RE.match(text, key_end, limit)
+    if connector is None:
+      continue
+    starts = [floor]
+    for pos in range(floor, mask_start):
+      if text[pos] in "\r\n\"'[{(,;=:":
+        starts.append(pos + 1)
+      elif text[pos].isspace():
+        starts.append(pos + 1)
+    for key_start in reversed(starts[-8:]):
+      candidate = text[key_start:key_end].replace(marker, "").strip(" \t")
+      candidate_lower = candidate.lower()
+      if not any(
+          map(candidate_lower.__contains__, _SURROGATE_SENSITIVE_LABEL_HINTS)
+      ):
+        continue
+      if candidate and (
+          _is_anchored_sensitive_scheme_label(candidate)
+          or _normalize_key_name(candidate) == "session_id"
+      ):
+        val_start, _ = _skip_kv_whitespace(text, connector.end())
+        record_end = _surrogate_record_end(text, connector.end())
+        if val_start >= record_end:
+          return None
+        return (
+            key_start
+            + len(text[key_start:key_end])
+            - len(text[key_start:key_end].lstrip(" \t"))
+        )
+  return None
+
+
+_SURROGATE_AUTH_SCHEME_RE = re.compile(
+    r"Authorization[ \t]*:[ \t]*(?:Bearer|Basic|Token)[ \t]+",
+    re.IGNORECASE,
+)
+_SURROGATE_SCHEME_RE = re.compile(
+    r"(?P<auth>Authorization[ \t]*:[ \t]*)?"
+    r"(?P<scheme>Bearer|Basic|Token)[ \t]+"
+    r"(?P<token>[^\s\"',;)}\]\\]+)",
+    re.IGNORECASE,
+)
+
+
+def _surrogate_scheme_start(
+    text: str, mask_start: int, mask_end: int, marker: str
+) -> int | None:
+  """Returns a credential scheme whose token contains one surrogate mask."""
+  floor = max(0, mask_start - 192)
+  window_end = min(len(text), mask_end + 192)
+  window = text[floor:window_end]
+  marker_offset = mask_start - floor
+  window_lower = window.lower()
+  if not any(
+      scheme in window_lower
+      for scheme in ("authorization", "bearer", "basic", "token", "-----begin")
+  ):
+    return None
+  auth_matches = tuple(
+      _SURROGATE_AUTH_SCHEME_RE.finditer(window, 0, marker_offset + 1)
+  )
+  if auth_matches:
+    auth_match = auth_matches[-1]
+    between = window[auth_match.end() : marker_offset]
+    if "\n" not in between and "\r" not in between:
+      return floor + auth_match.start()
+  for match in _SURROGATE_SCHEME_RE.finditer(window):
+    token_start, token_end = match.span("token")
+    if not (token_start <= marker_offset < token_end):
+      continue
+    token = match.group("token").replace(marker, "")
+    if match.group("auth") is not None:
+      return floor + match.start()
+    if match.group("scheme").lower() in ("bearer", "basic") and len(token) >= 6:
+      return floor + match.start("scheme")
+  pem_start = window.rfind("-----BEGIN", 0, marker_offset + 1)
+  if pem_start != -1:
+    between = window[pem_start + len("-----BEGIN") : marker_offset]
+    if len(between) <= 64 and "\n" not in between and "\r" not in between:
+      return floor + pem_start
+  return None
+
+
+def _surrogate_credential_scope(
+    text: str,
+    mask_start: int,
+    mask_end: int,
+    marker: str,
+) -> tuple[int, int] | None:
+  """Returns the record scope for a credential touched by a surrogate."""
+  probe_start = max(0, mask_start - 192)
+  left_probe = text[probe_start:mask_start].lower()
+  has_hint = any(map(left_probe.__contains__, _SURROGATE_CREDENTIAL_HINTS))
+  if not has_hint:
+    right_start = mask_end
+    right_limit = min(len(text), mask_end + _MAX_SURROGATE_SPLIT_LABEL_CHARS)
+    while right_start < right_limit and text[right_start] in " \t":
+      right_start += 1
+    if right_start < right_limit and text[right_start] in _WORD_CHARS:
+      right_probe = text[right_start:right_limit].lower()
+      has_hint = any(
+          map(right_probe.__contains__, _SURROGATE_SENSITIVE_LABEL_HINTS)
+      )
+  if not has_hint:
+    return None
+  start = _surrogate_sensitive_label_start(text, mask_start, mask_end, marker)
+  scheme_start = _surrogate_scheme_start(text, mask_start, mask_end, marker)
+  if start is None or (scheme_start is not None and scheme_start < start):
+    start = scheme_start
+  if start is None:
+    return None
+  return start, _surrogate_record_end(text, mask_end)
+
+
+def _redact_masked_surrogate_credentials(
+    text: str, originals: Sequence[str], marker: str
+) -> tuple[str, tuple[str, ...]]:
+  """Redacts touched credential records and keeps unrelated mask metadata."""
+  if not marker or not originals:
+    return text, tuple(originals)
+  located: list[tuple[int, int, str]] = []
+  search_pos = 0
+  for original in originals:
+    boundary = marker * len(original)
+    pos = text.find(boundary, search_pos)
+    if pos == -1:
+      return "[REDACTED]", ()
+    located.append((pos, pos + len(boundary), original))
+    search_pos = pos + len(boundary)
+  spans: list[tuple[int, int]] = []
+  skip_until = -1
+  for mask_start, mask_end, _ in located:
+    if mask_start < skip_until:
+      continue
+    scope = _surrogate_credential_scope(text, mask_start, mask_end, marker)
+    if scope is None:
+      continue
+    if spans and scope[0] <= spans[-1][1]:
+      spans[-1] = (spans[-1][0], max(spans[-1][1], scope[1]))
+    else:
+      spans.append(scope)
+    skip_until = spans[-1][1]
+  if not spans:
+    return text, tuple(originals)
+  kept = tuple(
+      original
+      for mask_start, _, original in located
+      if not any(start <= mask_start < end for start, end in spans)
+  )
+  out: list[str] = []
+  emit_idx = 0
+  for start, end in spans:
+    out.extend((text[emit_idx:start], "[REDACTED]"))
+    emit_idx = end
+  out.append(text[emit_idx:])
+  return "".join(out), kept
+
+
+def _redact_raw_surrogate_credentials(text: str) -> str:
+  """Applies record-scoped surrogate credential handling to raw emoji."""
+  if text.isascii():
+    return text
+  spans: list[tuple[int, int]] = []
+  skip_until = -1
+  for pos, char in enumerate(text):
+    if pos < skip_until or ord(char) <= 0xFFFF:
+      continue
+    if not is_safe_fallback_supplementary_codepoint(ord(char)):
+      continue
+    scope = _surrogate_credential_scope(text, pos, pos + 1, char)
+    if scope is None:
+      continue
+    if spans and scope[0] <= spans[-1][1]:
+      spans[-1] = (spans[-1][0], max(spans[-1][1], scope[1]))
+    else:
+      spans.append(scope)
+    skip_until = spans[-1][1]
+  if not spans:
+    return text
+  out: list[str] = []
+  emit_idx = 0
+  for start, end in spans:
+    out.extend((text[emit_idx:start], "[REDACTED]"))
+    emit_idx = end
+  out.append(text[emit_idx:])
+  return "".join(out)
+
+
 def _walk_back_sensitive_spaced_label(
     text: str, key_start: int, key_end: int
 ) -> int:
@@ -3210,7 +3615,9 @@ def _walk_back_sensitive_spaced_label(
   label_start = key_start
   window_start = max(0, key_start - 128)
   probe_start = key_start
-  while probe_start > window_start:
+  for _ in range(3):
+    if probe_start <= window_start:
+      break
     space_end = probe_start
     while probe_start > window_start and text[probe_start - 1] in " \t":
       probe_start -= 1
@@ -3226,6 +3633,56 @@ def _walk_back_sensitive_spaced_label(
   return label_start
 
 
+_MAX_SURROGATE_SPLIT_LABEL_CHARS = 128
+
+
+def _sensitive_label_span_before_mask(
+    text: str, mask_start: int
+) -> tuple[int, int] | None:
+  """Returns one bounded sensitive label immediately before a scan mask."""
+  key_end = mask_start
+  while key_end and text[key_end - 1] in " \t":
+    key_end -= 1
+  key_start = key_end
+  scan_floor = max(0, key_end - _MAX_SURROGATE_SPLIT_LABEL_CHARS)
+  while key_start > scan_floor and text[key_start - 1] in _WORD_CHARS:
+    key_start -= 1
+  if key_start > 0 and text[key_start - 1] in _WORD_CHARS:
+    return None
+  label_start = _walk_back_sensitive_spaced_label(text, key_start, key_end)
+  if (
+      label_start >= key_end
+      or key_end - label_start > _MAX_SURROGATE_SPLIT_LABEL_CHARS
+      or not is_sensitive_key(text[label_start:key_end])
+  ):
+    return None
+  return label_start, key_end
+
+
+def _label_before_mask_exceeds_bound(text: str, mask_start: int) -> bool:
+  """Returns whether the word before a mask crosses the label scan bound."""
+  key_end = mask_start
+  while key_end and text[key_end - 1] in " \t":
+    key_end -= 1
+  scan_floor = max(0, key_end - _MAX_SURROGATE_SPLIT_LABEL_CHARS)
+  key_start = key_end
+  while key_start > scan_floor and text[key_start - 1] in _WORD_CHARS:
+    key_start -= 1
+  return key_start > 0 and text[key_start - 1] in _WORD_CHARS
+
+
+def _surrogate_split_connector(
+    text: str, mask_end: int
+) -> tuple[int, str, int, int] | None:
+  """Returns a bounded connector and value start after an emoji scan mask."""
+  connector = _QUOTED_CONN_RE.match(text, mask_end)
+  if connector is None:
+    return None
+  conn_text = connector.group(0)
+  val_start, nl_count = _skip_kv_whitespace(text, connector.end())
+  return connector.start(), conn_text, val_start, nl_count
+
+
 def _surrogate_pair_splits_sensitive_kv(text: str, boundary_char: str) -> bool:
   """Returns True when a scan mask separates a sensitive key and connector."""
   search_pos = 0
@@ -3237,77 +3694,12 @@ def _surrogate_pair_splits_sensitive_kv(text: str, boundary_char: str) -> bool:
     mask_end = mask_start + 1
     while mask_end < n and text[mask_end] == boundary_char:
       mask_end += 1
-    conn_pos = mask_end
-    while conn_pos < n and text[conn_pos] in " \t":
-      conn_pos += 1
-    if conn_pos < n and text[conn_pos] in ":=":
-      key_end = mask_start
-      while key_end and text[key_end - 1] in " \t":
-        key_end -= 1
-      key_start = key_end
-      while key_start and text[key_start - 1] in _WORD_CHARS:
-        key_start -= 1
-      # A protected emoji can split the connector from a spaced label such as
-      # ``API key 🔑:``. Walk back over a small whole-label window instead of
-      # classifying only its final word (``key``).
-      label_start = _walk_back_sensitive_spaced_label(text, key_start, key_end)
-      if label_start < key_end and is_sensitive_key(text[label_start:key_end]):
-        return True
+    if _surrogate_split_connector(text, mask_end) is not None and (
+        _sensitive_label_span_before_mask(text, mask_start) is not None
+        or _label_before_mask_exceeds_bound(text, mask_start)
+    ):
+      return True
     search_pos = mask_end
-
-
-def _scrub_surrogate_pair_split_sensitive_kv(
-    text: str, boundary_char: str
-) -> str | None:
-  """Redacts values whose sensitive label/connector is split by a mask."""
-  out: list[str] = []
-  emit_idx = 0
-  search_pos = 0
-  n = len(text)
-  while True:
-    mask_start = text.find(boundary_char, search_pos)
-    if mask_start == -1:
-      break
-    mask_end = mask_start + 1
-    while mask_end < n and text[mask_end] == boundary_char:
-      mask_end += 1
-    conn_pos = mask_end
-    while conn_pos < n and text[conn_pos] in " \t":
-      conn_pos += 1
-    if conn_pos >= n or text[conn_pos] not in ":=":
-      search_pos = mask_end
-      continue
-    key_end = mask_start
-    while key_end and text[key_end - 1] in " \t":
-      key_end -= 1
-    key_start = key_end
-    while key_start and text[key_start - 1] in _WORD_CHARS:
-      key_start -= 1
-    label_start = _walk_back_sensitive_spaced_label(text, key_start, key_end)
-    label = text[label_start:key_end]
-    if not label or not is_sensitive_key(label):
-      search_pos = mask_end
-      continue
-    val_start, nl_count = _skip_kv_whitespace(text, conn_pos + 1)
-    redacted = _try_redact_sensitive_kv(
-        text,
-        label,
-        text[conn_pos],
-        val_start,
-        nl_count,
-    )
-    if redacted is None:
-      return None
-    val_end, replacement = redacted
-    if replacement is not None:
-      out.append(text[emit_idx:val_start])
-      out.append(replacement)
-      emit_idx = val_end
-    search_pos = max(mask_end, val_end)
-  if emit_idx == 0:
-    return text
-  out.append(text[emit_idx:])
-  return "".join(out)
 
 
 def _surrogate_pair_precedes_sensitive_kv(
@@ -3435,14 +3827,14 @@ def _scrub_unescaped_fallback(
   out = _unescape_safe_fallback_json_escapes(work_inner)
   if "-----BEGIN" in out:
     out = _scrub_json_array_pem_spans(out)
+  out = _redact_raw_surrogate_credentials(out)
   surrogate_view = _surrogate_pair_boundary_scan_view(out)
   if surrogate_view is None:
     return "[REDACTED]"
   out, surrogate_originals, surrogate_boundary_char = surrogate_view
-  if surrogate_boundary_char and _surrogate_pair_splits_sensitive_kv(
-      out, surrogate_boundary_char
-  ):
-    return "[REDACTED]"
+  out, surrogate_originals = _redact_masked_surrogate_credentials(
+      out, surrogate_originals, surrogate_boundary_char
+  )
   out = _apply_escaped_json_secret_rules(
       out, protected_char=surrogate_boundary_char
   )
@@ -3623,12 +4015,17 @@ def _scrub_quoted_inner(
             fail_closed_escapes=True,
         )
     if len(layers) > 1:
+      scrub_target = cur + '"' if pem_truncated_at_raw_quote else cur
       scrubbed_decoded = _scrub_text_at_depth(
-          cur,
+          scrub_target,
           _depth=depth + 1,
           _skip_outer_budget=True,
           _cookie_depth=_cookie_depth,
       )
+      if pem_truncated_at_raw_quote:
+        if not scrubbed_decoded.endswith('"'):
+          return "[REDACTED]"
+        scrubbed_decoded = scrubbed_decoded[:-1]
       if scrubbed_decoded != cur:
         reencoded = scrubbed_decoded
         ascii_only = raw_inner.isascii()
@@ -21616,6 +22013,10 @@ def _scrub_sensitive_kv_in_text_impl(
             fallback_hops=fallback_hops,
             allow_nested_decode=allow_nested_decode,
             in_escaped_json=in_escaped_json,
+            pem_truncated_at_raw_quote=(
+                "-----BEGIN" in raw_inner
+                and _raw_quote_lacks_json_termination(text, end_tok)
+            ),
             _cookie_depth=_cookie_depth,
         )
         if scrubbed != raw_inner:
@@ -22566,7 +22967,6 @@ _PEM_DIAGNOSTIC_FORBIDDEN_RE = re.compile(
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|;",
     re.IGNORECASE,
 )
-_PEM_JSON_ESCAPE_RE = re.compile(r"\\+(?:u[0-9A-Fa-f]{4}|[nrtbf])")
 _PEM_DIAGNOSTIC_B64_RUN_RE = re.compile(
     r"[A-Za-z0-9+/]{14,}={0,2}|[A-Za-z0-9+/]{8,}={1,2}"
 )
@@ -23660,6 +24060,9 @@ def _scrub_json_array_pem_spans(text: str) -> str:
   return "".join(out)
 
 
+_PEM_FALLBACK_BOUNDARY_RE = re.compile(r"[\r\n\u2028\u2029\f\x85]")
+
+
 def _scan_pem_fallback_line(
     text: str,
     pos: int,
@@ -23677,6 +24080,28 @@ def _scan_pem_fallback_line(
     if ch == "\r":
       nxt = i + 2 if (i + 1 < n and text[i + 1] == "\n") else i + 1
       return i, nxt, False
+    if ch in ("\f", "\x85"):
+      suffix_start = i + 1
+      suffix_stop = min(n, suffix_start + _MAX_PEM_FOLLOWER_LINE_CHARS + 1)
+      boundary = _PEM_FALLBACK_BOUNDARY_RE.search(
+          text, suffix_start, suffix_stop
+      )
+      suffix_end = boundary.start() if boundary is not None else suffix_stop
+      suffix_is_bounded = not (boundary is None and suffix_stop < n) and not (
+          boundary is not None and boundary.group(0) in ("\f", "\x85")
+      )
+      if not suffix_is_bounded:
+        i += 1
+        continue
+      prefix_len = i - pos
+      prefix_is_pem = prefix_len > _MAX_PEM_FOLLOWER_LINE_CHARS or (
+          prefix_len > 0
+          and _is_pem_truncated_cont_line(text[pos:i].strip(), saw_body=True)
+      )
+      if prefix_is_pem and _is_strict_pem_diagnostic_follower(
+          text[suffix_start:suffix_end]
+      ):
+        return i, i + 1, False
     if ch in ("\n", "\u2028", "\u2029"):
       return i, i + 1, False
     if ch == '"':
@@ -23783,6 +24208,42 @@ def _bounded_pem_fallback_follower(
   return text[pos:stop]
 
 
+def _mask_json_escapes_for_pem_marker_scan(text: str) -> str:
+  """Masks the final valid JSON escape at every nesting depth."""
+  chars: list[str] | None = None
+  pos = text.find("\\")
+  while pos != -1:
+    run_end = pos + 1
+    while run_end < len(text) and text[run_end] == "\\":
+      run_end += 1
+    escape_end = run_end
+    if run_end < len(text):
+      marker = text[run_end]
+      # A run can become active after one or more enclosing JSON strings are
+      # decoded. Mask the final escape at every depth so a marker such as
+      # ``\\\\nPassword`` cannot hide the forbidden word boundary.
+      if marker in "nrtbf":
+        escape_end = run_end + 1
+      elif (
+          marker == "u"
+          and run_end + 5 <= len(text)
+          and all(
+              ch in "0123456789abcdefABCDEF"
+              for ch in text[run_end + 1 : run_end + 5]
+          )
+      ):
+        escape_end = run_end + 5
+    if escape_end > run_end:
+      if chars is None:
+        chars = list(text)
+      for idx in range(run_end - 1, escape_end):
+        chars[idx] = " "
+      pos = text.find("\\", escape_end)
+    else:
+      pos = text.find("\\", run_end)
+  return text if chars is None else "".join(chars)
+
+
 def _pem_quote_is_clean_json_termination(
     text: str, line_end: int, stop: int
 ) -> bool:
@@ -23790,16 +24251,18 @@ def _pem_quote_is_clean_json_termination(
   quote_pos = text.find('"', line_end, min(stop, line_end + 4))
   if quote_pos == -1:
     return False
+  structural_pos = quote_pos + 1
+  while structural_pos < stop and text[structural_pos] in " \t":
+    structural_pos += 1
+  if structural_pos >= stop or text[structural_pos] not in ",}]":
+    return False
   remainder = text[quote_pos + 1 : stop]
   if _PEM_DIAGNOSTIC_FORBIDDEN_RE.search(remainder) is not None:
     return False
-  marker_view = _PEM_JSON_ESCAPE_RE.sub(" ", remainder)
+  marker_view = _mask_json_escapes_for_pem_marker_scan(remainder)
   if _PEM_DIAGNOSTIC_FORBIDDEN_RE.search(marker_view) is not None:
     return False
-  structural_pos = 0
-  while structural_pos < len(remainder) and remainder[structural_pos] in " \t":
-    structural_pos += 1
-  return structural_pos < len(remainder) and remainder[structural_pos] in ",}]"
+  return True
 
 
 def _scrub_truncated_pem_lines_fallback(text: str) -> str:
@@ -23989,33 +24452,41 @@ def _scrub_text_at_depth(
       parts.append(chunk)
       pos = end_pos
     else:
-      scrubbed_chunk = chunk
+      scrubbed_chunk = _redact_raw_surrogate_credentials(chunk)
+      # Preserve complete credential spans before any value-scoped fallback can
+      # consume only an auth scheme or PEM opener and strand the secret tail.
+      if "-----BEGIN" in scrubbed_chunk:
+        scrubbed_chunk = _scrub_json_array_pem_spans(scrubbed_chunk)
       surrogate_view = _surrogate_pair_boundary_scan_view(scrubbed_chunk)
-      if (
-          surrogate_view is not None
-          and bool(surrogate_view[2])
-          and _surrogate_pair_splits_sensitive_kv(
-              surrogate_view[0], surrogate_view[2]
-          )
-      ):
-        split_scrubbed = _scrub_surrogate_pair_split_sensitive_kv(
-            surrogate_view[0], surrogate_view[2]
+      if surrogate_view is None:
+        # Every reserved scan mask occurred in attacker-controlled input.
+        # Redact the chunk rather than processing unmasked surrogate labels.
+        scrubbed_chunk = "[REDACTED]"
+      elif bool(surrogate_view[2]):
+        masked_chunk, masked_originals = _redact_masked_surrogate_credentials(
+            surrogate_view[0], surrogate_view[1], surrogate_view[2]
         )
-        restored = (
-            _restore_surrogate_pair_scan_view(
-                split_scrubbed, surrogate_view[1], surrogate_view[2]
-            )
-            if split_scrubbed is not None
-            else None
+        protected_scrubbed = _apply_escaped_json_secret_rules(
+            masked_chunk, protected_char=surrogate_view[2]
+        )
+        if protected_scrubbed is None:
+          scrubbed_chunk = "[REDACTED]"
+          parts.append(scrubbed_chunk)
+          pos += len(scrubbed_chunk)
+          continue
+        restored = _restore_surrogate_pair_scan_view(
+            protected_scrubbed, masked_originals, surrogate_view[2]
         )
         scrubbed_chunk = restored if restored is not None else "[REDACTED]"
+      else:
+        ordinary_scrubbed = _apply_escaped_json_secret_rules(scrubbed_chunk)
+        scrubbed_chunk = (
+            ordinary_scrubbed if ordinary_scrubbed is not None else "[REDACTED]"
+        )
       if "-----BEGIN" in scrubbed_chunk:
         scrubbed_chunk = _scrub_json_array_pem_spans(scrubbed_chunk)
       if "-----BEGIN" in scrubbed_chunk:
         scrubbed_chunk = _scrub_complete_pem_blocks(scrubbed_chunk)
-      scrubbed_chunk = _apply_escaped_json_secret_rules(scrubbed_chunk)
-      if scrubbed_chunk is None:
-        scrubbed_chunk = "[REDACTED]"
       parts.append(scrubbed_chunk)
       pos += len(scrubbed_chunk)
   out = "".join(parts)
