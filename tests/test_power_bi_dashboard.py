@@ -2808,42 +2808,134 @@ class TestDocumentation:
     assert url in text
     assert "This is not an officially supported Google product." in text
 
-  def test_public_template_guardrails_and_pbit_docs(self):
-    """Power BI docs cover sample data, IAM/cost, .pbit, and disclaimer."""
+  @staticmethod
+  def _extract_markdown_section(text: str, heading: str) -> str:
+    """Return the body under *heading* up to the next sibling/parent boundary.
+
+    Stops at the earliest horizontal rule or heading of the same or higher
+    level outside fenced code blocks, without being tripped by Markdown table
+    dividers (``| --- |``) or headings/rules inside fenced examples.
+    """
+    heading_match = re.match(r"^(#+)\s+", heading)
+    assert heading_match is not None, f"Expected Markdown heading: {heading!r}"
+    level = len(heading_match.group(1))
+    fence_re = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+    hr_re = re.compile(r"^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$")
+    any_heading_re = re.compile(r"^(#{1,6})\s+")
+
+    in_fence_char = ""
+    in_fence_len = 0
+    found = False
+    collected: list[str] = []
+
+    for line in text.splitlines():
+      fm = fence_re.match(line)
+      if fm:
+        marker = fm.group(1)
+        if not in_fence_char:
+          in_fence_char = marker[0]
+          in_fence_len = len(marker)
+        elif marker[0] == in_fence_char and len(marker) >= in_fence_len:
+          rest = line[fm.end() :].strip()
+          if not rest:
+            in_fence_char = ""
+            in_fence_len = 0
+        if found:
+          collected.append(line)
+        continue
+
+      if in_fence_char:
+        if found:
+          collected.append(line)
+        continue
+
+      if not found:
+        if line.rstrip() == heading or line.startswith(heading):
+          found = True
+        continue
+
+      hm = any_heading_re.match(line)
+      if hm and len(hm.group(1)) <= level:
+        break
+      if hr_re.match(line):
+        break
+      collected.append(line)
+
+    assert found, f"Heading {heading!r} not found"
+    return "\n".join(collected)
+
+  @classmethod
+  def _check_public_template_guardrails(
+      cls, readme: str, manual: str, html: str
+  ) -> None:
+    """Validate IAM/cost guardrails, metadata-query counts, .pbit, and hints."""
     guardrail_sections = (
+        ("README.md", readme, "### BigQuery IAM and cost guardrails"),
         (
-            POWER_BI / "README.md",
-            "### BigQuery IAM and cost guardrails",
-            "## ",
-        ),
-        (
-            POWER_BI / "USER_MANUAL.md",
+            "USER_MANUAL.md",
+            manual,
             "### BigQuery permissions and cost guardrails",
-            "---",
         ),
     )
-    for path, heading, stop in guardrail_sections:
-      text = path.read_text(encoding="utf-8")
-      assert "bqaa seed-events" in text, path
-      assert ".pbit" in text, path
-      assert "This is not an officially supported Google product." in text, path
-      assert "metadata query" not in " ".join(text.lower().split()), path
-      section = text.split(heading, 1)[1].split(stop, 1)[0]
-      assert "roles/bigquery.dataViewer" in section, path
-      assert "roles/bigquery.jobUser" in section, path
-      assert "roles/bigquery.readSessionUser" in section, path
-      assert "day-partition" in section.lower(), path
-      assert "two metadata queries" in section, path
-      assert "INFORMATION_SCHEMA.PARTITIONS" in section, path
-      assert "MAX(timestamp)" in section, path
-      assert "2 × BQAA_LookbackDays" in section, path
-      assert "unpartitioned" in section.lower(), path
-    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
-    perm_heading = "### Refresh fails with a BigQuery permission error"
-    perm_section = manual.split(perm_heading, 1)[1].split("### ", 1)[0]
+    for label, text, heading in guardrail_sections:
+      assert "bqaa seed-events" in text, label
+      assert ".pbit" in text, label
+      assert (
+          "This is not an officially supported Google product." in text
+      ), label
+      section = cls._extract_markdown_section(text, heading)
+      norm_section = " ".join(section.lower().split())
+      assert "roles/bigquery.dataViewer" in section, label
+      assert "roles/bigquery.jobUser" in section, label
+      assert "roles/bigquery.readSessionUser" in section, label
+      assert "day-partition" in norm_section, label
+      assert "metadata query" not in norm_section, label
+      assert "two metadata queries" in norm_section, label
+      assert "INFORMATION_SCHEMA.PARTITIONS" in section, label
+      assert "MAX(timestamp)" in section, label
+      assert "2 × BQAA_LookbackDays" in section, label
+      assert "unpartitioned" in norm_section, label
+
+    metadata_sections = (
+        (
+            "README.md",
+            readme,
+            "### Default behavior (`BQAA_WindowEndDate = auto`)",
+            "two metadata queries",
+        ),
+        (
+            "README.md",
+            readme,
+            "### Explicit window",
+            "skip the metadata queries",
+        ),
+        (
+            "USER_MANUAL.md",
+            manual,
+            "### Step 4 — Refresh",
+            "two anchor metadata queries",
+        ),
+        (
+            "USER_MANUAL.md",
+            manual,
+            "### Performance is slow",
+            "skip the metadata queries",
+        ),
+    )
+    for label, text, heading, expected_phrase in metadata_sections:
+      sec = cls._extract_markdown_section(text, heading)
+      norm = " ".join(sec.lower().split())
+      assert "metadata query" not in norm, (label, heading)
+      assert expected_phrase in norm, (label, heading, expected_phrase)
+
+    perm_section = cls._extract_markdown_section(
+        manual, "### Refresh fails with a BigQuery permission error"
+    )
     assert "roles/bigquery.readSessionUser" in perm_section
-    opt_c_heading = "### Option C — Single-File `.pbit` Template"
-    opt_c = manual.split(opt_c_heading, 1)[1].split("### ", 1)[0]
+
+    opt_c = cls._extract_markdown_section(
+        manual, "### Option C — Single-File `.pbit` Template"
+    )
     assert "BQAA_ProjectId" in opt_c
     assert "BQAA_DatasetId" in opt_c
     assert "BQAA_TableId" in opt_c
@@ -2854,18 +2946,121 @@ class TestDocumentation:
     assert "`BQAA_UseStorageApi` (`true`)" in opt_c
     assert "optional" not in opt_c.lower()
     assert opt_c.index("**Load**") < opt_c.index("OAuth2")
-    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
-    pbit_heading = "### Option 4 — Export a single-file `.pbit` template"
-    pbit_section = readme.split(pbit_heading, 1)[1].split("### ", 1)[0]
+
+    pbit_section = cls._extract_markdown_section(
+        readme, "### Option 4 — Export a single-file `.pbit` template"
+    )
     assert "Ctrl+click" in pbit_section
     assert "Filters" in pbit_section
     assert 'Date[Window] = "Current"' in pbit_section
     assert "no active filter values" not in pbit_section
-    html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
+
     hint_start = 'id="billing-project-hint">'
-    billing_hint = html.split(hint_start, 1)[1].split("</span>", 1)[0]
-    assert "when packaging" in billing_hint.lower()
-    assert "optional" not in billing_hint.lower()
+    billing_hint = " ".join(
+        html.split(hint_start, 1)[1].split("</span>", 1)[0].lower().split()
+    )
+    assert "defaults to the source project" in billing_hint
+    assert "when packaging" in billing_hint
+    assert "optional" not in billing_hint
+
+    input_match = re.search(
+        r'<input\b[^>]*\bid="billing-project"[^>]*>', html, re.DOTALL
+    )
+    assert input_match is not None, "billing-project input missing"
+    placeholder_match = re.search(
+        r'placeholder="([^"]*)"', input_match.group(0)
+    )
+    assert placeholder_match is not None, "billing-project placeholder missing"
+    placeholder_norm = " ".join(placeholder_match.group(1).lower().split())
+    assert "defaults to the source project" in placeholder_norm
+    assert "when packaging" in placeholder_norm
+    assert "optional" not in placeholder_norm
+
+  def test_public_template_guardrails_and_pbit_docs(self):
+    """Power BI docs cover sample data, IAM/cost, .pbit, and disclaimer."""
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
+    html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
+    self._check_public_template_guardrails(readme, manual, html)
+
+  def test_public_template_guardrail_checks_reject_mutations(self):
+    """Doc guardrails stop at sibling headings and check billing/metadata."""
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
+    html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
+
+    # Fence- and table-aware section extraction ignores rules/headings inside
+    # fenced code blocks and Markdown table dividers, but stops at real rules
+    # or same-level headings.
+    sample = (
+        "### Guardrails\n"
+        "| Col | Val |\n"
+        "| --- | --- |\n"
+        "```markdown\n"
+        "### Fenced heading\n"
+        "---\n"
+        "```\n"
+        "kept line\n"
+        "### Next sibling\n"
+        "excluded line\n"
+    )
+    extracted = self._extract_markdown_section(sample, "### Guardrails")
+    assert "kept line" in extracted
+    assert "excluded line" not in extracted
+
+    # 1. Inserting a sibling ### heading before the cost bullet fails in both
+    # USER_MANUAL.md and README.md.
+    manual_split = manual.replace(
+        "- Keep `agent_events` day-partitioned",
+        "### Performance tips\n\n- Keep `agent_events` day-partitioned",
+        1,
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual_split, html)
+
+    readme_split = readme.replace(
+        "- **Predictable scan volume:**",
+        "### Performance tips\n\n- **Predictable scan volume:**",
+        1,
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme_split, manual, html)
+
+    # 2. Dropping the source-project default from #billing-project-hint fails.
+    bad_hint_html = re.sub(
+        r'(<span[^>]*id="billing-project-hint">).*?(</span>)',
+        r"\1Enter your billing project when packaging the ZIP.\2",
+        html,
+        count=1,
+        flags=re.DOTALL,
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual, bad_hint_html)
+
+    # 3. Changing "two" -> "three" in Step 4 fails, while an accurate singular
+    # mention outside the scoped sections does not trigger a false positive.
+    bad_step4 = manual.replace(
+        "to two anchor metadata queries",
+        "to three anchor metadata queries",
+        1,
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, bad_step4, html)
+
+    bad_explicit = readme.replace(
+        "skip the metadata\nqueries",
+        "skip the metadata\nquery",
+        1,
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(bad_explicit, manual, html)
+
+    accurate_note = manual.replace(
+        "## License and disclaimer",
+        "Each table can make one metadata query.\n\n## License and disclaimer",
+        1,
+    )
+    self._check_public_template_guardrails(readme, accurate_note, html)
 
   def test_tool_series_are_not_described_as_stacked(self):
     """Tool Calls Over Time draws one line per tool, so no doc says stacked."""
