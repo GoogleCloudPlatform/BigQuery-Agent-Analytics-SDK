@@ -499,6 +499,43 @@ class TestBqcaSemanticModel:
             bad_active_errs,
         )
 
+    # Case-variant isActive keys, duplicate keys, missing colons, and extra
+    # tab-indented relationship properties all fail closed.
+    for variant_key in ("IsActive", "ISACTIVE", "isactive"):
+      rel_path.write_text(
+          rel_orig + f"\t{variant_key}: false\n", encoding="utf-8"
+      )
+      var_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+      assert any("expected active relationship" in e for e in var_errs), (
+          variant_key,
+          var_errs,
+      )
+
+    rel_path.write_text(
+        rel_orig + "\tisActive: false\n\tisActive: true\n",
+        encoding="utf-8",
+    )
+    dup_active_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "duplicate property 'isActive'" in e for e in dup_active_errs
+    ), dup_active_errs
+
+    rel_path.write_text(rel_orig + "\tisActive false\n", encoding="utf-8")
+    malformed_prop_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "malformed relationship property" in e for e in malformed_prop_errs
+    ), malformed_prop_errs
+
+    rel_path.write_text(
+        rel_orig + "\tcrossFilteringBehavior: bothDirections\n",
+        encoding="utf-8",
+    )
+    extra_prop_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "unexpected property 'crossFilteringBehavior'" in e
+        for e in extra_prop_errs
+    ), extra_prop_errs
+
     rel_path.unlink()
     missing_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
     assert any(
@@ -794,8 +831,25 @@ class TestBqcaSemanticModel:
         assert (prev_end - prev_start).days + 1 == days, prior_name
         assert prev_end < start, prior_name
 
+    # Directly pin span and window regex end-anchors against trailing terms.
+    base_prior = by_name["KPI Total Turns Prior"]
+    for bad_span_dax in (
+        base_prior.replace(
+            "INT(_end - _start) + 1", "INT(_end - _start) + 1 + 1"
+        ),
+        base_prior.replace(
+            "INT(_end - _start) + 1", "INT(_end - _start) + 1.5"
+        ),
+    ):
+      assert val_mod.BQCA_KPI_PRIOR_SPAN_RE.search(bad_span_dax) is None
+    for bad_win_dax in (
+        base_prior.replace("<= _start - 1", "<= _start - 1 - 1"),
+        base_prior.replace("<= _start - 1", "<= _start - 1.5"),
+    ):
+      assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(bad_win_dax) is None
+
     # Prove the parsed-DAX evaluator detects a mutated + 1 + 1 prior span.
-    mutated_prior = by_name["KPI Total Turns Prior"].replace(
+    mutated_prior = base_prior.replace(
         "INT(_end - _start) + 1", "INT(_end - _start) + 1 + 1", 1
     )
     mut_days, _, _ = _eval_prior_window_from_dax(
@@ -1209,6 +1263,76 @@ class TestBqcaReportParity:
           bad_values,
           mixed_errs,
       )
+      # Valid Expressions must not emit a contradictory predicate-target error.
+      assert not any(
+          "BQCA report window predicate targets" in e for e in mixed_errs
+      ), (bad_values, mixed_errs)
+
+    # Extra Where clauses, extra Expressions, duplicate From aliases, and extra
+    # keys on Condition/Where/In/Literal all fail cleanly.
+    def _mutate_win_filter(mutator):
+      m_obj = json.loads(report_orig)
+      m_win = next(
+          f
+          for f in m_obj["filterConfig"]["filters"]
+          if f.get("name") == "bqaa-report-window"
+      )
+      mutator(m_win["filter"])
+      report_path.write_text(
+          json.dumps(m_obj, indent=2) + "\n", encoding="utf-8"
+      )
+      return val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+
+    extra_where_errs = _mutate_win_filter(
+        lambda flt: flt["Where"].append(flt["Where"][0])
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_where_errs
+    ), extra_where_errs
+
+    extra_expr_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"].append(
+            flt["Where"][0]["Condition"]["In"]["Expressions"][0]
+        )
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_expr_errs
+    ), extra_expr_errs
+    assert not any(
+        "BQCA report window filter values" in e for e in extra_expr_errs
+    ), extra_expr_errs
+
+    extra_cond_key_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"].__setitem__("Extra", {})
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_cond_key_errs
+    ), extra_cond_key_errs
+
+    extra_in_key_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"].__setitem__("Table", "x")
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_in_key_errs
+    ), extra_in_key_errs
+
+    extra_lit_key_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"]["Values"][0][0][
+            "Literal"
+        ].__setitem__("Extra", 1)
+    )
+    assert any(
+        "BQCA report window filter values" in e for e in extra_lit_key_errs
+    ), extra_lit_key_errs
+
+    dup_from_errs = _mutate_win_filter(
+        lambda flt: flt["From"].append(
+            {"Name": "a", "Entity": "bqca_events_v1"}
+        )
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in dup_from_errs
+    ), dup_from_errs
     report_path.write_text(report_orig, encoding="utf-8")
 
     # Missing bqca_events_v1.tmdl reports an explicit error instead of skipping
@@ -1266,6 +1390,14 @@ class TestBqcaReportParity:
         "scorecard entry must be a dict" in e for e in mal_errs
     ), mal_errs
     assert any("scorecard has invalid fields" in e for e in mal_errs), mal_errs
+
+    non_list_scs = json.loads(json.dumps(contract_data))
+    non_list_scs["pages"][0]["scorecards"] = "not-a-list"
+    contract_path.write_text(yaml.safe_dump(non_list_scs), encoding="utf-8")
+    nl_errs = val_mod.validate_bqca_parity(
+        power_bi_root=tmp_pbi, looker_root=tmp_looker
+    )
+    assert any("scorecards must be a list" in e for e in nl_errs), nl_errs
     contract_path.write_text(contract_orig, encoding="utf-8")
 
     # Unlisted chart visual (not present in BQCA_CHART_MEASURES) is rejected.
@@ -1399,7 +1531,8 @@ class TestBqcaReportParity:
           == []
       )
 
-      # Single .Report root validates theme JSON (BQAA.json) as well.
+      # Single .Report root validates theme JSON (BQAA.json) as well, and
+      # RegisteredResources subtree with malformed BQAA.json fails closed.
       solo_rep = solo_bqca / "BQAA_BQCA_Analytics.Report"
       theme_file = (
           solo_rep / "StaticResources" / "RegisteredResources" / "BQAA.json"
@@ -1410,7 +1543,133 @@ class TestBqcaReportParity:
       assert any(
           "Theme missing key" in e for e in rep_theme_errs
       ), rep_theme_errs
+      reg_dir = solo_rep / "StaticResources" / "RegisteredResources"
+      reg_theme_errs = val_mod.validate_json_schemas(reg_dir, schemas_dir)
+      assert any(
+          "Theme missing key" in e for e in reg_theme_errs
+      ), reg_theme_errs
+      bad_theme = {
+          "name": "Bad",
+          "dataColors": [None],
+          "foreground": "#000000",
+          "background": "#FFFFFF",
+          "tableAccent": "#000000",
+      }
+      theme_file.write_text(json.dumps(bad_theme), encoding="utf-8")
+      null_color_errs = val_mod.validate_json_schemas(solo_rep, schemas_dir)
+      assert any("invalid hex" in e for e in null_color_errs), null_color_errs
       theme_file.write_text(theme_orig, encoding="utf-8")
+
+      # Explicit mismatched profile on an extracted ZIP fails closed instead of
+      # silently validating the other profile as an anonymous subtree.
+      extracted_adk = tmp_path / "extracted_adk"
+      adk_inner = extracted_adk / "BQAA_Agent_Analytics"
+      adk_inner.mkdir(parents=True)
+      shutil.copy2(
+          POWER_BI / "BQAA_Agent_Analytics.pbip",
+          adk_inner / "BQAA_Agent_Analytics.pbip",
+      )
+      shutil.copytree(
+          POWER_BI / "BQAA_Agent_Analytics.SemanticModel",
+          adk_inner / "BQAA_Agent_Analytics.SemanticModel",
+      )
+      shutil.copytree(
+          POWER_BI / "BQAA_Agent_Analytics.Report",
+          adk_inner / "BQAA_Agent_Analytics.Report",
+      )
+      for wanted in ("bqca", "all"):
+        wrong_errs = val_mod.validate_json_schemas(
+            extracted_adk, schemas_dir, profile=wanted
+        )
+        assert any(
+            "BQAA_BQCA_Analytics.pbip: file missing" in e for e in wrong_errs
+        ), (wanted, wrong_errs)
+      for wanted in ("adk", "all"):
+        wrong_bqca = val_mod.validate_json_schemas(
+            extracted_bqca, schemas_dir, profile=wanted
+        )
+        assert any(
+            "BQAA_Agent_Analytics.pbip: file missing" in e for e in wrong_bqca
+        ), (wanted, wrong_bqca)
+
+      # Partial extracted BQCA project (missing .Report, .SemanticModel, or
+      # .pbip) fails closed under validate_json_schemas auto-detection.
+      for omit in (
+          "BQAA_BQCA_Analytics.Report",
+          "BQAA_BQCA_Analytics.SemanticModel",
+          "BQAA_BQCA_Analytics.pbip",
+      ):
+        partial_root = tmp_path / f"partial_{omit.replace('.', '_')}"
+        shutil.copytree(solo_bqca, partial_root / "BQAA_BQCA_Analytics")
+        target = partial_root / "BQAA_BQCA_Analytics" / omit
+        if target.is_dir():
+          shutil.rmtree(target)
+        else:
+          target.unlink()
+        partial_errs = val_mod.validate_json_schemas(partial_root, schemas_dir)
+        assert any(omit in e for e in partial_errs), (omit, partial_errs)
+
+      # Two-level nested project fails closed under auto-detect and explicit
+      # profile instead of scanning blindly as a subtree.
+      nested_two = (
+          tmp_path
+          / "nested_two"
+          / "BQAA_BQCA_Analytics (1)"
+          / "BQAA_BQCA_Analytics"
+      )
+      shutil.copytree(solo_bqca, nested_two)
+      assert val_mod.validate_json_schemas(tmp_path / "nested_two", schemas_dir)
+      assert val_mod.validate_json_schemas(
+          tmp_path / "nested_two", schemas_dir, profile="bqca"
+      )
+
+      # Parent with empty BQAA_BQCA_Analytics.Report/ or zero-byte file named
+      # BQAA_BQCA_Analytics.SemanticModel fails closed.
+      empty_item_parent = tmp_path / "empty_item_parent"
+      (empty_item_parent / "BQAA_BQCA_Analytics.Report").mkdir(parents=True)
+      notes_file = (
+          empty_item_parent / "BQAA_BQCA_Analytics.Report" / "notes.txt"
+      )
+      notes_file.write_text("x", encoding="utf-8")
+      (empty_item_parent / "BQAA_BQCA_Analytics.SemanticModel").write_text(
+          "", encoding="utf-8"
+      )
+      empty_item_errs = val_mod.validate_json_schemas(
+          empty_item_parent, schemas_dir
+      )
+      assert any(
+          "BQAA_BQCA_Analytics.SemanticModel: directory missing" in e
+          for e in empty_item_errs
+      ), empty_item_errs
+      assert any(
+          "BQAA_BQCA_Analytics.Report: missing definition.pbir" in e
+          for e in empty_item_errs
+      ), empty_item_errs
+
+      # Subtree with only skipped files or malformed JSON returns error strings.
+      lock_only = tmp_path / "definition"
+      lock_only.mkdir()
+      (lock_only / "pbir_schemas.lock.json").write_text("{}", encoding="utf-8")
+      lock_only_errs = val_mod.validate_json_schemas(lock_only, schemas_dir)
+      assert any(
+          "no Power BI JSON or theme files found" in e for e in lock_only_errs
+      ), lock_only_errs
+
+      malformed_sub = tmp_path / "malformed_sub" / "definition"
+      malformed_sub.mkdir(parents=True)
+      (malformed_sub / "arr.json").write_text("[]", encoding="utf-8")
+      (malformed_sub / "list_schema.json").write_text(
+          json.dumps({"$schema": ["bad"]}), encoding="utf-8"
+      )
+      (malformed_sub / "broken.json").write_text("{not-json", encoding="utf-8")
+      mal_sub_errs = val_mod.validate_json_schemas(malformed_sub, schemas_dir)
+      assert any(
+          "expected JSON object" in e for e in mal_sub_errs
+      ), mal_sub_errs
+      assert any(
+          "$schema must be a string" in e for e in mal_sub_errs
+      ), mal_sub_errs
+      assert any("invalid JSON" in e for e in mal_sub_errs), mal_sub_errs
 
       # Empty or unrelated directory fails closed.
       empty_dir = tmp_path / "empty_dir"
@@ -1422,6 +1681,8 @@ class TestBqcaReportParity:
       empty_errs = val_mod.validate_json_schemas(empty_dir, schemas_dir)
       assert any("directories missing" in e for e in empty_errs), empty_errs
 
+      # Dual-profile auto-detection through validate_json_schemas (no profile)
+      # catches corrupted BQCA report, .pbip, and theme with item prefixes.
       bqca_rep = (
           tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
       )
@@ -1431,6 +1692,11 @@ class TestBqcaReportParity:
       bqca_rep.write_text(
           json.dumps(bqca_obj, indent=2) + "\n", encoding="utf-8"
       )
+      auto_bqca_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_BQCA_Analytics.Report/" in e and "not in pinned lock" in e
+          for e in auto_bqca_errs
+      ), auto_bqca_errs
       all_bqca_errs = val_mod.validate_schemas(
           schemas_dir, power_bi_root=tmp_pbi, profile="all"
       )
@@ -1439,6 +1705,34 @@ class TestBqcaReportParity:
           for e in all_bqca_errs
       ), all_bqca_errs
       bqca_rep.write_text(bqca_orig, encoding="utf-8")
+
+      bqca_dual_pbip = tmp_pbi / "BQAA_BQCA_Analytics.pbip"
+      bqca_dual_pbip_orig = bqca_dual_pbip.read_text(encoding="utf-8")
+      bqca_dual_pbip.write_text(
+          json.dumps({"version": "1.0"}), encoding="utf-8"
+      )
+      auto_pbip_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_BQCA_Analytics.pbip: missing $schema" in e
+          for e in auto_pbip_errs
+      ), auto_pbip_errs
+      bqca_dual_pbip.write_text(bqca_dual_pbip_orig, encoding="utf-8")
+
+      bqca_dual_theme = (
+          tmp_pbi
+          / "BQAA_BQCA_Analytics.Report"
+          / "StaticResources"
+          / "RegisteredResources"
+          / "BQAA.json"
+      )
+      bqca_dual_theme_orig = bqca_dual_theme.read_text(encoding="utf-8")
+      bqca_dual_theme.write_text(json.dumps({"name": "Bad"}), encoding="utf-8")
+      auto_theme_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_BQCA_Analytics.Report: Theme missing key" in e
+          for e in auto_theme_errs
+      ), auto_theme_errs
+      bqca_dual_theme.write_text(bqca_dual_theme_orig, encoding="utf-8")
 
       adk_rep = (
           tmp_pbi / "BQAA_Agent_Analytics.Report" / "definition" / "report.json"

@@ -84,12 +84,14 @@ Analytics (BQCA)** Prompt & Response Logging template
   bar charts keep their explicit 15-category `TOPN` limits).
 - **Shared-workspace visibility (Import mode):** Unlike Looker Studio's
   `VIEWERS` credential mode, `BQAA_BQCA_Analytics` uses Import mode with no
-  Row-Level Security roles and loads raw `user_prompt_text`, `extracted_sql`,
-  `agent_response_text`, `summary_text`, `user_id`, and `error_message` fields
-  into the 41-column `bqca_events_v1` table (surfaced on Page 7 and **Prompt
-  Details**). Anyone granted access to the published Power BI or Fabric
-  workspace can read those imported logs without BigQuery IAM permissions —
-  restrict workspace access to users authorized to read the raw BQCA logs.
+  Row-Level Security roles and loads all 41 `bqca_events_v1` columns —
+  including raw `user_prompt_text`, `extracted_sql`, `summary_text`, and
+  `error_message` (displayed on Page 7 and **Prompt Details**), `user_id`
+  (exposed in the report-level filter), and `agent_response_text` (imported
+  into the semantic model). Anyone granted access to the published Power BI or
+  Fabric workspace can read those imported logs without BigQuery IAM
+  permissions — restrict workspace access to users authorized to read the raw
+  BQCA logs.
 - **Web Configurator & CLI support:** The committed `BQAA_BQCA_Analytics.pbip`
   defaults to the public BQCA sentinel table
   `test-project-0728-467323.bqaa_fixture_adk_1_27_0.sentinelbqaaevents`
