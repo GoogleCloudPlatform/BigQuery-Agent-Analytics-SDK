@@ -1010,8 +1010,20 @@ def _path_names_lower(abs_path):
   return names
 
 
-def _detect_item_profile(path):
-  """Return 'adk' or 'bqca' if *path* is a named PBIP item or inside one."""
+def _profile_from_ancestors(start):
+  """Return 'adk' or 'bqca' from the nearest .Report/.SemanticModel ancestor."""
+  for candidate in (start, *start.parents):
+    low = candidate.name.lower()
+    if low.endswith((".report", ".semanticmodel")):
+      for prof, stem in _PROFILE_STEMS.items():
+        if low in (f"{stem}.report".lower(), f"{stem}.semanticmodel".lower()):
+          return prof
+      return None
+  return None
+
+
+def _detect_item_profiles(path):
+  """Return set of profiles ('adk'/'bqca') from lexical and resolved paths."""
   abs_path = Path(os.path.abspath(path))
   starts = [abs_path]
   try:
@@ -1020,15 +1032,18 @@ def _detect_item_profile(path):
       starts.append(resolved)
   except OSError:
     pass
+  found = set()
   for start in starts:
-    for candidate in (start, *start.parents):
-      low = candidate.name.lower()
-      if low.endswith((".report", ".semanticmodel")):
-        for prof, stem in _PROFILE_STEMS.items():
-          if low in (f"{stem}.report".lower(), f"{stem}.semanticmodel".lower()):
-            return prof
-        return None
-  return None
+    prof = _profile_from_ancestors(start)
+    if prof is not None:
+      found.add(prof)
+  return found
+
+
+def _detect_item_profile(path):
+  """Return 'adk' or 'bqca' if *path* uniquely belongs to one PBIP item."""
+  found = _detect_item_profiles(path)
+  return next(iter(found)) if len(found) == 1 else None
 
 
 def _is_item_or_subtree_dir(path):
@@ -1054,7 +1069,12 @@ def _safe_rel_segments(rel_path):
   """Return tuple of safe relative path segments, or None if invalid."""
   if not isinstance(rel_path, str) or not rel_path:
     return None
-  if "\\" in rel_path or ":" in rel_path or rel_path.startswith("/"):
+  if (
+      "\x00" in rel_path
+      or "\\" in rel_path
+      or ":" in rel_path
+      or rel_path.startswith("/")
+  ):
     return None
   parts = rel_path.split("/")
   if any(p in ("", ".", "..") for p in parts):
@@ -1077,13 +1097,18 @@ def _resolve_schema_target(pbi_root, profile):
             " both ADK and BQCA profiles, not a single item or subtree"
         )
         return ("error", msg)
-      item_profile = _detect_item_profile(abs_root)
-      if item_profile is not None and item_profile != profile:
-        msg = (
-            f"{pbi_root}: item/subtree belongs to profile {item_profile!r},"
-            f" expected {profile!r}"
-        )
+      item_profiles = _detect_item_profiles(abs_root)
+      if len(item_profiles) > 1:
+        msg = f"{pbi_root}: conflicting item profiles {sorted(item_profiles)}"
         return ("error", msg)
+      if len(item_profiles) == 1:
+        item_profile = next(iter(item_profiles))
+        if item_profile != profile:
+          msg = (
+              f"{pbi_root}: item/subtree belongs to profile {item_profile!r},"
+              f" expected {profile!r}"
+          )
+          return ("error", msg)
       return ("subtree", None)
     return ("project", tuple(_PROFILE_STEMS[p] for p in profiles))
 
@@ -1091,6 +1116,10 @@ def _resolve_schema_target(pbi_root, profile):
     profiles = _resolve_profiles(detected)
     return ("project", tuple(_PROFILE_STEMS[p] for p in profiles))
   if _is_item_or_subtree_dir(abs_root):
+    item_profiles = _detect_item_profiles(abs_root)
+    if len(item_profiles) > 1:
+      msg = f"{pbi_root}: conflicting item profiles {sorted(item_profiles)}"
+      return ("error", msg)
     return ("subtree", None)
   msg = (
       f"{pbi_root}: no Power BI project or report subtree found"
@@ -1100,7 +1129,11 @@ def _resolve_schema_target(pbi_root, profile):
 
 
 def _validate_report_entrypoints(report_dir, label_prefix, errors):
-  """Verify required PBIR report entry points, resources, and listed pages."""
+  """Verify PBIR report entry points, resources, and listed pages.
+
+  Returns the set of resolved file paths for declared CustomTheme resources.
+  """
+  declared_theme_files = set()
   if not (report_dir / "definition.pbir").is_file():
     errors.append(f"{label_prefix}: missing definition.pbir")
   if not (report_dir / "definition" / "version.json").is_file():
@@ -1115,6 +1148,7 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
       report_obj = None
     if isinstance(report_obj, dict):
       declared_res = []
+      registered_themes = {}
       raw_pkgs = report_obj.get("resourcePackages")
       if isinstance(raw_pkgs, list):
         for pkg in raw_pkgs:
@@ -1124,20 +1158,51 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
               and isinstance(pkg.get("items"), list)
           ):
             for item in pkg["items"]:
-              if isinstance(item, dict) and "path" in item:
+              if not isinstance(item, dict):
+                continue
+              if "path" in item:
                 declared_res.append(item.get("path"))
+              if (
+                  item.get("type") == "CustomTheme"
+                  and isinstance(item.get("name"), str)
+                  and item.get("name")
+              ):
+                registered_themes[item["name"]] = item.get("path")
       theme_coll = report_obj.get("themeCollection")
       custom_theme = (
           theme_coll.get("customTheme")
           if isinstance(theme_coll, dict)
           else None
       )
+      reg_root = (
+          report_dir / "StaticResources" / "RegisteredResources"
+      ).resolve()
       if (
           isinstance(custom_theme, dict)
           and custom_theme.get("type") == "RegisteredResources"
-          and "name" in custom_theme
       ):
-        declared_res.append(custom_theme.get("name"))
+        theme_name = custom_theme.get("name")
+        if (
+            not isinstance(theme_name, str)
+            or not theme_name
+            or theme_name not in registered_themes
+        ):
+          errors.append(
+              f"{label_prefix}: definition/report.json customTheme name"
+              f" {theme_name!r} is not a registered CustomTheme resource"
+          )
+        else:
+          theme_rel = registered_themes[theme_name]
+          theme_parts = _safe_rel_segments(theme_rel)
+          if theme_parts is not None:
+            try:
+              theme_resolved = report_dir.joinpath(
+                  "StaticResources", "RegisteredResources", *theme_parts
+              ).resolve()
+              if theme_resolved.is_relative_to(reg_root):
+                declared_theme_files.add(theme_resolved)
+            except OSError:
+              pass
       seen_res = set()
       for rel_res in declared_res:
         parts = _safe_rel_segments(rel_res)
@@ -1155,6 +1220,7 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
         )
         try:
           res_exists = res_file.is_file()
+          res_resolved = res_file.resolve() if res_exists else None
         except OSError as exc:
           errors.append(
               f"{label_prefix}: invalid resource path"
@@ -1166,28 +1232,34 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
               f"{label_prefix}: missing declared resource"
               f" StaticResources/RegisteredResources/{rel_res}"
           )
+        elif not res_resolved.is_relative_to(reg_root):
+          errors.append(
+              f"{label_prefix}: declared resource escapes"
+              f" StaticResources/RegisteredResources: {rel_res!r}"
+          )
 
   pages_json = report_dir / "definition" / "pages" / "pages.json"
   if not pages_json.is_file():
     errors.append(f"{label_prefix}: missing definition/pages/pages.json")
-    return
+    return declared_theme_files
   try:
     pages_obj = _read_json(pages_json)
   except (OSError, ValueError):
-    return
+    return declared_theme_files
   if not isinstance(pages_obj, dict):
-    return
+    return declared_theme_files
   page_order = pages_obj.get("pageOrder")
   if not isinstance(page_order, list) or not page_order:
     errors.append(
         f"{label_prefix}: definition/pages/pages.json missing non-empty"
         " pageOrder"
     )
-    return
+    return declared_theme_files
   for pid in page_order:
     if (
         not isinstance(pid, str)
         or not pid
+        or "\x00" in pid
         or "/" in pid
         or "\\" in pid
         or ":" in pid
@@ -1212,6 +1284,7 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
           f"{label_prefix}: missing listed page"
           f" definition/pages/{pid}/page.json"
       )
+  return declared_theme_files
 
 
 def _validate_theme_file(
@@ -1306,22 +1379,30 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
       errors.append(f"{pbi_root}: directory missing")
       return errors
     names_low = _path_names_lower(abs_root)
-    if (
-        any(n.endswith(".report") for n in names_low)
-        or (abs_root / "definition.pbir").is_file()
-    ):
-      _validate_report_entrypoints(abs_root, abs_root.name, errors)
-    elif (
-        any(n.endswith(".semanticmodel") for n in names_low)
-        or (abs_root / "definition.pbism").is_file()
-    ):
-      if not (abs_root / "definition.pbism").is_file():
+    has_report_suffix = any(n.endswith(".report") for n in names_low)
+    has_model_suffix = any(n.endswith(".semanticmodel") for n in names_low)
+    has_pbir = (abs_root / "definition.pbir").is_file()
+    has_pbism = (abs_root / "definition.pbism").is_file()
+    is_report_item = has_report_suffix or has_pbir
+    is_model_item = has_model_suffix or has_pbism
+    declared_themes = set()
+    if is_report_item and is_model_item:
+      errors.append(
+          f"{abs_root.name}: conflicting PBIP item markers"
+          " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
+      )
+    elif is_report_item:
+      declared_themes = _validate_report_entrypoints(
+          abs_root, abs_root.name, errors
+      )
+    elif is_model_item:
+      if not has_pbism:
         errors.append(f"{abs_root.name}: missing definition.pbism")
     checked = 0
     for rel, full in _iter_json_paths(abs_root):
       if rel.name == "pbir_schemas.lock.json":
         continue
-      if rel.name == "BQAA.json":
+      if rel.name == "BQAA.json" or full.resolve() in declared_themes:
         checked += 1
         _validate_theme_file(
             full, f"{abs_root.name}/{rel}", hex_re, required_theme_keys, errors
@@ -1369,17 +1450,23 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
     # Validate all JSON files under both item folders (includes
     # .platform, definition.pbir, definition.pbism, report.json,
     # version.json, pages.json, page.json, visual.json).
+    declared_themes = set()
     for folder, is_report in ((model_dir, False), (report_dir, True)):
       if not folder.is_dir():
         errors.append(f"{folder.name}: directory missing under {stem_root}")
         continue
       if is_report:
-        _validate_report_entrypoints(folder, folder.name, errors)
+        declared_themes = _validate_report_entrypoints(
+            folder, folder.name, errors
+        )
       elif not (folder / "definition.pbism").is_file():
         errors.append(f"{folder.name}: missing definition.pbism")
       folder_checked = 0
       for rel, full in _iter_json_paths(folder):
-        if rel.name in ("BQAA.json", "pbir_schemas.lock.json"):
+        if (
+            rel.name in ("BQAA.json", "pbir_schemas.lock.json")
+            or full.resolve() in declared_themes
+        ):
           continue
         folder_checked += 1
         label = f"{folder.name}/{rel}"
@@ -1393,13 +1480,20 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
         errors.append(f"{folder.name}: no JSON files found under {folder}")
 
     # Theme JSON gets structural checks only.
-    theme_path = (
+    theme_paths = list(sorted(declared_themes))
+    default_theme = (
         report_dir / "StaticResources" / "RegisteredResources" / "BQAA.json"
     )
-    if theme_path.is_file():
-      _validate_theme_file(
-          theme_path, report_dir.name, hex_re, required_theme_keys, errors
-      )
+    if (
+        default_theme.is_file()
+        and default_theme.resolve() not in declared_themes
+    ):
+      theme_paths.append(default_theme)
+    for theme_path in theme_paths:
+      if theme_path.is_file():
+        _validate_theme_file(
+            theme_path, report_dir.name, hex_re, required_theme_keys, errors
+        )
 
   return errors
 
@@ -3156,7 +3250,13 @@ def _parse_tmdl_relationships(text):
     else:
       current["errors"].append(f"unexpected relationship line {line.strip()!r}")
   if stray_errors:
-    rels.append({"name": None, "isActive": None, "errors": stray_errors})
+    stray_entry = {
+        "name": None,
+        "isActive": None,
+        "seen_keys": set(),
+        "errors": stray_errors,
+    }
+    rels.append(stray_entry)
   return rels
 
 
@@ -3196,6 +3296,7 @@ def validate_bqca_tmdl(power_bi_root=None):
     actual_rels = [
         (r.get("fromColumn"), r.get("toColumn"), r.get("isActive"))
         for r in parsed_rels
+        if r.get("name") is not None
     ]
     if actual_rels != [expected_rel]:
       errors.append(
