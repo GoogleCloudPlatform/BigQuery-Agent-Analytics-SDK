@@ -2221,11 +2221,12 @@ class TestBqcaReportParity:
         loop_theme.symlink_to(loop_theme)
         loop_rj = loop_rep / "definition" / "report.json"
         loop_obj = json.loads(loop_rj.read_text(encoding="utf-8"))
-        loop_obj["resourcePackages"][0]["items"] = [{
+        loop_theme_item = {
             "name": "LoopTheme",
             "path": "loop_theme.json",
             "type": "CustomTheme",
-        }]
+        }
+        loop_obj["resourcePackages"][0]["items"] = [loop_theme_item]
         loop_obj["themeCollection"]["customTheme"]["name"] = "LoopTheme"
         loop_rj.write_text(json.dumps(loop_obj), encoding="utf-8")
         for root_target in (loop_rep, loop_proj):
@@ -2265,6 +2266,38 @@ class TestBqcaReportParity:
             "invalid resource path" in e for e in eloop_direct
         ), eloop_direct
         assert any("invalid resource path" in e for e in eloop_proj), eloop_proj
+
+      # Unstatable default theme (BQAA.json) and unstatable item markers
+      # (definition.pbism inside .Report) report validation errors instead of
+      # raising OSError.
+      orig_is_file = Path.is_file
+
+      def _is_file_theme_eacces(self):
+        if self.name == "BQAA.json":
+          raise PermissionError("EACCES")
+        return orig_is_file(self)
+
+      with mock.patch.object(Path, "is_file", _is_file_theme_eacces):
+        theme_stat_errs = val_mod.validate_json_schemas(
+            theme_map_proj, schemas_dir
+        )
+        theme_stat_msg = (
+            "invalid theme path StaticResources/RegisteredResources/BQAA.json"
+        )
+        has_theme_stat = any(theme_stat_msg in e for e in theme_stat_errs)
+        assert has_theme_stat, theme_stat_errs
+
+      def _is_file_marker_eacces(self):
+        in_report = self.parent.name.endswith(".Report")
+        if self.name == "definition.pbism" and in_report:
+          raise PermissionError("EACCES")
+        return orig_is_file(self)
+
+      with mock.patch.object(Path, "is_file", _is_file_marker_eacces):
+        for root_target in (theme_map_rep, theme_map_proj):
+          marker_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          marker_msg = "invalid marker path definition.pbism"
+          assert any(marker_msg in e for e in marker_errs), marker_errs
 
       # Unnamed parent directory holding only definition/ is recognized as a
       # report subtree (passes when clean, fails when a JSON $schema is bogus).

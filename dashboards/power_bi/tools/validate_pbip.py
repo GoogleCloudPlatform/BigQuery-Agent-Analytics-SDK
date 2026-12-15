@@ -1006,6 +1006,16 @@ def _safe_resolve(path):
     return None
 
 
+def _safe_is_file(path, label_prefix=None, rel_name=None, errors=None):
+  """Return whether *path* is a file, recording an error on OSError."""
+  try:
+    return path.is_file()
+  except OSError as exc:
+    if errors is not None:
+      errors.append(f"{label_prefix}: invalid marker path {rel_name} ({exc})")
+    return False
+
+
 def _path_names_lower(abs_path):
   """Return lowercased basenames of *abs_path* and its resolved target."""
   names = [abs_path.name.lower()]
@@ -1052,13 +1062,13 @@ def _is_item_or_subtree_dir(path):
     return True
   if any(n in _SUBTREE_DIR_NAMES_LOWER for n in names):
     return True
-  if any((abs_path / fn).is_file() for fn in _SUBTREE_MARKER_FILES):
+  if any(_safe_is_file(abs_path / fn) for fn in _SUBTREE_MARKER_FILES):
     return True
-  if (abs_path / "definition" / "report.json").is_file():
+  if _safe_is_file(abs_path / "definition" / "report.json"):
     return True
-  return (
+  return _safe_is_file(
       abs_path / "StaticResources" / "RegisteredResources" / "BQAA.json"
-  ).is_file()
+  )
 
 
 def _safe_rel_segments(rel_path):
@@ -1400,8 +1410,12 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
     names_low = _path_names_lower(abs_root)
     has_report_suffix = any(n.endswith(".report") for n in names_low)
     has_model_suffix = any(n.endswith(".semanticmodel") for n in names_low)
-    has_pbir = (abs_root / "definition.pbir").is_file()
-    has_pbism = (abs_root / "definition.pbism").is_file()
+    has_pbir = _safe_is_file(
+        abs_root / "definition.pbir", abs_root.name, "definition.pbir", errors
+    )
+    has_pbism = _safe_is_file(
+        abs_root / "definition.pbism", abs_root.name, "definition.pbism", errors
+    )
     is_report_item = has_report_suffix or has_pbir
     is_model_item = has_model_suffix or has_pbism
     declared_themes = {}
@@ -1491,7 +1505,9 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
         errors.append(f"{folder.name}: directory missing under {stem_root}")
         continue
       if is_report:
-        if (folder / "definition.pbism").is_file():
+        if _safe_is_file(
+            folder / "definition.pbism", folder.name, "definition.pbism", errors
+        ):
           errors.append(
               f"{folder.name}: conflicting PBIP item markers"
               " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
@@ -1500,12 +1516,16 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
             folder, folder.name, errors
         )
       else:
-        if (folder / "definition.pbir").is_file():
+        if _safe_is_file(
+            folder / "definition.pbir", folder.name, "definition.pbir", errors
+        ):
           errors.append(
               f"{folder.name}: conflicting PBIP item markers"
               " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
           )
-        if not (folder / "definition.pbism").is_file():
+        if not _safe_is_file(
+            folder / "definition.pbism", folder.name, "definition.pbism", errors
+        ):
           errors.append(f"{folder.name}: missing definition.pbism")
       folder_checked = 0
       for rel, full in _iter_json_paths(folder):
