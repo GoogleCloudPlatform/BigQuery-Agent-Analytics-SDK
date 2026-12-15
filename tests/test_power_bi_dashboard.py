@@ -2903,13 +2903,15 @@ class TestDocumentation:
         ),
     )
     for label, text, heading in guardrail_sections:
-      assert "bqaa seed-events" in text, label
+      norm_text = " ".join(text.split())
+      assert "bqaa seed-events" in norm_text, label
       assert ".pbit" in text, label
       assert (
-          "This is not an officially supported Google product." in text
+          "This is not an officially supported Google product." in norm_text
       ), label
       section = cls._extract_markdown_section(text, heading)
-      norm_section = " ".join(section.lower().split())
+      norm_section_exact = " ".join(section.split())
+      norm_section = norm_section_exact.lower()
       assert "roles/bigquery.dataViewer" in section, label
       assert "roles/bigquery.jobUser" in section, label
       assert "roles/bigquery.readSessionUser" in section, label
@@ -2918,7 +2920,7 @@ class TestDocumentation:
       assert "two metadata queries" in norm_section, label
       assert "INFORMATION_SCHEMA.PARTITIONS" in section, label
       assert "MAX(timestamp)" in section, label
-      assert "2 × BQAA_LookbackDays" in section, label
+      assert "2 × BQAA_LookbackDays" in norm_section_exact, label
       assert "unpartitioned" in norm_section, label
 
     metadata_sections = (
@@ -2962,14 +2964,15 @@ class TestDocumentation:
         manual,
         "### Option C — Single-File `.pbit` Template (Power BI Desktop)",
     )
+    opt_c_norm = " ".join(opt_c.split())
     assert "BQAA_ProjectId" in opt_c
     assert "BQAA_DatasetId" in opt_c
     assert "BQAA_TableId" in opt_c
     assert "BQAA_BillingProjectId" in opt_c
-    assert "no fallback to `BQAA_ProjectId`" in opt_c
-    assert "`BQAA_WindowEndDate` (`auto`)" in opt_c
-    assert "`BQAA_LookbackDays` (`90`)" in opt_c
-    assert "`BQAA_UseStorageApi` (`true`)" in opt_c
+    assert "no fallback to `BQAA_ProjectId`" in opt_c_norm
+    assert "`BQAA_WindowEndDate` (`auto`)" in opt_c_norm
+    assert "`BQAA_LookbackDays` (`90`)" in opt_c_norm
+    assert "`BQAA_UseStorageApi` (`true`)" in opt_c_norm
     assert "optional" not in opt_c.lower()
     assert opt_c.index("**Load**") < opt_c.index("OAuth2")
 
@@ -2978,10 +2981,11 @@ class TestDocumentation:
         "### Option 4 — Export a single-file `.pbit` template"
         " (Power BI Desktop)",
     )
+    pbit_norm = " ".join(pbit_section.split())
     assert "Ctrl+click" in pbit_section
     assert "Filters" in pbit_section
-    assert 'Date[Window] = "Current"' in pbit_section
-    assert "no active filter values" not in pbit_section
+    assert 'Date[Window] = "Current"' in pbit_norm
+    assert "no active filter values" not in pbit_norm.lower()
 
     hint_match = re.search(
         r'<span\b[^>]*\sid="billing-project-hint"[^>]*>(.*?)</span>',
@@ -3035,10 +3039,13 @@ class TestDocumentation:
       return text[:end] + addition + text[end:]
 
     def _replace_billing_input_attr(doc: str, pat: str, repl: str) -> str:
-      tag_m = re.search(
-          r'<input\b[^>]*\sid="billing-project"[^>]*>', doc, re.DOTALL
+      matches = list(
+          re.finditer(
+              r'<input\b[^>]*\sid="billing-project"[^>]*>', doc, re.DOTALL
+          )
       )
-      assert tag_m is not None
+      assert len(matches) == 1, len(matches)
+      tag_m = matches[0]
       new_tag, tag_count = re.subn(pat, repl, tag_m.group(0))
       assert tag_count == 1, (pat, tag_count)
       return doc[: tag_m.start()] + new_tag + doc[tag_m.end() :]
@@ -3047,8 +3054,7 @@ class TestDocumentation:
     # dividers, fenced headings/rules, 4-space/tab-indented code, missing-space
     # hashes, and prefix-only heading matches, strips CommonMark closing hashes,
     # and stops at 0-3 space indented sibling/higher headings, empty ATX
-    # headings, and horizontal rules (without being fooled by tab-indented
-    # fences or backtick info strings containing backticks).
+    # headings, and horizontal rules.
     sample = (
         "### Guardrails extra\n"
         "wrong section\n"
@@ -3065,8 +3071,6 @@ class TestDocumentation:
         "    ---\n"
         "\t---\n"
         "kept line\n"
-        "\t```markdown\n"
-        "```not-a-fence`inline\n"
         "   ### Indented sibling\n"
         "excluded sibling\n"
     )
@@ -3075,9 +3079,24 @@ class TestDocumentation:
     assert "kept line" in extracted
     assert "excluded sibling" not in extracted
 
-    assert "c-sharp body" in self._extract_markdown_section(
-        "### C#\nc-sharp body\n", "### C#"
+    # Tab-indented fences and backtick info strings with backticks do not open
+    # a fence (tested independently so neither can mask the other).
+    for non_fence in ("\t```markdown", "```not-a-fence`inline"):
+      nf_doc = f"### Guardrails\ninside\n{non_fence}\n### Sibling\noutside\n"
+      nf_sec = self._extract_markdown_section(nf_doc, "### Guardrails")
+      assert "inside" in nf_sec, non_fence
+      assert "outside" not in nf_sec, non_fence
+
+    # Asymmetric C# check (catches over-stripping trailing #) and cross-level
+    # same-title heading check (## C# must not satisfy ### C#).
+    c_sharp = self._extract_markdown_section(
+        "### C\nwrong c\n## C#\nwrong level\n### C#\nright c-sharp\n",
+        "### C#",
     )
+    assert "wrong c" not in c_sharp
+    assert "wrong level" not in c_sharp
+    assert "right c-sharp" in c_sharp
+
     deep_sec = self._extract_markdown_section(
         "###### Deep\n####### Seven hashes\nkept deep\n###### Next\nout\n",
         "###### Deep",
@@ -3099,12 +3118,13 @@ class TestDocumentation:
       assert "after boundary" not in sec, boundary
 
     # 1. Inserting an unindented or 1-3 space indented sibling ### heading
-    # before the cost bullet fails in both USER_MANUAL.md and README.md.
+    # before the cost bullet fails in both USER_MANUAL.md and README.md, even
+    # when the bullet line itself has leading indentation.
     for prefix in ("", " ", "  ", "   "):
       manual_split = _replace_in_section(
           manual,
           "### BigQuery permissions and cost guardrails",
-          r"-\s+Keep\s+`agent_events`\s+day-partitioned",
+          r"(?m)^[ \t]*-\s+Keep\s+`agent_events`\s+day-partitioned",
           f"{prefix}### Performance tips\n\n\\g<0>",
       )
       with pytest.raises(AssertionError):
@@ -3113,7 +3133,7 @@ class TestDocumentation:
       readme_split = _replace_in_section(
           readme,
           "### BigQuery IAM and cost guardrails",
-          r"-\s+\*\*Predictable\s+scan\s+volume:\*\*",
+          r"(?m)^[ \t]*-\s+\*\*Predictable\s+scan\s+volume:\*\*",
           f"{prefix}### Performance tips\n\n\\g<0>",
       )
       with pytest.raises(AssertionError):
@@ -3141,16 +3161,38 @@ class TestDocumentation:
       with pytest.raises(AssertionError):
         self._check_public_template_guardrails(readme, manual, mut_html)
 
-    for inp_pat, inp_repl in (
-        (r'\splaceholder="', ' data-placeholder="'),
-        (
-            r'\splaceholder="[^"]*"',
-            ' placeholder="Enter billing project when packaging"',
-        ),
-    ):
-      mut_html = _replace_billing_input_attr(html, inp_pat, inp_repl)
-      with pytest.raises(AssertionError):
-        self._check_public_template_guardrails(readme, manual, mut_html)
+    # Exercise both the shipped attribute order and placeholder-before-id order.
+    reordered_html, reord_count = re.subn(
+        r'(<input\b[^>]*?)(\s+id="billing-project")'
+        r'([^>]*?)(\s+placeholder="[^"]*")',
+        r"\1\4\3\2",
+        html,
+        flags=re.DOTALL,
+    )
+    assert reord_count == 1, reord_count
+    self._check_public_template_guardrails(readme, manual, reordered_html)
+
+    for base_html in (html, reordered_html):
+      for inp_pat, inp_repl in (
+          (r'\splaceholder="', ' data-placeholder="'),
+          (
+              r'\splaceholder="[^"]*"',
+              ' placeholder="Enter billing project when packaging"',
+          ),
+      ):
+        mut_html = _replace_billing_input_attr(base_html, inp_pat, inp_repl)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(readme, manual, mut_html)
+
+    # Soft-wrapped banned Option 4 wording must also be rejected.
+    wrapped_ban = _append_to_section(
+        readme,
+        "### Option 4 — Export a single-file `.pbit` template"
+        " (Power BI Desktop)",
+        "\nAvoid exporting with no active\nfilter values.\n",
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(wrapped_ban, manual, html)
 
     # 3. Positive phrase checks accept both joined and line-wrapped reflows and
     # catch regressions across all four metadata sections in either form.
@@ -3161,8 +3203,20 @@ class TestDocumentation:
           r"\btwo\s+anchor\s+metadata\s+queries\b",
           f"two anchor{sep}metadata queries",
       )
+      reflowed_manual = _replace_in_section(
+          reflowed_manual,
+          "### Performance is slow",
+          r"\bskip\s+the\s+metadata\s+queries\b",
+          f"skip the{sep}metadata queries",
+      )
       reflowed_readme = _replace_in_section(
           readme,
+          "### Default behavior (`BQAA_WindowEndDate = auto`)",
+          r"\btwo\s+metadata\s+queries\b",
+          f"two{sep}metadata queries",
+      )
+      reflowed_readme = _replace_in_section(
+          reflowed_readme,
           "### Explicit window",
           r"\bskip\s+the\s+metadata\s+queries\b",
           f"skip the{sep}metadata queries",
@@ -3226,16 +3280,15 @@ class TestDocumentation:
         with pytest.raises(AssertionError):
           self._check_public_template_guardrails(readme, bad_m, html)
 
-    # Positive control: an accurate singular mention outside the scoped
-    # sections (after the horizontal rule before ## License and disclaimer)
-    # still passes, and the replacement must actually modify the input.
-    accurate_note, acc_count = re.subn(
-        r"^ {0,3}##[ \t]+License and disclaimer[ \t]*$",
-        r"Each table can make one metadata query.\n\n\g<0>",
+    # Positive control: an accurate singular mention inside an unscoped section
+    # (## License and disclaimer, matched via the shared ATX parser rather than
+    # relying on a preceding horizontal rule or column-0 formatting) passes.
+    accurate_note = _append_to_section(
         manual,
-        flags=re.MULTILINE,
+        "## License and disclaimer",
+        "\n\nEach table can make one metadata query.\n",
     )
-    assert acc_count == 1 and accurate_note != manual, acc_count
+    assert accurate_note != manual
     self._check_public_template_guardrails(readme, accurate_note, html)
 
   def test_tool_series_are_not_described_as_stacked(self):
