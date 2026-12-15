@@ -1964,6 +1964,30 @@ class TestBqcaReportParity:
           "conflicting PBIP item markers" in e for e in conflict_errs
       ), conflict_errs
 
+      # Project-mode conflicting PBIP item markers fail in both item folders.
+      proj_conflict = tmp_path / "proj_conflict"
+      shutil.copytree(solo_bqca, proj_conflict)
+      rep_pbism = (
+          proj_conflict / "BQAA_BQCA_Analytics.Report" / "definition.pbism"
+      )
+      rep_pbism.write_text("{}", encoding="utf-8")
+      proj_rep_conf = val_mod.validate_json_schemas(proj_conflict, schemas_dir)
+      assert any(
+          "conflicting PBIP item markers" in e for e in proj_rep_conf
+      ), proj_rep_conf
+      rep_pbism.unlink()
+      mod_pbir = (
+          proj_conflict
+          / "BQAA_BQCA_Analytics.SemanticModel"
+          / "definition.pbir"
+      )
+      mod_pbir.write_text("{}", encoding="utf-8")
+      proj_mod_conf = val_mod.validate_json_schemas(proj_conflict, schemas_dir)
+      assert any(
+          "conflicting PBIP item markers" in e for e in proj_mod_conf
+      ), proj_mod_conf
+      mod_pbir.unlink()
+
       # Custom theme logical name vs file path: distinct name & path pass,
       # missing mapped path fails, unregistered name fails, and invalid/escaped
       # resource paths are rejected without crashing.
@@ -2006,21 +2030,20 @@ class TestBqcaReportParity:
         (proj_reg / theme_filename).write_text(
             json.dumps(malformed_theme), encoding="utf-8"
         )
+        expected_rel = f"StaticResources/RegisteredResources/{theme_filename}"
         for label_mode, root_target in (
             ("direct", theme_map_rep),
             ("project", theme_map_proj),
         ):
           bad_tm_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
-          assert any("Theme missing key" in e for e in bad_tm_errs), (
-              label_mode,
-              theme_filename,
-              bad_tm_errs,
-          )
-          assert any("invalid hex" in e for e in bad_tm_errs), (
-              label_mode,
-              theme_filename,
-              bad_tm_errs,
-          )
+          err_ctx = (label_mode, theme_filename, bad_tm_errs)
+          assert any(
+              expected_rel in e and "Theme missing key" in e
+              for e in bad_tm_errs
+          ), err_ctx
+          assert any(
+              expected_rel in e and "invalid hex" in e for e in bad_tm_errs
+          ), err_ctx
 
         (reg_dir_tm / theme_filename).write_text(
             valid_theme_text, encoding="utf-8"
@@ -2035,9 +2058,66 @@ class TestBqcaReportParity:
 
       tm_obj["resourcePackages"][0]["items"][0]["path"] = "corporate.json"
       tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      proj_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
       (reg_dir_tm / "corporate.json").write_text(
           valid_theme_text, encoding="utf-8"
       )
+      (proj_reg / "corporate.json").write_text(
+          valid_theme_text, encoding="utf-8"
+      )
+
+      # Over-long CustomTheme path fails cleanly without uncaught OSError in
+      # both direct .Report and full-project modes (Python 3.10-3.13).
+      long_theme = "t" * 300
+      tm_long = json.loads(json.dumps(tm_obj))
+      tm_long["resourcePackages"][0]["items"][0]["path"] = long_theme
+      tm_rj.write_text(json.dumps(tm_long), encoding="utf-8")
+      proj_rj.write_text(json.dumps(tm_long), encoding="utf-8")
+      for root_target in (theme_map_rep, theme_map_proj):
+        long_tm_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+        assert any(
+            ("invalid resource path" in e or "missing declared resource" in e)
+            and long_theme in e
+            for e in long_tm_errs
+        ), long_tm_errs
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      proj_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+
+      # CustomTheme omitting "path" fails closed even under stub schemas.
+      tm_no_path = json.loads(json.dumps(tm_obj))
+      tm_no_path["resourcePackages"][0]["items"] = [
+          {"name": "CorporateTheme", "type": "CustomTheme"}
+      ]
+      tm_rj.write_text(json.dumps(tm_no_path), encoding="utf-8")
+      no_path_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+      no_path_msg = "CustomTheme 'CorporateTheme' is missing path"
+      assert any(no_path_msg in e for e in no_path_errs), no_path_errs
+
+      # Duplicate CustomTheme names report an error and validate every mapped
+      # path regardless of array order.
+      (reg_dir_tm / "bad_dup.json").write_text(
+          json.dumps(malformed_theme), encoding="utf-8"
+      )
+      dup_bad = {
+          "name": "CorporateTheme",
+          "path": "bad_dup.json",
+          "type": "CustomTheme",
+      }
+      dup_good = {
+          "name": "CorporateTheme",
+          "path": "corporate.json",
+          "type": "CustomTheme",
+      }
+      for ordered_items in ([dup_bad, dup_good], [dup_good, dup_bad]):
+        tm_dup = json.loads(json.dumps(tm_obj))
+        tm_dup["resourcePackages"][0]["items"] = ordered_items
+        tm_rj.write_text(json.dumps(tm_dup), encoding="utf-8")
+        dup_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+        dup_msg = "duplicate CustomTheme name 'CorporateTheme'"
+        assert any(dup_msg in e for e in dup_errs), dup_errs
+        assert any("Theme missing key" in e for e in dup_errs), dup_errs
+      (reg_dir_tm / "bad_dup.json").unlink()
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
 
       # Missing mapped path fails.
       (reg_dir_tm / "corporate.json").unlink()
@@ -2072,6 +2152,7 @@ class TestBqcaReportParity:
           {"name": "Dup2", "path": "missing_dup.json", "type": "Image"},
           {"name": "Trav", "path": "../escape.json", "type": "Image"},
           {"name": "Nul", "path": "bad\x00.json", "type": "Image"},
+          {"name": "Drive", "path": "C:drive.json", "type": "Image"},
           {"name": "Long", "path": "r" * 300, "type": "Image"},
       ]
       tm_bad_res["resourcePackages"][0]["items"].extend(extra_res_items)
@@ -2087,6 +2168,9 @@ class TestBqcaReportParity:
       ), bad_res_errs
       assert any(
           "invalid resource path 'bad\\x00.json'" in e for e in bad_res_errs
+      ), bad_res_errs
+      assert any(
+          "invalid resource path 'C:drive.json'" in e for e in bad_res_errs
       ), bad_res_errs
       assert any(
           ("invalid resource path" in e or "missing declared resource" in e)
@@ -2115,6 +2199,72 @@ class TestBqcaReportParity:
         assert any(
             "escapes StaticResources/RegisteredResources" in e for e in esc_errs
         ), esc_errs
+        (reg_dir_tm / "escape_link.json").unlink()
+
+        # Symlink loops (JSON file, declared theme, and RegisteredResources
+        # directory) fail with validation errors instead of raising RuntimeError
+        # on Python 3.10-3.12.
+        loop_proj = tmp_path / "loop_proj"
+        shutil.copytree(solo_bqca, loop_proj)
+        loop_rep = loop_proj / "BQAA_BQCA_Analytics.Report"
+        loop_reg = loop_rep / "StaticResources" / "RegisteredResources"
+        loop_json = loop_rep / "loop.json"
+        loop_json.symlink_to(loop_json)
+        for root_target in (loop_rep, loop_proj):
+          loop_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any(
+              "loop.json" in e and "invalid JSON" in e for e in loop_errs
+          ), loop_errs
+        loop_json.unlink()
+
+        loop_theme = loop_reg / "loop_theme.json"
+        loop_theme.symlink_to(loop_theme)
+        loop_rj = loop_rep / "definition" / "report.json"
+        loop_obj = json.loads(loop_rj.read_text(encoding="utf-8"))
+        loop_obj["resourcePackages"][0]["items"] = [{
+            "name": "LoopTheme",
+            "path": "loop_theme.json",
+            "type": "CustomTheme",
+        }]
+        loop_obj["themeCollection"]["customTheme"]["name"] = "LoopTheme"
+        loop_rj.write_text(json.dumps(loop_obj), encoding="utf-8")
+        for root_target in (loop_rep, loop_proj):
+          lt_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any(
+              "loop_theme.json" in e
+              and ("missing declared resource" in e or "invalid JSON" in e)
+              for e in lt_errs
+          ), lt_errs
+
+        shutil.rmtree(loop_reg)
+        loop_reg.symlink_to(loop_reg)
+        for root_target in (loop_rep, loop_proj):
+          lreg_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any(
+              "missing declared resource" in e or "invalid" in e
+              for e in lreg_errs
+          ), lreg_errs
+
+      # Guard against Python 3.10-3.12 Path.resolve() RuntimeError on ELOOP
+      # even when tests run on Python 3.13+.
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      orig_resolve = Path.resolve
+
+      def _resolve_with_eloop(self, strict=False):
+        if "RegisteredResources" in self.parts or self.name in (
+            "report.json",
+            theme_map_rep.name,
+        ):
+          raise RuntimeError(f"Symlink loop from {self}")
+        return orig_resolve(self, strict=strict)
+
+      with mock.patch.object(Path, "resolve", _resolve_with_eloop):
+        eloop_direct = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+        eloop_proj = val_mod.validate_json_schemas(theme_map_proj, schemas_dir)
+        assert any(
+            "invalid resource path" in e for e in eloop_direct
+        ), eloop_direct
+        assert any("invalid resource path" in e for e in eloop_proj), eloop_proj
 
       # Unnamed parent directory holding only definition/ is recognized as a
       # report subtree (passes when clean, fails when a JSON $schema is bogus).
@@ -2402,9 +2552,12 @@ class TestBqcaReportParity:
       bqca_dual_theme_orig = bqca_dual_theme.read_text(encoding="utf-8")
       bqca_dual_theme.write_text(json.dumps({"name": "Bad"}), encoding="utf-8")
       auto_theme_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      bqca_theme_missing = (
+          "BQAA_BQCA_Analytics.Report/"
+          "StaticResources/RegisteredResources/BQAA.json: Theme missing key"
+      )
       assert any(
-          "BQAA_BQCA_Analytics.Report: Theme missing key" in e
-          for e in auto_theme_errs
+          bqca_theme_missing in e for e in auto_theme_errs
       ), auto_theme_errs
       bqca_dual_theme.write_text(bqca_dual_theme_orig, encoding="utf-8")
 
