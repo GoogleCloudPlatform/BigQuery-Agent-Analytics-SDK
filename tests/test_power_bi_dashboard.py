@@ -2895,48 +2895,77 @@ class TestDocumentation:
   )
 
   @staticmethod
-  def _strip_shell_comment(line: str) -> str:
-    """Strip an unquoted shell ``#`` comment from a physical line."""
+  def _clean_shell_lines(lines: list[str]) -> str:
+    """Strip shell comments and join escaped physical newlines."""
     in_single = False
     in_double = False
-    escaped = False
-    for i, ch in enumerate(line):
-      if escaped:
-        escaped = False
-        continue
-      if in_single:
+    word_start = True
+    cleaned: list[str] = []
+    for line in lines:
+      line_start = len(cleaned)
+      i = 0
+      comment = False
+      while i < len(line):
+        ch = line[i]
+        if in_single:
+          cleaned.append(ch)
+          if ch == "'":
+            in_single = False
+          i += 1
+          continue
+        if ch == "\\" and i + 1 < len(line):
+          cleaned.extend(line[i : i + 2])
+          word_start = False
+          i += 2
+          continue
+        if in_double:
+          cleaned.append(ch)
+          if ch == '"':
+            in_double = False
+          i += 1
+          continue
+        if ch == "#" and word_start:
+          comment = True
+          break
+        cleaned.append(ch)
         if ch == "'":
-          in_single = False
-        continue
-      if in_double:
-        if ch == "\\":
-          escaped = True
+          in_single = True
+          word_start = False
         elif ch == '"':
-          in_double = False
-        continue
-      if ch == "\\":
-        escaped = True
-        continue
-      if ch == "'":
-        in_single = True
-        continue
-      if ch == '"':
-        in_double = True
-        continue
-      if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
-        return line[:i]
-    return line
+          in_double = True
+          word_start = False
+        else:
+          word_start = ch in " \t;&|()"
+        i += 1
+
+      slash_count = 0
+      for ch in reversed(cleaned[line_start:]):
+        if ch != "\\":
+          break
+        slash_count += 1
+      continued = not comment and not in_single and slash_count % 2 == 1
+      if continued:
+        cleaned.pop()
+      else:
+        cleaned.append("\n")
+        if not in_single and not in_double:
+          word_start = True
+    return "".join(cleaned)
 
   @staticmethod
-  def _update_html_comment_state(line: str, in_comment: bool) -> bool:
-    """Advance HTML ``<!-- ... -->`` comment state across a non-fence line."""
+  def _update_html_comment_state(
+      line: str, in_comment: bool, code_ticks: int, soft_wrap_tail: str
+  ) -> tuple[bool, int]:
+    """Advance HTML comment and inline-code state across a non-fence line."""
+    if not line.strip():
+      code_ticks = 0
     i = 0
     n = len(line)
     while i < n:
       if in_comment:
         end = line.find("-->", i)
         if end == -1:
-          return True
+          return True, 0
         in_comment = False
         i = end + 3
         continue
@@ -2944,24 +2973,25 @@ class TestDocumentation:
         j = i
         while j < n and line[j] == "`":
           j += 1
-        ticks = line[i:j]
-        close = line.find(ticks, j)
-        while close != -1 and (
-            (close > 0 and line[close - 1] == "`")
-            or (close + len(ticks) < n and line[close + len(ticks)] == "`")
-        ):
-          close = line.find(ticks, close + 1)
-        if close != -1:
-          i = close + len(ticks)
-          continue
+        run_len = j - i
+        if code_ticks:
+          if run_len == code_ticks:
+            code_ticks = 0
+        else:
+          remaining = line[j:]
+          if soft_wrap_tail:
+            remaining += "\n" + soft_wrap_tail
+          closing_run = "`" * run_len
+          if re.search(rf"(?<!`){re.escape(closing_run)}(?!`)", remaining):
+            code_ticks = run_len
         i = j
         continue
-      if line.startswith("<!--", i):
+      if not code_ticks and line.startswith("<!--", i):
         in_comment = True
         i += 4
         continue
       i += 1
-    return in_comment
+    return in_comment, code_ticks
 
   @classmethod
   def _has_fenced_shell_command(
@@ -2970,9 +3000,9 @@ class TestDocumentation:
     """Return True if a fenced shell block has a command matching *cmd_re*.
 
     Ignores HTML ``<!-- ... -->`` comments outside fences/code spans, strips
-    unquoted shell ``#`` comments per physical line before joining bash
-    backslash continuations (``\\`` + newline -> ``""``), and strips an
-    optional leading ``$ `` prompt only inside ``console`` fences.
+    shell comments while carrying quote and word state across bash backslash
+    continuations, and strips an optional leading ``$ `` prompt only inside
+    ``console`` fences.
     """
     fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
     shell_langs = frozenset({"bash", "sh", "shell", "zsh", "console"})
@@ -2981,11 +3011,11 @@ class TestDocumentation:
     fence_lang = ""
     is_shell_fence = False
     in_html_comment = False
+    inline_code_ticks = 0
     block_lines: list[str] = []
 
     def _check_block(lines: list[str], is_console: bool) -> bool:
-      cleaned = [cls._strip_shell_comment(ln) for ln in lines]
-      logical = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", "\n".join(cleaned))
+      logical = cls._clean_shell_lines(lines)
       for cmd_line in logical.splitlines():
         stripped = cmd_line.strip()
         if is_console:
@@ -2996,12 +3026,23 @@ class TestDocumentation:
           return True
       return False
 
-    for raw_line in text.splitlines():
+    raw_lines = text.splitlines()
+    for line_index, raw_line in enumerate(raw_lines):
       if not in_fence_char:
         if in_html_comment:
-          in_html_comment = cls._update_html_comment_state(raw_line, True)
+          in_html_comment, inline_code_ticks = cls._update_html_comment_state(
+              raw_line, True, inline_code_ticks, ""
+          )
           continue
-        if raw_line.startswith(("    ", "\t")):
+        indent = 0
+        for ch in raw_line:
+          if ch == " ":
+            indent += 1
+          elif ch == "\t":
+            indent += 4 - (indent % 4)
+          else:
+            break
+        if indent >= 4:
           continue
         fm = fence_re.match(raw_line)
         if fm:
@@ -3015,7 +3056,17 @@ class TestDocumentation:
             is_shell_fence = fence_lang in shell_langs
             block_lines = []
             continue
-        in_html_comment = cls._update_html_comment_state(raw_line, False)
+        soft_wrap_lines = []
+        for following_line in raw_lines[line_index + 1 :]:
+          if not following_line.strip() or fence_re.match(following_line):
+            break
+          soft_wrap_lines.append(following_line)
+        in_html_comment, inline_code_ticks = cls._update_html_comment_state(
+            raw_line,
+            False,
+            inline_code_ticks,
+            "\n".join(soft_wrap_lines),
+        )
         continue
       fm = fence_re.match(raw_line)
       if fm:
@@ -3397,9 +3448,14 @@ class TestDocumentation:
         "```console\n$ bqaa \\\n  seed-events --sessions 1\n```\n",
         "```bash\n# comment \\\nbqaa seed-events --sessions 1\n```\n",
         '```bash\necho "a#b"; bqaa seed-events --tag v1#2\n```\n',
+        '```bash\necho "a # b"; bqaa seed-events\n```\n',
+        "```bash\necho v1#2; bqaa seed-events\n```\n",
+        ('```bash\necho "hello \\\n' '#world"; bqaa seed-events\n```\n'),
         "Use `<!--` to comment.\n\n```bash\nbqaa seed-events\n```\n",
+        "`literal marker\n<!--`\n\n```bash\nbqaa seed-events\n```\n",
         "```html\n<!-- example\n```\n\n```bash\nbqaa seed-events\n```\n",
         "    <!-- indented code\n\n```bash\nbqaa seed-events\n```\n",
+        " \t<!-- indented code\n\n```bash\nbqaa seed-events\n```\n",
         "<!-- note -->\n```bash\nbqaa seed-events\n```\n",
         "```bash\nbqaa seed-events",
     )
@@ -3411,6 +3467,7 @@ class TestDocumentation:
         "```bash\nbqaa\nseed-events\n```\n",
         "```bash\nbqaa\\\nseed-events\n```\n",
         "```bash\nbqaa \\\\\n  seed-events\n```\n",
+        "```bash\nbqaa seed-events\\\n#old\n```\n",
         "```bash\n# bqaa seed-events\n```\n",
         (
             "```bash\n"
@@ -3421,11 +3478,13 @@ class TestDocumentation:
         "```bash\n$ bqaa seed-events\n```\n",
         "```console\n$VAR=1 bqaa seed-events\n```\n",
         "```console\n$(bqaa seed-events)\n```\n",
+        "```console\n$bqaa seed-events\n```\n",
         "```console\n# bqaa seed-events\n```\n",
         "```console\n$ # bqaa seed-events\n```\n",
         "```text\nbqaa seed-events\n```\n",
         "<!--\n```bash\nbqaa seed-events\n```\n-->\n",
         "<!-- unclosed\n```bash\nbqaa seed-events\n```\n",
+        "` unmatched\n<!--\n```bash\nbqaa seed-events\n```\n",
     )
     for sample_md in invalid_shell_samples:
       matched = self._has_fenced_shell_command(sample_md, self._SEED_CMD_RE)
@@ -3443,8 +3502,7 @@ class TestDocumentation:
           self._check_public_template_guardrails(readme, stripped_doc, html)
 
       console_doc = (
-          stripped_doc
-          + "\n\n```console\n$ bqaa seed-events --sessions 1\n```\n"
+          "```console\n$ bqaa seed-events --sessions 1\n```\n\n" + stripped_doc
       )
       if is_readme:
         self._check_public_template_guardrails(console_doc, manual, html)
@@ -3452,8 +3510,8 @@ class TestDocumentation:
         self._check_public_template_guardrails(readme, console_doc, html)
 
       html_commented_doc = (
-          stripped_doc
-          + "\n\n<!--\n```bash\nbqaa seed-events --sessions 1\n```\n-->\n"
+          "<!--\n```bash\nbqaa seed-events --sessions 1\n```\n-->\n\n"
+          + stripped_doc
       )
       with pytest.raises(AssertionError):
         if is_readme:
