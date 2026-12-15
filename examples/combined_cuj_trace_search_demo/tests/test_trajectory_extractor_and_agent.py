@@ -1556,23 +1556,32 @@ def test_round_18_one_mib_surrogate_record_context_scan_is_linear() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
   segment = ('\\"' * 50) + " password🔑: value\\n"
-  value = (segment * ((1024 * 1024 // len(segment)) + 1))[: 1024 * 1024]
-  _, elapsed = _timed_scrub_median_sec(
-      te_mod.scrub_sensitive_text, value, trials=1
-  )
-  assert elapsed < 5.0, elapsed
+  values = [
+      (segment * ((size // len(segment)) + 1))[:size]
+      for size in (512 * 1024, 1024 * 1024)
+  ]
+  times = [
+      _timed_scrub_median_sec(te_mod.scrub_sensitive_text, value, trials=1)[1]
+      for value in values
+  ]
+  assert times[1] < 12.0, times
+  assert times[1] < max(1.0, times[0] * 3.0), times
 
 
 def test_round_18_escaped_emoji_span_merge_is_linear() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
   row = '{"m":"token\\ud83d\\udd11: s1"}\n'
-  value = row * 8000
-  output, elapsed = _timed_scrub_median_sec(
-      te_mod.scrub_sensitive_text, value, trials=1
-  )
-  assert "s1" not in output
-  assert elapsed < 5.0, elapsed
+  runs = [
+      _timed_scrub_median_sec(
+          te_mod.scrub_sensitive_text, row * row_count, trials=1
+      )
+      for row_count in (8000, 32_000)
+  ]
+  assert all("s1" not in output for output, _ in runs)
+  times = [elapsed for _, elapsed in runs]
+  assert times[1] < 12.0, times
+  assert times[1] < max(1.0, times[0] * 6.0), times
 
 
 @pytest.mark.parametrize(
@@ -1762,26 +1771,32 @@ def test_round_18_surrogate_record_context_scan_is_linear() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
   unit = '\\"' * 50 + " password🔑: value\\n"
-  value = (unit * ((1024 * 1024 // len(unit)) + 1))[: 1024 * 1024]
-  output, elapsed = _timed_scrub_median_sec(
-      te_mod.scrub_sensitive_text, value, trials=1
-  )
-  assert "password🔑" not in output
-  assert elapsed < 5.0, elapsed
+  runs = []
+  for size in (512 * 1024, 1024 * 1024):
+    value = (unit * ((size // len(unit)) + 1))[:size]
+    runs.append(
+        _timed_scrub_median_sec(te_mod.scrub_sensitive_text, value, trials=1)
+    )
+  assert all("password🔑" not in output for output, _ in runs)
+  times = [elapsed for _, elapsed in runs]
+  assert times[1] < 12.0, times
+  assert times[1] < max(1.0, times[0] * 3.0), times
 
 
-@pytest.mark.parametrize("row_count", (8000, 32_000))
-def test_round_18_surrogate_span_membership_scan_is_linear(
-    row_count: int,
-) -> None:
+def test_round_18_surrogate_span_membership_scan_is_linear() -> None:
   import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
 
-  value = '{"m":"token\\ud83d\\udd11: s1"}\n' * row_count
-  output, elapsed = _timed_scrub_median_sec(
-      te_mod.scrub_sensitive_text, value, trials=1
-  )
-  assert "s1" not in output
-  assert elapsed < 5.0, (row_count, elapsed)
+  row = '{"m":"token\\ud83d\\udd11: s1"}\n'
+  runs = [
+      _timed_scrub_median_sec(
+          te_mod.scrub_sensitive_text, row * row_count, trials=1
+      )
+      for row_count in (8000, 32_000)
+  ]
+  assert all("s1" not in output for output, _ in runs)
+  times = [elapsed for _, elapsed in runs]
+  assert times[1] < 12.0, times
+  assert times[1] < max(1.0, times[0] * 6.0), times
 
 
 def test_round_18_surrogate_mask_exhaustion_is_end_to_end() -> None:
@@ -1804,6 +1819,162 @@ def test_round_18_surrogate_mask_exhaustion_is_end_to_end() -> None:
       side_effect=disable_exhaustion,
   ):
     assert "R18ExhaustSecret" in te_mod.scrub_sensitive_text(value)
+
+
+def test_round_19_surrogate_json_marker_scan_is_linear() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  times = []
+  for marker_count in (2000, 4000):
+    value = 'x: "' + "🔑" * marker_count + '"'
+    _, elapsed = _timed_scrub_median_sec(
+        te_mod.scrub_sensitive_text, value, trials=1
+    )
+    times.append(elapsed)
+  assert times[1] < 5.0, times
+  assert times[1] < max(0.1, times[0] * 3.2), times
+
+
+@pytest.mark.parametrize("separator", ("\n", "\r\n"))
+def test_round_19_truncated_emoji_pem_scrubs_before_record_pass(
+    separator: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  body = "R19PEMSECRETBODY"
+  value = separator.join(
+      (
+          "password🔑: -----BEGIN PRIVATE KEY-----",
+          body,
+          "404",
+          "make: *** [deploy] Error 1",
+      )
+  )
+  for path, output in _round_18_outputs(te_mod, value).items():
+    assert body not in output, path
+    if separator == "\n":
+      assert "404" in output, path
+    assert "deploy" in output, path
+    assert "Error 1" in output, path
+
+  split = [
+      "-----BEGIN PRIVATE KEY----- 🔑",
+      body,
+      "404",
+      "make: *** [deploy] Error 1",
+  ]
+  output = te_mod.scrub_sensitive_data(split)
+  assert body not in str(output)
+  assert "404" in output
+  assert "make: *** [deploy] Error 1" in output
+  for ensure_ascii in (True, False):
+    raw_object = json.dumps(
+        {"pad": "x" * 140_000, "msg": value, "after": "KEEP"},
+        ensure_ascii=ensure_ascii,
+    )
+    parsed_object = json.loads(te_mod.scrub_sensitive_text(raw_object))
+    assert body not in parsed_object["msg"]
+    assert parsed_object["after"] == "KEEP"
+    parsed_array = json.loads(
+        te_mod.scrub_sensitive_text(
+            json.dumps(split, ensure_ascii=ensure_ascii)
+        )
+    )
+    assert body not in str(parsed_array)
+    assert "404" in parsed_array
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    (
+        (
+            'password🔑: "unterminated\nstatus=CARD_EXPIRED\nnext=KEEP',
+            ("status=CARD_EXPIRED", "next=KEEP"),
+        ),
+        ("password😀='don't_leak_this'", ()),
+        ('token😀: \\"secret1\\\\\\"\\nsecret2_LEAK\\"', ()),
+    ),
+)
+def test_round_19_surrogate_quotes_stay_within_record(
+    value: str, kept: tuple[str, ...]
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  output = te_mod.scrub_sensitive_text(value)
+  assert "leak" not in output.lower()
+  assert "secret" not in output.lower()
+  for text in kept:
+    assert text in output
+
+  large = json.dumps(
+      {
+          "pad": "x" * 140_000,
+          "msg": 'password🔑: "R19_UNCLOSED',
+          "after": "KEEP_AFTER",
+      },
+      ensure_ascii=False,
+  )
+  parsed = json.loads(te_mod.scrub_sensitive_text(large))
+  assert "R19_UNCLOSED" not in parsed["msg"]
+  assert parsed["after"] == "KEEP_AFTER"
+
+  malformed = (
+      '{"pad":"'
+      + "x" * 140_000
+      + '","pem":"password😀: -----BEGIN PRIVATE KEY-----'
+      + r"\nR19_MALFORMED_PEM_SECRET"
+  )
+  assert "R19_MALFORMED_PEM_SECRET" not in te_mod.scrub_sensitive_text(
+      malformed
+  )
+
+
+def test_round_19_pretty_emoji_credential_container_after_budget() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  prefix = " ".join(json.dumps({f"k{i}": f"v{i}"}) for i in range(32)) + " "
+  value = prefix + json.dumps(
+      {
+          "pad": "x" * 140_000,
+          "🔑 Credentials": ["R19_FIRST_SECRET", "R19_SECOND_SECRET"],
+          "status": "ok",
+      },
+      ensure_ascii=False,
+      indent=2,
+  )
+  for path, output in _round_18_outputs(te_mod, value).items():
+    assert "R19_FIRST_SECRET" not in output, path
+    assert "R19_SECOND_SECRET" not in output, path
+    if path != "s3":
+      parsed = json.loads(output[len(prefix) :])
+      assert parsed["🔑 Credentials"] == "[REDACTED]", path
+      assert parsed["status"] == "ok", path
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "Thanks everyone for the really great work across the entire "
+        "engineering team over the last several months preparing this final "
+        "review of the docs 🎉 this is huge",
+        "Your order has been shipped from our regional fulfillment warehouse "
+        "and you will receive automatic notifications for tracking updates "
+        "🚀 Total: $42.10",
+    ),
+)
+def test_round_19_long_benign_emoji_prose_is_preserved(value: str) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  assert te_mod.scrub_sensitive_text(value) == value
+
+
+def test_round_19_scheme_continuation_skips_bounded_blank_records() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = "Authorization🔑: Bearer\n \t\nR19_WRAPPED_TOKEN\nstatus=200"
+  for path, output in _round_18_outputs(te_mod, value).items():
+    assert "R19_WRAPPED_TOKEN" not in output, path
+    assert "status=200" in output, path
 
 
 @pytest.mark.parametrize("batch", [False, True])

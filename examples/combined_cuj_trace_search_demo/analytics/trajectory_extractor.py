@@ -3291,6 +3291,24 @@ def _surrogate_pair_boundary_scan_view(
   return scan_text, tuple(originals), boundary_char
 
 
+def _has_safe_surrogate_marker(text: str) -> bool:
+  """Returns whether text has a raw or escaped safe supplementary marker."""
+  for char in text:
+    if ord(char) > 0xFFFF and is_safe_fallback_supplementary_codepoint(
+        ord(char)
+    ):
+      return True
+  for match in _JSON_SURROGATE_PAIR_RE.finditer(text):
+    codepoint = (
+        0x10000
+        + ((int(match.group("hi"), 16) - 0xD800) << 10)
+        + (int(match.group("lo"), 16) - 0xDC00)
+    )
+    if is_safe_fallback_supplementary_codepoint(codepoint):
+      return True
+  return False
+
+
 def _restore_surrogate_pair_scan_view(
     text: str, originals: Sequence[str], boundary_char: str
 ) -> str | None:
@@ -3387,6 +3405,7 @@ def _surrogate_record_end(
       if text[pos] == '"':
         return pos
       pos += 1
+    return n
   pos = start
   while pos < n:
     char = text[pos]
@@ -3417,6 +3436,71 @@ def _scrub_surrogate_json_property_records(
   """Scrubs full sensitive JSON values when a property contains an emoji."""
   if text.isascii() and "\\u" not in text:
     return text
+  container_spans: list[tuple[int, int]] = []
+  scan_pos = 0
+  while scan_pos < len(text):
+    line_end = scan_pos
+    while line_end < len(text) and text[line_end] not in "\r\n\u2028\u2029":
+      line_end += 1
+    line = text[scan_pos:line_end]
+    positions = [
+        idx
+        for idx, char in enumerate(line)
+        if ord(char) > 0xFFFF
+        and is_safe_fallback_supplementary_codepoint(ord(char))
+    ]
+    positions.extend(
+        match.start("core") for match in _JSON_SURROGATE_PAIR_RE.finditer(line)
+    )
+    contexts = _surrogate_json_string_contexts(line, positions)
+    quote_ends: dict[int, int] = {}
+    checked_quotes: set[int] = set()
+    for marker_pos in positions:
+      quote = contexts.get(marker_pos, -1)
+      if quote == -1 or quote in checked_quotes:
+        continue
+      checked_quotes.add(quote)
+      quote_end = quote_ends.get(quote)
+      if quote_end is None:
+        quote_end = _surrogate_record_end(line, marker_pos, json_quote=quote)
+        quote_ends[quote] = quote_end
+      follower = quote_end + 1
+      while follower < len(line) and line[follower] in " \t":
+        follower += 1
+      if follower >= len(line) or line[follower] != ":":
+        continue
+      try:
+        key = json.loads('"' + line[quote + 1 : quote_end] + '"')
+      except (json.JSONDecodeError, UnicodeDecodeError):
+        continue
+      if not isinstance(key, str) or not is_sensitive_key(key):
+        continue
+      val_start = scan_pos + follower + 1
+      while val_start < len(text) and text[val_start] in " \t\r\n":
+        val_start += 1
+      if val_start >= len(text) or text[val_start] not in "[{":
+        continue
+      val_end, _, _ = _find_balanced_container_end(
+          text,
+          val_start,
+          max_len=_MAX_KV_CONTAINER_SPAN,
+      )
+      if val_end is not None and text[val_start + 1 : val_end - 1].strip():
+        container_spans.append((val_start, val_end))
+      break
+    scan_pos = line_end + 1
+    if line_end < len(text) and text[line_end : line_end + 2] == "\r\n":
+      scan_pos += 1
+  if container_spans:
+    parts: list[str] = []
+    emit_idx = 0
+    for start, end in container_spans:
+      if start < emit_idx:
+        continue
+      parts.extend((text[emit_idx:start], '"[REDACTED]"'))
+      emit_idx = end
+    parts.append(text[emit_idx:])
+    text = "".join(parts)
   out: list[str] = []
   pos = 0
   n = len(text)
@@ -3442,11 +3526,15 @@ def _scrub_surrogate_json_property_records(
     scrub_line = False
     if positions:
       contexts = _surrogate_json_string_contexts(line, positions)
+      quote_ends: dict[int, int] = {}
       for marker_pos in positions:
         quote = contexts.get(marker_pos, -1)
         if quote == -1:
           continue
-        quote_end = _surrogate_record_end(line, marker_pos, json_quote=quote)
+        quote_end = quote_ends.get(quote)
+        if quote_end is None:
+          quote_end = _surrogate_record_end(line, marker_pos, json_quote=quote)
+          quote_ends[quote] = quote_end
         follower = quote_end + 1
         while follower < len(line) and line[follower] in " \t":
           follower += 1
@@ -3526,6 +3614,10 @@ def _surrogate_sensitive_label_start(
       and text[floor - 1] in _WORD_CHARS
       and any(char.isspace() for char in bounded_label)
       and not any(char in bounded_label for char in "\r\n\"'[{(,;=:")
+      and (
+          is_sensitive_key(bounded_label.strip(" \t"))
+          or "        " in bounded_label
+      )
   ):
     return floor
   return None
@@ -3590,6 +3682,19 @@ def _surrogate_label_value_end(
     json_quote: int,
 ) -> int:
   """Extends a touched label over one quoted or wrapped credential value."""
+
+  def quoted_end(close_end: int) -> int:
+    suffix = text[close_end:record_end]
+    if not suffix.strip(" \t"):
+      return close_end
+    stripped = suffix.lstrip(" \t")
+    diagnostic = _SCHEME_SAFE_FOLLOWING_ASSIGNMENT_RE.match(stripped)
+    if diagnostic is not None and not stripped[diagnostic.end() :].strip(
+        " \t,;)}]"
+    ):
+      return close_end
+    return record_end
+
   limit = min(len(text), mask_end + _MAX_SURROGATE_SPLIT_LABEL_CHARS)
   connector: re.Match[str] | None = None
   for pos in range(mask_end, limit):
@@ -3609,40 +3714,50 @@ def _surrogate_label_value_end(
   if text[val_start] in "\"'":
     quote = text[val_start]
     pos = val_start + 1
-    while pos < len(text):
+    scan_limit = record_end if json_quote != -1 else len(text)
+    while pos < scan_limit:
       if text[pos] == "\\":
         run_start = pos
-        while pos < len(text) and text[pos] == "\\":
+        while pos < scan_limit and text[pos] == "\\":
           pos += 1
-        if pos < len(text) and (pos - run_start) % 2:
+        if pos < scan_limit and (pos - run_start) % 2:
           pos += 1
         continue
       if text[pos] == quote:
-        return pos + 1
+        if pos + 1 < scan_limit and text[pos + 1] in _WORD_CHARS:
+          pos += 1
+          continue
+        return quoted_end(pos + 1)
       pos += 1
-    return len(text)
+    return record_end
   if text.startswith(r"\"", val_start):
     pos = val_start + 2
-    while pos < len(text):
+    scan_limit = record_end if json_quote != -1 else len(text)
+    while pos < scan_limit:
       if text.startswith(r"\"", pos):
         slash_start = pos
         while slash_start > val_start and text[slash_start - 1] == "\\":
           slash_start -= 1
-        if (pos - slash_start) % 2 == 0:
-          return pos + 2
+        if (pos - slash_start) % 4 == 0:
+          return quoted_end(pos + 2)
       pos += 1
-    return len(text)
+    return record_end
   scheme = text[val_start:record_end].strip(" \t").lower()
   if scheme not in ("bearer", "basic", "token") or record_end >= len(text):
     return record_end
-  next_start = record_end
-  if text.startswith("\r\n", next_start):
-    next_start += 2
-  elif text[next_start] in "\r\n\u2028\u2029":
-    next_start += 1
-  else:
-    return record_end
-  return _surrogate_record_end(text, next_start, json_quote=json_quote)
+  next_end = record_end
+  for _ in range(4):
+    next_start = next_end
+    if text.startswith("\r\n", next_start):
+      next_start += 2
+    elif next_start < len(text) and text[next_start] in "\r\n\u2028\u2029":
+      next_start += 1
+    else:
+      return next_end
+    next_end = _surrogate_record_end(text, next_start, json_quote=json_quote)
+    if text[next_start:next_end].strip(" \t"):
+      return next_end
+  return next_end
 
 
 def _surrogate_credential_scope(
@@ -3747,11 +3862,10 @@ def _redact_raw_surrogate_credentials(text: str) -> str:
       and is_safe_fallback_supplementary_codepoint(ord(char))
   )
   contexts = _surrogate_json_string_contexts(text, positions)
-  for pos, char in enumerate(text):
-    if pos < skip_until or ord(char) <= 0xFFFF:
+  for pos in positions:
+    if pos < skip_until:
       continue
-    if not is_safe_fallback_supplementary_codepoint(ord(char)):
-      continue
+    char = text[pos]
     scope = _surrogate_credential_scope(
         text,
         pos,
@@ -3998,6 +4112,8 @@ def _scrub_unescaped_fallback(
     out = _scrub_json_array_pem_spans(out)
   if "-----BEGIN" in out:
     out = _scrub_complete_pem_blocks(out)
+  if "-----BEGIN" in out and _has_safe_surrogate_marker(out):
+    out = _scrub_truncated_pem_lines_fallback(out)
   if fallback_hops < 4:
     out = _scrub_surrogate_json_property_records(
         out,
@@ -24636,6 +24752,12 @@ def _scrub_text_at_depth(
         scrubbed_chunk = _scrub_json_array_pem_spans(scrubbed_chunk)
       if "-----BEGIN" in scrubbed_chunk:
         scrubbed_chunk = _scrub_complete_pem_blocks(scrubbed_chunk)
+      if (
+          _allow_truncated_pem
+          and "-----BEGIN" in scrubbed_chunk
+          and _has_safe_surrogate_marker(scrubbed_chunk)
+      ):
+        scrubbed_chunk = _scrub_truncated_pem_lines_fallback(scrubbed_chunk)
       scrubbed_chunk = _scrub_surrogate_json_property_records(
           scrubbed_chunk,
           depth=_depth,
@@ -24796,8 +24918,9 @@ def _scrub_data_at_depth(
   if isinstance(value, Sequence) and not isinstance(
       value, (str, bytes, bytearray)
   ):
+    source_items = _redact_pem_spans_in_sequence(list(value))
     res_list: list[Any] = []
-    for item in value:
+    for item in source_items:
       allow_truncated = not isinstance(item, (str, bytes, bytearray))
       res_list.append(
           _scrub_data_at_depth(
