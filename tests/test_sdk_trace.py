@@ -917,20 +917,134 @@ class TestSpan:
   def test_from_bigquery_row_keeps_numpy_attributes(self, kind):
     np = pytest.importorskip("numpy")
     if kind == "matrix":
-      value = np.matrix([[1, 2]])
+      value = np.array([[1, 2]])
       key = "m"
     else:
       value = []
       value.append(value)
       key = "recursive"
     row_attributes = {key: value}
+    expected_attributes = row_attributes
+    expected_value = value
 
     span = Span.from_bigquery_row({"attributes": row_attributes})
 
-    assert span.attributes is row_attributes
-    assert span.attributes[key] is value
+    assert span.attributes is expected_attributes
+    assert span.attributes[key] is expected_value
+    row_attributes["after_load"] = True
+    assert span.attributes["after_load"]
     if kind == "recursive":
-      assert span.attributes[key][0] is value
+      assert span.attributes[key][0] is expected_value
+
+  def test_from_bigquery_row_rejects_non_text_numpy_attributes(self):
+    np = pytest.importorskip("numpy")
+    recursive = np.empty((), dtype=object)
+    recursive[()] = recursive
+    values = [
+        np.ma.masked,
+        np.ma.array('{"masked": true}', mask=True),
+        recursive,
+        np.array(7),
+        np.array(True),
+        np.array([[1, 2]]),
+    ]
+
+    for value in values:
+      span = Span.from_bigquery_row({"attributes": value})
+
+      assert span.attributes == {}
+      assert span.otel_span_id is None
+
+  def test_from_bigquery_row_rejects_object_wrapped_attribute_dict(self):
+    np = pytest.importorskip("numpy")
+    attributes = np.array(
+        {
+            "otel": {"span_id": "leaked"},
+            "source_event_id": "also-leaked",
+        },
+        dtype=object,
+    )
+
+    span = Span.from_bigquery_row({"attributes": attributes})
+
+    assert span.attributes == {}
+    assert span.otel_span_id is None
+    assert span.source_event_id is None
+
+  def test_from_bigquery_row_reads_zero_dimensional_attributes_once(self):
+    np = pytest.importorskip("numpy")
+
+    class CountingArray(np.ndarray):
+      calls = 0
+
+      def __getitem__(self, key):
+        self.calls += 1
+        return super().__getitem__(key)
+
+    attributes = np.array('{"source": "numpy"}').view(CountingArray)
+
+    span = Span.from_bigquery_row({"attributes": attributes})
+
+    assert span.attributes == {"source": "numpy"}
+    assert attributes.calls == 1
+
+  def test_from_bigquery_row_handles_recursive_attribute_json(self):
+    text = '{"nested":' * 2000 + "null" + "}" * 2000
+
+    span = Span.from_bigquery_row({"attributes": text})
+
+    assert span.attributes == {}
+
+  @pytest.mark.parametrize("text", ("[]", "1", "null"))
+  def test_from_bigquery_row_rejects_non_object_json_attributes(self, text):
+    np = pytest.importorskip("numpy")
+
+    assert Span.from_bigquery_row({"attributes": text}).attributes == {}
+    assert (
+        Span.from_bigquery_row({"attributes": np.array(text)}).attributes == {}
+    )
+
+  def test_from_bigquery_row_normalizes_guarded_numpy_content(self):
+    np = pytest.importorskip("numpy")
+    zero_dimensional = np.empty((), dtype=object)
+    zero_dimensional[()] = zero_dimensional
+    one_dimensional = np.empty(1, dtype=object)
+    one_dimensional[0] = one_dimensional
+    cyclic = {}
+    cyclic["self"] = cyclic
+    matrix = np.array([[1, 2]]).view(np.matrix)
+    shared = [np.int64(1)]
+
+    assert Span.from_bigquery_row({"content": np.ma.masked}).content == {}
+    assert Span.from_bigquery_row({"content": zero_dimensional}).content == {}
+    assert Span.from_bigquery_row({"content": one_dimensional}).content == [
+        None
+    ]
+    assert Span.from_bigquery_row({"content": cyclic}).content == {"self": None}
+    assert Span.from_bigquery_row({"content": matrix}).content == [[1, 2]]
+    assert Span.from_bigquery_row({"content": [shared, shared]}).content == [
+        [1],
+        [1],
+    ]
+
+  def test_collect_session_facts_handles_guarded_numpy_values(self):
+    np = pytest.importorskip("numpy")
+    from bigquery_agent_analytics.rule_taxonomy import collect_session_facts
+
+    content = {}
+    content["self"] = content
+    rows = [
+        {
+            "session_id": "session",
+            "event_type": "AGENT_COMPLETED",
+            "content": content,
+            "attributes": np.ma.masked,
+        }
+    ]
+
+    facts = collect_session_facts(rows)
+
+    assert facts.session_id == "session"
 
   @pytest.mark.parametrize(
       ("earlier_response", "expected"),
@@ -966,17 +1080,70 @@ class TestSpan:
     assert trace.final_response == expected
 
   def test_from_bigquery_row_keeps_dict_content_and_attributes(self):
-    pytest.importorskip("numpy")
     row_content = {"text": "hello"}
     row_attributes = {"model": "test"}
+    expected_content = row_content
+    expected_attributes = row_attributes
     span = Span.from_bigquery_row(
         {"content": row_content, "attributes": row_attributes}
     )
 
     assert span.content == {"text": "hello"}
-    assert span.content is row_content
+    assert span.content is expected_content
     assert span.attributes == {"model": "test"}
-    assert span.attributes is row_attributes
+    assert span.attributes is expected_attributes
+    row_content["after_load"] = True
+    row_attributes["after_load"] = True
+    assert span.content["after_load"]
+    assert span.attributes["after_load"]
+
+  def test_plain_dict_loaders_run_when_numpy_import_is_blocked(self, tmp_path):
+    import os
+    import pathlib
+    import subprocess
+    import sys
+    import textwrap
+
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    blocker = tmp_path / "sitecustomize.py"
+    blocker.write_text(
+        textwrap.dedent(
+            """
+            import importlib.abc
+            import sys
+
+            class BlockNumpy(importlib.abc.MetaPathFinder):
+              def find_spec(self, fullname, path=None, target=None):
+                if fullname == "numpy" or fullname.startswith("numpy."):
+                  raise ModuleNotFoundError("numpy blocked for test")
+                return None
+
+            sys.meta_path.insert(0, BlockNumpy())
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(repo_root / "src")))
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    tests = [
+        "tests/test_sdk_trace.py::TestSpan::"
+        "test_from_bigquery_row_keeps_dict_content_and_attributes",
+        "tests/test_performance_evaluator.py::TestTraceEvent::"
+        "test_from_bigquery_row_keeps_plain_python_content_object",
+    ]
+
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", *tests],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
 
   def test_label_tool_event(self):
     span = Span(

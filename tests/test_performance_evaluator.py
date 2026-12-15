@@ -337,20 +337,83 @@ class TestTraceEvent:
   def test_from_bigquery_row_keeps_numpy_attributes(self, kind):
     np = pytest.importorskip("numpy")
     if kind == "matrix":
-      value = np.matrix([[1, 2]])
+      value = np.array([[1, 2]])
       key = "m"
     else:
       value = []
       value.append(value)
       key = "recursive"
     row_attributes = {key: value}
+    expected_attributes = row_attributes
+    expected_value = value
 
     event = TraceEvent.from_bigquery_row({"attributes": row_attributes})
 
-    assert event.attributes is row_attributes
-    assert event.attributes[key] is value
+    assert event.attributes is expected_attributes
+    assert event.attributes[key] is expected_value
+    row_attributes["after_load"] = True
+    assert event.attributes["after_load"]
     if kind == "recursive":
-      assert event.attributes[key][0] is value
+      assert event.attributes[key][0] is expected_value
+
+  def test_from_bigquery_row_rejects_non_text_numpy_attributes(self):
+    np = pytest.importorskip("numpy")
+    recursive = np.empty((), dtype=object)
+    recursive[()] = recursive
+    values = [
+        np.ma.masked,
+        np.ma.array('{"masked": true}', mask=True),
+        recursive,
+        np.array(7),
+        np.array(True),
+        np.array([[1, 2]]),
+    ]
+
+    for value in values:
+      event = TraceEvent.from_bigquery_row({"attributes": value})
+
+      assert event.attributes == {}
+
+  def test_from_bigquery_row_rejects_object_wrapped_attribute_dict(self):
+    np = pytest.importorskip("numpy")
+    attributes = np.array({"source_event_id": "leaked"}, dtype=object)
+
+    event = TraceEvent.from_bigquery_row({"attributes": attributes})
+
+    assert event.attributes == {}
+
+  @pytest.mark.parametrize("text", ("[]", "1", "null"))
+  def test_from_bigquery_row_rejects_non_object_json_attributes(self, text):
+    np = pytest.importorskip("numpy")
+
+    assert TraceEvent.from_bigquery_row({"attributes": text}).attributes == {}
+    assert (
+        TraceEvent.from_bigquery_row({"attributes": np.array(text)}).attributes
+        == {}
+    )
+
+  def test_from_bigquery_row_normalizes_guarded_numpy_content(self):
+    np = pytest.importorskip("numpy")
+    zero_dimensional = np.empty((), dtype=object)
+    zero_dimensional[()] = zero_dimensional
+    one_dimensional = np.empty(1, dtype=object)
+    one_dimensional[0] = one_dimensional
+    cyclic = {}
+    cyclic["self"] = cyclic
+    matrix = np.array([[1, 2]]).view(np.matrix)
+
+    assert TraceEvent.from_bigquery_row({"content": np.ma.masked}).content == {}
+    assert (
+        TraceEvent.from_bigquery_row({"content": zero_dimensional}).content
+        == {}
+    )
+    assert TraceEvent.from_bigquery_row(
+        {"content": one_dimensional}
+    ).content == [None]
+    assert TraceEvent.from_bigquery_row({"content": cyclic}).content == {
+        "self": None
+    }
+    assert TraceEvent.from_bigquery_row({"content": matrix}).content == [[1, 2]]
 
   @pytest.mark.parametrize(
       ("earlier_response", "expected"),
@@ -388,16 +451,21 @@ class TestTraceEvent:
     assert trace.extract_final_response() == expected
 
   def test_from_bigquery_row_keeps_plain_python_content_object(self):
-    pytest.importorskip("numpy")
     row_content = {"text": "hello"}
     row_attributes = {"model": "test"}
+    expected_content = row_content
+    expected_attributes = row_attributes
 
     event = TraceEvent.from_bigquery_row(
         {"content": row_content, "attributes": row_attributes}
     )
 
-    assert event.content is row_content
-    assert event.attributes is row_attributes
+    assert event.content is expected_content
+    assert event.attributes is expected_attributes
+    row_content["after_load"] = True
+    row_attributes["after_load"] = True
+    assert event.content["after_load"]
+    assert event.attributes["after_load"]
 
   def test_from_bigquery_row_normalizes_nullable_values(self):
     pd = pytest.importorskip("pandas")

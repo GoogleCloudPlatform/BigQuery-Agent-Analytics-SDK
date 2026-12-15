@@ -37,7 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `NULL` for scalar facets and `[]` for `ARRAY` facets). (#857)
 - `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
   dictionary keys in `content` and decode JSON from zero-dimensional NumPy
-  string arrays in `content` and `attributes`. (#631)
+  string arrays in `content` and `attributes`. Non-object JSON and non-text or
+  masked zero-dimensional attribute values fall back to `{}`; cyclic and
+  masked `content` values and NumPy matrices are normalized without recursive
+  failures. (#631, #865)
 - `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
   on a remote model and keeps a prompt when `error_message` is NULL by
   falling back to `event_type`. (#623)
