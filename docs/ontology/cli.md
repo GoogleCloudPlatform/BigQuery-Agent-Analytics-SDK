@@ -235,6 +235,9 @@ The user manual has the full mapping table and a worked example.
 
 ```
 gm import-dataplex-glossary <glossary> [--ontology-name <name>]
+                            [--include-links] [--include-definitions]
+                            [--max-links-per-term <n>]
+                            [--link-location <location> ...]
                             [-o <out>] [--json]
 ```
 
@@ -246,8 +249,13 @@ gm import-dataplex-glossary <glossary> [--ontology-name <name>]
   `example.com:my-project` included), and the location is a lowercase
   region or zone such as `us-central1` or `global`. Anything else exits
   2 (`cli-usage`) before any API call.
-- Requires the `[dataplex]` extra (`google-cloud-dataplex>=2.12.0`);
-  without it the command exits 2 (`cli-missing-dependency`).
+- Requires the `[dataplex]` extra (`google-cloud-dataplex>=2.17.0`);
+  without it the command exits 2 (`cli-missing-dependency`). The
+  glossary reads alone work with 2.12.0 or later, but
+  `--include-links` and `--include-definitions` need
+  `CatalogServiceClient.lookup_entry_links`, which first shipped in
+  2.17.0; with an older version they exit 2 (`cli-missing-dependency`)
+  before any API call.
   Credentials come from Application Default Credentials. The import is
   read-only: `roles/dataplex.catalogViewer` is enough, and nothing is
   written to the catalog.
@@ -305,19 +313,93 @@ gm import-dataplex-glossary <glossary> [--ontology-name <name>]
   `CREATE PROPERTY GRAPH <ontology>;` header that has no node tables
   (nothing is bound); drop that statement before running the rest.
 
+#### Entry links
+
+Entry links are opt-in. `--include-links` imports `synonym` and
+`related` links, and `--include-definitions` imports `definition`
+links. Without either flag no lookup is made, so the output is the same
+as before.
+
+- Each term is looked up with `LookupEntryLinks` on its catalog entry
+  (`projects/<project>/locations/<location>/entryGroups/@dataplex/entries/<term resource name>`,
+  in the glossary's location), once in each location searched, in
+  resource-name order and then location order, filtered to the
+  requested link types. Pages hold at most 10 links (the API maximum),
+  and at most `--max-links-per-term` links (default 100) are read per
+  term in each location: the page size is that limit plus one, at most
+  10, so a term with more links in one location is detected without
+  reading them all. Such a term fails the import (`import-api-error`)
+  instead of being cut short, because which links a truncated lookup
+  returns depends on the service's order; raise the limit to import it.
+  A failed lookup fails the import too, as does one that returns the
+  same page token twice.
+- `LookupEntryLinks` finds only the links stored in the location it is
+  asked about. A `definition` link is stored in its data asset's
+  location, and a `synonym` or `related` link in the location of the
+  term it was created from, which may be a term of another glossary.
+  Lookups search only the glossary's location unless `--link-location`
+  is given; then each listed location is searched once (duplicates are
+  ignored), in sorted order and in the glossary's project, and the
+  glossary's own location only if it is listed. For example, a `global`
+  glossary whose terms define BigQuery tables in the `us` multi-region
+  needs `--link-location global --link-location us`. A link stored in a
+  location that is not searched is not found, and nothing in the output
+  can show it is missing, so the summary lists the locations searched.
+- A link end is a term of this import when it names one, as the term's
+  catalog entry or as the term resource name, under the same project
+  rules as parents. A link returned by more than one lookup (for both
+  of its terms, or in more than one location) is imported once.
+- The link types are the system types `synonym`, `related` and
+  `definition` of the Google-managed `dataplex-types` project. The
+  lookups filter on that name, and a returned link is read the same when
+  the service names the project by its number, `655216118709`.
+- A `synonym` link between two terms adds each term's display name to
+  the other's `skos:altLabel` (blank or equal names are not added) and
+  one abstract `skos_exactMatch` relationship; a `related` link adds one
+  abstract `skos_related` relationship. Both relationships are
+  symmetric, so their endpoints are sorted by name.
+  `OntologyRuntime.related()` reads a `skos_related` edge from either
+  end, and the concept index gives every `skos:altLabel` an `alt` row.
+- A `synonym` or `related` link to anything else, such as a term of
+  another glossary, is kept on the term as a `skos:exactMatch` or
+  `skos:relatedMatch` annotation naming the other end: its term resource
+  name for a glossary term, else its catalog entry name.
+- A `definition` link keeps its data asset, the catalog entry name plus
+  `#<path>` when it names a column or other path, in the term's
+  `dataplex:defined_assets`.
+- The service masks a link end that the caller may not read as `*`.
+  Such a link is not imported; its resource name is kept in the term's
+  `dataplex:redacted_entry_links` and it is counted in the summary.
+- A link of a type that was not requested or is not one of those system
+  types, a link without a resource name or without a term of this import
+  at either end, a term linked to itself, a `definition` link between two
+  terms, or a link without exactly two entry references is skipped and
+  counted in the summary. Two records of one link with different fields
+  fail the import (`import-validation`).
+- A link-derived annotation is a string when it holds one value and a
+  sorted list otherwise, as in `gm import-owl`.
+
 ### Flags
 
 | Flag | Purpose |
 |---|---|
 | `--ontology-name <name>` | Ontology name (default: the glossary ID). Characters outside `[A-Za-z0-9_]` become `_` and a leading digit gets a `_` prefix; a blank name, or one with no ASCII letter or digit, exits 2 (`cli-usage`). |
+| `--include-links` | Also import `synonym` and `related` entry links (one `LookupEntryLinks` lookup per term in each location searched; needs `google-cloud-dataplex>=2.17.0`). |
+| `--include-definitions` | Also import `definition` entry links as `dataplex:defined_assets` (needs `google-cloud-dataplex>=2.17.0`). |
+| `--max-links-per-term <n>` | Most entry links read per term in each location searched (default 100); a term with more in one location fails the import. Must be a positive integer, else exit 2 (`cli-usage`). Used only with `--include-links` or `--include-definitions`. |
+| `--link-location <location>` | Location to look entry links up in, such as `global`, `us` or `us-central1`; repeatable. Defaults to the glossary's location, which is otherwise searched only if listed. Anything but a lowercase location ID exits 2 (`cli-usage`) before any API call. Used only with `--include-links` or `--include-definitions`. |
 | `-o <file>`, `--out <file>` | Write YAML to file instead of stdout. |
-| `--json` | Structured errors (see §3): on failure stderr holds exactly one JSON document. Argument-parsing errors (a missing `<glossary>` or option value) are reported by the CLI framework in plain text, as for every `gm` command. |
+| `--json` | Structured errors (see §3): on failure stderr holds exactly one JSON document. Argument-parsing errors (a missing `<glossary>`, or a missing or malformed option value such as a non-integer `--max-links-per-term`) are reported by the CLI framework in plain text, as for every `gm` command. |
 
 The import summary is printed to stderr regardless of `--json`, once
 the YAML has been written to stdout or the `-o` file: the category and
-term counts; when nonzero, the `skos_broader`, sanitized-ID,
-hash-suffixed-name, orphan-parent, unpaired-project-parent and
-deduplicated-record counts; and a note that every entity is abstract.
+term counts; when nonzero, the `skos_broader`, `skos_exactMatch` and
+`skos_related`, sanitized-ID, hash-suffixed-name, orphan-parent,
+unpaired-project-parent and deduplicated-record counts; with a link
+flag, the imported links of each requested type, the locations
+searched and, when nonzero, the links kept as `skos:exactMatch` /
+`skos:relatedMatch`, the masked, unpaired-project and skipped link
+counts; and a note that every entity is abstract.
 Sanitization, hash suffixes and orphan-parent reporting are specific to
 this importer:
 `gm import-owl` does not replace characters in local names, fails on a
@@ -325,12 +407,14 @@ name collision instead of adding a suffix, and leaves out SKOS
 hierarchy edges whose other end it did not import.
 
 Exit codes follow §3. Exit 1 covers an empty glossary, conflicting
-records for one resource ID, a record from another project, location
-or glossary, or a `GetGlossary` response without a resource name or
-naming another glossary (`import-validation`); a Dataplex API,
-transport, credential, response-decoding or client construction
-failure, or a list page with unreachable locations or without its
-items (`import-api-error`); and an unwritable `-o` path or stdout
+records for one resource ID or one entry link, a record from another
+project, location or glossary, or a `GetGlossary` response without a
+resource name or naming another glossary (`import-validation`); a
+Dataplex API, transport, credential, response-decoding or client
+construction failure, a list page with unreachable locations or without
+its items, an unreadable entry-link lookup, or a term with more than
+`--max-links-per-term` entry links in one location
+(`import-api-error`); and an unwritable `-o` path or stdout
 (`cli-output-error`). Exit 3 is an unexpected error, including one
 raised while writing the output; with `--json` it is reported as a
 `cli-internal-error` object.
