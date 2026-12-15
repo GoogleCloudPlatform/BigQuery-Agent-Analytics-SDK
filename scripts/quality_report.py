@@ -68,6 +68,7 @@ import os
 import sys
 import time
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 
 def _is_empty_text_value(value):
@@ -170,12 +171,27 @@ def _response_text(content):
   if isinstance(content, Mapping):
     try:
       content = _as_get_mapping(content)
+      if content is None:
+        return ""
+      value = content.get("response")
+      if _is_empty_text_value(value):
+        return ""
+      if isinstance(value, Mapping):
+        value = _as_get_mapping(value)
+        if value is None:
+          return ""
+        keys = list(value)
+        if not all(isinstance(key, str) for key in keys):
+          return ""
+        return json.dumps(
+            dict(value),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+      return str(value)
     except Exception:
       return ""
-    if content is None:
-      return ""
-    value = content.get("response")
-    return "" if _is_empty_text_value(value) else str(value)
   return "" if _is_empty_text_value(content) else str(content)
 
 
@@ -601,6 +617,8 @@ def _span_answer_text(span):
         ):
           return summary
         content_keys = set(content)
+        if not all(isinstance(key, str) for key in content_keys):
+          return ""
         if content_keys == {"raw"}:
           content = content.get("raw")
         elif span.event_type == "AGENT_RESPONSE" and "response" not in content:
@@ -615,6 +633,22 @@ def _span_answer_text(span):
       except Exception:
         return ""
   return _response_text(content)
+
+
+def _is_visible_answer_text(text):
+  """Return whether parsed answer text contains visible answer content."""
+  if not isinstance(text, str) or not text.strip():
+    return False
+  if _model_turn_kind(text) != "answer":
+    return False
+  answer = _model_turn_answer(text)
+  return isinstance(answer, str) and bool(answer.strip())
+
+
+def _visible_answer_text(span):
+  """Return answer-row text only when it contains visible answer content."""
+  text = _span_answer_text(span)
+  return text if _is_visible_answer_text(text) else ""
 
 
 def _span_adk_attributes(span):
@@ -717,6 +751,12 @@ def _pop_compatible_pause(
     if exact:
       paused_tools.pop(exact[0])
       return
+
+  # Parent completions without an exact ID may close a delegated pause only
+  # when their tool name positively identifies the child agent. A nameless
+  # parent timeout/result must leave the child's pause open.
+  if child_only and not tool_name:
+    return
 
   compatible = []
   for index, (
@@ -1013,8 +1053,7 @@ def get_responding_agent(trace) -> str:
     if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
       if not isinstance(span.content, Mapping):
         continue
-      resp = _span_answer_text(span)
-      if resp and not resp.startswith("call:"):
+      if _visible_answer_text(span):
         return _span_response_agent(span)
   return "no_response"
 
@@ -1126,7 +1165,7 @@ def _content_parts_user_text(span):
   except Exception:
     return ""
 
-  has_attachment = False
+  attachment_text = ""
   try:
     for part in iterator:
       try:
@@ -1141,18 +1180,27 @@ def _content_parts_user_text(span):
         if not _is_empty_text_value(uri):
           mime = "file" if _is_empty_text_value(mime_type) else str(mime_type)
           uri = str(uri)
-          if uri.startswith("gs://") and "?" not in uri and "#" not in uri:
-            return f"[{mime}] {uri}"
-          return f"[{mime} attachment]"
+          parsed = urlsplit(uri)
+          if (
+              parsed.scheme == "gs"
+              and parsed.netloc
+              and parsed.username is None
+              and parsed.password is None
+              and "?" not in uri
+              and "#" not in uri
+          ):
+            attachment_text = attachment_text or f"[{mime}] {uri}"
+          else:
+            attachment_text = attachment_text or f"[{mime} attachment]"
         if not _is_empty_text_value(mime_type) and not str(
             mime_type
         ).startswith("text/"):
-          has_attachment = True
+          attachment_text = attachment_text or "[attachment]"
       except Exception:
         continue
   except Exception:
     pass
-  return "[attachment]" if has_attachment else ""
+  return attachment_text
 
 
 def _span_user_text(span):
@@ -1187,6 +1235,7 @@ def _extract_conversation(trace, with_details=False):
   final_agent_pending = False
   dropped_trailing = False
   paused_tools = []
+  started_tools = {}
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
     if user_text:
       paused_tools.clear()
@@ -1208,15 +1257,31 @@ def _extract_conversation(trace, with_details=False):
           "AGENT_RESPONSE",
       ):
         text = _span_answer_text(span)
-        if not text:
+        if not isinstance(text, str) or not text.strip():
           continue
         row_pending = _model_turn_kind(text) != "answer"
-        if row_pending and response_text:
-          response_pending = True
-        if not text.startswith("call:") and not _is_single_word_routing(text):
-          response_text = text
+        if row_pending:
+          if response_text:
+            response_pending = True
+          elif not text.startswith("call:") and not _is_single_word_routing(
+              text
+          ):
+            # Keep visible progress text from a pending call when it is the
+            # only model row, but never let a non-answer replace an answer.
+            response_text = text
+            response_agent = _span_response_agent(span)
+            response_pending = True
+          continue
+        visible_text = text if _is_visible_answer_text(text) else ""
+        if visible_text and not _is_single_word_routing(visible_text):
+          response_text = visible_text
           response_agent = _span_response_agent(span)
-          response_pending = row_pending or bool(paused_tools)
+          response_pending = bool(paused_tools)
+      elif span.event_type == "TOOL_STARTING":
+        span_id = getattr(span, "span_id", None)
+        tool_name = _long_running_tool_name(span)
+        if isinstance(span_id, str) and span_id and tool_name:
+          started_tools[span_id] = tool_name
       elif span.event_type == "TOOL_PAUSED":
         pause_kind = _long_running_pause_kind(span)
         if pause_kind in (
@@ -1250,18 +1315,24 @@ def _extract_conversation(trace, with_details=False):
       elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
         function_call_id = _long_running_tool_id(span)
         pause_kind = _long_running_pause_kind(span)
+        tool_name = _long_running_tool_name(span)
+        span_id = getattr(span, "span_id", None)
+        if not tool_name and isinstance(span_id, str) and span_id:
+          tool_name = started_tools.pop(span_id, None)
+        elif isinstance(span_id, str) and span_id:
+          started_tools.pop(span_id, None)
         if function_call_id is not None or pause_kind is not None:
           _pop_compatible_pause(
               paused_tools,
               function_call_id,
-              _long_running_tool_name(span),
+              tool_name,
               pause_kind,
           )
         elif index in kept:
           _pop_compatible_pause(
               paused_tools,
               None,
-              _long_running_tool_name(span),
+              tool_name,
               None,
               child_only=True,
           )

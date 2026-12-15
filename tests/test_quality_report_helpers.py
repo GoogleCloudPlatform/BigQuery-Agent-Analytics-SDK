@@ -75,6 +75,7 @@ from quality_report import get_a2a_response
 from quality_report import get_responding_agent
 from quality_report import get_user_input
 from quality_report import print_quality_report
+from quality_report import resolve_trace_responses
 import quality_report as quality_report_module
 
 
@@ -1536,6 +1537,27 @@ class TestResponseTextReaders:
         "text": str(content["response"]),
     }
 
+  def test_structured_mapping_response_uses_compact_json(self):
+    content = {"response": {"airport": "SFO", "terminals": 4}}
+    trace = _FakeTrace(
+        [
+            _FakeSpan("USER_MESSAGE_RECEIVED", "question with words"),
+            _FakeSpan("LLM_RESPONSE", content, agent="agent"),
+        ]
+    )
+
+    expected = '{"airport":"SFO","terminals":4}'
+    assert _response_text(content) == expected
+    assert _extract_conversation(trace)[-1] == {
+        "role": "agent",
+        "text": expected,
+    }
+
+  def test_structured_mapping_response_rejects_non_string_keys(self):
+    content = {"response": {1: "one"}}
+
+    assert _response_text(content) == ""
+
   def test_plain_string_content_keeps_per_reader_behavior(self):
     content = "plain response with words"
     trace = _FakeTrace(
@@ -1632,6 +1654,7 @@ class TestResponseTextReaders:
       "content",
       [
           pytest.param({("tuple", "key"): "value"}, id="non-string-key"),
+          pytest.param({1: "value"}, id="json-compatible-non-string-key"),
           pytest.param(_FailingIterationMapping(), id="custom-mapping"),
       ],
   )
@@ -2715,6 +2738,7 @@ class _FakeConvSpan:
       content_parts=None,
       invocation_id=None,
       attributes=None,
+      span_id=None,
   ):
     self.event_type = event_type
     self.content = content
@@ -2722,6 +2746,7 @@ class _FakeConvSpan:
     self.content_parts = content_parts or []
     self.invocation_id = invocation_id
     self.attributes = attributes or {}
+    self.span_id = span_id
 
 
 class TestExtractConversation:
@@ -4345,6 +4370,58 @@ class TestExtractConversation:
     assert resolved["response"] == "The reports agent finished."
     assert resolved["answered_by"] == "root"
 
+  def test_parent_completion_uses_matching_start_name_for_child_pause(self):
+    child_attributes = {
+        "adk": {"parent_invocation_id": "root-inv", "pause_kind": "tool"}
+    }
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Ask the reports agent"},
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            agent="reports_agent",
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "TOOL_STARTING",
+            {"tool": "reports_agent"},
+            invocation_id="root-inv",
+            span_id="delegate",
+        ),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {},
+            invocation_id="root-inv",
+            span_id="delegate",
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The reports agent finished."},
+            agent="root",
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unrelated trailing reply."},
+            agent="greeter",
+            invocation_id="root-inv",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "started-agent-tool-completion", spans, "Unrelated trailing reply."
+    )
+
+    assert resolved["response"] == "The reports agent finished."
+    assert resolved["answered_by"] == "root"
+
   @pytest.mark.parametrize(
       "open_tool",
       [
@@ -5033,6 +5110,38 @@ class TestExtractConversation:
     span = _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, content_parts=parts)
     assert quality_report_module._content_parts_user_text(span) == expected
 
+  def test_content_parts_later_caption_wins_over_leading_file(self):
+    span = _FakeConvSpan(
+        "USER_MESSAGE_RECEIVED",
+        {},
+        content_parts=[
+            ContentPart(
+                uri="gs://bucket/report.pdf", mime_type="application/pdf"
+            ),
+            ContentPart(text="Summarize the quarterly report"),
+        ],
+    )
+
+    assert quality_report_module._content_parts_user_text(span) == (
+        "Summarize the quarterly report"
+    )
+
+  def test_content_parts_redacts_gs_uri_with_user_info(self):
+    span = _FakeConvSpan(
+        "USER_MESSAGE_RECEIVED",
+        {},
+        content_parts=[
+            ContentPart(
+                uri="gs://user@bucket/report.pdf",
+                mime_type="application/pdf",
+            )
+        ],
+    )
+
+    assert quality_report_module._content_parts_user_text(span) == (
+        "[application/pdf attachment]"
+    )
+
   def test_dropped_trailing_response_is_unwrapped_like_final_response(self):
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Days left?"}),
@@ -5316,3 +5425,101 @@ class TestDefaultEvalModel:
     with pytest.raises(RuntimeError):
       quality_report_module.generate_quality_report(["s1"])
     assert seen["model"] == quality_report_module.DEFAULT_EVAL_MODEL
+
+
+# Exact Round 9 reviewer repros.
+def row(kind, content, agent="root", inv="p", **extra):
+  return Span.from_bigquery_row(
+      dict(
+          event_type=kind,
+          content=content,
+          agent=agent,
+          invocation_id=inv,
+          **extra,
+      )
+  )
+
+
+def user(text, inv="p"):
+  return row("USER_MESSAGE_RECEIVED", {"text": text}, inv=inv)
+
+
+def reply(text, agent, inv="p"):
+  return row("LLM_RESPONSE", {"response": text}, agent, inv)
+
+
+def check(spans, text, agent):
+  trace = Trace("t", "s", spans)
+  assert trace.final_response == text
+  result = resolve_trace_responses([trace])[0]
+  actual = (
+      result["response"],
+      result["answered_by"],
+      result["conversation"][-1]["text"],
+  )
+  assert actual == (text, agent, text)
+
+
+@pytest.mark.parametrize("event", ["TOOL_ERROR", "TOOL_COMPLETED"])
+def test_unrelated_parent(event):
+
+  def child(kind, parent):
+    adk = dict(
+        parent_invocation_id=parent,
+        function_call_id="f",
+        pause_kind="tool",
+    )
+    return row(
+        kind,
+        {"tool": "export"},
+        "reports",
+        "c-" + parent,
+        attributes={"adk": adk},
+    )
+
+  check(
+      [
+          user("Export report"),
+          child("TOOL_PAUSED", "p"),
+          row(
+              "TOOL_STARTING",
+              {"tool": "audit", "tool_origin": "LOCAL"},
+              span_id="a",
+          ),
+          row(
+              event,
+              {},
+              span_id="a",
+              error_message="Timeout" if event == "TOOL_ERROR" else None,
+          ),
+          reply("Export pending.", "root"),
+          user("", "resume"),
+          child("TOOL_COMPLETED", "resume"),
+          reply("Export is ready.", "delivery", "resume"),
+      ],
+      "Export is ready.",
+      "delivery",
+  )
+
+
+@pytest.mark.parametrize(
+    "kind,content",
+    [
+        ("LLM_RESPONSE", "resp: lookup"),
+        ("LLM_RESPONSE", "None"),
+        ("AGENT_RESPONSE", {"response": "text: ' '"}),
+        ("AGENT_RESPONSE", {"response": "   "}),
+    ],
+)
+def test_empty_turn(kind, content):
+  check(
+      [
+          user("Check sales", "first"),
+          reply("For which day?", "root", "first"),
+          user("Tuesday"),
+          reply("Twelve orders.", "sales"),
+          row(kind, content),
+      ],
+      "Twelve orders.",
+      "sales",
+  )
