@@ -917,7 +917,7 @@ class TestSpan:
   def test_from_bigquery_row_keeps_numpy_attributes(self, kind):
     np = pytest.importorskip("numpy")
     if kind == "matrix":
-      value = np.array([[1, 2]])
+      value = np.array([[1, 2]]).view(np.matrix)
       key = "m"
     else:
       value = []
@@ -946,6 +946,7 @@ class TestSpan:
         recursive,
         np.array(7),
         np.array(True),
+        np.array(b'{"a": 1}'),
         np.array([[1, 2]]),
     ]
 
@@ -988,12 +989,29 @@ class TestSpan:
     assert span.attributes == {"source": "numpy"}
     assert attributes.calls == 1
 
-  def test_from_bigquery_row_handles_recursive_attribute_json(self):
-    text = '{"nested":' * 2000 + "null" + "}" * 2000
+  def test_from_bigquery_row_handles_recursive_attribute_json(
+      self, monkeypatch
+  ):
+    np = pytest.importorskip("numpy")
 
-    span = Span.from_bigquery_row({"attributes": text})
+    def raise_recursion_error(text):
+      del text
+      raise RecursionError("forced recursive JSON failure")
 
-    assert span.attributes == {}
+    monkeypatch.setattr(trace_module.json, "loads", raise_recursion_error)
+
+    for attributes in ('{"nested": null}', np.array('{"nested": null}')):
+      span = Span.from_bigquery_row({"attributes": attributes})
+
+      assert span.attributes == {}
+
+  def test_from_bigquery_row_decodes_attribute_json(self):
+    np = pytest.importorskip("numpy")
+
+    for attributes in ('{"source": "text"}', np.array('{"source": "text"}')):
+      span = Span.from_bigquery_row({"attributes": attributes})
+
+      assert span.attributes == {"source": "text"}
 
   @pytest.mark.parametrize("text", ("[]", "1", "null"))
   def test_from_bigquery_row_rejects_non_object_json_attributes(self, text):
@@ -1026,6 +1044,107 @@ class TestSpan:
         [1],
         [1],
     ]
+
+  @pytest.mark.parametrize(
+      ("zero_dimensional", "partial", "expected"),
+      [
+          (False, False, [(1, 2.0), (3, 4.0)]),
+          (False, True, [(1, None), (None, 4.0)]),
+          (True, False, (1, 2.0)),
+          (True, True, (1, None)),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_structured_masked_content(
+      self, zero_dimensional, partial, expected
+  ):
+    np = pytest.importorskip("numpy")
+    dtype = [("a", "i8"), ("b", "f8")]
+    if zero_dimensional:
+      data = (1, 2.0)
+      mask = (False, partial)
+    else:
+      data = [(1, 2.0), (3, 4.0)]
+      mask = (
+          [(False, True), (True, False)]
+          if partial
+          else [(False, False), (False, False)]
+      )
+    content = np.ma.array(data, mask=mask, dtype=dtype)
+
+    span = Span.from_bigquery_row({"content": content})
+
+    assert span.content == expected
+
+  def test_from_bigquery_row_normalizes_single_genfromtxt_row(self):
+    np = pytest.importorskip("numpy")
+    content = np.genfromtxt(
+        ["1,2"],
+        delimiter=",",
+        dtype=[("a", "f8"), ("b", "f8")],
+        usemask=True,
+    )
+
+    span = Span.from_bigquery_row({"content": content})
+
+    assert span.content == (1.0, 2.0)
+
+  @pytest.mark.parametrize(
+      ("array", "expected"),
+      [
+          ("float32", [[0.5, None]]),
+          ("datetime64", [["2026-01-01"]]),
+          ("timedelta64", [["5 seconds"]]),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_matrix_like_array(
+      self, array, expected
+  ):
+    np = pytest.importorskip("numpy")
+    if array == "float32":
+      base = np.array([[0.5, np.nan]], dtype=np.float32)
+    elif array == "datetime64":
+      base = np.array([[np.datetime64("2026-01-01")]])
+    else:
+      base = np.array([[np.timedelta64(5, "s")]])
+
+    array_content = Span.from_bigquery_row({"content": base}).content
+    matrix_content = Span.from_bigquery_row(
+        {"content": base.view(np.matrix)}
+    ).content
+
+    assert matrix_content == array_content == expected
+
+  def test_from_bigquery_row_normalizes_masked_matrix(self):
+    np = pytest.importorskip("numpy")
+    content = np.ma.array(np.array([[1, 2]]).view(np.matrix))
+
+    span = Span.from_bigquery_row({"content": content})
+
+    assert span.content == [[1, 2]]
+
+  def test_from_bigquery_row_rejects_matrix_from_asarray(self, monkeypatch):
+    np = pytest.importorskip("numpy")
+    content = np.array([[1, 2]]).view(np.matrix)
+    real_asarray = np.asarray
+
+    def keep_matrix(value):
+      return value if value is content else real_asarray(value)
+
+    monkeypatch.setattr(np, "asarray", keep_matrix)
+
+    span = Span.from_bigquery_row({"content": content})
+
+    assert span.content == {}
+
+  def test_from_bigquery_row_handles_json_integer_limit(self):
+    np = pytest.importorskip("numpy")
+    text = "1" * 4301
+
+    for attributes in (text, np.array(text)):
+      span = Span.from_bigquery_row({"content": text, "attributes": attributes})
+
+      assert span.content == {"raw": text}
+      assert span.attributes == {}
 
   def test_collect_session_facts_handles_guarded_numpy_values(self):
     np = pytest.importorskip("numpy")
@@ -1097,7 +1216,7 @@ class TestSpan:
     assert span.content["after_load"]
     assert span.attributes["after_load"]
 
-  def test_plain_dict_loaders_run_when_numpy_import_is_blocked(self, tmp_path):
+  def test_plain_dict_loaders_run_when_numpy_import_is_blocked(self):
     import os
     import pathlib
     import subprocess
@@ -1105,26 +1224,30 @@ class TestSpan:
     import textwrap
 
     repo_root = pathlib.Path(__file__).resolve().parents[1]
-    blocker = tmp_path / "sitecustomize.py"
-    blocker.write_text(
-        textwrap.dedent(
-            """
-            import importlib.abc
-            import sys
+    blocker = textwrap.dedent(
+        """
+        import importlib.abc
+        import sys
 
-            class BlockNumpy(importlib.abc.MetaPathFinder):
-              def find_spec(self, fullname, path=None, target=None):
-                if fullname == "numpy" or fullname.startswith("numpy."):
-                  raise ModuleNotFoundError("numpy blocked for test")
-                return None
+        class BlockNumpy(importlib.abc.MetaPathFinder):
+          def find_spec(self, fullname, path=None, target=None):
+            if fullname == "numpy" or fullname.startswith("numpy."):
+              raise ModuleNotFoundError("numpy blocked for test")
+            return None
 
-            sys.meta_path.insert(0, BlockNumpy())
-            """
-        ),
-        encoding="utf-8",
+        sys.meta_path.insert(0, BlockNumpy())
+
+        import pytest
+        raise SystemExit(
+            pytest.main(["-q", "-p", "no:cacheprovider", *sys.argv[1:]])
+        )
+        """
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(repo_root / "src")))
+    pythonpath = [str(repo_root / "src")]
+    if env.get("PYTHONPATH"):
+      pythonpath.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     tests = [
         "tests/test_sdk_trace.py::TestSpan::"
@@ -1134,7 +1257,7 @@ class TestSpan:
     ]
 
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", *tests],
+        [sys.executable, "-c", blocker, *tests],
         cwd=repo_root,
         capture_output=True,
         text=True,

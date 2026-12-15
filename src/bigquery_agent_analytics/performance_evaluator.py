@@ -128,7 +128,7 @@ class TraceEvent:
     if _is_json_text(row_content, content):
       try:
         content = json.loads(content)
-      except (json.JSONDecodeError, TypeError):
+      except (ValueError, TypeError):
         content = {"raw": content}
     if _is_missing(content):
       content = {}

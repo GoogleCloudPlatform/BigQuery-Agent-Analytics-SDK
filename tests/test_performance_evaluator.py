@@ -26,6 +26,7 @@ from unittest.mock import patch
 from google.cloud.bigquery.table import Row
 import pytest
 
+from bigquery_agent_analytics import trace as trace_module
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.performance_evaluator import PerformanceEvaluator
 from bigquery_agent_analytics.trace import AmbiguousSessionError
@@ -337,7 +338,7 @@ class TestTraceEvent:
   def test_from_bigquery_row_keeps_numpy_attributes(self, kind):
     np = pytest.importorskip("numpy")
     if kind == "matrix":
-      value = np.array([[1, 2]])
+      value = np.array([[1, 2]]).view(np.matrix)
       key = "m"
     else:
       value = []
@@ -366,6 +367,7 @@ class TestTraceEvent:
         recursive,
         np.array(7),
         np.array(True),
+        np.array(b'{"a": 1}'),
         np.array([[1, 2]]),
     ]
 
@@ -381,6 +383,30 @@ class TestTraceEvent:
     event = TraceEvent.from_bigquery_row({"attributes": attributes})
 
     assert event.attributes == {}
+
+  def test_from_bigquery_row_handles_recursive_attribute_json(
+      self, monkeypatch
+  ):
+    np = pytest.importorskip("numpy")
+
+    def raise_recursion_error(text):
+      del text
+      raise RecursionError("forced recursive JSON failure")
+
+    monkeypatch.setattr(trace_module.json, "loads", raise_recursion_error)
+
+    for attributes in ('{"nested": null}', np.array('{"nested": null}')):
+      event = TraceEvent.from_bigquery_row({"attributes": attributes})
+
+      assert event.attributes == {}
+
+  def test_from_bigquery_row_decodes_attribute_json(self):
+    np = pytest.importorskip("numpy")
+
+    for attributes in ('{"source": "text"}', np.array('{"source": "text"}')):
+      event = TraceEvent.from_bigquery_row({"attributes": attributes})
+
+      assert event.attributes == {"source": "text"}
 
   @pytest.mark.parametrize("text", ("[]", "1", "null"))
   def test_from_bigquery_row_rejects_non_object_json_attributes(self, text):
@@ -414,6 +440,95 @@ class TestTraceEvent:
         "self": None
     }
     assert TraceEvent.from_bigquery_row({"content": matrix}).content == [[1, 2]]
+
+  @pytest.mark.parametrize(
+      ("zero_dimensional", "partial", "expected"),
+      [
+          (False, False, [(1, 2.0), (3, 4.0)]),
+          (False, True, [(1, None), (None, 4.0)]),
+          (True, False, (1, 2.0)),
+          (True, True, (1, None)),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_structured_masked_content(
+      self, zero_dimensional, partial, expected
+  ):
+    np = pytest.importorskip("numpy")
+    dtype = [("a", "i8"), ("b", "f8")]
+    if zero_dimensional:
+      data = (1, 2.0)
+      mask = (False, partial)
+    else:
+      data = [(1, 2.0), (3, 4.0)]
+      mask = (
+          [(False, True), (True, False)]
+          if partial
+          else [(False, False), (False, False)]
+      )
+    content = np.ma.array(data, mask=mask, dtype=dtype)
+
+    event = TraceEvent.from_bigquery_row({"content": content})
+
+    assert event.content == expected
+
+  def test_from_bigquery_row_normalizes_single_genfromtxt_row(self):
+    np = pytest.importorskip("numpy")
+    content = np.genfromtxt(
+        ["1,2"],
+        delimiter=",",
+        dtype=[("a", "f8"), ("b", "f8")],
+        usemask=True,
+    )
+
+    event = TraceEvent.from_bigquery_row({"content": content})
+
+    assert event.content == (1.0, 2.0)
+
+  @pytest.mark.parametrize(
+      ("array", "expected"),
+      [
+          ("float32", [[0.5, None]]),
+          ("datetime64", [["2026-01-01"]]),
+          ("timedelta64", [["5 seconds"]]),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_matrix_like_array(
+      self, array, expected
+  ):
+    np = pytest.importorskip("numpy")
+    if array == "float32":
+      base = np.array([[0.5, np.nan]], dtype=np.float32)
+    elif array == "datetime64":
+      base = np.array([[np.datetime64("2026-01-01")]])
+    else:
+      base = np.array([[np.timedelta64(5, "s")]])
+
+    array_content = TraceEvent.from_bigquery_row({"content": base}).content
+    matrix_content = TraceEvent.from_bigquery_row(
+        {"content": base.view(np.matrix)}
+    ).content
+
+    assert matrix_content == array_content == expected
+
+  def test_from_bigquery_row_normalizes_masked_matrix(self):
+    np = pytest.importorskip("numpy")
+    content = np.ma.array(np.array([[1, 2]]).view(np.matrix))
+
+    event = TraceEvent.from_bigquery_row({"content": content})
+
+    assert event.content == [[1, 2]]
+
+  def test_from_bigquery_row_handles_json_integer_limit(self):
+    np = pytest.importorskip("numpy")
+    text = "1" * 4301
+
+    for attributes in (text, np.array(text)):
+      event = TraceEvent.from_bigquery_row(
+          {"content": text, "attributes": attributes}
+      )
+
+      assert event.content == {"raw": text}
+      assert event.attributes == {}
 
   @pytest.mark.parametrize(
       ("earlier_response", "expected"),

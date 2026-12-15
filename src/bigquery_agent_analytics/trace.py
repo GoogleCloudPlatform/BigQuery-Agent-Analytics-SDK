@@ -317,6 +317,9 @@ def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
   numpy = sys.modules.get("numpy")
   ndarray = getattr(numpy, "ndarray", ()) if numpy is not None else ()
   generic = getattr(numpy, "generic", ()) if numpy is not None else ()
+  matrix = getattr(numpy, "matrix", ()) if numpy is not None else ()
+  ma = getattr(numpy, "ma", None) if numpy is not None else None
+  masked_array = getattr(ma, "MaskedArray", ())
   recursive = isinstance(value, (ndarray, dict, list, tuple))
   if recursive:
     if _seen is None:
@@ -327,22 +330,44 @@ def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
     _seen.add(identity)
   try:
     if isinstance(value, ndarray):
+      names = getattr(getattr(value, "dtype", None), "names", None)
+      if names and value.ndim == 0:
+        return tuple(_from_numpy(value[name], _seen) for name in names)
       if value.ndim == 0:
         try:
-          if numpy.ma.is_masked(value):
-            return None
           scalar = value[()]
         except Exception:  # NumPy subclasses can define arbitrary indexing.
           return None
         if scalar is value:
           return None
         return _from_numpy(scalar, _seen)
-      if isinstance(value, numpy.matrix):
+      if isinstance(value, matrix):
         try:
-          return _from_numpy(value.tolist(), _seen)
+          base = numpy.asarray(value)
         except Exception:  # NumPy subclasses can define arbitrary conversion.
           return None
-      return [_from_numpy(item, _seen) for item in value]
+        if isinstance(base, matrix):
+          return None
+        return [_from_numpy(item, _seen) for item in base]
+      try:
+        items = list(value)
+      except Exception:  # NumPy subclasses can define arbitrary iteration.
+        return None
+      if isinstance(value, masked_array) and any(
+          isinstance(item, ndarray) and item.ndim >= value.ndim
+          for item in items
+      ):
+        try:
+          base = numpy.asarray(value)
+          if isinstance(base, matrix):
+            return None
+          value = ma.array(
+              base, mask=ma.getmaskarray(value), copy=False, subok=False
+          )
+          items = list(value)
+        except Exception:
+          return None
+      return [_from_numpy(item, _seen) for item in items]
     if isinstance(value, generic):
       if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
         return None if numpy.isnat(value) else str(value)
@@ -384,15 +409,12 @@ def _decode_row_attributes(raw: Any) -> dict[str, Any]:
   if isinstance(raw, str):
     try:
       decoded = json.loads(raw)
-    except (json.JSONDecodeError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError):
       return {}
     return decoded if isinstance(decoded, dict) else {}
   if not _is_zero_dimensional_numpy_array(raw):
     return {}
-  numpy = sys.modules.get("numpy")
   try:
-    if numpy.ma.is_masked(raw):
-      return {}
     scalar = raw[()]
   except Exception:  # NumPy subclasses can define arbitrary indexing.
     return {}
@@ -400,7 +422,7 @@ def _decode_row_attributes(raw: Any) -> dict[str, Any]:
     return {}
   try:
     decoded = json.loads(scalar)
-  except (json.JSONDecodeError, TypeError, RecursionError):
+  except (ValueError, TypeError, RecursionError):
     return {}
   return decoded if isinstance(decoded, dict) else {}
 
@@ -1088,7 +1110,7 @@ class Span:
     if _is_json_text(row_content, content):
       try:
         content = json.loads(content)
-      except (json.JSONDecodeError, TypeError):
+      except (ValueError, TypeError):
         content = {"raw": content}
     if _is_missing(content):
       content = {}
