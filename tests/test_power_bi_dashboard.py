@@ -2890,67 +2890,165 @@ class TestDocumentation:
     start, end = cls._extract_markdown_section_span(text, heading)
     return text[start:end].rstrip("\r\n")
 
+  _SEED_CMD_RE = re.compile(
+      r"(?:^|[;&|]\s*)bqaa[ \t]+seed-events(?=[ \t;&|]|$)"
+  )
+
   @staticmethod
-  def _has_fenced_shell_command(text: str, cmd_re: re.Pattern[str]) -> bool:
+  def _strip_shell_comment(line: str) -> str:
+    """Strip an unquoted shell ``#`` comment from a physical line."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for i, ch in enumerate(line):
+      if escaped:
+        escaped = False
+        continue
+      if in_single:
+        if ch == "'":
+          in_single = False
+        continue
+      if in_double:
+        if ch == "\\":
+          escaped = True
+        elif ch == '"':
+          in_double = False
+        continue
+      if ch == "\\":
+        escaped = True
+        continue
+      if ch == "'":
+        in_single = True
+        continue
+      if ch == '"':
+        in_double = True
+        continue
+      if ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+        return line[:i]
+    return line
+
+  @staticmethod
+  def _update_html_comment_state(line: str, in_comment: bool) -> bool:
+    """Advance HTML ``<!-- ... -->`` comment state across a non-fence line."""
+    i = 0
+    n = len(line)
+    while i < n:
+      if in_comment:
+        end = line.find("-->", i)
+        if end == -1:
+          return True
+        in_comment = False
+        i = end + 3
+        continue
+      if line[i] == "`":
+        j = i
+        while j < n and line[j] == "`":
+          j += 1
+        ticks = line[i:j]
+        close = line.find(ticks, j)
+        while close != -1 and (
+            (close > 0 and line[close - 1] == "`")
+            or (close + len(ticks) < n and line[close + len(ticks)] == "`")
+        ):
+          close = line.find(ticks, close + 1)
+        if close != -1:
+          i = close + len(ticks)
+          continue
+        i = j
+        continue
+      if line.startswith("<!--", i):
+        in_comment = True
+        i += 4
+        continue
+      i += 1
+    return in_comment
+
+  @classmethod
+  def _has_fenced_shell_command(
+      cls, text: str, cmd_re: re.Pattern[str]
+  ) -> bool:
     """Return True if a fenced shell block has a command matching *cmd_re*.
 
-    Joins bash backslash continuations (``\\`` + newline -> ``""``) and skips
-    comment lines so a bare newline or comment cannot satisfy the check.
+    Ignores HTML ``<!-- ... -->`` comments outside fences/code spans, strips
+    unquoted shell ``#`` comments per physical line before joining bash
+    backslash continuations (``\\`` + newline -> ``""``), and strips an
+    optional leading ``$ `` prompt only inside ``console`` fences.
     """
     fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
     shell_langs = frozenset({"bash", "sh", "shell", "zsh", "console"})
     in_fence_char = ""
     in_fence_len = 0
+    fence_lang = ""
     is_shell_fence = False
+    in_html_comment = False
     block_lines: list[str] = []
 
-    def _check_block(lines: list[str]) -> bool:
-      logical = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", "\n".join(lines))
+    def _check_block(lines: list[str], is_console: bool) -> bool:
+      cleaned = [cls._strip_shell_comment(ln) for ln in lines]
+      logical = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", "\n".join(cleaned))
       for cmd_line in logical.splitlines():
         stripped = cmd_line.strip()
-        if not stripped or stripped.startswith("#"):
+        if is_console:
+          stripped = re.sub(r"^\$[ \t]+", "", stripped)
+        if not stripped:
           continue
         if cmd_re.search(stripped):
           return True
       return False
 
     for raw_line in text.splitlines():
-      fm = fence_re.match(raw_line)
-      if fm:
-        marker = fm.group(1)
-        rest = raw_line[fm.end() :]
-        if not in_fence_char:
+      if not in_fence_char:
+        if in_html_comment:
+          in_html_comment = cls._update_html_comment_state(raw_line, True)
+          continue
+        if raw_line.startswith(("    ", "\t")):
+          continue
+        fm = fence_re.match(raw_line)
+        if fm:
+          marker = fm.group(1)
+          rest = raw_line[fm.end() :]
           if marker[0] != "`" or "`" not in rest:
             in_fence_char = marker[0]
             in_fence_len = len(marker)
             info = rest.strip().split(None, 1)
-            is_shell_fence = bool(info) and info[0].lower() in shell_langs
+            fence_lang = info[0].lower() if info else ""
+            is_shell_fence = fence_lang in shell_langs
             block_lines = []
             continue
-        elif (
+        in_html_comment = cls._update_html_comment_state(raw_line, False)
+        continue
+      fm = fence_re.match(raw_line)
+      if fm:
+        marker = fm.group(1)
+        rest = raw_line[fm.end() :]
+        if (
             marker[0] == in_fence_char
             and len(marker) >= in_fence_len
             and not rest.strip()
         ):
-          if is_shell_fence and _check_block(block_lines):
+          if is_shell_fence and _check_block(
+              block_lines, fence_lang == "console"
+          ):
             return True
           in_fence_char = ""
           in_fence_len = 0
+          fence_lang = ""
           is_shell_fence = False
           block_lines = []
           continue
-      if in_fence_char and is_shell_fence:
+      if is_shell_fence:
         block_lines.append(raw_line)
-    return bool(in_fence_char) and is_shell_fence and _check_block(block_lines)
+    return (
+        bool(in_fence_char)
+        and is_shell_fence
+        and _check_block(block_lines, fence_lang == "console")
+    )
 
   @classmethod
   def _check_public_template_guardrails(
       cls, readme: str, manual: str, html: str
   ) -> None:
     """Validate IAM/cost guardrails, metadata-query counts, .pbit, and hints."""
-    seed_cmd_re = re.compile(
-        r"(?:^|[;&|]\s*)bqaa[ \t]+seed-events(?=[ \t;&|]|$)"
-    )
     guardrail_sections = (
         ("README.md", readme, "### BigQuery IAM and cost guardrails"),
         (
@@ -2961,7 +3059,7 @@ class TestDocumentation:
     )
     for label, text, heading in guardrail_sections:
       norm_text = " ".join(text.split())
-      assert cls._has_fenced_shell_command(text, seed_cmd_re), label
+      assert cls._has_fenced_shell_command(text, cls._SEED_CMD_RE), label
       assert ".pbit" in text, label
       assert (
           "This is not an officially supported Google product." in norm_text
@@ -3092,17 +3190,11 @@ class TestDocumentation:
     html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
 
     def _replace_in_section(
-        text: str,
-        heading: str,
-        pattern: str,
-        repl: str,
-        *,
-        literal: bool = False,
+        text: str, heading: str, pattern: str, repl: str
     ) -> str:
       start, end = self._extract_markdown_section_span(text, heading)
-      replacement = (lambda _: repl) if literal else repl
       new_body, count = re.subn(
-          pattern, replacement, text[start:end], flags=re.IGNORECASE
+          pattern, repl, text[start:end], flags=re.IGNORECASE
       )
       assert count == 1, (heading, pattern, count)
       return text[:start] + new_body + text[end:]
@@ -3234,6 +3326,23 @@ class TestDocumentation:
       with pytest.raises(AssertionError):
         self._check_public_template_guardrails(readme, manual, mut_html)
 
+    # Negative controls for duplicate IDs: adding a second valid element with
+    # the same id must be rejected by the len == 1 uniqueness checks.
+    dup_hint_html = (
+        html
+        + '<span id="billing-project-hint">'
+        + "Defaults to the source project when packaging</span>"
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual, dup_hint_html)
+    dup_input_html = (
+        html
+        + '<input id="billing-project"'
+        + ' placeholder="Defaults to the source project when packaging">'
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual, dup_input_html)
+
     def _swap_billing_input_id_and_placeholder(doc: str) -> str:
       matches = list(
           re.finditer(
@@ -3278,49 +3387,83 @@ class TestDocumentation:
         with pytest.raises(AssertionError):
           self._check_public_template_guardrails(readme, manual, mut_html)
 
-    # Shell command check enforces a single logical bash command line (rejects
-    # bare newlines, no-space backslash joins, and commented-out commands,
-    # while accepting valid bash space + backslash continuations).
+    # Shell command parser cases run on controlled synthetic markdown so doc
+    # layout edits (e.g. sh opener, split blocks, or wrapped commands) do not
+    # break the test while the guard accepts them.
+    valid_shell_samples = (
+        "```bash\nbqaa seed-events --sessions 1\n```\n",
+        "```sh\nbqaa \\\n  seed-events --sessions 1\n```\n",
+        "```console\n$ bqaa seed-events --sessions 1\n```\n",
+        "```console\n$ bqaa \\\n  seed-events --sessions 1\n```\n",
+        "```bash\n# comment \\\nbqaa seed-events --sessions 1\n```\n",
+        '```bash\necho "a#b"; bqaa seed-events --tag v1#2\n```\n',
+        "Use `<!--` to comment.\n\n```bash\nbqaa seed-events\n```\n",
+        "```html\n<!-- example\n```\n\n```bash\nbqaa seed-events\n```\n",
+        "    <!-- indented code\n\n```bash\nbqaa seed-events\n```\n",
+        "<!-- note -->\n```bash\nbqaa seed-events\n```\n",
+        "```bash\nbqaa seed-events",
+    )
+    for sample_md in valid_shell_samples:
+      matched = self._has_fenced_shell_command(sample_md, self._SEED_CMD_RE)
+      assert matched, sample_md
+
+    invalid_shell_samples = (
+        "```bash\nbqaa\nseed-events\n```\n",
+        "```bash\nbqaa\\\nseed-events\n```\n",
+        "```bash\nbqaa \\\\\n  seed-events\n```\n",
+        "```bash\n# bqaa seed-events\n```\n",
+        (
+            "```bash\n"
+            "pip install bigquery-agent-analytics"
+            "  # optional; bqaa seed-events --help\n"
+            "```\n"
+        ),
+        "```bash\n$ bqaa seed-events\n```\n",
+        "```console\n$VAR=1 bqaa seed-events\n```\n",
+        "```console\n$(bqaa seed-events)\n```\n",
+        "```console\n# bqaa seed-events\n```\n",
+        "```console\n$ # bqaa seed-events\n```\n",
+        "```text\nbqaa seed-events\n```\n",
+        "<!--\n```bash\nbqaa seed-events\n```\n-->\n",
+        "<!-- unclosed\n```bash\nbqaa seed-events\n```\n",
+    )
+    for sample_md in invalid_shell_samples:
+      matched = self._has_fenced_shell_command(sample_md, self._SEED_CMD_RE)
+      assert not matched, sample_md
+
+    # Verify _check_public_template_guardrails wires _has_fenced_shell_command
+    # for both README.md and USER_MANUAL.md independently of sample layout.
     for is_readme, doc in ((True, readme), (False, manual)):
-      valid_cont = _replace_in_section(
-          doc,
-          "### Try it with sample data",
-          r"bqaa[ \t]+seed-events",
-          "bqaa \\\n  seed-events",
-          literal=True,
+      stripped_doc, sub_n = re.subn(r"seed-events", "other-cmd", doc)
+      assert sub_n >= 1, sub_n
+      with pytest.raises(AssertionError):
+        if is_readme:
+          self._check_public_template_guardrails(stripped_doc, manual, html)
+        else:
+          self._check_public_template_guardrails(readme, stripped_doc, html)
+
+      console_doc = (
+          stripped_doc
+          + "\n\n```console\n$ bqaa seed-events --sessions 1\n```\n"
       )
       if is_readme:
-        self._check_public_template_guardrails(valid_cont, manual, html)
+        self._check_public_template_guardrails(console_doc, manual, html)
       else:
-        self._check_public_template_guardrails(readme, valid_cont, html)
+        self._check_public_template_guardrails(readme, console_doc, html)
 
-      for broken_cmd in (
-          "bqaa\nseed-events",
-          "bqaa\\\nseed-events",
-          "bqaa \\\\\n  seed-events",
-          "# bqaa seed-events",
-      ):
-        broken_doc = _replace_in_section(
-            doc,
-            "### Try it with sample data",
-            r"bqaa[ \t]+seed-events",
-            broken_cmd,
-            literal=True,
-        )
-        with pytest.raises(AssertionError):
-          if is_readme:
-            self._check_public_template_guardrails(broken_doc, manual, html)
-          else:
-            self._check_public_template_guardrails(readme, broken_doc, html)
-
-      non_shell_doc = _replace_in_section(
-          doc, "### Try it with sample data", r"```bash", "```text"
+      html_commented_doc = (
+          stripped_doc
+          + "\n\n<!--\n```bash\nbqaa seed-events --sessions 1\n```\n-->\n"
       )
       with pytest.raises(AssertionError):
         if is_readme:
-          self._check_public_template_guardrails(non_shell_doc, manual, html)
+          self._check_public_template_guardrails(
+              html_commented_doc, manual, html
+          )
         else:
-          self._check_public_template_guardrails(readme, non_shell_doc, html)
+          self._check_public_template_guardrails(
+              readme, html_commented_doc, html
+          )
 
     # Soft-wrapped, mixed-case banned Option 4 wording must also be rejected.
     wrapped_ban = _append_to_section(
