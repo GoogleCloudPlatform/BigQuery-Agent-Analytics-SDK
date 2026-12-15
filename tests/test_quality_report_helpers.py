@@ -1609,6 +1609,13 @@ class TestResponseTextReaders:
     )
     assert get_responding_agent(trace) == "agent"
 
+  def test_empty_agent_response_summary_stays_empty(self):
+    span = _FakeSpan("AGENT_RESPONSE", {"text_summary": ""}, agent="agent")
+    span.attributes = _RegisteredMapping({"source_event_author": "agent"})
+
+    assert quality_report_module._span_answer_text(span) == ""
+    assert quality_report_module._span_response_agent(span) == "agent"
+
   def test_span_helpers_adapt_registered_attribute_mappings(self):
     attributes = _RegisteredMapping(
         {
@@ -2931,6 +2938,120 @@ class TestExtractConversation:
         },
     ]
 
+  @pytest.mark.parametrize("uri_field", ["uri", "object_ref"])
+  @pytest.mark.parametrize(
+      "uri",
+      [
+          "https://example.invalid/a.pdf?X-Goog-Signature=MARKER",
+          "https://example.invalid/MARKER.pdf",
+          "custom://private/a.pdf?X-Goog-Signature=MARKER",
+          "custom://private/MARKER.pdf",
+          "gs://private/a.pdf?X-Goog-Signature=MARKER",
+          "gs://private/a.pdf#X-Goog-Signature=MARKER",
+      ],
+  )
+  def test_external_attachment_uri_never_reaches_report_sinks(
+      self, uri_field, uri, monkeypatch
+  ):
+    marker = "MARKER"
+    part_args = {
+        "mime_type": "application/pdf",
+        "uri": None,
+        "object_ref": None,
+    }
+    if uri_field == "uri":
+      part_args["uri"] = uri
+    else:
+      part_args["object_ref"] = SimpleNamespace(uri=uri)
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Summarize it"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Please attach it."}, agent="root"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {},
+            content_parts=[SimpleNamespace(text=None, **part_args)],
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Summary ready."}, agent="reports"
+        ),
+    ]
+    resolved = self._resolved_trace(
+        f"external-attachment-{uri_field}-{uri[:4]}",
+        spans,
+        "Summary ready.",
+    )
+    conversation = resolved["conversation"]
+
+    markdown = []
+    quality_report_module._md_write_conversation(markdown.append, conversation)
+
+    metric = SimpleNamespace(
+        metric_name="response_usefulness",
+        category="meaningful",
+        justification="",
+        parse_error=False,
+    )
+    score = _FakeSession(resolved["session_id"], [metric])
+    report = SimpleNamespace(
+        session_results=[score],
+        total_sessions=1,
+        category_distributions={},
+        details={},
+    )
+    output = quality_report_module._build_json_output(
+        report, {resolved["session_id"]: resolved}
+    )
+
+    from google import genai
+
+    captured = {}
+
+    class _Models:
+
+      def generate_content(self, **kwargs):
+        captured["prompt"] = kwargs["contents"]
+        return SimpleNamespace(text='{"corrections": 0, "verifications": 0}')
+
+    monkeypatch.setattr(
+        genai, "Client", lambda: SimpleNamespace(models=_Models())
+    )
+    quality_report_module._infer_corrections(conversation, "model")
+
+    assert conversation[2]["text"] == "[application/pdf attachment]"
+    assert marker not in "\n".join(markdown)
+    assert marker not in json.dumps(output)
+    assert marker not in captured["prompt"]
+
+  def test_source_event_author_gets_answer_attribution(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "What is covered?"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Dental and vision."},
+            agent="benefits",
+        ),
+        _FakeConvSpan(
+            "AGENT_RESPONSE",
+            {"text_summary": "Dental and vision."},
+            agent="root",
+            attributes=_RegisteredMapping({"source_event_author": "benefits"}),
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "forwarded-specialist-answer", spans, "Unrelated reply."
+    )
+
+    assert get_responding_agent(SimpleNamespace(spans=spans[:3])) == "benefits"
+    assert resolved["response"] == "Dental and vision."
+    assert resolved["answered_by"] == "benefits"
+
   def test_empty_retry_completes_pending_tool_call(self):
     spans = [
         _FakeConvSpan(
@@ -3474,6 +3595,91 @@ class TestExtractConversation:
     assert resolved["response"] == "Your reservation is confirmed."
     assert resolved["answered_by"] == "reservations"
 
+  def test_hitl_completion_honors_explicit_ids(self):
+    def pause(call_id):
+      return _FakeConvSpan(
+          "TOOL_PAUSED",
+          {"tool": "approve"},
+          attributes={
+              "adk": {
+                  "function_call_id": call_id,
+                  "pause_kind": "hitl_confirmation",
+              }
+          },
+      )
+
+    def complete(call_id):
+      return _FakeConvSpan(
+          "HITL_CONFIRMATION_REQUEST_COMPLETED",
+          {"tool": "approve"},
+          attributes={"adk": {"function_call_id": call_id}},
+      )
+
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Approve both"}),
+        pause("approval-a"),
+        pause("approval-b"),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        complete("approval-b"),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "B approved."}, agent="approvals"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        complete("approval-a"),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Both approved."}, agent="approvals"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "explicit-hitl-ids", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "Both approved."
+
+  def test_nullable_hitl_tool_name_does_not_raise_without_pause(self):
+    pd = pytest.importorskip("pandas")
+    now = datetime.now(tz=timezone.utc)
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent=None,
+            timestamp=now,
+            content={"text": "Status?"},
+            span_id="user",
+        ),
+        Span(
+            event_type="HITL_CONFIRMATION_REQUEST_COMPLETED",
+            agent=None,
+            timestamp=now,
+            content={"tool": pd.NA},
+            span_id="approval",
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent=None,
+            timestamp=now,
+            content={},
+            span_id="resume",
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "Request approved."},
+            span_id="answer",
+        ),
+    ]
+    resolved = self._resolved_trace(
+        "nullable-hitl-tool", spans, "Request approved."
+    )
+
+    assert resolved["response"] == "Request approved."
+
   def test_hitl_completion_does_not_clear_tool_pause(self):
     tool_attributes = {
         "adk": {"function_call_id": "export-1", "pause_kind": "tool"}
@@ -3557,6 +3763,47 @@ class TestExtractConversation:
     assert resolved["response"] == "Both jobs are ready."
     assert resolved["answered_by"] == "jobs"
 
+  def test_same_named_idless_pauses_resume_first_match(self):
+    def pause():
+      return _FakeConvSpan(
+          "TOOL_PAUSED",
+          {"tool": "run_job"},
+          attributes={"adk": {"pause_kind": "tool"}},
+      )
+
+    def complete():
+      return _FakeConvSpan(
+          "TOOL_COMPLETED",
+          {"tool": "run_job"},
+          attributes={"adk": {"pause_kind": "tool"}},
+      )
+
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run both jobs"}),
+        pause(),
+        pause(),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        complete(),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "One job finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        complete(),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Both jobs finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "same-name-idless-pauses", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "Both jobs finished."
+
   def test_exact_ids_disambiguate_same_named_pauses(self):
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run both jobs"}),
@@ -3617,7 +3864,12 @@ class TestExtractConversation:
 
     assert resolved["response"] == "Both jobs finished."
 
-  def test_idless_resume_does_not_guess_between_same_named_pauses(self):
+  @pytest.mark.parametrize(
+      "pause_order", [("job-a", "job-b"), ("job-b", "job-a")]
+  )
+  def test_idless_resume_does_not_guess_between_same_named_pauses(
+      self, pause_order
+  ):
     def pause(call_id):
       return _FakeConvSpan(
           "TOOL_PAUSED",
@@ -3629,8 +3881,7 @@ class TestExtractConversation:
 
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run both jobs"}),
-        pause("job-a"),
-        pause("job-b"),
+        *(pause(call_id) for call_id in pause_order),
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
         _FakeConvSpan(
             "TOOL_COMPLETED",
@@ -3664,6 +3915,119 @@ class TestExtractConversation:
     )
 
     assert resolved["response"] == "Job A is still running."
+    paused = [
+        (call_id, "run_job", None, False, "tool") for call_id in pause_order
+    ]
+    assert not quality_report_module._pop_compatible_pause(
+        paused, None, "run_job", "tool"
+    )
+    assert [entry[0] for entry in paused] == list(pause_order)
+
+  def test_nonmatching_explicit_id_does_not_clear_pause(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run the job"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "run_job"},
+            attributes={
+                "adk": {
+                    "function_call_id": "job-a",
+                    "pause_kind": "tool",
+                }
+            },
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={
+                "adk": {
+                    "function_call_id": "job-x",
+                    "pause_kind": "tool",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Job A is still running."},
+            agent="jobs",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "run_job"},
+            attributes={
+                "adk": {
+                    "function_call_id": "job-a",
+                    "pause_kind": "tool",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Job A finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "nonmatching-explicit-id", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "Job A finished."
+    paused = [("job-a", "run_job", None, False, "tool")]
+    assert not quality_report_module._pop_compatible_pause(
+        paused, "job-x", "run_job", "tool"
+    )
+    assert paused[0][0] == "job-a"
+
+  def test_tool_resume_does_not_clear_hitl_pause(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Delete the report"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"pause_kind": "hitl_confirmation"}},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            agent="root",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "delete_report"},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was deleted."},
+            agent="files",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "tool-resume-hitl-pause", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "The report was deleted."
+    paused = [(None, "delete_report", None, False, "hitl_confirmation")]
+    assert not quality_report_module._pop_compatible_pause(
+        paused, None, "delete_report", "tool"
+    )
+    assert paused
 
   @pytest.mark.parametrize(
       "pause_id,completion_id",
@@ -3865,7 +4229,8 @@ class TestExtractConversation:
         ),
         _FakeConvSpan(
             "TOOL_PAUSED",
-            {"tool": "reports_agent"},
+            {"tool": "export_report"},
+            agent="reports_agent",
             invocation_id="child-inv",
             attributes=child_attributes,
         ),
@@ -3897,6 +4262,97 @@ class TestExtractConversation:
 
     assert resolved["response"] == "The reports agent finished."
     assert resolved["answered_by"] == "root"
+
+  def test_duplicate_pause_id_needs_only_one_resume(self):
+    pause_attributes = {
+        "adk": {"function_call_id": "job-1", "pause_kind": "tool"}
+    }
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run the job"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED", {"tool": "run_job"}, attributes=pause_attributes
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED", {"tool": "run_job"}, attributes=pause_attributes
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_COMPLETED", {"tool": "run_job"}, attributes=pause_attributes
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "The job finished."}, agent="jobs"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "duplicate-pause-id", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "The job finished."
+
+  @pytest.mark.parametrize("pause_kind", ["human_approval", "confirmation"])
+  def test_confirmation_alias_pause_is_resumed(self, pause_kind):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Delete the report"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"pause_kind": pause_kind}},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "delete_report"},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was deleted."},
+            agent="files",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        f"confirmation-alias-{pause_kind}", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "The report was deleted."
+
+  def test_tool_error_with_pause_kind_resumes_idless_pause(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Run the export"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "export_report"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "TOOL_ERROR",
+            {"tool": "export_report"},
+            attributes={"adk": {"pause_kind": "tool"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "The export failed."}, agent="reports"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="greeter"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "idless-tool-error", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == "The export failed."
 
   def test_child_ordinary_completion_does_not_clear_its_pause(self):
     child_attributes = {
@@ -4007,6 +4463,12 @@ class TestExtractConversation:
         ),
         span(
             "USER_MESSAGE_RECEIVED",
+            3.5,
+            "empty-resume",
+            {},
+        ),
+        span(
+            "USER_MESSAGE_RECEIVED",
             4,
             "correction",
             {"text": "Exclude closed tickets."},
@@ -4050,6 +4512,41 @@ class TestExtractConversation:
         {"role": "agent", "text": "There are 12 open tickets."},
     ]
     assert segments[1]["trace"] == "correction,corrected-answer"
+    empty_resume = next(
+        span for span in spans if span.span_id == "empty-resume"
+    )
+    assert quality_report_module._span_user_text(empty_resume) == ""
+
+  def test_missing_parent_invocation_keeps_row(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Orphaned imported question"},
+            invocation_id="child-inv",
+            attributes={"adk": {"parent_invocation_id": "missing-parent"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Imported answer"},
+            agent="specialist",
+            invocation_id="child-inv",
+            attributes={
+                "adk": {"parent_invocation_id": "missing-parent"},
+                "source_event_author": "specialist",
+            },
+        ),
+    ]
+    trace = SimpleNamespace(spans=spans)
+
+    assert quality_report_module._span_user_text(spans[0]) == (
+        "Orphaned imported question"
+    )
+    assert get_user_input(trace) == "Orphaned imported question"
+    assert get_responding_agent(trace) == "specialist"
+    assert _extract_conversation(trace) == [
+        {"role": "user", "text": "Orphaned imported question"},
+        {"role": "agent", "text": "Imported answer"},
+    ]
 
   def test_paused_tool_completion_confirms_intermediate_reply(self):
     now = datetime.now(tz=timezone.utc)
@@ -4230,6 +4727,74 @@ class TestExtractConversation:
         {"role": "user", "text": "How many tickets are open?"},
         {"role": "agent", "text": "Twelve tickets are open."},
     ]
+
+  def test_empty_retry_completes_scalar_raw_call_row(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Tickets left?"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Let me check."}, agent="root"
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"raw": "call: lookup"}, agent="root"),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Five tickets left."}, agent="support"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "scalar-call-row", spans, "Five tickets left."
+    )
+
+    assert resolved["response"] == "Five tickets left."
+    assert resolved["answered_by"] == "support"
+
+  def test_structured_agent_response_uses_compact_json(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Which airport?"}),
+        _FakeConvSpan("AGENT_RESPONSE", {"airport": "SFO"}, agent="travel"),
+    ]
+
+    resolved = self._resolved_trace(
+        "structured-agent-response", spans, '{"airport":"SFO"}'
+    )
+
+    assert resolved["response"] == '{"airport":"SFO"}'
+    assert _extract_conversation(SimpleNamespace(spans=spans))[-1] == {
+        "role": "agent",
+        "text": '{"airport":"SFO"}',
+    }
+
+  def test_part_only_questions_use_one_reader_everywhere(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {},
+            content_parts=[ContentPart(text="First question")],
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "First answer"}, agent="root"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {},
+            content_parts=[ContentPart(text="Follow-up question")],
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Second answer"}, agent="root"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "part-only-questions", spans, "Second answer"
+    )
+
+    assert resolved["question"] == "Follow-up question"
+    assert resolved["first_question"] == "First question"
+    assert [
+        turn["text"]
+        for turn in resolved["conversation"]
+        if turn["role"] == "user"
+    ] == ["First question", "Follow-up question"]
 
   def test_nullable_agents_do_not_break_multi_turn_resolution(self):
     pd = pytest.importorskip("pandas")

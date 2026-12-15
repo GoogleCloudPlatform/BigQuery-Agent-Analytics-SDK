@@ -586,14 +586,30 @@ def _answer_invocation_spans(spans):
 def _span_answer_text(span):
   """Read the visible answer text from an SDK answer row."""
   content = span.content
-  if span.event_type == "AGENT_RESPONSE" and isinstance(content, Mapping):
+  if isinstance(content, Mapping):
     try:
       content = _as_get_mapping(content)
     except Exception:
       content = None
-    summary = content.get("text_summary") if content is not None else None
-    if isinstance(summary, str) and summary.strip():
-      return summary
+    if content is not None:
+      summary = content.get("text_summary")
+      if (
+          span.event_type == "AGENT_RESPONSE"
+          and isinstance(summary, str)
+          and summary.strip()
+      ):
+        return summary
+      if set(content) == {"raw"}:
+        content = content.get("raw")
+      elif span.event_type == "AGENT_RESPONSE" and "response" not in content:
+        if not content or set(content) == {"text_summary"}:
+          return ""
+        return json.dumps(
+            dict(content),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
   return _response_text(content)
 
 
@@ -614,7 +630,14 @@ def _span_adk_attributes(span):
 
 def _long_running_tool_id(span):
   """Return the ADK id that pairs a paused tool with its completion."""
-  if span.event_type not in ("TOOL_PAUSED", "TOOL_COMPLETED", "TOOL_ERROR"):
+  if span.event_type not in (
+      "TOOL_PAUSED",
+      "TOOL_COMPLETED",
+      "TOOL_ERROR",
+      "HITL_CONFIRMATION_REQUEST_COMPLETED",
+      "HITL_CREDENTIAL_REQUEST_COMPLETED",
+      "HITL_INPUT_REQUEST_COMPLETED",
+  ):
     return None
   adk = _span_adk_attributes(span)
   if adk is None:
@@ -626,8 +649,8 @@ def _long_running_tool_id(span):
 
 
 def _long_running_pause_kind(span):
-  """Return the pause kind used by TOOL_COMPLETED-paired pauses."""
-  if span.event_type not in ("TOOL_PAUSED", "TOOL_COMPLETED"):
+  """Return the pause kind used by tool pause and resume rows."""
+  if span.event_type not in ("TOOL_PAUSED", "TOOL_COMPLETED", "TOOL_ERROR"):
     return None
   adk = _span_adk_attributes(span)
   if adk is None:
@@ -648,7 +671,10 @@ def _long_running_tool_name(span):
     except Exception:
       pass
   for attribute in ("tool_name", "name"):
-    tool_name = getattr(span, attribute, None)
+    try:
+      tool_name = getattr(span, attribute, None)
+    except Exception:
+      continue
     if isinstance(tool_name, str) and tool_name:
       return tool_name
   return None
@@ -656,6 +682,8 @@ def _long_running_tool_name(span):
 
 def _pause_kind_matches(open_kind, completed_kind):
   """Return whether a completion kind can resume an open pause kind."""
+  if open_kind in ("human_approval", "confirmation"):
+    open_kind = "hitl_confirmation"
   if completed_kind == "tool":
     return open_kind in (None, "tool")
   return open_kind == completed_kind
@@ -680,14 +708,25 @@ def _pop_compatible_pause(
       return
 
   compatible = []
-  for index, (call_id, open_tool, is_child, open_kind) in enumerate(
-      paused_tools
-  ):
+  for index, (
+      call_id,
+      open_tool,
+      child_agent,
+      is_child,
+      open_kind,
+  ) in enumerate(paused_tools):
+    # Producer resume rows may carry an ID without pause_kind; exact-ID error
+    # clearing is intentional, while different non-null IDs must never pair.
     if function_call_id is not None and call_id is not None:
       continue
     if child_only and not is_child:
       continue
-    if tool_name and open_tool and tool_name != open_tool:
+    if (
+        tool_name
+        and open_tool
+        and tool_name != open_tool
+        and (not child_only or tool_name != child_agent)
+    ):
       continue
     if pause_kind is not None and not _pause_kind_matches(
         open_kind, pause_kind
@@ -695,8 +734,25 @@ def _pop_compatible_pause(
       continue
     compatible.append(index)
 
-  if len(compatible) == 1:
+  if len(compatible) == 1 or (
+      compatible and all(paused_tools[index][0] is None for index in compatible)
+  ):
     paused_tools.pop(compatible[0])
+
+
+def _span_response_agent(span):
+  """Prefer the source event author over a forwarding row's agent."""
+  attributes = getattr(span, "attributes", None)
+  if isinstance(attributes, Mapping):
+    try:
+      attributes = _as_get_mapping(attributes)
+    except Exception:
+      attributes = None
+    if attributes is not None:
+      source_author = attributes.get("source_event_author")
+      if isinstance(source_author, str) and source_author:
+        return source_author
+  return _agent_name(span.agent)
 
 
 def _inject_golden_summary(report, golden_metadata):
@@ -928,7 +984,7 @@ def get_user_input(trace) -> str:
   result = ""
   for span in _answer_invocation_spans(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED":
-      text = _user_text(span.content)
+      text = _span_user_text(span)
       if text:
         result = text
   return result
@@ -946,7 +1002,7 @@ def get_responding_agent(trace) -> str:
         continue
       resp = _span_answer_text(span)
       if resp and not resp.startswith("call:"):
-        return _agent_name(span.agent)
+        return _span_response_agent(span)
   return "no_response"
 
 
@@ -954,6 +1010,8 @@ def _is_single_word_routing(response: str) -> bool:
   if not response:
     return True
   stripped = response.strip()
+  if stripped.startswith(("{", "[")):
+    return False
   return len(stripped.split()) <= 1 and len(stripped) < 20
 
 
@@ -1069,7 +1127,10 @@ def _content_parts_user_text(span):
           uri = object_ref.uri
         if not _is_empty_text_value(uri):
           mime = "file" if _is_empty_text_value(mime_type) else str(mime_type)
-          return f"[{mime}] {uri}"
+          uri = str(uri)
+          if uri.startswith("gs://") and "?" not in uri and "#" not in uri:
+            return f"[{mime}] {uri}"
+          return f"[{mime} attachment]"
         if not _is_empty_text_value(mime_type) and not str(
             mime_type
         ).startswith("text/"):
@@ -1079,6 +1140,11 @@ def _content_parts_user_text(span):
   except Exception:
     pass
   return "[attachment]" if has_attachment else ""
+
+
+def _span_user_text(span):
+  """Read a user row consistently from content or content parts."""
+  return _user_text(span.content) or _content_parts_user_text(span)
 
 
 def _extract_conversation(trace, with_details=False):
@@ -1095,9 +1161,7 @@ def _extract_conversation(trace, with_details=False):
   user_msgs = []
   for i, span in enumerate(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED" and i in kept:
-      user_text = _user_text(span.content)
-      if not user_text:
-        user_text = _content_parts_user_text(span)
+      user_text = _span_user_text(span)
       user_msgs.append((i, user_text))
 
   if not user_msgs:
@@ -1138,7 +1202,7 @@ def _extract_conversation(trace, with_details=False):
           response_pending = True
         if not text.startswith("call:") and not _is_single_word_routing(text):
           response_text = text
-          response_agent = _agent_name(span.agent)
+          response_agent = _span_response_agent(span)
           response_pending = row_pending or bool(paused_tools)
       elif span.event_type == "TOOL_PAUSED":
         pause_kind = _long_running_pause_kind(span)
@@ -1151,14 +1215,23 @@ def _extract_conversation(trace, with_details=False):
             "human_approval",
             "confirmation",
         ):
-          paused_tools.append(
-              (
-                  _long_running_tool_id(span),
-                  _long_running_tool_name(span),
-                  index not in kept,
-                  pause_kind,
-              )
-          )
+          function_call_id = _long_running_tool_id(span)
+          if function_call_id is None or not any(
+              entry[0] == function_call_id for entry in paused_tools
+          ):
+            paused_tools.append(
+                (
+                    function_call_id,
+                    _long_running_tool_name(span),
+                    (
+                        span.agent
+                        if isinstance(span.agent, str) and span.agent
+                        else None
+                    ),
+                    index not in kept,
+                    pause_kind,
+                )
+            )
           if response_text:
             response_pending = True
       elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
@@ -1191,7 +1264,7 @@ def _extract_conversation(trace, with_details=False):
         }[span.event_type]
         _pop_compatible_pause(
             paused_tools,
-            None,
+            _long_running_tool_id(span),
             _long_running_tool_name(span),
             hitl_kind,
         )
@@ -1452,7 +1525,7 @@ def resolve_trace_responses(traces):
     first_question = question
     for span in _answer_invocation_spans(trace.spans):
       if span.event_type == "USER_MESSAGE_RECEIVED":
-        text = _user_text(span.content)
+        text = _span_user_text(span)
         if text:
           first_question = text
           break
@@ -3320,7 +3393,7 @@ def _segment_trace_by_turns(trace, conversation, sub_trajectories):
           span
           for span in _answer_invocation_spans(trace.spans)
           if span.event_type == "USER_MESSAGE_RECEIVED"
-          and (_user_text(span.content) or _content_parts_user_text(span))
+          and _span_user_text(span)
       ],
       key=lambda span: span.timestamp,
   )
