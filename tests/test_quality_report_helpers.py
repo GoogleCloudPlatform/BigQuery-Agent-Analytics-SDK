@@ -5208,7 +5208,7 @@ class TestExtractConversation:
         "text": "Last conversation answer",
     }
     assert resolved["response"] == "Trace summary response"
-    assert resolved["answered_by"] == "summary_agent"
+    assert resolved["answered_by"] == "span_agent"
 
   def test_empty_trace(self):
     trace = type("T", (), {"spans": []})()
@@ -5523,3 +5523,78 @@ def test_empty_turn(kind, content):
       "Twelve orders.",
       "sales",
   )
+
+
+# Exact Round 10 reviewer repros.
+@pytest.mark.parametrize("event", ["TOOL_COMPLETED", "TOOL_ERROR"])
+def test_parent_resume_metadata_cannot_close_nameless_child_pause(event):
+
+  def child(kind, parent):
+    adk = dict(
+        parent_invocation_id=parent,
+        function_call_id="child-export",
+        pause_kind="tool",
+    )
+    return row(
+        kind,
+        {"tool": "export"},
+        "reports",
+        "c-" + parent,
+        attributes={"adk": adk},
+    )
+
+  check(
+      [
+          user("Export report"),
+          child("TOOL_PAUSED", "p"),
+          row(
+              event,
+              {},
+              attributes={"adk": {"pause_kind": "tool"}},
+              error_message="Timeout" if event == "TOOL_ERROR" else None,
+          ),
+          reply("Export pending.", "root"),
+          user("", "resume"),
+          child("TOOL_COMPLETED", "resume"),
+          reply("Export is ready.", "delivery", "resume"),
+      ],
+      "Export is ready.",
+      "delivery",
+  )
+
+
+def test_empty_retry_keeps_pending_display_text():
+  spans = [
+      user("Check sales", "first"),
+      reply("text: 'Let me check.' | call: lookup", "root", "first"),
+      user("", "retry"),
+      reply("text: ''", "root", "retry"),
+  ]
+
+  assert _extract_conversation(Trace("t", "s", spans)) == [
+      {"role": "user", "text": "Check sales"},
+      {
+          "role": "agent",
+          "text": "text: 'Let me check.' | call: lookup",
+      },
+  ]
+
+
+def test_unanswered_followup_is_not_credited_to_previous_agent():
+  spans = [
+      user("Check sales", "first"),
+      reply("Twelve orders.", "sales", "first"),
+      user("What about Wednesday?", "followup"),
+  ]
+  trace = Trace("t", "s", spans)
+
+  assert trace.final_response == "Twelve orders."
+  assert get_responding_agent(trace) == "no_response"
+  resolved = resolve_trace_responses([trace])[0]
+  assert resolved["question"] == "What about Wednesday?"
+  assert resolved["response"] == ""
+  assert resolved["answered_by"] == "no_response"
+  assert resolved["conversation"][-1] == {
+      "role": "user",
+      "text": "What about Wednesday?",
+  }

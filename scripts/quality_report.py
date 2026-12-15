@@ -740,6 +740,7 @@ def _pop_compatible_pause(
     tool_name,
     pause_kind,
     child_only=False,
+    parent_origin=False,
 ):
   """Remove one unambiguously compatible open pause."""
   if function_call_id is not None:
@@ -754,7 +755,8 @@ def _pop_compatible_pause(
 
   # Parent completions without an exact ID may close a delegated pause only
   # when their tool name positively identifies the child agent. A nameless
-  # parent timeout/result must leave the child's pause open.
+  # parent timeout/result must leave the child's pause open. This applies to
+  # metadata-bearing resume rows too; only an exact ID bypasses this fallback.
   if child_only and not tool_name:
     return
 
@@ -772,8 +774,14 @@ def _pop_compatible_pause(
       continue
     if child_only and not is_child:
       continue
+    if (
+        parent_origin
+        and is_child
+        and (not tool_name or child_agent is None or tool_name != child_agent)
+    ):
+      continue
     if tool_name:
-      if child_only and child_agent is not None:
+      if is_child and (child_only or parent_origin):
         if tool_name != child_agent:
           continue
       elif open_tool and tool_name != open_tool:
@@ -1048,14 +1056,24 @@ def _agent_name(agent) -> str:
   return agent if isinstance(agent, str) and agent else "unknown"
 
 
-def get_responding_agent(trace) -> str:
-  for span in reversed(_answer_invocation_spans(trace.spans)):
+def _last_turn_responding_agent(trace, mapping_only=False) -> str:
+  """Return the author of a visible answer after the latest user turn."""
+  spans = _answer_invocation_spans(trace.spans)
+  last_user = -1
+  for index, span in enumerate(spans):
+    if span.event_type == "USER_MESSAGE_RECEIVED" and _span_user_text(span):
+      last_user = index
+  for span in reversed(spans[last_user + 1 :]):
     if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
-      if not isinstance(span.content, Mapping):
+      if mapping_only and not isinstance(span.content, Mapping):
         continue
       if _visible_answer_text(span):
         return _span_response_agent(span)
   return "no_response"
+
+
+def get_responding_agent(trace) -> str:
+  return _last_turn_responding_agent(trace, mapping_only=True)
 
 
 def _is_single_word_routing(response: str) -> bool:
@@ -1100,7 +1118,17 @@ def get_a2a_response(trace) -> tuple:
   through to an earlier turn's response — that would create a misleading
   question/response mismatch in the quality report.
   """
-  for span in reversed(trace.spans):
+  kept = _answer_invocation_indices(trace.spans)
+  last_user = -1
+  for index, span in enumerate(trace.spans):
+    if (
+        index in kept
+        and span.event_type == "USER_MESSAGE_RECEIVED"
+        and _span_user_text(span)
+    ):
+      last_user = index
+
+  for span in reversed(trace.spans[last_user + 1 :]):
     if span.event_type == "A2A_INTERACTION":
       c = span.content
       if isinstance(c, dict):
@@ -1259,18 +1287,20 @@ def _extract_conversation(trace, with_details=False):
         text = _span_answer_text(span)
         if not isinstance(text, str) or not text.strip():
           continue
-        row_pending = _model_turn_kind(text) != "answer"
-        if row_pending:
-          if response_text:
-            response_pending = True
-          elif not text.startswith("call:") and not _is_single_word_routing(
-              text
+        row_kind = _model_turn_kind(text)
+        if row_kind != "answer":
+          response_pending = True
+          if (
+              row_kind == "call"
+              and not response_text
+              and not text.startswith("call:")
+              and not _is_single_word_routing(text)
           ):
             # Keep visible progress text from a pending call when it is the
-            # only model row, but never let a non-answer replace an answer.
+            # only model row, but never display a parsed-empty retry or let a
+            # non-answer replace an answer.
             response_text = text
             response_agent = _span_response_agent(span)
-            response_pending = True
           continue
         visible_text = text if _is_visible_answer_text(text) else ""
         if visible_text and not _is_single_word_routing(visible_text):
@@ -1327,6 +1357,7 @@ def _extract_conversation(trace, with_details=False):
               function_call_id,
               tool_name,
               pause_kind,
+              parent_origin=index in kept,
           )
         elif index in kept:
           _pop_compatible_pause(
@@ -1563,12 +1594,15 @@ def resolve_trace_responses(traces):
     if not question:
       continue
 
-    response = trace.final_response
+    answered_by = _last_turn_responding_agent(trace)
+    # Trace.final_response may retain the preceding turn's answer when the
+    # latest user follow-up is unanswered. Select the response and its author
+    # over the same turn boundary so that stale answers stay unattributed.
+    response = trace.final_response if answered_by != "no_response" else None
     if response:
       stripped = response.strip()
       if stripped.startswith("call:") or _is_single_word_routing(stripped):
         response = None
-    answered_by = get_responding_agent(trace)
     is_a2a = False
 
     if not response:
