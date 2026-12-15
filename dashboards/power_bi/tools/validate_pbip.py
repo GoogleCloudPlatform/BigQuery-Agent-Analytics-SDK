@@ -1175,8 +1175,8 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
           else None
       )
       reg_root = (
-          report_dir / "StaticResources" / "RegisteredResources"
-      ).resolve()
+          report_dir.resolve() / "StaticResources" / "RegisteredResources"
+      )
       if (
           isinstance(custom_theme, dict)
           and custom_theme.get("type") == "RegisteredResources"
@@ -1201,7 +1201,7 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
               ).resolve()
               if theme_resolved.is_relative_to(reg_root):
                 declared_theme_files.add(theme_resolved)
-            except OSError:
+            except (OSError, ValueError):
               pass
       seen_res = set()
       for rel_res in declared_res:
@@ -1221,7 +1221,12 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
         try:
           res_exists = res_file.is_file()
           res_resolved = res_file.resolve() if res_exists else None
-        except OSError as exc:
+          in_bounds = (
+              res_resolved.is_relative_to(reg_root)
+              if res_resolved is not None
+              else False
+          )
+        except (OSError, ValueError) as exc:
           errors.append(
               f"{label_prefix}: invalid resource path"
               f" StaticResources/RegisteredResources/{rel_res} ({exc})"
@@ -1232,7 +1237,7 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
               f"{label_prefix}: missing declared resource"
               f" StaticResources/RegisteredResources/{rel_res}"
           )
-        elif not res_resolved.is_relative_to(reg_root):
+        elif not in_bounds:
           errors.append(
               f"{label_prefix}: declared resource escapes"
               f" StaticResources/RegisteredResources: {rel_res!r}"
@@ -1399,11 +1404,17 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
       if not has_pbism:
         errors.append(f"{abs_root.name}: missing definition.pbism")
     checked = 0
+    validated_themes = set()
     for rel, full in _iter_json_paths(abs_root):
       if rel.name == "pbir_schemas.lock.json":
         continue
-      if rel.name == "BQAA.json" or full.resolve() in declared_themes:
+      try:
+        full_resolved = full.resolve()
+      except (OSError, ValueError):
+        full_resolved = full
+      if rel.name == "BQAA.json" or full_resolved in declared_themes:
         checked += 1
+        validated_themes.add(full_resolved)
         _validate_theme_file(
             full, f"{abs_root.name}/{rel}", hex_re, required_theme_keys, errors
         )
@@ -1415,6 +1426,16 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
       _validate_schema_obj(
           obj, str(rel), rel.name, schema_by_url, registry, errors
       )
+    for theme_path in sorted(declared_themes):
+      if theme_path not in validated_themes and theme_path.is_file():
+        checked += 1
+        _validate_theme_file(
+            theme_path,
+            f"{abs_root.name}/{theme_path.name}",
+            hex_re,
+            required_theme_keys,
+            errors,
+        )
     if checked == 0:
       errors.append(
           f"{pbi_root}: no Power BI JSON or theme files found to validate"
@@ -1456,16 +1477,31 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
         errors.append(f"{folder.name}: directory missing under {stem_root}")
         continue
       if is_report:
+        if (folder / "definition.pbism").is_file():
+          errors.append(
+              f"{folder.name}: conflicting PBIP item markers"
+              " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
+          )
         declared_themes = _validate_report_entrypoints(
             folder, folder.name, errors
         )
-      elif not (folder / "definition.pbism").is_file():
-        errors.append(f"{folder.name}: missing definition.pbism")
+      else:
+        if (folder / "definition.pbir").is_file():
+          errors.append(
+              f"{folder.name}: conflicting PBIP item markers"
+              " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
+          )
+        if not (folder / "definition.pbism").is_file():
+          errors.append(f"{folder.name}: missing definition.pbism")
       folder_checked = 0
       for rel, full in _iter_json_paths(folder):
+        try:
+          full_resolved = full.resolve()
+        except (OSError, ValueError):
+          full_resolved = full
         if (
             rel.name in ("BQAA.json", "pbir_schemas.lock.json")
-            or full.resolve() in declared_themes
+            or full_resolved in declared_themes
         ):
           continue
         folder_checked += 1

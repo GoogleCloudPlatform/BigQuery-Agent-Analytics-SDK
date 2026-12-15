@@ -1976,12 +1976,68 @@ class TestBqcaReportParity:
       tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
       assert val_mod.validate_json_schemas(theme_map_rep, schemas_dir) == []
 
-      # Distinct theme filename (not BQAA.json) validates as theme JSON too.
+      # Distinct theme filename (not BQAA.json) validates structurally in both
+      # direct .Report and full-project modes, including uppercase extensions.
       reg_dir_tm = theme_map_rep / "StaticResources" / "RegisteredResources"
-      (reg_dir_tm / "BQAA.json").rename(reg_dir_tm / "corporate.json")
+      valid_theme_text = (reg_dir_tm / "BQAA.json").read_text(encoding="utf-8")
+      (reg_dir_tm / "BQAA.json").unlink()
+
+      theme_map_proj = tmp_path / "theme_map_proj"
+      shutil.copytree(solo_bqca, theme_map_proj)
+      proj_rep = theme_map_proj / "BQAA_BQCA_Analytics.Report"
+      proj_reg = proj_rep / "StaticResources" / "RegisteredResources"
+      proj_rj = proj_rep / "definition" / "report.json"
+      (proj_reg / "BQAA.json").unlink()
+
+      malformed_theme = {
+          "name": "BadCustom",
+          "dataColors": [None],
+          "background": "#FFFFFF",
+          "tableAccent": "#000000",
+      }
+      for theme_filename in ("corporate.json", "Corporate.JSON"):
+        tm_obj["resourcePackages"][0]["items"][0]["path"] = theme_filename
+        tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+        proj_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+
+        (reg_dir_tm / theme_filename).write_text(
+            json.dumps(malformed_theme), encoding="utf-8"
+        )
+        (proj_reg / theme_filename).write_text(
+            json.dumps(malformed_theme), encoding="utf-8"
+        )
+        for label_mode, root_target in (
+            ("direct", theme_map_rep),
+            ("project", theme_map_proj),
+        ):
+          bad_tm_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any("Theme missing key" in e for e in bad_tm_errs), (
+              label_mode,
+              theme_filename,
+              bad_tm_errs,
+          )
+          assert any("invalid hex" in e for e in bad_tm_errs), (
+              label_mode,
+              theme_filename,
+              bad_tm_errs,
+          )
+
+        (reg_dir_tm / theme_filename).write_text(
+            valid_theme_text, encoding="utf-8"
+        )
+        (proj_reg / theme_filename).write_text(
+            valid_theme_text, encoding="utf-8"
+        )
+        assert val_mod.validate_json_schemas(theme_map_rep, schemas_dir) == []
+        assert val_mod.validate_json_schemas(theme_map_proj, schemas_dir) == []
+        (reg_dir_tm / theme_filename).unlink()
+        (proj_reg / theme_filename).unlink()
+
       tm_obj["resourcePackages"][0]["items"][0]["path"] = "corporate.json"
       tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
-      assert val_mod.validate_json_schemas(theme_map_rep, schemas_dir) == []
+      (reg_dir_tm / "corporate.json").write_text(
+          valid_theme_text, encoding="utf-8"
+      )
 
       # Missing mapped path fails.
       (reg_dir_tm / "corporate.json").unlink()
@@ -1991,12 +2047,8 @@ class TestBqcaReportParity:
           " StaticResources/RegisteredResources/corporate.json"
       )
       assert any(missing_corp_msg in e for e in missing_mapped), missing_mapped
-      shutil.copy2(
-          bqca_rep_dir
-          / "StaticResources"
-          / "RegisteredResources"
-          / "BQAA.json",
-          reg_dir_tm / "corporate.json",
+      (reg_dir_tm / "corporate.json").write_text(
+          valid_theme_text, encoding="utf-8"
       )
 
       # Unregistered customTheme.name fails even with a same-named stray file.
@@ -2013,10 +2065,11 @@ class TestBqcaReportParity:
       (reg_dir_tm / "UnregisteredTheme").unlink()
 
       # Invalid resource paths (traversal, NUL, drive, 300-char OSError) &
-      # deduplication fail closed without crashing.
+      # missing-resource deduplication fail closed without duplicate errors.
       tm_bad_res = json.loads(json.dumps(tm_obj))
       extra_res_items = [
-          {"name": "Dup", "path": "corporate.json", "type": "Image"},
+          {"name": "Dup1", "path": "missing_dup.json", "type": "Image"},
+          {"name": "Dup2", "path": "missing_dup.json", "type": "Image"},
           {"name": "Trav", "path": "../escape.json", "type": "Image"},
           {"name": "Nul", "path": "bad\x00.json", "type": "Image"},
           {"name": "Long", "path": "r" * 300, "type": "Image"},
@@ -2024,6 +2077,11 @@ class TestBqcaReportParity:
       tm_bad_res["resourcePackages"][0]["items"].extend(extra_res_items)
       tm_rj.write_text(json.dumps(tm_bad_res), encoding="utf-8")
       bad_res_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+      dup_missing_msg = (
+          "missing declared resource"
+          " StaticResources/RegisteredResources/missing_dup.json"
+      )
+      assert sum(dup_missing_msg in e for e in bad_res_errs) == 1, bad_res_errs
       assert any(
           "invalid resource path '../escape.json'" in e for e in bad_res_errs
       ), bad_res_errs
@@ -3204,11 +3262,11 @@ emit({
     readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
     readme_norm = " ".join(readme.split())
     assert "`chart_tokens_over_time` at 90 rows" in readme_norm
-    assert (
+    hundred_rows_phrase = (
         "`chart_events_by_agent`, `chart_persona_breakdown`, and"
         " `tbl_prompt_response_sql` at 100 rows"
-        in readme_norm
     )
+    assert hundred_rows_phrase in readme_norm
     assert "`chart_fast_path_pie` at 10 categories" in readme_norm
     assert "`chart_latency_by_fast_path` at 15 categories" in readme_norm
     assert "all 41 `bqca_events_v1` columns" in readme_norm
