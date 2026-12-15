@@ -893,6 +893,8 @@ def _build_registry(schemas_dir):
   registry_data = {}
   for entry in lock["files"]:
     local_file = schemas_path / entry["path"]
+    if not local_file.is_file():
+      continue
     schema = _read_json(local_file)
     # Register under the schema's own $id.
     schema_id = schema.get("$id", "")
@@ -982,6 +984,7 @@ _SUBTREE_DIR_NAMES = frozenset(
         "RegisteredResources",
     }
 )
+_SUBTREE_DIR_NAMES_LOWER = frozenset(n.lower() for n in _SUBTREE_DIR_NAMES)
 _SUBTREE_MARKER_FILES = (
     "definition.pbir",
     "definition.pbism",
@@ -995,13 +998,36 @@ _SUBTREE_MARKER_FILES = (
 )
 
 
+def _path_names_lower(abs_path):
+  """Return lowercased basenames of *abs_path* and its resolved target."""
+  names = [abs_path.name.lower()]
+  try:
+    resolved = abs_path.resolve()
+    if resolved != abs_path:
+      names.append(resolved.name.lower())
+  except OSError:
+    pass
+  return names
+
+
 def _detect_item_profile(path):
   """Return 'adk' or 'bqca' if *path* is a named PBIP item or inside one."""
   abs_path = Path(os.path.abspath(path))
-  for candidate in (abs_path, *abs_path.parents):
-    for prof, stem in _PROFILE_STEMS.items():
-      if candidate.name in (f"{stem}.Report", f"{stem}.SemanticModel"):
-        return prof
+  starts = [abs_path]
+  try:
+    resolved = abs_path.resolve()
+    if resolved != abs_path:
+      starts.append(resolved)
+  except OSError:
+    pass
+  for start in starts:
+    for candidate in (start, *start.parents):
+      low = candidate.name.lower()
+      if low.endswith((".report", ".semanticmodel")):
+        for prof, stem in _PROFILE_STEMS.items():
+          if low in (f"{stem}.report".lower(), f"{stem}.semanticmodel".lower()):
+            return prof
+        return None
   return None
 
 
@@ -1010,15 +1036,30 @@ def _is_item_or_subtree_dir(path):
   abs_path = Path(os.path.abspath(path))
   if not abs_path.is_dir():
     return False
-  if abs_path.name.endswith((".Report", ".SemanticModel")):
+  names = _path_names_lower(abs_path)
+  if any(n.endswith((".report", ".semanticmodel")) for n in names):
     return True
-  if abs_path.name in _SUBTREE_DIR_NAMES:
+  if any(n in _SUBTREE_DIR_NAMES_LOWER for n in names):
     return True
   if any((abs_path / fn).is_file() for fn in _SUBTREE_MARKER_FILES):
+    return True
+  if (abs_path / "definition" / "report.json").is_file():
     return True
   return (
       abs_path / "StaticResources" / "RegisteredResources" / "BQAA.json"
   ).is_file()
+
+
+def _safe_rel_segments(rel_path):
+  """Return tuple of safe relative path segments, or None if invalid."""
+  if not isinstance(rel_path, str) or not rel_path:
+    return None
+  if "\\" in rel_path or ":" in rel_path or rel_path.startswith("/"):
+    return None
+  parts = rel_path.split("/")
+  if any(p in ("", ".", "..") for p in parts):
+    return None
+  return tuple(parts)
 
 
 def _resolve_schema_target(pbi_root, profile):
@@ -1059,11 +1100,73 @@ def _resolve_schema_target(pbi_root, profile):
 
 
 def _validate_report_entrypoints(report_dir, label_prefix, errors):
-  """Verify required PBIR report entry points and listed page.json files."""
+  """Verify required PBIR report entry points, resources, and listed pages."""
   if not (report_dir / "definition.pbir").is_file():
     errors.append(f"{label_prefix}: missing definition.pbir")
-  if not (report_dir / "definition" / "report.json").is_file():
+  if not (report_dir / "definition" / "version.json").is_file():
+    errors.append(f"{label_prefix}: missing definition/version.json")
+  report_json = report_dir / "definition" / "report.json"
+  if not report_json.is_file():
     errors.append(f"{label_prefix}: missing definition/report.json")
+  else:
+    try:
+      report_obj = _read_json(report_json)
+    except (OSError, ValueError):
+      report_obj = None
+    if isinstance(report_obj, dict):
+      declared_res = []
+      raw_pkgs = report_obj.get("resourcePackages")
+      if isinstance(raw_pkgs, list):
+        for pkg in raw_pkgs:
+          if (
+              isinstance(pkg, dict)
+              and pkg.get("type") == "RegisteredResources"
+              and isinstance(pkg.get("items"), list)
+          ):
+            for item in pkg["items"]:
+              if isinstance(item, dict) and "path" in item:
+                declared_res.append(item.get("path"))
+      theme_coll = report_obj.get("themeCollection")
+      custom_theme = (
+          theme_coll.get("customTheme")
+          if isinstance(theme_coll, dict)
+          else None
+      )
+      if (
+          isinstance(custom_theme, dict)
+          and custom_theme.get("type") == "RegisteredResources"
+          and "name" in custom_theme
+      ):
+        declared_res.append(custom_theme.get("name"))
+      seen_res = set()
+      for rel_res in declared_res:
+        parts = _safe_rel_segments(rel_res)
+        if parts is None:
+          errors.append(
+              f"{label_prefix}: definition/report.json has invalid resource"
+              f" path {rel_res!r}"
+          )
+          continue
+        if parts in seen_res:
+          continue
+        seen_res.add(parts)
+        res_file = report_dir.joinpath(
+            "StaticResources", "RegisteredResources", *parts
+        )
+        try:
+          res_exists = res_file.is_file()
+        except OSError as exc:
+          errors.append(
+              f"{label_prefix}: invalid resource path"
+              f" StaticResources/RegisteredResources/{rel_res} ({exc})"
+          )
+          continue
+        if not res_exists:
+          errors.append(
+              f"{label_prefix}: missing declared resource"
+              f" StaticResources/RegisteredResources/{rel_res}"
+          )
+
   pages_json = report_dir / "definition" / "pages" / "pages.json"
   if not pages_json.is_file():
     errors.append(f"{label_prefix}: missing definition/pages/pages.json")
@@ -1087,6 +1190,7 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
         or not pid
         or "/" in pid
         or "\\" in pid
+        or ":" in pid
         or pid in (".", "..")
     ):
       errors.append(
@@ -1095,7 +1199,15 @@ def _validate_report_entrypoints(report_dir, label_prefix, errors):
       )
       continue
     page_file = report_dir / "definition" / "pages" / pid / "page.json"
-    if not page_file.is_file():
+    try:
+      page_exists = page_file.is_file()
+    except OSError as exc:
+      errors.append(
+          f"{label_prefix}: invalid page path"
+          f" definition/pages/{pid}/page.json ({exc})"
+      )
+      continue
+    if not page_exists:
       errors.append(
           f"{label_prefix}: missing listed page"
           f" definition/pages/{pid}/page.json"
@@ -1160,7 +1272,7 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
   schema_by_url = {}
   for entry in lock["files"]:
     local_file = schemas_path / entry["path"]
-    if not local_file.exists():
+    if not local_file.is_file():
       errors.append(f"Schema file missing: {entry['path']}")
       continue
     schema = _read_json(local_file)
@@ -1177,6 +1289,8 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
     ).replace("/schema-embedded.json", "")
     schema_by_url[canonical] = (entry["path"], schema)
 
+  if errors:
+    return errors
   registry = _build_registry(schemas_dir)
   hex_re = re.compile(r"^#[0-9A-Fa-f]{6}$")
   required_theme_keys = [
@@ -1191,9 +1305,16 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
     if not abs_root.is_dir():
       errors.append(f"{pbi_root}: directory missing")
       return errors
-    if abs_root.name.endswith(".Report"):
+    names_low = _path_names_lower(abs_root)
+    if (
+        any(n.endswith(".report") for n in names_low)
+        or (abs_root / "definition.pbir").is_file()
+    ):
       _validate_report_entrypoints(abs_root, abs_root.name, errors)
-    elif abs_root.name.endswith(".SemanticModel"):
+    elif (
+        any(n.endswith(".semanticmodel") for n in names_low)
+        or (abs_root / "definition.pbism").is_file()
+    ):
       if not (abs_root / "definition.pbism").is_file():
         errors.append(f"{abs_root.name}: missing definition.pbism")
     checked = 0
@@ -1285,8 +1406,8 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
 
 def validate_schemas(schemas_dir, power_bi_root=None, *, profile="adk"):
   """Validate every generated JSON file against its declared $schema."""
-  if _resolve_profiles(profile) is None:
-    return [f"Unsupported profile: {profile!r}"]
+  if profile is None:
+    return ["Unsupported profile: None"]
   pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
   mode, target = _resolve_schema_target(pbi_root, profile)
   return _validate_schemas_resolved(schemas_dir, pbi_root, mode, target)
@@ -2493,9 +2614,9 @@ def validate_parity(power_bi_root=None, looker_root=None):
     # Check window filter is hidden and locked.
     for f in filters:
       if f.get("name") == "bqaa-report-window":
-        if not f.get("isHiddenInViewMode"):
+        if f.get("isHiddenInViewMode") is not True:
           errors.append("Report window filter not hidden")
-        if not f.get("isLockedInViewMode"):
+        if f.get("isLockedInViewMode") is not True:
           errors.append("Report window filter not locked")
   else:
     errors.append(
@@ -2987,24 +3108,25 @@ def _parse_tmdl_relationships(text):
   """Parse TMDL relationship blocks into a list of dicts."""
   rels = []
   current = None
+  stray_errors = []
   for line in text.splitlines():
+    if not line.strip() or line.lstrip().startswith("//"):
+      continue
     m = _TMDL_REL_DECL_RE.match(line)
     if m:
       current = {
           "name": m.group(1),
           "isActive": True,
           "seen_keys": set(),
-          "errors": [],
+          "errors": stray_errors,
       }
+      stray_errors = []
       rels.append(current)
       continue
     if current is None:
+      stray_errors.append(f"unexpected relationship line {line.strip()!r}")
       continue
-    if (
-        line.startswith("\t")
-        and line.strip()
-        and not line.lstrip().startswith("//")
-    ):
+    if line.startswith("\t"):
       pm = _TMDL_REL_PROP_RE.match(line)
       if not pm:
         current["errors"].append(
@@ -3031,12 +3153,10 @@ def _parse_tmdl_relationships(text):
           current["errors"].append(f"invalid isActive value {val!r}")
       else:
         current["errors"].append(f"unexpected property {raw_key!r}")
-    elif (
-        line
-        and not line.startswith("\t")
-        and not line.lstrip().startswith("//")
-    ):
-      current = None
+    else:
+      current["errors"].append(f"unexpected relationship line {line.strip()!r}")
+  if stray_errors:
+    rels.append({"name": None, "isActive": None, "errors": stray_errors})
   return rels
 
 
@@ -3878,11 +3998,11 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
       if not isinstance(page_entry, dict):
         errors.append("BQCA product contract page entry must be a dict")
         continue
-      raw_scs = page_entry.get("scorecards")
-      if raw_scs is not None and not isinstance(raw_scs, list):
+      raw_scs = page_entry.get("scorecards", [])
+      if not isinstance(raw_scs, list):
         errors.append("BQCA product contract page scorecards must be a list")
         continue
-      for sc in raw_scs or []:
+      for sc in raw_scs:
         if not isinstance(sc, dict):
           errors.append("BQCA product contract scorecard entry must be a dict")
           continue
