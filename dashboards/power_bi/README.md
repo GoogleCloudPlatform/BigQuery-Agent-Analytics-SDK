@@ -76,19 +76,22 @@ Analytics (BQCA)** Prompt & Response Logging template
   ADK Page 8's Trace Inspector rather than grouping by dimensions with averaged
   latency and summed tokens as Looker Studio's table does).
 - **Row-cap differences vs. Looker Studio:** The Looker Studio BQCA chart
-  manifest caps `chart_tokens_over_time` at 90 rows and
-  `chart_events_by_agent`, `chart_persona_breakdown`, and
-  `tbl_prompt_response_sql` at 100 rows. Power BI renders all matching rows in
-  the active date window for those four visuals without 90- or 100-row limits
-  (while the seven `Top 15` bar charts keep their explicit 15-category `TOPN`
-  limits).
+  manifest caps `chart_tokens_over_time` at 90 rows, `chart_events_by_agent`,
+  `chart_persona_breakdown`, and `tbl_prompt_response_sql` at 100 rows,
+  `chart_fast_path_pie` at 10 categories, and `chart_latency_by_fast_path` at
+  15 categories. Power BI renders all matching rows/categories in the active
+  date window for those six visuals without row caps (while the seven `Top 15`
+  bar charts keep their explicit 15-category `TOPN` limits).
 - **Shared-workspace visibility (Import mode):** Unlike Looker Studio's
   `VIEWERS` credential mode, `BQAA_BQCA_Analytics` uses Import mode with no
-  Row-Level Security roles and loads raw `user_prompt_text`, `extracted_sql`,
-  `summary_text`, and `error_message` fields for Page 7 and **Prompt Details**.
-  Anyone granted access to the published Power BI or Fabric workspace can read
-  those imported logs without BigQuery IAM permissions — restrict workspace
-  access to users authorized to read the raw BQCA logs.
+  Row-Level Security roles and loads all 41 `bqca_events_v1` columns —
+  including raw `user_prompt_text`, `extracted_sql`, `summary_text`, and
+  `error_message` (displayed on Page 7 and **Prompt Details**), `user_id`
+  (exposed in the report-level filter), and `agent_response_text` (imported
+  into the semantic model). Anyone granted access to the published Power BI or
+  Fabric workspace can read those imported logs without BigQuery IAM
+  permissions — restrict workspace access to users authorized to read the raw
+  BQCA logs.
 - **Web Configurator & CLI support:** The committed `BQAA_BQCA_Analytics.pbip`
   defaults to the public BQCA sentinel table
   `test-project-0728-467323.bqaa_fixture_adk_1_27_0.sentinelbqaaevents`
