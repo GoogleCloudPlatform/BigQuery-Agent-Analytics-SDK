@@ -1087,6 +1087,37 @@ class TestSpan:
 
     assert span.content == ([[[1, 2]], [[3, 4]]],)
 
+  @pytest.mark.parametrize("zero_dimensional", [False, True])
+  def test_from_bigquery_row_checks_mask_before_object_cell(
+      self, zero_dimensional
+  ):
+    np = pytest.importorskip("numpy")
+    if zero_dimensional:
+      data = np.empty((), dtype=object)
+      data[()] = np.array([1, 2])
+      content = np.ma.array(data, mask=True)
+      expected = {}
+    else:
+      data = np.empty(2, dtype=object)
+      data[0] = np.array([1, 2])
+      data[1] = np.array([3, 4])
+      content = np.ma.array(data, mask=[True, False])
+      expected = [None, [3, 4]]
+
+    span = Span.from_bigquery_row({"content": content})
+
+    assert span.content == expected
+
+  def test_from_bigquery_row_does_not_read_masked_self_reference(self):
+    np = pytest.importorskip("numpy")
+    data = np.empty(1, dtype=object)
+    data[0] = data
+    content = np.ma.array(data, mask=[True])
+
+    span = Span.from_bigquery_row({"content": content})
+
+    assert span.content == [None]
+
   def test_from_bigquery_row_normalizes_nested_structured_masks(self):
     np = pytest.importorskip("numpy")
     dtype = [

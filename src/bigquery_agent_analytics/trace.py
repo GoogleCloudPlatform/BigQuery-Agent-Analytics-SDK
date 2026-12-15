@@ -344,6 +344,12 @@ def _from_numpy(value: Any, _seen: Optional[dict[int, Any]] = None) -> Any:
             return None
         return tuple(_from_numpy(record[name], _seen) for name in names)
       if value.ndim == 0:
+        if isinstance(value, masked_array):
+          try:
+            if bool(ma.getmaskarray(value)[()]):
+              return None
+          except Exception:
+            return None
         try:
           scalar = value[()]
         except Exception:  # NumPy subclasses can define arbitrary indexing.
@@ -377,6 +383,22 @@ def _from_numpy(value: Any, _seen: Optional[dict[int, Any]] = None) -> Any:
           items = list(value)
         except Exception:
           return None
+      if isinstance(value, masked_array) and not names:
+        try:
+          masks = list(ma.getmaskarray(value))
+        except Exception:
+          return None
+        converted = []
+        for item, item_mask in zip(items, masks):
+          if getattr(item_mask, "ndim", 0) == 0:
+            try:
+              if bool(item_mask):
+                converted.append(None)
+                continue
+            except Exception:
+              return None
+          converted.append(_from_numpy(item, _seen))
+        return converted
       return [_from_numpy(item, _seen) for item in items]
     if isinstance(value, generic):
       names = getattr(getattr(value, "dtype", None), "names", None)
