@@ -1581,6 +1581,60 @@ class TestResponseTextReaders:
     assert _response_text(response_content) == "protobuf response with words"
     assert get_responding_agent(trace) == "agent"
 
+  def test_agent_response_registered_mapping_prefers_text_summary(self):
+    content = _RegisteredMapping(
+        {
+            "text_summary": "registered summary with words",
+            "response": "fallback response with words",
+        }
+    )
+    span = _FakeSpan("AGENT_RESPONSE", content, agent="agent")
+    trace = _FakeTrace([span])
+
+    assert quality_report_module._span_answer_text(span) == (
+        "registered summary with words"
+    )
+    assert get_responding_agent(trace) == "agent"
+
+  def test_agent_response_protobuf_struct_prefers_text_summary(self):
+    struct_pb2 = pytest.importorskip("google.protobuf.struct_pb2")
+    content = struct_pb2.Struct()
+    content["text_summary"] = "protobuf summary with words"
+    content["response"] = "fallback response with words"
+    span = _FakeSpan("AGENT_RESPONSE", content, agent="agent")
+    trace = _FakeTrace([span])
+
+    assert quality_report_module._span_answer_text(span) == (
+        "protobuf summary with words"
+    )
+    assert get_responding_agent(trace) == "agent"
+
+  def test_span_helpers_adapt_registered_attribute_mappings(self):
+    attributes = _RegisteredMapping(
+        {
+            "adk": _RegisteredMapping(
+                {
+                    "parent_invocation_id": "root-inv",
+                    "function_call_id": "call-1",
+                }
+            )
+        }
+    )
+    child = _FakeConvSpan(
+        "LLM_RESPONSE",
+        {"response": "child response with words"},
+        invocation_id="child-inv",
+        attributes=attributes,
+    )
+    completed = _FakeConvSpan(
+        "TOOL_COMPLETED",
+        invocation_id="child-inv",
+        attributes=attributes,
+    )
+
+    assert quality_report_module._span_parent_invocation(child) == "root-inv"
+    assert quality_report_module._long_running_tool_id(completed) == "call-1"
+
   def test_response_readers_stringify_numpy_array_without_truth_test(self):
     np = pytest.importorskip("numpy")
     value = np.array(["array response", "second value"])
@@ -2596,6 +2650,21 @@ class TestExtractConversation:
         end_time=now,
     )
 
+  @staticmethod
+  def _resolved_trace(session_id, spans, final_response):
+    trace = SimpleNamespace(
+        spans=spans,
+        final_response=final_response,
+        total_latency_ms=None,
+        session_id=session_id,
+        identity=None,
+        scope=None,
+        scope_coverage=None,
+        start_time=None,
+        tool_calls=[],
+    )
+    return quality_report_module.resolve_trace_responses([trace])[0]
+
   def test_single_turn(self):
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Hello"}),
@@ -2610,6 +2679,14 @@ class TestExtractConversation:
     assert conv[0] == {"role": "user", "text": "Hello"}
     assert conv[1]["role"] == "agent"
     assert "Hi there" in conv[1]["text"]
+
+  def test_model_turn_parser_none_uses_visible_text(self, monkeypatch):
+    monkeypatch.setattr(
+        quality_report_module, "_parse_model_turn", lambda text: None
+    )
+
+    assert quality_report_module._model_turn_kind("None") == "answer"
+    assert quality_report_module._model_turn_kind("  ") == "empty"
 
   def test_multi_turn(self):
     spans = [
@@ -3063,6 +3140,310 @@ class TestExtractConversation:
 
     assert trace.final_response == "Twelve tickets are open."
     assert resolved["response"] == trace.final_response
+    assert resolved["answered_by"] == "support"
+
+  def test_progress_before_completion_stays_pending(self):
+    tool_attributes = {
+        "adk": {"function_call_id": "ticket-count", "pause_kind": "tool"}
+    }
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "How many tickets are open?"},
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            attributes=tool_attributes,
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still working."},
+            agent="root",
+        ),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            attributes=tool_attributes,
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Twelve tickets are open."},
+            agent="support",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "progress-before-completion", spans, "Twelve tickets are open."
+    )
+
+    assert resolved["response"] == "Twelve tickets are open."
+    assert resolved["answered_by"] == "support"
+
+  @pytest.mark.parametrize(
+      "case,spans,final_response,expected_response,expected_agent",
+      [
+          pytest.param(
+              "hitl",
+              [
+                  _FakeConvSpan(
+                      "USER_MESSAGE_RECEIVED", {"text": "Delete the file"}
+                  ),
+                  _FakeConvSpan(
+                      "TOOL_PAUSED",
+                      attributes={
+                          "adk": {
+                              "function_call_id": "confirm-1",
+                              "pause_kind": "hitl_confirmation",
+                          }
+                      },
+                  ),
+                  _FakeConvSpan("HITL_CONFIRMATION_REQUEST_COMPLETED"),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Deleted report.pdf."},
+                      agent="files_agent",
+                  ),
+                  _FakeConvSpan(
+                      "USER_MESSAGE_RECEIVED",
+                      {"text": "How many files are left?"},
+                  ),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Three files are left."},
+                      agent="files_agent",
+                  ),
+                  _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Anything else?"},
+                      agent="greeter",
+                  ),
+              ],
+              "Anything else?",
+              "Three files are left.",
+              "files_agent",
+              id="hitl-pause",
+          ),
+          pytest.param(
+              "abandoned",
+              [
+                  _FakeConvSpan(
+                      "USER_MESSAGE_RECEIVED", {"text": "Upload this file"}
+                  ),
+                  _FakeConvSpan(
+                      "TOOL_PAUSED",
+                      attributes={"adk": {"function_call_id": "fc-1"}},
+                  ),
+                  _FakeConvSpan(
+                      "USER_MESSAGE_RECEIVED",
+                      {"text": "Never mind, how many tickets?"},
+                  ),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Twelve tickets are open."},
+                      agent="support",
+                  ),
+                  _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Please upload a file."},
+                      agent="upload",
+                  ),
+              ],
+              "Please upload a file.",
+              "Twelve tickets are open.",
+              "support",
+              id="abandoned-pause",
+          ),
+          pytest.param(
+              "idless-completion",
+              [
+                  _FakeConvSpan(
+                      "USER_MESSAGE_RECEIVED", {"text": "Check ticket 42"}
+                  ),
+                  _FakeConvSpan(
+                      "TOOL_PAUSED",
+                      attributes={"adk": {"function_call_id": "fc-1"}},
+                  ),
+                  _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+                  _FakeConvSpan("TOOL_COMPLETED", attributes={"adk": {}}),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Ticket 42 is open."},
+                      agent="support",
+                  ),
+                  _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Anything else?"},
+                      agent="greeter",
+                  ),
+              ],
+              "Anything else?",
+              "Ticket 42 is open.",
+              "support",
+              id="idless-completion",
+          ),
+          pytest.param(
+              "tool-error",
+              [
+                  _FakeConvSpan(
+                      "USER_MESSAGE_RECEIVED", {"text": "Run the job"}
+                  ),
+                  _FakeConvSpan(
+                      "TOOL_PAUSED",
+                      attributes={"adk": {"function_call_id": "fc-2"}},
+                  ),
+                  _FakeConvSpan(
+                      "TOOL_ERROR",
+                      attributes={"adk": {"function_call_id": "fc-2"}},
+                  ),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "The job failed."},
+                      agent="runner",
+                  ),
+                  _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+                  _FakeConvSpan(
+                      "LLM_RESPONSE",
+                      {"response": "Spurious trailing reply."},
+                      agent="greeter",
+                  ),
+              ],
+              "Spurious trailing reply.",
+              "The job failed.",
+              "runner",
+              id="tool-error",
+          ),
+      ],
+  )
+  def test_unfinished_pause_does_not_poison_later_answers(
+      self,
+      case,
+      spans,
+      final_response,
+      expected_response,
+      expected_agent,
+  ):
+    resolved = self._resolved_trace(case, spans, final_response)
+
+    assert resolved["response"] == expected_response
+    assert resolved["answered_by"] == expected_agent
+
+  def test_cross_slice_child_user_and_reply_are_filtered_trace_wide(self):
+    now = datetime.now(tz=timezone.utc)
+    root_attributes = {"adk": {}}
+    child_attributes = {"adk": {"parent_invocation_id": "root-inv"}}
+    spans = [
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={"text": "How many tickets are open?"},
+            span_id="user",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="root",
+            timestamp=now,
+            content={"response": "call: counter"},
+            span_id="call",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="counter",
+            timestamp=now,
+            content={},
+            span_id="child-user",
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="counter",
+            timestamp=now,
+            content={"response": "Raw count is 15."},
+            span_id="child-answer",
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        Span(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="root",
+            timestamp=now,
+            content={},
+            span_id="retry",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+        Span(
+            event_type="LLM_RESPONSE",
+            agent="support",
+            timestamp=now,
+            content={"response": "Twelve tickets are open."},
+            span_id="answer",
+            invocation_id="root-inv",
+            attributes=root_attributes,
+        ),
+    ]
+    trace = self._sdk_trace("cross-slice-child", now, spans)
+
+    resolved = quality_report_module.resolve_trace_responses([trace])[0]
+
+    assert get_user_input(trace) == "How many tickets are open?"
+    assert resolved["response"] == "Twelve tickets are open."
+    assert resolved["answered_by"] == "support"
+    assert resolved["user_turns"] == 2
+
+  def test_delegated_pause_and_completion_are_tracked_across_slices(self):
+    child_attributes = {
+        "adk": {
+            "parent_invocation_id": "root-inv",
+            "function_call_id": "delegated-call",
+            "pause_kind": "tool",
+        }
+    }
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "How many tickets are open?"},
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still working."},
+            agent="root",
+            invocation_id="root-inv",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="root-inv"),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            invocation_id="child-inv",
+            attributes=child_attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Twelve tickets are open."},
+            agent="support",
+            invocation_id="root-inv",
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        "delegated-pause", spans, "Twelve tickets are open."
+    )
+
+    assert resolved["response"] == "Twelve tickets are open."
     assert resolved["answered_by"] == "support"
 
   def test_paused_tool_completion_confirms_intermediate_reply(self):
