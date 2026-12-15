@@ -305,7 +305,7 @@ def _answer_text(value: Any) -> str:
   return str(value)
 
 
-def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
+def _from_numpy(value: Any, _seen: Optional[dict[int, Any]] = None) -> Any:
   """Recursively converts NumPy values, preserving unchanged containers.
 
   Arrays become lists, scalars use ``item()``, NumPy floating NaNs become
@@ -323,16 +323,26 @@ def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
   recursive = isinstance(value, (ndarray, dict, list, tuple))
   if recursive:
     if _seen is None:
-      _seen = set()
+      _seen = {}
     identity = id(value)
     if identity in _seen:
       return None
-    _seen.add(identity)
+    _seen[identity] = value
   try:
     if isinstance(value, ndarray):
       names = getattr(getattr(value, "dtype", None), "names", None)
       if names and value.ndim == 0:
-        return tuple(_from_numpy(value[name], _seen) for name in names)
+        record = value
+        if isinstance(value, masked_array):
+          try:
+            record = ma.masked_array(
+                numpy.asarray(value),
+                mask=numpy.asarray(ma.getmaskarray(value)),
+                copy=False,
+            )
+          except Exception:
+            return None
+        return tuple(_from_numpy(record[name], _seen) for name in names)
       if value.ndim == 0:
         try:
           scalar = value[()]
@@ -344,11 +354,11 @@ def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
       if isinstance(value, matrix):
         try:
           base = numpy.asarray(value)
+          if isinstance(base, matrix):
+            return None
+          return [_from_numpy(item, _seen) for item in base]
         except Exception:  # NumPy subclasses can define arbitrary conversion.
           return None
-        if isinstance(base, matrix):
-          return None
-        return [_from_numpy(item, _seen) for item in base]
       try:
         items = list(value)
       except Exception:  # NumPy subclasses can define arbitrary iteration.
@@ -369,6 +379,10 @@ def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
           return None
       return [_from_numpy(item, _seen) for item in items]
     if isinstance(value, generic):
+      names = getattr(getattr(value, "dtype", None), "names", None)
+      void = getattr(numpy, "void", ())
+      if names and isinstance(value, void):
+        return tuple(_from_numpy(value[name], _seen) for name in names)
       if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
         return None if numpy.isnat(value) else str(value)
       if isinstance(value, numpy.floating) and numpy.isnan(value):
@@ -399,7 +413,7 @@ def _from_numpy(value: Any, _seen: Optional[set[int]] = None) -> Any:
     return value
   finally:
     if recursive:
-      _seen.remove(identity)
+      _seen.pop(identity)
 
 
 def _decode_row_attributes(raw: Any) -> dict[str, Any]:
@@ -1110,7 +1124,7 @@ class Span:
     if _is_json_text(row_content, content):
       try:
         content = json.loads(content)
-      except (ValueError, TypeError):
+      except (ValueError, TypeError, RecursionError):
         content = {"raw": content}
     if _is_missing(content):
       content = {}
