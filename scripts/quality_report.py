@@ -592,24 +592,28 @@ def _span_answer_text(span):
     except Exception:
       content = None
     if content is not None:
-      summary = content.get("text_summary")
-      if (
-          span.event_type == "AGENT_RESPONSE"
-          and isinstance(summary, str)
-          and summary.strip()
-      ):
-        return summary
-      if set(content) == {"raw"}:
-        content = content.get("raw")
-      elif span.event_type == "AGENT_RESPONSE" and "response" not in content:
-        if not content or set(content) == {"text_summary"}:
-          return ""
-        return json.dumps(
-            dict(content),
-            ensure_ascii=False,
-            separators=(",", ":"),
-            default=str,
-        )
+      try:
+        summary = content.get("text_summary")
+        if (
+            span.event_type == "AGENT_RESPONSE"
+            and isinstance(summary, str)
+            and summary.strip()
+        ):
+          return summary
+        content_keys = set(content)
+        if content_keys == {"raw"}:
+          content = content.get("raw")
+        elif span.event_type == "AGENT_RESPONSE" and "response" not in content:
+          if not content or content_keys == {"text_summary"}:
+            return ""
+          return json.dumps(
+              dict(content),
+              ensure_ascii=False,
+              separators=(",", ":"),
+              default=str,
+          )
+      except Exception:
+        return ""
   return _response_text(content)
 
 
@@ -680,10 +684,17 @@ def _long_running_tool_name(span):
   return None
 
 
+def _normalized_pause_kind(pause_kind):
+  """Return the canonical name for a pause-kind alias."""
+  if pause_kind in ("human_approval", "confirmation"):
+    return "hitl_confirmation"
+  return pause_kind
+
+
 def _pause_kind_matches(open_kind, completed_kind):
   """Return whether a completion kind can resume an open pause kind."""
-  if open_kind in ("human_approval", "confirmation"):
-    open_kind = "hitl_confirmation"
+  open_kind = _normalized_pause_kind(open_kind)
+  completed_kind = _normalized_pause_kind(completed_kind)
   if completed_kind == "tool":
     return open_kind in (None, "tool")
   return open_kind == completed_kind
@@ -721,13 +732,12 @@ def _pop_compatible_pause(
       continue
     if child_only and not is_child:
       continue
-    if (
-        tool_name
-        and open_tool
-        and tool_name != open_tool
-        and (not child_only or tool_name != child_agent)
-    ):
-      continue
+    if tool_name:
+      if child_only and child_agent is not None:
+        if tool_name != child_agent:
+          continue
+      elif open_tool and tool_name != open_tool:
+        continue
     if pause_kind is not None and not _pause_kind_matches(
         open_kind, pause_kind
     ):
@@ -746,12 +756,15 @@ def _span_response_agent(span):
   if isinstance(attributes, Mapping):
     try:
       attributes = _as_get_mapping(attributes)
+      source_author = (
+          attributes.get("source_event_author")
+          if attributes is not None
+          else None
+      )
     except Exception:
-      attributes = None
-    if attributes is not None:
-      source_author = attributes.get("source_event_author")
-      if isinstance(source_author, str) and source_author:
-        return source_author
+      source_author = None
+    if isinstance(source_author, str) and source_author.strip():
+      return source_author
   return _agent_name(span.agent)
 
 

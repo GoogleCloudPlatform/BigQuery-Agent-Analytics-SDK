@@ -165,6 +165,18 @@ class _FailingRegisteredMapping:
 Mapping.register(_FailingRegisteredMapping)
 
 
+class _FailingIterationMapping(Mapping):
+
+  def __getitem__(self, key):
+    raise KeyError(key)
+
+  def __iter__(self):
+    raise RuntimeError("iteration failed")
+
+  def __len__(self):
+    return 1
+
+
 class _FakeMetric:
 
   def __init__(self, metric_name, category, parse_error=False):
@@ -1616,6 +1628,34 @@ class TestResponseTextReaders:
     assert quality_report_module._span_answer_text(span) == ""
     assert quality_report_module._span_response_agent(span) == "agent"
 
+  @pytest.mark.parametrize(
+      "content",
+      [
+          pytest.param({("tuple", "key"): "value"}, id="non-string-key"),
+          pytest.param(_FailingIterationMapping(), id="custom-mapping"),
+      ],
+  )
+  def test_structured_agent_answer_rejects_unsafe_mappings(self, content):
+    span = _FakeSpan("AGENT_RESPONSE", content, agent="agent")
+
+    assert quality_report_module._span_answer_text(span) == ""
+
+  @pytest.mark.parametrize("source_author", ["   ", RuntimeError("broken")])
+  def test_response_agent_ignores_unusable_source_author(self, source_author):
+    class _SourceAuthorMapping(dict):
+
+      def get(self, key, default=None):
+        if isinstance(source_author, Exception):
+          raise source_author
+        return super().get(key, default)
+
+    span = _FakeSpan("AGENT_RESPONSE", {}, agent="coordinator")
+    span.attributes = _SourceAuthorMapping(
+        {"source_event_author": source_author}
+    )
+
+    assert quality_report_module._span_response_agent(span) == "coordinator"
+
   def test_span_helpers_adapt_registered_attribute_mappings(self):
     attributes = _RegisteredMapping(
         {
@@ -2757,6 +2797,42 @@ class TestExtractConversation:
     assert conv[2]["text"] == "Are you sure?"
     assert conv[3]["text"] == "Yes, verified."
 
+  def test_usage_only_llm_row_does_not_replace_agent_answer(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "What changed?"}),
+        _FakeConvSpan(
+            "AGENT_RESPONSE",
+            {"text_summary": "The report was updated."},
+            agent="reports",
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"usage": {"prompt": 12, "completion": 0}},
+            agent="root",
+        ),
+    ]
+
+    assert _extract_conversation(_FakeTrace(spans)) == [
+        {"role": "user", "text": "What changed?"},
+        {"role": "agent", "text": "The report was updated."},
+    ]
+
+  def test_empty_agent_row_does_not_replace_prior_answer(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "What changed?"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was updated."},
+            agent="reports",
+        ),
+        _FakeConvSpan("AGENT_RESPONSE", {}, agent="root"),
+    ]
+
+    assert _extract_conversation(_FakeTrace(spans)) == [
+        {"role": "user", "text": "What changed?"},
+        {"role": "agent", "text": "The report was updated."},
+    ]
+
   def test_empty_middle_prompt_keeps_first_turn_answer(self):
     pd = pytest.importorskip("pandas")
     rows = pd.DataFrame(
@@ -3803,6 +3879,12 @@ class TestExtractConversation:
     )
 
     assert resolved["response"] == "Both jobs finished."
+    paused = [
+        (None, "run_job", "first", False, "tool"),
+        (None, "run_job", "second", False, "tool"),
+    ]
+    quality_report_module._pop_compatible_pause(paused, None, "run_job", "tool")
+    assert paused == [(None, "run_job", "second", False, "tool")]
 
   def test_exact_ids_disambiguate_same_named_pauses(self):
     spans = [
@@ -4263,6 +4345,26 @@ class TestExtractConversation:
     assert resolved["response"] == "The reports agent finished."
     assert resolved["answered_by"] == "root"
 
+  @pytest.mark.parametrize(
+      "open_tool",
+      [
+          pytest.param(None, id="missing-inner-tool"),
+          pytest.param("agent_a", id="inner-tool-matches-other-agent"),
+      ],
+  )
+  def test_child_only_completion_matches_recorded_agent(self, open_tool):
+    paused = [(None, open_tool, "agent_b", True, "tool")]
+
+    quality_report_module._pop_compatible_pause(
+        paused,
+        None,
+        "agent_a",
+        None,
+        child_only=True,
+    )
+
+    assert paused == [(None, open_tool, "agent_b", True, "tool")]
+
   def test_duplicate_pause_id_needs_only_one_resume(self):
     pause_attributes = {
         "adk": {"function_call_id": "job-1", "pause_kind": "tool"}
@@ -4324,6 +4426,56 @@ class TestExtractConversation:
     )
 
     assert resolved["response"] == "The report was deleted."
+
+  @pytest.mark.parametrize(
+      "open_kind,completed_kind",
+      [
+          ("human_approval", "human_approval"),
+          ("confirmation", "confirmation"),
+          ("hitl_confirmation", "human_approval"),
+          ("hitl_confirmation", "confirmation"),
+      ],
+  )
+  def test_confirmation_pause_kind_aliases_match(
+      self, open_kind, completed_kind
+  ):
+    assert quality_report_module._pause_kind_matches(open_kind, completed_kind)
+
+  @pytest.mark.parametrize(
+      "event_type,pause_kind,answer",
+      [
+          ("TOOL_COMPLETED", "human_approval", "The report was deleted."),
+          ("TOOL_ERROR", "confirmation", "The deletion was declined."),
+      ],
+  )
+  def test_tool_completion_alias_resumes_confirmation_pause(
+      self, event_type, pause_kind, answer
+  ):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Delete report"}),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"pause_kind": "hitl_confirmation"}},
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            event_type,
+            {"tool": "delete_report"},
+            attributes={"adk": {"pause_kind": pause_kind}},
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"response": answer}, agent="files"),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Unrelated reply."}, agent="root"
+        ),
+    ]
+
+    resolved = self._resolved_trace(
+        f"confirmation-alias-{event_type}", spans, "Unrelated reply."
+    )
+
+    assert resolved["response"] == answer
 
   def test_tool_error_with_pause_kind_resumes_idless_pause(self):
     spans = [
