@@ -2819,7 +2819,7 @@ class TestDocumentation:
     dividers (``| --- |``), four-space/tab-indented code, or fenced examples.
     """
     atx_heading_re = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
-    closing_hashes_re = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+    closing_hashes_re = re.compile(r"(?:^|(?<=[ \t]))#+[ \t]*$")
 
     def _parse_atx(raw_line: str) -> tuple[int, str] | None:
       m = atx_heading_re.match(raw_line)
@@ -3025,23 +3025,34 @@ class TestDocumentation:
     ) -> str:
       start, end = self._extract_markdown_section_span(text, heading)
       new_body, count = re.subn(
-          pattern, repl, text[start:end], count=1, flags=re.IGNORECASE
+          pattern, repl, text[start:end], flags=re.IGNORECASE
       )
-      assert count == 1, (heading, pattern)
+      assert count == 1, (heading, pattern, count)
       return text[:start] + new_body + text[end:]
 
     def _append_to_section(text: str, heading: str, addition: str) -> str:
-      start, end = self._extract_markdown_section_span(text, heading)
+      _, end = self._extract_markdown_section_span(text, heading)
       return text[:end] + addition + text[end:]
 
+    def _replace_billing_input_attr(doc: str, pat: str, repl: str) -> str:
+      tag_m = re.search(
+          r'<input\b[^>]*\sid="billing-project"[^>]*>', doc, re.DOTALL
+      )
+      assert tag_m is not None
+      new_tag, tag_count = re.subn(pat, repl, tag_m.group(0))
+      assert tag_count == 1, (pat, tag_count)
+      return doc[: tag_m.start()] + new_tag + doc[tag_m.end() :]
+
     # Fence-, indent-, and table-aware section extraction ignores table
-    # dividers, fenced headings/rules, 4-space/tab-indented code, 7-hash lines,
-    # and prefix-only heading matches, while stopping at 0-3 space indented
-    # sibling/higher headings, empty ATX headings, and horizontal rules.
+    # dividers, fenced headings/rules, 4-space/tab-indented code, missing-space
+    # hashes, and prefix-only heading matches, strips CommonMark closing hashes,
+    # and stops at 0-3 space indented sibling/higher headings, empty ATX
+    # headings, and horizontal rules (without being fooled by tab-indented
+    # fences or backtick info strings containing backticks).
     sample = (
         "### Guardrails extra\n"
         "wrong section\n"
-        "  ### Guardrails\n"
+        "  ### Guardrails ###  \n"
         "| Col | Val |\n"
         "| --- | --- |\n"
         "```markdown\n"
@@ -3050,10 +3061,12 @@ class TestDocumentation:
         "```\n"
         "    ### Four-space code heading\n"
         "\t### Tab-indented code heading\n"
-        "####### Seven hashes\n"
+        "###NoSpace\n"
         "    ---\n"
         "\t---\n"
         "kept line\n"
+        "\t```markdown\n"
+        "```not-a-fence`inline\n"
         "   ### Indented sibling\n"
         "excluded sibling\n"
     )
@@ -3062,10 +3075,22 @@ class TestDocumentation:
     assert "kept line" in extracted
     assert "excluded sibling" not in extracted
 
+    assert "c-sharp body" in self._extract_markdown_section(
+        "### C#\nc-sharp body\n", "### C#"
+    )
+    deep_sec = self._extract_markdown_section(
+        "###### Deep\n####### Seven hashes\nkept deep\n###### Next\nout\n",
+        "###### Deep",
+    )
+    assert "kept deep" in deep_sec
+    assert "out" not in deep_sec
+
     with pytest.raises(AssertionError):
       self._extract_markdown_section(
           "### Guardrails extra\nbody\n", "### Guardrails"
       )
+    with pytest.raises(AssertionError):
+      self._extract_markdown_section("####### Seven\nbody\n", "####### Seven")
 
     for boundary in ("---", "   ---", "## Higher heading", "###", "  ###\t"):
       bounded = f"### Guardrails\ninside line\n{boundary}\nafter boundary\n"
@@ -3075,13 +3100,12 @@ class TestDocumentation:
 
     # 1. Inserting an unindented or 1-3 space indented sibling ### heading
     # before the cost bullet fails in both USER_MANUAL.md and README.md.
-    for prefix in ("", " ", "   "):
+    for prefix in ("", " ", "  ", "   "):
       manual_split = _replace_in_section(
           manual,
           "### BigQuery permissions and cost guardrails",
-          r"- Keep `agent_events` day-partitioned",
-          f"{prefix}### Performance tips\n\n- Keep `agent_events`"
-          " day-partitioned",
+          r"-\s+Keep\s+`agent_events`\s+day-partitioned",
+          f"{prefix}### Performance tips\n\n\\g<0>",
       )
       with pytest.raises(AssertionError):
         self._check_public_template_guardrails(readme, manual_split, html)
@@ -3089,101 +3113,102 @@ class TestDocumentation:
       readme_split = _replace_in_section(
           readme,
           "### BigQuery IAM and cost guardrails",
-          r"- \*\*Predictable scan volume:\*\*",
-          f"{prefix}### Performance tips\n\n- **Predictable scan volume:**",
+          r"-\s+\*\*Predictable\s+scan\s+volume:\*\*",
+          f"{prefix}### Performance tips\n\n\\g<0>",
       )
       with pytest.raises(AssertionError):
         self._check_public_template_guardrails(readme_split, manual, html)
 
     # 2. Billing hint/input/placeholder checks reject missing default copy and
-    # reject data-* attribute spoofing (data-id / data-placeholder).
+    # reject data-* attribute spoofing (data-id / data-placeholder), regardless
+    # of attribute ordering on <input id="billing-project">.
     bad_hint_html, n = re.subn(
         r'(<span\b[^>]*\sid="billing-project-hint"[^>]*>).*?(</span>)',
         r"\1Enter your billing project when packaging the ZIP.\2",
         html,
-        count=1,
         flags=re.DOTALL,
     )
-    assert n == 1
+    assert n == 1, n
     with pytest.raises(AssertionError):
       self._check_public_template_guardrails(readme, manual, bad_hint_html)
 
     for attr_pat, attr_repl in (
         (r'\sid="billing-project-hint"', ' data-id="billing-project-hint"'),
         (r'\sid="billing-project"', ' data-id="billing-project"'),
-        (
-            r'(<input\b[^>]*\sid="billing-project"[^>]*)\splaceholder="',
-            r'\1 data-placeholder="',
-        ),
-        (
-            r'(<input\b[^>]*\sid="billing-project"[^>]*\splaceholder=")[^"]*"',
-            r'\1Enter billing project"',
-        ),
     ):
-      mut_html, count = re.subn(
-          attr_pat, attr_repl, html, count=1, flags=re.DOTALL
-      )
-      assert count == 1, attr_pat
+      mut_html, count = re.subn(attr_pat, attr_repl, html)
+      assert count == 1, (attr_pat, count)
       with pytest.raises(AssertionError):
         self._check_public_template_guardrails(readme, manual, mut_html)
 
-    # 3. Positive phrase checks catch regressions across all four metadata
-    # sections, even if text is reflowed across lines.
-    reflowed_manual, n1 = re.subn(
-        r"two anchor metadata queries",
-        "two anchor\nmetadata queries",
-        manual,
-        count=1,
-    )
-    reflowed_readme, n2 = re.subn(
-        r"skip the metadata\s+queries",
-        "skip the metadata queries",
-        readme,
-        count=1,
-    )
-    assert n1 == 1 and n2 == 1
-    self._check_public_template_guardrails(
-        reflowed_readme, reflowed_manual, html
-    )
-
-    for is_readme, heading, pat, repl in (
+    for inp_pat, inp_repl in (
+        (r'\splaceholder="', ' data-placeholder="'),
         (
-            False,
-            "### Step 4 — Refresh",
-            r"\btwo\s+anchor\s+metadata\s+queries\b",
-            "three anchor metadata queries",
-        ),
-        (
-            True,
-            "### Default behavior (`BQAA_WindowEndDate = auto`)",
-            r"\btwo\s+metadata\s+queries\b",
-            "three metadata queries",
-        ),
-        (
-            True,
-            "### Explicit window",
-            r"\bskip\s+the\s+metadata\s+queries\b",
-            "run extra metadata queries",
-        ),
-        (
-            False,
-            "### Performance is slow",
-            r"\bskip\s+the\s+metadata\s+queries\b",
-            "run extra metadata queries",
+            r'\splaceholder="[^"]*"',
+            ' placeholder="Enter billing project when packaging"',
         ),
     ):
-      if is_readme:
-        bad_r = _replace_in_section(reflowed_readme, heading, pat, repl)
-        with pytest.raises(AssertionError):
-          self._check_public_template_guardrails(bad_r, reflowed_manual, html)
-      else:
-        bad_m = _replace_in_section(reflowed_manual, heading, pat, repl)
-        with pytest.raises(AssertionError):
-          self._check_public_template_guardrails(reflowed_readme, bad_m, html)
+      mut_html = _replace_billing_input_attr(html, inp_pat, inp_repl)
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme, manual, mut_html)
+
+    # 3. Positive phrase checks accept both joined and line-wrapped reflows and
+    # catch regressions across all four metadata sections in either form.
+    for sep in (" ", "\n"):
+      reflowed_manual = _replace_in_section(
+          manual,
+          "### Step 4 — Refresh",
+          r"\btwo\s+anchor\s+metadata\s+queries\b",
+          f"two anchor{sep}metadata queries",
+      )
+      reflowed_readme = _replace_in_section(
+          readme,
+          "### Explicit window",
+          r"\bskip\s+the\s+metadata\s+queries\b",
+          f"skip the{sep}metadata queries",
+      )
+      self._check_public_template_guardrails(
+          reflowed_readme, reflowed_manual, html
+      )
+
+      for is_readme, heading, pat, repl in (
+          (
+              False,
+              "### Step 4 — Refresh",
+              r"\btwo\s+anchor\s+metadata\s+queries\b",
+              "three anchor metadata queries",
+          ),
+          (
+              True,
+              "### Default behavior (`BQAA_WindowEndDate = auto`)",
+              r"\btwo\s+metadata\s+queries\b",
+              "three metadata queries",
+          ),
+          (
+              True,
+              "### Explicit window",
+              r"\bskip\s+the\s+metadata\s+queries\b",
+              "run extra metadata queries",
+          ),
+          (
+              False,
+              "### Performance is slow",
+              r"\bskip\s+the\s+metadata\s+queries\b",
+              "run extra metadata queries",
+          ),
+      ):
+        if is_readme:
+          bad_r = _replace_in_section(reflowed_readme, heading, pat, repl)
+          with pytest.raises(AssertionError):
+            self._check_public_template_guardrails(bad_r, reflowed_manual, html)
+        else:
+          bad_m = _replace_in_section(reflowed_manual, heading, pat, repl)
+          with pytest.raises(AssertionError):
+            self._check_public_template_guardrails(reflowed_readme, bad_m, html)
 
     # 4. Adding a separate singular "metadata query" sentence while keeping the
     # valid plural phrase intact fails independently in every scoped section.
-    singular_addition = "\nEach refresh runs one metadata query.\n"
+    singular_addition = "\n\nEach refresh runs one metadata query.\n\n"
     for is_readme, heading in (
         (True, "### BigQuery IAM and cost guardrails"),
         (False, "### BigQuery permissions and cost guardrails"),
@@ -3205,13 +3230,12 @@ class TestDocumentation:
     # sections (after the horizontal rule before ## License and disclaimer)
     # still passes, and the replacement must actually modify the input.
     accurate_note, acc_count = re.subn(
-        r"^## License and disclaimer$",
-        "Each table can make one metadata query.\n\n## License and disclaimer",
+        r"^ {0,3}##[ \t]+License and disclaimer[ \t]*$",
+        r"Each table can make one metadata query.\n\n\g<0>",
         manual,
-        count=1,
         flags=re.MULTILINE,
     )
-    assert acc_count == 1 and accurate_note != manual
+    assert acc_count == 1 and accurate_note != manual, acc_count
     self._check_public_template_guardrails(readme, accurate_note, html)
 
   def test_tool_series_are_not_described_as_stacked(self):
