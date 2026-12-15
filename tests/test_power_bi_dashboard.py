@@ -2809,60 +2809,85 @@ class TestDocumentation:
     assert "This is not an officially supported Google product." in text
 
   @staticmethod
-  def _extract_markdown_section(text: str, heading: str) -> str:
-    """Return the body under *heading* up to the next sibling/parent boundary.
+  def _extract_markdown_section_span(
+      text: str, heading: str
+  ) -> tuple[int, int]:
+    """Return (start, end) character offsets of *heading*'s body in *text*.
 
     Stops at the earliest horizontal rule or heading of the same or higher
     level outside fenced code blocks, without being tripped by Markdown table
-    dividers (``| --- |``) or headings/rules inside fenced examples.
+    dividers (``| --- |``), four-space/tab-indented code, or fenced examples.
     """
-    heading_match = re.match(r"^(#+)\s+", heading)
-    assert heading_match is not None, f"Expected Markdown heading: {heading!r}"
-    level = len(heading_match.group(1))
-    fence_re = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
-    hr_re = re.compile(r"^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$")
-    any_heading_re = re.compile(r"^(#{1,6})\s+")
+    atx_heading_re = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+    closing_hashes_re = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+
+    def _parse_atx(raw_line: str) -> tuple[int, str] | None:
+      m = atx_heading_re.match(raw_line)
+      if not m:
+        return None
+      title = closing_hashes_re.sub("", (m.group(2) or "").strip()).strip()
+      return len(m.group(1)), title
+
+    parsed_target = _parse_atx(heading.rstrip("\r\n"))
+    assert parsed_target is not None, f"Expected Markdown heading: {heading!r}"
+    level, target_title = parsed_target
+
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+    hr_re = re.compile(
+        r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+    )
 
     in_fence_char = ""
     in_fence_len = 0
-    found = False
-    collected: list[str] = []
+    body_start: int | None = None
+    offset = 0
 
-    for line in text.splitlines():
+    for raw_line in text.splitlines(keepends=True):
+      line = raw_line.rstrip("\r\n")
+      line_start = offset
+      offset += len(raw_line)
+
       fm = fence_re.match(line)
       if fm:
         marker = fm.group(1)
+        rest = line[fm.end() :]
         if not in_fence_char:
-          in_fence_char = marker[0]
-          in_fence_len = len(marker)
-        elif marker[0] == in_fence_char and len(marker) >= in_fence_len:
-          rest = line[fm.end() :].strip()
-          if not rest:
-            in_fence_char = ""
-            in_fence_len = 0
-        if found:
-          collected.append(line)
-        continue
+          if marker[0] != "`" or "`" not in rest:
+            in_fence_char = marker[0]
+            in_fence_len = len(marker)
+            continue
+        elif (
+            marker[0] == in_fence_char
+            and len(marker) >= in_fence_len
+            and not rest.strip()
+        ):
+          in_fence_char = ""
+          in_fence_len = 0
+          continue
 
       if in_fence_char:
-        if found:
-          collected.append(line)
         continue
 
-      if not found:
-        if line.rstrip() == heading or line.startswith(heading):
-          found = True
+      if body_start is None:
+        parsed = _parse_atx(line)
+        if parsed == (level, target_title):
+          body_start = offset
         continue
 
-      hm = any_heading_re.match(line)
-      if hm and len(hm.group(1)) <= level:
-        break
+      parsed = _parse_atx(line)
+      if parsed is not None and parsed[0] <= level:
+        return body_start, line_start
       if hr_re.match(line):
-        break
-      collected.append(line)
+        return body_start, line_start
 
-    assert found, f"Heading {heading!r} not found"
-    return "\n".join(collected)
+    assert body_start is not None, f"Heading {heading!r} not found"
+    return body_start, len(text)
+
+  @classmethod
+  def _extract_markdown_section(cls, text: str, heading: str) -> str:
+    """Return the body under *heading* up to the next section boundary."""
+    start, end = cls._extract_markdown_section_span(text, heading)
+    return text[start:end].rstrip("\r\n")
 
   @classmethod
   def _check_public_template_guardrails(
@@ -2934,7 +2959,8 @@ class TestDocumentation:
     assert "roles/bigquery.readSessionUser" in perm_section
 
     opt_c = cls._extract_markdown_section(
-        manual, "### Option C — Single-File `.pbit` Template"
+        manual,
+        "### Option C — Single-File `.pbit` Template (Power BI Desktop)",
     )
     assert "BQAA_ProjectId" in opt_c
     assert "BQAA_DatasetId" in opt_c
@@ -2948,27 +2974,32 @@ class TestDocumentation:
     assert opt_c.index("**Load**") < opt_c.index("OAuth2")
 
     pbit_section = cls._extract_markdown_section(
-        readme, "### Option 4 — Export a single-file `.pbit` template"
+        readme,
+        "### Option 4 — Export a single-file `.pbit` template"
+        " (Power BI Desktop)",
     )
     assert "Ctrl+click" in pbit_section
     assert "Filters" in pbit_section
     assert 'Date[Window] = "Current"' in pbit_section
     assert "no active filter values" not in pbit_section
 
-    hint_start = 'id="billing-project-hint">'
-    billing_hint = " ".join(
-        html.split(hint_start, 1)[1].split("</span>", 1)[0].lower().split()
+    hint_match = re.search(
+        r'<span\b[^>]*\sid="billing-project-hint"[^>]*>(.*?)</span>',
+        html,
+        re.DOTALL,
     )
+    assert hint_match is not None, "billing-project-hint span missing"
+    billing_hint = " ".join(hint_match.group(1).lower().split())
     assert "defaults to the source project" in billing_hint
     assert "when packaging" in billing_hint
     assert "optional" not in billing_hint
 
     input_match = re.search(
-        r'<input\b[^>]*\bid="billing-project"[^>]*>', html, re.DOTALL
+        r'<input\b[^>]*\sid="billing-project"[^>]*>', html, re.DOTALL
     )
     assert input_match is not None, "billing-project input missing"
     placeholder_match = re.search(
-        r'placeholder="([^"]*)"', input_match.group(0)
+        r'\splaceholder="([^"]*)"', input_match.group(0)
     )
     assert placeholder_match is not None, "billing-project placeholder missing"
     placeholder_norm = " ".join(placeholder_match.group(1).lower().split())
@@ -2989,77 +3020,198 @@ class TestDocumentation:
     manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
     html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
 
-    # Fence- and table-aware section extraction ignores rules/headings inside
-    # fenced code blocks and Markdown table dividers, but stops at real rules
-    # or same-level headings.
+    def _replace_in_section(
+        text: str, heading: str, pattern: str, repl: str
+    ) -> str:
+      start, end = self._extract_markdown_section_span(text, heading)
+      new_body, count = re.subn(
+          pattern, repl, text[start:end], count=1, flags=re.IGNORECASE
+      )
+      assert count == 1, (heading, pattern)
+      return text[:start] + new_body + text[end:]
+
+    def _append_to_section(text: str, heading: str, addition: str) -> str:
+      start, end = self._extract_markdown_section_span(text, heading)
+      return text[:end] + addition + text[end:]
+
+    # Fence-, indent-, and table-aware section extraction ignores table
+    # dividers, fenced headings/rules, 4-space/tab-indented code, 7-hash lines,
+    # and prefix-only heading matches, while stopping at 0-3 space indented
+    # sibling/higher headings, empty ATX headings, and horizontal rules.
     sample = (
-        "### Guardrails\n"
+        "### Guardrails extra\n"
+        "wrong section\n"
+        "  ### Guardrails\n"
         "| Col | Val |\n"
         "| --- | --- |\n"
         "```markdown\n"
         "### Fenced heading\n"
         "---\n"
         "```\n"
+        "    ### Four-space code heading\n"
+        "\t### Tab-indented code heading\n"
+        "####### Seven hashes\n"
+        "    ---\n"
+        "\t---\n"
         "kept line\n"
-        "### Next sibling\n"
-        "excluded line\n"
+        "   ### Indented sibling\n"
+        "excluded sibling\n"
     )
     extracted = self._extract_markdown_section(sample, "### Guardrails")
+    assert "wrong section" not in extracted
     assert "kept line" in extracted
-    assert "excluded line" not in extracted
+    assert "excluded sibling" not in extracted
 
-    # 1. Inserting a sibling ### heading before the cost bullet fails in both
-    # USER_MANUAL.md and README.md.
-    manual_split = manual.replace(
-        "- Keep `agent_events` day-partitioned",
-        "### Performance tips\n\n- Keep `agent_events` day-partitioned",
-        1,
-    )
     with pytest.raises(AssertionError):
-      self._check_public_template_guardrails(readme, manual_split, html)
+      self._extract_markdown_section(
+          "### Guardrails extra\nbody\n", "### Guardrails"
+      )
 
-    readme_split = readme.replace(
-        "- **Predictable scan volume:**",
-        "### Performance tips\n\n- **Predictable scan volume:**",
-        1,
-    )
-    with pytest.raises(AssertionError):
-      self._check_public_template_guardrails(readme_split, manual, html)
+    for boundary in ("---", "   ---", "## Higher heading", "###", "  ###\t"):
+      bounded = f"### Guardrails\ninside line\n{boundary}\nafter boundary\n"
+      sec = self._extract_markdown_section(bounded, "### Guardrails")
+      assert "inside line" in sec, boundary
+      assert "after boundary" not in sec, boundary
 
-    # 2. Dropping the source-project default from #billing-project-hint fails.
-    bad_hint_html = re.sub(
-        r'(<span[^>]*id="billing-project-hint">).*?(</span>)',
+    # 1. Inserting an unindented or 1-3 space indented sibling ### heading
+    # before the cost bullet fails in both USER_MANUAL.md and README.md.
+    for prefix in ("", " ", "   "):
+      manual_split = _replace_in_section(
+          manual,
+          "### BigQuery permissions and cost guardrails",
+          r"- Keep `agent_events` day-partitioned",
+          f"{prefix}### Performance tips\n\n- Keep `agent_events`"
+          " day-partitioned",
+      )
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme, manual_split, html)
+
+      readme_split = _replace_in_section(
+          readme,
+          "### BigQuery IAM and cost guardrails",
+          r"- \*\*Predictable scan volume:\*\*",
+          f"{prefix}### Performance tips\n\n- **Predictable scan volume:**",
+      )
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme_split, manual, html)
+
+    # 2. Billing hint/input/placeholder checks reject missing default copy and
+    # reject data-* attribute spoofing (data-id / data-placeholder).
+    bad_hint_html, n = re.subn(
+        r'(<span\b[^>]*\sid="billing-project-hint"[^>]*>).*?(</span>)',
         r"\1Enter your billing project when packaging the ZIP.\2",
         html,
         count=1,
         flags=re.DOTALL,
     )
+    assert n == 1
     with pytest.raises(AssertionError):
       self._check_public_template_guardrails(readme, manual, bad_hint_html)
 
-    # 3. Changing "two" -> "three" in Step 4 fails, while an accurate singular
-    # mention outside the scoped sections does not trigger a false positive.
-    bad_step4 = manual.replace(
-        "to two anchor metadata queries",
-        "to three anchor metadata queries",
-        1,
-    )
-    with pytest.raises(AssertionError):
-      self._check_public_template_guardrails(readme, bad_step4, html)
+    for attr_pat, attr_repl in (
+        (r'\sid="billing-project-hint"', ' data-id="billing-project-hint"'),
+        (r'\sid="billing-project"', ' data-id="billing-project"'),
+        (
+            r'(<input\b[^>]*\sid="billing-project"[^>]*)\splaceholder="',
+            r'\1 data-placeholder="',
+        ),
+        (
+            r'(<input\b[^>]*\sid="billing-project"[^>]*\splaceholder=")[^"]*"',
+            r'\1Enter billing project"',
+        ),
+    ):
+      mut_html, count = re.subn(
+          attr_pat, attr_repl, html, count=1, flags=re.DOTALL
+      )
+      assert count == 1, attr_pat
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme, manual, mut_html)
 
-    bad_explicit = readme.replace(
-        "skip the metadata\nqueries",
-        "skip the metadata\nquery",
-        1,
+    # 3. Positive phrase checks catch regressions across all four metadata
+    # sections, even if text is reflowed across lines.
+    reflowed_manual, n1 = re.subn(
+        r"two anchor metadata queries",
+        "two anchor\nmetadata queries",
+        manual,
+        count=1,
     )
-    with pytest.raises(AssertionError):
-      self._check_public_template_guardrails(bad_explicit, manual, html)
+    reflowed_readme, n2 = re.subn(
+        r"skip the metadata\s+queries",
+        "skip the metadata queries",
+        readme,
+        count=1,
+    )
+    assert n1 == 1 and n2 == 1
+    self._check_public_template_guardrails(
+        reflowed_readme, reflowed_manual, html
+    )
 
-    accurate_note = manual.replace(
-        "## License and disclaimer",
+    for is_readme, heading, pat, repl in (
+        (
+            False,
+            "### Step 4 — Refresh",
+            r"\btwo\s+anchor\s+metadata\s+queries\b",
+            "three anchor metadata queries",
+        ),
+        (
+            True,
+            "### Default behavior (`BQAA_WindowEndDate = auto`)",
+            r"\btwo\s+metadata\s+queries\b",
+            "three metadata queries",
+        ),
+        (
+            True,
+            "### Explicit window",
+            r"\bskip\s+the\s+metadata\s+queries\b",
+            "run extra metadata queries",
+        ),
+        (
+            False,
+            "### Performance is slow",
+            r"\bskip\s+the\s+metadata\s+queries\b",
+            "run extra metadata queries",
+        ),
+    ):
+      if is_readme:
+        bad_r = _replace_in_section(reflowed_readme, heading, pat, repl)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(bad_r, reflowed_manual, html)
+      else:
+        bad_m = _replace_in_section(reflowed_manual, heading, pat, repl)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(reflowed_readme, bad_m, html)
+
+    # 4. Adding a separate singular "metadata query" sentence while keeping the
+    # valid plural phrase intact fails independently in every scoped section.
+    singular_addition = "\nEach refresh runs one metadata query.\n"
+    for is_readme, heading in (
+        (True, "### BigQuery IAM and cost guardrails"),
+        (False, "### BigQuery permissions and cost guardrails"),
+        (True, "### Default behavior (`BQAA_WindowEndDate = auto`)"),
+        (True, "### Explicit window"),
+        (False, "### Step 4 — Refresh"),
+        (False, "### Performance is slow"),
+    ):
+      if is_readme:
+        bad_r = _append_to_section(readme, heading, singular_addition)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(bad_r, manual, html)
+      else:
+        bad_m = _append_to_section(manual, heading, singular_addition)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(readme, bad_m, html)
+
+    # Positive control: an accurate singular mention outside the scoped
+    # sections (after the horizontal rule before ## License and disclaimer)
+    # still passes, and the replacement must actually modify the input.
+    accurate_note, acc_count = re.subn(
+        r"^## License and disclaimer$",
         "Each table can make one metadata query.\n\n## License and disclaimer",
-        1,
+        manual,
+        count=1,
+        flags=re.MULTILINE,
     )
+    assert acc_count == 1 and accurate_note != manual
     self._check_public_template_guardrails(readme, accurate_note, html)
 
   def test_tool_series_are_not_described_as_stacked(self):
