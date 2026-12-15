@@ -995,19 +995,111 @@ _SUBTREE_MARKER_FILES = (
 )
 
 
+def _detect_item_profile(path):
+  """Return 'adk' or 'bqca' if *path* is a named PBIP item or inside one."""
+  abs_path = Path(os.path.abspath(path))
+  for candidate in (abs_path, *abs_path.parents):
+    for prof, stem in _PROFILE_STEMS.items():
+      if candidate.name in (f"{stem}.Report", f"{stem}.SemanticModel"):
+        return prof
+  return None
+
+
 def _is_item_or_subtree_dir(path):
   """Return True when *path* is a PBIP item folder or subtree inside one."""
-  if not path.is_dir():
+  abs_path = Path(os.path.abspath(path))
+  if not abs_path.is_dir():
     return False
-  if path.name.endswith((".Report", ".SemanticModel")):
+  if abs_path.name.endswith((".Report", ".SemanticModel")):
     return True
-  if path.name in _SUBTREE_DIR_NAMES:
+  if abs_path.name in _SUBTREE_DIR_NAMES:
     return True
-  if any((path / fn).is_file() for fn in _SUBTREE_MARKER_FILES):
+  if any((abs_path / fn).is_file() for fn in _SUBTREE_MARKER_FILES):
     return True
   return (
-      path / "StaticResources" / "RegisteredResources" / "BQAA.json"
+      abs_path / "StaticResources" / "RegisteredResources" / "BQAA.json"
   ).is_file()
+
+
+def _resolve_schema_target(pbi_root, profile):
+  """Classify *pbi_root* as ('project', stems), ('subtree', None), or error."""
+  abs_root = Path(os.path.abspath(pbi_root))
+  detected = _detect_profiles_under_root(abs_root)
+  if profile is not None:
+    profiles = _resolve_profiles(profile)
+    if profiles is None:
+      return ("error", f"Unsupported profile: {profile!r}")
+    if detected is None and _is_item_or_subtree_dir(abs_root):
+      if profile == "all":
+        msg = (
+            f"{pbi_root}: profile 'all' requires a project root containing"
+            " both ADK and BQCA profiles, not a single item or subtree"
+        )
+        return ("error", msg)
+      item_profile = _detect_item_profile(abs_root)
+      if item_profile is not None and item_profile != profile:
+        msg = (
+            f"{pbi_root}: item/subtree belongs to profile {item_profile!r},"
+            f" expected {profile!r}"
+        )
+        return ("error", msg)
+      return ("subtree", None)
+    return ("project", tuple(_PROFILE_STEMS[p] for p in profiles))
+
+  if detected is not None:
+    profiles = _resolve_profiles(detected)
+    return ("project", tuple(_PROFILE_STEMS[p] for p in profiles))
+  if _is_item_or_subtree_dir(abs_root):
+    return ("subtree", None)
+  msg = (
+      f"{pbi_root}: no Power BI project or report subtree found"
+      " (SemanticModel and Report directories missing)"
+  )
+  return ("error", msg)
+
+
+def _validate_report_entrypoints(report_dir, label_prefix, errors):
+  """Verify required PBIR report entry points and listed page.json files."""
+  if not (report_dir / "definition.pbir").is_file():
+    errors.append(f"{label_prefix}: missing definition.pbir")
+  if not (report_dir / "definition" / "report.json").is_file():
+    errors.append(f"{label_prefix}: missing definition/report.json")
+  pages_json = report_dir / "definition" / "pages" / "pages.json"
+  if not pages_json.is_file():
+    errors.append(f"{label_prefix}: missing definition/pages/pages.json")
+    return
+  try:
+    pages_obj = _read_json(pages_json)
+  except (OSError, ValueError):
+    return
+  if not isinstance(pages_obj, dict):
+    return
+  page_order = pages_obj.get("pageOrder")
+  if not isinstance(page_order, list) or not page_order:
+    errors.append(
+        f"{label_prefix}: definition/pages/pages.json missing non-empty"
+        " pageOrder"
+    )
+    return
+  for pid in page_order:
+    if (
+        not isinstance(pid, str)
+        or not pid
+        or "/" in pid
+        or "\\" in pid
+        or pid in (".", "..")
+    ):
+      errors.append(
+          f"{label_prefix}: definition/pages/pages.json has invalid page id"
+          f" {pid!r}"
+      )
+      continue
+    page_file = report_dir / "definition" / "pages" / pid / "page.json"
+    if not page_file.is_file():
+      errors.append(
+          f"{label_prefix}: missing listed page"
+          f" definition/pages/{pid}/page.json"
+      )
 
 
 def _validate_theme_file(
@@ -1051,16 +1143,12 @@ def _validate_schema_obj(obj, label, rel_name, schema_by_url, registry, errors):
     errors.append(f"{label}: {e.message}")
 
 
-def validate_schemas(
-    schemas_dir, power_bi_root=None, *, profile="adk", _allow_subtree=False
-):
-  """Validate every generated JSON file against its declared $schema."""
-  profiles = _resolve_profiles(profile)
-  if profiles is None:
-    return [f"Unsupported profile: {profile!r}"]
-  stems = tuple(_PROFILE_STEMS[p] for p in profiles)
+def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
+  """Run schema validation for a resolved ('project' | 'subtree') target."""
+  if mode == "error":
+    return [target]
 
-  pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
+  abs_root = Path(os.path.abspath(pbi_root))
   lock = _load_lock()
   schemas_path = Path(schemas_dir)
   errors = []
@@ -1099,18 +1187,23 @@ def validate_schemas(
       "tableAccent",
   ]
 
-  if _allow_subtree:
-    if not pbi_root.is_dir():
+  if mode == "subtree":
+    if not abs_root.is_dir():
       errors.append(f"{pbi_root}: directory missing")
       return errors
+    if abs_root.name.endswith(".Report"):
+      _validate_report_entrypoints(abs_root, abs_root.name, errors)
+    elif abs_root.name.endswith(".SemanticModel"):
+      if not (abs_root / "definition.pbism").is_file():
+        errors.append(f"{abs_root.name}: missing definition.pbism")
     checked = 0
-    for rel, full in _iter_json_paths(pbi_root):
+    for rel, full in _iter_json_paths(abs_root):
       if rel.name == "pbir_schemas.lock.json":
         continue
       if rel.name == "BQAA.json":
         checked += 1
         _validate_theme_file(
-            full, f"{pbi_root.name}/{rel}", hex_re, required_theme_keys, errors
+            full, f"{abs_root.name}/{rel}", hex_re, required_theme_keys, errors
         )
         continue
       checked += 1
@@ -1126,8 +1219,8 @@ def validate_schemas(
       )
     return errors
 
-  for stem in stems:
-    stem_root = _resolve_project_root(pbi_root, stem)
+  for stem in target:
+    stem_root = _resolve_project_root(abs_root, stem)
     model_dir = stem_root / f"{stem}.SemanticModel"
     report_dir = stem_root / f"{stem}.Report"
 
@@ -1155,15 +1248,14 @@ def validate_schemas(
     # Validate all JSON files under both item folders (includes
     # .platform, definition.pbir, definition.pbism, report.json,
     # version.json, pages.json, page.json, visual.json).
-    for folder, required_def in (
-        (model_dir, "definition.pbism"),
-        (report_dir, "definition.pbir"),
-    ):
+    for folder, is_report in ((model_dir, False), (report_dir, True)):
       if not folder.is_dir():
         errors.append(f"{folder.name}: directory missing under {stem_root}")
         continue
-      if not (folder / required_def).is_file():
-        errors.append(f"{folder.name}: missing {required_def}")
+      if is_report:
+        _validate_report_entrypoints(folder, folder.name, errors)
+      elif not (folder / "definition.pbism").is_file():
+        errors.append(f"{folder.name}: missing definition.pbism")
       folder_checked = 0
       for rel, full in _iter_json_paths(folder):
         if rel.name in ("BQAA.json", "pbir_schemas.lock.json"):
@@ -1191,6 +1283,15 @@ def validate_schemas(
   return errors
 
 
+def validate_schemas(schemas_dir, power_bi_root=None, *, profile="adk"):
+  """Validate every generated JSON file against its declared $schema."""
+  if _resolve_profiles(profile) is None:
+    return [f"Unsupported profile: {profile!r}"]
+  pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
+  mode, target = _resolve_schema_target(pbi_root, profile)
+  return _validate_schemas_resolved(schemas_dir, pbi_root, mode, target)
+
+
 def validate_json_schemas(
     power_bi_root_or_schemas_dir, schemas_dir=None, *, profile=None
 ):
@@ -1201,37 +1302,8 @@ def validate_json_schemas(
         profile="adk" if profile is None else profile,
     )
   root = Path(power_bi_root_or_schemas_dir)
-  detected = _detect_profiles_under_root(root)
-  if profile is not None:
-    if _resolve_profiles(profile) is None:
-      return [f"Unsupported profile: {profile!r}"]
-    use_subtree = (
-        detected is None and _is_item_or_subtree_dir(root) and profile != "all"
-    )
-    return validate_schemas(
-        schemas_dir,
-        power_bi_root=root,
-        profile=profile,
-        _allow_subtree=use_subtree,
-    )
-  if detected is not None:
-    return validate_schemas(
-        schemas_dir,
-        power_bi_root=root,
-        profile=detected,
-        _allow_subtree=False,
-    )
-  if _is_item_or_subtree_dir(root):
-    return validate_schemas(
-        schemas_dir,
-        power_bi_root=root,
-        profile="adk",
-        _allow_subtree=True,
-    )
-  return [
-      f"{root}: no Power BI project or report subtree found"
-      " (SemanticModel and Report directories missing)"
-  ]
+  mode, target = _resolve_schema_target(root, profile)
+  return _validate_schemas_resolved(schemas_dir, root, mode, target)
 
 
 # ---------------------------------------------------------------------------
@@ -2931,7 +3003,7 @@ def _parse_tmdl_relationships(text):
     if (
         line.startswith("\t")
         and line.strip()
-        and not line.lstrip().startswith("/")
+        and not line.lstrip().startswith("//")
     ):
       pm = _TMDL_REL_PROP_RE.match(line)
       if not pm:
@@ -2960,7 +3032,9 @@ def _parse_tmdl_relationships(text):
       else:
         current["errors"].append(f"unexpected property {raw_key!r}")
     elif (
-        line and not line.startswith("\t") and not line.lstrip().startswith("/")
+        line
+        and not line.startswith("\t")
+        and not line.lstrip().startswith("//")
     ):
       current = None
   return rels
@@ -3674,7 +3748,10 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
             " filter (scope to visible pages so Prompt Details stays intact)"
         )
       if f.get("name") == "bqaa-report-window":
-        if not f.get("isHiddenInViewMode") or not f.get("isLockedInViewMode"):
+        if (
+            f.get("isHiddenInViewMode") is not True
+            or f.get("isLockedInViewMode") is not True
+        ):
           errors.append("BQCA report window filter must be hidden and locked")
         flt_def = f.get("filter")
         alias_map = {}
@@ -3746,7 +3823,7 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
                   pred_targets.append(
                       (alias_map.get(src_alias), col.get("Property"))
                   )
-                  expr_ok = from_ok
+                  expr_ok = True
               raw_vals = in_cond.get("Values")
               if (
                   isinstance(raw_vals, list)
@@ -3763,6 +3840,10 @@ def validate_bqca_parity(power_bi_root=None, looker_root=None):
                 if isinstance(lit, dict) and set(lit) == {"Value"}:
                   vals.append(lit.get("Value"))
                   vals_ok = True
+        if not from_ok:
+          errors.append(
+              "BQCA report window filter has invalid or duplicate From entries"
+          )
         if not expr_ok or pred_targets != [("Date", "Window")]:
           errors.append(
               f"BQCA report window predicate targets {pred_targets!r},"

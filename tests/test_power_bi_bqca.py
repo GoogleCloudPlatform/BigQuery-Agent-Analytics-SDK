@@ -527,6 +527,17 @@ class TestBqcaSemanticModel:
     ), malformed_prop_errs
 
     rel_path.write_text(
+        rel_orig + "\t// comment inside relationship\n", encoding="utf-8"
+    )
+    assert val_mod.validate_bqca_tmdl(power_bi_root=tmp_path) == []
+
+    rel_path.write_text(rel_orig + "\t/ stray single slash\n", encoding="utf-8")
+    slash_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "malformed relationship property" in e for e in slash_errs
+    ), slash_errs
+
+    rel_path.write_text(
         rel_orig + "\tcrossFilteringBehavior: bothDirections\n",
         encoding="utf-8",
     )
@@ -809,7 +820,16 @@ class TestBqcaSemanticModel:
             datetime.date(2026, 7, 10),
         ),
     ]
-    for prior_name in val_mod.BQCA_KPI_PRIOR_MEASURES:
+    expected_kpi_names = set(val_mod.BQCA_KPI_SCORECARDS.values())
+    assert len(expected_kpi_names) == 6
+    expected_prior_names = {f"{name} Prior" for name in expected_kpi_names}
+    expected_change_names = {f"{name} Change %" for name in expected_kpi_names}
+    assert set(val_mod.BQCA_KPI_PRIOR_MEASURES) == expected_prior_names
+    assert set(val_mod.BQCA_KPI_PRIOR_DAX) == expected_prior_names
+    assert set(val_mod.BQCA_KPI_CHANGE_DAX) == expected_change_names
+    assert set(val_mod.BQCA_KPI_WRAPPER_MEASURES) == expected_kpi_names
+
+    for prior_name in sorted(expected_prior_names):
       dax = by_name[prior_name]
       assert "REMOVEFILTERS('Date')" in dax, prior_name
       assert val_mod.BQCA_KPI_PRIOR_SPAN_RE.search(dax), prior_name
@@ -859,8 +879,10 @@ class TestBqcaSemanticModel:
     )
     assert mut_days == 2
 
-    for chg_name, expected_dax in val_mod.BQCA_KPI_CHANGE_DAX.items():
-      assert by_name[chg_name] == expected_dax, chg_name
+    for chg_name in sorted(expected_change_names):
+      assert (
+          by_name[chg_name] == val_mod.BQCA_KPI_CHANGE_DAX[chg_name]
+      ), chg_name
 
     for top_name, top_n in val_mod.BQCA_TOP_N_CHART_MEASURES.items():
       dax = by_name[top_name]
@@ -870,8 +892,10 @@ class TestBqcaSemanticModel:
       assert by_name[count_name] == expected_dax, count_name
     for base_name, expected_dax in val_mod.BQCA_BASE_MEASURES.items():
       assert by_name[base_name] == expected_dax, base_name
-    for wrap_name, expected_dax in val_mod.BQCA_KPI_WRAPPER_MEASURES.items():
-      assert by_name[wrap_name] == expected_dax, wrap_name
+    for wrap_name in sorted(expected_kpi_names):
+      assert (
+          by_name[wrap_name] == val_mod.BQCA_KPI_WRAPPER_MEASURES[wrap_name]
+      ), wrap_name
     models_dax = by_name["Top 15 Models by Tokens"]
     reasons_dax = by_name["Top 15 Suggestion Reasons"]
     assert "NOT ISBLANK('bqca_events_v1'[model_version])" not in models_dax
@@ -1325,14 +1349,68 @@ class TestBqcaReportParity:
         "BQCA report window filter values" in e for e in extra_lit_key_errs
     ), extra_lit_key_errs
 
-    dup_from_errs = _mutate_win_filter(
+    for label, extra_mutator in (
+        ("filter", lambda flt: flt.__setitem__("Extra", 1)),
+        ("where", lambda flt: flt["Where"][0].__setitem__("Extra", 1)),
+        (
+            "expr",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][
+                0
+            ].__setitem__("Extra", 1),
+        ),
+        (
+            "column",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][0][
+                "Column"
+            ].__setitem__("Extra", 1),
+        ),
+        (
+            "col_expr",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][0][
+                "Column"
+            ]["Expression"].__setitem__("Extra", 1),
+        ),
+        (
+            "src_ref",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][0][
+                "Column"
+            ]["Expression"]["SourceRef"].__setitem__("Extra", 1),
+        ),
+    ):
+      ek_errs = _mutate_win_filter(extra_mutator)
+      assert any(
+          "BQCA report window predicate targets" in e for e in ek_errs
+      ), (label, ek_errs)
+
+    extra_val_item_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"]["Values"][0][
+            0
+        ].__setitem__("Extra", 1)
+    )
+    assert any(
+        "BQCA report window filter values" in e for e in extra_val_item_errs
+    ), extra_val_item_errs
+
+    dup_from_after_errs = _mutate_win_filter(
         lambda flt: flt["From"].append(
             {"Name": "a", "Entity": "bqca_events_v1"}
         )
     )
     assert any(
-        "BQCA report window predicate targets" in e for e in dup_from_errs
-    ), dup_from_errs
+        "invalid or duplicate From entries" in e for e in dup_from_after_errs
+    ), dup_from_after_errs
+    assert not any(
+        "BQCA report window predicate targets" in e for e in dup_from_after_errs
+    ), dup_from_after_errs
+
+    dup_from_before_errs = _mutate_win_filter(
+        lambda flt: flt["From"].insert(
+            0, {"Name": "a", "Entity": "bqca_events_v1"}
+        )
+    )
+    assert any(
+        "invalid or duplicate From entries" in e for e in dup_from_before_errs
+    ), dup_from_before_errs
     report_path.write_text(report_orig, encoding="utf-8")
 
     # Missing bqca_events_v1.tmdl reports an explicit error instead of skipping
@@ -1558,7 +1636,122 @@ class TestBqcaReportParity:
       theme_file.write_text(json.dumps(bad_theme), encoding="utf-8")
       null_color_errs = val_mod.validate_json_schemas(solo_rep, schemas_dir)
       assert any("invalid hex" in e for e in null_color_errs), null_color_errs
+      bad_theme["dataColors"] = "#112233"
+      theme_file.write_text(json.dumps(bad_theme), encoding="utf-8")
+      non_list_color_errs = val_mod.validate_json_schemas(solo_rep, schemas_dir)
+      assert any(
+          "Theme dataColors must be a list" in e for e in non_list_color_errs
+      ), non_list_color_errs
       theme_file.write_text(theme_orig, encoding="utf-8")
+
+      # __MACOSX inside a valid .Report folder is skipped even with broken JSON.
+      rep_macos = solo_rep / "__MACOSX"
+      rep_macos.mkdir()
+      (rep_macos / "broken.json").write_text("{not-json", encoding="utf-8")
+      assert val_mod.validate_json_schemas(solo_rep, schemas_dir) == []
+      shutil.rmtree(rep_macos)
+
+      # Direct .Report / .SemanticModel item dirs and deeper subtrees work in
+      # BOTH validate_schemas and validate_json_schemas, and enforce profile.
+      adk_rep_dir = tmp_pbi / "BQAA_Agent_Analytics.Report"
+      adk_model_dir = tmp_pbi / "BQAA_Agent_Analytics.SemanticModel"
+      bqca_rep_dir = tmp_pbi / "BQAA_BQCA_Analytics.Report"
+      bqca_model_dir = tmp_pbi / "BQAA_BQCA_Analytics.SemanticModel"
+      for item_dir, prof, other_prof in (
+          (adk_rep_dir, "adk", "bqca"),
+          (adk_model_dir, "adk", "bqca"),
+          (bqca_rep_dir, "bqca", "adk"),
+          (bqca_model_dir, "bqca", "adk"),
+          (adk_def, "adk", "bqca"),
+          (bqca_rep_dir / "definition" / "pages", "bqca", "adk"),
+      ):
+        assert (
+            val_mod.validate_schemas(
+                schemas_dir, power_bi_root=item_dir, profile=prof
+            )
+            == []
+        ), (item_dir, prof)
+        assert (
+            val_mod.validate_json_schemas(item_dir, schemas_dir, profile=prof)
+            == []
+        ), (item_dir, prof)
+        for fn in (
+            lambda d=item_dir, p=other_prof: val_mod.validate_schemas(
+                schemas_dir, power_bi_root=d, profile=p
+            ),
+            lambda d=item_dir, p=other_prof: val_mod.validate_json_schemas(
+                d, schemas_dir, profile=p
+            ),
+        ):
+          mismatch_errs = fn()
+          assert any(
+              f"belongs to profile {prof!r}, expected {other_prof!r}" in e
+              for e in mismatch_errs
+          ), (item_dir, mismatch_errs)
+        for fn in (
+            lambda d=item_dir: val_mod.validate_schemas(
+                schemas_dir, power_bi_root=d, profile="all"
+            ),
+            lambda d=item_dir: val_mod.validate_json_schemas(
+                d, schemas_dir, profile="all"
+            ),
+        ):
+          all_sub_errs = fn()
+          assert any(
+              "profile 'all' requires a project root" in e for e in all_sub_errs
+          ), (item_dir, all_sub_errs)
+
+      # Relative "." inside a visuals subtree normalizes to an absolute path.
+      visuals_dir = (
+          adk_rep_dir / "definition" / "pages" / "token-consumption" / "visuals"
+      )
+      orig_cwd = os.getcwd()
+      try:
+        os.chdir(visuals_dir)
+        assert val_mod.validate_json_schemas(Path("."), schemas_dir) == []
+        assert (
+            val_mod.validate_json_schemas(Path("."), schemas_dir, profile="adk")
+            == []
+        )
+        rel_mismatch = val_mod.validate_json_schemas(
+            Path("."), schemas_dir, profile="bqca"
+        )
+        assert any(
+            "belongs to profile 'adk', expected 'bqca'" in e
+            for e in rel_mismatch
+        ), rel_mismatch
+      finally:
+        os.chdir(orig_cwd)
+
+      # Custom-named directory containing a marker file (page.json) is detected.
+      custom_page_dir = tmp_path / "custom_page_dir"
+      custom_page_dir.mkdir()
+      shutil.copy2(
+          adk_rep_dir
+          / "definition"
+          / "pages"
+          / "token-consumption"
+          / "page.json",
+          custom_page_dir / "page.json",
+      )
+      assert val_mod.validate_json_schemas(custom_page_dir, schemas_dir) == []
+
+      # Direct .Report root missing definition.pbir and direct .SemanticModel
+      # root missing definition.pbism fail closed.
+      rep_no_pbir = tmp_path / "BQAA_BQCA_Analytics.Report"
+      shutil.copytree(bqca_rep_dir, rep_no_pbir)
+      (rep_no_pbir / "definition.pbir").unlink()
+      no_pbir_errs = val_mod.validate_json_schemas(rep_no_pbir, schemas_dir)
+      assert any(
+          "missing definition.pbir" in e for e in no_pbir_errs
+      ), no_pbir_errs
+      model_no_pbism = tmp_path / "BQAA_BQCA_Analytics.SemanticModel"
+      shutil.copytree(bqca_model_dir, model_no_pbism)
+      (model_no_pbism / "definition.pbism").unlink()
+      no_pbism_errs = val_mod.validate_json_schemas(model_no_pbism, schemas_dir)
+      assert any(
+          "missing definition.pbism" in e for e in no_pbism_errs
+      ), no_pbism_errs
 
       # Explicit mismatched profile on an extracted ZIP fails closed instead of
       # silently validating the other profile as an anonymous subtree.
@@ -1608,6 +1801,30 @@ class TestBqcaReportParity:
           target.unlink()
         partial_errs = val_mod.validate_json_schemas(partial_root, schemas_dir)
         assert any(omit in e for e in partial_errs), (omit, partial_errs)
+
+      # Extracted ZIP keeping definition.pbir while missing report entry points
+      # or a listed page.json fails closed in full-project mode.
+      for rel_drop, expected_msg in (
+          ("definition/report.json", "missing definition/report.json"),
+          (
+              "definition/pages/pages.json",
+              "missing definition/pages/pages.json",
+          ),
+          (
+              "definition/pages/errors/page.json",
+              "missing listed page definition/pages/errors/page.json",
+          ),
+      ):
+        drop_root = tmp_path / f"drop_{rel_drop.replace('/', '_')}"
+        shutil.copytree(solo_bqca, drop_root / "BQAA_BQCA_Analytics")
+        (
+            drop_root
+            / "BQAA_BQCA_Analytics"
+            / "BQAA_BQCA_Analytics.Report"
+            / rel_drop
+        ).unlink()
+        drop_errs = val_mod.validate_json_schemas(drop_root, schemas_dir)
+        assert any(expected_msg in e for e in drop_errs), (rel_drop, drop_errs)
 
       # Two-level nested project fails closed under auto-detect and explicit
       # profile instead of scanning blindly as a subtree.
@@ -1741,6 +1958,11 @@ class TestBqcaReportParity:
       adk_obj = json.loads(adk_orig)
       adk_obj["$schema"] = "https://bogus.example.test/adk-schema"
       adk_rep.write_text(json.dumps(adk_obj, indent=2) + "\n", encoding="utf-8")
+      auto_adk_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_Agent_Analytics.Report/" in e and "not in pinned lock" in e
+          for e in auto_adk_errs
+      ), auto_adk_errs
       all_adk_errs = val_mod.validate_schemas(
           schemas_dir, power_bi_root=tmp_pbi, profile="all"
       )
