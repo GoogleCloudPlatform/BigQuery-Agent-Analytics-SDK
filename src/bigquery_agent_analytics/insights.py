@@ -684,7 +684,7 @@ prioritized by potential impact.""",
         "prompt": """\
 Identify trends and anomalies in the agent analytics data:
 
-Total sessions: {total}
+Total sessions: {total_label}
 Time range: {time_range}
 Goal distribution: {goal_dist}
 Outcome over time: {outcome_dist}
@@ -954,6 +954,17 @@ def build_facet_prompt() -> str:
   )
 
 
+def _scored_sessions_label(agg: AggregatedInsights) -> str:
+  """Formats the scored session count, noting any excluded sessions."""
+  label = str(agg.total_sessions)
+  if agg.failed_sessions:
+    label += (
+        f" (plus {agg.failed_sessions} excluded: facet extraction failed;"
+        " error rate and latency include them)"
+    )
+  return label
+
+
 def build_analysis_context(
     agg: AggregatedInsights,
     facets: list[SessionFacet],
@@ -1025,6 +1036,7 @@ def build_analysis_context(
 
   return {
       "total": agg.total_sessions,
+      "total_label": _scored_sessions_label(agg),
       # Tool and interaction metrics are computed over every session,
       # including those whose facet extraction failed.
       "total_all": len(metadata) or agg.total_sessions + agg.failed_sessions,
@@ -1202,16 +1214,9 @@ async def generate_executive_summary(
       f"## {s.title}\n{s.content}" for s in report.analysis_sections
   )
   agg = report.aggregated
-  total = str(agg.total_sessions)
-  if agg.failed_sessions:
-    total += (
-        f" (plus {agg.failed_sessions} excluded: facet extraction failed;"
-        " error rate and latency include them)"
-    )
-
   prompt = _EXECUTIVE_SUMMARY_PROMPT.format(
       sections_text=sections_text,
-      total=total,
+      total=_scored_sessions_label(agg),
       success_rate=agg.success_rate,
       avg_effectiveness=agg.avg_effectiveness,
       error_rate=agg.error_rate,

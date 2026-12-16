@@ -211,6 +211,12 @@ def test_metadata_prompts_count_all_sessions(facet_errors, scored):
     assert "essions: 3\n" in prompt, section
   task_prompt = ANALYSIS_PROMPTS["task_areas"]["prompt"].format(**ctx)
   assert f"from {scored} agent conversation" in task_prompt
+  trends_prompt = ANALYSIS_PROMPTS["trends"]["prompt"].format(**ctx)
+  excluded = len(facet_errors) - scored
+  assert (
+      f"Total sessions: {scored} (plus {excluded} excluded: facet extraction"
+      " failed; error rate and latency include them)\n" in trends_prompt
+  )
 
 
 def test_insights_summary_shows_failed_sessions():
