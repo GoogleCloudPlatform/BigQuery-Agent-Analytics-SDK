@@ -2684,9 +2684,7 @@ class TestBqcaReportParity:
   )
   def test_custom_theme_validation_hardening(self, tmp_path, case):
     validator_path = Path(
-        os.environ.get(
-            "BQAA_VALIDATOR_UNDER_TEST", TOOLS / "validate_pbip.py"
-        )
+        os.environ.get("BQAA_VALIDATOR_UNDER_TEST", TOOLS / "validate_pbip.py")
     )
     spec = importlib.util.spec_from_file_location(
         f"test_custom_theme_validation_{case}", validator_path
@@ -2700,9 +2698,7 @@ class TestBqcaReportParity:
     schemas_dir = tmp_path / "schemas"
 
     with (
-        mock.patch.object(
-            val_mod, "_load_lock", return_value={"files": []}
-        ),
+        mock.patch.object(val_mod, "_load_lock", return_value={"files": []}),
         mock.patch.object(val_mod, "_build_registry", return_value=None),
     ):
       if case == "escaped_resource":
@@ -2710,10 +2706,7 @@ class TestBqcaReportParity:
         outside = tmp_path / "outside.json"
         outside.write_text(json.dumps({"$schema": sentinel}), encoding="utf-8")
         escape = (
-            report
-            / "StaticResources"
-            / "RegisteredResources"
-            / "escape.json"
+            report / "StaticResources" / "RegisteredResources" / "escape.json"
         )
         try:
           escape.symlink_to(outside)
@@ -2799,17 +2792,13 @@ class TestBqcaReportParity:
         page.unlink()
         try:
           page.symlink_to(
-              report
-              / "StaticResources"
-              / "RegisteredResources"
-              / "BQAA.json"
+              report / "StaticResources" / "RegisteredResources" / "BQAA.json"
           )
         except OSError:
           pytest.skip("symlinks are unavailable")
         errors = val_mod.validate_json_schemas(report, schemas_dir)
         assert any(
-            "definition/pages/prompt-details/page.json" in e
-            and "$schema" in e
+            "definition/pages/prompt-details/page.json" in e and "$schema" in e
             for e in errors
         ), errors
 

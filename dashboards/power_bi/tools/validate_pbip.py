@@ -1558,7 +1558,8 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
     # version.json, pages.json, page.json, visual.json).
     declared_themes = {}
     expected_profile = next(
-        profile for profile, profile_stem in _PROFILE_STEMS.items()
+        profile
+        for profile, profile_stem in _PROFILE_STEMS.items()
         if profile_stem == stem
     )
     for folder, is_report in ((model_dir, False), (report_dir, True)):
@@ -1609,12 +1610,14 @@ def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
           )
           continue
         is_resource = _registered_resources_root(full) is not None
-        if rel.name == "pbir_schemas.lock.json" or (
-            rel.name == "BQAA.json" and is_resource
-        ) or (
-            is_resource
-            and full_resolved is not None
-            and full_resolved in declared_themes
+        if (
+            rel.name == "pbir_schemas.lock.json"
+            or (rel.name == "BQAA.json" and is_resource)
+            or (
+                is_resource
+                and full_resolved is not None
+                and full_resolved in declared_themes
+            )
         ):
           continue
         folder_checked += 1
