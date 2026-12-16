@@ -6012,7 +6012,6 @@ def test_overlapping_late_answer_keeps_its_own_question():
   assert result["conversation"] == [
       {"role": "user", "text": "How many Monday orders?"},
       {"role": "agent", "text": "Twelve Monday orders shipped."},
-      {"role": "user", "text": "How many Tuesday orders?"},
   ]
 
 
@@ -6055,3 +6054,251 @@ def test_standalone_hitl_request_marks_waiting_reply_pending(
 
   assert result["response"] == "Your reservation is confirmed."
   assert result["answered_by"] == "reservations"
+
+
+def test_sequential_adk_invocations_keep_full_conversation():
+  adk = {"adk": {}}
+  questions = ["First question", "Second question", "Third question"]
+  spans = []
+  for number, question in enumerate(questions, 1):
+    invocation = f"turn-{number}"
+    spans.extend(
+        [
+            row(
+                "USER_MESSAGE_RECEIVED",
+                {"text": question},
+                inv=invocation,
+                attributes=adk,
+            ),
+            row(
+                "LLM_RESPONSE",
+                {"response": f"Answer {number}."},
+                agent="assistant",
+                inv=invocation,
+                attributes=adk,
+            ),
+        ]
+    )
+
+  result = resolve_trace_responses([Trace("t", "sequential-adk", spans)])[0]
+
+  assert result["user_turns"] == 3
+  assert result["conversation"] == [
+      {"role": "user", "text": "First question"},
+      {"role": "agent", "text": "Answer 1."},
+      {"role": "user", "text": "Second question"},
+      {"role": "agent", "text": "Answer 2."},
+      {"role": "user", "text": "Third question"},
+      {"role": "agent", "text": "Answer 3."},
+  ]
+
+
+def test_last_turn_call_blocks_answers_and_earlier_completed_fallback():
+  trace = Trace(
+      "t",
+      "call-barrier",
+      [
+          user("Run the report"),
+          reply("An obsolete model answer.", "root"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "An obsolete completed answer."},
+              agent="root",
+          ),
+          reply("call: run_report", "root"),
+      ],
+  )
+
+  assert quality_report_module._last_turn_answer(trace) is None
+
+
+def test_agent_completed_call_blocks_earlier_completed_answer(monkeypatch):
+  completed_answer = row(
+      "AGENT_COMPLETED",
+      {"response": "An obsolete completed answer."},
+      agent="root",
+  )
+  completed_call = row(
+      "AGENT_COMPLETED",
+      {"response": "call: run_report"},
+      agent="root",
+  )
+  trace = Trace(
+      "t",
+      "completed-call-barrier",
+      [
+          user("Run the report"),
+          completed_answer,
+          completed_call,
+      ],
+  )
+  span_turn_answer = quality_report_module._span_turn_answer
+
+  def classify_completed_call(span):
+    if span is completed_call:
+      return "call", None
+    return span_turn_answer(span)
+
+  monkeypatch.setattr(
+      quality_report_module, "_span_turn_answer", classify_completed_call
+  )
+
+  assert quality_report_module._last_turn_answer(trace) is None
+
+
+def test_last_turn_answer_honors_explicit_current_scope():
+  trace = Trace(
+      "t",
+      "forced-current-answer",
+      [
+          user("First question", "first"),
+          reply("First answer.", "first-agent", "first"),
+          user("Second question", "second"),
+          reply("Second answer.", "second-agent", "second"),
+      ],
+  )
+  scope = quality_report_module._AnswerInvocationScope(
+      frozenset(range(4)),
+      frozenset(range(4)),
+      frozenset({0, 1}),
+      frozenset({0, 1}),
+      True,
+  )
+
+  assert quality_report_module._last_turn_answer(trace, scope=scope) == (
+      "First answer.",
+      "first-agent",
+  )
+
+
+def test_a2a_response_honors_explicit_current_scope():
+  def a2a(text, invocation):
+    return row(
+        "A2A_INTERACTION",
+        {
+            "artifacts": [{"parts": [{"kind": "text", "text": text}]}],
+            "metadata": {"adk_author": f"{invocation}-agent"},
+        },
+        inv=invocation,
+    )
+
+  trace = Trace(
+      "t",
+      "forced-current-a2a",
+      [
+          user("First question", "first"),
+          a2a("First remote answer.", "first"),
+          user("Second question", "second"),
+          a2a("Second remote answer.", "second"),
+      ],
+  )
+  scope = quality_report_module._AnswerInvocationScope(
+      frozenset(range(4)),
+      frozenset(range(4)),
+      frozenset({0, 1}),
+      frozenset({0, 1}),
+      True,
+  )
+
+  assert get_a2a_response(trace, scope=scope) == (
+      "First remote answer.",
+      "first-agent",
+  )
+
+
+def test_agent_completed_replaces_pending_answer_after_empty_resume():
+  trace = Trace(
+      "t",
+      "completed-replacement",
+      [
+          user("Prepare the report", ""),
+          reply("Waiting for approval.", "root", ""),
+          user("", ""),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "The approved report is ready."},
+              agent="reports",
+              inv="",
+          ),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Prepare the report"},
+      {"role": "agent", "text": "The approved report is ready."},
+  ]
+
+
+@pytest.mark.parametrize(
+    "request_type,completion_type,pause_kind",
+    [
+        (
+            "HITL_CONFIRMATION_REQUEST",
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            "hitl_confirmation",
+        ),
+        (
+            "HITL_CREDENTIAL_REQUEST",
+            "HITL_CREDENTIAL_REQUEST_COMPLETED",
+            "hitl_credential",
+        ),
+        (
+            "HITL_INPUT_REQUEST",
+            "HITL_INPUT_REQUEST_COMPLETED",
+            "hitl_input",
+        ),
+    ],
+)
+@pytest.mark.parametrize("matching", ["source_event_id", "tool_and_kind"])
+def test_standard_hitl_triple_opens_one_pause(
+    request_type, completion_type, pause_kind, matching
+):
+  source_event_id = "evt-hitl" if matching == "source_event_id" else None
+  shared_event = {"adk": {"source_event_id": source_event_id}}
+  pause_attributes = {
+      "adk": {"source_event_id": source_event_id, "pause_kind": pause_kind}
+  }
+  trace = Trace(
+      "t",
+      f"standard-{pause_kind}",
+      [
+          user("Perform the protected action"),
+          row(
+              request_type,
+              {"tool": "protected_action"},
+              attributes=shared_event,
+          ),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "protected_action"},
+              attributes=pause_attributes,
+          ),
+          reply("Waiting for approval.", "root"),
+          user(""),
+          row(
+              completion_type,
+              {"tool": "protected_action"},
+          ),
+          reply("The protected action was approved.", "actions"),
+          user(""),
+          reply("Unrelated trailing reply.", "greeter"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "The protected action was approved."
+  assert result["answered_by"] == "actions"
+
+
+@pytest.mark.parametrize(
+    "request_type", list(quality_report_module._HITL_REQUEST_KINDS)
+)
+def test_hitl_request_function_call_id_is_read(request_type):
+  request = row(
+      request_type,
+      {"tool": "protected_action"},
+      attributes={"adk": {"function_call_id": "hitl-call"}},
+  )
+
+  assert quality_report_module._long_running_tool_id(request) == "hitl-call"

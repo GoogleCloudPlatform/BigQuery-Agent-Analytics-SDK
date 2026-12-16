@@ -638,28 +638,49 @@ def _answer_invocation_scope(trace):
     return kept
 
   indices = set(range(len(spans)))
+  all_answers = outer_indices(indices)
   current_answers = outer_indices(current_indices)
-  current_has_adk = any(
-      _span_adk_attributes(spans[index]) is not None
+  first_current = min(current_indices, default=len(spans))
+  last_current = max(current_indices, default=-1)
+  overlaps_later_invocation = any(
+      first_current < index < last_current
+      and index not in current_answers
+      and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      for index in all_answers
+  )
+  current_has_prompt = any(
+      spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      and _span_user_text(spans[index])
       for index in current_answers
   )
-  latest_user = max(
-      (
-          index
-          for index in outer_indices(indices)
-          if spans[index].event_type == "USER_MESSAGE_RECEIVED"
-          and _span_user_text(spans[index])
-      ),
-      default=-1,
+  current_has_user_boundary = any(
+      spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      for index in current_answers
   )
+  current_has_producer_scope = any(
+      _span_invocation(spans[index]) is not None
+      or _span_adk_attributes(spans[index]) is not None
+      for index in current_answers
+  )
+  resumes_earlier_invocation = (
+      not current_has_prompt
+      and (current_has_user_boundary or current_has_producer_scope)
+      and any(
+          index not in current_answers
+          and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+          and _span_user_text(spans[index])
+          for index in all_answers
+      )
+  )
+  # A normal ADK session uses one completed invocation per user turn. Keep
+  # all of those turns; narrow only a response that arrived across another
+  # invocation, or a resume/retry invocation without its own visible prompt.
   use_current = current_indices != indices and (
-      current_has_adk
-      or not current_indices
-      or latest_user <= max(current_indices, default=-1)
+      overlaps_later_invocation or resumes_earlier_invocation
   )
   return _AnswerInvocationScope(
       frozenset(indices),
-      frozenset(outer_indices(indices)),
+      frozenset(all_answers),
       frozenset(current_indices),
       frozenset(current_answers),
       use_current,
@@ -671,6 +692,15 @@ def _answer_invocation_spans(trace, scope=None, current=False):
   scope = scope or _answer_invocation_scope(trace)
   kept = scope.current_answer_indices if current else scope.answer_indices
   return [span for index, span in enumerate(trace.spans) if index in kept]
+
+
+def _conversation_uses_current(trace, scope):
+  """Return whether conversation rows have a visible scoped user boundary."""
+  return scope.use_current and any(
+      trace.spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      and _span_user_text(trace.spans[index])
+      for index in scope.current_answer_indices
+  )
 
 
 def _span_answer_text(span):
@@ -829,6 +859,46 @@ def _long_running_tool_name(span):
     if isinstance(tool_name, str) and tool_name:
       return tool_name
   return None
+
+
+def _source_event_id(span):
+  """Return the producer event id shared by rows from one ADK event."""
+  source_event_id = getattr(span, "source_event_id", None)
+  if isinstance(source_event_id, str) and source_event_id:
+    return source_event_id
+  adk = _span_adk_attributes(span)
+  if adk is not None:
+    source_event_id = adk.get("source_event_id")
+    if isinstance(source_event_id, str) and source_event_id:
+      return source_event_id
+  return None
+
+
+def _has_matching_tool_pause(spans, start, end, active_indices, request):
+  """Return whether a HITL request is duplicated by its TOOL_PAUSED row."""
+  request_source = _source_event_id(request)
+  request_tool = _long_running_tool_name(request)
+  request_kind = _HITL_REQUEST_KINDS[request.event_type]
+  for index in range(start + 1, end):
+    if index not in active_indices:
+      continue
+    candidate = spans[index]
+    if candidate.event_type != "TOOL_PAUSED":
+      continue
+    pause_source = _source_event_id(candidate)
+    if request_source and pause_source:
+      if request_source == pause_source:
+        return True
+      continue
+    pause_tool = _long_running_tool_name(candidate)
+    pause_kind = _long_running_pause_kind(candidate)
+    if (
+        request_tool
+        and request_tool == pause_tool
+        and _pause_kind_matches(request_kind, pause_kind)
+    ):
+      return True
+  return False
 
 
 def _normalized_pause_kind(pause_kind):
@@ -1193,7 +1263,9 @@ def _last_turn_answer(trace, mapping_only=False, scope=None):
     if span.event_type == "USER_MESSAGE_RECEIVED" and _span_user_text(span):
       last_user = index
   rows = spans[last_user + 1 :]
-  for span in reversed(rows):
+  call_barrier = -1
+  for index in range(len(rows) - 1, -1, -1):
+    span = rows[index]
     if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
       if mapping_only and not isinstance(span.content, Mapping):
         continue
@@ -1201,8 +1273,9 @@ def _last_turn_answer(trace, mapping_only=False, scope=None):
       if kind == "answer":
         return _SelectedAnswer(text, _span_response_agent(span))
       if kind == "call":
+        call_barrier = index
         break
-  for span in reversed(rows):
+  for span in reversed(rows[call_barrier + 1 :]):
     if span.event_type != "AGENT_COMPLETED":
       continue
     if mapping_only and not isinstance(span.content, Mapping):
@@ -1210,6 +1283,8 @@ def _last_turn_answer(trace, mapping_only=False, scope=None):
     kind, text = _span_turn_answer(span)
     if kind == "answer":
       return _SelectedAnswer(text, _span_response_agent(span))
+    if kind == "call":
+      break
   return None
 
 
@@ -1323,11 +1398,13 @@ def _count_trace_metrics(trace, scope=None):
   user_turns = 0
   tool_calls = 0
   scope = scope or _answer_invocation_scope(trace)
-  kept = scope.answer_indices
+  use_current = _conversation_uses_current(trace, scope)
+  kept = scope.current_answer_indices if use_current else scope.answer_indices
+  active = scope.current_indices if use_current else scope.indices
   for index, span in enumerate(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED" and index in kept:
       user_turns += 1
-    elif index in scope.indices and span.event_type in (
+    elif index in active and span.event_type in (
         "TOOL_COMPLETED",
         "TOOL_ERROR",
     ):
@@ -1411,8 +1488,12 @@ def _extract_conversation(trace, with_details=False, scope=None):
   # selected from the latest invocation. Each answer below is constrained to
   # the invocation of its own user boundary.
   scope = scope or _answer_invocation_scope(trace)
-  active_indices = scope.indices
-  kept = scope.answer_indices
+  if _conversation_uses_current(trace, scope):
+    active_indices = scope.current_indices
+    kept = scope.current_answer_indices
+  else:
+    active_indices = scope.indices
+    kept = scope.answer_indices
 
   # Collect every outer-run user boundary before filtering empty text.
   user_msgs = []
@@ -1514,6 +1595,17 @@ def _extract_conversation(trace, with_details=False, scope=None):
             "human_approval",
             "confirmation",
         ):
+          if (
+              span.event_type in _HITL_REQUEST_KINDS
+              and _has_matching_tool_pause(
+                  trace.spans,
+                  index,
+                  end_idx,
+                  active_indices,
+                  span,
+              )
+          ):
+            continue
           function_call_id = _long_running_tool_id(span)
           if function_call_id is None or not any(
               entry[0] == function_call_id for entry in paused_tools
@@ -1847,7 +1939,7 @@ def resolve_trace_responses(traces):
       latency_s = round(trace.total_latency_ms / 1000, 1)
 
     user_turns, tool_calls = _count_trace_metrics(trace, scope=scope)
-    if user_turns > 1:
+    if user_turns > 1 or scope.use_current:
       extraction = _extract_conversation(trace, with_details=True, scope=scope)
       conversation = extraction.turns
     else:
@@ -1868,7 +1960,11 @@ def resolve_trace_responses(traces):
     # pushback text ("I thought it was 10, right?") and never finds its
     # golden pair -- the conversations-file path already matches on turns[0].
     first_question = question
-    for span in _answer_invocation_spans(trace, scope=scope):
+    for span in _answer_invocation_spans(
+        trace,
+        scope=scope,
+        current=_conversation_uses_current(trace, scope),
+    ):
       if span.event_type == "USER_MESSAGE_RECEIVED":
         text = _span_user_text(span)
         if text:
