@@ -277,6 +277,33 @@ class TestBigQueryEpisodicMemory:
     assert parameters["since_timestamp"].value == since_timestamp
     assert episodes[0].similarity_score is None
 
+  @pytest.mark.asyncio
+  async def test_vector_search_maps_nan_distance_to_no_similarity(
+      self, episodic_memory, mock_client
+  ):
+    """Non-finite BigQuery distances do not become perfect matches."""
+    mock_query_job = MagicMock()
+    mock_query_job.result.return_value = [
+        {
+            "session_id": "sess-1",
+            "content": '{"text_summary": "semantic result"}',
+            "timestamp": datetime.now(timezone.utc),
+            "distance": float("nan"),
+        }
+    ]
+    mock_client.query.return_value = mock_query_job
+
+    with patch.object(
+        episodic_memory,
+        "_generate_embedding",
+        new=AsyncMock(return_value=[0.1, 0.2]),
+    ):
+      episodes = await episodic_memory._vector_similarity_search(
+          "query", "user-123", 5, datetime.now(timezone.utc) - timedelta(days=7)
+      )
+
+    assert episodes[0].similarity_score is None
+
   def test_rejects_invalid_embeddings_table_identifier(self, mock_client):
     """The embeddings table cannot escape its quoted SQL path."""
     for invalid_table in ("", "embeddings`; DROP TABLE x; --"):
@@ -334,6 +361,35 @@ class TestBigQueryEpisodicMemory:
         )
     )
     assert vector_args[3] == keyword_args[3]
+
+  @pytest.mark.asyncio
+  async def test_empty_generated_embedding_falls_back_without_distance_query(
+      self, episodic_memory, mock_client
+  ):
+    """An empty generated embedding skips ML.DISTANCE and uses keywords."""
+    mock_query_job = MagicMock()
+    mock_query_job.result.return_value = [
+        {
+            "session_id": "keyword-session",
+            "content": '{"text_summary": "exact recent text"}',
+            "timestamp": datetime.now(timezone.utc),
+        }
+    ]
+    mock_client.query.return_value = mock_query_job
+
+    with patch.object(
+        episodic_memory,
+        "_generate_embedding",
+        new=AsyncMock(return_value=[]),
+    ):
+      episodes = await episodic_memory.retrieve_similar_episodes(
+          "exact recent text", "user-123"
+      )
+
+    assert [episode.session_id for episode in episodes] == ["keyword-session"]
+    queries = [call.args[0] for call in mock_client.query.call_args_list]
+    assert len(queries) == 1
+    assert all("ML.DISTANCE" not in query for query in queries)
 
   @pytest.mark.asyncio
   async def test_wildcard_source_skips_vector_search_without_explicit_table(
@@ -439,7 +495,7 @@ class TestContextManager:
 
   @pytest.mark.parametrize(
       ("similarity_score", "expected"),
-      [(-0.5, 0.0), (0.85, 0.85), (1.5, 1.0)],
+      [(-0.5, 0.0), (0.85, 0.85), (1.5, 1.0), (float("nan"), 0.0)],
   )
   def test_compute_relevance_uses_clamped_similarity_score(
       self, context_manager, similarity_score, expected

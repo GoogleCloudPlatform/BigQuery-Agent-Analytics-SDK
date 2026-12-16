@@ -47,6 +47,7 @@ from datetime import timedelta
 from datetime import timezone
 import json
 import logging
+import math
 from typing import Any, Optional
 
 from google.adk.memory.base_memory_service import BaseMemoryService
@@ -346,7 +347,7 @@ class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
     self.table_id = table_id
     if embeddings_table_id is not None:
       self.embeddings_table_id = embeddings_table_id
-    elif "*" not in table_id:
+    elif not table_id.endswith("*"):
       self.embeddings_table_id = f"{table_id}_embeddings"
     else:
       self.embeddings_table_id = None
@@ -481,13 +482,16 @@ class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
         user_message = str(content) if content else ""
 
       distance = row.get("distance")
+      similarity_score = None
+      if distance is not None and math.isfinite(distance):
+        similarity_score = 1.0 - distance
       episodes.append(
           Episode(
               session_id=row.get("session_id", ""),
               timestamp=row.get("timestamp", datetime.now(timezone.utc)),
               user_message=user_message,
               agent_response=None,
-              similarity_score=1.0 - distance if distance is not None else None,
+              similarity_score=similarity_score,
           )
       )
 
@@ -659,6 +663,8 @@ class ContextManager:
   def _compute_relevance(self, memory: Episode, current_task: str) -> float:
     """Computes relevance score between memory and current task."""
     if memory.similarity_score is not None:
+      if not math.isfinite(memory.similarity_score):
+        return 0.0
       return max(0.0, min(1.0, memory.similarity_score))
 
     if not memory.user_message or not current_task:
