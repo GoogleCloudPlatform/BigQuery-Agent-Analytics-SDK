@@ -4980,7 +4980,11 @@ class TestExtractConversation:
   def test_structured_agent_response_uses_compact_json(self):
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Which airport?"}),
-        _FakeConvSpan("AGENT_RESPONSE", {"airport": "SFO"}, agent="travel"),
+        _FakeConvSpan(
+            "AGENT_RESPONSE",
+            {"response": {"airport": "SFO"}},
+            agent="travel",
+        ),
     ]
 
     resolved = self._resolved_trace(
@@ -5174,7 +5178,7 @@ class TestExtractConversation:
     assert resolved["response"] == "Ten days left."
     assert resolved["answered_by"] == "policy_agent"
 
-  def test_normal_multi_turn_keeps_trace_summary_and_responding_agent(self):
+  def test_normal_multi_turn_selects_text_and_responding_agent_together(self):
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "First question"}),
         _FakeConvSpan(
@@ -5207,7 +5211,7 @@ class TestExtractConversation:
         "role": "agent",
         "text": "Last conversation answer",
     }
-    assert resolved["response"] == "Trace summary response"
+    assert resolved["response"] == "Last conversation answer"
     assert resolved["answered_by"] == "span_agent"
 
   def test_empty_trace(self):
@@ -5598,3 +5602,170 @@ def test_unanswered_followup_is_not_credited_to_previous_agent():
       "role": "user",
       "text": "What about Wednesday?",
   }
+
+
+# Exact Round 11 reviewer repros.
+def test_evalbench_agent_completed_response_is_selected():
+  trace = Trace(
+      "t",
+      "evalbench-completed",
+      [
+          user("How many orders?"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Twelve orders."},
+              agent="sales",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response == "Twelve orders."
+  assert result["response"] == "Twelve orders."
+  assert result["answered_by"] == "sales"
+
+
+def test_agent_completed_uses_nonblank_summary_fallback():
+  trace = Trace(
+      "t",
+      "completed-summary",
+      [
+          user("How many orders?"),
+          row(
+              "AGENT_COMPLETED",
+              {"text_summary": "Twelve orders.", "usage_metadata": {}},
+              agent="sales",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response == "Twelve orders."
+  assert result["response"] == "Twelve orders."
+  assert result["answered_by"] == "sales"
+
+
+@pytest.mark.parametrize(
+    "empty_content",
+    [
+        pytest.param(
+            {"text_summary": "  ", "usage_metadata": {"total_tokens": 12}},
+            id="blank-summary-with-usage",
+        ),
+        pytest.param({}, id="empty-mapping"),
+    ],
+)
+def test_empty_agent_completed_does_not_answer_latest_followup(empty_content):
+  trace = Trace(
+      "t",
+      "empty-completed",
+      [
+          user("How many orders?"),
+          reply("Twelve orders.", "sales"),
+          user("What about Wednesday?"),
+          row("AGENT_COMPLETED", empty_content, agent="root"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["question"] == "What about Wednesday?"
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
+
+
+def test_structured_row_cannot_take_credit_for_earlier_progress():
+  trace = Trace(
+      "t",
+      "structured-credit",
+      [
+          user("Which airport?"),
+          reply("I am checking the itinerary.", "root"),
+          row("AGENT_RESPONSE", {"airport": "SFO"}, agent="travel"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response == "I am checking the itinerary."
+  assert result["response"] == "I am checking the itinerary."
+  assert result["answered_by"] == "root"
+
+
+@pytest.mark.parametrize(
+    "completion_type,pause_kind",
+    [
+        ("HITL_CONFIRMATION_REQUEST_COMPLETED", "hitl_confirmation"),
+        ("HITL_CREDENTIAL_REQUEST_COMPLETED", "hitl_credential"),
+        ("HITL_INPUT_REQUEST_COMPLETED", "hitl_input"),
+    ],
+)
+def test_idless_parent_hitl_completion_cannot_close_child_pause(
+    completion_type, pause_kind, monkeypatch
+):
+  pause_states = []
+  pop_compatible_pause = quality_report_module._pop_compatible_pause
+
+  def record_pause_state(paused_tools, *args, **kwargs):
+    pop_compatible_pause(paused_tools, *args, **kwargs)
+    pause_states.append(list(paused_tools))
+
+  monkeypatch.setattr(
+      quality_report_module, "_pop_compatible_pause", record_pause_state
+  )
+  child_attributes = {
+      "adk": {
+          "parent_invocation_id": "p",
+          "function_call_id": "child-hitl",
+          "pause_kind": pause_kind,
+      }
+  }
+  trace = Trace(
+      "t",
+      f"parent-{pause_kind}",
+      [
+          user("Complete the protected action"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "protected_action"},
+              agent="specialist",
+              inv="child-p",
+              attributes=child_attributes,
+          ),
+          row(completion_type, {}, agent="root"),
+          reply("Still waiting for the specialist.", "root"),
+          user("", "resume"),
+          row(
+              completion_type,
+              {"tool": "protected_action"},
+              agent="specialist",
+              inv="child-resume",
+              attributes={
+                  "adk": {
+                      "parent_invocation_id": "resume",
+                      "function_call_id": "child-hitl",
+                  }
+              },
+          ),
+          reply("The protected action is complete.", "specialist", "resume"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert pause_states == [
+      [
+          (
+              "child-hitl",
+              "protected_action",
+              "specialist",
+              True,
+              pause_kind,
+          )
+      ],
+      [],
+  ]
+  assert result["response"] == "The protected action is complete."
+  assert result["answered_by"] == "specialist"

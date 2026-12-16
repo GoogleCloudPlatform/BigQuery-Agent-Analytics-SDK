@@ -509,6 +509,11 @@ try:
 except ImportError:
   _parse_model_turn = None
 
+try:
+  from bigquery_agent_analytics.trace import _turn_answer  # noqa: E402
+except ImportError:
+  _turn_answer = None
+
 
 def _model_turn_has_call(text):
   """Return whether an ADK model turn contains a pending tool call."""
@@ -621,18 +626,39 @@ def _span_answer_text(span):
           return ""
         if content_keys == {"raw"}:
           content = content.get("raw")
-        elif span.event_type == "AGENT_RESPONSE" and "response" not in content:
-          if not content or content_keys == {"text_summary"}:
-            return ""
-          return json.dumps(
-              dict(content),
-              ensure_ascii=False,
-              separators=(",", ":"),
-              default=str,
-          )
+        elif "response" in content_keys:
+          # Keep the wrapper for _response_text: it extracts exactly one
+          # response layer, including a structured response value.
+          return _response_text(content)
+        else:
+          return summary if isinstance(summary, str) and summary.strip() else ""
       except Exception:
         return ""
   return _response_text(content)
+
+
+def _span_turn_answer(span):
+  """Classify one response row with the SDK's final-response rules."""
+  # Preserve quality-report normalization for missing/scalar values before
+  # asking the SDK parser to classify the row. In particular, NaN, pandas
+  # missing values, false/zero, and empty mappings are not visible answers.
+  visible = _span_answer_text(span)
+  if not isinstance(visible, str) or not visible.strip():
+    return "empty", None
+  if _turn_answer is not None:
+    try:
+      return _turn_answer(span)
+    except Exception:
+      pass
+
+  text = visible
+  kind = _model_turn_kind(text)
+  if kind != "answer":
+    return kind, None
+  answer = _model_turn_answer(text)
+  if isinstance(answer, str) and answer.strip():
+    return "answer", answer
+  return "empty", None
 
 
 def _is_visible_answer_text(text):
@@ -1056,19 +1082,44 @@ def _agent_name(agent) -> str:
   return agent if isinstance(agent, str) and agent else "unknown"
 
 
-def _last_turn_responding_agent(trace, mapping_only=False) -> str:
-  """Return the author of a visible answer after the latest user turn."""
+class _SelectedAnswer(NamedTuple):
+  text: str
+  agent: str
+
+
+def _last_turn_answer(trace, mapping_only=False):
+  """Select latest-turn answer text and author with SDK row precedence."""
   spans = _answer_invocation_spans(trace.spans)
   last_user = -1
   for index, span in enumerate(spans):
     if span.event_type == "USER_MESSAGE_RECEIVED" and _span_user_text(span):
       last_user = index
-  for span in reversed(spans[last_user + 1 :]):
+  rows = spans[last_user + 1 :]
+  for span in reversed(rows):
     if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
       if mapping_only and not isinstance(span.content, Mapping):
         continue
-      if _visible_answer_text(span):
-        return _span_response_agent(span)
+      kind, text = _span_turn_answer(span)
+      if kind == "answer":
+        return _SelectedAnswer(text, _span_response_agent(span))
+      if kind == "call":
+        break
+  for span in reversed(rows):
+    if span.event_type != "AGENT_COMPLETED":
+      continue
+    if mapping_only and not isinstance(span.content, Mapping):
+      continue
+    kind, text = _span_turn_answer(span)
+    if kind == "answer":
+      return _SelectedAnswer(text, _span_response_agent(span))
+  return None
+
+
+def _last_turn_responding_agent(trace, mapping_only=False) -> str:
+  """Return the author of a visible answer after the latest user turn."""
+  selected = _last_turn_answer(trace, mapping_only=mapping_only)
+  if selected is not None:
+    return selected.agent
   return "no_response"
 
 
@@ -1382,6 +1433,7 @@ def _extract_conversation(trace, with_details=False):
             _long_running_tool_id(span),
             _long_running_tool_name(span),
             hitl_kind,
+            parent_origin=index in kept,
         )
 
     if user_text:
@@ -1594,11 +1646,11 @@ def resolve_trace_responses(traces):
     if not question:
       continue
 
-    answered_by = _last_turn_responding_agent(trace)
-    # Trace.final_response may retain the preceding turn's answer when the
-    # latest user follow-up is unanswered. Select the response and its author
-    # over the same turn boundary so that stale answers stay unattributed.
-    response = trace.final_response if answered_by != "no_response" else None
+    selected = _last_turn_answer(trace)
+    # Select the display text and its author together over the latest user
+    # boundary. Trace.final_response may retain an earlier turn's answer.
+    response = selected.text if selected is not None else None
+    answered_by = selected.agent if selected is not None else "no_response"
     if response:
       stripped = response.strip()
       if stripped.startswith("call:") or _is_single_word_routing(stripped):
