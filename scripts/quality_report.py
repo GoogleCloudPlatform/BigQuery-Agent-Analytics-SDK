@@ -615,19 +615,17 @@ def _answer_invocation_scope(trace):
     )
   except Exception:
     run = spans
-  if not any(_span_invocation(span) for span in run):
-    # Without producer invocation ids the SDK scopes final-response rows to
-    # the last user boundary. Conversation reconstruction still needs the
-    # preceding turns, and there is no reliable run key to narrow them.
-    current_indices = set(range(len(spans)))
-  else:
-    remaining = Counter(id(span) for span in run)
-    current_indices = set()
-    for index, span in enumerate(spans):
-      span_id = id(span)
-      if remaining[span_id]:
-        current_indices.add(index)
-        remaining[span_id] -= 1
+  # Preserve the SDK's selected slice even when the producer has no
+  # invocation ids. In that case _current_invocation uses the last user
+  # boundary, which is exactly what prevents an empty resume from reviving
+  # progress text from an earlier run.
+  remaining = Counter(id(span) for span in run)
+  current_indices = set()
+  for index, span in enumerate(spans):
+    span_id = id(span)
+    if remaining[span_id]:
+      current_indices.add(index)
+      remaining[span_id] -= 1
 
   def outer_indices(indices):
     present = {_span_invocation(spans[index]) for index in indices}
@@ -701,7 +699,7 @@ def _span_answer_text(span):
           response = content.get("response")
           if (
               (
-                  response is None
+                  _is_empty_text_value(response)
                   or (isinstance(response, str) and not response.strip())
               )
               and isinstance(summary, str)
@@ -889,15 +887,13 @@ def _pop_compatible_pause(
       continue
     if child_only and not is_child:
       continue
-    if (
-        parent_origin
-        and is_child
-        and (not tool_name or child_agent is None or tool_name != child_agent)
-    ):
-      continue
+    if parent_origin and is_child:
+      delegated_tool = child_agent or open_tool
+      if not tool_name or delegated_tool is None or tool_name != delegated_tool:
+        continue
     if tool_name:
       if is_child and (child_only or parent_origin):
-        if tool_name != child_agent:
+        if tool_name != (child_agent or open_tool):
           continue
       elif open_tool and tool_name != open_tool:
         continue
@@ -1272,18 +1268,25 @@ def get_a2a_response(trace, scope=None) -> tuple:
   question/response mismatch in the quality report.
   """
   scope = scope or _answer_invocation_scope(trace)
-  kept = scope.answer_indices
+  answer_indices = (
+      scope.current_answer_indices
+      if scope.use_current
+      else scope.answer_indices
+  )
+  selected_indices = (
+      scope.current_indices if scope.use_current else scope.indices
+  )
   last_user = -1
   for index, span in enumerate(trace.spans):
     if (
-        index in kept
+        index in answer_indices
         and span.event_type == "USER_MESSAGE_RECEIVED"
         and _span_user_text(span)
     ):
       last_user = index
 
   for index in range(len(trace.spans) - 1, last_user, -1):
-    if index not in scope.indices:
+    if index not in selected_indices:
       continue
     span = trace.spans[index]
     if span.event_type == "A2A_INTERACTION":
@@ -1404,19 +1407,12 @@ def _extract_conversation(trace, with_details=False, scope=None):
   representing the full conversation in chronological order. Internal callers
   can request details about a discarded reply after an empty final prompt.
   """
-  # Share final-response invocation selection with the response resolver.
+  # Conversation history is session-wide even though the summary response is
+  # selected from the latest invocation. Each answer below is constrained to
+  # the invocation of its own user boundary.
   scope = scope or _answer_invocation_scope(trace)
-  current_has_user = any(
-      trace.spans[index].event_type == "USER_MESSAGE_RECEIVED"
-      and _span_user_text(trace.spans[index])
-      for index in scope.current_answer_indices
-  )
-  if scope.use_current and current_has_user:
-    active_indices = scope.current_indices
-    kept = scope.current_answer_indices
-  else:
-    active_indices = scope.indices
-    kept = scope.answer_indices
+  active_indices = scope.indices
+  kept = scope.answer_indices
 
   # Collect every outer-run user boundary before filtering empty text.
   user_msgs = []
@@ -1437,6 +1433,7 @@ def _extract_conversation(trace, with_details=False, scope=None):
   paused_tools = []
   started_tools = {}
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
+    turn_invocation = _span_invocation(trace.spans[span_idx])
     if user_text:
       paused_tools.clear()
 
@@ -1461,6 +1458,8 @@ def _extract_conversation(trace, with_details=False, scope=None):
           "LLM_RESPONSE",
           "AGENT_RESPONSE",
       ):
+        if _span_invocation(span) != turn_invocation:
+          continue
         text = _span_answer_text(span)
         if not isinstance(text, str) or not text.strip():
           continue
@@ -1486,6 +1485,8 @@ def _extract_conversation(trace, with_details=False, scope=None):
           response_pending = bool(paused_tools)
           has_model_answer = True
       elif index in kept and span.event_type == "AGENT_COMPLETED":
+        if _span_invocation(span) != turn_invocation:
+          continue
         kind, text = _span_turn_answer(span)
         if (
             kind == "answer"
@@ -1571,6 +1572,42 @@ def _extract_conversation(trace, with_details=False, scope=None):
       response_text, response_agent = completed_answer
       response_pending = bool(paused_tools)
       response_completed = True
+
+    # Concurrent invocations can finish after a later invocation has already
+    # started. Recover only this turn's own late answer; never borrow the
+    # later turn's response.
+    if not response_text and turn_invocation is not None:
+      for index in range(end_idx, len(trace.spans)):
+        span = trace.spans[index]
+        if (
+            index in kept
+            and span.event_type == "USER_MESSAGE_RECEIVED"
+            and _span_invocation(span) == turn_invocation
+        ):
+          break
+        if index not in kept or _span_invocation(span) != turn_invocation:
+          continue
+        if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
+          kind, text = _span_turn_answer(span)
+          if (
+              kind == "answer"
+              and isinstance(text, str)
+              and not _is_single_word_routing(text)
+          ):
+            response_text = text
+            response_agent = _span_response_agent(span)
+            break
+        elif span.event_type == "AGENT_COMPLETED":
+          kind, text = _span_turn_answer(span)
+          if (
+              kind == "answer"
+              and isinstance(text, str)
+              and not _is_single_word_routing(text)
+          ):
+            response_text = text
+            response_agent = _span_response_agent(span)
+            response_completed = True
+            break
 
     if user_text:
       turns.append({"role": "user", "text": user_text})

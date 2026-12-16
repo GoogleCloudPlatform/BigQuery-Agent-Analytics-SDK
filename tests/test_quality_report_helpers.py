@@ -4442,6 +4442,19 @@ class TestExtractConversation:
 
     assert paused == [(None, open_tool, "agent_b", True, "tool")]
 
+  def test_parent_completion_matches_nameless_child_by_tool(self):
+    paused = [(None, "reports_agent", None, True, "tool")]
+
+    quality_report_module._pop_compatible_pause(
+        paused,
+        None,
+        "reports_agent",
+        None,
+        parent_origin=True,
+    )
+
+    assert paused == []
+
   def test_duplicate_pause_id_needs_only_one_resume(self):
     pause_attributes = {
         "adk": {"function_call_id": "job-1", "pause_kind": "tool"}
@@ -5812,6 +5825,30 @@ def test_blank_response_uses_nonblank_text_summary(response):
   assert result["answered_by"] == "sales"
 
 
+@pytest.mark.parametrize("response", [[], {}])
+def test_empty_structured_response_uses_nonblank_text_summary(response):
+  trace = Trace(
+      "t",
+      "empty-structured-response-summary",
+      [
+          user("How many orders shipped?"),
+          row(
+              "AGENT_COMPLETED",
+              {
+                  "response": response,
+                  "text_summary": "Twelve orders shipped.",
+              },
+              agent="sales",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Twelve orders shipped."
+  assert result["answered_by"] == "sales"
+
+
 def test_completed_precedence_is_scoped_to_latest_invocation():
   trace = Trace(
       "t",
@@ -5836,6 +5873,8 @@ def test_completed_precedence_is_scoped_to_latest_invocation():
   assert result["answered_by"] == "sales"
   assert result["conversation"] == [
       {"role": "user", "text": "How many orders?"},
+      {"role": "agent", "text": "I am checking the orders."},
+      {"role": "user", "text": "How many orders?"},
       {"role": "agent", "text": "Twelve orders shipped."},
   ]
 
@@ -5858,8 +5897,83 @@ def test_error_invocation_does_not_reuse_earlier_progress():
   assert result["response"] == ""
   assert result["answered_by"] == "no_response"
   assert result["conversation"] == [
-      {"role": "user", "text": "How many orders?"}
+      {"role": "user", "text": "How many orders?"},
+      {"role": "agent", "text": "I am checking the orders."},
+      {"role": "user", "text": "How many orders?"},
   ]
+
+
+def test_empty_resume_does_not_reuse_earlier_progress():
+  trace = Trace(
+      "t",
+      "empty-resume-error",
+      [
+          user("Delete the report", "first"),
+          reply("Waiting for approval.", "root", "first"),
+          user("", "resume"),
+          row("AGENT_COMPLETED", {}, inv="resume"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response is None
+  assert result["question"] == "Delete the report"
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
+
+
+def test_multiturn_conversation_keeps_each_invocations_answer():
+  trace = Trace(
+      "t",
+      "two-turn-correction",
+      [
+          user("How many orders shipped?", "first"),
+          reply("Twelve orders shipped.", "sales", "first"),
+          user("That is wrong; check Wednesday.", "correction"),
+          reply("Five shipped Wednesday.", "sales", "correction"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["question"] == "That is wrong; check Wednesday."
+  assert result["response"] == "Five shipped Wednesday."
+  assert result["user_turns"] == 2
+  assert result["conversation"] == [
+      {"role": "user", "text": "How many orders shipped?"},
+      {"role": "agent", "text": "Twelve orders shipped."},
+      {"role": "user", "text": "That is wrong; check Wednesday."},
+      {"role": "agent", "text": "Five shipped Wednesday."},
+  ]
+
+
+def test_remote_fallback_is_scoped_to_selected_invocation():
+  trace = Trace(
+      "t",
+      "remote-error",
+      [
+          user("Ask the remote agent", "first"),
+          row(
+              "A2A_INTERACTION",
+              {
+                  "artifacts": [
+                      {"parts": [{"kind": "text", "text": "Earlier result."}]}
+                  ],
+                  "metadata": {"adk_author": "remote-sales"},
+              },
+              inv="first",
+          ),
+          user("Now check the failed request", "failed"),
+          row("LLM_ERROR", {"error": "quota"}, inv="failed"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["question"] == "Now check the failed request"
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
 
 
 def test_overlapping_late_answer_keeps_its_own_question():
@@ -5898,6 +6012,7 @@ def test_overlapping_late_answer_keeps_its_own_question():
   assert result["conversation"] == [
       {"role": "user", "text": "How many Monday orders?"},
       {"role": "agent", "text": "Twelve Monday orders shipped."},
+      {"role": "user", "text": "How many Tuesday orders?"},
   ]
 
 
