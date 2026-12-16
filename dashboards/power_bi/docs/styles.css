@@ -129,7 +129,6 @@ main {
   background: var(--action-soft);
 }
 
-.surface-option[aria-current="page"],
 .surface-option[aria-pressed="true"] {
   color: white;
   background: var(--action);
@@ -569,7 +568,6 @@ summary {
     background: rgba(32, 33, 36, 0.82);
   }
 
-  .surface-option[aria-current="page"],
   .surface-option[aria-pressed="true"],
   .page-tab[aria-selected="true"],
   .button-primary {
@@ -588,6 +586,7 @@ summary {
   }
 
   input:focus {
+    border-color: var(--focus);
     box-shadow: 0 0 0 3px rgba(138, 180, 248, 0.2);
   }
 

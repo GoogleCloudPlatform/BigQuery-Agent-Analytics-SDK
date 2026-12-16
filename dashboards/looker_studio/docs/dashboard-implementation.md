@@ -28,7 +28,7 @@ credentials: Viewer**. This manual share gate cannot be encoded in a Linking
 API parameter.
 
 `docs/index.html` provides the standard-installation path without requiring a
-local CLI. It accepts a single **fully qualified BQAA table ID**
+local CLI. It accepts a single **BigQuery event table ID**
 (`project.dataset.table` — one input naming all three identifiers, #448),
 uses the ID's project segment as the billing project by default with an
 optional billing-project override, then constructs the same Linking API URL

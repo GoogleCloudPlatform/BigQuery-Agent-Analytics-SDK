@@ -3610,7 +3610,9 @@ emit({
     styles_css = (POWER_BI / "docs" / "styles.css").read_text(encoding="utf-8")
     assert ".preset-row" not in styles_css
     assert ".chip-button" not in styles_css
+    assert 'aria-current="page"' not in styles_css
     assert ".privacy a" in styles_css
     dark_section = styles_css.split("@media (prefers-color-scheme: dark)", 1)[1]
     assert ".card {" in dark_section
     assert "border-color: var(--line);" in dark_section
+    assert "border-color: var(--focus);" in dark_section

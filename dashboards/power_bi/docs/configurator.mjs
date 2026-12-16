@@ -56,6 +56,9 @@ export function normalizeProfile(value) {
   return String(value ?? "").trim().toLowerCase() === "bqca" ? "bqca" : "adk";
 }
 
+// Public configurator preview tabs use concise plain-English titles; the
+// downloaded PBIP report keeps the full canonical tab displayNames listed in
+// dashboards/power_bi/USER_MANUAL.md.
 export const BQCA_PREVIEW_PAGES = Object.freeze([
   {
     id: "token-consumption",
