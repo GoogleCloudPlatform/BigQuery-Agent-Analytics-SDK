@@ -64,12 +64,12 @@ from bigquery_agent_analytics.utils import strip_markdown_fences
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
+from .trace import _decode_row_attributes
 from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
 from .trace import _is_json_text
 from .trace import _is_missing
-from .trace import _is_zero_dimensional_numpy_array
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -128,24 +128,12 @@ class TraceEvent:
     if _is_json_text(row_content, content):
       try:
         content = json.loads(content)
-      except (json.JSONDecodeError, TypeError):
+      except (ValueError, TypeError, RecursionError):
         content = {"raw": content}
     if _is_missing(content):
       content = {}
 
-    row_attributes = row.get("attributes")
-    attributes = (
-        _from_numpy(row_attributes)
-        if _is_zero_dimensional_numpy_array(row_attributes)
-        else row_attributes
-    )
-    if _is_json_text(row_attributes, attributes):
-      try:
-        attributes = json.loads(attributes)
-      except (json.JSONDecodeError, TypeError):
-        attributes = {}
-    if not isinstance(attributes, dict):
-      attributes = {}
+    attributes = _decode_row_attributes(row.get("attributes"))
 
     event_type = row.get("event_type", "UNKNOWN")
     if not isinstance(event_type, str):

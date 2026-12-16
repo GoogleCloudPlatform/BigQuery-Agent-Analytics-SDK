@@ -129,8 +129,6 @@ function mountBqcaPage(href) {{
     "window-end-date": makeEl("window-end-date", {{ value: "auto" }}),
     "lookback-days": makeEl("lookback-days", {{ value: "90" }}),
     "use-storage-api": makeEl("use-storage-api", {{ checked: true }}),
-    "use-demo-fixture": makeEl("use-demo-fixture"),
-    "demo-preset-row": makeEl("demo-preset-row"),
     "bqca-table-hint": makeEl("bqca-table-hint", {{ hidden: true }}),
     "profile-adk": makeEl("profile-adk"),
     "profile-bqca": makeEl("profile-bqca"),
@@ -401,9 +399,60 @@ class TestBqcaSemanticModel:
     span_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
     assert any("prior measure" in e for e in span_errors), span_errors
 
+    for bad_span in (
+        "VAR _days = INT(_end - _start) + 1 + 1",
+        "VAR _days = INT(_end - _start) + 1.5",
+    ):
+      tmdl.write_text(
+          original.replace("VAR _days = INT(_end - _start) + 1", bad_span, 1),
+          encoding="utf-8",
+      )
+      extra_span_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+      assert any("prior measure" in e for e in extra_span_errs), extra_span_errs
+
+    for bad_bound in ("<= _start - 1 - 1", "<= _start - 1.5"):
+      tmdl.write_text(
+          original.replace("<= _start - 1", bad_bound, 1),
+          encoding="utf-8",
+      )
+      extra_bound_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+      assert any(
+          "prior measure" in e for e in extra_bound_errs
+      ), extra_bound_errs
+
+    tmdl.write_text(
+        original.replace(
+            "CALCULATE(COALESCE([Total Turns], 0),",
+            "CALCULATE(COALESCE([LLM Responses], 0),",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    prior_base_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "prior measure 'KPI Total Turns Prior'" in e for e in prior_base_errs
+    ), prior_base_errs
+
+    tmdl.write_text(
+        original.replace(
+            "VAR _prev = [KPI Total Turns Prior]",
+            "VAR _prev = [KPI LLM Responses Prior]",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    chg_base_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "KPI change measure 'KPI Total Turns Change %'" in e
+        for e in chg_base_errs
+    ), chg_base_errs
+
     tmdl.write_text(original, encoding="utf-8")
     rel_path = tmp_model / "definition" / "relationships.tmdl"
     rel_orig = rel_path.read_text(encoding="utf-8")
+
+    rel_path.write_text(rel_orig + "\tisActive: true\n", encoding="utf-8")
+    assert val_mod.validate_bqca_tmdl(power_bi_root=tmp_path) == []
 
     rel_path.write_text("", encoding="utf-8")
     empty_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
@@ -423,14 +472,116 @@ class TestBqcaSemanticModel:
         "BQCA relationships.tmdl" in e for e in wrong_rel_errors
     ), wrong_rel_errors
 
+    for bad_active in (
+        "false",
+        "flase",
+        "invalid",
+        "yes",
+        "0",
+        "True",
+        "false  # comment",
+        "",
+    ):
+      rel_path.write_text(
+          rel_orig + f"\tisActive: {bad_active}\n",
+          encoding="utf-8",
+      )
+      bad_active_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+      assert any("BQCA relationships.tmdl" in e for e in bad_active_errs), (
+          bad_active,
+          bad_active_errs,
+      )
+      if bad_active != "false":
+        assert any("invalid isActive value" in e for e in bad_active_errs), (
+            bad_active,
+            bad_active_errs,
+        )
+
+    # Case-variant isActive keys, duplicate keys, missing colons, and extra
+    # tab-indented relationship properties all fail closed.
+    for variant_key in ("IsActive", "ISACTIVE", "isactive"):
+      rel_path.write_text(
+          rel_orig + f"\t{variant_key}: false\n", encoding="utf-8"
+      )
+      var_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+      assert any("expected active relationship" in e for e in var_errs), (
+          variant_key,
+          var_errs,
+      )
+
     rel_path.write_text(
-        rel_orig + "\tisActive: false\n",
+        rel_orig + "\tisActive: false\n\tisActive: true\n",
         encoding="utf-8",
     )
-    inactive_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    dup_active_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
     assert any(
-        "BQCA relationships.tmdl" in e for e in inactive_rel_errors
-    ), inactive_rel_errors
+        "duplicate property 'isActive'" in e for e in dup_active_errs
+    ), dup_active_errs
+
+    rel_path.write_text(rel_orig + "\tisActive false\n", encoding="utf-8")
+    malformed_prop_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "malformed relationship property" in e for e in malformed_prop_errs
+    ), malformed_prop_errs
+
+    rel_path.write_text(
+        rel_orig + "\t// comment inside relationship\n", encoding="utf-8"
+    )
+    assert val_mod.validate_bqca_tmdl(power_bi_root=tmp_path) == []
+
+    rel_path.write_text(rel_orig + "\t/ stray single slash\n", encoding="utf-8")
+    slash_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "malformed relationship property" in e for e in slash_errs
+    ), slash_errs
+
+    # Unindented properties/stray lines (column 1 or before any relationship)
+    # must fail instead of silently ending the block.
+    rel_path.write_text(rel_orig + "isActive: false\n", encoding="utf-8")
+    unindented_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "unexpected relationship line 'isActive: false'" in e
+        for e in unindented_errs
+    ), unindented_errs
+
+    rel_path.write_text(
+        rel_orig + "/ unindented slash\n\tbad_prop_no_colon\n",
+        encoding="utf-8",
+    )
+    unindented_slash_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "unexpected relationship line '/ unindented slash'" in e
+        for e in unindented_slash_errs
+    ), unindented_slash_errs
+    assert any(
+        "malformed relationship property 'bad_prop_no_colon'" in e
+        for e in unindented_slash_errs
+    ), unindented_slash_errs
+
+    rel_path.write_text("strayHeader\n" + rel_orig, encoding="utf-8")
+    top_stray_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "unexpected relationship line 'strayHeader'" in e
+        for e in top_stray_errs
+    ), top_stray_errs
+
+    rel_path.write_text("orphanLine\n", encoding="utf-8")
+    stray_only_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "unexpected relationship line 'orphanLine'" in e
+        for e in stray_only_errs
+    ), stray_only_errs
+    assert any("found []" in e for e in stray_only_errs), stray_only_errs
+
+    rel_path.write_text(
+        rel_orig + "\tcrossFilteringBehavior: bothDirections\n",
+        encoding="utf-8",
+    )
+    extra_prop_errs = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
+    assert any(
+        "unexpected property 'crossFilteringBehavior'" in e
+        for e in extra_prop_errs
+    ), extra_prop_errs
 
     rel_path.unlink()
     missing_rel_errors = val_mod.validate_bqca_tmdl(power_bi_root=tmp_path)
@@ -446,6 +597,19 @@ class TestBqcaSemanticModel:
     spec_path = POWER_BI / "spec" / "bqca_semantic_model.yaml"
     base_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
 
+    # Explicit boolean is_active: true is accepted cleanly.
+    explicit_active_rel = {
+        "from_table": "bqca_events_v1",
+        "from_column": "event_date",
+        "to_table": "Date",
+        "to_column": "Date",
+        "is_active": True,
+    }
+    explicit_spec = {**base_spec, "relationships": [explicit_active_rel]}
+    assert "definition/relationships.tmdl" in pbip_model.build_bqca_model(
+        contracts, explicit_spec
+    )
+
     empty_spec = {**base_spec, "relationships": []}
     with pytest.raises(ValueError, match="BQCA relationships mismatch"):
       pbip_model.build_bqca_model(contracts, empty_spec)
@@ -459,6 +623,17 @@ class TestBqcaSemanticModel:
     bad_spec = {**base_spec, "relationships": [bad_rel_item]}
     with pytest.raises(ValueError, match="BQCA relationships mismatch"):
       pbip_model.build_bqca_model(contracts, bad_spec)
+
+    for bad_val in (False, 1, "true", None):
+      bad_active_rel = {**explicit_active_rel, "is_active": bad_val}
+      bad_active_spec = {**base_spec, "relationships": [bad_active_rel]}
+      with pytest.raises(ValueError, match="BQCA relationships mismatch"):
+        pbip_model.build_bqca_model(contracts, bad_active_spec)
+
+    extra_key_rel = {**explicit_active_rel, "extra": True}
+    extra_key_spec = {**base_spec, "relationships": [extra_key_rel]}
+    with pytest.raises(ValueError, match="BQCA relationships mismatch"):
+      pbip_model.build_bqca_model(contracts, extra_key_spec)
 
   def test_bqca_sql_parts_fails_closed_on_extra_where_predicate(self):
     pbip_model = _load_tool_module("pbip_model")
@@ -637,15 +812,34 @@ class TestBqcaSemanticModel:
         / "bqca_events_v1.tmdl"
     ).read_text(encoding="utf-8")
     by_name = {m["name"]: m["dax"] for m in val_mod._parse_tmdl_measures(tmdl)}
-    for prior_name in val_mod.BQCA_KPI_PRIOR_MEASURES:
-      dax = by_name[prior_name]
-      assert "REMOVEFILTERS('Date')" in dax, prior_name
-      assert val_mod.BQCA_KPI_PRIOR_SPAN_RE.search(dax), prior_name
-      assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(dax), prior_name
 
-    # Verify the pinned prior-period span formula (+ 1 inclusive day count)
-    # yields exact non-overlapping, equal-length prior intervals for 1-day
-    # and 90-day windows.
+    def _eval_prior_window_from_dax(
+        dax_expr: str, start: datetime.date, end: datetime.date
+    ) -> tuple[int, datetime.date, datetime.date]:
+      span_m = re.search(
+          r"VAR\s+_days\s*=\s*INT\(_end\s*-\s*_start\)(.*?)\bRETURN\b",
+          dax_expr,
+      )
+      assert span_m is not None, dax_expr
+      offset_tokens = re.findall(r"[+-]\s*[0-9]+(?:\.[0-9]+)?", span_m.group(1))
+      span_remainder = re.sub(
+          r"[+-]\s*[0-9]+(?:\.[0-9]+)?", "", span_m.group(1)
+      ).strip()
+      assert span_remainder == "", span_m.group(1)
+      span_offset = sum(float(tok.replace(" ", "")) for tok in offset_tokens)
+      bound_m = re.search(
+          r"'Date'\[Date\]\s*>=\s*_start\s*-\s*_days\s*&&\s*"
+          r"'Date'\[Date\]\s*<=\s*_start(.*?)(?:\)|$)",
+          dax_expr,
+      )
+      assert bound_m is not None, dax_expr
+      bound_tokens = re.findall(r"[+-]\s*[0-9]+(?:\.[0-9]+)?", bound_m.group(1))
+      bound_offset = sum(float(tok.replace(" ", "")) for tok in bound_tokens)
+      days = (end - start).days + span_offset
+      prev_start = start - datetime.timedelta(days=days)
+      prev_end = start + datetime.timedelta(days=bound_offset)
+      return int(days), prev_start, prev_end
+
     interval_cases = [
         (
             datetime.date(2026, 10, 8),
@@ -662,21 +856,69 @@ class TestBqcaSemanticModel:
             datetime.date(2026, 7, 10),
         ),
     ]
-    for (
-        start,
-        end,
-        expected_days,
-        exp_prev_start,
-        exp_prev_end,
-    ) in interval_cases:
-      days = (end - start).days + 1
-      prev_start = start - datetime.timedelta(days=days)
-      prev_end = start - datetime.timedelta(days=1)
-      assert days == expected_days
-      assert prev_start == exp_prev_start
-      assert prev_end == exp_prev_end
-      assert (prev_end - prev_start).days + 1 == days
-      assert prev_end < start
+    expected_kpi_names = set(val_mod.BQCA_KPI_SCORECARDS.values())
+    assert len(expected_kpi_names) == 6
+    expected_prior_names = {f"{name} Prior" for name in expected_kpi_names}
+    expected_change_names = {f"{name} Change %" for name in expected_kpi_names}
+    assert set(val_mod.BQCA_KPI_PRIOR_MEASURES) == expected_prior_names
+    assert set(val_mod.BQCA_KPI_PRIOR_DAX) == expected_prior_names
+    assert set(val_mod.BQCA_KPI_CHANGE_DAX) == expected_change_names
+    assert set(val_mod.BQCA_KPI_WRAPPER_MEASURES) == expected_kpi_names
+
+    for prior_name in sorted(expected_prior_names):
+      dax = by_name[prior_name]
+      assert "REMOVEFILTERS('Date')" in dax, prior_name
+      assert val_mod.BQCA_KPI_PRIOR_SPAN_RE.search(dax), prior_name
+      assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(dax), prior_name
+      assert dax == val_mod.BQCA_KPI_PRIOR_DAX[prior_name], prior_name
+      for (
+          start,
+          end,
+          expected_days,
+          exp_prev_start,
+          exp_prev_end,
+      ) in interval_cases:
+        days, prev_start, prev_end = _eval_prior_window_from_dax(
+            dax, start, end
+        )
+        assert days == expected_days, prior_name
+        assert prev_start == exp_prev_start, prior_name
+        assert prev_end == exp_prev_end, prior_name
+        assert (prev_end - prev_start).days + 1 == days, prior_name
+        assert prev_end < start, prior_name
+
+    # Directly pin span and window regex end-anchors against trailing terms.
+    base_prior = by_name["KPI Total Turns Prior"]
+    for bad_span_dax in (
+        base_prior.replace(
+            "INT(_end - _start) + 1", "INT(_end - _start) + 1 + 1"
+        ),
+        base_prior.replace(
+            "INT(_end - _start) + 1", "INT(_end - _start) + 1.5"
+        ),
+    ):
+      assert val_mod.BQCA_KPI_PRIOR_SPAN_RE.search(bad_span_dax) is None
+    for bad_win_dax in (
+        base_prior.replace("<= _start - 1", "<= _start - 1 - 1"),
+        base_prior.replace("<= _start - 1", "<= _start - 1.5"),
+    ):
+      assert val_mod.BQCA_KPI_PRIOR_WINDOW_RE.search(bad_win_dax) is None
+
+    # Prove the parsed-DAX evaluator detects a mutated + 1 + 1 prior span.
+    mutated_prior = base_prior.replace(
+        "INT(_end - _start) + 1", "INT(_end - _start) + 1 + 1", 1
+    )
+    mut_days, _, _ = _eval_prior_window_from_dax(
+        mutated_prior,
+        datetime.date(2026, 10, 8),
+        datetime.date(2026, 10, 8),
+    )
+    assert mut_days == 2
+
+    for chg_name in sorted(expected_change_names):
+      assert (
+          by_name[chg_name] == val_mod.BQCA_KPI_CHANGE_DAX[chg_name]
+      ), chg_name
 
     for top_name, top_n in val_mod.BQCA_TOP_N_CHART_MEASURES.items():
       dax = by_name[top_name]
@@ -686,8 +928,10 @@ class TestBqcaSemanticModel:
       assert by_name[count_name] == expected_dax, count_name
     for base_name, expected_dax in val_mod.BQCA_BASE_MEASURES.items():
       assert by_name[base_name] == expected_dax, base_name
-    for wrap_name, expected_dax in val_mod.BQCA_KPI_WRAPPER_MEASURES.items():
-      assert by_name[wrap_name] == expected_dax, wrap_name
+    for wrap_name in sorted(expected_kpi_names):
+      assert (
+          by_name[wrap_name] == val_mod.BQCA_KPI_WRAPPER_MEASURES[wrap_name]
+      ), wrap_name
     models_dax = by_name["Top 15 Models by Tokens"]
     reasons_dax = by_name["Top 15 Suggestion Reasons"]
     assert "NOT ISBLANK('bqca_events_v1'[model_version])" not in models_dax
@@ -1053,7 +1297,277 @@ class TestBqcaReportParity:
     assert any(
         "BQCA report window filter values" in e for e in null_errors
     ), null_errors
+
+    # Mixed / extra non-literal In.Values entries alongside 'Current' fail.
+    mixed_values_cases = [
+        [[{"Literal": {"Value": "'Current'"}}], [{"Literal": None}]],
+        [
+            [{"Literal": {"Value": "'Current'"}}],
+            [{"Column": {"Property": "Window"}}],
+        ],
+        [[{"Literal": {"Value": "'Current'"}}, {"Literal": None}]],
+    ]
+    for bad_values in mixed_values_cases:
+      mixed_obj = json.loads(report_orig)
+      mixed_win = next(
+          f
+          for f in mixed_obj["filterConfig"]["filters"]
+          if f.get("name") == "bqaa-report-window"
+      )
+      mixed_win["filter"]["Where"][0]["Condition"]["In"]["Values"] = bad_values
+      report_path.write_text(
+          json.dumps(mixed_obj, indent=2) + "\n", encoding="utf-8"
+      )
+      mixed_errs = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+      assert any("BQCA report window filter values" in e for e in mixed_errs), (
+          bad_values,
+          mixed_errs,
+      )
+      # Valid Expressions must not emit a contradictory predicate-target error.
+      assert not any(
+          "BQCA report window predicate targets" in e for e in mixed_errs
+      ), (bad_values, mixed_errs)
+
+    # Extra Where clauses, extra Expressions, duplicate From aliases, and extra
+    # keys on Condition/Where/In/Literal all fail cleanly.
+    def _mutate_win_filter(mutator):
+      m_obj = json.loads(report_orig)
+      m_win = next(
+          f
+          for f in m_obj["filterConfig"]["filters"]
+          if f.get("name") == "bqaa-report-window"
+      )
+      mutator(m_win["filter"])
+      report_path.write_text(
+          json.dumps(m_obj, indent=2) + "\n", encoding="utf-8"
+      )
+      return val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+
+    extra_where_errs = _mutate_win_filter(
+        lambda flt: flt["Where"].append(flt["Where"][0])
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_where_errs
+    ), extra_where_errs
+
+    extra_expr_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"].append(
+            flt["Where"][0]["Condition"]["In"]["Expressions"][0]
+        )
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_expr_errs
+    ), extra_expr_errs
+    assert not any(
+        "BQCA report window filter values" in e for e in extra_expr_errs
+    ), extra_expr_errs
+
+    extra_cond_key_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"].__setitem__("Extra", {})
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_cond_key_errs
+    ), extra_cond_key_errs
+
+    extra_in_key_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"].__setitem__("Table", "x")
+    )
+    assert any(
+        "BQCA report window predicate targets" in e for e in extra_in_key_errs
+    ), extra_in_key_errs
+
+    extra_lit_key_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"]["Values"][0][0][
+            "Literal"
+        ].__setitem__("Extra", 1)
+    )
+    assert any(
+        "BQCA report window filter values" in e for e in extra_lit_key_errs
+    ), extra_lit_key_errs
+
+    for label, extra_mutator in (
+        ("filter", lambda flt: flt.__setitem__("Extra", 1)),
+        ("where", lambda flt: flt["Where"][0].__setitem__("Extra", 1)),
+        (
+            "expr",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][
+                0
+            ].__setitem__("Extra", 1),
+        ),
+        (
+            "column",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][0][
+                "Column"
+            ].__setitem__("Extra", 1),
+        ),
+        (
+            "col_expr",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][0][
+                "Column"
+            ]["Expression"].__setitem__("Extra", 1),
+        ),
+        (
+            "src_ref",
+            lambda flt: flt["Where"][0]["Condition"]["In"]["Expressions"][0][
+                "Column"
+            ]["Expression"]["SourceRef"].__setitem__("Extra", 1),
+        ),
+    ):
+      ek_errs = _mutate_win_filter(extra_mutator)
+      assert any(
+          "BQCA report window predicate targets" in e for e in ek_errs
+      ), (label, ek_errs)
+
+    extra_val_item_errs = _mutate_win_filter(
+        lambda flt: flt["Where"][0]["Condition"]["In"]["Values"][0][
+            0
+        ].__setitem__("Extra", 1)
+    )
+    assert any(
+        "BQCA report window filter values" in e for e in extra_val_item_errs
+    ), extra_val_item_errs
+
+    dup_from_after_errs = _mutate_win_filter(
+        lambda flt: flt["From"].append(
+            {"Name": "a", "Entity": "bqca_events_v1"}
+        )
+    )
+    assert any(
+        "invalid or duplicate From entries" in e for e in dup_from_after_errs
+    ), dup_from_after_errs
+    assert not any(
+        "BQCA report window predicate targets" in e for e in dup_from_after_errs
+    ), dup_from_after_errs
+
+    dup_from_before_errs = _mutate_win_filter(
+        lambda flt: flt["From"].insert(
+            0, {"Name": "a", "Entity": "bqca_events_v1"}
+        )
+    )
+    assert any(
+        "invalid or duplicate From entries" in e for e in dup_from_before_errs
+    ), dup_from_before_errs
+
+    # Truthy non-bool visibility/lock flags on bqaa-report-window are rejected.
+    for flag_key, bad_val in (
+        ("isHiddenInViewMode", 1),
+        ("isLockedInViewMode", "true"),
+    ):
+      m_obj = json.loads(report_orig)
+      m_win = next(
+          flt
+          for flt in m_obj["filterConfig"]["filters"]
+          if flt.get("name") == "bqaa-report-window"
+      )
+      m_win[flag_key] = bad_val
+      report_path.write_text(
+          json.dumps(m_obj, indent=2) + "\n", encoding="utf-8"
+      )
+      flag_errs = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+      assert any(
+          "BQCA report window filter must be hidden and locked" in e
+          for e in flag_errs
+      ), (flag_key, flag_errs)
     report_path.write_text(report_orig, encoding="utf-8")
+
+    # ADK validate_parity also rejects truthy non-bool visibility/lock flags.
+    adk_report_path = (
+        tmp_pbi / "BQAA_Agent_Analytics.Report" / "definition" / "report.json"
+    )
+    adk_report_orig = adk_report_path.read_text(encoding="utf-8")
+    for flag_key, bad_val, expected_err in (
+        ("isHiddenInViewMode", 1, "Report window filter not hidden"),
+        ("isLockedInViewMode", "true", "Report window filter not locked"),
+    ):
+      a_obj = json.loads(adk_report_orig)
+      a_win = next(
+          flt
+          for flt in a_obj["filterConfig"]["filters"]
+          if flt.get("name") == "bqaa-report-window"
+      )
+      a_win[flag_key] = bad_val
+      adk_report_path.write_text(
+          json.dumps(a_obj, indent=2) + "\n", encoding="utf-8"
+      )
+      adk_flag_errs = val_mod.validate_parity(power_bi_root=tmp_pbi)
+      assert expected_err in adk_flag_errs, (flag_key, adk_flag_errs)
+    adk_report_path.write_text(adk_report_orig, encoding="utf-8")
+
+    # Missing bqca_events_v1.tmdl reports an explicit error instead of skipping
+    # the scorecard parity cross-check.
+    tmdl_path.unlink()
+    missing_tmdl_errs = val_mod.validate_bqca_parity(power_bi_root=tmp_pbi)
+    assert any(
+        "BQCA model missing tables/bqca_events_v1.tmdl" in e
+        for e in missing_tmdl_errs
+    ), missing_tmdl_errs
+    tmdl_path.write_text(tmdl_orig, encoding="utf-8")
+
+    # Incomplete, duplicated, or malformed contract scorecards fail parity.
+    tmp_looker = tmp_path / "looker_studio"
+    shutil.copytree(LOOKER, tmp_looker)
+    contract_path = tmp_looker / "spec" / "bqca_product_contract.yaml"
+    contract_orig = contract_path.read_text(encoding="utf-8")
+    contract_data = yaml.safe_load(contract_orig)
+
+    dropped = json.loads(json.dumps(contract_data))
+    dropped["pages"][0]["scorecards"] = [
+        sc
+        for sc in dropped["pages"][0]["scorecards"]
+        if sc["id"] != "kpi_output_tokens"
+    ]
+    contract_path.write_text(yaml.safe_dump(dropped), encoding="utf-8")
+    drop_errs = val_mod.validate_bqca_parity(
+        power_bi_root=tmp_pbi, looker_root=tmp_looker
+    )
+    assert any(
+        "BQCA contract scorecards mismatch" in e and "kpi_output_tokens" in e
+        for e in drop_errs
+    ), drop_errs
+
+    duped = json.loads(json.dumps(contract_data))
+    duped["pages"][0]["scorecards"].append(duped["pages"][0]["scorecards"][0])
+    contract_path.write_text(yaml.safe_dump(duped), encoding="utf-8")
+    dup_errs = val_mod.validate_bqca_parity(
+        power_bi_root=tmp_pbi, looker_root=tmp_looker
+    )
+    assert any(
+        "duplicate scorecard 'kpi_total_tokens'" in e for e in dup_errs
+    ), dup_errs
+
+    malformed = json.loads(json.dumps(contract_data))
+    malformed["pages"][0]["scorecards"].append(None)
+    malformed["pages"][0]["scorecards"].append(
+        {"id": ["unhashable"], "field": "x", "aggregation": "SUM"}
+    )
+    contract_path.write_text(yaml.safe_dump(malformed), encoding="utf-8")
+    mal_errs = val_mod.validate_bqca_parity(
+        power_bi_root=tmp_pbi, looker_root=tmp_looker
+    )
+    assert any(
+        "scorecard entry must be a dict" in e for e in mal_errs
+    ), mal_errs
+    assert any("scorecard has invalid fields" in e for e in mal_errs), mal_errs
+
+    non_list_scs = json.loads(json.dumps(contract_data))
+    non_list_scs["pages"][0]["scorecards"] = "not-a-list"
+    contract_path.write_text(yaml.safe_dump(non_list_scs), encoding="utf-8")
+    nl_errs = val_mod.validate_bqca_parity(
+        power_bi_root=tmp_pbi, looker_root=tmp_looker
+    )
+    assert any("scorecards must be a list" in e for e in nl_errs), nl_errs
+
+    # Explicit null scorecards on Page 7 (0 scorecards expected) must fail.
+    null_scs = json.loads(json.dumps(contract_data))
+    null_scs["pages"][6]["scorecards"] = None
+    contract_path.write_text(yaml.safe_dump(null_scs), encoding="utf-8")
+    null_sc_errs = val_mod.validate_bqca_parity(
+        power_bi_root=tmp_pbi, looker_root=tmp_looker
+    )
+    assert any(
+        "scorecards must be a list" in e for e in null_sc_errs
+    ), null_sc_errs
+    contract_path.write_text(contract_orig, encoding="utf-8")
 
     # Unlisted chart visual (not present in BQCA_CHART_MEASURES) is rejected.
     shrunk_charts = {
@@ -1073,15 +1587,18 @@ class TestBqcaReportParity:
       self, tmp_path
   ):
     val_mod = _load_tool_module("validate_pbip")
-    assert val_mod.validate_schemas(tmp_path, profile="typo") == [
-        "Unsupported profile: 'typo'"
-    ]
-    with mock.patch.object(val_mod, "validate_schemas") as mock_vs:
-      run_errs = val_mod.run_validation(
-          schemas_dir=str(tmp_path), skip_schemas=False, profile="typo"
+    for bad_prof in ("typo", ["bqca"], {"bqca"}, None, 123):
+      expected_err = [f"Unsupported profile: {bad_prof!r}"]
+      assert val_mod.validate_schemas(tmp_path, profile=bad_prof) == (
+          expected_err
       )
-    assert run_errs == ["Unsupported profile: 'typo'"]
-    mock_vs.assert_not_called()
+      assert val_mod.validate_drift(profile=bad_prof) == expected_err
+      with mock.patch.object(val_mod, "validate_schemas") as mock_vs:
+        run_errs = val_mod.run_validation(
+            schemas_dir=str(tmp_path), skip_schemas=False, profile=bad_prof
+        )
+      assert run_errs == expected_err
+      mock_vs.assert_not_called()
 
     # Offline verification of profile="all" expansion with mocked schema lock.
     schemas_dir = tmp_path / "schemas"
@@ -1145,6 +1662,882 @@ class TestBqcaReportParity:
           )
           == []
       )
+
+      # Dual-profile root, standalone BQCA root, extracted ZIP layout (with
+      # __MACOSX noise), single .Report theme check, and empty/unrelated dir.
+      assert val_mod.validate_json_schemas(tmp_pbi, schemas_dir) == []
+
+      adk_def = tmp_pbi / "BQAA_Agent_Analytics.Report" / "definition"
+      assert val_mod.validate_json_schemas(adk_def, schemas_dir) == []
+
+      solo_bqca = tmp_path / "solo_bqca"
+      solo_bqca.mkdir()
+      shutil.copy2(
+          POWER_BI / "BQAA_BQCA_Analytics.pbip",
+          solo_bqca / "BQAA_BQCA_Analytics.pbip",
+      )
+      shutil.copytree(
+          POWER_BI / "BQAA_BQCA_Analytics.SemanticModel",
+          solo_bqca / "BQAA_BQCA_Analytics.SemanticModel",
+      )
+      shutil.copytree(
+          POWER_BI / "BQAA_BQCA_Analytics.Report",
+          solo_bqca / "BQAA_BQCA_Analytics.Report",
+      )
+      assert val_mod.validate_json_schemas(solo_bqca, schemas_dir) == []
+
+      # Extracted ZIP puts the project one directory down (+ __MACOSX noise).
+      extracted_bqca = tmp_path / "extracted_bqca"
+      shutil.copytree(solo_bqca, extracted_bqca / "BQAA_BQCA_Analytics")
+      macos_noise = extracted_bqca / "__MACOSX"
+      macos_noise.mkdir()
+      (macos_noise / "junk.json").write_text("{}", encoding="utf-8")
+      assert val_mod.validate_json_schemas(extracted_bqca, schemas_dir) == []
+      assert (
+          val_mod.validate_schemas(
+              schemas_dir, power_bi_root=extracted_bqca, profile="bqca"
+          )
+          == []
+      )
+
+      # Single .Report root validates theme JSON (BQAA.json) as well, and
+      # RegisteredResources subtree with malformed BQAA.json fails closed.
+      solo_rep = solo_bqca / "BQAA_BQCA_Analytics.Report"
+      theme_file = (
+          solo_rep / "StaticResources" / "RegisteredResources" / "BQAA.json"
+      )
+      theme_orig = theme_file.read_text(encoding="utf-8")
+      theme_file.write_text(json.dumps({"name": "Bad"}), encoding="utf-8")
+      rep_theme_errs = val_mod.validate_json_schemas(solo_rep, schemas_dir)
+      assert any(
+          "Theme missing key" in e for e in rep_theme_errs
+      ), rep_theme_errs
+      reg_dir = solo_rep / "StaticResources" / "RegisteredResources"
+      reg_theme_errs = val_mod.validate_json_schemas(reg_dir, schemas_dir)
+      assert any(
+          "Theme missing key" in e for e in reg_theme_errs
+      ), reg_theme_errs
+      bad_theme = {
+          "name": "Bad",
+          "dataColors": [None],
+          "foreground": "#000000",
+          "background": "#FFFFFF",
+          "tableAccent": "#000000",
+      }
+      theme_file.write_text(json.dumps(bad_theme), encoding="utf-8")
+      null_color_errs = val_mod.validate_json_schemas(solo_rep, schemas_dir)
+      assert any("invalid hex" in e for e in null_color_errs), null_color_errs
+      bad_theme["dataColors"] = "#112233"
+      theme_file.write_text(json.dumps(bad_theme), encoding="utf-8")
+      non_list_color_errs = val_mod.validate_json_schemas(solo_rep, schemas_dir)
+      assert any(
+          "Theme dataColors must be a list" in e for e in non_list_color_errs
+      ), non_list_color_errs
+      theme_file.write_text(theme_orig, encoding="utf-8")
+
+      # __MACOSX inside a valid .Report folder is skipped even with broken JSON.
+      rep_macos = solo_rep / "__MACOSX"
+      rep_macos.mkdir()
+      (rep_macos / "broken.json").write_text("{not-json", encoding="utf-8")
+      assert val_mod.validate_json_schemas(solo_rep, schemas_dir) == []
+      shutil.rmtree(rep_macos)
+
+      # Direct .Report / .SemanticModel item dirs and deeper subtrees work in
+      # BOTH validate_schemas and validate_json_schemas, and enforce profile.
+      adk_rep_dir = tmp_pbi / "BQAA_Agent_Analytics.Report"
+      adk_model_dir = tmp_pbi / "BQAA_Agent_Analytics.SemanticModel"
+      bqca_rep_dir = tmp_pbi / "BQAA_BQCA_Analytics.Report"
+      bqca_model_dir = tmp_pbi / "BQAA_BQCA_Analytics.SemanticModel"
+      for item_dir, prof, other_prof in (
+          (adk_rep_dir, "adk", "bqca"),
+          (adk_model_dir, "adk", "bqca"),
+          (bqca_rep_dir, "bqca", "adk"),
+          (bqca_model_dir, "bqca", "adk"),
+          (adk_def, "adk", "bqca"),
+          (bqca_rep_dir / "definition" / "pages", "bqca", "adk"),
+      ):
+        assert (
+            val_mod.validate_schemas(
+                schemas_dir, power_bi_root=item_dir, profile=prof
+            )
+            == []
+        ), (item_dir, prof)
+        assert (
+            val_mod.validate_json_schemas(item_dir, schemas_dir, profile=prof)
+            == []
+        ), (item_dir, prof)
+        for fn in (
+            lambda d=item_dir, p=other_prof: val_mod.validate_schemas(
+                schemas_dir, power_bi_root=d, profile=p
+            ),
+            lambda d=item_dir, p=other_prof: val_mod.validate_json_schemas(
+                d, schemas_dir, profile=p
+            ),
+        ):
+          mismatch_errs = fn()
+          assert any(
+              f"belongs to profile {prof!r}, expected {other_prof!r}" in e
+              for e in mismatch_errs
+          ), (item_dir, mismatch_errs)
+        for fn in (
+            lambda d=item_dir: val_mod.validate_schemas(
+                schemas_dir, power_bi_root=d, profile="all"
+            ),
+            lambda d=item_dir: val_mod.validate_json_schemas(
+                d, schemas_dir, profile="all"
+            ),
+        ):
+          all_sub_errs = fn()
+          assert any(
+              "profile 'all' requires a project root" in e for e in all_sub_errs
+          ), (item_dir, all_sub_errs)
+
+      # Relative "." inside visuals/ and inside a .Report dir both resolve.
+      visuals_dir = (
+          adk_rep_dir / "definition" / "pages" / "token-consumption" / "visuals"
+      )
+      orig_cwd = os.getcwd()
+      try:
+        os.chdir(visuals_dir)
+        assert val_mod.validate_json_schemas(Path("."), schemas_dir) == []
+        assert (
+            val_mod.validate_json_schemas(Path("."), schemas_dir, profile="adk")
+            == []
+        )
+        rel_mismatch = val_mod.validate_json_schemas(
+            Path("."), schemas_dir, profile="bqca"
+        )
+        assert any(
+            "belongs to profile 'adk', expected 'bqca'" in e
+            for e in rel_mismatch
+        ), rel_mismatch
+        os.chdir(bqca_rep_dir)
+        assert val_mod.validate_json_schemas(Path("."), schemas_dir) == []
+        assert (
+            val_mod.validate_schemas(
+                schemas_dir, power_bi_root=Path("."), profile="bqca"
+            )
+            == []
+        )
+        rep_rel_mismatch = val_mod.validate_json_schemas(
+            Path("."), schemas_dir, profile="adk"
+        )
+        assert any(
+            "belongs to profile 'bqca', expected 'adk'" in e
+            for e in rep_rel_mismatch
+        ), rep_rel_mismatch
+      finally:
+        os.chdir(orig_cwd)
+
+      # Case-insensitive item paths (macOS/Windows) enforce profile matching
+      # and report/model entry-point checks just like canonical-cased paths.
+      lower_rep = tmp_path / "case_check" / "bqaa_bqca_analytics.report"
+      shutil.copytree(bqca_rep_dir, lower_rep)
+      assert (
+          val_mod.validate_json_schemas(lower_rep, schemas_dir, profile="bqca")
+          == []
+      )
+      for lower_target in (lower_rep, lower_rep / "definition"):
+        lower_mismatch = val_mod.validate_json_schemas(
+            lower_target, schemas_dir, profile="adk"
+        )
+        assert any(
+            "belongs to profile 'bqca', expected 'adk'" in e
+            for e in lower_mismatch
+        ), (lower_target, lower_mismatch)
+      (lower_rep / "definition" / "version.json").unlink()
+      lower_no_ver = val_mod.validate_json_schemas(lower_rep, schemas_dir)
+      assert any(
+          "missing definition/version.json" in e for e in lower_no_ver
+      ), lower_no_ver
+      lower_model = (
+          tmp_path / "case_check" / "bqaa_bqca_analytics.semanticmodel"
+      )
+      shutil.copytree(bqca_model_dir, lower_model)
+      (lower_model / "definition.pbism").unlink()
+      lower_no_pbism = val_mod.validate_json_schemas(lower_model, schemas_dir)
+      assert any(
+          "missing definition.pbism" in e for e in lower_no_pbism
+      ), lower_no_pbism
+
+      # Symlinks (neutral, item-shaped, nested, and cross-profile) resolve
+      # target profiles & entry points, while a real nested custom item stops.
+      neutral_link = tmp_path / "neutral_report_link"
+      try:
+        neutral_link.symlink_to(bqca_rep_dir, target_is_directory=True)
+        symlinks_ok = True
+      except OSError:
+        symlinks_ok = False
+      if symlinks_ok:
+        link_mismatch = val_mod.validate_json_schemas(
+            neutral_link, schemas_dir, profile="adk"
+        )
+        assert any(
+            "belongs to profile 'bqca', expected 'adk'" in e
+            for e in link_mismatch
+        ), link_mismatch
+
+        item_shaped_link = tmp_path / "Current.Report"
+        item_shaped_link.symlink_to(bqca_rep_dir, target_is_directory=True)
+        item_link_mismatch = val_mod.validate_json_schemas(
+            item_shaped_link, schemas_dir, profile="adk"
+        )
+        assert any(
+            "belongs to profile 'bqca', expected 'adk'" in e
+            for e in item_link_mismatch
+        ), item_link_mismatch
+
+        wrapper_dir = tmp_path / "wrapper.Report"
+        wrapper_dir.mkdir()
+        wrapped_link = wrapper_dir / "neutral"
+        wrapped_link.symlink_to(bqca_rep_dir, target_is_directory=True)
+        wrapped_mismatch = val_mod.validate_json_schemas(
+            wrapped_link, schemas_dir, profile="adk"
+        )
+        assert any(
+            "belongs to profile 'bqca', expected 'adk'" in e
+            for e in wrapped_mismatch
+        ), wrapped_mismatch
+
+        cross_prof_link = (
+            tmp_path / "cross_prof" / "BQAA_Agent_Analytics.Report"
+        )
+        cross_prof_link.parent.mkdir()
+        cross_prof_link.symlink_to(bqca_rep_dir, target_is_directory=True)
+        for prof_arg in (None, "adk", "bqca"):
+          cross_errs = val_mod.validate_json_schemas(
+              cross_prof_link, schemas_dir, profile=prof_arg
+          )
+          assert any("conflicting item profiles" in e for e in cross_errs), (
+              prof_arg,
+              cross_errs,
+          )
+
+        conflict_type_link = (
+            tmp_path / "conflict_link" / "BQAA_BQCA_Analytics.SemanticModel"
+        )
+        conflict_type_link.parent.mkdir()
+        conflict_type_link.symlink_to(bqca_rep_dir, target_is_directory=True)
+        conflict_link_errs = val_mod.validate_json_schemas(
+            conflict_type_link, schemas_dir, profile="bqca"
+        )
+        assert any(
+            "conflicting PBIP item markers" in e for e in conflict_link_errs
+        ), conflict_link_errs
+
+        # Symlink pointing to broken report enforces entry points through link.
+        broken_rep_target = (
+            tmp_path / "broken_target" / "BQAA_BQCA_Analytics.Report"
+        )
+        shutil.copytree(bqca_rep_dir, broken_rep_target)
+        (broken_rep_target / "definition" / "version.json").unlink()
+        broken_link = tmp_path / "broken_neutral_link"
+        broken_link.symlink_to(broken_rep_target, target_is_directory=True)
+        broken_link_errs = val_mod.validate_json_schemas(
+            broken_link, schemas_dir
+        )
+        assert any(
+            "missing definition/version.json" in e for e in broken_link_errs
+        ), broken_link_errs
+
+      nested_custom = tmp_path / "BQAA_Agent_Analytics.Report" / "Custom.Report"
+      shutil.copytree(bqca_rep_dir, nested_custom)
+      assert (
+          val_mod.validate_json_schemas(
+              nested_custom, schemas_dir, profile="bqca"
+          )
+          == []
+      )
+
+      # Explicit .SemanticModel folder containing report files (definition.pbir)
+      # fails with a conflicting-marker error instead of passing as a report.
+      model_with_report = (
+          tmp_path / "conflict_dir" / "BQAA_BQCA_Analytics.SemanticModel"
+      )
+      shutil.copytree(bqca_rep_dir, model_with_report)
+      conflict_errs = val_mod.validate_json_schemas(
+          model_with_report, schemas_dir, profile="bqca"
+      )
+      assert any(
+          "conflicting PBIP item markers" in e for e in conflict_errs
+      ), conflict_errs
+
+      # Project-mode conflicting PBIP item markers fail in both item folders.
+      proj_conflict = tmp_path / "proj_conflict"
+      shutil.copytree(solo_bqca, proj_conflict)
+      rep_pbism = (
+          proj_conflict / "BQAA_BQCA_Analytics.Report" / "definition.pbism"
+      )
+      rep_pbism.write_text("{}", encoding="utf-8")
+      proj_rep_conf = val_mod.validate_json_schemas(proj_conflict, schemas_dir)
+      assert any(
+          "conflicting PBIP item markers" in e for e in proj_rep_conf
+      ), proj_rep_conf
+      rep_pbism.unlink()
+      mod_pbir = (
+          proj_conflict
+          / "BQAA_BQCA_Analytics.SemanticModel"
+          / "definition.pbir"
+      )
+      mod_pbir.write_text("{}", encoding="utf-8")
+      proj_mod_conf = val_mod.validate_json_schemas(proj_conflict, schemas_dir)
+      assert any(
+          "conflicting PBIP item markers" in e for e in proj_mod_conf
+      ), proj_mod_conf
+      mod_pbir.unlink()
+
+      # Custom theme logical name vs file path: distinct name & path pass,
+      # missing mapped path fails, unregistered name fails, and invalid/escaped
+      # resource paths are rejected without crashing.
+      theme_map_rep = tmp_path / "theme_map.Report"
+      shutil.copytree(bqca_rep_dir, theme_map_rep)
+      tm_rj = theme_map_rep / "definition" / "report.json"
+      tm_obj = json.loads(tm_rj.read_text(encoding="utf-8"))
+      tm_obj["resourcePackages"][0]["items"][0]["name"] = "CorporateTheme"
+      tm_obj["themeCollection"]["customTheme"]["name"] = "CorporateTheme"
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      assert val_mod.validate_json_schemas(theme_map_rep, schemas_dir) == []
+
+      # Distinct theme filename (not BQAA.json) validates structurally in both
+      # direct .Report and full-project modes, including uppercase extensions.
+      reg_dir_tm = theme_map_rep / "StaticResources" / "RegisteredResources"
+      valid_theme_text = (reg_dir_tm / "BQAA.json").read_text(encoding="utf-8")
+      (reg_dir_tm / "BQAA.json").unlink()
+
+      theme_map_proj = tmp_path / "theme_map_proj"
+      shutil.copytree(solo_bqca, theme_map_proj)
+      proj_rep = theme_map_proj / "BQAA_BQCA_Analytics.Report"
+      proj_reg = proj_rep / "StaticResources" / "RegisteredResources"
+      proj_rj = proj_rep / "definition" / "report.json"
+      (proj_reg / "BQAA.json").unlink()
+
+      malformed_theme = {
+          "name": "BadCustom",
+          "dataColors": [None],
+          "background": "#FFFFFF",
+          "tableAccent": "#000000",
+      }
+      for theme_filename in ("corporate.json", "Corporate.JSON"):
+        tm_obj["resourcePackages"][0]["items"][0]["path"] = theme_filename
+        tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+        proj_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+
+        (reg_dir_tm / theme_filename).write_text(
+            json.dumps(malformed_theme), encoding="utf-8"
+        )
+        (proj_reg / theme_filename).write_text(
+            json.dumps(malformed_theme), encoding="utf-8"
+        )
+        expected_rel = f"StaticResources/RegisteredResources/{theme_filename}"
+        for label_mode, root_target in (
+            ("direct", theme_map_rep),
+            ("project", theme_map_proj),
+        ):
+          bad_tm_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          err_ctx = (label_mode, theme_filename, bad_tm_errs)
+          assert any(
+              expected_rel in e and "Theme missing key" in e
+              for e in bad_tm_errs
+          ), err_ctx
+          assert any(
+              expected_rel in e and "invalid hex" in e for e in bad_tm_errs
+          ), err_ctx
+
+        (reg_dir_tm / theme_filename).write_text(
+            valid_theme_text, encoding="utf-8"
+        )
+        (proj_reg / theme_filename).write_text(
+            valid_theme_text, encoding="utf-8"
+        )
+        assert val_mod.validate_json_schemas(theme_map_rep, schemas_dir) == []
+        assert val_mod.validate_json_schemas(theme_map_proj, schemas_dir) == []
+        (reg_dir_tm / theme_filename).unlink()
+        (proj_reg / theme_filename).unlink()
+
+      tm_obj["resourcePackages"][0]["items"][0]["path"] = "corporate.json"
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      proj_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      (reg_dir_tm / "corporate.json").write_text(
+          valid_theme_text, encoding="utf-8"
+      )
+      (proj_reg / "corporate.json").write_text(
+          valid_theme_text, encoding="utf-8"
+      )
+
+      # Over-long CustomTheme path fails cleanly without uncaught OSError in
+      # both direct .Report and full-project modes (Python 3.10-3.13).
+      long_theme = "t" * 300
+      tm_long = json.loads(json.dumps(tm_obj))
+      tm_long["resourcePackages"][0]["items"][0]["path"] = long_theme
+      tm_rj.write_text(json.dumps(tm_long), encoding="utf-8")
+      proj_rj.write_text(json.dumps(tm_long), encoding="utf-8")
+      for root_target in (theme_map_rep, theme_map_proj):
+        long_tm_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+        assert any(
+            ("invalid resource path" in e or "missing declared resource" in e)
+            and long_theme in e
+            for e in long_tm_errs
+        ), long_tm_errs
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      proj_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+
+      # CustomTheme omitting "path" fails closed even under stub schemas.
+      tm_no_path = json.loads(json.dumps(tm_obj))
+      tm_no_path["resourcePackages"][0]["items"] = [
+          {"name": "CorporateTheme", "type": "CustomTheme"}
+      ]
+      tm_rj.write_text(json.dumps(tm_no_path), encoding="utf-8")
+      no_path_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+      no_path_msg = "CustomTheme 'CorporateTheme' is missing path"
+      assert any(no_path_msg in e for e in no_path_errs), no_path_errs
+
+      # Duplicate CustomTheme names report an error and validate every mapped
+      # path regardless of array order.
+      (reg_dir_tm / "bad_dup.json").write_text(
+          json.dumps(malformed_theme), encoding="utf-8"
+      )
+      dup_bad = {
+          "name": "CorporateTheme",
+          "path": "bad_dup.json",
+          "type": "CustomTheme",
+      }
+      dup_good = {
+          "name": "CorporateTheme",
+          "path": "corporate.json",
+          "type": "CustomTheme",
+      }
+      for ordered_items in ([dup_bad, dup_good], [dup_good, dup_bad]):
+        tm_dup = json.loads(json.dumps(tm_obj))
+        tm_dup["resourcePackages"][0]["items"] = ordered_items
+        tm_rj.write_text(json.dumps(tm_dup), encoding="utf-8")
+        dup_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+        dup_msg = "duplicate CustomTheme name 'CorporateTheme'"
+        assert any(dup_msg in e for e in dup_errs), dup_errs
+        assert any("Theme missing key" in e for e in dup_errs), dup_errs
+      (reg_dir_tm / "bad_dup.json").unlink()
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+
+      # Missing mapped path fails.
+      (reg_dir_tm / "corporate.json").unlink()
+      missing_mapped = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+      missing_corp_msg = (
+          "missing declared resource"
+          " StaticResources/RegisteredResources/corporate.json"
+      )
+      assert any(missing_corp_msg in e for e in missing_mapped), missing_mapped
+      (reg_dir_tm / "corporate.json").write_text(
+          valid_theme_text, encoding="utf-8"
+      )
+
+      # Unregistered customTheme.name fails even with a same-named stray file.
+      (reg_dir_tm / "UnregisteredTheme").write_text("{}", encoding="utf-8")
+      tm_unreg = json.loads(json.dumps(tm_obj))
+      tm_unreg["themeCollection"]["customTheme"]["name"] = "UnregisteredTheme"
+      tm_rj.write_text(json.dumps(tm_unreg), encoding="utf-8")
+      unreg_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+      unreg_msg = (
+          "customTheme name 'UnregisteredTheme' is not a registered"
+          " CustomTheme resource"
+      )
+      assert any(unreg_msg in e for e in unreg_errs), unreg_errs
+      (reg_dir_tm / "UnregisteredTheme").unlink()
+
+      # Invalid resource paths (traversal, NUL, drive, 300-char OSError) &
+      # missing-resource deduplication fail closed without duplicate errors.
+      tm_bad_res = json.loads(json.dumps(tm_obj))
+      extra_res_items = [
+          {"name": "Dup1", "path": "missing_dup.json", "type": "Image"},
+          {"name": "Dup2", "path": "missing_dup.json", "type": "Image"},
+          {"name": "Trav", "path": "../escape.json", "type": "Image"},
+          {"name": "Nul", "path": "bad\x00.json", "type": "Image"},
+          {"name": "Drive", "path": "C:drive.json", "type": "Image"},
+          {"name": "Long", "path": "r" * 300, "type": "Image"},
+      ]
+      tm_bad_res["resourcePackages"][0]["items"].extend(extra_res_items)
+      tm_rj.write_text(json.dumps(tm_bad_res), encoding="utf-8")
+      bad_res_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+      dup_missing_msg = (
+          "missing declared resource"
+          " StaticResources/RegisteredResources/missing_dup.json"
+      )
+      assert sum(dup_missing_msg in e for e in bad_res_errs) == 1, bad_res_errs
+      assert any(
+          "invalid resource path '../escape.json'" in e for e in bad_res_errs
+      ), bad_res_errs
+      assert any(
+          "invalid resource path 'bad\\x00.json'" in e for e in bad_res_errs
+      ), bad_res_errs
+      assert any(
+          "invalid resource path 'C:drive.json'" in e for e in bad_res_errs
+      ), bad_res_errs
+      assert any(
+          ("invalid resource path" in e or "missing declared resource" in e)
+          and ("r" * 300) in e
+          for e in bad_res_errs
+      ), bad_res_errs
+
+      if symlinks_ok:
+        outside_file = tmp_path / "outside_secret.json"
+        outside_file.write_text(
+            (
+                bqca_rep_dir
+                / "StaticResources"
+                / "RegisteredResources"
+                / "BQAA.json"
+            ).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (reg_dir_tm / "escape_link.json").symlink_to(outside_file)
+        tm_esc = json.loads(json.dumps(tm_obj))
+        tm_esc["resourcePackages"][0]["items"].append(
+            {"name": "Esc", "path": "escape_link.json", "type": "Image"}
+        )
+        tm_rj.write_text(json.dumps(tm_esc), encoding="utf-8")
+        esc_errs = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+        assert any(
+            "escapes StaticResources/RegisteredResources" in e for e in esc_errs
+        ), esc_errs
+        (reg_dir_tm / "escape_link.json").unlink()
+
+        # Symlink loops (JSON file, declared theme, and RegisteredResources
+        # directory) fail with validation errors instead of raising RuntimeError
+        # on Python 3.10-3.12.
+        loop_proj = tmp_path / "loop_proj"
+        shutil.copytree(solo_bqca, loop_proj)
+        loop_rep = loop_proj / "BQAA_BQCA_Analytics.Report"
+        loop_reg = loop_rep / "StaticResources" / "RegisteredResources"
+        loop_json = loop_rep / "loop.json"
+        loop_json.symlink_to(loop_json)
+        for root_target in (loop_rep, loop_proj):
+          loop_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any(
+              "loop.json" in e and "invalid JSON" in e for e in loop_errs
+          ), loop_errs
+        loop_json.unlink()
+
+        loop_theme = loop_reg / "loop_theme.json"
+        loop_theme.symlink_to(loop_theme)
+        loop_rj = loop_rep / "definition" / "report.json"
+        loop_obj = json.loads(loop_rj.read_text(encoding="utf-8"))
+        loop_theme_item = {
+            "name": "LoopTheme",
+            "path": "loop_theme.json",
+            "type": "CustomTheme",
+        }
+        loop_obj["resourcePackages"][0]["items"] = [loop_theme_item]
+        loop_obj["themeCollection"]["customTheme"]["name"] = "LoopTheme"
+        loop_rj.write_text(json.dumps(loop_obj), encoding="utf-8")
+        for root_target in (loop_rep, loop_proj):
+          lt_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any(
+              "loop_theme.json" in e
+              and ("missing declared resource" in e or "invalid JSON" in e)
+              for e in lt_errs
+          ), lt_errs
+
+        shutil.rmtree(loop_reg)
+        loop_reg.symlink_to(loop_reg)
+        for root_target in (loop_rep, loop_proj):
+          lreg_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          assert any(
+              "missing declared resource" in e or "invalid" in e
+              for e in lreg_errs
+          ), lreg_errs
+
+      # Guard against Python 3.10-3.12 Path.resolve() RuntimeError on ELOOP
+      # even when tests run on Python 3.13+.
+      tm_rj.write_text(json.dumps(tm_obj), encoding="utf-8")
+      orig_resolve = Path.resolve
+
+      def _resolve_with_eloop(self, strict=False):
+        if "RegisteredResources" in self.parts or self.name in (
+            "report.json",
+            theme_map_rep.name,
+        ):
+          raise RuntimeError(f"Symlink loop from {self}")
+        return orig_resolve(self, strict=strict)
+
+      with mock.patch.object(Path, "resolve", _resolve_with_eloop):
+        eloop_direct = val_mod.validate_json_schemas(theme_map_rep, schemas_dir)
+        eloop_proj = val_mod.validate_json_schemas(theme_map_proj, schemas_dir)
+        assert any(
+            "invalid resource path" in e for e in eloop_direct
+        ), eloop_direct
+        assert any("invalid resource path" in e for e in eloop_proj), eloop_proj
+
+      # Unstatable default theme (BQAA.json) and unstatable item markers
+      # (definition.pbism inside .Report) report validation errors instead of
+      # raising OSError.
+      orig_is_file = Path.is_file
+
+      def _is_file_theme_eacces(self):
+        if self.name == "BQAA.json":
+          raise PermissionError("EACCES")
+        return orig_is_file(self)
+
+      with mock.patch.object(Path, "is_file", _is_file_theme_eacces):
+        theme_stat_errs = val_mod.validate_json_schemas(
+            theme_map_proj, schemas_dir
+        )
+        theme_stat_msg = (
+            "invalid theme path StaticResources/RegisteredResources/BQAA.json"
+        )
+        has_theme_stat = any(theme_stat_msg in e for e in theme_stat_errs)
+        assert has_theme_stat, theme_stat_errs
+
+      def _is_file_marker_eacces(self):
+        in_report = self.parent.name.endswith(".Report")
+        if self.name == "definition.pbism" and in_report:
+          raise PermissionError("EACCES")
+        return orig_is_file(self)
+
+      with mock.patch.object(Path, "is_file", _is_file_marker_eacces):
+        for root_target in (theme_map_rep, theme_map_proj):
+          marker_errs = val_mod.validate_json_schemas(root_target, schemas_dir)
+          marker_msg = "invalid marker path definition.pbism"
+          assert any(marker_msg in e for e in marker_errs), marker_errs
+
+      # Unnamed parent directory holding only definition/ is recognized as a
+      # report subtree (passes when clean, fails when a JSON $schema is bogus).
+      staged_def_parent = tmp_path / "staged_def_only"
+      shutil.copytree(
+          bqca_rep_dir / "definition", staged_def_parent / "definition"
+      )
+      assert val_mod.validate_json_schemas(staged_def_parent, schemas_dir) == []
+      staged_rj = staged_def_parent / "definition" / "report.json"
+      staged_obj = json.loads(staged_rj.read_text(encoding="utf-8"))
+      staged_obj["$schema"] = "https://bogus.example.test/staged"
+      staged_rj.write_text(json.dumps(staged_obj), encoding="utf-8")
+      staged_errs = val_mod.validate_json_schemas(
+          staged_def_parent, schemas_dir
+      )
+      assert any("not in pinned lock" in e for e in staged_errs), staged_errs
+
+      # Renamed folder with definition.pbir still enforces report entry points.
+      renamed_rep = tmp_path / "renamed_report_dir"
+      shutil.copytree(bqca_rep_dir, renamed_rep)
+      (renamed_rep / "definition" / "version.json").unlink()
+      renamed_errs = val_mod.validate_json_schemas(renamed_rep, schemas_dir)
+      assert any(
+          "missing definition/version.json" in e for e in renamed_errs
+      ), renamed_errs
+
+      # Malformed pages.json pageOrder (empty, traversal, Windows drive, and
+      # 300-char OSError IDs) return error strings instead of raising.
+      bad_pages_rep = tmp_path / "bad_pages.Report"
+      shutil.copytree(bqca_rep_dir, bad_pages_rep)
+      bp_pages = bad_pages_rep / "definition" / "pages" / "pages.json"
+      bp_orig = json.loads(bp_pages.read_text(encoding="utf-8"))
+      bp_empty = {**bp_orig, "pageOrder": []}
+      bp_pages.write_text(json.dumps(bp_empty), encoding="utf-8")
+      bp_empty_errs = val_mod.validate_json_schemas(bad_pages_rep, schemas_dir)
+      assert any(
+          "missing non-empty pageOrder" in e for e in bp_empty_errs
+      ), bp_empty_errs
+      bp_bad_ids = {
+          **bp_orig,
+          "pageOrder": ["../escape", "C:drive", "bad\x00id", "p" * 300],
+      }
+      bp_pages.write_text(json.dumps(bp_bad_ids), encoding="utf-8")
+      bp_id_errs = val_mod.validate_json_schemas(bad_pages_rep, schemas_dir)
+      assert any(
+          "has invalid page id '../escape'" in e for e in bp_id_errs
+      ), bp_id_errs
+      assert any(
+          "has invalid page id 'C:drive'" in e for e in bp_id_errs
+      ), bp_id_errs
+      assert any(
+          "has invalid page id 'bad\\x00id'" in e for e in bp_id_errs
+      ), bp_id_errs
+      assert any(
+          ("invalid page path" in e or "missing listed page" in e)
+          and ("p" * 300) in e
+          for e in bp_id_errs
+      ), bp_id_errs
+
+      # Custom-named directory containing a marker file (page.json) is detected.
+      custom_page_dir = tmp_path / "custom_page_dir"
+      custom_page_dir.mkdir()
+      shutil.copy2(
+          adk_rep_dir
+          / "definition"
+          / "pages"
+          / "token-consumption"
+          / "page.json",
+          custom_page_dir / "page.json",
+      )
+      assert val_mod.validate_json_schemas(custom_page_dir, schemas_dir) == []
+
+      # Direct .Report root missing definition.pbir and direct .SemanticModel
+      # root missing definition.pbism fail closed.
+      rep_no_pbir = tmp_path / "BQAA_BQCA_Analytics.Report"
+      shutil.copytree(bqca_rep_dir, rep_no_pbir)
+      (rep_no_pbir / "definition.pbir").unlink()
+      no_pbir_errs = val_mod.validate_json_schemas(rep_no_pbir, schemas_dir)
+      assert any(
+          "missing definition.pbir" in e for e in no_pbir_errs
+      ), no_pbir_errs
+      model_no_pbism = tmp_path / "BQAA_BQCA_Analytics.SemanticModel"
+      shutil.copytree(bqca_model_dir, model_no_pbism)
+      (model_no_pbism / "definition.pbism").unlink()
+      no_pbism_errs = val_mod.validate_json_schemas(model_no_pbism, schemas_dir)
+      assert any(
+          "missing definition.pbism" in e for e in no_pbism_errs
+      ), no_pbism_errs
+
+      # Explicit mismatched profile on an extracted ZIP fails closed instead of
+      # silently validating the other profile as an anonymous subtree.
+      extracted_adk = tmp_path / "extracted_adk"
+      adk_inner = extracted_adk / "BQAA_Agent_Analytics"
+      adk_inner.mkdir(parents=True)
+      shutil.copy2(
+          POWER_BI / "BQAA_Agent_Analytics.pbip",
+          adk_inner / "BQAA_Agent_Analytics.pbip",
+      )
+      shutil.copytree(
+          POWER_BI / "BQAA_Agent_Analytics.SemanticModel",
+          adk_inner / "BQAA_Agent_Analytics.SemanticModel",
+      )
+      shutil.copytree(
+          POWER_BI / "BQAA_Agent_Analytics.Report",
+          adk_inner / "BQAA_Agent_Analytics.Report",
+      )
+      for wanted in ("bqca", "all"):
+        wrong_errs = val_mod.validate_json_schemas(
+            extracted_adk, schemas_dir, profile=wanted
+        )
+        assert any(
+            "BQAA_BQCA_Analytics.pbip: file missing" in e for e in wrong_errs
+        ), (wanted, wrong_errs)
+      for wanted in ("adk", "all"):
+        wrong_bqca = val_mod.validate_json_schemas(
+            extracted_bqca, schemas_dir, profile=wanted
+        )
+        assert any(
+            "BQAA_Agent_Analytics.pbip: file missing" in e for e in wrong_bqca
+        ), (wanted, wrong_bqca)
+
+      # Partial extracted BQCA project (missing .Report, .SemanticModel, or
+      # .pbip) fails closed under validate_json_schemas auto-detection.
+      for omit in (
+          "BQAA_BQCA_Analytics.Report",
+          "BQAA_BQCA_Analytics.SemanticModel",
+          "BQAA_BQCA_Analytics.pbip",
+      ):
+        partial_root = tmp_path / f"partial_{omit.replace('.', '_')}"
+        shutil.copytree(solo_bqca, partial_root / "BQAA_BQCA_Analytics")
+        target = partial_root / "BQAA_BQCA_Analytics" / omit
+        if target.is_dir():
+          shutil.rmtree(target)
+        else:
+          target.unlink()
+        partial_errs = val_mod.validate_json_schemas(partial_root, schemas_dir)
+        assert any(omit in e for e in partial_errs), (omit, partial_errs)
+
+      # Extracted ZIP keeping definition.pbir while missing report entry points,
+      # version.json, declared BQAA.json theme, or a listed page.json fails.
+      missing_res_msg = (
+          "missing declared resource"
+          " StaticResources/RegisteredResources/BQAA.json"
+      )
+      for rel_drop, expected_msg in (
+          ("definition/report.json", "missing definition/report.json"),
+          ("definition/version.json", "missing definition/version.json"),
+          ("StaticResources/RegisteredResources/BQAA.json", missing_res_msg),
+          (
+              "definition/pages/pages.json",
+              "missing definition/pages/pages.json",
+          ),
+          (
+              "definition/pages/errors/page.json",
+              "missing listed page definition/pages/errors/page.json",
+          ),
+      ):
+        drop_root = tmp_path / f"drop_{rel_drop.replace('/', '_')}"
+        shutil.copytree(solo_bqca, drop_root / "BQAA_BQCA_Analytics")
+        (
+            drop_root
+            / "BQAA_BQCA_Analytics"
+            / "BQAA_BQCA_Analytics.Report"
+            / rel_drop
+        ).unlink()
+        drop_errs = val_mod.validate_json_schemas(drop_root, schemas_dir)
+        assert any(expected_msg in e for e in drop_errs), (rel_drop, drop_errs)
+
+      # Two-level nested project fails closed under auto-detect and explicit
+      # profile instead of scanning blindly as a subtree.
+      nested_two = (
+          tmp_path
+          / "nested_two"
+          / "BQAA_BQCA_Analytics (1)"
+          / "BQAA_BQCA_Analytics"
+      )
+      shutil.copytree(solo_bqca, nested_two)
+      assert val_mod.validate_json_schemas(tmp_path / "nested_two", schemas_dir)
+      assert val_mod.validate_json_schemas(
+          tmp_path / "nested_two", schemas_dir, profile="bqca"
+      )
+
+      # Parent with empty BQAA_BQCA_Analytics.Report/ or zero-byte file named
+      # BQAA_BQCA_Analytics.SemanticModel fails closed.
+      empty_item_parent = tmp_path / "empty_item_parent"
+      (empty_item_parent / "BQAA_BQCA_Analytics.Report").mkdir(parents=True)
+      notes_file = (
+          empty_item_parent / "BQAA_BQCA_Analytics.Report" / "notes.txt"
+      )
+      notes_file.write_text("x", encoding="utf-8")
+      (empty_item_parent / "BQAA_BQCA_Analytics.SemanticModel").write_text(
+          "", encoding="utf-8"
+      )
+      empty_item_errs = val_mod.validate_json_schemas(
+          empty_item_parent, schemas_dir
+      )
+      assert any(
+          "BQAA_BQCA_Analytics.SemanticModel: directory missing" in e
+          for e in empty_item_errs
+      ), empty_item_errs
+      assert any(
+          "BQAA_BQCA_Analytics.Report: missing definition.pbir" in e
+          for e in empty_item_errs
+      ), empty_item_errs
+
+      # Subtree with only skipped files or malformed JSON returns error strings.
+      lock_only = tmp_path / "definition"
+      lock_only.mkdir()
+      (lock_only / "pbir_schemas.lock.json").write_text("{}", encoding="utf-8")
+      lock_only_errs = val_mod.validate_json_schemas(lock_only, schemas_dir)
+      assert any(
+          "no Power BI JSON or theme files found" in e for e in lock_only_errs
+      ), lock_only_errs
+
+      malformed_sub = tmp_path / "malformed_sub" / "definition"
+      malformed_sub.mkdir(parents=True)
+      (malformed_sub / "arr.json").write_text("[]", encoding="utf-8")
+      (malformed_sub / "list_schema.json").write_text(
+          json.dumps({"$schema": ["bad"]}), encoding="utf-8"
+      )
+      (malformed_sub / "broken.json").write_text("{not-json", encoding="utf-8")
+      mal_sub_errs = val_mod.validate_json_schemas(malformed_sub, schemas_dir)
+      assert any(
+          "expected JSON object" in e for e in mal_sub_errs
+      ), mal_sub_errs
+      assert any(
+          "$schema must be a string" in e for e in mal_sub_errs
+      ), mal_sub_errs
+      assert any("invalid JSON" in e for e in mal_sub_errs), mal_sub_errs
+
+      # Empty or unrelated directory fails closed.
+      empty_dir = tmp_path / "empty_dir"
+      empty_dir.mkdir()
+      (empty_dir / "__MACOSX").mkdir()
+      (empty_dir / "__MACOSX" / "ignore.json").write_text(
+          "{}", encoding="utf-8"
+      )
+      empty_errs = val_mod.validate_json_schemas(empty_dir, schemas_dir)
+      assert any("directories missing" in e for e in empty_errs), empty_errs
+
+      # Dual-profile auto-detection through validate_json_schemas (no profile)
+      # catches corrupted BQCA report, .pbip, and theme with item prefixes.
       bqca_rep = (
           tmp_pbi / "BQAA_BQCA_Analytics.Report" / "definition" / "report.json"
       )
@@ -1154,13 +2547,50 @@ class TestBqcaReportParity:
       bqca_rep.write_text(
           json.dumps(bqca_obj, indent=2) + "\n", encoding="utf-8"
       )
+      auto_bqca_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_BQCA_Analytics.Report/" in e and "not in pinned lock" in e
+          for e in auto_bqca_errs
+      ), auto_bqca_errs
       all_bqca_errs = val_mod.validate_schemas(
           schemas_dir, power_bi_root=tmp_pbi, profile="all"
       )
       assert any(
-          "not in pinned lock" in e for e in all_bqca_errs
+          "BQAA_BQCA_Analytics.Report/" in e and "not in pinned lock" in e
+          for e in all_bqca_errs
       ), all_bqca_errs
       bqca_rep.write_text(bqca_orig, encoding="utf-8")
+
+      bqca_dual_pbip = tmp_pbi / "BQAA_BQCA_Analytics.pbip"
+      bqca_dual_pbip_orig = bqca_dual_pbip.read_text(encoding="utf-8")
+      bqca_dual_pbip.write_text(
+          json.dumps({"version": "1.0"}), encoding="utf-8"
+      )
+      auto_pbip_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_BQCA_Analytics.pbip: missing $schema" in e
+          for e in auto_pbip_errs
+      ), auto_pbip_errs
+      bqca_dual_pbip.write_text(bqca_dual_pbip_orig, encoding="utf-8")
+
+      bqca_dual_theme = (
+          tmp_pbi
+          / "BQAA_BQCA_Analytics.Report"
+          / "StaticResources"
+          / "RegisteredResources"
+          / "BQAA.json"
+      )
+      bqca_dual_theme_orig = bqca_dual_theme.read_text(encoding="utf-8")
+      bqca_dual_theme.write_text(json.dumps({"name": "Bad"}), encoding="utf-8")
+      auto_theme_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      bqca_theme_missing = (
+          "BQAA_BQCA_Analytics.Report/"
+          "StaticResources/RegisteredResources/BQAA.json: Theme missing key"
+      )
+      assert any(
+          bqca_theme_missing in e for e in auto_theme_errs
+      ), auto_theme_errs
+      bqca_dual_theme.write_text(bqca_dual_theme_orig, encoding="utf-8")
 
       adk_rep = (
           tmp_pbi / "BQAA_Agent_Analytics.Report" / "definition" / "report.json"
@@ -1169,22 +2599,206 @@ class TestBqcaReportParity:
       adk_obj = json.loads(adk_orig)
       adk_obj["$schema"] = "https://bogus.example.test/adk-schema"
       adk_rep.write_text(json.dumps(adk_obj, indent=2) + "\n", encoding="utf-8")
+      auto_adk_errs = val_mod.validate_json_schemas(tmp_pbi, schemas_dir)
+      assert any(
+          "BQAA_Agent_Analytics.Report/" in e and "not in pinned lock" in e
+          for e in auto_adk_errs
+      ), auto_adk_errs
       all_adk_errs = val_mod.validate_schemas(
           schemas_dir, power_bi_root=tmp_pbi, profile="all"
       )
-      assert any("not in pinned lock" in e for e in all_adk_errs), all_adk_errs
+      assert any(
+          "BQAA_Agent_Analytics.Report/" in e and "not in pinned lock" in e
+          for e in all_adk_errs
+      ), all_adk_errs
+      subtree_errs = val_mod.validate_json_schemas(adk_def, schemas_dir)
+      assert any("not in pinned lock" in e for e in subtree_errs), subtree_errs
       adk_rep.write_text(adk_orig, encoding="utf-8")
 
-      shutil.rmtree(tmp_pbi / "BQAA_BQCA_Analytics.SemanticModel")
-      shutil.rmtree(tmp_pbi / "BQAA_BQCA_Analytics.Report")
-      missing_bqca_errs = val_mod.validate_schemas(
+      # Removing a single item dir or .pbip file is caught individually.
+      bqca_pbip = tmp_pbi / "BQAA_BQCA_Analytics.pbip"
+      bqca_pbip_orig = bqca_pbip.read_text(encoding="utf-8")
+      bqca_pbip.write_text(json.dumps({"version": "1.0"}), encoding="utf-8")
+      no_schema_pbip_errs = val_mod.validate_schemas(
+          schemas_dir, power_bi_root=tmp_pbi, profile="bqca"
+      )
+      assert any(
+          "BQAA_BQCA_Analytics.pbip: missing $schema" in e
+          for e in no_schema_pbip_errs
+      ), no_schema_pbip_errs
+      bqca_pbip.unlink()
+      missing_pbip_errs = val_mod.validate_schemas(
           schemas_dir, power_bi_root=tmp_pbi, profile="all"
       )
       assert any(
-          "BQAA_BQCA_Analytics: SemanticModel and Report directories missing"
-          in e
-          for e in missing_bqca_errs
-      ), missing_bqca_errs
+          "BQAA_BQCA_Analytics.pbip: file missing" in e
+          for e in missing_pbip_errs
+      ), missing_pbip_errs
+      bqca_pbip.write_text(bqca_pbip_orig, encoding="utf-8")
+
+      shutil.rmtree(tmp_pbi / "BQAA_BQCA_Analytics.Report")
+      only_rep_missing = val_mod.validate_schemas(
+          schemas_dir, power_bi_root=tmp_pbi, profile="all"
+      )
+      assert any(
+          "BQAA_BQCA_Analytics.Report: directory missing" in e
+          for e in only_rep_missing
+      ), only_rep_missing
+
+      shutil.copytree(
+          POWER_BI / "BQAA_BQCA_Analytics.Report",
+          tmp_pbi / "BQAA_BQCA_Analytics.Report",
+      )
+      shutil.rmtree(tmp_pbi / "BQAA_BQCA_Analytics.SemanticModel")
+      only_model_missing = val_mod.validate_schemas(
+          schemas_dir, power_bi_root=tmp_pbi, profile="bqca"
+      )
+      assert any(
+          "BQAA_BQCA_Analytics.SemanticModel: directory missing" in e
+          for e in only_model_missing
+      ), only_model_missing
+
+    # Missing locked schema file returns collected error list instead of
+    # raising FileNotFoundError inside _build_registry.
+    broken_schemas = tmp_path / "broken_schemas"
+    shutil.copytree(schemas_dir, broken_schemas)
+    dropped_schema = lock_entries[0]["path"]
+    (broken_schemas / dropped_schema).unlink()
+    with mock.patch.object(val_mod, "_load_lock", return_value=fake_lock):
+      missing_schema_errs = val_mod.validate_schemas(
+          broken_schemas, power_bi_root=solo_bqca, profile="bqca"
+      )
+    assert missing_schema_errs == [f"Schema file missing: {dropped_schema}"]
+
+  @pytest.mark.parametrize(
+      "case",
+      [
+          "escaped_resource",
+          "additional_themes",
+          "project_profile",
+          "marker_stat",
+          "theme_target_alias",
+      ],
+  )
+  def test_custom_theme_validation_hardening(self, tmp_path, case):
+    validator_path = Path(
+        os.environ.get("BQAA_VALIDATOR_UNDER_TEST", TOOLS / "validate_pbip.py")
+    )
+    spec = importlib.util.spec_from_file_location(
+        f"test_custom_theme_validation_{case}", validator_path
+    )
+    assert spec is not None and spec.loader is not None
+    val_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(val_mod)
+
+    report = tmp_path / "Test.Report"
+    shutil.copytree(val_mod.BQCA_REPORT_DIR, report)
+    schemas_dir = tmp_path / "schemas"
+
+    with (
+        mock.patch.object(val_mod, "_load_lock", return_value={"files": []}),
+        mock.patch.object(val_mod, "_build_registry", return_value=None),
+    ):
+      if case == "escaped_resource":
+        sentinel = "https://outside.invalid/SECRET_SENTINEL"
+        outside = tmp_path / "outside.json"
+        outside.write_text(json.dumps({"$schema": sentinel}), encoding="utf-8")
+        escape = (
+            report / "StaticResources" / "RegisteredResources" / "escape.json"
+        )
+        try:
+          escape.symlink_to(outside)
+        except OSError:
+          pytest.skip("symlinks are unavailable")
+        report_json = report / "definition" / "report.json"
+        report_obj = json.loads(report_json.read_text(encoding="utf-8"))
+        report_obj["resourcePackages"][0]["items"].append(
+            {"name": "Escape", "path": "escape.json", "type": "Image"}
+        )
+        report_json.write_text(json.dumps(report_obj), encoding="utf-8")
+        errors = val_mod.validate_json_schemas(report, schemas_dir)
+        assert any("declared resource escapes" in e for e in errors), errors
+        assert not any("SECRET_SENTINEL" in e for e in errors), errors
+
+      elif case == "additional_themes":
+        report_json = report / "definition" / "report.json"
+        report_obj = json.loads(report_json.read_text(encoding="utf-8"))
+        resources = report / "StaticResources" / "RegisteredResources"
+        malformed = {"name": "Extra", "dataColors": [None]}
+        for name, filename in (
+            ("ExtraLower", "extra.json"),
+            ("ExtraUpper", "Extra.JSON"),
+            (None, "Unnamed.JSON"),
+        ):
+          item = {"path": filename, "type": "CustomTheme"}
+          if name is not None:
+            item["name"] = name
+          report_obj["resourcePackages"][0]["items"].append(item)
+          (resources / filename).write_text(
+              json.dumps(malformed), encoding="utf-8"
+          )
+        report_json.write_text(json.dumps(report_obj), encoding="utf-8")
+        errors = val_mod.validate_json_schemas(report, schemas_dir)
+        for filename in ("extra.json", "Extra.JSON", "Unnamed.JSON"):
+          matching = [e for e in errors if filename in e]
+          assert any("Theme missing key" in e for e in matching), matching
+          assert any("invalid hex" in e for e in matching), matching
+          assert not any("$schema" in e for e in matching), matching
+
+      elif case == "project_profile":
+        project = tmp_path / "project"
+        project.mkdir()
+        stem = "BQAA_Agent_Analytics"
+        shutil.copy2(
+            val_mod.POWER_BI_ROOT / f"{stem}.pbip",
+            project / f"{stem}.pbip",
+        )
+        shutil.copytree(
+            val_mod.POWER_BI_ROOT / f"{stem}.SemanticModel",
+            project / f"{stem}.SemanticModel",
+        )
+        shutil.rmtree(report)
+        try:
+          (project / f"{stem}.Report").symlink_to(
+              val_mod.BQCA_REPORT_DIR, target_is_directory=True
+          )
+        except OSError:
+          pytest.skip("symlinks are unavailable")
+        errors = val_mod.validate_json_schemas(
+            project, schemas_dir, profile="adk"
+        )
+        assert any("conflicting item profiles" in e for e in errors), errors
+
+      elif case == "marker_stat":
+        orig_is_file = Path.is_file
+
+        def _is_file_definition_pbir_eacces(path):
+          if path.name == "definition.pbir":
+            raise PermissionError("EACCES")
+          return orig_is_file(path)
+
+        with mock.patch.object(
+            Path, "is_file", _is_file_definition_pbir_eacces
+        ):
+          errors = val_mod.validate_json_schemas(report, schemas_dir)
+        assert any(
+            "invalid marker path definition.pbir" in e for e in errors
+        ), errors
+
+      else:
+        page = report / "definition" / "pages" / "prompt-details" / "page.json"
+        page.unlink()
+        try:
+          page.symlink_to(
+              report / "StaticResources" / "RegisteredResources" / "BQAA.json"
+          )
+        except OSError:
+          pytest.skip("symlinks are unavailable")
+        errors = val_mod.validate_json_schemas(report, schemas_dir)
+        assert any(
+            "definition/pages/prompt-details/page.json" in e and "$schema" in e
+            for e in errors
+        ), errors
 
   def test_bqca_drillthrough_excludes_model_version_and_event_type(self):
     page_path = (
@@ -1821,30 +3435,35 @@ emit({
     assert out["afterSwitchBackPreviewAdkHidden"] is False
     assert out["stepPbipAdk"] == "BQAA_Agent_Analytics.pbip"
 
-  def test_bqca_switch_clears_adk_demo_table_and_uses_bqca_placeholders(self):
-    out = _run_node_bqca(
-        r"""
+  def test_placeholder_commands_omit_internal_test_project_and_switch_for_bqca(
+      self,
+  ):
+    script = r"""
 const page = mountBqcaPage("https://example.test/power-bi/");
-await page.els["use-demo-fixture"].fire("click");
-const adkDemoVal = page.els["table-id"].value;
+const adkCliZip = page.els["cli-zip-cmd"].textContent;
+const adkFabricDeploy = page.els["fabric-deploy-cmd"].textContent;
 await page.els["profile-bqca"].fire("click");
 emit({
-  adkDemoVal,
+  adkCliZip,
+  adkFabricDeploy,
   bqcaTableVal: page.els["table-id"].value,
   bqcaDownloadDisabled: page.els["download-pbip"].disabled,
   bqcaCliZip: page.els["cli-zip-cmd"].textContent,
   bqcaFabricDeploy: page.els["fabric-deploy-cmd"].textContent,
 });
 """
-    )
-    assert out["adkDemoVal"] == (
-        "test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events"
-    )
+    out = _run_node_bqca(script)
+    assert "--project my-project" in out["adkCliZip"]
+    assert "--dataset my_dataset" in out["adkCliZip"]
+    assert "--table agent_events" in out["adkCliZip"]
+    assert "test-project-0728-467323" not in out["adkCliZip"]
+    assert "bqaa_fixture_adk_1_27_0" not in out["adkCliZip"]
     assert out["bqcaTableVal"] == ""
     assert out["bqcaDownloadDisabled"] is True
-    assert "--project my-gcp-project" in out["bqcaCliZip"]
-    assert "--dataset my_bqca_dataset" in out["bqcaCliZip"]
+    assert "--project my-project" in out["bqcaCliZip"]
+    assert "--dataset my_dataset" in out["bqcaCliZip"]
     assert "--table bqca_prompt_response_logs" in out["bqcaCliZip"]
+    assert "test-project-0728-467323" not in out["bqcaCliZip"]
     assert "bqaa_fixture_adk_1_27_0" not in out["bqcaCliZip"]
     assert "--profile bqca" in out["bqcaFabricDeploy"]
 
@@ -1960,14 +3579,40 @@ emit({
       text = (ROOT / rel).read_text(encoding="utf-8")
       assert "--profile bqca" in text, rel
     readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
-    assert "chart_tokens_over_time" in readme
-    assert "90 rows" in readme and "100 rows" in readme
+    readme_norm = " ".join(readme.split())
+    assert "`chart_tokens_over_time` at 90 rows" in readme_norm
+    hundred_rows_phrase = (
+        "`chart_events_by_agent`, `chart_persona_breakdown`, and"
+        " `tbl_prompt_response_sql` at 100 rows"
+    )
+    assert hundred_rows_phrase in readme_norm
+    assert "`chart_fast_path_pie` at 10 categories" in readme_norm
+    assert "`chart_latency_by_fast_path` at 15 categories" in readme_norm
+    assert "all 41 `bqca_events_v1` columns" in readme_norm
+    assert "`user_id`" in readme and "`agent_response_text`" in readme
     assert "Row-Level Security" in readme
     manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
+    manual_norm = " ".join(manual.split())
     assert "Row-Level Security" in manual
+    assert "all 41 `bqca_events_v1` columns" in manual_norm
     assert "user_prompt_text" in manual
+    assert "`user_id`" in manual and "`agent_response_text`" in manual
     index_html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
     assert "./bqca-pbip-bundle.js" in index_html
     assert 'id="profile-bqca"' in index_html
     assert 'id="preview-bqca"' in index_html
     assert "Row-Level Security" in index_html
+    assert "my-gcp-project" not in index_html
+    configurator_mjs = (POWER_BI / "docs" / "configurator.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert "my-gcp-project" not in configurator_mjs
+    styles_css = (POWER_BI / "docs" / "styles.css").read_text(encoding="utf-8")
+    assert ".preset-row" not in styles_css
+    assert ".chip-button" not in styles_css
+    assert 'aria-current="page"' not in styles_css
+    assert ".privacy a" in styles_css
+    dark_section = styles_css.split("@media (prefers-color-scheme: dark)", 1)[1]
+    assert ".card {" in dark_section
+    assert "border-color: var(--line);" in dark_section
+    assert "border-color: var(--focus);" in dark_section

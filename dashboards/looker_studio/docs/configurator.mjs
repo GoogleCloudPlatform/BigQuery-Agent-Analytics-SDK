@@ -48,9 +48,9 @@ export const BILLING_PROJECT_MESSAGE = VALIDATION_MESSAGES.billingProject;
 // errors are built from VALIDATION_MESSAGES with the segment named up front.
 const TABLE_ID_MESSAGES = Object.freeze({
   empty:
-    "Enter the fully qualified BQAA table ID as project.dataset.table.",
+    "Enter your BigQuery Agent Analytics table ID as project.dataset.table.",
   emptyBqca:
-    "Enter the fully qualified BQCA logging table ID as project.dataset.table.",
+    "Enter your BigQuery Conversational Analytics log table ID as project.dataset.table.",
   unparseable:
     "Enter the fully qualified ID as project.dataset.table — exactly three dot-separated segments.",
   link:
