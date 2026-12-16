@@ -2672,6 +2672,136 @@ class TestBqcaReportParity:
       )
     assert missing_schema_errs == [f"Schema file missing: {dropped_schema}"]
 
+  @pytest.mark.parametrize(
+      "case",
+      [
+          "escaped_resource",
+          "additional_themes",
+          "project_profile",
+          "marker_stat",
+          "theme_target_alias",
+      ],
+  )
+  def test_custom_theme_validation_hardening(self, tmp_path, case):
+    validator_path = Path(
+        os.environ.get("BQAA_VALIDATOR_UNDER_TEST", TOOLS / "validate_pbip.py")
+    )
+    spec = importlib.util.spec_from_file_location(
+        f"test_custom_theme_validation_{case}", validator_path
+    )
+    assert spec is not None and spec.loader is not None
+    val_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(val_mod)
+
+    report = tmp_path / "Test.Report"
+    shutil.copytree(val_mod.BQCA_REPORT_DIR, report)
+    schemas_dir = tmp_path / "schemas"
+
+    with (
+        mock.patch.object(val_mod, "_load_lock", return_value={"files": []}),
+        mock.patch.object(val_mod, "_build_registry", return_value=None),
+    ):
+      if case == "escaped_resource":
+        sentinel = "https://outside.invalid/SECRET_SENTINEL"
+        outside = tmp_path / "outside.json"
+        outside.write_text(json.dumps({"$schema": sentinel}), encoding="utf-8")
+        escape = (
+            report / "StaticResources" / "RegisteredResources" / "escape.json"
+        )
+        try:
+          escape.symlink_to(outside)
+        except OSError:
+          pytest.skip("symlinks are unavailable")
+        report_json = report / "definition" / "report.json"
+        report_obj = json.loads(report_json.read_text(encoding="utf-8"))
+        report_obj["resourcePackages"][0]["items"].append(
+            {"name": "Escape", "path": "escape.json", "type": "Image"}
+        )
+        report_json.write_text(json.dumps(report_obj), encoding="utf-8")
+        errors = val_mod.validate_json_schemas(report, schemas_dir)
+        assert any("declared resource escapes" in e for e in errors), errors
+        assert not any("SECRET_SENTINEL" in e for e in errors), errors
+
+      elif case == "additional_themes":
+        report_json = report / "definition" / "report.json"
+        report_obj = json.loads(report_json.read_text(encoding="utf-8"))
+        resources = report / "StaticResources" / "RegisteredResources"
+        malformed = {"name": "Extra", "dataColors": [None]}
+        for name, filename in (
+            ("ExtraLower", "extra.json"),
+            ("ExtraUpper", "Extra.JSON"),
+            (None, "Unnamed.JSON"),
+        ):
+          item = {"path": filename, "type": "CustomTheme"}
+          if name is not None:
+            item["name"] = name
+          report_obj["resourcePackages"][0]["items"].append(item)
+          (resources / filename).write_text(
+              json.dumps(malformed), encoding="utf-8"
+          )
+        report_json.write_text(json.dumps(report_obj), encoding="utf-8")
+        errors = val_mod.validate_json_schemas(report, schemas_dir)
+        for filename in ("extra.json", "Extra.JSON", "Unnamed.JSON"):
+          matching = [e for e in errors if filename in e]
+          assert any("Theme missing key" in e for e in matching), matching
+          assert any("invalid hex" in e for e in matching), matching
+          assert not any("$schema" in e for e in matching), matching
+
+      elif case == "project_profile":
+        project = tmp_path / "project"
+        project.mkdir()
+        stem = "BQAA_Agent_Analytics"
+        shutil.copy2(
+            val_mod.POWER_BI_ROOT / f"{stem}.pbip",
+            project / f"{stem}.pbip",
+        )
+        shutil.copytree(
+            val_mod.POWER_BI_ROOT / f"{stem}.SemanticModel",
+            project / f"{stem}.SemanticModel",
+        )
+        shutil.rmtree(report)
+        try:
+          (project / f"{stem}.Report").symlink_to(
+              val_mod.BQCA_REPORT_DIR, target_is_directory=True
+          )
+        except OSError:
+          pytest.skip("symlinks are unavailable")
+        errors = val_mod.validate_json_schemas(
+            project, schemas_dir, profile="adk"
+        )
+        assert any("conflicting item profiles" in e for e in errors), errors
+
+      elif case == "marker_stat":
+        orig_is_file = Path.is_file
+
+        def _is_file_definition_pbir_eacces(path):
+          if path.name == "definition.pbir":
+            raise PermissionError("EACCES")
+          return orig_is_file(path)
+
+        with mock.patch.object(
+            Path, "is_file", _is_file_definition_pbir_eacces
+        ):
+          errors = val_mod.validate_json_schemas(report, schemas_dir)
+        assert any(
+            "invalid marker path definition.pbir" in e for e in errors
+        ), errors
+
+      else:
+        page = report / "definition" / "pages" / "prompt-details" / "page.json"
+        page.unlink()
+        try:
+          page.symlink_to(
+              report / "StaticResources" / "RegisteredResources" / "BQAA.json"
+          )
+        except OSError:
+          pytest.skip("symlinks are unavailable")
+        errors = val_mod.validate_json_schemas(report, schemas_dir)
+        assert any(
+            "definition/pages/prompt-details/page.json" in e and "$schema" in e
+            for e in errors
+        ), errors
+
   def test_bqca_drillthrough_excludes_model_version_and_event_type(self):
     page_path = (
         POWER_BI
