@@ -514,6 +514,11 @@ try:
 except ImportError:
   _turn_answer = None
 
+try:
+  from bigquery_agent_analytics.trace import _current_invocation  # noqa: E402
+except ImportError:
+  _current_invocation = None
+
 
 def _model_turn_has_call(text):
   """Return whether an ADK model turn contains a pending tool call."""
@@ -587,21 +592,87 @@ def _span_parent_invocation(span):
   return parent if isinstance(parent, str) and parent else None
 
 
-def _answer_invocation_indices(spans):
-  """Return answer-row indices that belong to the trace's outer run."""
-  present = {_span_invocation(span) for span in spans}
-  kept = set()
-  for index, span in enumerate(spans):
-    parent = _span_parent_invocation(span)
-    if parent in (None, _span_invocation(span)) or parent not in present:
-      kept.add(index)
-  return kept
+class _AnswerInvocationScope(NamedTuple):
+  indices: frozenset
+  answer_indices: frozenset
+  current_indices: frozenset
+  current_answer_indices: frozenset
+  use_current: bool
 
 
-def _answer_invocation_spans(spans):
-  """Skip child invocation rows when their parent is in the trace."""
-  kept = _answer_invocation_indices(spans)
-  return [span for index, span in enumerate(spans) if index in kept]
+def _answer_invocation_scope(trace):
+  """Return the latest run and its outer answer rows.
+
+  The SDK chooses ``Trace.final_response`` only after selecting the current
+  invocation. Apply that same selection before row precedence so overlapping
+  or resumed invocations cannot contribute questions or answers to each
+  other.
+  """
+  spans = trace.spans
+  try:
+    run = (
+        _current_invocation(spans) if _current_invocation is not None else spans
+    )
+  except Exception:
+    run = spans
+  if not any(_span_invocation(span) for span in run):
+    # Without producer invocation ids the SDK scopes final-response rows to
+    # the last user boundary. Conversation reconstruction still needs the
+    # preceding turns, and there is no reliable run key to narrow them.
+    current_indices = set(range(len(spans)))
+  else:
+    remaining = Counter(id(span) for span in run)
+    current_indices = set()
+    for index, span in enumerate(spans):
+      span_id = id(span)
+      if remaining[span_id]:
+        current_indices.add(index)
+        remaining[span_id] -= 1
+
+  def outer_indices(indices):
+    present = {_span_invocation(spans[index]) for index in indices}
+    kept = set()
+    for index in indices:
+      span = spans[index]
+      parent = _span_parent_invocation(span)
+      if parent in (None, _span_invocation(span)) or parent not in present:
+        kept.add(index)
+    return kept
+
+  indices = set(range(len(spans)))
+  current_answers = outer_indices(current_indices)
+  current_has_adk = any(
+      _span_adk_attributes(spans[index]) is not None
+      for index in current_answers
+  )
+  latest_user = max(
+      (
+          index
+          for index in outer_indices(indices)
+          if spans[index].event_type == "USER_MESSAGE_RECEIVED"
+          and _span_user_text(spans[index])
+      ),
+      default=-1,
+  )
+  use_current = current_indices != indices and (
+      current_has_adk
+      or not current_indices
+      or latest_user <= max(current_indices, default=-1)
+  )
+  return _AnswerInvocationScope(
+      frozenset(indices),
+      frozenset(outer_indices(indices)),
+      frozenset(current_indices),
+      frozenset(current_answers),
+      use_current,
+  )
+
+
+def _answer_invocation_spans(trace, scope=None, current=False):
+  """Return outer rows from the trace or its selected current run."""
+  scope = scope or _answer_invocation_scope(trace)
+  kept = scope.current_answer_indices if current else scope.answer_indices
+  return [span for index, span in enumerate(trace.spans) if index in kept]
 
 
 def _span_answer_text(span):
@@ -627,6 +698,16 @@ def _span_answer_text(span):
         if content_keys == {"raw"}:
           content = content.get("raw")
         elif "response" in content_keys:
+          response = content.get("response")
+          if (
+              (
+                  response is None
+                  or (isinstance(response, str) and not response.strip())
+              )
+              and isinstance(summary, str)
+              and summary.strip()
+          ):
+            return summary
           # Keep the wrapper for _response_text: it extracts exactly one
           # response layer, including a structured response value.
           return _response_text(content)
@@ -692,16 +773,24 @@ def _span_adk_attributes(span):
     return None
 
 
+_HITL_REQUEST_KINDS = {
+    "HITL_CONFIRMATION_REQUEST": "hitl_confirmation",
+    "HITL_CREDENTIAL_REQUEST": "hitl_credential",
+    "HITL_INPUT_REQUEST": "hitl_input",
+}
+_HITL_COMPLETION_KINDS = {
+    f"{event_type}_COMPLETED": pause_kind
+    for event_type, pause_kind in _HITL_REQUEST_KINDS.items()
+}
+
+
 def _long_running_tool_id(span):
   """Return the ADK id that pairs a paused tool with its completion."""
   if span.event_type not in (
       "TOOL_PAUSED",
       "TOOL_COMPLETED",
       "TOOL_ERROR",
-      "HITL_CONFIRMATION_REQUEST_COMPLETED",
-      "HITL_CREDENTIAL_REQUEST_COMPLETED",
-      "HITL_INPUT_REQUEST_COMPLETED",
-  ):
+  ) + tuple(_HITL_REQUEST_KINDS) + tuple(_HITL_COMPLETION_KINDS):
     return None
   adk = _span_adk_attributes(span)
   if adk is None:
@@ -1060,7 +1149,7 @@ def get_eval_metrics(eval_spec=None, eval_config=None):
 # ---------------------------------------------------------------------------
 
 
-def get_user_input(trace) -> str:
+def get_user_input(trace, scope=None) -> str:
   """Return the last user message in the trace.
 
   Multi-turn sessions have multiple USER_MESSAGE_RECEIVED events.  We want
@@ -1068,12 +1157,22 @@ def get_user_input(trace) -> str:
   resolution helpers (get_a2a_response, get_responding_agent) already search
   in reverse and return the most recent answer.
   """
+  scope = scope or _answer_invocation_scope(trace)
   result = ""
-  for span in _answer_invocation_spans(trace.spans):
+  spans = _answer_invocation_spans(
+      trace, scope=scope, current=scope.use_current
+  )
+  for span in spans:
     if span.event_type == "USER_MESSAGE_RECEIVED":
       text = _span_user_text(span)
       if text:
         result = text
+  if not result and scope.use_current:
+    for span in _answer_invocation_spans(trace, scope=scope):
+      if span.event_type == "USER_MESSAGE_RECEIVED":
+        text = _span_user_text(span)
+        if text:
+          result = text
   return result
 
 
@@ -1087,9 +1186,12 @@ class _SelectedAnswer(NamedTuple):
   agent: str
 
 
-def _last_turn_answer(trace, mapping_only=False):
+def _last_turn_answer(trace, mapping_only=False, scope=None):
   """Select latest-turn answer text and author with SDK row precedence."""
-  spans = _answer_invocation_spans(trace.spans)
+  scope = scope or _answer_invocation_scope(trace)
+  spans = _answer_invocation_spans(
+      trace, scope=scope, current=scope.use_current
+  )
   last_user = -1
   for index, span in enumerate(spans):
     if span.event_type == "USER_MESSAGE_RECEIVED" and _span_user_text(span):
@@ -1159,7 +1261,7 @@ def _extract_a2a_text(payload) -> tuple:
   return text, agent_name
 
 
-def get_a2a_response(trace) -> tuple:
+def get_a2a_response(trace, scope=None) -> tuple:
   """Return the last A2A response in the trace.
 
   For multi-turn sessions we must return the *last* A2A interaction to stay
@@ -1169,7 +1271,8 @@ def get_a2a_response(trace) -> tuple:
   through to an earlier turn's response — that would create a misleading
   question/response mismatch in the quality report.
   """
-  kept = _answer_invocation_indices(trace.spans)
+  scope = scope or _answer_invocation_scope(trace)
+  kept = scope.answer_indices
   last_user = -1
   for index, span in enumerate(trace.spans):
     if (
@@ -1179,7 +1282,10 @@ def get_a2a_response(trace) -> tuple:
     ):
       last_user = index
 
-  for span in reversed(trace.spans[last_user + 1 :]):
+  for index in range(len(trace.spans) - 1, last_user, -1):
+    if index not in scope.indices:
+      continue
+    span = trace.spans[index]
     if span.event_type == "A2A_INTERACTION":
       c = span.content
       if isinstance(c, dict):
@@ -1209,15 +1315,19 @@ def get_a2a_response(trace) -> tuple:
 # ---------------------------------------------------------------------------
 
 
-def _count_trace_metrics(trace):
+def _count_trace_metrics(trace, scope=None):
   """Extract multi-turn efficiency metrics from a trace."""
   user_turns = 0
   tool_calls = 0
-  kept = _answer_invocation_indices(trace.spans)
+  scope = scope or _answer_invocation_scope(trace)
+  kept = scope.answer_indices
   for index, span in enumerate(trace.spans):
     if span.event_type == "USER_MESSAGE_RECEIVED" and index in kept:
       user_turns += 1
-    elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+    elif index in scope.indices and span.event_type in (
+        "TOOL_COMPLETED",
+        "TOOL_ERROR",
+    ):
       tool_calls += 1
   return user_turns, tool_calls
 
@@ -1287,15 +1397,26 @@ def _span_user_text(span):
   return _user_text(span.content) or _content_parts_user_text(span)
 
 
-def _extract_conversation(trace, with_details=False):
+def _extract_conversation(trace, with_details=False, scope=None):
   """Reconstruct the multi-turn conversation from trace spans.
 
   Returns a list of ``{"role": "user"|"agent", "text": str}`` dicts
   representing the full conversation in chronological order. Internal callers
   can request details about a discarded reply after an empty final prompt.
   """
-  # Compute the outer-run rows over the whole trace before slicing turns.
-  kept = _answer_invocation_indices(trace.spans)
+  # Share final-response invocation selection with the response resolver.
+  scope = scope or _answer_invocation_scope(trace)
+  current_has_user = any(
+      trace.spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      and _span_user_text(trace.spans[index])
+      for index in scope.current_answer_indices
+  )
+  if scope.use_current and current_has_user:
+    active_indices = scope.current_indices
+    kept = scope.current_answer_indices
+  else:
+    active_indices = scope.indices
+    kept = scope.answer_indices
 
   # Collect every outer-run user boundary before filtering empty text.
   user_msgs = []
@@ -1329,7 +1450,12 @@ def _extract_conversation(trace, with_details=False):
     response_text = ""
     response_agent = None
     response_pending = False
+    response_completed = False
+    has_model_answer = False
+    completed_answer = None
     for index in range(span_idx, end_idx):
+      if index not in active_indices:
+        continue
       span = trace.spans[index]
       if index in kept and span.event_type in (
           "LLM_RESPONSE",
@@ -1358,13 +1484,26 @@ def _extract_conversation(trace, with_details=False):
           response_text = visible_text
           response_agent = _span_response_agent(span)
           response_pending = bool(paused_tools)
+          has_model_answer = True
+      elif index in kept and span.event_type == "AGENT_COMPLETED":
+        kind, text = _span_turn_answer(span)
+        if (
+            kind == "answer"
+            and isinstance(text, str)
+            and not _is_single_word_routing(text)
+        ):
+          completed_answer = (text, _span_response_agent(span))
       elif span.event_type == "TOOL_STARTING":
         span_id = getattr(span, "span_id", None)
         tool_name = _long_running_tool_name(span)
         if isinstance(span_id, str) and span_id and tool_name:
           started_tools[span_id] = tool_name
-      elif span.event_type == "TOOL_PAUSED":
-        pause_kind = _long_running_pause_kind(span)
+      elif span.event_type == "TOOL_PAUSED" or (
+          span.event_type in _HITL_REQUEST_KINDS
+      ):
+        pause_kind = _HITL_REQUEST_KINDS.get(
+            span.event_type, _long_running_pause_kind(span)
+        )
         if pause_kind in (
             None,
             "tool",
@@ -1418,16 +1557,8 @@ def _extract_conversation(trace, with_details=False):
               None,
               child_only=True,
           )
-      elif span.event_type in (
-          "HITL_CONFIRMATION_REQUEST_COMPLETED",
-          "HITL_CREDENTIAL_REQUEST_COMPLETED",
-          "HITL_INPUT_REQUEST_COMPLETED",
-      ):
-        hitl_kind = {
-            "HITL_CONFIRMATION_REQUEST_COMPLETED": "hitl_confirmation",
-            "HITL_CREDENTIAL_REQUEST_COMPLETED": "hitl_credential",
-            "HITL_INPUT_REQUEST_COMPLETED": "hitl_input",
-        }[span.event_type]
+      elif span.event_type in _HITL_COMPLETION_KINDS:
+        hitl_kind = _HITL_COMPLETION_KINDS[span.event_type]
         _pop_compatible_pause(
             paused_tools,
             _long_running_tool_id(span),
@@ -1435,6 +1566,11 @@ def _extract_conversation(trace, with_details=False):
             hitl_kind,
             parent_origin=index in kept,
         )
+
+    if not has_model_answer and completed_answer is not None:
+      response_text, response_agent = completed_answer
+      response_pending = bool(paused_tools)
+      response_completed = True
 
     if user_text:
       turns.append({"role": "user", "text": user_text})
@@ -1452,7 +1588,7 @@ def _extract_conversation(trace, with_details=False):
         response_text
         and turns
         and turns[-1]["role"] == "agent"
-        and final_agent_pending
+        and (final_agent_pending or response_completed)
     ):
       turns[-1]["text"] = response_text
       final_agent_text = response_text
@@ -1642,11 +1778,12 @@ def resolve_trace_responses(traces):
   remote_lookups = 0
 
   for trace in traces:
-    question = get_user_input(trace)
+    scope = _answer_invocation_scope(trace)
+    question = get_user_input(trace, scope=scope)
     if not question:
       continue
 
-    selected = _last_turn_answer(trace)
+    selected = _last_turn_answer(trace, scope=scope)
     # Select the display text and its author together over the latest user
     # boundary. Trace.final_response may retain an earlier turn's answer.
     response = selected.text if selected is not None else None
@@ -1655,10 +1792,11 @@ def resolve_trace_responses(traces):
       stripped = response.strip()
       if stripped.startswith("call:") or _is_single_word_routing(stripped):
         response = None
+        answered_by = "no_response"
     is_a2a = False
 
     if not response:
-      a2a_resp, a2a_agent = get_a2a_response(trace)
+      a2a_resp, a2a_agent = get_a2a_response(trace, scope=scope)
       if a2a_resp:
         response = a2a_resp
         answered_by = a2a_agent
@@ -1671,9 +1809,9 @@ def resolve_trace_responses(traces):
     if trace.total_latency_ms is not None:
       latency_s = round(trace.total_latency_ms / 1000, 1)
 
-    user_turns, tool_calls = _count_trace_metrics(trace)
+    user_turns, tool_calls = _count_trace_metrics(trace, scope=scope)
     if user_turns > 1:
-      extraction = _extract_conversation(trace, with_details=True)
+      extraction = _extract_conversation(trace, with_details=True, scope=scope)
       conversation = extraction.turns
     else:
       extraction = None
@@ -1693,7 +1831,7 @@ def resolve_trace_responses(traces):
     # pushback text ("I thought it was 10, right?") and never finds its
     # golden pair -- the conversations-file path already matches on turns[0].
     first_question = question
-    for span in _answer_invocation_spans(trace.spans):
+    for span in _answer_invocation_spans(trace, scope=scope):
       if span.event_type == "USER_MESSAGE_RECEIVED":
         text = _span_user_text(span)
         if text:
@@ -3561,7 +3699,7 @@ def _segment_trace_by_turns(trace, conversation, sub_trajectories):
   user_msg_spans = sorted(
       [
           span
-          for span in _answer_invocation_spans(trace.spans)
+          for span in _answer_invocation_spans(trace)
           if span.event_type == "USER_MESSAGE_RECEIVED"
           and _span_user_text(span)
       ],

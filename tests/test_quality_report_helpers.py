@@ -5769,3 +5769,174 @@ def test_idless_parent_hitl_completion_cannot_close_child_pause(
   ]
   assert result["response"] == "The protected action is complete."
   assert result["answered_by"] == "specialist"
+
+
+# Exact Round 12 reviewer repros.
+def test_short_agent_completed_reply_has_no_answer_author():
+  trace = Trace(
+      "t",
+      "short-completed",
+      [
+          user("Did the job finish?"),
+          row("AGENT_COMPLETED", {"response": "OK"}, agent="runner"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
+
+
+@pytest.mark.parametrize("response", [None, "", "   "])
+def test_blank_response_uses_nonblank_text_summary(response):
+  trace = Trace(
+      "t",
+      "blank-response-summary",
+      [
+          user("How many orders shipped?"),
+          row(
+              "AGENT_COMPLETED",
+              {
+                  "response": response,
+                  "text_summary": "Twelve orders shipped.",
+              },
+              agent="sales",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Twelve orders shipped."
+  assert result["answered_by"] == "sales"
+
+
+def test_completed_precedence_is_scoped_to_latest_invocation():
+  trace = Trace(
+      "t",
+      "resumed-completed",
+      [
+          user("How many orders?", "first"),
+          reply("I am checking the orders.", "root", "first"),
+          user("How many orders?", "resume"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Twelve orders shipped."},
+              agent="sales",
+              inv="resume",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response == "Twelve orders shipped."
+  assert result["response"] == "Twelve orders shipped."
+  assert result["answered_by"] == "sales"
+  assert result["conversation"] == [
+      {"role": "user", "text": "How many orders?"},
+      {"role": "agent", "text": "Twelve orders shipped."},
+  ]
+
+
+def test_error_invocation_does_not_reuse_earlier_progress():
+  trace = Trace(
+      "t",
+      "resumed-error",
+      [
+          user("How many orders?", "first"),
+          reply("I am checking the orders.", "root", "first"),
+          user("How many orders?", "resume"),
+          row("LLM_ERROR", {"error": "quota"}, inv="resume"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response is None
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
+  assert result["conversation"] == [
+      {"role": "user", "text": "How many orders?"}
+  ]
+
+
+def test_overlapping_late_answer_keeps_its_own_question():
+  adk = {"adk": {}}
+  trace = Trace(
+      "t",
+      "overlapping-invocations",
+      [
+          row(
+              "USER_MESSAGE_RECEIVED",
+              {"text": "How many Monday orders?"},
+              inv="monday",
+              attributes=adk,
+          ),
+          row(
+              "USER_MESSAGE_RECEIVED",
+              {"text": "How many Tuesday orders?"},
+              inv="tuesday",
+              attributes=adk,
+          ),
+          row(
+              "LLM_RESPONSE",
+              {"response": "Twelve Monday orders shipped."},
+              agent="sales",
+              inv="monday",
+              attributes=adk,
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert trace.final_response == "Twelve Monday orders shipped."
+  assert result["question"] == "How many Monday orders?"
+  assert result["response"] == "Twelve Monday orders shipped."
+  assert result["conversation"] == [
+      {"role": "user", "text": "How many Monday orders?"},
+      {"role": "agent", "text": "Twelve Monday orders shipped."},
+  ]
+
+
+@pytest.mark.parametrize(
+    "request_type,completion_type",
+    [
+        (
+            "HITL_CONFIRMATION_REQUEST",
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+        ),
+        ("HITL_CREDENTIAL_REQUEST", "HITL_CREDENTIAL_REQUEST_COMPLETED"),
+        ("HITL_INPUT_REQUEST", "HITL_INPUT_REQUEST_COMPLETED"),
+    ],
+)
+def test_standalone_hitl_request_marks_waiting_reply_pending(
+    request_type, completion_type
+):
+  attributes = {"adk": {"function_call_id": "hitl-1"}}
+  spans = [
+      user("Reserve the table"),
+      row(
+          request_type,
+          {"tool": "reserve_table"},
+          attributes=attributes,
+      ),
+      reply("Waiting for approval.", "root"),
+      user(""),
+      row(
+          completion_type,
+          {"tool": "reserve_table"},
+          attributes=attributes,
+      ),
+      reply("Your reservation is confirmed.", "reservations"),
+      user(""),
+      reply("Unrelated trailing reply.", "greeter"),
+  ]
+  trace = Trace("t", f"standalone-{request_type}", spans)
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Your reservation is confirmed."
+  assert result["answered_by"] == "reservations"
