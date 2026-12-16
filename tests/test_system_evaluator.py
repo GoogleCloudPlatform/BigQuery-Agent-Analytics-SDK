@@ -560,6 +560,15 @@ class TestParseJson:
     )
     assert result["score"] == 9
 
+  @pytest.mark.parametrize("justification", ["unexpected }", "expected {"])
+  def test_json_with_brace_in_string_and_surrounding_text(self, justification):
+    text = (
+        'Here is my analysis: {"score": 9, "justification": '
+        f"{json.dumps(justification)}}} That is all."
+    )
+    result = _parse_json_from_text(text)
+    assert result == {"score": 9, "justification": justification}
+
   def test_empty_input(self):
     assert _parse_json_from_text("") is None
     assert _parse_json_from_text(None) is None
