@@ -61,21 +61,21 @@ export const BQCA_PREVIEW_PAGES = Object.freeze([
     id: "token-consumption",
     title: "1. Token Consumption",
     caption:
-      "Total, Input, Output, Thinking, and Cached token KPIs, Token Usage by Data Agent (Top 15), and Daily Token Usage (Input / Output / Thinking).",
+      "Total, input, output, thinking, and cached token KPIs, top 15 data agents by token usage, and daily token usage over time.",
     tiles: [
       { kind: "Scorecards (5)", title: "Token Breakdown KPIs", detail: "Total Tokens (with period-over-period change %), Input, Output, Thinking, and Cached Tokens." },
       { kind: "Bar Chart", title: "Token Usage by Data Agent", detail: "Top 15 data agents ranked by total tokens consumed." },
-      { kind: "Column Chart", title: "Daily Token Usage (Input / Output / Thinking)", detail: "Multi-series daily column breakdown over the active UTC date window." },
+      { kind: "Column Chart", title: "Daily Token Usage (Input / Output / Thinking)", detail: "Daily input, output, and thinking tokens over the selected date range." },
     ],
   },
   {
     id: "data-agents-and-turns",
     title: "2. Data Agents & Turns",
     caption:
-      "Active Data Agents, Total Turns, Completed Turns, Generated SQL Queries, Turns by Data Agent, and the Data Agent Volume, Latency & Errors table.",
+      "Active data agents, total turns, completed turns, generated SQL queries, turns by data agent, and a per-agent volume, latency, and error table.",
     tiles: [
-      { kind: "Scorecards (4)", title: "Agent & Turn Throughput", detail: "Active Data Agents, Total Turns (with change %), Completed Turns, and Generated SQL Queries." },
-      { kind: "Bar Chart", title: "Turns by Data Agent", detail: "Top 15 data agents by distinct invocation turns." },
+      { kind: "Scorecards (4)", title: "Agent & Turn Throughput", detail: "Active Data Agents, Total Turns (with period-over-period change %), Completed Turns, and Generated SQL Queries." },
+      { kind: "Bar Chart", title: "Turns by Data Agent", detail: "Top 15 data agents ranked by total turns." },
       { kind: "Table", title: "Data Agent Volume, Latency & Errors", detail: "Per-agent turns, average end-to-end turn latency (ms), total tokens, and error events." },
     ],
   },
@@ -83,53 +83,53 @@ export const BQCA_PREVIEW_PAGES = Object.freeze([
     id: "llm-interactions",
     title: "3. LLM & Embeddings",
     caption:
-      "LLM Responses, Avg LLM Call Latency, Avg Time to First Token, Suggested Columns Proposed, Tokens by Model Version, and Suggested Columns by Reason.",
+      "LLM responses, average LLM latency, average time to first token, suggested columns proposed, tokens by model version, and suggested columns by reason.",
     tiles: [
-      { kind: "Scorecards (4)", title: "Model & Embedding KPIs", detail: "LLM Responses (with change %), Avg LLM Call Latency (ms), Avg TTFT (ms), and Suggested Columns Proposed." },
+      { kind: "Scorecards (4)", title: "Model & Embedding KPIs", detail: "LLM Responses (with period-over-period change %), Avg LLM Call Latency (ms), Avg Time to First Token (ms), and Suggested Columns Proposed." },
       { kind: "Bar Chart", title: "Tokens by Model Version", detail: "Top 15 model versions ranked by total tokens." },
-      { kind: "Bar Chart", title: "Suggested Columns by Reason", detail: "Embedding suggestion column counts grouped by suggestion reason." },
+      { kind: "Bar Chart", title: "Suggested Columns by Reason", detail: "Suggested columns grouped by recommendation reason." },
     ],
   },
   {
     id: "user-and-persona-analytics",
     title: "4. User & Persona",
     caption:
-      "Distinct Personas, Distinct User IDs, Distinct Conversations, Turns by Persona, and the Persona & Data Agent Activity breakdown table.",
+      "Distinct personas, users, and conversations, turns by persona, and a persona and data agent activity table.",
     tiles: [
-      { kind: "Scorecards (3)", title: "Adoption & Reach", detail: "Distinct Personas (with change %), Distinct User IDs, and Distinct Conversations." },
-      { kind: "Bar Chart", title: "Turns by Persona", detail: "Top 15 user personas ranked by distinct turns." },
-      { kind: "Table", title: "Persona & Data Agent Activity", detail: "Cross-tabulation of persona and data agent with turns, tokens, and average turn latency." },
+      { kind: "Scorecards (3)", title: "Adoption & Reach", detail: "Distinct Personas (with period-over-period change %), Distinct User IDs, and Distinct Conversations." },
+      { kind: "Bar Chart", title: "Turns by Persona", detail: "Top 15 user personas ranked by total turns." },
+      { kind: "Table", title: "Persona & Data Agent Activity", detail: "Activity by persona and data agent, including turns, tokens, and average turn latency." },
     ],
   },
   {
     id: "latency-and-fast-path",
-    title: "5. Latency & Fast-Path ROI",
+    title: "5. Latency & Fast-Path",
     caption:
-      "Avg End-to-End Turn Latency, Avg LLM Latency, Avg Event Latency, Fast-Path vs Standard NL2SQL split, and latency comparison by execution path.",
+      "Average end-to-end turn latency, LLM latency, and event latency, plus Fast-Path versus standard SQL generation volume and latency comparisons.",
     tiles: [
-      { kind: "Scorecards (3)", title: "Latency Benchmarks", detail: "Avg End-to-End Turn Latency (with change %), Avg LLM Latency (ms), and Avg Event Latency (ms)." },
-      { kind: "Donut Chart", title: "Fast-Path vs Standard NL2SQL Turns", detail: "Turn volume share across fast_path and standard_nl2sql execution paths." },
-      { kind: "Bar Chart", title: "Avg Turn Latency: Fast-Path vs Standard NL2SQL", detail: "Direct side-by-side latency comparison proving Fast-Path speedup." },
+      { kind: "Scorecards (3)", title: "Latency Benchmarks", detail: "Avg End-to-End Turn Latency (with period-over-period change %), Avg LLM Latency (ms), and Avg Event Latency (ms)." },
+      { kind: "Donut Chart", title: "Fast-Path vs Standard SQL Turns", detail: "Share of turns handled by Fast-Path versus standard SQL generation." },
+      { kind: "Bar Chart", title: "Avg Turn Latency: Fast-Path vs Standard SQL", detail: "Side-by-side latency comparison between Fast-Path and standard SQL generation." },
     ],
   },
   {
     id: "errors",
     title: "6. Errors",
     caption:
-      "Error events (status=ERROR, non-empty error_message, or *_ERROR event_type), Distinct Error Signatures, and breakdowns by Event Type and Data Agent.",
+      "Total error events, distinct error messages, and error breakdowns by event type and data agent.",
     tiles: [
       { kind: "Scorecards (2)", title: "Error Volume & Uniqueness", detail: "Error Events (with period-over-period change %) and Distinct Error Signatures." },
       { kind: "Bar Chart", title: "Error Events by Event Type", detail: "Errors grouped by event type." },
-      { kind: "Bar Chart", title: "Error Events by Data Agent", detail: "Top 15 data agents by error count." },
+      { kind: "Bar Chart", title: "Error Events by Data Agent", detail: "Top 15 data agents ranked by error count." },
     ],
   },
   {
     id: "prompt-response-sql-inspector",
     title: "7. Prompt & SQL Inspector",
     caption:
-      "Event-level inspection table with timestamp, session, data agent, persona, event type, execution path, user prompt, extracted SQL, response summary, error, latency, and tokens — plus a hidden Prompt Details drill-through page.",
+      "Event-level table with timestamps, sessions, data agents, personas, prompts, generated SQL, response summaries, errors, latency, and tokens, plus a Prompt Details drill-through page.",
     tiles: [
-      { kind: "Inspector Table", title: "Event-Level Prompt, Response & Extracted SQL", detail: "13-column event table sorted newest first by timestamp across all 5 synced slicers." },
+      { kind: "Inspector Table", title: "Event-Level Prompt, Response & Extracted SQL", detail: "Detailed event table sorted newest first and synchronized with all page filters." },
       { kind: "Drill-Through Page", title: "Prompt Details (Hidden)", detail: "Right-click any data agent, persona, execution path, or date to inspect matching prompts and generated SQL." },
     ],
   },
@@ -189,7 +189,7 @@ export const PREVIEW_PAGES = Object.freeze([
     id: "trace-inspector",
     title: "8. Trace Inspector",
     caption:
-      "Event-level inspection table (timestamp, event_type, agent, user_id, trace_id, span_id, status) sorted newest first.",
+      "Event-level table showing timestamps, event types, agents, users, trace and span IDs, and status, sorted newest first.",
     screenshot: "../screenshots/08-trace-inspector.png",
   },
 ]);

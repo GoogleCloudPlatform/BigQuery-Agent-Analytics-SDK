@@ -1492,16 +1492,16 @@ assert.throws(
   (error) =>
     error.field === "tableId" &&
     error.segment === null &&
-    /BQCA logging table ID/.test(error.message),
-  "BQCA empty tableId error names BQCA logging table ID",
+    /BigQuery Conversational Analytics log table ID/.test(error.message),
+  "BQCA empty tableId error names BigQuery Conversational Analytics log table ID",
 );
 assert.throws(
   () => validateQualifiedTableId("", adkProfile),
   (error) =>
     error.field === "tableId" &&
     error.segment === null &&
-    /BQAA table ID/.test(error.message),
-  "ADK empty tableId error names BQAA table ID",
+    /BigQuery Agent Analytics table ID/.test(error.message),
+  "ADK empty tableId error names BigQuery Agent Analytics table ID",
 );
 assert.deepEqual(
   validateQualifiedTableId("my-project.my_dataset.my_table", bqcaProfile),
