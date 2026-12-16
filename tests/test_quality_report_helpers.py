@@ -2936,10 +2936,902 @@ class TestExtractConversation:
         {"role": "agent", "text": "Answer two."},
     ]
 
+  def test_late_scan_does_not_replace_answer_with_idless_later_turn(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer 1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Answer 2"}),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer 1"},
+    ]
+
+  def test_late_scan_keeps_untagged_first_answer_with_partial_ids(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="u1"
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Answer 1"}),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="u2"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer 2"}, invocation_id="u2"
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer 1"},
+    ]
+
+  def test_late_scan_does_not_borrow_answer_from_prompted_invocation(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="inv1"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="inv2"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer 2"}, invocation_id="inv2"
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Q1"},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer 2"},
+    ]
+
+  def test_adk_late_idless_answer_does_not_replace_first_answer(self):
+    adk = {"adk": {}}
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q1"},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Answer 1"},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2"},
+            invocation_id="b",
+            attributes=adk,
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Answer 2"}, attributes=adk),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer 1"},
+    ]
+
+  def test_late_completion_is_only_a_fallback_for_model_answer(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer 1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer 2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "AGENT_COMPLETED",
+            {"response": "Late completion 1"},
+            invocation_id="a",
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer 1"},
+    ]
+
+  def test_late_completion_supplies_answer_without_model_response(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "AGENT_COMPLETED",
+            {"response": "Answer 1"},
+            invocation_id="a",
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer 1"},
+    ]
+
+  def test_non_adk_older_prompt_id_cannot_answer_latest_prompt(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "How many Monday orders?"},
+            invocation_id="monday",
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "How many Tuesday orders?"},
+            invocation_id="tuesday",
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Twelve Monday orders shipped."},
+            invocation_id="monday",
+        ),
+    ]
+
+    resolved = self._resolved_trace("non-adk-overlap", spans, None)
+
+    assert resolved["question"] == "How many Tuesday orders?"
+    assert resolved["response"] == ""
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "How many Monday orders?"},
+        {"role": "agent", "text": "Twelve Monday orders shipped."},
+        {"role": "user", "text": "How many Tuesday orders?"},
+    ]
+
+  def test_non_adk_older_prompt_id_cannot_supply_latest_a2a_answer(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Monday?"}, invocation_id="m"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Tuesday?"}, invocation_id="t"
+        ),
+        _FakeConvSpan(
+            "A2A_INTERACTION", "Remote Monday answer.", invocation_id="m"
+        ),
+    ]
+
+    assert get_a2a_response(SimpleNamespace(spans=spans)) == (None, None)
+
+  def test_closed_pause_does_not_dedupe_later_hitl_request(self):
+    pause = _FakeConvSpan(
+        "TOOL_PAUSED",
+        {"tool": "delete_report"},
+        attributes={
+            "adk": {
+                "function_call_id": "c1",
+                "source_event_id": "e1",
+                "pause_kind": "hitl_confirmation",
+            }
+        },
+    )
+    completion = _FakeConvSpan(
+        "HITL_CONFIRMATION_REQUEST_COMPLETED",
+        {"tool": "delete_report"},
+        attributes={"adk": {"function_call_id": "c1", "source_event_id": "e2"}},
+    )
+    request = _FakeConvSpan(
+        "HITL_CONFIRMATION_REQUEST",
+        {"tool": "delete_report"},
+        attributes={"adk": {"function_call_id": "c2"}},
+    )
+    spans = [pause, completion, request]
+
+    assert not quality_report_module._has_matching_tool_pause(
+        spans,
+        0,
+        len(spans),
+        frozenset(range(len(spans))),
+        request,
+        request_index=2,
+    )
+
+  @pytest.mark.parametrize("adk", [False, True])
+  @pytest.mark.parametrize(
+      "initial_text",
+      [
+          "Partial: about ten orders so far.",
+          "Checking the forecast now.",
+          "Let me look that up. | call: search",
+      ],
+  )
+  def test_base_13_late_model_answer_replaces_initial_text(
+      self, adk, initial_text
+  ):
+    attributes = {"adk": {}} if adk else None
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q1 count orders"},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": initial_text},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2 weather"},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Sunny today in Paris."},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Final: twelve orders total."},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "AGENT_COMPLETED",
+            {},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Q1 count orders"},
+        {"role": "agent", "text": "Final: twelve orders total."},
+        {"role": "user", "text": "Q2 weather"},
+        {"role": "agent", "text": "Sunny today in Paris."},
+    ]
+
+  def test_base_14_late_scan_stops_at_same_invocation_user_boundary(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Delete A"},
+            invocation_id="a",
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2 here"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "B answer text."}, invocation_id="b"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="a"),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Resumed text here."},
+            invocation_id="a",
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Delete A"},
+        {"role": "user", "text": "Q2 here"},
+        {"role": "agent", "text": "B answer text."},
+    ]
+
+  def test_base_15_completion_before_pause_does_not_close_pause(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Delete the report please"}
+        ),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST",
+            {"tool": "delete_report"},
+            attributes={
+                "adk": {"function_call_id": "confirm", "source_event_id": "e1"}
+            },
+        ),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"function_call_id": "orig"}},
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            attributes={
+                "adk": {
+                    "function_call_id": "orig",
+                    "source_event_id": "e1",
+                    "pause_kind": "hitl_confirmation",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"function_call_id": "orig"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "The report was deleted now."}
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Some trailing stray text here."}
+        ),
+    ]
+
+    resolved = self._resolved_trace("base-15", spans, None)
+
+    assert resolved["response"] == "The report was deleted now."
+    assert resolved["conversation"][-1] == {
+        "role": "agent",
+        "text": "The report was deleted now.",
+    }
+
+  @pytest.mark.parametrize(
+      ("pause_id", "early_completion_id"),
+      [(None, "other"), ("c1", None)],
+  )
+  def test_base_16_pause_close_requires_compatible_ids(
+      self, pause_id, early_completion_id
+  ):
+    pause_metadata = {"pause_kind": "hitl_confirmation"}
+    if pause_id is not None:
+      pause_metadata["function_call_id"] = pause_id
+    completion_metadata = {}
+    if early_completion_id is not None:
+      completion_metadata["function_call_id"] = early_completion_id
+    request_metadata = {}
+    if pause_id is not None:
+      request_metadata["function_call_id"] = "confirm"
+    final_completion_metadata = {}
+    if pause_id is not None:
+      final_completion_metadata["function_call_id"] = pause_id
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Delete the report please"}
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            attributes={"adk": pause_metadata},
+        ),
+        _FakeConvSpan(
+            "TOOL_COMPLETED",
+            {"tool": "delete_report"},
+            attributes={"adk": completion_metadata},
+        ),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST",
+            {"tool": "delete_report"},
+            attributes={"adk": request_metadata},
+        ),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "delete_report"},
+            attributes={"adk": final_completion_metadata},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "The report was deleted now."}
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Some trailing stray text here."}
+        ),
+    ]
+
+    resolved = self._resolved_trace("base-16", spans, None)
+
+    assert resolved["response"] == "The report was deleted now."
+    assert resolved["conversation"][-1] == {
+        "role": "agent",
+        "text": "The report was deleted now.",
+    }
+
+  @pytest.mark.parametrize("with_completion", [False, True])
+  def test_base_17_idless_prompt_accepts_tagged_answer(self, with_completion):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1 first"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer one here."}, invocation_id="a"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q2 second"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer two here."}, invocation_id="a"
+        ),
+    ]
+    if with_completion:
+      spans.append(_FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="a"))
+
+    resolved = self._resolved_trace("base-17", spans, None)
+
+    assert resolved["question"] == "Q2 second"
+    assert resolved["response"] == "Answer two here."
+    assert resolved["conversation"][-1] == {
+        "role": "agent",
+        "text": "Answer two here.",
+    }
+
+  @pytest.mark.parametrize("adk", [False, True])
+  @pytest.mark.parametrize("complete_second_turn", [False, True])
+  def test_base_18_empty_resume_invocation_owns_its_late_answer(
+      self, adk, complete_second_turn
+  ):
+    attributes = {"adk": {}} if adk else None
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Delete A"},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {},
+            invocation_id="r",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2 here"},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "B answer text."},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+    ]
+    if complete_second_turn:
+      spans.append(
+          _FakeConvSpan(
+              "AGENT_COMPLETED",
+              {},
+              invocation_id="b",
+              attributes=attributes,
+          )
+      )
+    spans.extend(
+        [
+            _FakeConvSpan(
+                "LLM_RESPONSE",
+                {"response": "Report A deleted now."},
+                invocation_id="r",
+                attributes=attributes,
+            ),
+            _FakeConvSpan(
+                "AGENT_COMPLETED",
+                {},
+                invocation_id="r",
+                attributes=attributes,
+            ),
+        ]
+    )
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Delete A"},
+        {"role": "agent", "text": "Report A deleted now."},
+        {"role": "user", "text": "Q2 here"},
+        {"role": "agent", "text": "B answer text."},
+    ]
+    resolved = self._resolved_trace("base-18", spans, None)
+    assert resolved["response"] == "B answer text."
+    assert resolved["conversation"][-1] == {
+        "role": "agent",
+        "text": "B answer text.",
+    }
+
+  def test_base_18_resume_answer_does_not_answer_unanswered_later_prompt(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Delete A"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="a",
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="r"),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2 here"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Report A deleted now."},
+            invocation_id="r",
+        ),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="r"),
+    ]
+
+    resolved = self._resolved_trace("base-18-unanswered", spans, None)
+
+    assert resolved["response"] == ""
+    assert resolved["conversation"] == [
+        {"role": "user", "text": "Delete A"},
+        {"role": "agent", "text": "Report A deleted now."},
+        {"role": "user", "text": "Q2 here"},
+    ]
+
+  @pytest.mark.parametrize(
+      "completion_type",
+      [
+          "TOOL_COMPLETED",
+          "TOOL_ERROR",
+          "HITL_CREDENTIAL_REQUEST_COMPLETED",
+      ],
+  )
+  def test_base_19_pause_close_replays_main_loop_rules(self, completion_type):
+    pause = _FakeConvSpan(
+        "TOOL_PAUSED",
+        {"tool": "delete_report"},
+        attributes={"adk": {"pause_kind": "hitl_confirmation"}},
+    )
+    completion = _FakeConvSpan(
+        completion_type,
+        {"tool": "delete_report"},
+    )
+    request = _FakeConvSpan(
+        "HITL_CONFIRMATION_REQUEST", {"tool": "delete_report"}
+    )
+    spans = [pause, completion, request]
+    indices = frozenset(range(len(spans)))
+
+    assert quality_report_module._has_matching_tool_pause(
+        spans,
+        0,
+        len(spans),
+        indices,
+        request,
+        request_index=2,
+        kept_indices=indices,
+    )
+
+  @pytest.mark.parametrize("adk", [False, True])
+  def test_base_20_latest_wrapped_response_is_unwrapped(self, adk):
+    attributes = {"adk": {}} if adk else None
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q1 first"},
+            invocation_id="a" if adk else None,
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Answer one here.'"},
+            invocation_id="a" if adk else None,
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2 second"},
+            invocation_id="b" if adk else None,
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Answer two here.'"},
+            invocation_id="b" if adk else None,
+            attributes=attributes,
+        ),
+    ]
+
+    resolved = self._resolved_trace("base-20", spans, None)
+
+    assert resolved["response"] == "Answer two here."
+
+  def test_base_21_latest_call_only_turn_has_no_response(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q1 first"}),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Answer one here."}),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q2 second"}),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "text: 'Let me look that up.' | call: search"},
+        ),
+    ]
+
+    resolved = self._resolved_trace("base-21", spans, None)
+
+    assert resolved["response"] == ""
+    assert resolved["answered_by"] == "no_response"
+
+  @pytest.mark.parametrize("adk", [False, True])
+  def test_base_22_older_resume_cannot_answer_latest_prompt(self, adk):
+    attributes = {"adk": {}} if adk else None
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Ask remote please"},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {},
+            invocation_id="r",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2 here please"},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "A2A_INTERACTION",
+            "Remote A result.",
+            invocation_id="r",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "call: lookup"},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+    ]
+
+    resolved = self._resolved_trace("base-22", spans, None)
+
+    assert resolved["response"] == ""
+    assert resolved["answered_by"] == "no_response"
+
+  def test_base_23_pause_replay_keeps_second_identical_pause_open(self):
+    pauses = [
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            attributes={"adk": {"pause_kind": "hitl_confirmation"}},
+        )
+        for _ in range(2)
+    ]
+    completion = _FakeConvSpan(
+        "HITL_CONFIRMATION_REQUEST_COMPLETED", {"tool": "delete_report"}
+    )
+    request = _FakeConvSpan(
+        "HITL_CONFIRMATION_REQUEST", {"tool": "delete_report"}
+    )
+    spans = [*pauses, completion, request]
+    indices = frozenset(range(len(spans)))
+
+    assert quality_report_module._has_matching_tool_pause(
+        spans,
+        0,
+        len(spans),
+        indices,
+        request,
+        request_index=3,
+        kept_indices=indices,
+    )
+
+  @pytest.mark.parametrize("adk", [False, True])
+  def test_base_24_late_call_allows_completed_answer(self, adk):
+    attributes = {"adk": {}} if adk else None
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q1 first one"},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Partial a answer here."},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2 second one"},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Answer for b here."},
+            invocation_id="b",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "call: tool"},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+        _FakeConvSpan(
+            "AGENT_COMPLETED",
+            {"response": "Final a done."},
+            invocation_id="a",
+            attributes=attributes,
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Q1 first one"},
+        {"role": "agent", "text": "Final a done."},
+        {"role": "user", "text": "Q2 second one"},
+        {"role": "agent", "text": "Answer for b here."},
+    ]
+
+  @pytest.mark.parametrize("first_completed", [False, True])
+  @pytest.mark.parametrize("second_completed", [False, True])
+  def test_fix_f_completed_first_turn_stops_at_next_visible_prompt(
+      self, first_completed, second_completed
+  ):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1 first"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer one here."}, invocation_id="a"
+        ),
+    ]
+    if first_completed:
+      spans.append(_FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="a"))
+    spans.extend(
+        [
+            _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Q2 second"}),
+            _FakeConvSpan(
+                "LLM_RESPONSE",
+                {"response": "Answer two here."},
+                invocation_id="a",
+            ),
+        ]
+    )
+    if second_completed:
+      spans.append(_FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="a"))
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Q1 first"},
+        {"role": "agent", "text": "Answer one here."},
+        {"role": "user", "text": "Q2 second"},
+        {"role": "agent", "text": "Answer two here."},
+    ]
+
+  def test_older_same_id_resume_updates_only_its_pending_turn(self):
+    adk = {"adk": {}}
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Delete report A"},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "TOOL_PAUSED",
+            {"tool": "delete_report"},
+            invocation_id="a",
+            attributes={
+                "adk": {
+                    "function_call_id": "f1",
+                    "pause_kind": "hitl_confirmation",
+                }
+            },
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "How many Tuesday orders?"},
+            invocation_id="b",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Five Tuesday orders."},
+            invocation_id="b",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {}, invocation_id="a", attributes=adk
+        ),
+        _FakeConvSpan(
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            {"tool": "delete_report"},
+            invocation_id="a",
+            attributes={"adk": {"function_call_id": "f1"}},
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was deleted."},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="a", attributes=adk),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Delete report A"},
+        {"role": "agent", "text": "The report was deleted."},
+        {"role": "user", "text": "How many Tuesday orders?"},
+        {"role": "agent", "text": "Five Tuesday orders."},
+    ]
+
+  def test_older_same_id_incomplete_resume_is_dropped(self):
+    adk = {"adk": {}}
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Delete A"},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Deleted A already."},
+            invocation_id="a",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED",
+            {"text": "Q2"},
+            invocation_id="b",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "B answer."},
+            invocation_id="b",
+            attributes=adk,
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {}, invocation_id="a", attributes=adk
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Resumed text."},
+            invocation_id="a",
+            attributes=adk,
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Delete A"},
+        {"role": "agent", "text": "Deleted A already."},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "B answer."},
+    ]
+
   def test_idless_empty_resume_does_not_revive_progress(self):
     spans = [
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Delete"}),
-        _FakeConvSpan("LLM_RESPONSE", {"response": "Waiting..."}),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Still waiting for approval."}
+        ),
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
         _FakeConvSpan("AGENT_COMPLETED", {}),
     ]
@@ -2955,7 +3847,9 @@ class TestExtractConversation:
             "USER_MESSAGE_RECEIVED", {"text": "Delete"}, invocation_id="first"
         ),
         _FakeConvSpan(
-            "LLM_RESPONSE", {"response": "Waiting..."}, invocation_id="first"
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="first",
         ),
         _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="resume"),
         _FakeConvSpan(
@@ -2975,7 +3869,9 @@ class TestExtractConversation:
             "USER_MESSAGE_RECEIVED", {"text": "Delete"}, invocation_id="first"
         ),
         _FakeConvSpan(
-            "LLM_RESPONSE", {"response": "Waiting..."}, invocation_id="first"
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="first",
         ),
         _FakeConvSpan(
             "LLM_RESPONSE",
@@ -2994,7 +3890,9 @@ class TestExtractConversation:
             "USER_MESSAGE_RECEIVED", {"text": "Delete"}, invocation_id="first"
         ),
         _FakeConvSpan(
-            "LLM_RESPONSE", {"response": "Waiting..."}, invocation_id="first"
+            "LLM_RESPONSE",
+            {"response": "Still waiting for approval."},
+            invocation_id="first",
         ),
         _FakeConvSpan(
             "LLM_RESPONSE",

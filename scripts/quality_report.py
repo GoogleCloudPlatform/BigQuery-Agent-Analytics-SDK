@@ -608,7 +608,7 @@ def _grouping_invocation_ids(spans):
 
 
 def _latest_prompt_invocation(trace, indices):
-  """Return the grouping invocation of the latest visible prompt."""
+  """Return the latest grouped or preceded visible prompt id."""
   grouping_ids = _grouping_invocation_ids(trace.spans)
   for index in reversed(range(len(trace.spans))):
     if index not in indices:
@@ -617,18 +617,48 @@ def _latest_prompt_invocation(trace, indices):
     if span.event_type != "USER_MESSAGE_RECEIVED" or not _span_user_text(span):
       continue
     invocation = _span_invocation(span)
-    return invocation if invocation in grouping_ids else None
+    if invocation in grouping_ids:
+      return invocation
+    if any(
+        earlier in indices
+        and trace.spans[earlier].event_type == "USER_MESSAGE_RECEIVED"
+        and _span_user_text(trace.spans[earlier])
+        for earlier in range(index)
+    ):
+      return invocation
+    return None
   return None
 
 
-def _matches_prompt_invocation(span, prompt_invocation, grouping_ids):
+def _prompted_invocations(trace, indices):
+  """Return invocation ids belonging to visible prompts before the latest."""
+  invocations = []
+  for index in range(len(trace.spans)):
+    if index not in indices:
+      continue
+    span = trace.spans[index]
+    if span.event_type != "USER_MESSAGE_RECEIVED" or not _span_user_text(span):
+      continue
+    invocations.append(_span_invocation(span))
+  if not invocations or invocations[-1] is None:
+    return set()
+  return {
+      invocation for invocation in invocations[:-1] if invocation is not None
+  }
+
+
+def _matches_prompt_invocation(
+    span, prompt_invocation, grouping_ids, prompted_invocations
+):
   """Return whether a row may answer the latest visible prompt."""
   invocation = _span_invocation(span)
   return not (
-      prompt_invocation is not None
-      and invocation is not None
+      invocation is not None
       and invocation != prompt_invocation
-      and invocation in grouping_ids
+      and (
+          invocation in prompted_invocations
+          or (prompt_invocation is not None and invocation in grouping_ids)
+      )
   )
 
 
@@ -646,7 +676,9 @@ def _answer_invocation_scope(trace):
   The SDK chooses ``Trace.final_response`` only after selecting the current
   invocation. Apply that same selection before row precedence so overlapping
   or resumed invocations cannot contribute questions or answers to each
-  other.
+  other. Unlike ``Trace.final_response``, ``current_owns_latest_prompt`` keeps
+  the full session when the SDK-selected run belongs to an older prompt, so
+  the report's latest question cannot inherit that run's answer.
   """
   spans = trace.spans
   try:
@@ -749,7 +781,15 @@ def _answer_invocation_scope(trace):
   current_owns_latest_prompt = (
       latest_prompt is None
       or latest_prompt in current_answers
-      or (current_has_user_boundary and not current_has_prompt)
+      or (
+          current_has_user_boundary
+          and not current_has_prompt
+          and any(
+              index > latest_prompt
+              and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+              for index in current_answers
+          )
+      )
       # A producer may resume an invocation without emitting another user
       # row. In that case the selected current run continues the latest
       # prompt even when multiple resume rows make its id a grouping id.
@@ -959,24 +999,92 @@ def _source_event_id(span):
   return None
 
 
-def _has_matching_tool_pause(spans, start, end, active_indices, request):
+def _has_matching_tool_pause(
+    spans,
+    start,
+    end,
+    active_indices,
+    request,
+    request_index=None,
+    kept_indices=None,
+):
   """Return whether a HITL request is duplicated by its TOOL_PAUSED row."""
+  if request_index is None:
+    request_index = next(
+        index for index, span in enumerate(spans) if span is request
+    )
+  if kept_indices is None:
+    kept_indices = active_indices
   request_source = _source_event_id(request)
   request_tool = _long_running_tool_name(request)
   request_kind = _HITL_REQUEST_KINDS[request.event_type]
-  for index in range(start, end):
-    if index not in active_indices or spans[index] is request:
+  replayed_pauses = []
+  tool_pause_rows = {}
+  started_tools = {}
+
+  def append_tool_pause(index):
+    replay = spans[index]
+    pause_kind = _long_running_pause_kind(replay)
+    if pause_kind not in (
+        None,
+        "tool",
+        "hitl_confirmation",
+        "hitl_credential",
+        "hitl_input",
+        "human_approval",
+        "confirmation",
+    ):
+      return
+    function_call_id = _long_running_tool_id(replay)
+    if function_call_id is not None and any(
+        entry[0] == function_call_id for entry in replayed_pauses
+    ):
+      return
+    open_pause = (
+        function_call_id,
+        _long_running_tool_name(replay),
+        replay.agent
+        if isinstance(replay.agent, str) and replay.agent
+        else None,
+        index not in kept_indices,
+        pause_kind,
+    )
+    replayed_pauses.append(open_pause)
+    tool_pause_rows[id(open_pause)] = replay
+
+  for index in range(start, request_index):
+    if index not in active_indices:
       continue
-    candidate = spans[index]
-    if candidate.event_type != "TOOL_PAUSED":
+    replay = spans[index]
+    if replay.event_type == "TOOL_PAUSED":
+      append_tool_pause(index)
+    else:
+      _apply_pause_completion_row(
+          replayed_pauses,
+          replay,
+          index,
+          kept_indices,
+          started_tools,
+      )
+
+  # Some producers emit the request before its equivalent TOOL_PAUSED row.
+  # Include those later pause rows without applying events that occur after
+  # the request, matching the main loop's state at this boundary.
+  for index in range(request_index + 1, end):
+    if index in active_indices and spans[index].event_type == "TOOL_PAUSED":
+      append_tool_pause(index)
+
+  for open_pause in replayed_pauses:
+    candidate = tool_pause_rows.get(id(open_pause))
+    if candidate is None:
       continue
+    pause_tool = open_pause[1]
+    pause_kind = open_pause[4]
     pause_source = _source_event_id(candidate)
     if request_source and pause_source:
       if request_source == pause_source:
         return True
       continue
-    pause_tool = _long_running_tool_name(candidate)
-    pause_kind = _long_running_pause_kind(candidate)
     if (
         request_tool
         and request_tool == pause_tool
@@ -1020,8 +1128,8 @@ def _pop_compatible_pause(
     if exact:
       paused_tools.pop(exact[0])
       return
-    # A completion carrying an id may close only that exact pause. Falling
-    # back by tool name would let a parent completion close a nameless child.
+    # An id-bearing completion with no exact match never falls back to name
+    # matching, regardless of whether the completion came from a parent.
     return
 
   # Parent completions without an exact ID may close a delegated pause only
@@ -1039,10 +1147,6 @@ def _pop_compatible_pause(
       is_child,
       open_kind,
   ) in enumerate(paused_tools):
-    # Producer resume rows may carry an ID without pause_kind; exact-ID error
-    # clearing is intentional, while different non-null IDs must never pair.
-    if function_call_id is not None and call_id is not None:
-      continue
     if child_only and not is_child:
       continue
     if parent_origin and is_child:
@@ -1065,6 +1169,54 @@ def _pop_compatible_pause(
       compatible and all(paused_tools[index][0] is None for index in compatible)
   ):
     paused_tools.pop(compatible[0])
+
+
+def _apply_pause_completion_row(
+    paused_tools, span, index, kept_indices, started_tools
+):
+  """Apply the main loop's pause-closing rules for one trace row."""
+  if span.event_type == "TOOL_STARTING":
+    span_id = getattr(span, "span_id", None)
+    tool_name = _long_running_tool_name(span)
+    if isinstance(span_id, str) and span_id and tool_name:
+      started_tools[span_id] = tool_name
+    return
+
+  if span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+    function_call_id = _long_running_tool_id(span)
+    pause_kind = _long_running_pause_kind(span)
+    tool_name = _long_running_tool_name(span)
+    span_id = getattr(span, "span_id", None)
+    if not tool_name and isinstance(span_id, str) and span_id:
+      tool_name = started_tools.pop(span_id, None)
+    elif isinstance(span_id, str) and span_id:
+      started_tools.pop(span_id, None)
+    if function_call_id is not None or pause_kind is not None:
+      _pop_compatible_pause(
+          paused_tools,
+          function_call_id,
+          tool_name,
+          pause_kind,
+          parent_origin=index in kept_indices,
+      )
+    elif index in kept_indices:
+      _pop_compatible_pause(
+          paused_tools,
+          None,
+          tool_name,
+          None,
+          child_only=True,
+      )
+    return
+
+  if span.event_type in _HITL_COMPLETION_KINDS:
+    _pop_compatible_pause(
+        paused_tools,
+        _long_running_tool_id(span),
+        _long_running_tool_name(span),
+        _HITL_COMPLETION_KINDS[span.event_type],
+        parent_origin=index in kept_indices,
+    )
 
 
 def _span_response_agent(span):
@@ -1350,11 +1502,14 @@ def _last_turn_answer(trace, mapping_only=False, scope=None):
   )
   prompt_invocation = _latest_prompt_invocation(trace, answer_indices)
   grouping_ids = _grouping_invocation_ids(trace.spans)
+  prompted_invocations = _prompted_invocations(trace, answer_indices)
   spans = [
       span
       for index, span in enumerate(trace.spans)
       if index in answer_indices
-      and _matches_prompt_invocation(span, prompt_invocation, grouping_ids)
+      and _matches_prompt_invocation(
+          span, prompt_invocation, grouping_ids, prompted_invocations
+      )
   ]
   last_user = -1
   for index, span in enumerate(spans):
@@ -1449,6 +1604,7 @@ def get_a2a_response(trace, scope=None) -> tuple:
   )
   prompt_invocation = _latest_prompt_invocation(trace, answer_indices)
   grouping_ids = _grouping_invocation_ids(trace.spans)
+  prompted_invocations = _prompted_invocations(trace, answer_indices)
   last_user = -1
   for index, span in enumerate(trace.spans):
     if (
@@ -1460,7 +1616,10 @@ def get_a2a_response(trace, scope=None) -> tuple:
 
   for index in range(len(trace.spans) - 1, last_user, -1):
     if index not in selected_indices or not _matches_prompt_invocation(
-        trace.spans[index], prompt_invocation, grouping_ids
+        trace.spans[index],
+        prompt_invocation,
+        grouping_ids,
+        prompted_invocations,
     ):
       continue
     span = trace.spans[index]
@@ -1580,9 +1739,7 @@ def _span_user_text(span):
 def _turn_invocation_mismatch(
     span,
     turn_span,
-    grouping_ids,
     prompted_invocations,
-    owns_promptless_invocation=True,
 ):
   """Return whether a row is known to belong to another prompted turn."""
   invocation = _span_invocation(span)
@@ -1593,13 +1750,9 @@ def _turn_invocation_mismatch(
       or invocation == turn_invocation
   ):
     return False
-  if invocation not in prompted_invocations:
-    return not owns_promptless_invocation
-  return (
-      turn_invocation in grouping_ids
-      or _span_adk_attributes(span) is not None
-      or _span_adk_attributes(turn_span) is not None
-  )
+  if invocation in prompted_invocations:
+    return True
+  return False
 
 
 def _extract_conversation(trace, with_details=False, scope=None):
@@ -1638,23 +1791,15 @@ def _extract_conversation(trace, with_details=False, scope=None):
   dropped_trailing = False
   paused_tools = []
   started_tools = {}
-  grouping_ids = _grouping_invocation_ids(
-      [trace.spans[index] for index in active_indices]
-  )
-  prompted_invocations = {
+  turn_invocations = {
       invocation
       for index in kept
       if trace.spans[index].event_type == "USER_MESSAGE_RECEIVED"
       if (invocation := _span_invocation(trace.spans[index])) is not None
   }
-  user_boundaries = {index for index, _ in user_msgs}
-  row_turn_owners = {}
-  current_owner = None
-  for index in range(len(trace.spans)):
-    if index in user_boundaries:
-      current_owner = index
-    row_turn_owners[index] = current_owner
   previous_visible_invocation = None
+  visible_prompt_turns = {}
+  visible_prompt_pending = {}
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
     turn_span = trace.spans[span_idx]
     turn_invocation = _span_invocation(turn_span)
@@ -1662,6 +1807,12 @@ def _extract_conversation(trace, with_details=False, scope=None):
         not user_text
         and turn_invocation is not None
         and previous_visible_invocation is not None
+        and turn_invocation != previous_visible_invocation
+        and turn_invocation not in visible_prompt_turns
+    )
+    resumes_older_visible_prompt = bool(
+        not user_text
+        and turn_invocation in visible_prompt_turns
         and turn_invocation != previous_visible_invocation
     )
     if user_text:
@@ -1689,9 +1840,7 @@ def _extract_conversation(trace, with_details=False, scope=None):
           "LLM_RESPONSE",
           "AGENT_RESPONSE",
       ):
-        if _turn_invocation_mismatch(
-            span, turn_span, grouping_ids, prompted_invocations
-        ):
+        if _turn_invocation_mismatch(span, turn_span, turn_invocations):
           continue
         text = _span_answer_text(span)
         if not isinstance(text, str) or not text.strip():
@@ -1720,9 +1869,7 @@ def _extract_conversation(trace, with_details=False, scope=None):
           if is_new_resume_invocation:
             response_completed = True
       elif index in kept and span.event_type == "AGENT_COMPLETED":
-        if _turn_invocation_mismatch(
-            span, turn_span, grouping_ids, prompted_invocations
-        ):
+        if _turn_invocation_mismatch(span, turn_span, turn_invocations):
           continue
         kind, text = _span_turn_answer(span)
         response_completed = True
@@ -1733,10 +1880,9 @@ def _extract_conversation(trace, with_details=False, scope=None):
         ):
           completed_answer = (text, _span_response_agent(span))
       elif span.event_type == "TOOL_STARTING":
-        span_id = getattr(span, "span_id", None)
-        tool_name = _long_running_tool_name(span)
-        if isinstance(span_id, str) and span_id and tool_name:
-          started_tools[span_id] = tool_name
+        _apply_pause_completion_row(
+            paused_tools, span, index, kept, started_tools
+        )
       elif span.event_type == "TOOL_PAUSED" or (
           span.event_type in _HITL_REQUEST_KINDS
       ):
@@ -1760,6 +1906,8 @@ def _extract_conversation(trace, with_details=False, scope=None):
                   end_idx,
                   active_indices,
                   span,
+                  request_index=index,
+                  kept_indices=kept,
               )
           ):
             continue
@@ -1783,38 +1931,12 @@ def _extract_conversation(trace, with_details=False, scope=None):
           if response_text:
             response_pending = True
       elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-        function_call_id = _long_running_tool_id(span)
-        pause_kind = _long_running_pause_kind(span)
-        tool_name = _long_running_tool_name(span)
-        span_id = getattr(span, "span_id", None)
-        if not tool_name and isinstance(span_id, str) and span_id:
-          tool_name = started_tools.pop(span_id, None)
-        elif isinstance(span_id, str) and span_id:
-          started_tools.pop(span_id, None)
-        if function_call_id is not None or pause_kind is not None:
-          _pop_compatible_pause(
-              paused_tools,
-              function_call_id,
-              tool_name,
-              pause_kind,
-              parent_origin=index in kept,
-          )
-        elif index in kept:
-          _pop_compatible_pause(
-              paused_tools,
-              None,
-              tool_name,
-              None,
-              child_only=True,
-          )
+        _apply_pause_completion_row(
+            paused_tools, span, index, kept, started_tools
+        )
       elif span.event_type in _HITL_COMPLETION_KINDS:
-        hitl_kind = _HITL_COMPLETION_KINDS[span.event_type]
-        _pop_compatible_pause(
-            paused_tools,
-            _long_running_tool_id(span),
-            _long_running_tool_name(span),
-            hitl_kind,
-            parent_origin=index in kept,
+        _apply_pause_completion_row(
+            paused_tools, span, index, kept, started_tools
         )
 
     if not has_model_answer and completed_answer is not None:
@@ -1826,21 +1948,24 @@ def _extract_conversation(trace, with_details=False, scope=None):
     # started. Recover only this turn's own late answer; never borrow the
     # later turn's response.
     if turn_invocation is not None:
+      late_completed_answer = None
       for index in range(end_idx, len(trace.spans)):
         span = trace.spans[index]
+        if (
+            (has_model_answer or response_completed)
+            and index in kept
+            and span.event_type == "USER_MESSAGE_RECEIVED"
+            and _span_user_text(span)
+            and _span_invocation(span) in (None, turn_invocation)
+        ):
+          break
         if (
             index in kept
             and span.event_type == "USER_MESSAGE_RECEIVED"
             and _span_invocation(span) == turn_invocation
         ):
           break
-        if index not in kept or _turn_invocation_mismatch(
-            span,
-            turn_span,
-            grouping_ids,
-            prompted_invocations,
-            owns_promptless_invocation=row_turn_owners[index] == span_idx,
-        ):
+        if index not in kept or _span_invocation(span) != turn_invocation:
           continue
         if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
           kind, text = _span_turn_answer(span)
@@ -1856,6 +1981,7 @@ def _extract_conversation(trace, with_details=False, scope=None):
           elif kind == "call":
             response_pending = True
             response_completed = False
+            has_model_answer = False
         elif span.event_type == "AGENT_COMPLETED":
           kind, text = _span_turn_answer(span)
           response_completed = True
@@ -1864,16 +1990,41 @@ def _extract_conversation(trace, with_details=False, scope=None):
               and isinstance(text, str)
               and not _is_single_word_routing(text)
           ):
-            response_text = text
-            response_agent = _span_response_agent(span)
+            late_completed_answer = (text, _span_response_agent(span))
+      if not has_model_answer and late_completed_answer is not None:
+        response_text, response_agent = late_completed_answer
+        response_pending = bool(paused_tools)
+        response_completed = True
 
     if user_text:
-      turns.append({"role": "user", "text": user_text})
+      user_turn = {"role": "user", "text": user_text}
+      turns.append(user_turn)
+      agent_turn = None
       if response_text:
-        turns.append({"role": "agent", "text": response_text})
+        agent_turn = {"role": "agent", "text": response_text}
+        turns.append(agent_turn)
         final_agent_text = response_text
         final_agent = response_agent
         final_agent_pending = response_pending
+      if turn_invocation is not None:
+        visible_prompt_turns[turn_invocation] = (user_turn, agent_turn)
+        visible_prompt_pending[turn_invocation] = response_pending
+    elif resumes_older_visible_prompt:
+      if response_text and (
+          visible_prompt_pending.get(turn_invocation, False)
+          or response_completed
+      ):
+        user_turn, agent_turn = visible_prompt_turns[turn_invocation]
+        if agent_turn is None:
+          user_index = next(
+              index for index, turn in enumerate(turns) if turn is user_turn
+          )
+          agent_turn = {"role": "agent", "text": response_text}
+          turns.insert(user_index + 1, agent_turn)
+          visible_prompt_turns[turn_invocation] = (user_turn, agent_turn)
+        else:
+          agent_turn["text"] = response_text
+        visible_prompt_pending[turn_invocation] = response_pending
     elif response_text and turns and turns[-1]["role"] == "user":
       turns.append({"role": "agent", "text": response_text})
       final_agent_text = response_text
