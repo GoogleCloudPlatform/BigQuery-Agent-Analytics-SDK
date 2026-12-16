@@ -1878,6 +1878,24 @@ class TestGetA2AResponse:
     text, agent = get_a2a_response(trace)
     assert text == "Second"
 
+  def test_late_older_invocation_does_not_replace_latest_turn(self):
+    current = {"artifacts": [{"parts": [{"kind": "text", "text": "Current"}]}]}
+    stale = {"artifacts": [{"parts": [{"kind": "text", "text": "Stale"}]}]}
+    trace = _FakeTrace(
+        [
+            _FakeConvSpan(
+                "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+            ),
+            _FakeConvSpan(
+                "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+            ),
+            _FakeConvSpan("A2A_INTERACTION", current, invocation_id="b"),
+            _FakeConvSpan("A2A_INTERACTION", stale, invocation_id="a"),
+        ]
+    )
+
+    assert get_a2a_response(trace) == ("Current", "remote_agent")
+
   def test_no_a2a_interactions(self):
     trace = _FakeTrace(
         [
@@ -2797,6 +2815,258 @@ class TestExtractConversation:
     assert conv[0] == {"role": "user", "text": "Hello"}
     assert conv[1]["role"] == "agent"
     assert "Hi there" in conv[1]["text"]
+
+  def test_late_older_invocation_cannot_answer_latest_prompt(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Old late answer."}, invocation_id="a"
+        ),
+        _FakeConvSpan("LLM_ERROR", {}, invocation_id="b"),
+    ]
+
+    resolved = self._resolved_trace("overlap-no-answer", spans, None)
+
+    assert resolved["question"] == "Q2"
+    assert resolved["response"] == ""
+    assert resolved["answered_by"] == "no_response"
+
+  def test_latest_prompt_answer_survives_late_older_invocation(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Five returns."}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Old late answer."}, invocation_id="a"
+        ),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="b"),
+    ]
+
+    resolved = self._resolved_trace("overlap-answer", spans, "Five returns.")
+
+    assert resolved["question"] == "Q2"
+    assert resolved["response"] == "Five returns."
+
+  def test_completion_call_after_answer_is_skipped(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Finish"}),
+        _FakeConvSpan(
+            "AGENT_COMPLETED",
+            {"response": "Root answer."},
+            attributes={"adk": {}},
+        ),
+        _FakeConvSpan(
+            "AGENT_COMPLETED",
+            {"response": "call: exit_loop"},
+            attributes={"adk": {}},
+        ),
+    ]
+
+    resolved = self._resolved_trace("completion-call", spans, "Root answer.")
+
+    assert resolved["response"] == "Root answer."
+
+  def test_unique_per_row_invocation_ids_do_not_filter_turn_answer(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Question"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Full answer."}, invocation_id="b"
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Question"},
+        {"role": "agent", "text": "Full answer."},
+    ]
+
+  def test_unknown_invocation_id_does_not_filter_turn_answer(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Question"}, invocation_id="a"
+        ),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Full answer."}),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="a"),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans))[-1] == {
+        "role": "agent",
+        "text": "Full answer.",
+    }
+
+  def test_late_recovery_uses_last_answer_and_scans_past_calls(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer two."}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Early answer one."}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "call: lookup"}, invocation_id="a"
+        ),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="a"),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Final answer one."}, invocation_id="a"
+        ),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Final answer one."},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer two."},
+    ]
+
+  def test_idless_empty_resume_does_not_revive_progress(self):
+    spans = [
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {"text": "Delete"}),
+        _FakeConvSpan("LLM_RESPONSE", {"response": "Waiting..."}),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}),
+        _FakeConvSpan("AGENT_COMPLETED", {}),
+    ]
+
+    resolved = self._resolved_trace("idless-empty-resume", spans, None)
+
+    assert resolved["response"] == ""
+    assert resolved["answered_by"] == "no_response"
+
+  def test_empty_resume_model_answer_replaces_progress(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Delete"}, invocation_id="first"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Waiting..."}, invocation_id="first"
+        ),
+        _FakeConvSpan("USER_MESSAGE_RECEIVED", {}, invocation_id="resume"),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was deleted."},
+            invocation_id="resume",
+        ),
+    ]
+
+    resolved = self._resolved_trace("empty-resume-answer", spans, None)
+
+    assert resolved["response"] == "The report was deleted."
+
+  def test_no_prompt_resume_answer_is_included(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Delete"}, invocation_id="first"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Waiting..."}, invocation_id="first"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was deleted."},
+            invocation_id="resume",
+        ),
+    ]
+
+    resolved = self._resolved_trace("no-prompt-resume", spans, None)
+
+    assert resolved["response"] == "The report was deleted."
+
+  def test_no_prompt_multirow_resume_answer_is_included(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Delete"}, invocation_id="first"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Waiting..."}, invocation_id="first"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "The report was deleted."},
+            invocation_id="resume",
+        ),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="resume"),
+    ]
+
+    resolved = self._resolved_trace("no-prompt-multirow-resume", spans, None)
+
+    assert resolved["response"] == "The report was deleted."
+
+  def test_no_prompt_resume_only_continues_latest_preceding_turn(self):
+    spans = [
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer one."}, invocation_id="a"
+        ),
+        _FakeConvSpan(
+            "USER_MESSAGE_RECEIVED", {"text": "Q2"}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE", {"response": "Answer two."}, invocation_id="b"
+        ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Answer two resumed."},
+            invocation_id="resume",
+        ),
+        _FakeConvSpan("AGENT_COMPLETED", {}, invocation_id="resume"),
+    ]
+
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
+        {"role": "user", "text": "Q1"},
+        {"role": "agent", "text": "Answer one."},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer two resumed."},
+    ]
+
+  @pytest.mark.parametrize("request_first", [True, False])
+  def test_hitl_pause_deduplication_is_symmetric(self, request_first):
+    request = _FakeConvSpan(
+        "HITL_CONFIRMATION_REQUEST", {"tool": "delete_report"}
+    )
+    pause = _FakeConvSpan(
+        "TOOL_PAUSED",
+        {"tool": "delete_report"},
+        attributes={"adk": {"pause_kind": "hitl_confirmation"}},
+    )
+    request.source_event_id = pause.source_event_id = "event-1"
+    request.timestamp = pause.timestamp = datetime.now(tz=timezone.utc)
+    spans = [request, pause] if request_first else [pause, request]
+
+    assert quality_report_module._has_matching_tool_pause(
+        spans, 0, len(spans), frozenset(range(len(spans))), request
+    )
+
+  def test_parent_completion_id_does_not_close_nameless_child_pause(self):
+    paused = [(None, "reports_agent", None, True, "tool")]
+
+    quality_report_module._pop_compatible_pause(
+        paused,
+        "parent-call",
+        "reports_agent",
+        "tool",
+        parent_origin=True,
+    )
+
+    assert paused == [(None, "reports_agent", None, True, "tool")]
 
   def test_model_turn_parser_none_uses_visible_text(self, monkeypatch):
     monkeypatch.setattr(
@@ -4136,10 +4406,7 @@ class TestExtractConversation:
     )
     assert paused
 
-  @pytest.mark.parametrize(
-      "pause_id,completion_id",
-      [(None, "job-1"), ("job-1", None)],
-  )
+  @pytest.mark.parametrize("pause_id,completion_id", [("job-1", None)])
   def test_pause_id_mismatch_falls_back_when_unambiguous(
       self, pause_id, completion_id
   ):
@@ -5976,7 +6243,7 @@ def test_remote_fallback_is_scoped_to_selected_invocation():
   assert result["answered_by"] == "no_response"
 
 
-def test_overlapping_late_answer_keeps_its_own_question():
+def test_overlapping_late_answer_does_not_replace_latest_question():
   adk = {"adk": {}}
   trace = Trace(
       "t",
@@ -6007,11 +6274,12 @@ def test_overlapping_late_answer_keeps_its_own_question():
   result = resolve_trace_responses([trace])[0]
 
   assert trace.final_response == "Twelve Monday orders shipped."
-  assert result["question"] == "How many Monday orders?"
-  assert result["response"] == "Twelve Monday orders shipped."
+  assert result["question"] == "How many Tuesday orders?"
+  assert result["response"] == ""
   assert result["conversation"] == [
       {"role": "user", "text": "How many Monday orders?"},
       {"role": "agent", "text": "Twelve Monday orders shipped."},
+      {"role": "user", "text": "How many Tuesday orders?"},
   ]
 
 
@@ -6112,7 +6380,7 @@ def test_last_turn_call_blocks_answers_and_earlier_completed_fallback():
   assert quality_report_module._last_turn_answer(trace) is None
 
 
-def test_agent_completed_call_blocks_earlier_completed_answer(monkeypatch):
+def test_agent_completed_call_skips_to_earlier_completed_answer(monkeypatch):
   completed_answer = row(
       "AGENT_COMPLETED",
       {"response": "An obsolete completed answer."},
@@ -6143,7 +6411,9 @@ def test_agent_completed_call_blocks_earlier_completed_answer(monkeypatch):
       quality_report_module, "_span_turn_answer", classify_completed_call
   )
 
-  assert quality_report_module._last_turn_answer(trace) is None
+  selected = quality_report_module._last_turn_answer(trace)
+  assert selected is not None
+  assert selected.text == "An obsolete completed answer."
 
 
 def test_last_turn_answer_honors_explicit_current_scope():
