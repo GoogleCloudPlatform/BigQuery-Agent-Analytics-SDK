@@ -389,6 +389,10 @@ _SCHEME_SAFE_FOLLOWING_ASSIGNMENT_RE = re.compile(
     r"(?P<value>[A-Za-z_]{1,32})"
     r"(?=$|[\s,;)}\]\"']|\\[trn])",
 )
+_SCHEME_SAFE_FOLLOWING_RECORD_RE = re.compile(
+    r"(?i:(?:status|reason|error|error_code|status_code|tail_code))"
+    rf"{_SCHEME_HWS_RE}*(?::|=){_SCHEME_HWS_RE}*\S"
+)
 _SAFE_SCHEME_DIAGNOSTIC_CODES = frozenset(
     {
         "ACCESS_DENIED",
@@ -3382,10 +3386,14 @@ def _surrogate_json_string_contexts(
 
 
 def _surrogate_record_end(
-    text: str, start: int, *, json_quote: int | None = None
+    text: str,
+    start: int,
+    *,
+    json_quote: int | None = None,
+    stop: int | None = None,
 ) -> int:
   """Returns the end of one logical line or enclosing JSON string member."""
-  n = len(text)
+  n = len(text) if stop is None else min(len(text), stop)
   if json_quote is None:
     json_quote = _surrogate_json_string_contexts(text, (start,)).get(start, -1)
   if json_quote != -1:
@@ -3424,6 +3432,35 @@ def _surrogate_record_end(
       continue
     pos += 1
   return n
+
+
+def _surrogate_next_record_start(text: str, record_end: int) -> int | None:
+  """Advances over the raw or escaped break found by the record scanner."""
+  n = len(text)
+  if record_end >= n:
+    return None
+  if text.startswith("\r\n", record_end):
+    return record_end + 2
+  if text[record_end] in "\r\n\u2028\u2029":
+    return record_end + 1
+  if text[record_end] != "\\":
+    return None
+  run_end = record_end
+  while run_end < n and text[run_end] == "\\":
+    run_end += 1
+  if (run_end - record_end) % 2 == 0 or run_end >= n:
+    return None
+  if text[run_end] not in "rn":
+    return None
+  next_start = run_end + 1
+  if (
+      text[run_end] == "r"
+      and next_start + 1 < n
+      and text[next_start] == "\\"
+      and text[next_start + 1] == "n"
+  ):
+    next_start += 2
+  return next_start
 
 
 def _scrub_surrogate_json_property_records(
@@ -3571,6 +3608,10 @@ def _surrogate_sensitive_label_start(
 ) -> int | None:
   """Returns a bounded sensitive label touched by one surrogate mask."""
   limit = min(len(text), mask_end + _MAX_SURROGATE_SPLIT_LABEL_CHARS)
+  record_end = _surrogate_record_end(
+      text, mask_end, json_quote=json_quote, stop=limit
+  )
+  limit = min(record_end, limit)
   connector_starts: set[int] = set()
   connector_window = text[mask_end:limit].lower()
   for needle in (":", "=", " is", " are"):
@@ -3655,7 +3696,7 @@ def _surrogate_scheme_start(
   if auth_matches:
     auth_match = auth_matches[-1]
     between = window[auth_match.end() : marker_offset]
-    if not any(char in between for char in "\r\n\u2028\u2029\"',"):
+    if not any(char in between for char in "\r\n\u2028\u2029\"',;"):
       return floor + auth_match.start()
   for match in _SURROGATE_SCHEME_RE.finditer(window):
     token_start, token_end = match.span("token")
@@ -3672,6 +3713,42 @@ def _surrogate_scheme_start(
     if len(between) <= 64 and "\n" not in between and "\r" not in between:
       return floor + pem_start
   return None
+
+
+def _resolved_authorization_value_end(
+    text: str, value_start: int, record_end: int
+) -> int | None:
+  """Returns a full raw/escaped Authorization span beginning in this record."""
+  search_end = record_end
+  for _ in range(4):
+    next_start = _surrogate_next_record_start(text, search_end)
+    if next_start is None:
+      break
+    search_end = _surrogate_record_end(text, next_start)
+    if text[next_start:search_end].strip(" \t"):
+      break
+  candidates: list[int] = []
+  rules = (
+      (_SECRET_RULES[0][0], _redact_authorization_scheme_match),
+      (
+          _ESCAPED_JSON_SECRET_RULES[0][0],
+          _redact_escaped_authorization_scheme_match,
+      ),
+  )
+  for pattern, replacement in rules:
+    for match in pattern.finditer(text, value_start, search_end):
+      if replacement(match) != match.group(0):
+        candidates.append(match.end())
+  return max(candidates, default=None)
+
+
+def _surrogate_starts_diagnostic_record(text: str, start: int) -> bool:
+  """Returns whether one following record starts an unrelated diagnostic."""
+  end = _surrogate_record_end(text, start)
+  return (
+      _SCHEME_SAFE_FOLLOWING_RECORD_RE.match(text[start:end].lstrip(" \t"))
+      is not None
+  )
 
 
 def _surrogate_label_value_end(
@@ -3711,12 +3788,32 @@ def _surrogate_label_value_end(
   val_start, _ = _skip_kv_whitespace(text, connector.end())
   if val_start >= len(text):
     return record_end
+  if "authorization" in text[val_start:record_end].lower():
+    authorization_end = _resolved_authorization_value_end(
+        text, val_start, record_end
+    )
+    if authorization_end is not None:
+      return authorization_end
   if text[val_start] in "\"'":
     quote = text[val_start]
     pos = val_start + 1
     scan_limit = record_end if json_quote != -1 else len(text)
     while pos < scan_limit:
+      if text[pos] in "\r\n\u2028\u2029":
+        next_start = _surrogate_next_record_start(text, pos)
+        if next_start is not None and _surrogate_starts_diagnostic_record(
+            text, next_start
+        ):
+          return record_end
+        pos = next_start if next_start is not None else pos + 1
+        continue
       if text[pos] == "\\":
+        next_start = _surrogate_next_record_start(text, pos)
+        if next_start is not None:
+          if _surrogate_starts_diagnostic_record(text, next_start):
+            return record_end
+          pos = next_start
+          continue
         run_start = pos
         while pos < scan_limit and text[pos] == "\\":
           pos += 1
@@ -3734,6 +3831,21 @@ def _surrogate_label_value_end(
     pos = val_start + 2
     scan_limit = record_end if json_quote != -1 else len(text)
     while pos < scan_limit:
+      if text[pos] in "\r\n\u2028\u2029":
+        next_start = _surrogate_next_record_start(text, pos)
+        if next_start is not None and _surrogate_starts_diagnostic_record(
+            text, next_start
+        ):
+          return record_end
+        pos = next_start if next_start is not None else pos + 1
+        continue
+      if text[pos] == "\\":
+        next_start = _surrogate_next_record_start(text, pos)
+        if next_start is not None:
+          if _surrogate_starts_diagnostic_record(text, next_start):
+            return record_end
+          pos = next_start
+          continue
       if text.startswith(r"\"", pos):
         slash_start = pos
         while slash_start > val_start and text[slash_start - 1] == "\\":
@@ -3747,16 +3859,20 @@ def _surrogate_label_value_end(
     return record_end
   next_end = record_end
   for _ in range(4):
-    next_start = next_end
-    if text.startswith("\r\n", next_start):
-      next_start += 2
-    elif next_start < len(text) and text[next_start] in "\r\n\u2028\u2029":
-      next_start += 1
-    else:
+    next_start = _surrogate_next_record_start(text, next_end)
+    if next_start is None:
       return next_end
     next_end = _surrogate_record_end(text, next_start, json_quote=json_quote)
-    if text[next_start:next_end].strip(" \t"):
-      return next_end
+    candidate = text[next_start:next_end].strip(" \t")
+    if not candidate:
+      continue
+    if (
+        _SCHEME_SAFE_FOLLOWING_RECORD_RE.match(candidate) is not None
+        or _CRITICAL_ERROR_MARKERS_RE.search(candidate) is not None
+        or re.fullmatch(_RAW_SCHEME_TOKEN_RE, candidate) is None
+    ):
+      return record_end
+    return next_end
   return next_end
 
 
@@ -22696,6 +22812,7 @@ _PEM_RFC1421_HDR_RE = re.compile(
     re.IGNORECASE,
 )
 _PEM_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_PEM_B64_JSON_PLUS_RE = re.compile(r"\\u002b", re.IGNORECASE)
 _PEM_B64_SAFE_WORDS = frozenset({"true", "false", "null", "none", "done"})
 _PEM_TRUNCATED_END_EXCLUDED_RE = re.compile(
     r"\b(?:PUBLIC|CERTIFICATE|CERT|CSR|PKCS7|CMS|MESSAGE|LOG|TRACE|SECTION)\b"
@@ -23071,6 +23188,8 @@ def _is_pem_truncated_cont_line(line: str, *, saw_body: bool = False) -> bool:
         for fragment in fragments
     ):
       s = "".join(fragments)
+  if "\\" in s:
+    s = _PEM_B64_JSON_PLUS_RE.sub("+", s.replace(r"\/", "/"))
   if _PEM_B64_LINE_RE.fullmatch(s) is None:
     return False
   if _CRITICAL_ERROR_MARKERS_RE.fullmatch(s) is not None:
@@ -23766,6 +23885,18 @@ def _classify_pem_array_cont_elem(
   return "STOP", "", False
 
 
+def _is_serialized_json_container(text: str) -> bool:
+  """Returns whether one sequence element is a complete JSON object/array."""
+  stripped = text.strip()
+  if not stripped or stripped[0] not in "[{" or stripped[-1] not in "]}":
+    return False
+  try:
+    value = json.loads(stripped)
+  except (json.JSONDecodeError, UnicodeDecodeError):
+    return False
+  return isinstance(value, (dict, list))
+
+
 def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
   """Collapses line-split PEM private key spans across sequence elements in O(N)."""
   has_begin = False
@@ -23779,6 +23910,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
         isinstance(normalized_item, str)
         and "-----BEGIN" in normalized_item
         and _PEM_BEGIN_RE.search(normalized_item) is not None
+        and not _is_serialized_json_container(normalized_item)
     ):
       has_begin = True
       break
@@ -23799,6 +23931,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
         isinstance(normalized_item, str)
         and "-----BEGIN" in normalized_item
         and _PEM_BEGIN_RE.search(normalized_item) is not None
+        and not _is_serialized_json_container(normalized_item)
     ):
       out.append(item)
       i += 1
@@ -24918,7 +25051,13 @@ def _scrub_data_at_depth(
   if isinstance(value, Sequence) and not isinstance(
       value, (str, bytes, bytearray)
   ):
-    source_items = _redact_pem_spans_in_sequence(list(value))
+    normalized_items = [
+        item.decode("utf-8", errors="replace")
+        if isinstance(item, (bytes, bytearray))
+        else item
+        for item in value
+    ]
+    source_items = _redact_pem_spans_in_sequence(normalized_items)
     res_list: list[Any] = []
     for item in source_items:
       allow_truncated = not isinstance(item, (str, bytes, bytearray))

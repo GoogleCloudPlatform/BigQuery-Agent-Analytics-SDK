@@ -1977,6 +1977,108 @@ def test_round_19_scheme_continuation_skips_bounded_blank_records() -> None:
     assert "status=200" in output, path
 
 
+@pytest.mark.parametrize("line_break", ("\n", r"\n"))
+def test_round_20_wrapped_authorization_preserves_unrelated_error(
+    line_break: str,
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  wrapped = line_break.join(
+      (
+          "auth_header😀: Authorization: Bearer",
+          "R20_WRAPPED_AUTH_TOKEN",
+          "Error: CARD_EXPIRED",
+      )
+  )
+  output = te_mod.scrub_sensitive_text(wrapped)
+  assert "R20_WRAPPED_AUTH_TOKEN" not in output
+  assert "CARD_EXPIRED" in output
+
+  bare = line_break.join(
+      ("auth_header😀: Authorization: Bearer", "Error: CARD_EXPIRED")
+  )
+  bare_output = te_mod.scrub_sensitive_text(bare)
+  assert "CARD_EXPIRED" in bare_output
+
+
+def test_round_20_mixed_text_and_bytes_pem_sequence_is_redacted() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = [
+      "-----BEGIN PRIVATE KEY-----",
+      b"R20_MIXED_BYTES_PEM_BODY",
+      bytearray(b"-----END PRIVATE KEY-----"),
+      "CARD_EXPIRED",
+  ]
+  output = te_mod.scrub_sensitive_data(value)
+  assert output == ["[REDACTED]", "CARD_EXPIRED"]
+
+
+def test_round_20_serialized_log_rows_remain_valid_json() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  rows = [
+      json.dumps(
+          {
+              "pem": "-----BEGIN PRIVATE KEY-----\nR20SerializedPemBody",
+              "error": "CARD_EXPIRED",
+          }
+      ),
+      json.dumps({"status": "KEEP"}),
+  ]
+  output = te_mod.scrub_sensitive_data(rows)
+  parsed = [json.loads(row) for row in output]
+  assert "R20SerializedPemBody" not in str(parsed)
+  assert parsed[0]["pem"] == "[REDACTED]"
+  assert parsed[0]["error"] == "CARD_EXPIRED"
+  assert parsed[1] == {"status": "KEEP"}
+
+
+@pytest.mark.parametrize("escaped_char", (r"\/", r"\u002b"))
+@pytest.mark.parametrize("line_break", ("\n", r"\n"))
+def test_round_20_json_escaped_pem_base64_with_emoji_is_redacted(
+    escaped_char: str, line_break: str
+) -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  body = "QUJD" + escaped_char + "R20EscapedB64PemBody"
+  value = line_break.join(
+      (
+          "-----BEGIN PRIVATE KEY-----",
+          body,
+          "status 😀",
+          "Error: CARD_EXPIRED",
+      )
+  )
+  output = te_mod.scrub_sensitive_text(value)
+  assert "R20EscapedB64PemBody" not in output
+  assert "CARD_EXPIRED" in output
+
+
+def test_round_20_surrogate_record_boundaries_preserve_diagnostics() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  adjacent = "status 😀\ncache_password: R20_CACHE_SECRET\nError: CARD_EXPIRED"
+  adjacent_output = te_mod.scrub_sensitive_text(adjacent)
+  assert adjacent_output.startswith("status 😀\n")
+  assert "R20_CACHE_SECRET" not in adjacent_output
+  assert "CARD_EXPIRED" in adjacent_output
+
+  semicolon = "Authorization: Bearer R20_AUTH_TOKEN; 😀 Error: CARD_EXPIRED"
+  semicolon_output = te_mod.scrub_sensitive_text(semicolon)
+  assert "R20_AUTH_TOKEN" not in semicolon_output
+  assert "CARD_EXPIRED" in semicolon_output
+
+
+def test_round_20_truncated_quote_cannot_close_in_next_log_record() -> None:
+  import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+  value = 'password😀: "R20_TRUNCATED_QUOTE\nError: "CARD_EXPIRED"'
+  output = te_mod.scrub_sensitive_text(value)
+  assert "R20_TRUNCATED_QUOTE" not in output
+  assert 'Error: "CARD_EXPIRED"' in output
+
+
 @pytest.mark.parametrize("batch", [False, True])
 def test_escaped_supplementary_before_credential_label_is_redacted(
     batch: bool,
