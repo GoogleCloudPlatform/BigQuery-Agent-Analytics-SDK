@@ -68,6 +68,24 @@ main {
   min-width: 0;
 }
 
+.platform-switch {
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.platform-switch a {
+  color: var(--action);
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.platform-switch a:hover {
+  color: var(--action-dark);
+}
+
 .surface-toggle {
   display: inline-flex;
   flex-wrap: wrap;
@@ -360,21 +378,8 @@ input:focus-visible {
   border-left-color: var(--warning);
 }
 
-#bqca-template-note {
-  margin: 0 0 16px;
-  padding: 13px 15px;
-  border-radius: 10px;
-  font-size: 1rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-#bqca-template-note .advanced-bqca-options {
-  margin-top: 8px;
-}
-
-#bqca-template-note .advanced-bqca-options p {
-  margin: 6px 0 0;
+.advanced-bqca-options a {
+  color: var(--action-dark);
 }
 
 /* Critical recovery guidance must read as body text, not fine print

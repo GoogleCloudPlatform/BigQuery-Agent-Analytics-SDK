@@ -2730,8 +2730,10 @@ class TestDocumentation:
     readme = (POWER_BI / "README.md").read_text()
     index_html = (POWER_BI / "docs" / "index.html").read_text()
     assert f"{count} DAX measures" in readme
-    assert f"{count} DAX measures" in index_html
-    for stale in ("49 DAX measures", "49 measures"):
+    assert f"{count} prebuilt metrics" in index_html
+    for jargon in ("DAX measures", "parity charts", "test-project-0728-467323"):
+      assert jargon not in index_html
+    for stale in ("49 DAX measures", "49 measures", "49 prebuilt metrics"):
       assert stale not in readme
       assert stale not in index_html
 
@@ -3678,30 +3680,29 @@ class TestDocumentation:
     assert "A chart that is empty on both sides is `EMPTY`" not in readme
 
   def test_preview_heading_names_its_capture_revision(self):
-    """The static preview says which revision it shows and that it is static."""
+    """The static preview tracks its capture metadata without noisy UI text."""
     html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
-    match = re.search(
-        r'<h2 id="preview-heading" data-capture-revision="([0-9a-f]{7,40})">'
-        r"(.*?)</h2>",
-        html,
-        re.DOTALL,
+    pattern = (
+        r'<h2 id="preview-heading"'
+        r' data-capture-revision="([0-9a-f]{7,40})"'
+        r' data-capture-date="(\d{4}-\d{2}-\d{2})">(.*?)</h2>'
     )
-    assert match, "the preview heading names no capture revision"
+    match = re.search(pattern, html, re.DOTALL)
+    assert match, "the preview heading must carry capture revision/date attrs"
     revision = match.group(1)
-    heading = " ".join(match.group(2).split())
-    captured = re.search(
-        rf"static capture at {revision} on (\d{{4}}-\d{{2}}-\d{{2}});", heading
-    )
-    assert captured, heading
-    assert "not a live check of the current package" in heading
+    captured_date = match.group(2)
+    heading = " ".join(match.group(3).split())
+    assert "sample data preview" in heading.lower(), heading
+    assert revision not in heading, heading
+    assert "not a live check" not in heading.lower(), heading
     # The configurator never rewrites the heading.
     configurator = (POWER_BI / "docs" / "configurator.mjs").read_text(
         encoding="utf-8"
     )
     assert "preview-heading" not in configurator
-    # Where the capture revision is in this clone's history, the label carries
-    # its commit date and the screenshots are unchanged since it, so a
-    # recapture must update the label.
+    # Where the capture revision is in this clone's history, the data attribute
+    # carries its commit date and the screenshots are unchanged since it, so a
+    # recapture must update the attributes.
     try:
       known = _git("cat-file", "-e", f"{revision}^{{commit}}").returncode == 0
     except FileNotFoundError:
@@ -3710,7 +3711,7 @@ class TestDocumentation:
         _git("merge-base", "--is-ancestor", revision, "HEAD").returncode == 0
     ):
       shown = _git("show", "-s", "--format=%cs", revision)
-      assert shown.stdout.strip() == captured.group(1)
+      assert shown.stdout.strip() == captured_date
       changed = _git(
           "diff",
           "--name-only",
@@ -3912,7 +3913,7 @@ function makeElement(id) {
 
 const PAGE_IDS = [
   "configurator", "table-id", "billing-project", "window-end-date",
-  "lookback-days", "use-storage-api", "use-demo-fixture", "download-pbip",
+  "lookback-days", "use-storage-api", "download-pbip",
   "copy-link", "form-status", "cli-zip-cmd", "fabric-deploy-cmd",
   "table-id-error", "billing-project-error", "window-end-date-error",
   "lookback-days-error",

@@ -129,8 +129,6 @@ function mountBqcaPage(href) {{
     "window-end-date": makeEl("window-end-date", {{ value: "auto" }}),
     "lookback-days": makeEl("lookback-days", {{ value: "90" }}),
     "use-storage-api": makeEl("use-storage-api", {{ checked: true }}),
-    "use-demo-fixture": makeEl("use-demo-fixture"),
-    "demo-preset-row": makeEl("demo-preset-row"),
     "bqca-table-hint": makeEl("bqca-table-hint", {{ hidden: true }}),
     "profile-adk": makeEl("profile-adk"),
     "profile-bqca": makeEl("profile-bqca"),
@@ -3437,30 +3435,35 @@ emit({
     assert out["afterSwitchBackPreviewAdkHidden"] is False
     assert out["stepPbipAdk"] == "BQAA_Agent_Analytics.pbip"
 
-  def test_bqca_switch_clears_adk_demo_table_and_uses_bqca_placeholders(self):
-    out = _run_node_bqca(
-        r"""
+  def test_placeholder_commands_omit_internal_test_project_and_switch_for_bqca(
+      self,
+  ):
+    script = r"""
 const page = mountBqcaPage("https://example.test/power-bi/");
-await page.els["use-demo-fixture"].fire("click");
-const adkDemoVal = page.els["table-id"].value;
+const adkCliZip = page.els["cli-zip-cmd"].textContent;
+const adkFabricDeploy = page.els["fabric-deploy-cmd"].textContent;
 await page.els["profile-bqca"].fire("click");
 emit({
-  adkDemoVal,
+  adkCliZip,
+  adkFabricDeploy,
   bqcaTableVal: page.els["table-id"].value,
   bqcaDownloadDisabled: page.els["download-pbip"].disabled,
   bqcaCliZip: page.els["cli-zip-cmd"].textContent,
   bqcaFabricDeploy: page.els["fabric-deploy-cmd"].textContent,
 });
 """
-    )
-    assert out["adkDemoVal"] == (
-        "test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events"
-    )
+    out = _run_node_bqca(script)
+    assert "--project my-project" in out["adkCliZip"]
+    assert "--dataset my_dataset" in out["adkCliZip"]
+    assert "--table agent_events" in out["adkCliZip"]
+    assert "test-project-0728-467323" not in out["adkCliZip"]
+    assert "bqaa_fixture_adk_1_27_0" not in out["adkCliZip"]
     assert out["bqcaTableVal"] == ""
     assert out["bqcaDownloadDisabled"] is True
-    assert "--project my-gcp-project" in out["bqcaCliZip"]
-    assert "--dataset my_bqca_dataset" in out["bqcaCliZip"]
+    assert "--project my-project" in out["bqcaCliZip"]
+    assert "--dataset my_dataset" in out["bqcaCliZip"]
     assert "--table bqca_prompt_response_logs" in out["bqcaCliZip"]
+    assert "test-project-0728-467323" not in out["bqcaCliZip"]
     assert "bqaa_fixture_adk_1_27_0" not in out["bqcaCliZip"]
     assert "--profile bqca" in out["bqcaFabricDeploy"]
 
@@ -3599,3 +3602,17 @@ emit({
     assert 'id="profile-bqca"' in index_html
     assert 'id="preview-bqca"' in index_html
     assert "Row-Level Security" in index_html
+    assert "my-gcp-project" not in index_html
+    configurator_mjs = (POWER_BI / "docs" / "configurator.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert "my-gcp-project" not in configurator_mjs
+    styles_css = (POWER_BI / "docs" / "styles.css").read_text(encoding="utf-8")
+    assert ".preset-row" not in styles_css
+    assert ".chip-button" not in styles_css
+    assert 'aria-current="page"' not in styles_css
+    assert ".privacy a" in styles_css
+    dark_section = styles_css.split("@media (prefers-color-scheme: dark)", 1)[1]
+    assert ".card {" in dark_section
+    assert "border-color: var(--line);" in dark_section
+    assert "border-color: var(--focus);" in dark_section
