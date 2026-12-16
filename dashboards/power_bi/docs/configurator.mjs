@@ -18,12 +18,12 @@ export const TABLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}$/;
 
 export const PLACEHOLDER_TABLES = Object.freeze({
   adk: Object.freeze({
-    project: "my-gcp-project",
+    project: "my-project",
     dataset: "my_dataset",
     table: "agent_events",
   }),
   bqca: Object.freeze({
-    project: "my-gcp-project",
+    project: "my-project",
     dataset: "my_dataset",
     table: "bqca_prompt_response_logs",
   }),

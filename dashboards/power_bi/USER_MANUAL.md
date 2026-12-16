@@ -213,10 +213,11 @@ If you select **BigQuery Conversational Analytics (7 pages)** in the Web
 Configurator or pass `--profile bqca` to `generate_pbip.py`, you receive a
 `BQAA_BQCA_Analytics.pbip` project with 7 visible pages — **1. Token
 Consumption** (input, output, thinking, and cached tokens), **2. Data Agents &
-Turns** (active agents, turns, and generated SQL queries), **3. LLM &
-Embeddings** (model calls and column recommendations), **4. User & Persona**,
-**5. Latency & Fast-Path** (Fast-Path versus standard SQL generation), **6.
-Errors**, and **7. Prompt & SQL Inspector** — plus a hidden **Prompt Details**
+Turns** (active agents, turns, and generated SQL queries), **3. LLM Interactions
+& Embedding Suggestions** (model calls and column recommendations), **4. User &
+Persona Analytics**, **5. Latency & Fast-Path ROI** (Fast-Path versus standard
+SQL generation), **6. Errors (BQCA 3-Condition)**, and **7. Prompt, Response &
+SQL Inspector** — plus a hidden **Prompt Details**
 drill-through page and 5 report-wide slicers (Date, Data Agent, Persona, Fast
 Path, Event Type). Because this model uses Import mode without Row-Level
 Security roles and displays raw prompts, extracted SQL, and response summaries

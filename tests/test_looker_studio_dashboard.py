@@ -5669,7 +5669,7 @@ def test_bqca_profile_is_documented_for_contributors_and_users():
       "&profile=bqca",
       "--profile bqca",
       "--skip-data-profile",
-      "dedicated 7-page tool-free BQCA Looker Studio template",
+      "dedicated 7-page BigQuery Conversational Analytics Looker Studio template",
       BQCA_REPORT_ID,
       "turns are keyed by `invocation_id`",
       "Distinct Error Signatures",

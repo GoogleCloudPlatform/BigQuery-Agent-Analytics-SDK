@@ -149,7 +149,7 @@ dataset.table**. On the BQCA page, **Copy setup link** produces a link that
 ends in `&profile=bqca`, so teammates who open it land on the BQCA page too.
 
 **What you get on BQCA.** The 1-click button opens your logging table in the
-**dedicated 7-page tool-free BQCA Looker Studio template**
+**dedicated 7-page BigQuery Conversational Analytics Looker Studio template**
 (`42e79a1f-a979-4de8-911f-80d5a99543d5`, data source alias `ds0`) built over
 `sql/bqca_events_v1.template.sql`. The report owner turned on public link
 sharing (anyone with the link) for this template on 2026-10-09, but the copy

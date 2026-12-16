@@ -3453,14 +3453,14 @@ emit({
 });
 """
     out = _run_node_bqca(script)
-    assert "--project my-gcp-project" in out["adkCliZip"]
+    assert "--project my-project" in out["adkCliZip"]
     assert "--dataset my_dataset" in out["adkCliZip"]
     assert "--table agent_events" in out["adkCliZip"]
     assert "test-project-0728-467323" not in out["adkCliZip"]
     assert "bqaa_fixture_adk_1_27_0" not in out["adkCliZip"]
     assert out["bqcaTableVal"] == ""
     assert out["bqcaDownloadDisabled"] is True
-    assert "--project my-gcp-project" in out["bqcaCliZip"]
+    assert "--project my-project" in out["bqcaCliZip"]
     assert "--dataset my_dataset" in out["bqcaCliZip"]
     assert "--table bqca_prompt_response_logs" in out["bqcaCliZip"]
     assert "test-project-0728-467323" not in out["bqcaCliZip"]
@@ -3602,3 +3602,15 @@ emit({
     assert 'id="profile-bqca"' in index_html
     assert 'id="preview-bqca"' in index_html
     assert "Row-Level Security" in index_html
+    assert "my-gcp-project" not in index_html
+    configurator_mjs = (POWER_BI / "docs" / "configurator.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert "my-gcp-project" not in configurator_mjs
+    styles_css = (POWER_BI / "docs" / "styles.css").read_text(encoding="utf-8")
+    assert ".preset-row" not in styles_css
+    assert ".chip-button" not in styles_css
+    assert ".privacy a" in styles_css
+    dark_section = styles_css.split("@media (prefers-color-scheme: dark)", 1)[1]
+    assert ".card {" in dark_section
+    assert "border-color: var(--line);" in dark_section
