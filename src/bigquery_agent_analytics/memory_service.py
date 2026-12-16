@@ -60,6 +60,9 @@ from pydantic import Field
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
+from .client import _CheckedProjectAndDataset
+from .client import _CheckedTableId
+from .feedback import _validate_source_table
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
@@ -138,7 +141,7 @@ class UserProfile(BaseModel):
   )
 
 
-class BigQuerySessionMemory:
+class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
   """Session memory backed by BigQuery traces.
 
   Enables cross-session context retrieval for the same user, allowing
@@ -281,7 +284,7 @@ class BigQuerySessionMemory:
     return list(episodes.values())
 
 
-class BigQueryEpisodicMemory:
+class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
   """Episodic memory retrieves relevant past interactions.
 
   Uses semantic similarity search over embedded traces to find
@@ -312,7 +315,9 @@ class BigQueryEpisodicMemory:
     ML.DISTANCE(base.embedding, @query_embedding, 'COSINE') as distance
   FROM `{project}.{dataset}.{embeddings_table}` base
   WHERE base.user_id = @user_id
-    AND base.embedding IS NOT NULL
+    AND base.timestamp > @since_timestamp
+    AND ARRAY_LENGTH(base.embedding) > 0
+    AND ARRAY_LENGTH(base.embedding) = ARRAY_LENGTH(@query_embedding)
   ORDER BY distance ASC
   LIMIT @top_k
   """
@@ -339,10 +344,24 @@ class BigQueryEpisodicMemory:
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
-    self.embeddings_table_id = embeddings_table_id or f"{table_id}_embeddings"
+    self.embeddings_table_id = (
+        f"{table_id}_embeddings"
+        if embeddings_table_id is None
+        else embeddings_table_id
+    )
     self._client = client
     self._warned_unlabeled_client = False
     self.embedding_model = embedding_model
+
+  @property
+  def embeddings_table_id(self) -> str:
+    """Embeddings table formatted into vector-search queries."""
+    return self._embeddings_table_id
+
+  @embeddings_table_id.setter
+  def embeddings_table_id(self, embeddings_table_id: str) -> None:
+    _validate_source_table(embeddings_table_id, "embeddings_table_id")
+    self._embeddings_table_id = embeddings_table_id
 
   @property
   def client(self) -> bigquery.Client:
@@ -406,7 +425,7 @@ class BigQueryEpisodicMemory:
     """Performs vector similarity search using BigQuery ML."""
     # Generate embedding for query
     query_embedding = await self._generate_embedding(query)
-    if query_embedding is None:
+    if not query_embedding:
       raise ValueError("Could not generate query embedding")
 
     sql = self._VECTOR_SEARCH_QUERY.format(
@@ -420,6 +439,9 @@ class BigQueryEpisodicMemory:
             bigquery.ScalarQueryParameter("user_id", "STRING", user_id),
             bigquery.ArrayQueryParameter(
                 "query_embedding", "FLOAT64", query_embedding
+            ),
+            bigquery.ScalarQueryParameter(
+                "since_timestamp", "TIMESTAMP", since_timestamp
             ),
             bigquery.ScalarQueryParameter("top_k", "INT64", top_k),
         ]
@@ -448,13 +470,14 @@ class BigQueryEpisodicMemory:
       else:
         user_message = str(content) if content else ""
 
+      distance = row.get("distance")
       episodes.append(
           Episode(
               session_id=row.get("session_id", ""),
               timestamp=row.get("timestamp", datetime.now(timezone.utc)),
               user_message=user_message,
               agent_response=None,
-              similarity_score=1.0 - row.get("distance", 1.0),
+              similarity_score=1.0 - distance if distance is not None else None,
           )
       )
 
@@ -625,6 +648,9 @@ class ContextManager:
 
   def _compute_relevance(self, memory: Episode, current_task: str) -> float:
     """Computes relevance score between memory and current task."""
+    if memory.similarity_score is not None:
+      return max(0.0, min(1.0, memory.similarity_score))
+
     if not memory.user_message or not current_task:
       return 0.0
 
@@ -727,17 +753,22 @@ Summary:""",
       return None, recent_memories
 
 
-class UserProfileBuilder:
+class UserProfileBuilder(_CheckedProjectAndDataset, _CheckedTableId):
   """Builds and maintains user profiles from trace data."""
 
   _USER_STATS_QUERY = """
   SELECT
     COUNT(DISTINCT session_id) as session_count,
     MAX(timestamp) as last_interaction,
-    ARRAY_AGG(DISTINCT JSON_EXTRACT_SCALAR(content, '$.tool')) as tools_used
+    ARRAY_AGG(
+      DISTINCT IF(
+        event_type = 'TOOL_COMPLETED',
+        JSON_EXTRACT_SCALAR(content, '$.tool'),
+        NULL
+      ) IGNORE NULLS
+    ) as tools_used
   FROM `{project}.{dataset}.{table}`
   WHERE user_id = @user_id
-    AND event_type = 'TOOL_COMPLETED'
   """
 
   _USER_MESSAGES_QUERY = """
@@ -829,9 +860,9 @@ class UserProfileBuilder:
 
       if results:
         row = results[0]
-        profile.session_count = row.get("session_count", 0)
+        profile.session_count = row.get("session_count") or 0
         profile.last_interaction = row.get("last_interaction")
-        tools = row.get("tools_used", [])
+        tools = row.get("tools_used") or []
         profile.preferred_tools = [t for t in tools if t]
 
     except Exception as e:
@@ -932,7 +963,9 @@ Output as JSON:
       logger.warning("Failed to extract patterns with LLM: %s", e)
 
 
-class BigQueryMemoryService(BaseMemoryService):
+class BigQueryMemoryService(
+    _CheckedProjectAndDataset, _CheckedTableId, BaseMemoryService
+):
   """BigQuery-backed memory service for ADK agents.
 
   Implements the BaseMemoryService interface using BigQuery traces
@@ -946,6 +979,7 @@ class BigQueryMemoryService(BaseMemoryService):
       table_id: str = "agent_events",
       client: Optional[bigquery.Client] = None,
       embedding_model: Optional[str] = None,
+      embeddings_table_id: Optional[str] = None,
   ) -> None:
     """Initializes BigQueryMemoryService.
 
@@ -955,6 +989,7 @@ class BigQueryMemoryService(BaseMemoryService):
         table_id: BigQuery table ID.
         client: Optional BigQuery client.
         embedding_model: Model for generating embeddings.
+        embeddings_table_id: Table with pre-computed embeddings.
     """
     self.project_id = project_id
     self.dataset_id = dataset_id
@@ -970,6 +1005,7 @@ class BigQueryMemoryService(BaseMemoryService):
         project_id,
         dataset_id,
         table_id,
+        embeddings_table_id=embeddings_table_id,
         client=client,
         embedding_model=embedding_model,
     )
