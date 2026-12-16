@@ -84,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
   on a remote model and keeps a prompt when `error_message` is NULL by
   falling back to `event_type`. (#623)
+- Rows whose `AI.GENERATE` call failed (non-empty `status`) are excluded from
+  question category counts and facet metrics, with the excluded count shown
+  in summaries, and batch evaluation reports the `AI.GENERATE` error instead
+  of a parse error. (#848)
 - **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
   compile** — the five templates called `AI.GENERATE` as a table
   function and passed flat `model_params`. They now call it as a scalar
