@@ -1598,18 +1598,15 @@ def test_bqca_sharing_records_owner_public_link_but_no_outside_check():
       if issue["issue"] == attestation["tracking_issue"]
   ] == ["OPEN"]
 
-  # The user-facing copy agrees: sharing turned on 2026-10-09, copy check
-  # still pending, and no trace of the retired allowlist state.
-  documents = [DASHBOARD / "README.md", DASHBOARD / "USER_MANUAL.md"]
-  documents += [
-      DASHBOARD / "docs" / name
-      for name in (
-          "index.html",
-          "bqca/index.html",
-          "dashboard-implementation.md",
-      )
+  # The documentation agrees: sharing turned on 2026-10-09, copy check
+  # still pending, and no trace of the retired allowlist state. The public
+  # web configurator pages omit internal audit dates/details.
+  documents = [
+      DASHBOARD / "README.md",
+      DASHBOARD / "USER_MANUAL.md",
+      DASHBOARD / "docs" / "dashboard-implementation.md",
+      ROOT / "docs/guides/bqca-prompt-response-logging-manual.md",
   ]
-  documents.append(ROOT / "docs/guides/bqca-prompt-response-logging-manual.md")
   for path in documents:
     text = " ".join(path.read_text().split())
     assert "2026-10-09" in text, path
@@ -1620,6 +1617,10 @@ def test_bqca_sharing_records_owner_public_link_but_no_outside_check():
         "allowlisting",
     ):
       assert stale not in text, f"{path} still says {stale!r}"
+  for name in ("index.html", "bqca/index.html"):
+    html_text = " ".join((DASHBOARD / "docs" / name).read_text().split())
+    assert "2026-10-09" not in html_text, name
+    assert "outside-account copy check" not in html_text, name
 
 
 def test_bqca_query_reads_only_bqca_events_with_canonical_extractions():
@@ -5270,44 +5271,36 @@ def test_bqca_deep_link_page_is_published_with_the_site():
       r'\bid="([^"]+)"', page
   )
 
-  # The BQCA hero, fact pills, CTA button, and notice describe the dedicated
-  # 7-page tool-free BQCA Looker Studio template while keeping CLI flags out of
-  # the primary hero lede and prominently warning about pending external access.
-  assert "7-page tool-free BQCA Looker Studio dashboard" in bqca_page
-  assert "34 BQCA-native charts &amp; KPIs" in bqca_page
-  assert "7 tool-free report pages" in bqca_page
-  assert "Self-Hosted Streamlit BQCA Dashboard" in bqca_page
-  assert "Create my BQCA dashboard" in bqca_page
+  # The BQCA hero, fact pills, CTA button, and collapsed alternative options
+  # use plain product English without internal engineering notes or CLI flags
+  # in the primary hero lede.
+  assert "7-page Looker Studio dashboard" in bqca_page
+  assert "34 prebuilt charts &amp; KPIs" in bqca_page
+  assert "7 report pages" in bqca_page
+  assert "Self-Hosted Streamlit Dashboard" in bqca_page
+  assert "Create my dashboard" in bqca_page
   hero_lede = bqca_page.split('<p class="lede" data-profile-only="bqca">', 1)[
       1
   ].split("</p>", 1)[0]
   assert "--custom-sql-out" not in hero_lede
   assert "sql/bqca_events_v1.sql.tmpl" not in hero_lede
   assert 'id="profile-adk" aria-pressed="true"' in page
-  assert 'id="bqca-template-note"' in page
-  note = page.split('id="bqca-template-note"', 1)[1].split("</aside>", 1)[0]
-  assert 'data-profile-only="bqca" hidden>' in note
-  assert (
-      "Public link sharing is on; the outside-account copy check is pending"
-      in note
-  )
-  assert "2026-10-09" in note
-  assert "Dedicated 7-page tool-free BQCA Looker Studio template" in note
-  assert '<details class="advanced-bqca-options">' in note
+  assert 'id="bqca-template-note"' not in page
+  assert 'id="bqca-template-note"' not in bqca_page
+  assert 'class="advanced-bqca-options"' in page
   assert 'id="bqca-column-id-note"' not in page
   assert 'id="bqca-column-id-note"' not in bqca_page
   assert BQCA_LIVE_SYNC_ISSUE not in page
   assert BQCA_LIVE_SYNC_ISSUE not in bqca_page
-  assert BQCA_REPORT_ID in note
-  assert "dashboards/looker_studio/sql/bqca_events_v1.sql.tmpl" in note
-  assert "--profile bqca --custom-sql-out" in note
-  assert "dashboards/streamlit" in note
-  bqca_note_tag = bqca_page.split('id="bqca-template-note"', 1)[1]
-  assert (
-      bqca_note_tag.split(">", 1)[0]
-      .rstrip()
-      .endswith('data-profile-only="bqca"')
-  ), "the /bqca/ page shows the disclosure before app.mjs runs"
+  assert "dashboards/looker_studio/sql/bqca_events_v1.sql.tmpl" in page
+  assert "--profile bqca --custom-sql-out" in page
+  assert "dashboards/streamlit" in page
+  options_tag = bqca_page.split('class="advanced-bqca-options"', 1)[1]
+  options_head = options_tag.split(">", 1)[0].rstrip()
+  options_msg = (
+      "the /bqca/ page shows the alternative-options disclosure before app.mjs"
+  )
+  assert options_head.endswith('data-profile-only="bqca"'), options_msg
   assert re.search(
       r"#form-status\s*\{[^}]*overflow-wrap:\s*anywhere", styles
   ), "P3-7: #form-status must wrap long identifiers on 375px viewports"
@@ -5739,9 +5732,9 @@ def test_bqca_profile_is_documented_for_contributors_and_users():
       and "Re-create the report from the 1-click link" in row[1]
       for row in guide_rows
   ), f"{guide_path} must say to re-create reports created before 2026-11-01"
-  # Finding 5: all five user-facing/generated files carry a dated re-create
-  # sentence (re-create, 2026-11-01, and a report/copy reference) and none
-  # carries the retired #559 phrases.
+  # Finding 5: docs carry a dated re-create sentence (re-create, 2026-11-01,
+  # and a report/copy reference) and none carries the retired #559 phrases;
+  # the public web configurator HTML omits internal sync-date engineering notes.
   index_html = " ".join((DASHBOARD / "docs" / "index.html").read_text().split())
   bqca_index_html = " ".join(
       (DASHBOARD / "docs" / "bqca" / "index.html").read_text().split()
@@ -5749,8 +5742,6 @@ def test_bqca_profile_is_documented_for_contributors_and_users():
   re_create_files = {
       "README.md": readme,
       "USER_MANUAL.md": manual,
-      "docs/index.html": index_html,
-      "docs/bqca/index.html": bqca_index_html,
       guide_path: guide,
   }
   for relative, text in re_create_files.items():
@@ -5763,13 +5754,19 @@ def test_bqca_profile_is_documented_for_contributors_and_users():
     assert (
         "report" in text or "copy" in text
     ), f"{relative} must reference a report or copy"
-  for relative, text in re_create_files.items():
+  checked_files = list(re_create_files.items()) + [
+      ("docs/index.html", index_html),
+      ("docs/bqca/index.html", bqca_index_html),
+  ]
+  for relative, text in checked_files:
     for phrase in (
         "issues/559",
         "still uses generic column IDs",
         "legacy generic column IDs",
     ):
       assert phrase not in text, f"{relative} still says {phrase!r}"
+  assert "2026-11-01" not in index_html
+  assert "2026-11-01" not in bqca_index_html
   # Finding 12: the guide's opening scope statement no longer claims "no
   # result values" now that the post-sync scorecard table holds 26 of them.
   assert "result values" not in " ".join(
@@ -5927,15 +5924,9 @@ def test_bqca_events_sql_semantic_turn_and_error_edge_cases():
         in logical
     ), json_path
 
-  # R4-5: #bqca-template-note body font size is 1rem (16px).
-  assert (
-      "#bqca-template-note {\n"
-      "  margin: 0 0 16px;\n"
-      "  padding: 13px 15px;\n"
-      "  border-radius: 10px;\n"
-      "  font-size: 1rem;\n"
-      "  line-height: 1.5;"
-  ) in styles_css
+  # Public Looker Studio configurator removes the internal #bqca-template-note
+  # warning banner from styles.css.
+  assert "#bqca-template-note" not in styles_css
 
   comp_by_id = {c["id"]: c for c in manifest["components"]}
   assert comp_by_id["kpi_total_sessions"]["field"] == "invocation_id"

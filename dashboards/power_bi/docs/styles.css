@@ -79,6 +79,24 @@ main {
   min-width: 0;
 }
 
+.platform-switch {
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.platform-switch a {
+  color: var(--action);
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.platform-switch a:hover {
+  color: var(--action-dark);
+}
+
 .surface-toggle {
   display: inline-flex;
   flex-wrap: wrap;
@@ -93,6 +111,7 @@ main {
 .surface-option {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   min-height: 36px;
   padding: 0 14px;
   border: 0;
@@ -117,7 +136,20 @@ main {
 }
 
 .profile-toggle {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
   margin: 0 0 14px;
+  border-radius: 14px;
+}
+
+.profile-toggle .surface-option {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  line-height: 1.3;
+  text-align: center;
 }
 
 .bqca-note {
@@ -519,12 +551,67 @@ summary {
   overflow-x: auto;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e8eaed;
+    --muted: #9aa0a6;
+    --line: #3c4043;
+    --paper: #202124;
+    --canvas: #17181b;
+    --action: #8ab4f8;
+    --action-dark: #aecbfa;
+    --action-soft: #2d3140;
+    --focus: #8ab4f8;
+    --warning: #fdd663;
+    --error: #f28b82;
+    --input-border: #9aa0a6;
+    --shadow: 0 24px 70px rgba(0, 0, 0, 0.34);
+  }
+
+  body {
+    background:
+      radial-gradient(circle at 12% 4%, rgba(138, 180, 248, 0.1), transparent 27rem),
+      linear-gradient(145deg, #17181b 0%, var(--canvas) 60%, #141518 100%);
+  }
+
+  .facts li,
+  .surface-toggle,
+  .step,
+  .cli-panel {
+    border-color: rgba(138, 180, 248, 0.25);
+    background: rgba(32, 33, 36, 0.82);
+  }
+
+  .surface-option[aria-current="page"],
+  .surface-option[aria-pressed="true"],
+  .page-tab[aria-selected="true"],
+  .button-primary {
+    color: #202124;
+  }
+
+  .button-primary:hover {
+    background: var(--action-dark);
+  }
+
+  input[type="text"],
+  input[type="number"],
+  input:not([type]) {
+    border-color: var(--input-border);
+    background: #1a1c1f;
+  }
+
+  .preview-frame {
+    background: #1a1c1f;
+  }
+}
+
 @media (max-width: 900px) {
   .hero,
   .how {
     grid-template-columns: 1fr;
   }
-  .actions {
+  .actions,
+  .profile-toggle {
     grid-template-columns: 1fr;
   }
 }

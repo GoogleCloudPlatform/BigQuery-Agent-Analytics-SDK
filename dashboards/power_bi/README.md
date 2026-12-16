@@ -134,7 +134,7 @@ metrics are DAX measures computed in the VertiPaq engine.
 
 ### Try it with sample data
 
-No agent traffic yet? You can use the default public synthetic fixture (`test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events`), or seed synthetic events into your own BigQuery dataset:
+No agent traffic yet? Seed synthetic events into your own BigQuery dataset:
 
 ```bash
 pip install bigquery-agent-analytics
