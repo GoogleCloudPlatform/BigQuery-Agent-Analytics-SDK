@@ -318,7 +318,7 @@ class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
     AND base.timestamp > @since_timestamp
     AND ARRAY_LENGTH(base.embedding) > 0
     AND ARRAY_LENGTH(base.embedding) = ARRAY_LENGTH(@query_embedding)
-  ORDER BY distance ASC
+  ORDER BY distance ASC NULLS LAST
   LIMIT @top_k
   """
 
@@ -344,22 +344,26 @@ class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
-    self.embeddings_table_id = (
-        f"{table_id}_embeddings"
-        if embeddings_table_id is None
-        else embeddings_table_id
-    )
+    if embeddings_table_id is not None:
+      self.embeddings_table_id = embeddings_table_id
+    elif "*" not in table_id:
+      self.embeddings_table_id = f"{table_id}_embeddings"
+    else:
+      self.embeddings_table_id = None
     self._client = client
     self._warned_unlabeled_client = False
     self.embedding_model = embedding_model
 
   @property
-  def embeddings_table_id(self) -> str:
+  def embeddings_table_id(self) -> Optional[str]:
     """Embeddings table formatted into vector-search queries."""
     return self._embeddings_table_id
 
   @embeddings_table_id.setter
-  def embeddings_table_id(self, embeddings_table_id: str) -> None:
+  def embeddings_table_id(self, embeddings_table_id: Optional[str]) -> None:
+    if embeddings_table_id is None:
+      self._embeddings_table_id = None
+      return
     _validate_source_table(embeddings_table_id, "embeddings_table_id")
     self._embeddings_table_id = embeddings_table_id
 
@@ -402,15 +406,18 @@ class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
     """
     since_timestamp = datetime.now(timezone.utc) - timedelta(days=since_days)
 
-    # Try vector search first if embeddings table exists
-    try:
-      return await self._vector_similarity_search(
-          query, user_id, top_k, since_timestamp
-      )
-    except Exception as e:
-      logger.debug(
-          "Vector search unavailable, falling back to keyword search: %s", e
-      )
+    # Try vector search first if an embeddings table is available.
+    if self.embeddings_table_id is not None:
+      try:
+        episodes = await self._vector_similarity_search(
+            query, user_id, top_k, since_timestamp
+        )
+        if episodes:
+          return episodes
+      except Exception as e:
+        logger.debug(
+            "Vector search unavailable, falling back to keyword search: %s", e
+        )
 
     # Fallback to simple keyword matching
     return await self._keyword_search(query, user_id, top_k, since_timestamp)
@@ -423,6 +430,9 @@ class BigQueryEpisodicMemory(_CheckedProjectAndDataset, _CheckedTableId):
       since_timestamp: datetime,
   ) -> list[Episode]:
     """Performs vector similarity search using BigQuery ML."""
+    if self.embeddings_table_id is None:
+      raise ValueError("No embeddings table is configured")
+
     # Generate embedding for query
     query_embedding = await self._generate_embedding(query)
     if not query_embedding:

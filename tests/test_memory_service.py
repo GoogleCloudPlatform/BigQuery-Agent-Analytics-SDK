@@ -267,6 +267,7 @@ class TestBigQueryEpisodicMemory:
     assert (
         "ARRAY_LENGTH(base.embedding) = ARRAY_LENGTH(@query_embedding)" in sql
     )
+    assert "ORDER BY distance ASC NULLS LAST" in sql
     parameters = {
         parameter.name: parameter
         for parameter in mock_client.query.call_args.kwargs[
@@ -290,6 +291,82 @@ class TestBigQueryEpisodicMemory:
     memory = BigQueryEpisodicMemory("project", "dataset", client=mock_client)
     with pytest.raises(ValueError, match="embeddings_table_id"):
       memory.embeddings_table_id = "other.dataset.table"
+
+  @pytest.mark.asyncio
+  async def test_empty_vector_results_fall_back_to_keyword_search(
+      self, episodic_memory
+  ):
+    """No usable vector hits still allows exact-text retrieval."""
+    keyword_episode = Episode(
+        session_id="keyword-session",
+        timestamp=datetime.now(timezone.utc),
+        user_message="exact recent text",
+        agent_response=None,
+        similarity_score=1.0,
+    )
+
+    with (
+        patch.object(
+            episodic_memory,
+            "_vector_similarity_search",
+            new=AsyncMock(return_value=[]),
+        ) as vector_search,
+        patch.object(
+            episodic_memory,
+            "_keyword_search",
+            new=AsyncMock(return_value=[keyword_episode]),
+        ) as keyword_search,
+    ):
+      episodes = await episodic_memory.retrieve_similar_episodes(
+          "exact recent text", "user-123", top_k=3, since_days=7
+      )
+
+    assert episodes == [keyword_episode]
+    vector_args = vector_search.await_args.args
+    keyword_args = keyword_search.await_args.args
+    assert (
+        vector_args[:3]
+        == keyword_args[:3]
+        == (
+            "exact recent text",
+            "user-123",
+            3,
+        )
+    )
+    assert vector_args[3] == keyword_args[3]
+
+  @pytest.mark.asyncio
+  async def test_wildcard_source_skips_vector_search_without_explicit_table(
+      self, mock_client
+  ):
+    """Sharded event reads use keyword search unless an index is named."""
+    memory = BigQueryEpisodicMemory(
+        "project", "dataset", "agent_events_*", client=mock_client
+    )
+    mock_query_job = MagicMock()
+    mock_query_job.result.return_value = [
+        {
+            "session_id": "sharded-session",
+            "content": '{"text_summary": "sharded result"}',
+            "timestamp": datetime.now(timezone.utc),
+        }
+    ]
+    mock_client.query.return_value = mock_query_job
+
+    with patch.object(
+        memory, "_vector_similarity_search", new=AsyncMock()
+    ) as vector_search:
+      episodes = await memory.retrieve_similar_episodes(
+          "sharded result", "user-123"
+      )
+
+    assert memory.embeddings_table_id is None
+    assert [episode.session_id for episode in episodes] == ["sharded-session"]
+    vector_search.assert_not_awaited()
+    assert (
+        "FROM `project.dataset.agent_events_*`"
+        in mock_client.query.call_args.args[0]
+    )
 
 
 class TestContextManager:
@@ -371,7 +448,7 @@ class TestContextManager:
     memory = Episode(
         session_id="semantic",
         timestamp=datetime.now(timezone.utc),
-        user_message="different words",
+        user_message="billing error",
         agent_response=None,
         similarity_score=similarity_score,
     )
@@ -497,14 +574,16 @@ class TestUserProfileBuilder:
   def test_stats_query_counts_all_sessions_and_ignores_null_tools(self):
     """Profile stats cover all events without aggregating null tools."""
     query = UserProfileBuilder._USER_STATS_QUERY
+    normalized_query = " ".join(query.split())
+    outer_predicate = normalized_query.rsplit(" WHERE ", maxsplit=1)[1]
 
     assert "IGNORE NULLS" in query
     assert "event_type = 'TOOL_COMPLETED'" in query
-    assert "WHERE user_id = @user_id\n    AND event_type" not in query
+    assert outer_predicate == "user_id = @user_id"
 
   @pytest.mark.asyncio
   async def test_build_profile_handles_null_aggregate_values(
-      self, profile_builder, mock_client
+      self, profile_builder, mock_client, caplog
   ):
     """Null BigQuery aggregate values retain the profile defaults."""
     mock_query_job = MagicMock()
@@ -525,6 +604,7 @@ class TestUserProfileBuilder:
     assert profile.session_count == 0
     assert profile.last_interaction is None
     assert profile.preferred_tools == []
+    assert "Failed to get user stats" not in caplog.text
 
 
 class TestBigQueryMemoryService:
@@ -628,6 +708,17 @@ class TestBigQueryMemoryService:
         service.episodic_memory.embeddings_table_id
         == "trace_embeddings_indexed"
     )
+
+  def test_constructs_all_readers_for_wildcard_event_table(self, mock_client):
+    """Sharded event tables remain valid for non-vector memory APIs."""
+    service = BigQueryMemoryService(
+        "project", "dataset", "agent_events_*", client=mock_client
+    )
+
+    assert service.session_memory.table_id == "agent_events_*"
+    assert service.episodic_memory.table_id == "agent_events_*"
+    assert service.episodic_memory.embeddings_table_id is None
+    assert service.profile_builder.table_id == "agent_events_*"
 
   def test_rejects_invalid_query_identifiers(self, mock_client):
     """The service validates identifiers before constructing children."""
