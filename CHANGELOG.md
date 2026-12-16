@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` check masked
+  NumPy object cells before reading their array payloads, so hidden values and
+  self-references remain absent. (#878)
 - `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now
   materialize `session_id` together with the struct returned by
   `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
