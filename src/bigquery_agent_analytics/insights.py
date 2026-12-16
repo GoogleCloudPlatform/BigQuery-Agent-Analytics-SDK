@@ -329,6 +329,12 @@ class InsightsReport(BaseModel):
         f"  Error rate: {agg.error_rate:.1%}",
         "",
     ]
+    if agg.failed_sessions:
+      lines.insert(
+          3,
+          "  Sessions excluded (facet extraction failed):"
+          f" {agg.failed_sessions}",
+      )
 
     if agg.goal_distribution:
       lines.append("  Top Goals:")
@@ -607,7 +613,7 @@ Be specific about what users need help with.""",
         "prompt": """\
 Analyze how users interact with the agent based on these metrics:
 
-Sessions: {total}
+Sessions: {total_all}
 Avg turns per session: {avg_turns:.1f}
 Avg latency: {avg_latency:.0f}ms
 Session type distribution: {session_type_dist}
@@ -649,7 +655,7 @@ likely root causes.""",
         "prompt": """\
 Analyze tool usage patterns across agent sessions:
 
-Total sessions: {total}
+Total sessions: {total_all}
 Avg tool calls per session: {avg_tool_calls:.1f}
 Tool error rate: {tool_error_rate:.1%}
 Top tools: {top_tools}
@@ -886,6 +892,7 @@ def parse_facet_from_ai_generate_row(
       SessionFacet with validated fields, falling back to
       defaults for any missing or invalid values.
   """
+  # A whitespace-only status carries no error message: treat it as success.
   status = (row.get("status") or "").strip()
   if status:
     return SessionFacet(
@@ -1018,6 +1025,9 @@ def build_analysis_context(
 
   return {
       "total": agg.total_sessions,
+      # Tool and interaction metrics are computed over every session,
+      # including those whose facet extraction failed.
+      "total_all": len(metadata) or agg.total_sessions + agg.failed_sessions,
       "goal_dist": dict(
           sorted(
               agg.goal_distribution.items(),
@@ -1192,10 +1202,16 @@ async def generate_executive_summary(
       f"## {s.title}\n{s.content}" for s in report.analysis_sections
   )
   agg = report.aggregated
+  total = str(agg.total_sessions)
+  if agg.failed_sessions:
+    total += (
+        f" (plus {agg.failed_sessions} excluded: facet extraction failed;"
+        " error rate and latency include them)"
+    )
 
   prompt = _EXECUTIVE_SUMMARY_PROMPT.format(
       sections_text=sections_text,
-      total=agg.total_sessions,
+      total=total,
       success_rate=agg.success_rate,
       avg_effectiveness=agg.avg_effectiveness,
       error_rate=agg.error_rate,

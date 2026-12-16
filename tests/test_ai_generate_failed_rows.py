@@ -9,9 +9,14 @@ import pytest
 from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
 from bigquery_agent_analytics.feedback import _AI_GENERATE_SEMANTIC_GROUPING_QUERY
 from bigquery_agent_analytics.feedback import _run_grouping_query
+from bigquery_agent_analytics.feedback import QuestionDistribution
 from bigquery_agent_analytics.insights import aggregate_facets
+from bigquery_agent_analytics.insights import ANALYSIS_PROMPTS
+from bigquery_agent_analytics.insights import build_analysis_context
+from bigquery_agent_analytics.insights import InsightsReport
 from bigquery_agent_analytics.insights import parse_facet_from_ai_generate_row
 from bigquery_agent_analytics.insights import SessionFacet
+from bigquery_agent_analytics.insights import SessionMetadata
 
 
 def test_semantic_grouping_query_selects_status():
@@ -176,3 +181,77 @@ async def test_batch_evaluator_surfaces_ai_generate_status(caplog):
   assert "Quota exceeded" in results[1].error
   assert "Failed to parse evaluation" not in results[1].error
   assert any("s-fail" in rec.message for rec in caplog.records)
+
+
+def _mixed_population_insights(facet_errors):
+  facets = [
+      SessionFacet(session_id=f"s{i}", extraction_error=err)
+      for i, err in enumerate(facet_errors)
+  ]
+  metadata = [
+      SessionMetadata(
+          session_id=f"s{i}", tools_used=["search"], has_error=i == 0
+      )
+      for i in range(len(facet_errors))
+  ]
+  agg = aggregate_facets(facets, metadata)
+  return facets, metadata, agg
+
+
+@pytest.mark.parametrize(
+    "facet_errors,scored",
+    [([None, None, "Quota exceeded"], 2), (["Quota exceeded"] * 3, 0)],
+)
+def test_metadata_prompts_count_all_sessions(facet_errors, scored):
+  facets, metadata, agg = _mixed_population_insights(facet_errors)
+  ctx = build_analysis_context(agg, facets, metadata)
+  assert agg.top_tools == [("search", 3)]
+  for section in ("tool_usage", "interaction_patterns"):
+    prompt = ANALYSIS_PROMPTS[section]["prompt"].format(**ctx)
+    assert "essions: 3\n" in prompt, section
+  task_prompt = ANALYSIS_PROMPTS["task_areas"]["prompt"].format(**ctx)
+  assert f"from {scored} agent conversation" in task_prompt
+
+
+def test_insights_summary_shows_failed_sessions():
+  _, _, agg = _mixed_population_insights([None, None, "Quota exceeded"])
+  summary = InsightsReport(aggregated=agg).summary()
+  assert "Sessions analyzed: 2\n" in summary
+  assert "Sessions excluded (facet extraction failed): 1\n" in summary
+
+  _, _, clean = _mixed_population_insights([None, None, None])
+  assert "excluded" not in InsightsReport(aggregated=clean).summary()
+
+
+def test_question_summary_shows_failed_questions():
+  dist = QuestionDistribution(total_questions=2, failed_questions=1)
+  assert "Questions excluded (AI.GENERATE failed): 1\n" in dist.summary()
+  assert "excluded" not in QuestionDistribution(total_questions=2).summary()
+
+
+@pytest.mark.asyncio
+async def test_batch_evaluator_warning_escapes_newlines(caplog):
+  mock_job = MagicMock()
+  mock_job.result.return_value = [
+      {"session_id": "s-1\nforged", "status": "Quota exceeded\nretry later"}
+  ]
+  mock_client = MagicMock()
+  mock_client.query.return_value = mock_job
+  evaluator = BatchEvaluator(
+      client=mock_client,
+      project_id="proj",
+      dataset_id="ds",
+      table_id="tbl",
+  )
+
+  with caplog.at_level(logging.WARNING):
+    await evaluator.evaluate_recent_sessions(days=1, limit=10)
+
+  messages = [
+      r.getMessage()
+      for r in caplog.records
+      if "AI.GENERATE evaluation failed" in r.getMessage()
+  ]
+  assert len(messages) == 1
+  assert "\n" not in messages[0]
+  assert "forged" in messages[0] and "retry later" in messages[0]

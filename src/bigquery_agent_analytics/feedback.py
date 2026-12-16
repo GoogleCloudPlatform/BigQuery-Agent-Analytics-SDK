@@ -245,8 +245,12 @@ class QuestionDistribution(BaseModel):
     lines = [
         "Question Distribution Analysis",
         f"  Total questions: {self.total_questions}",
-        "  Categories:",
     ]
+    if self.failed_questions:
+      lines.append(
+          f"  Questions excluded (AI.GENERATE failed): {self.failed_questions}"
+      )
+    lines.append("  Categories:")
     for cat in sorted(self.categories, key=lambda c: c.count, reverse=True):
       lines.append(f"    {cat.name}: {cat.count} ({cat.percentage:.1f}%)")
     return "\n".join(lines)
@@ -1144,6 +1148,7 @@ async def _run_grouping_query(
   cat_data: dict[str, list[str]] = {}
   failed_count = 0
   for r in rows:
+    # A whitespace-only status carries no error message: treat it as success.
     status = (r.get("status") or "").strip()
     if status:
       failed_count += 1

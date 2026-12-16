@@ -69,6 +69,7 @@ from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._ci_log import escape_log_text
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -1537,12 +1538,14 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       evaluations = []
       for row in results:
         session_id = row.get("session_id", "unknown")
+        # A whitespace-only status carries no error message: treat it as
+        # success.
         status = (row.get("status") or "").strip()
         if status:
           logger.warning(
               "AI.GENERATE evaluation failed for session %s: %s",
-              session_id,
-              status,
+              escape_log_text(str(session_id)),
+              escape_log_text(status),
           )
           evaluations.append(
               BatchEvaluationResult(
