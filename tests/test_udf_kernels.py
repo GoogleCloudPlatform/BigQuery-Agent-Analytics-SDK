@@ -737,6 +737,45 @@ class TestEvalSummaryJson:
     assert score_cost(0, 0, 0.01, None, None) == 1.0
     assert score_cost(0, 1000, 0.01, None, 0.001) == pytest.approx(0.9)
 
+    # +inf thresholds/budgets fail closed (0.0) across all score functions
+    assert score_latency(1e9, float("inf")) == 0.0
+    assert score_error_rate(10, 9, float("inf")) == 0.0
+    assert score_turn_count(5, float("inf")) == 0.0
+    assert score_token_efficiency(1000, float("inf")) == 0.0
+    assert score_ttft(500.0, float("inf")) == 0.0
+    assert score_cost(10**15, 10**15, float("inf"), 0.00025, 0.00125) == 0.0
+
+    parsed_inf_budget = json.loads(
+        eval_summary_json(
+            1e9,
+            10,
+            9,
+            5,
+            1000,
+            500.0,
+            10**15,
+            10**15,
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            0.00025,
+            0.00125,
+        )
+    )
+    for key in (
+        "latency",
+        "error_rate",
+        "turn_count",
+        "token_efficiency",
+        "ttft",
+        "cost",
+    ):
+      assert parsed_inf_budget[key] == 0.0
+    assert parsed_inf_budget["passed"] is False
+
     raw_none = eval_summary_json(
         None,
         None,

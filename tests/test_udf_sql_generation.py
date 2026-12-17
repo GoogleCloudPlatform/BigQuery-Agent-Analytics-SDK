@@ -503,7 +503,18 @@ class TestBodyParity:
     assert cost(float("inf"), 0, 1.0, 0.0, 0.0) == 0.0
     assert cost(10**18, 0, 1.0, -1e300, 0.0) == 0.0
     assert cost(10_000_000, 10_000_000, 0.01, None, None) == 0.0
+    assert cost(1000, 0, 1.0, None, 0.00125) == 0.0
+    assert cost(0, 1000, 1.0, 0.00025, None) == 0.0
     assert cost(0, 0, 0.01, None, None) == 1.0
+    assert cost(0, 1000, 0.01, None, 0.001) == pytest.approx(0.9)
+
+    # +inf thresholds/budgets fail closed (0.0) across all standalone SQL UDFs
+    assert latency(1e9, float("inf")) == 0.0
+    assert error_rate(10, 9, float("inf")) == 0.0
+    assert turn_count(5, float("inf")) == 0.0
+    assert token_eff(1000, float("inf")) == 0.0
+    assert ttft(500.0, float("inf")) == 0.0
+    assert cost(10**15, 10**15, float("inf"), 0.00025, 0.00125) == 0.0
 
     summary = self._exec_udf("bqaa_eval_summary_json")
     raw = summary(
@@ -562,6 +573,132 @@ class TestBodyParity:
     ):
       assert parsed_neg_inf[key] == 0.0
     assert parsed_neg_inf["passed"] is False
+
+    # Embedded _score_cost in bqaa_eval_summary_json: one-sided NULL prices,
+    # zero-token NULL price, and -inf cost overflow
+    parsed_null_ic = json.loads(
+        summary(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1000,
+            0,
+            5000.0,
+            0.1,
+            10,
+            50000,
+            1000.0,
+            1.0,
+            None,
+            0.00125,
+        )
+    )
+    assert parsed_null_ic["cost"] == 0.0
+    assert parsed_null_ic["passed"] is False
+
+    parsed_null_oc = json.loads(
+        summary(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1000,
+            5000.0,
+            0.1,
+            10,
+            50000,
+            1000.0,
+            1.0,
+            0.00025,
+            None,
+        )
+    )
+    assert parsed_null_oc["cost"] == 0.0
+    assert parsed_null_oc["passed"] is False
+
+    parsed_zero_tok_null = json.loads(
+        summary(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1000,
+            5000.0,
+            0.1,
+            10,
+            50000,
+            1000.0,
+            0.01,
+            None,
+            0.001,
+        )
+    )
+    assert parsed_zero_tok_null["cost"] == pytest.approx(0.9)
+    assert parsed_zero_tok_null["passed"] is True
+
+    parsed_cost_neg_inf = json.loads(
+        summary(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            10**18,
+            0,
+            5000.0,
+            0.1,
+            10,
+            50000,
+            1000.0,
+            1.0,
+            -1e300,
+            0.0,
+        )
+    )
+    assert parsed_cost_neg_inf["cost"] == 0.0
+    assert parsed_cost_neg_inf["passed"] is False
+
+    # Embedded helpers in bqaa_eval_summary_json fail closed on +inf budgets
+    parsed_inf_budget = json.loads(
+        summary(
+            1e9,
+            10,
+            9,
+            5,
+            1000,
+            500.0,
+            10**15,
+            10**15,
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            0.00025,
+            0.00125,
+        )
+    )
+    for key in (
+        "latency",
+        "error_rate",
+        "turn_count",
+        "token_efficiency",
+        "ttft",
+        "cost",
+    ):
+      assert parsed_inf_budget[key] == 0.0
+    assert parsed_inf_budget["passed"] is False
 
   def test_generate_udf_validates_project_and_dataset(self):
     from pathlib import Path

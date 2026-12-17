@@ -182,7 +182,7 @@ _SCORE_LATENCY = _UdfSpec(
                 return 1.0
             if (
                 threshold_ms is None
-                or math.isnan(threshold_ms)
+                or not math.isfinite(threshold_ms)
                 or threshold_ms <= 0
                 or avg_latency_ms >= threshold_ms
             ):
@@ -210,7 +210,7 @@ _SCORE_ERROR_RATE = _UdfSpec(
                 return 1.0
             if (
                 max_error_rate is None
-                or math.isnan(max_error_rate)
+                or not math.isfinite(max_error_rate)
                 or max_error_rate <= 0
             ):
                 return 0.0
@@ -240,7 +240,7 @@ _SCORE_TURN_COUNT = _UdfSpec(
                 return 1.0
             if (
                 max_turns is None
-                or math.isnan(max_turns)
+                or not math.isfinite(max_turns)
                 or max_turns <= 0
                 or turn_count >= max_turns
             ):
@@ -268,7 +268,7 @@ _SCORE_TOKEN_EFFICIENCY = _UdfSpec(
                 return 1.0
             if (
                 max_tokens is None
-                or math.isnan(max_tokens)
+                or not math.isfinite(max_tokens)
                 or max_tokens <= 0
                 or total_tokens >= max_tokens
             ):
@@ -298,7 +298,7 @@ _SCORE_TTFT = _UdfSpec(
                 return 1.0
             if (
                 threshold_ms is None
-                or math.isnan(threshold_ms)
+                or not math.isfinite(threshold_ms)
                 or threshold_ms <= 0
                 or avg_ttft_ms >= threshold_ms
             ):
@@ -342,7 +342,7 @@ _SCORE_COST = _UdfSpec(
                 return 1.0
             if (
                 max_cost_usd is None
-                or math.isnan(max_cost_usd)
+                or not math.isfinite(max_cost_usd)
                 or max_cost_usd <= 0
                 or cost >= max_cost_usd
             ):
@@ -424,7 +424,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                 return 1.0
             if (
                 thresh is None
-                or math.isnan(thresh)
+                or not math.isfinite(thresh)
                 or thresh <= 0
                 or avg >= thresh
             ):
@@ -440,7 +440,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                 return 1.0
             if (
                 max_rate is None
-                or math.isnan(max_rate)
+                or not math.isfinite(max_rate)
                 or max_rate <= 0
             ):
                 return 0.0
@@ -458,7 +458,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                 return 1.0
             if (
                 max_t is None
-                or math.isnan(max_t)
+                or not math.isfinite(max_t)
                 or max_t <= 0
                 or turns >= max_t
             ):
@@ -474,7 +474,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                 return 1.0
             if (
                 max_t is None
-                or math.isnan(max_t)
+                or not math.isfinite(max_t)
                 or max_t <= 0
                 or tokens >= max_t
             ):
@@ -490,7 +490,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                 return 1.0
             if (
                 thresh is None
-                or math.isnan(thresh)
+                or not math.isfinite(thresh)
                 or thresh <= 0
                 or avg >= thresh
             ):
@@ -515,7 +515,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                 return 1.0
             if (
                 max_c is None
-                or math.isnan(max_c)
+                or not math.isfinite(max_c)
                 or max_c <= 0
                 or cost >= max_c
             ):

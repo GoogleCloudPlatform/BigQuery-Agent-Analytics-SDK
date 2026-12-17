@@ -173,7 +173,7 @@ def bqaa_score_latency(avg_latency_ms, threshold_ms):
         return 1.0
     if (
         threshold_ms is None
-        or math.isnan(threshold_ms)
+        or not math.isfinite(threshold_ms)
         or threshold_ms <= 0
         or avg_latency_ms >= threshold_ms
     ):
@@ -204,7 +204,7 @@ def bqaa_score_error_rate(tool_calls, tool_errors, max_error_rate):
         return 1.0
     if (
         max_error_rate is None
-        or math.isnan(max_error_rate)
+        or not math.isfinite(max_error_rate)
         or max_error_rate <= 0
     ):
         return 0.0
@@ -237,7 +237,7 @@ def bqaa_score_turn_count(turn_count, max_turns):
         return 1.0
     if (
         max_turns is None
-        or math.isnan(max_turns)
+        or not math.isfinite(max_turns)
         or max_turns <= 0
         or turn_count >= max_turns
     ):
@@ -268,7 +268,7 @@ def bqaa_score_token_efficiency(total_tokens, max_tokens):
         return 1.0
     if (
         max_tokens is None
-        or math.isnan(max_tokens)
+        or not math.isfinite(max_tokens)
         or max_tokens <= 0
         or total_tokens >= max_tokens
     ):
@@ -299,7 +299,7 @@ def bqaa_score_ttft(avg_ttft_ms, threshold_ms):
         return 1.0
     if (
         threshold_ms is None
-        or math.isnan(threshold_ms)
+        or not math.isfinite(threshold_ms)
         or threshold_ms <= 0
         or avg_ttft_ms >= threshold_ms
     ):
@@ -342,7 +342,7 @@ def bqaa_score_cost(input_tokens, output_tokens, max_cost_usd,
         return 1.0
     if (
         max_cost_usd is None
-        or math.isnan(max_cost_usd)
+        or not math.isfinite(max_cost_usd)
         or max_cost_usd <= 0
         or cost >= max_cost_usd
     ):
@@ -374,7 +374,7 @@ def _score_latency(avg, thresh):
         return 1.0
     if (
         thresh is None
-        or math.isnan(thresh)
+        or not math.isfinite(thresh)
         or thresh <= 0
         or avg >= thresh
     ):
@@ -390,7 +390,7 @@ def _score_error_rate(calls, errors, max_rate):
         return 1.0
     if (
         max_rate is None
-        or math.isnan(max_rate)
+        or not math.isfinite(max_rate)
         or max_rate <= 0
     ):
         return 0.0
@@ -408,7 +408,7 @@ def _score_turn_count(turns, max_t):
         return 1.0
     if (
         max_t is None
-        or math.isnan(max_t)
+        or not math.isfinite(max_t)
         or max_t <= 0
         or turns >= max_t
     ):
@@ -424,7 +424,7 @@ def _score_token_efficiency(tokens, max_t):
         return 1.0
     if (
         max_t is None
-        or math.isnan(max_t)
+        or not math.isfinite(max_t)
         or max_t <= 0
         or tokens >= max_t
     ):
@@ -440,7 +440,7 @@ def _score_ttft(avg, thresh):
         return 1.0
     if (
         thresh is None
-        or math.isnan(thresh)
+        or not math.isfinite(thresh)
         or thresh <= 0
         or avg >= thresh
     ):
@@ -465,7 +465,7 @@ def _score_cost(inp, out, max_c, ic, oc):
         return 1.0
     if (
         max_c is None
-        or math.isnan(max_c)
+        or not math.isfinite(max_c)
         or max_c <= 0
         or cost >= max_c
     ):

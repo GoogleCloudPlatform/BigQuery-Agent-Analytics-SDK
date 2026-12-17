@@ -150,12 +150,14 @@ def extract_response_text(content_json: Optional[str]) -> Optional[str]:
 # Each kernel returns a float in [0.0, 1.0].  The scoring formula
 # is:  1.0 - (value / threshold), clamped to [0.0, 1.0].
 #
-# Edge-case contract (must be preserved for parity):
-#   - NULL measured value          →  1.0  (no penalty)
-#   - Non-finite (NaN / ±inf)      →  0.0  (fail closed)
-#   - Non-positive finite value    →  1.0  (no penalty)
-#   - Measured value >= threshold  →  0.0  (full penalty)
-#   - NULL / NaN / <= 0 threshold  →  0.0  (fail closed)
+# Edge-case contract (must be preserved for parity; rules apply top-to-bottom,
+# first match wins — e.g. NULL or <= 0 measured values return 1.0 even when
+# the threshold is NULL, non-finite, or <= 0):
+#   - NULL measured value                →  1.0  (no penalty)
+#   - Non-finite measured (NaN / ±inf)   →  0.0  (fail closed)
+#   - Non-positive finite value          →  1.0  (no penalty)
+#   - NULL / non-finite / <= 0 threshold →  0.0  (fail closed)
+#   - Measured value >= threshold        →  0.0  (full penalty)
 
 
 def score_latency(
@@ -178,7 +180,7 @@ def score_latency(
     return 1.0
   if (
       threshold_ms is None
-      or math.isnan(threshold_ms)
+      or not math.isfinite(threshold_ms)
       or threshold_ms <= 0
       or avg_latency_ms >= threshold_ms
   ):
@@ -209,7 +211,7 @@ def score_error_rate(
     return 1.0
   if (
       max_error_rate is None
-      or math.isnan(max_error_rate)
+      or not math.isfinite(max_error_rate)
       or max_error_rate <= 0
   ):
     return 0.0
@@ -239,7 +241,7 @@ def score_turn_count(
     return 1.0
   if (
       max_turns is None
-      or math.isnan(max_turns)
+      or not math.isfinite(max_turns)
       or max_turns <= 0
       or turn_count >= max_turns
   ):
@@ -267,7 +269,7 @@ def score_token_efficiency(
     return 1.0
   if (
       max_tokens is None
-      or math.isnan(max_tokens)
+      or not math.isfinite(max_tokens)
       or max_tokens <= 0
       or total_tokens >= max_tokens
   ):
@@ -295,7 +297,7 @@ def score_ttft(
     return 1.0
   if (
       threshold_ms is None
-      or math.isnan(threshold_ms)
+      or not math.isfinite(threshold_ms)
       or threshold_ms <= 0
       or avg_ttft_ms >= threshold_ms
   ):
@@ -311,6 +313,10 @@ def score_cost(
     output_cost_per_1k: Optional[float] = 0.00125,
 ) -> float:
   """Score estimated session cost against a maximum.
+
+  Unit-price edge cases: a ``None`` per-1k price fails closed (``0.0``) when
+  the corresponding token count is positive, and is ignored on a zero-token
+  leg; any non-finite (``NaN`` / ``±inf``) unit price fails closed (``0.0``).
 
   Args:
       input_tokens: Number of input tokens.
@@ -341,7 +347,7 @@ def score_cost(
     return 1.0
   if (
       max_cost_usd is None
-      or math.isnan(max_cost_usd)
+      or not math.isfinite(max_cost_usd)
       or max_cost_usd <= 0
       or cost >= max_cost_usd
   ):
