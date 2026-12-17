@@ -36,7 +36,38 @@ Usage::
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 import textwrap
+from typing import Any
+
+_DOMAIN_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_PROJECT_ID_PATTERN = re.compile(
+    rf"(?:{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL})*:)?[a-z](?:[a-z0-9-]*[a-z0-9])?"
+)
+_DATASET_ID_PATTERN = re.compile(r"[A-Za-z0-9_]+")
+_PROJECT_PLACEHOLDER = "PROJECT"
+
+
+def _validate_project_id(project: Any) -> None:
+  """Raises ``ValueError`` unless *project* is a valid GCP project ID or placeholder."""
+  if not isinstance(project, str) or (
+      project != _PROJECT_PLACEHOLDER
+      and not _PROJECT_ID_PATTERN.fullmatch(project)
+  ):
+    raise ValueError(
+        "project must be a valid Google Cloud project ID (e.g. 'my-project'"
+        " or 'example.com:my-project') or the 'PROJECT' placeholder;"
+        f" got {project!r}"
+    )
+
+
+def _validate_dataset_id(dataset: Any) -> None:
+  """Raises ``ValueError`` unless *dataset* is a valid BigQuery dataset ID."""
+  if not isinstance(dataset, str) or not _DATASET_ID_PATTERN.fullmatch(dataset):
+    raise ValueError(
+        "dataset must be a valid BigQuery dataset ID using only ASCII"
+        f" letters, digits, or '_'; got {dataset!r}"
+    )
 
 
 @dataclass(frozen=True)
@@ -69,7 +100,7 @@ _IS_ERROR_EVENT = _UdfSpec(
                 not in {"", "<na>", "nan", "none", "null", "nat"}
             )
             return (
-                event_type.endswith("_ERROR")
+                (isinstance(event_type, str) and event_type.endswith("_ERROR"))
                 or status_error
                 or message_error
             )
@@ -140,10 +171,22 @@ _SCORE_LATENCY = _UdfSpec(
     description="Score average latency against a threshold (0.0-1.0).",
     body=textwrap.dedent(
         """\
+        import math
+
         def bqaa_score_latency(avg_latency_ms, threshold_ms):
+            if avg_latency_ms is None:
+                return 1.0
+            if math.isnan(avg_latency_ms):
+                return 0.0
             if avg_latency_ms <= 0:
                 return 1.0
-            if avg_latency_ms >= threshold_ms:
+            if (
+                threshold_ms is None
+                or math.isnan(threshold_ms)
+                or threshold_ms <= 0
+                or math.isinf(avg_latency_ms)
+                or avg_latency_ms >= threshold_ms
+            ):
                 return 0.0
             return 1.0 - (avg_latency_ms / threshold_ms)
     """
@@ -157,11 +200,24 @@ _SCORE_ERROR_RATE = _UdfSpec(
     description="Score tool error rate against a threshold (0.0-1.0).",
     body=textwrap.dedent(
         """\
+        import math
+
         def bqaa_score_error_rate(tool_calls, tool_errors, max_error_rate):
-            if tool_calls <= 0:
+            if tool_calls is None or tool_errors is None:
                 return 1.0
+            if math.isnan(tool_calls) or math.isnan(tool_errors):
+                return 0.0
+            if tool_calls <= 0 or tool_errors <= 0:
+                return 1.0
+            if (
+                max_error_rate is None
+                or math.isnan(max_error_rate)
+                or max_error_rate <= 0
+                or math.isinf(tool_errors)
+            ):
+                return 0.0
             rate = tool_errors / tool_calls
-            if rate >= max_error_rate:
+            if not math.isfinite(rate) or rate >= max_error_rate:
                 return 0.0
             return 1.0 - (rate / max_error_rate)
     """
@@ -175,10 +231,22 @@ _SCORE_TURN_COUNT = _UdfSpec(
     description="Score turn count against a maximum (0.0-1.0).",
     body=textwrap.dedent(
         """\
+        import math
+
         def bqaa_score_turn_count(turn_count, max_turns):
+            if turn_count is None:
+                return 1.0
+            if math.isnan(turn_count):
+                return 0.0
             if turn_count <= 0:
                 return 1.0
-            if turn_count >= max_turns:
+            if (
+                max_turns is None
+                or math.isnan(max_turns)
+                or max_turns <= 0
+                or math.isinf(turn_count)
+                or turn_count >= max_turns
+            ):
                 return 0.0
             return 1.0 - (turn_count / max_turns)
     """
@@ -192,10 +260,22 @@ _SCORE_TOKEN_EFFICIENCY = _UdfSpec(
     description="Score total token usage against a maximum (0.0-1.0).",
     body=textwrap.dedent(
         """\
+        import math
+
         def bqaa_score_token_efficiency(total_tokens, max_tokens):
+            if total_tokens is None:
+                return 1.0
+            if math.isnan(total_tokens):
+                return 0.0
             if total_tokens <= 0:
                 return 1.0
-            if total_tokens >= max_tokens:
+            if (
+                max_tokens is None
+                or math.isnan(max_tokens)
+                or max_tokens <= 0
+                or math.isinf(total_tokens)
+                or total_tokens >= max_tokens
+            ):
                 return 0.0
             return 1.0 - (total_tokens / max_tokens)
     """
@@ -211,10 +291,22 @@ _SCORE_TTFT = _UdfSpec(
     ),
     body=textwrap.dedent(
         """\
+        import math
+
         def bqaa_score_ttft(avg_ttft_ms, threshold_ms):
+            if avg_ttft_ms is None:
+                return 1.0
+            if math.isnan(avg_ttft_ms):
+                return 0.0
             if avg_ttft_ms <= 0:
                 return 1.0
-            if avg_ttft_ms >= threshold_ms:
+            if (
+                threshold_ms is None
+                or math.isnan(threshold_ms)
+                or threshold_ms <= 0
+                or math.isinf(avg_ttft_ms)
+                or avg_ttft_ms >= threshold_ms
+            ):
                 return 0.0
             return 1.0 - (avg_ttft_ms / threshold_ms)
     """
@@ -232,13 +324,33 @@ _SCORE_COST = _UdfSpec(
     description="Score estimated session cost against a maximum (0.0-1.0).",
     body=textwrap.dedent(
         """\
+        import math
+
         def bqaa_score_cost(input_tokens, output_tokens, max_cost_usd,
                             input_cost_per_1k, output_cost_per_1k):
-            cost = ((input_tokens / 1000) * input_cost_per_1k
-                    + (output_tokens / 1000) * output_cost_per_1k)
+            inp = 0 if input_tokens is None else input_tokens
+            out = 0 if output_tokens is None else output_tokens
+            ic = 0.0 if input_cost_per_1k is None else input_cost_per_1k
+            oc = 0.0 if output_cost_per_1k is None else output_cost_per_1k
+            if not (
+                math.isfinite(inp)
+                and math.isfinite(out)
+                and math.isfinite(ic)
+                and math.isfinite(oc)
+            ):
+                return 0.0
+            cost = (inp / 1000) * ic + (out / 1000) * oc
+            if math.isnan(cost):
+                return 0.0
             if cost <= 0:
                 return 1.0
-            if cost >= max_cost_usd:
+            if (
+                max_cost_usd is None
+                or math.isnan(max_cost_usd)
+                or max_cost_usd <= 0
+                or math.isinf(cost)
+                or cost >= max_cost_usd
+            ):
                 return 0.0
             return 1.0 - (cost / max_cost_usd)
     """
@@ -255,7 +367,7 @@ _NORMALIZE_EVENT_LABEL = _UdfSpec(
     return_type="STRING",
     description=(
         "Normalize event_type to a high-level category "
-        "(llm, tool, user, agent, other)."
+        "(llm, tool, tool_error, user, agent, compaction, workflow, other)."
     ),
     body=textwrap.dedent(
         """\
@@ -265,8 +377,14 @@ _NORMALIZE_EVENT_LABEL = _UdfSpec(
             "TOOL_STARTING": "tool",
             "TOOL_COMPLETED": "tool",
             "TOOL_ERROR": "tool_error",
+            "TOOL_PAUSED": "tool",
             "USER_MESSAGE_RECEIVED": "user",
             "AGENT_COMPLETED": "agent",
+            "AGENT_TRANSFER": "agent",
+            "AGENT_STATE_CHECKPOINT": "agent",
+            "EVENT_COMPACTION": "compaction",
+            "WORKFLOW_NODE_STARTING": "workflow",
+            "WORKFLOW_NODE_COMPLETED": "workflow",
         }
 
         def bqaa_normalize_event_label(event_type):
@@ -300,48 +418,119 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
     body=textwrap.dedent(
         """\
         import json
+        import math
 
         def _score_latency(avg, thresh):
+            if avg is None:
+                return 1.0
+            if math.isnan(avg):
+                return 0.0
             if avg <= 0:
                 return 1.0
-            if avg >= thresh:
+            if (
+                thresh is None
+                or math.isnan(thresh)
+                or thresh <= 0
+                or math.isinf(avg)
+                or avg >= thresh
+            ):
                 return 0.0
             return 1.0 - (avg / thresh)
 
         def _score_error_rate(calls, errors, max_rate):
-            if calls <= 0:
+            if calls is None or errors is None:
                 return 1.0
+            if math.isnan(calls) or math.isnan(errors):
+                return 0.0
+            if calls <= 0 or errors <= 0:
+                return 1.0
+            if (
+                max_rate is None
+                or math.isnan(max_rate)
+                or max_rate <= 0
+                or math.isinf(errors)
+            ):
+                return 0.0
             rate = errors / calls
-            if rate >= max_rate:
+            if not math.isfinite(rate) or rate >= max_rate:
                 return 0.0
             return 1.0 - (rate / max_rate)
 
         def _score_turn_count(turns, max_t):
+            if turns is None:
+                return 1.0
+            if math.isnan(turns):
+                return 0.0
             if turns <= 0:
                 return 1.0
-            if turns >= max_t:
+            if (
+                max_t is None
+                or math.isnan(max_t)
+                or max_t <= 0
+                or math.isinf(turns)
+                or turns >= max_t
+            ):
                 return 0.0
             return 1.0 - (turns / max_t)
 
         def _score_token_efficiency(tokens, max_t):
+            if tokens is None:
+                return 1.0
+            if math.isnan(tokens):
+                return 0.0
             if tokens <= 0:
                 return 1.0
-            if tokens >= max_t:
+            if (
+                max_t is None
+                or math.isnan(max_t)
+                or max_t <= 0
+                or math.isinf(tokens)
+                or tokens >= max_t
+            ):
                 return 0.0
             return 1.0 - (tokens / max_t)
 
         def _score_ttft(avg, thresh):
+            if avg is None:
+                return 1.0
+            if math.isnan(avg):
+                return 0.0
             if avg <= 0:
                 return 1.0
-            if avg >= thresh:
+            if (
+                thresh is None
+                or math.isnan(thresh)
+                or thresh <= 0
+                or math.isinf(avg)
+                or avg >= thresh
+            ):
                 return 0.0
             return 1.0 - (avg / thresh)
 
         def _score_cost(inp, out, max_c, ic, oc):
+            inp = 0 if inp is None else inp
+            out = 0 if out is None else out
+            ic = 0.0 if ic is None else ic
+            oc = 0.0 if oc is None else oc
+            if not (
+                math.isfinite(inp)
+                and math.isfinite(out)
+                and math.isfinite(ic)
+                and math.isfinite(oc)
+            ):
+                return 0.0
             cost = (inp / 1000) * ic + (out / 1000) * oc
+            if math.isnan(cost):
+                return 0.0
             if cost <= 0:
                 return 1.0
-            if cost >= max_c:
+            if (
+                max_c is None
+                or math.isnan(max_c)
+                or max_c <= 0
+                or math.isinf(cost)
+                or cost >= max_c
+            ):
                 return 0.0
             return 1.0 - (cost / max_c)
 
@@ -365,7 +554,7 @@ _EVAL_SUMMARY_JSON = _UdfSpec(
                     max_cost_usd, input_cost_per_1k, output_cost_per_1k),
             }
             scores["passed"] = all(v >= 0.5 for v in scores.values())
-            return json.dumps(scores)
+            return json.dumps(scores, allow_nan=False)
     """
     ),
 )
@@ -400,6 +589,8 @@ def _render_udf(
     dataset: str,
 ) -> str:
   """Render CREATE OR REPLACE FUNCTION DDL for a single UDF."""
+  _validate_project_id(project)
+  _validate_dataset_id(dataset)
   body = spec.body.rstrip()
   return (
       f"-- {spec.description}\n"

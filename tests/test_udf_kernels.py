@@ -510,6 +510,16 @@ class TestNormalizeEventLabel:
 
     assert normalize_event_label(event_type) == expected
 
+  def test_all_event_label_map_entries(self):
+    from bigquery_agent_analytics.udf_kernels import (
+        _EVENT_LABEL_MAP,
+        normalize_event_label,
+    )
+
+    for event_type, expected in _EVENT_LABEL_MAP.items():
+      assert normalize_event_label(event_type) == expected
+    assert normalize_event_label(None) == "other"
+
 
 # ------------------------------------------------------------------ #
 # eval_summary_json                                                    #
@@ -681,3 +691,92 @@ class TestEvalSummaryJson:
     )
     assert result["latency"] == 0.0
     assert result["passed"] is False
+
+  def test_none_and_non_finite_inputs_produce_valid_json(self):
+    import json
+    import math
+
+    from bigquery_agent_analytics.udf_kernels import (
+        eval_summary_json,
+        is_error_event,
+        score_cost,
+        score_error_rate,
+        score_latency,
+        score_token_efficiency,
+        score_ttft,
+        score_turn_count,
+    )
+
+    assert is_error_event(None, None, None) is False
+    assert score_error_rate(5, 0, 0.0) == 1.0
+    assert score_error_rate(5, -1, 0.1) == 1.0
+    assert score_error_rate(5, -1, 0.0) == 1.0
+
+    # None numeric inputs coalesce cleanly without TypeError
+    assert score_latency(None, 5000.0) == 1.0
+    assert score_error_rate(None, None, 0.1) == 1.0
+    assert score_turn_count(None, 10) == 1.0
+    assert score_token_efficiency(None, 50000) == 1.0
+    assert score_ttft(None, 1000.0) == 1.0
+    assert score_cost(None, None, 2.0) == 1.0
+
+    # NaN / Inf inputs never produce NaN or non-finite scores
+    assert score_latency(float("nan"), 5000.0) == 0.0
+    assert score_latency(float("inf"), 5000.0) == 0.0
+    assert score_cost(float("inf"), 0, 1.0, 0.0, 0.0) == 0.0
+    assert score_cost(float("nan"), 0, 1.0) == 0.0
+
+    raw_none = eval_summary_json(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        5000.0,
+        0.0,
+        10,
+        50000,
+        1000.0,
+        2.0,
+    )
+    parsed_none = json.loads(raw_none)
+    assert parsed_none["passed"] is True
+
+    raw_nan = eval_summary_json(
+        float("nan"),
+        5,
+        0,
+        2,
+        1000,
+        float("inf"),
+        float("inf"),
+        0,
+        5000.0,
+        0.0,
+        10,
+        50000,
+        1000.0,
+        2.0,
+        0.0,
+        0.0,
+    )
+    assert "NaN" not in raw_nan
+    assert "Infinity" not in raw_nan
+    parsed_nan = json.loads(raw_nan)
+    assert parsed_nan["latency"] == 0.0
+    assert parsed_nan["error_rate"] == 1.0
+    assert parsed_nan["ttft"] == 0.0
+    assert parsed_nan["cost"] == 0.0
+    assert parsed_nan["passed"] is False
+    for key in (
+        "latency",
+        "error_rate",
+        "turn_count",
+        "token_efficiency",
+        "ttft",
+        "cost",
+    ):
+      assert math.isfinite(parsed_nan[key])

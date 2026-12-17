@@ -35,6 +35,7 @@ See ``docs/python_udf_support_design.md`` for the design rationale.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Optional
 
 _MISSING_ERROR_TEXT = frozenset({"", "<na>", "nan", "none", "null", "nat"})
@@ -55,9 +56,9 @@ def has_error_signal(status: Any, error_message: Any = None) -> bool:
 
 
 def is_error_event(
-    event_type: str,
+    event_type: Optional[str],
     error_message: Optional[str] = None,
-    status: str = "OK",
+    status: Optional[str] = "OK",
 ) -> bool:
   """Returns True when the event represents an error.
 
@@ -69,9 +70,9 @@ def is_error_event(
       error_message: The error_message column value.
       status: The status column value.
   """
-  return event_type.endswith("_ERROR") or has_error_signal(
-      status, error_message
-  )
+  return (
+      isinstance(event_type, str) and event_type.endswith("_ERROR")
+  ) or has_error_signal(status, error_message)
 
 
 def tool_outcome(event_type: str, status: str = "OK") -> str:
@@ -154,7 +155,9 @@ def extract_response_text(content_json: Optional[str]) -> Optional[str]:
 #   - Measured value >= threshold  →  0.0  (full penalty)
 
 
-def score_latency(avg_latency_ms: float, threshold_ms: float) -> float:
+def score_latency(
+    avg_latency_ms: Optional[float], threshold_ms: Optional[float]
+) -> float:
   """Score average latency against a threshold.
 
   Args:
@@ -164,17 +167,27 @@ def score_latency(avg_latency_ms: float, threshold_ms: float) -> float:
   Returns:
       Score between 0.0 (worst) and 1.0 (best).
   """
+  if avg_latency_ms is None:
+    return 1.0
+  if math.isnan(avg_latency_ms):
+    return 0.0
   if avg_latency_ms <= 0:
     return 1.0
-  if avg_latency_ms >= threshold_ms:
+  if (
+      threshold_ms is None
+      or math.isnan(threshold_ms)
+      or threshold_ms <= 0
+      or math.isinf(avg_latency_ms)
+      or avg_latency_ms >= threshold_ms
+  ):
     return 0.0
   return 1.0 - (avg_latency_ms / threshold_ms)
 
 
 def score_error_rate(
-    tool_calls: int,
-    tool_errors: int,
-    max_error_rate: float,
+    tool_calls: Optional[int],
+    tool_errors: Optional[int],
+    max_error_rate: Optional[float],
 ) -> float:
   """Score tool error rate against a threshold.
 
@@ -186,15 +199,28 @@ def score_error_rate(
   Returns:
       Score between 0.0 (worst) and 1.0 (best).
   """
-  if tool_calls <= 0:
+  if tool_calls is None or tool_errors is None:
     return 1.0
+  if math.isnan(tool_calls) or math.isnan(tool_errors):
+    return 0.0
+  if tool_calls <= 0 or tool_errors <= 0:
+    return 1.0
+  if (
+      max_error_rate is None
+      or math.isnan(max_error_rate)
+      or max_error_rate <= 0
+      or math.isinf(tool_errors)
+  ):
+    return 0.0
   rate = tool_errors / tool_calls
-  if rate >= max_error_rate:
+  if not math.isfinite(rate) or rate >= max_error_rate:
     return 0.0
   return 1.0 - (rate / max_error_rate)
 
 
-def score_turn_count(turn_count: int, max_turns: int) -> float:
+def score_turn_count(
+    turn_count: Optional[int], max_turns: Optional[int]
+) -> float:
   """Score turn count against a maximum.
 
   Args:
@@ -204,14 +230,26 @@ def score_turn_count(turn_count: int, max_turns: int) -> float:
   Returns:
       Score between 0.0 (worst) and 1.0 (best).
   """
+  if turn_count is None:
+    return 1.0
+  if math.isnan(turn_count):
+    return 0.0
   if turn_count <= 0:
     return 1.0
-  if turn_count >= max_turns:
+  if (
+      max_turns is None
+      or math.isnan(max_turns)
+      or max_turns <= 0
+      or math.isinf(turn_count)
+      or turn_count >= max_turns
+  ):
     return 0.0
   return 1.0 - (turn_count / max_turns)
 
 
-def score_token_efficiency(total_tokens: int, max_tokens: int) -> float:
+def score_token_efficiency(
+    total_tokens: Optional[int], max_tokens: Optional[int]
+) -> float:
   """Score total token usage against a maximum.
 
   Args:
@@ -221,14 +259,26 @@ def score_token_efficiency(total_tokens: int, max_tokens: int) -> float:
   Returns:
       Score between 0.0 (worst) and 1.0 (best).
   """
+  if total_tokens is None:
+    return 1.0
+  if math.isnan(total_tokens):
+    return 0.0
   if total_tokens <= 0:
     return 1.0
-  if total_tokens >= max_tokens:
+  if (
+      max_tokens is None
+      or math.isnan(max_tokens)
+      or max_tokens <= 0
+      or math.isinf(total_tokens)
+      or total_tokens >= max_tokens
+  ):
     return 0.0
   return 1.0 - (total_tokens / max_tokens)
 
 
-def score_ttft(avg_ttft_ms: float, threshold_ms: float) -> float:
+def score_ttft(
+    avg_ttft_ms: Optional[float], threshold_ms: Optional[float]
+) -> float:
   """Score average time-to-first-token against a threshold.
 
   Args:
@@ -238,19 +288,29 @@ def score_ttft(avg_ttft_ms: float, threshold_ms: float) -> float:
   Returns:
       Score between 0.0 (worst) and 1.0 (best).
   """
+  if avg_ttft_ms is None:
+    return 1.0
+  if math.isnan(avg_ttft_ms):
+    return 0.0
   if avg_ttft_ms <= 0:
     return 1.0
-  if avg_ttft_ms >= threshold_ms:
+  if (
+      threshold_ms is None
+      or math.isnan(threshold_ms)
+      or threshold_ms <= 0
+      or math.isinf(avg_ttft_ms)
+      or avg_ttft_ms >= threshold_ms
+  ):
     return 0.0
   return 1.0 - (avg_ttft_ms / threshold_ms)
 
 
 def score_cost(
-    input_tokens: int,
-    output_tokens: int,
-    max_cost_usd: float,
-    input_cost_per_1k: float = 0.00025,
-    output_cost_per_1k: float = 0.00125,
+    input_tokens: Optional[int],
+    output_tokens: Optional[int],
+    max_cost_usd: Optional[float],
+    input_cost_per_1k: Optional[float] = 0.00025,
+    output_cost_per_1k: Optional[float] = 0.00125,
 ) -> float:
   """Score estimated session cost against a maximum.
 
@@ -264,12 +324,29 @@ def score_cost(
   Returns:
       Score between 0.0 (worst) and 1.0 (best).
   """
-  cost = (input_tokens / 1000) * input_cost_per_1k + (
-      output_tokens / 1000
-  ) * output_cost_per_1k
+  inp = 0 if input_tokens is None else input_tokens
+  out = 0 if output_tokens is None else output_tokens
+  ic = 0.0 if input_cost_per_1k is None else input_cost_per_1k
+  oc = 0.0 if output_cost_per_1k is None else output_cost_per_1k
+  if not (
+      math.isfinite(inp)
+      and math.isfinite(out)
+      and math.isfinite(ic)
+      and math.isfinite(oc)
+  ):
+    return 0.0
+  cost = (inp / 1000) * ic + (out / 1000) * oc
+  if math.isnan(cost):
+    return 0.0
   if cost <= 0:
     return 1.0
-  if cost >= max_cost_usd:
+  if (
+      max_cost_usd is None
+      or math.isnan(max_cost_usd)
+      or max_cost_usd <= 0
+      or math.isinf(cost)
+      or cost >= max_cost_usd
+  ):
     return 0.0
   return 1.0 - (cost / max_cost_usd)
 
@@ -378,4 +455,4 @@ def eval_summary_json(
       ),
   }
   scores["passed"] = all(v >= 0.5 for v in scores.values())
-  return json.dumps(scores)
+  return json.dumps(scores, allow_nan=False)

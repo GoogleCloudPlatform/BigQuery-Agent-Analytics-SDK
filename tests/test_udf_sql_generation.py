@@ -344,19 +344,17 @@ class TestBodyParity:
       assert fn(*args) == pytest.approx(score_cost(*args))
 
   def test_normalize_event_label_parity(self):
-    from bigquery_agent_analytics.udf_kernels import normalize_event_label
+    from bigquery_agent_analytics.event_semantics import ALL_KNOWN_EVENT_TYPES
+    from bigquery_agent_analytics.udf_kernels import (
+        _EVENT_LABEL_MAP,
+        normalize_event_label,
+    )
 
     fn = self._exec_udf("bqaa_normalize_event_label")
-    for ev in [
-        "LLM_REQUEST",
-        "LLM_RESPONSE",
-        "TOOL_STARTING",
-        "TOOL_COMPLETED",
-        "TOOL_ERROR",
-        "USER_MESSAGE_RECEIVED",
-        "AGENT_COMPLETED",
-        "UNKNOWN",
-    ]:
+    for ev, expected in _EVENT_LABEL_MAP.items():
+      assert fn(ev) == expected, f"Mismatch for {ev}"
+      assert fn(ev) == normalize_event_label(ev), f"Mismatch for {ev}"
+    for ev in (*ALL_KNOWN_EVENT_TYPES, "UNKNOWN", "", None):
       assert fn(ev) == normalize_event_label(ev), f"Mismatch for {ev}"
 
   def test_eval_summary_json_parity(self):
@@ -467,3 +465,98 @@ class TestBodyParity:
     ]:
       assert result[key] == 0.0
     assert result["passed"] is False
+
+  def test_udf_null_zero_budget_and_non_finite_parity(self):
+    import json
+
+    is_err = self._exec_udf("bqaa_is_error_event")
+    assert is_err(None, None, None) is False
+
+    err_rate = self._exec_udf("bqaa_score_error_rate")
+    assert err_rate(5, 0, 0.0) == 1.0
+    assert err_rate(5, -1, 0.1) == 1.0
+    assert err_rate(5, -1, 0.0) == 1.0
+    assert err_rate(None, None, 0.1) == 1.0
+
+    latency = self._exec_udf("bqaa_score_latency")
+    assert latency(None, 5000.0) == 1.0
+    assert latency(float("nan"), 5000.0) == 0.0
+
+    cost = self._exec_udf("bqaa_score_cost")
+    assert cost(None, None, 2.0, 0.00025, 0.00125) == 1.0
+    assert cost(float("inf"), 0, 1.0, 0.0, 0.0) == 0.0
+
+    summary = self._exec_udf("bqaa_eval_summary_json")
+    raw = summary(
+        float("nan"),
+        5,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        5000.0,
+        0.0,
+        10,
+        50000,
+        1000.0,
+        2.0,
+        0.00015,
+        0.0006,
+    )
+    assert "NaN" not in raw
+    parsed = json.loads(raw)
+    assert parsed["latency"] == 0.0
+    assert parsed["error_rate"] == 1.0
+    assert parsed["cost"] == 1.0
+    assert parsed["passed"] is False
+
+  def test_generate_udf_validates_project_and_dataset(self):
+    from pathlib import Path
+    import re
+
+    from bigquery_agent_analytics.udf_sql_templates import (
+        generate_all_udfs,
+        generate_udf,
+    )
+
+    # Valid GCP project IDs, domain-scoped projects, and template placeholders
+    assert "`my-project.analytics.bqaa_is_error_event`" in generate_udf(
+        "bqaa_is_error_event", "my-project", "analytics"
+    )
+    assert "`example.com:my-project.analytics_1.bqaa_is_error_event`" in (
+        generate_udf(
+            "bqaa_is_error_event", "example.com:my-project", "analytics_1"
+        )
+    )
+    assert "`PROJECT.UDF_DATASET.bqaa_is_error_event`" in generate_udf(
+        "bqaa_is_error_event", "PROJECT", "UDF_DATASET"
+    )
+
+    # Invalid / injectable identifiers are rejected
+    for bad_project in ("p`; DROP TABLE x; --", "bad project", "", "bad.proj"):
+      with pytest.raises(ValueError, match="project"):
+        generate_udf("bqaa_is_error_event", bad_project, "analytics")
+      with pytest.raises(ValueError, match="project"):
+        generate_all_udfs(bad_project, "analytics")
+
+    for bad_dataset in ("d.e", "d`; DROP TABLE x; --", "bad-dataset", ""):
+      with pytest.raises(ValueError, match="dataset"):
+        generate_udf("bqaa_is_error_event", "my-project", bad_dataset)
+      with pytest.raises(ValueError, match="dataset"):
+        generate_all_udfs("my-project", bad_dataset)
+
+    # Example SQL guards input_tokens and output_tokens with COALESCE(..., 0)
+    example_sql = (
+        Path(__file__).resolve().parent.parent
+        / "examples"
+        / "python_udf_eval_summary.sql"
+    ).read_text(encoding="utf-8")
+    for col in ("input_tokens", "output_tokens"):
+      matches = re.findall(
+          rf"SUM\(COALESCE\((?:(?!AS {col}).)*?,\s*0\s*\)\)\s+AS\s+{col}",
+          example_sql,
+          flags=re.DOTALL,
+      )
+      assert len(matches) == 2, f"Expected 2 zero-coalesced {col} in example SQL"
