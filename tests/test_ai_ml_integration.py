@@ -344,6 +344,36 @@ class TestEmbeddingSearchClient:
     assert success is True
     mock_client.query.assert_called_once()
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  async def test_search_reads_the_table_the_index_writes(
+      self, mock_client, embedding_model
+  ):
+    """build_embeddings_index then search() must use the same table."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        embeddings_table="my_embeddings",
+        client=mock_client,
+        **kwargs,
+    )
+    mock_client.query.return_value.result.return_value = []
+
+    assert await client.build_embeddings_index() is True
+    await client.search([0.1, 0.2])
+
+    build_sql = mock_client.query.call_args_list[0].args[0]
+    search_sql = mock_client.query.call_args_list[1].args[0]
+    assert (
+        "CREATE OR REPLACE TABLE `test-project.test-dataset.my_embeddings`\n"
+        in build_sql
+    )
+    assert "FROM `test-project.test-dataset.my_embeddings`" in search_sql
+    assert "_indexed" not in build_sql
+    assert "PARTITION BY DATE(timestamp)" in build_sql
+    assert "CLUSTER BY user_id, event_type" in build_sql
+
 
 class TestAnomalyDetector:
   """Tests for AnomalyDetector class."""

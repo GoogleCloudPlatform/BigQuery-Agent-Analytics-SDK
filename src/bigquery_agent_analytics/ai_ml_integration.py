@@ -465,23 +465,12 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   LIMIT @top_k
   """
 
-  _CREATE_EMBEDDINGS_TABLE_QUERY = """
-  CREATE TABLE IF NOT EXISTS `{project}.{dataset}.{table}` (
-    session_id STRING,
-    invocation_id STRING,
-    event_type STRING,
-    content STRING,
-    timestamp TIMESTAMP,
-    user_id STRING,
-    embedding ARRAY<FLOAT64>
-  )
-  PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type
-  """
-
   # Primary: AI.EMBED (scalar, no model creation needed)
   _AI_EMBED_INDEX_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     e.session_id,
     e.invocation_id,
@@ -506,7 +495,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     session_id,
     invocation_id,
@@ -584,7 +576,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Every assignment, the constructor's included, checks that it is one
     table name or one wildcard read, so any other value raises
     ``ValueError`` and the client keeps its current table.
-    ``build_embeddings_index`` writes ``{table}_indexed``, so it refuses a
+    ``build_embeddings_index`` writes this same table, so it refuses a
     wildcard.
     """
     return self._embeddings_table
@@ -717,7 +709,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
     Raises:
         ValueError: If ``embeddings_table`` is a wildcard: the index is
-            written to ``{embeddings_table}_indexed``, which must be one
+            written to ``embeddings_table``, which must be one
             table name. Checked before any query.
     """
     _validate_table_name(self.embeddings_table, "embeddings_table")
