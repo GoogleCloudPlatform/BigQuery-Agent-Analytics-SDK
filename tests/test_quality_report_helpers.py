@@ -2950,9 +2950,11 @@ class TestExtractConversation:
         _FakeConvSpan("LLM_RESPONSE", {"response": "Answer 2"}),
     ]
 
-    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
         {"role": "user", "text": "Q1"},
         {"role": "agent", "text": "Answer 1"},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer 2"},
     ]
 
   def test_late_scan_keeps_untagged_first_answer_with_partial_ids(self):
@@ -2969,9 +2971,11 @@ class TestExtractConversation:
         ),
     ]
 
-    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
         {"role": "user", "text": "Q1"},
         {"role": "agent", "text": "Answer 1"},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer 2"},
     ]
 
   def test_late_scan_does_not_borrow_answer_from_prompted_invocation(self):
@@ -3017,12 +3021,14 @@ class TestExtractConversation:
         _FakeConvSpan("LLM_RESPONSE", {"response": "Answer 2"}, attributes=adk),
     ]
 
-    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
         {"role": "user", "text": "Q1"},
         {"role": "agent", "text": "Answer 1"},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer 2"},
     ]
 
-  def test_late_completion_is_only_a_fallback_for_model_answer(self):
+  def test_late_model_answer_matches_main_window_after_completion(self):
     spans = [
         _FakeConvSpan(
             "USER_MESSAGE_RECEIVED", {"text": "Q1"}, invocation_id="a"
@@ -3041,11 +3047,18 @@ class TestExtractConversation:
             {"response": "Late completion 1"},
             invocation_id="a",
         ),
+        _FakeConvSpan(
+            "LLM_RESPONSE",
+            {"response": "Unconfirmed trailing text."},
+            invocation_id="a",
+        ),
     ]
 
-    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
         {"role": "user", "text": "Q1"},
-        {"role": "agent", "text": "Answer 1"},
+        {"role": "agent", "text": "Unconfirmed trailing text."},
+        {"role": "user", "text": "Q2"},
+        {"role": "agent", "text": "Answer 2"},
     ]
 
   def test_late_completion_supplies_answer_without_model_response(self):
@@ -3063,9 +3076,10 @@ class TestExtractConversation:
         ),
     ]
 
-    assert _extract_conversation(SimpleNamespace(spans=spans))[:2] == [
+    assert _extract_conversation(SimpleNamespace(spans=spans)) == [
         {"role": "user", "text": "Q1"},
         {"role": "agent", "text": "Answer 1"},
+        {"role": "user", "text": "Q2"},
     ]
 
   def test_non_adk_older_prompt_id_cannot_answer_latest_prompt(self):
@@ -7547,6 +7561,7 @@ def test_agent_tool_child_a2a_uses_root_invocation_scope():
       grouping_ids,
       parents,
   )
+  assert grouping_ids == {"monday", "tuesday"}
 
 
 def test_wrapped_routing_token_cannot_replace_specialist_answer():
@@ -7626,9 +7641,11 @@ def test_late_call_does_not_restore_completion_over_newer_model_answer():
 
   conversation = _extract_conversation(trace)
 
-  assert conversation[:2] == [
+  assert conversation == [
       {"role": "user", "text": "Run analysis A"},
       {"role": "agent", "text": "Fresh intermediate analysis."},
+      {"role": "user", "text": "Quick question B"},
+      {"role": "agent", "text": "Answer B."},
   ]
 
 
@@ -7710,9 +7727,11 @@ def test_late_pause_completion_prevents_stray_resume_overwrite(
       ],
   )
 
-  assert _extract_conversation(trace)[:2] == [
+  assert _extract_conversation(trace) == [
       {"role": "user", "text": "Delete report A"},
       {"role": "agent", "text": "The report was deleted."},
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
   ]
 
 
@@ -7746,9 +7765,11 @@ def test_late_pause_request_keeps_following_resume_pending(pause_type):
       ],
   )
 
-  assert _extract_conversation(trace)[:2] == [
+  assert _extract_conversation(trace) == [
       {"role": "user", "text": "Delete report A"},
       {"role": "agent", "text": "The report was deleted."},
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
   ]
 
 
@@ -7775,12 +7796,14 @@ def test_pause_without_visible_text_accepts_later_resume_answer():
       ],
   )
 
-  assert _extract_conversation(trace)[:2] == [
+  assert _extract_conversation(trace) == [
       {"role": "user", "text": "Delete report A"},
       {
           "role": "agent",
           "text": "Report A is now queued for deletion.",
       },
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
   ]
 
 
@@ -7914,20 +7937,20 @@ def test_duplicate_pause_id_is_not_reopened_during_late_recovery():
   pause = {"adk": {"function_call_id": "f1", "pause_kind": "tool"}}
   spans = [
       user("Delete report A", "a"),
-      row(
-          "TOOL_PAUSED",
-          {"tool": "delete_report"},
-          inv="a",
-          attributes=pause,
-      ),
-      row(
-          "TOOL_PAUSED",
-          {"tool": "delete_report"},
-          inv="a",
-          attributes=pause,
-      ),
       user("How many Tuesday orders?", "b"),
       reply("Five Tuesday orders.", "sales", "b"),
+      row(
+          "TOOL_PAUSED",
+          {"tool": "delete_report"},
+          inv="a",
+          attributes=pause,
+      ),
+      row(
+          "TOOL_PAUSED",
+          {"tool": "delete_report"},
+          inv="a",
+          attributes=pause,
+      ),
       row(
           "TOOL_COMPLETED",
           {"tool": "delete_report"},
@@ -7940,9 +7963,11 @@ def test_duplicate_pause_id_is_not_reopened_during_late_recovery():
       reply("Stray resumed text.", "root", "a"),
   ]
 
-  assert _extract_conversation(Trace("t", "duplicate-pause", spans))[:2] == [
+  assert _extract_conversation(Trace("t", "duplicate-pause", spans)) == [
       {"role": "user", "text": "Delete report A"},
       {"role": "agent", "text": "The report was deleted."},
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
   ]
 
   request = row(
@@ -8022,6 +8047,9 @@ def test_parent_completion_guard_and_idless_boundary_regression():
       {"role": "user", "text": "Q2 second"},
       {"role": "agent", "text": "Answer two here."},
   ]
+  cycle = {"cycle-a": "cycle-b", "cycle-b": "cycle-a"}
+  assert quality_report_module._root_invocation("cycle-a", cycle) == "cycle-a"
+  assert quality_report_module._root_invocation("cycle-b", cycle) == "cycle-a"
 
 
 # Round 12b review regressions.
@@ -8156,9 +8184,11 @@ def test_late_hitl_dedupe_is_scoped_to_the_turn_invocation():
       ],
   )
 
-  assert _extract_conversation(trace)[:2] == [
+  assert _extract_conversation(trace) == [
       {"role": "user", "text": "Delete report A"},
       {"role": "agent", "text": "Report A was deleted."},
+      {"role": "user", "text": "Delete report B"},
+      {"role": "agent", "text": "Waiting for approval on B."},
   ]
 
 
@@ -8204,6 +8234,13 @@ def test_late_child_completion_closes_root_turn_pause():
               attributes=child,
           ),
           reply("Child run is complete now.", "root", "a"),
+          row(
+              "LLM_RESPONSE",
+              {"response": "Child-only internal output."},
+              agent="child",
+              inv="c",
+              attributes=child,
+          ),
           row("AGENT_COMPLETED", {}, inv="a", attributes=root),
           row(
               "USER_MESSAGE_RECEIVED",
@@ -8215,9 +8252,11 @@ def test_late_child_completion_closes_root_turn_pause():
       ],
   )
 
-  assert _extract_conversation(trace)[:2] == [
+  assert _extract_conversation(trace) == [
       {"role": "user", "text": "Run the child job"},
       {"role": "agent", "text": "Child run is complete now."},
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
   ]
 
 
@@ -8239,6 +8278,18 @@ def test_pending_call_progress_is_stored_unwrapped():
       {"role": "user", "text": "Look up the latest order total"},
       {"role": "agent", "text": "Let me look that up."},
   ]
+  for encoded in (
+      "text: 'billing' | call: transfer_to_agent",
+      "other | call: run_python",
+  ):
+    encoded_trace = Trace(
+        "t",
+        "non-text-progress",
+        [user("Route this request", "route"), reply(encoded, "root", "route")],
+    )
+    assert _extract_conversation(encoded_trace) == [
+        {"role": "user", "text": "Route this request"}
+    ]
 
 
 def test_model_turn_answer_unwraps_text_without_sdk_parser(monkeypatch):
@@ -8261,3 +8312,914 @@ def test_sdk_empty_turn_does_not_fall_through_to_local_parser(monkeypatch):
   )
 
   assert quality_report_module._span_turn_answer(span) == ("empty", None)
+
+
+# Exact Round 13 maintainer repros and hardening checks.
+def test_main_call_clears_completed_fallback_before_resume():
+  trace = Trace(
+      "t",
+      "main-call-resume",
+      [
+          user("Run analysis A", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Sub-agent intermediate summary."},
+              agent="sub-agent",
+              inv="a",
+          ),
+          reply("call: fetch_data", "root", "a"),
+          user("", "a"),
+          reply("Real final analysis A.", "analyst", "a"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Real final analysis A."
+  assert result["answered_by"] == "analyst"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Run analysis A"},
+      {"role": "agent", "text": "Real final analysis A."},
+  ]
+
+
+def test_main_transfer_replaces_coordinator_preamble_with_completion():
+  trace = Trace(
+      "t",
+      "main-transfer-completion",
+      [
+          user("Prepare the sales report", "a"),
+          reply("I will ask the sales specialist.", "coordinator", "a"),
+          reply("call: transfer_to_agent", "coordinator", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "The full sales report is ready."},
+              agent="sales-specialist",
+              inv="a",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+  conversation = _extract_conversation(trace)
+
+  assert result["response"] == "The full sales report is ready."
+  assert result["answered_by"] == "sales-specialist"
+  assert conversation == [
+      {"role": "user", "text": "Prepare the sales report"},
+      {"role": "agent", "text": "The full sales report is ready."},
+  ]
+
+
+def test_late_empty_completion_confirms_only_adk_model_answer():
+  def report_trace(name, attributes):
+    return Trace(
+        "t",
+        name,
+        [
+            row(
+                "USER_MESSAGE_RECEIVED",
+                {"text": "Generate the report"},
+                inv="a",
+                attributes=attributes,
+            ),
+            row(
+                "LLM_RESPONSE",
+                {"response": "Let me gather the data first."},
+                inv="a",
+                attributes=attributes,
+            ),
+            row(
+                "USER_MESSAGE_RECEIVED",
+                {"text": ""},
+                inv="a",
+                attributes=attributes,
+            ),
+            row(
+                "USER_MESSAGE_RECEIVED",
+                {"text": "How many Tuesday orders?"},
+                inv="b",
+                attributes=attributes,
+            ),
+            row(
+                "LLM_RESPONSE",
+                {"response": "Five Tuesday orders."},
+                inv="b",
+                attributes=attributes,
+            ),
+            row(
+                "LLM_RESPONSE",
+                {"response": "Here is the full report on sales."},
+                inv="a",
+                attributes=attributes,
+            ),
+            row(
+                "AGENT_COMPLETED",
+                {},
+                inv="a",
+                attributes=attributes,
+            ),
+        ],
+    )
+
+  adk_result = resolve_trace_responses(
+      [report_trace("late-adk-completion", {"adk": {}})]
+  )[0]
+  plain_result = resolve_trace_responses(
+      [report_trace("late-plain-completion", None)]
+  )[0]
+
+  assert adk_result["conversation"] == [
+      {"role": "user", "text": "Generate the report"},
+      {"role": "agent", "text": "Here is the full report on sales."},
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
+  ]
+  assert plain_result["conversation"] == [
+      {"role": "user", "text": "Generate the report"},
+      {"role": "agent", "text": "Let me gather the data first."},
+      {"role": "user", "text": "How many Tuesday orders?"},
+      {"role": "agent", "text": "Five Tuesday orders."},
+  ]
+
+
+def test_late_pause_from_another_turn_does_not_reopen_completed_turn():
+  pause_a = {"adk": {"function_call_id": "fa", "pause_kind": "tool"}}
+  pause_b = {"adk": {"function_call_id": "fb", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "late-cross-turn-pause",
+      [
+          user("Delete report A", "a"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report"},
+              inv="a",
+              attributes=pause_a,
+          ),
+          reply("Still waiting for approval on A.", "reports", "a"),
+          user("Q3 how many orders?", "c"),
+          reply("Twelve orders.", "sales", "c"),
+          user("Prepare report B", "b"),
+          reply("Still waiting for approval on B.", "reports", "b"),
+          user("", "a"),
+          row(
+              "TOOL_COMPLETED",
+              {"tool": "delete_report"},
+              inv="a",
+              attributes=pause_a,
+          ),
+          reply("Report A was deleted.", "reports", "a"),
+          row("AGENT_COMPLETED", {}, inv="a"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "prepare_report"},
+              inv="b",
+              attributes=pause_b,
+          ),
+          user("", "a"),
+          reply("Stray resumed text.", "root", "a"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Delete report A"},
+      {"role": "agent", "text": "Report A was deleted."},
+      {"role": "user", "text": "Q3 how many orders?"},
+      {"role": "agent", "text": "Twelve orders."},
+      {"role": "user", "text": "Prepare report B"},
+      {"role": "agent", "text": "Still waiting for approval on B."},
+  ]
+
+
+def test_late_pause_replay_persists_into_later_resume():
+  pause = {"adk": {"function_call_id": "fb", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "turn-local-late-pause",
+      [
+          user("Prepare report B", "b"),
+          user("Q2 how many orders?", "a"),
+          reply("Twelve orders.", "sales", "a"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "prepare_report"},
+              inv="b",
+              attributes=pause,
+          ),
+          user("", "b"),
+          reply("Report B is ready.", "reports", "b"),
+          user("", "b"),
+          reply("Stray resumed text.", "root", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Prepare report B"},
+      {"role": "agent", "text": "Stray resumed text."},
+      {"role": "user", "text": "Q2 how many orders?"},
+      {"role": "agent", "text": "Twelve orders."},
+  ]
+
+
+def test_concurrent_approval_turns_each_keep_their_final_answer():
+  pause_a = {"adk": {"function_call_id": "fa", "pause_kind": "tool"}}
+  pause_b = {"adk": {"function_call_id": "fb", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "concurrent-approval-turns",
+      [
+          user("Delete report A", "a"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report_a"},
+              inv="a",
+              attributes=pause_a,
+          ),
+          reply("Still waiting for approval on A.", "reports", "a"),
+          user("Delete report B", "b"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report_b"},
+              inv="b",
+              attributes=pause_b,
+          ),
+          reply("Still waiting for approval on B.", "reports", "b"),
+          user("", "a"),
+          reply("Still waiting for approval on A.", "reports", "a"),
+          user("", "b"),
+          row(
+              "TOOL_COMPLETED",
+              {"tool": "delete_report_b"},
+              inv="b",
+              attributes=pause_b,
+          ),
+          reply("Report B was deleted.", "reports", "b"),
+          row("AGENT_COMPLETED", {}, inv="b"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report_a"},
+              inv="a",
+              attributes=pause_a,
+          ),
+          user("", "b"),
+          reply("Still waiting for approval on B.", "reports", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Delete report A"},
+      {"role": "agent", "text": "Still waiting for approval on A."},
+      {"role": "user", "text": "Delete report B"},
+      {"role": "agent", "text": "Report B was deleted."},
+  ]
+
+
+def test_child_prompt_stops_parent_late_recovery():
+  child = {"adk": {"parent_invocation_id": "root"}}
+  trace = Trace(
+      "t",
+      "child-prompt-boundary",
+      [
+          user("Q1 from root", "root"),
+          row("INVOCATION_STARTING", {}, inv="child", attributes=child),
+          row(
+              "USER_MESSAGE_RECEIVED",
+              {"text": "Q2 from child"},
+              inv="child",
+          ),
+          row(
+              "LLM_RESPONSE",
+              {"response": "Answer to Q2 only."},
+              inv="child",
+          ),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Q1 from root"},
+      {"role": "user", "text": "Q2 from child"},
+      {"role": "agent", "text": "Answer to Q2 only."},
+  ]
+
+
+def test_promptless_current_run_must_follow_latest_prompt():
+  trace = Trace(
+      "t",
+      "promptless-ordering",
+      [
+          user("Q1 from the earlier run", "a"),
+          reply("Earlier run started.", "root", "resume"),
+          user("Q2 is the latest prompt", "b"),
+          reply("Earlier run finished late.", "root", "resume"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["question"] == "Q2 is the latest prompt"
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
+
+
+def test_null_response_keeps_call_shaped_summary_literal():
+  completion = row(
+      "AGENT_COMPLETED",
+      {"response": None, "text_summary": "call: support"},
+      agent="support",
+  )
+
+  assert quality_report_module._span_turn_answer(completion) == (
+      "answer",
+      "call: support",
+  )
+
+
+def test_sdk_answer_survives_summary_postcheck_failure(monkeypatch):
+  sdk_called = False
+
+  def flaky_mapping(content):
+    if sdk_called:
+      raise RuntimeError("summary post-check failed")
+    return content
+
+  def sdk_answer(unused):
+    nonlocal sdk_called
+    sdk_called = True
+    return "answer", "SDK-classified answer."
+
+  span = row("AGENT_COMPLETED", {"response": "Local fallback."})
+  monkeypatch.setattr(quality_report_module, "_as_get_mapping", flaky_mapping)
+  monkeypatch.setattr(quality_report_module, "_turn_answer", sdk_answer)
+
+  assert quality_report_module._span_turn_answer(span) == (
+      "answer",
+      "SDK-classified answer.",
+  )
+
+
+def test_conversation_builds_invocation_parents_once(monkeypatch):
+  calls = 0
+  invocation_parents = quality_report_module._invocation_parents
+
+  def counted(spans):
+    nonlocal calls
+    calls += 1
+    return invocation_parents(spans)
+
+  monkeypatch.setattr(quality_report_module, "_invocation_parents", counted)
+  trace = Trace(
+      "t",
+      "single-parent-map",
+      [
+          user("First question", "a"),
+          reply("First answer.", "root", "a"),
+          user("Second question", "b"),
+          reply("Second answer.", "root", "b"),
+      ],
+  )
+
+  _extract_conversation(trace)
+
+  assert calls == 1
+
+
+# Exact Round 13 first-fix-pass repros.
+def test_late_resume_uses_last_model_answer():
+  trace = Trace(
+      "t",
+      "late-resume-last-answer",
+      [
+          user("Start A", "a"),
+          reply("Ok then.", "root", "a"),
+          user("", "r1"),
+          user("Q2 now", "c"),
+          reply("Partial work.", "root", "r1"),
+          reply("Final r1 answer.", "root", "r1"),
+          reply("Twelve orders.", "sales", "c"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Start A"},
+      {"role": "agent", "text": "Final r1 answer."},
+      {"role": "user", "text": "Q2 now"},
+      {"role": "agent", "text": "Twelve orders."},
+  ]
+
+
+def test_late_root_answer_replaces_completed_fallback():
+  trace = Trace(
+      "t",
+      "late-root-after-completed-fallback",
+      [
+          user("Run A", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Sub summary text."},
+              agent="sub",
+              inv="a",
+          ),
+          user("Q B", "b"),
+          reply("Real final A.", "root", "a"),
+          reply("B answer here.", "root", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": "Real final A."},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B answer here."},
+  ]
+
+
+def test_late_tool_completion_persists_for_same_root():
+  pause = {"adk": {"function_call_id": "fa", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "late-completion-persists",
+      [
+          user("Delete A", "a"),
+          row("TOOL_PAUSED", {"tool": "d"}, inv="a", attributes=pause),
+          reply("Waiting for A.", "root", "a"),
+          user("Q2", "c"),
+          row("TOOL_COMPLETED", {"tool": "d"}, inv="a", attributes=pause),
+          reply("Twelve orders.", "sales", "c"),
+          user("", "a"),
+          reply("Report A deleted.", "root", "a"),
+          user("", "a"),
+          reply("Stray resumed text.", "root", "a"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Delete A"},
+      {"role": "agent", "text": "Report A deleted."},
+      {"role": "user", "text": "Q2"},
+      {"role": "agent", "text": "Twelve orders."},
+  ]
+
+
+def test_child_pause_from_other_root_does_not_leak():
+  child = {
+      "adk": {
+          "parent_invocation_id": "a",
+          "function_call_id": "fc",
+          "pause_kind": "tool",
+      }
+  }
+  trace = Trace(
+      "t",
+      "other-root-child-pause",
+      [
+          user("Do A", "a"),
+          reply("A done now.", "root", "a"),
+          user("Do B", "b"),
+          reply("B answer here.", "root", "b"),
+          row("TOOL_PAUSED", {"tool": "x"}, inv="a-child", attributes=child),
+          user("", "b"),
+          reply("Stray B text.", "root", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Do A"},
+      {"role": "agent", "text": "A done now."},
+      {"role": "user", "text": "Do B"},
+      {"role": "agent", "text": "B answer here."},
+  ]
+
+
+@pytest.mark.parametrize("response", [float("nan"), False, 0])
+def test_empty_scalar_response_keeps_call_summary_literal(response):
+  completion = row(
+      "AGENT_COMPLETED",
+      {"response": response, "text_summary": "call: support"},
+      agent="support",
+  )
+
+  assert quality_report_module._span_turn_answer(completion) == (
+      "answer",
+      "call: support",
+  )
+
+
+# Exact Round 13 second-fix-pass repros.
+def test_main_resume_answer_is_not_treated_as_completion_confirmation():
+  trace = Trace(
+      "t",
+      "main-resume-answer-not-confirmed",
+      [
+          user("Start A", "a"),
+          reply("Ok then.", "root", "a"),
+          user("", "r1"),
+          reply("Partial work.", "root", "r1"),
+          user("Q2 now", "c"),
+          reply("Final r1 answer.", "root", "r1"),
+          reply("Twelve orders.", "sales", "c"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Start A"},
+      {"role": "agent", "text": "Final r1 answer."},
+      {"role": "user", "text": "Q2 now"},
+      {"role": "agent", "text": "Twelve orders."},
+  ]
+
+
+def test_late_call_resets_main_model_answer_confirmation():
+  adk = {"adk": {}}
+  trace = Trace(
+      "t",
+      "late-call-resets-confirmation",
+      [
+          user("Run A", "a"),
+          row(
+              "LLM_RESPONSE",
+              {"response": "First A."},
+              inv="a",
+              attributes=adk,
+          ),
+          row("AGENT_COMPLETED", {}, inv="a", attributes=adk),
+          user("Q B", "b"),
+          row(
+              "LLM_RESPONSE",
+              {"response": "call: more"},
+              inv="a",
+              attributes=adk,
+          ),
+          row(
+              "LLM_RESPONSE",
+              {"response": "Second A."},
+              inv="a",
+              attributes=adk,
+          ),
+          reply("B ans.", "root", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": "Second A."},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B ans."},
+  ]
+
+
+def test_subagent_completion_does_not_confirm_root_model_answer():
+  trace = Trace(
+      "t",
+      "subagent-completion-not-root-confirmation",
+      [
+          user("Run A", "a"),
+          reply("Partial A.", "root", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Sub summary."},
+              agent="sub",
+              inv="a",
+          ),
+          user("Q B", "b"),
+          reply("Real final A.", "root", "a"),
+          reply("B answer.", "root", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": "Real final A."},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B answer."},
+  ]
+
+
+def test_unprompted_resume_invocation_can_complete_turn_pause():
+  pause = {"adk": {"function_call_id": "fa", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "unprompted-resume-completion",
+      [
+          user("Delete A", "a"),
+          row("TOOL_PAUSED", {"tool": "d"}, inv="a", attributes=pause),
+          reply("Waiting for approval.", "root", "a"),
+          row("TOOL_COMPLETED", {"tool": "d"}, inv="r1", attributes=pause),
+          reply("Deleted A.", "root", "r1"),
+          user("", "a"),
+          reply("Stray resumed text.", "root", "a"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Delete A"},
+      {"role": "agent", "text": "Deleted A."},
+  ]
+
+
+def test_same_root_late_pause_persists_until_late_completion():
+  pause = {"adk": {"function_call_id": "fa", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "same-root-late-pause-persists",
+      [
+          user("Do A", "a"),
+          user("Q B", "b"),
+          reply("B ans.", "sales", "b"),
+          row("TOOL_PAUSED", {"tool": "d"}, inv="a", attributes=pause),
+          reply("Waiting for A.", "root", "a"),
+          user("", "a"),
+          reply("Still waiting.", "root", "a"),
+          user("", "a"),
+          row("TOOL_COMPLETED", {"tool": "d"}, inv="a", attributes=pause),
+          reply("Final A.", "root", "a"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Do A"},
+      {"role": "agent", "text": "Final A."},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B ans."},
+  ]
+
+
+def test_interleaved_turn_clears_resolved_prompt_pending_state():
+  pause_a = {"adk": {"function_call_id": "fa", "pause_kind": "tool"}}
+  pause_b = {"adk": {"function_call_id": "fb", "pause_kind": "tool"}}
+  trace = Trace(
+      "t",
+      "interleaved-resolved-prompt-state",
+      [
+          user("Delete report A", "a"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report_a"},
+              inv="a",
+              attributes=pause_a,
+          ),
+          reply("Still waiting for approval on A.", "reports", "a"),
+          user("Delete report B", "b"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report_b"},
+              inv="b",
+              attributes=pause_b,
+          ),
+          reply("Still waiting for approval on B.", "reports", "b"),
+          user("", "a"),
+          reply("Still waiting for approval on A.", "reports", "a"),
+          user("", "b"),
+          user("Control question", "control"),
+          reply("Control answer.", "control", "control"),
+          row(
+              "TOOL_COMPLETED",
+              {"tool": "delete_report_b"},
+              inv="b",
+              attributes=pause_b,
+          ),
+          reply("Report B was deleted.", "reports", "b"),
+          row("AGENT_COMPLETED", {}, inv="b"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "delete_report_a"},
+              inv="a",
+              attributes=pause_a,
+          ),
+          user("", "b"),
+          user("", "b"),
+          reply("Still waiting for approval on B.", "reports", "b"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Delete report A"},
+      {"role": "agent", "text": "Still waiting for approval on A."},
+      {"role": "user", "text": "Delete report B"},
+      {"role": "agent", "text": "Report B was deleted."},
+      {"role": "user", "text": "Control question"},
+      {"role": "agent", "text": "Control answer."},
+  ]
+
+
+@pytest.mark.parametrize("parser_mode", ["missing", "raising"])
+def test_local_parser_keeps_empty_response_call_summary_literal(
+    monkeypatch, parser_mode
+):
+  if parser_mode == "missing":
+    monkeypatch.setattr(quality_report_module, "_turn_answer", None)
+  else:
+
+    def raise_from_sdk(unused):
+      raise ValueError("unsupported completion")
+
+    monkeypatch.setattr(quality_report_module, "_turn_answer", raise_from_sdk)
+  completion = row(
+      "AGENT_COMPLETED",
+      {"response": None, "text_summary": "call: support"},
+      agent="support",
+  )
+
+  assert quality_report_module._span_turn_answer(completion) == (
+      "answer",
+      "call: support",
+  )
+
+
+# Exact Round 13 third-fix-pass repros.
+def test_late_empty_adk_completions_match_sequential_pipeline_twin():
+  adk = {"adk": {}}
+  a_rows = [
+      row(
+          "LLM_RESPONSE",
+          {"response": "Step one output here."},
+          agent="writer",
+          inv="a",
+          attributes=adk,
+      ),
+      row(
+          "AGENT_COMPLETED",
+          {},
+          agent="writer",
+          inv="a",
+          attributes=adk,
+      ),
+      row(
+          "LLM_RESPONSE",
+          {"response": "Step two final output."},
+          agent="reviewer",
+          inv="a",
+          attributes=adk,
+      ),
+      row(
+          "AGENT_COMPLETED",
+          {},
+          agent="reviewer",
+          inv="a",
+          attributes=adk,
+      ),
+      row(
+          "AGENT_COMPLETED",
+          {},
+          agent="root",
+          inv="a",
+          attributes=adk,
+      ),
+  ]
+  interleaved = Trace(
+      "t",
+      "late-empty-adk-pipeline",
+      [
+          user("Run pipeline", "a"),
+          *a_rows[:2],
+          row(
+              "USER_MESSAGE_RECEIVED",
+              {"text": "Q B"},
+              inv="b",
+              attributes=adk,
+          ),
+          *a_rows[2:],
+          row(
+              "LLM_RESPONSE",
+              {"response": "B answer here."},
+              inv="b",
+              attributes=adk,
+          ),
+      ],
+  )
+  twin = Trace(
+      "t",
+      "sequential-empty-adk-pipeline",
+      [user("Run pipeline", "a"), *a_rows],
+  )
+
+  expected = "Step two final output."
+  assert resolve_trace_responses([interleaved])[0]["conversation"] == [
+      {"role": "user", "text": "Run pipeline"},
+      {"role": "agent", "text": expected},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B answer here."},
+  ]
+  assert _extract_conversation(twin) == [
+      {"role": "user", "text": "Run pipeline"},
+      {"role": "agent", "text": expected},
+  ]
+
+
+def test_late_trailing_text_matches_sequential_completed_answer_twin():
+  a_rows = [
+      reply("First answer here.", "r", "a"),
+      row(
+          "AGENT_COMPLETED",
+          {"response": "First answer here."},
+          agent="r",
+          inv="a",
+      ),
+      reply("Trailing text here.", "r", "a"),
+  ]
+  interleaved = Trace(
+      "t",
+      "late-trailing-after-completion",
+      [
+          user("Run A", "a"),
+          *a_rows[:2],
+          user("Q B", "b"),
+          a_rows[2],
+          reply("B ans here.", "s", "b"),
+      ],
+  )
+  twin = Trace(
+      "t",
+      "sequential-trailing-after-completion",
+      [user("Run A", "a"), *a_rows],
+  )
+
+  expected = "Trailing text here."
+  assert _extract_conversation(interleaved) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": expected},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B ans here."},
+  ]
+  assert resolve_trace_responses([twin])[0]["response"] == expected
+
+
+def test_each_late_model_answer_can_replace_the_previous_answer():
+  prefix = [
+      user("Run A", "a"),
+      reply("Draft answer one.", "r", "a"),
+      row(
+          "AGENT_COMPLETED",
+          {"response": "Draft answer one."},
+          agent="r",
+          inv="a",
+      ),
+      reply("Revised answer two.", "r", "a"),
+  ]
+  interleaved = Trace(
+      "t",
+      "multiple-late-model-answers",
+      prefix
+      + [
+          user("Q B", "b"),
+          reply("Final answer three.", "r", "a"),
+          reply("B answer here.", "s", "b"),
+      ],
+  )
+  twin = Trace(
+      "t",
+      "sequential-multiple-model-answers",
+      prefix + [reply("Final answer three.", "r", "a")],
+  )
+
+  expected = "Final answer three."
+  assert _extract_conversation(interleaved) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": expected},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B answer here."},
+  ]
+  assert _extract_conversation(twin) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": expected},
+  ]
+
+
+def test_late_llm_null_response_does_not_use_literal_call_summary():
+  call_summary = row(
+      "LLM_RESPONSE",
+      {"response": None, "text_summary": "call: fetch_data"},
+      inv="a",
+  )
+  interleaved = Trace(
+      "t",
+      "late-llm-call-summary",
+      [
+          user("Run A", "a"),
+          reply("Here is the draft answer.", "r", "a"),
+          user("Q B", "b"),
+          call_summary,
+          reply("B answer here.", "s", "b"),
+      ],
+  )
+  twin = Trace(
+      "t",
+      "sequential-llm-call-summary",
+      [
+          user("Run A", "a"),
+          reply("Here is the draft answer.", "r", "a"),
+          call_summary,
+      ],
+  )
+
+  expected = "Here is the draft answer."
+  assert _extract_conversation(interleaved) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": expected},
+      {"role": "user", "text": "Q B"},
+      {"role": "agent", "text": "B answer here."},
+  ]
+  assert _extract_conversation(twin) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "agent", "text": expected},
+  ]
