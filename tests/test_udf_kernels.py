@@ -720,11 +720,26 @@ class TestEvalSummaryJson:
     assert score_ttft(None, 1000.0) == 1.0
     assert score_cost(None, None, 2.0) == 1.0
 
-    # NaN / Inf inputs never produce NaN or non-finite scores
+    # NaN / ±Inf inputs fail closed (0.0) and never produce NaN or non-finite scores
     assert score_latency(float("nan"), 5000.0) == 0.0
     assert score_latency(float("inf"), 5000.0) == 0.0
+    assert score_latency(float("-inf"), 5000.0) == 0.0
+    assert score_error_rate(float("inf"), 5, 0.1) == 0.0
+    assert score_error_rate(float("-inf"), 5, 0.1) == 0.0
+    assert score_error_rate(10, float("-inf"), 0.1) == 0.0
+    assert score_turn_count(float("-inf"), 10) == 0.0
+    assert score_token_efficiency(float("-inf"), 50000) == 0.0
+    assert score_ttft(float("-inf"), 1000.0) == 0.0
     assert score_cost(float("inf"), 0, 1.0, 0.0, 0.0) == 0.0
     assert score_cost(float("nan"), 0, 1.0) == 0.0
+    assert score_cost(10**18, 0, 1.0, -1e300, 0.0) == 0.0
+
+    # NULL per-1k price fails closed when corresponding tokens > 0, passes when 0
+    assert score_cost(10_000_000, 10_000_000, 0.01, None, None) == 0.0
+    assert score_cost(1000, 0, 1.0, None, 0.00125) == 0.0
+    assert score_cost(0, 1000, 1.0, 0.00025, None) == 0.0
+    assert score_cost(0, 0, 0.01, None, None) == 1.0
+    assert score_cost(0, 1000, 0.01, None, 0.001) == pytest.approx(0.9)
 
     raw_none = eval_summary_json(
         None,

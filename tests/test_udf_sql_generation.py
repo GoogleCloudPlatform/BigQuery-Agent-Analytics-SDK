@@ -481,10 +481,31 @@ class TestBodyParity:
     latency = self._exec_udf("bqaa_score_latency")
     assert latency(None, 5000.0) == 1.0
     assert latency(float("nan"), 5000.0) == 0.0
+    assert latency(float("-inf"), 5000.0) == 0.0
+
+    error_rate = self._exec_udf("bqaa_score_error_rate")
+    assert error_rate(float("inf"), 5, 0.1) == 0.0
+    assert error_rate(float("-inf"), 5, 0.1) == 0.0
+    assert error_rate(10, float("-inf"), 0.1) == 0.0
+
+    turn_count = self._exec_udf("bqaa_score_turn_count")
+    assert turn_count(None, 10) == 1.0
+    assert turn_count(float("-inf"), 10) == 0.0
+
+    token_eff = self._exec_udf("bqaa_score_token_efficiency")
+    assert token_eff(None, 50000) == 1.0
+    assert token_eff(float("-inf"), 50000) == 0.0
+
+    ttft = self._exec_udf("bqaa_score_ttft")
+    assert ttft(None, 1000.0) == 1.0
+    assert ttft(float("-inf"), 1000.0) == 0.0
 
     cost = self._exec_udf("bqaa_score_cost")
     assert cost(None, None, 2.0, 0.00025, 0.00125) == 1.0
     assert cost(float("inf"), 0, 1.0, 0.0, 0.0) == 0.0
+    assert cost(10**18, 0, 1.0, -1e300, 0.0) == 0.0
+    assert cost(10_000_000, 10_000_000, 0.01, None, None) == 0.0
+    assert cost(0, 0, 0.01, None, None) == 1.0
 
     summary = self._exec_udf("bqaa_eval_summary_json")
     raw = summary(
@@ -512,6 +533,38 @@ class TestBodyParity:
     assert parsed["cost"] == 1.0
     assert parsed["passed"] is False
 
+    # Embedded helpers in bqaa_eval_summary_json fail closed on -inf and NULL prices
+    parsed_neg_inf = json.loads(
+        summary(
+            float("-inf"),
+            float("inf"),
+            5,
+            float("-inf"),
+            float("-inf"),
+            float("-inf"),
+            10_000_000,
+            10_000_000,
+            5000.0,
+            0.1,
+            10,
+            50000,
+            1000.0,
+            0.01,
+            None,
+            None,
+        )
+    )
+    for key in (
+        "latency",
+        "error_rate",
+        "turn_count",
+        "token_efficiency",
+        "ttft",
+        "cost",
+    ):
+      assert parsed_neg_inf[key] == 0.0
+    assert parsed_neg_inf["passed"] is False
+
   def test_generate_udf_validates_project_and_dataset(self):
     from pathlib import Path
     import re
@@ -535,13 +588,25 @@ class TestBodyParity:
     )
 
     # Invalid / injectable identifiers are rejected
-    for bad_project in ("p`; DROP TABLE x; --", "bad project", "", "bad.proj"):
+    for bad_project in (
+        "p`; DROP TABLE x; --",
+        "bad project",
+        "",
+        "bad.proj",
+        "my-project\n",
+    ):
       with pytest.raises(ValueError, match="project"):
         generate_udf("bqaa_is_error_event", bad_project, "analytics")
       with pytest.raises(ValueError, match="project"):
         generate_all_udfs(bad_project, "analytics")
 
-    for bad_dataset in ("d.e", "d`; DROP TABLE x; --", "bad-dataset", ""):
+    for bad_dataset in (
+        "d.e",
+        "d`; DROP TABLE x; --",
+        "bad-dataset",
+        "",
+        "analytics\n",
+    ):
       with pytest.raises(ValueError, match="dataset"):
         generate_udf("bqaa_is_error_event", "my-project", bad_dataset)
       with pytest.raises(ValueError, match="dataset"):

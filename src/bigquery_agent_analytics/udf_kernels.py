@@ -151,8 +151,11 @@ def extract_response_text(content_json: Optional[str]) -> Optional[str]:
 # is:  1.0 - (value / threshold), clamped to [0.0, 1.0].
 #
 # Edge-case contract (must be preserved for parity):
-#   - Non-positive measured value  →  1.0  (no penalty)
+#   - NULL measured value          →  1.0  (no penalty)
+#   - Non-finite (NaN / ±inf)      →  0.0  (fail closed)
+#   - Non-positive finite value    →  1.0  (no penalty)
 #   - Measured value >= threshold  →  0.0  (full penalty)
+#   - NULL / NaN / <= 0 threshold  →  0.0  (fail closed)
 
 
 def score_latency(
@@ -169,7 +172,7 @@ def score_latency(
   """
   if avg_latency_ms is None:
     return 1.0
-  if math.isnan(avg_latency_ms):
+  if not math.isfinite(avg_latency_ms):
     return 0.0
   if avg_latency_ms <= 0:
     return 1.0
@@ -177,7 +180,6 @@ def score_latency(
       threshold_ms is None
       or math.isnan(threshold_ms)
       or threshold_ms <= 0
-      or math.isinf(avg_latency_ms)
       or avg_latency_ms >= threshold_ms
   ):
     return 0.0
@@ -201,7 +203,7 @@ def score_error_rate(
   """
   if tool_calls is None or tool_errors is None:
     return 1.0
-  if math.isnan(tool_calls) or math.isnan(tool_errors):
+  if not math.isfinite(tool_calls) or not math.isfinite(tool_errors):
     return 0.0
   if tool_calls <= 0 or tool_errors <= 0:
     return 1.0
@@ -209,7 +211,6 @@ def score_error_rate(
       max_error_rate is None
       or math.isnan(max_error_rate)
       or max_error_rate <= 0
-      or math.isinf(tool_errors)
   ):
     return 0.0
   rate = tool_errors / tool_calls
@@ -232,7 +233,7 @@ def score_turn_count(
   """
   if turn_count is None:
     return 1.0
-  if math.isnan(turn_count):
+  if not math.isfinite(turn_count):
     return 0.0
   if turn_count <= 0:
     return 1.0
@@ -240,7 +241,6 @@ def score_turn_count(
       max_turns is None
       or math.isnan(max_turns)
       or max_turns <= 0
-      or math.isinf(turn_count)
       or turn_count >= max_turns
   ):
     return 0.0
@@ -261,7 +261,7 @@ def score_token_efficiency(
   """
   if total_tokens is None:
     return 1.0
-  if math.isnan(total_tokens):
+  if not math.isfinite(total_tokens):
     return 0.0
   if total_tokens <= 0:
     return 1.0
@@ -269,7 +269,6 @@ def score_token_efficiency(
       max_tokens is None
       or math.isnan(max_tokens)
       or max_tokens <= 0
-      or math.isinf(total_tokens)
       or total_tokens >= max_tokens
   ):
     return 0.0
@@ -290,7 +289,7 @@ def score_ttft(
   """
   if avg_ttft_ms is None:
     return 1.0
-  if math.isnan(avg_ttft_ms):
+  if not math.isfinite(avg_ttft_ms):
     return 0.0
   if avg_ttft_ms <= 0:
     return 1.0
@@ -298,7 +297,6 @@ def score_ttft(
       threshold_ms is None
       or math.isnan(threshold_ms)
       or threshold_ms <= 0
-      or math.isinf(avg_ttft_ms)
       or avg_ttft_ms >= threshold_ms
   ):
     return 0.0
@@ -326,17 +324,18 @@ def score_cost(
   """
   inp = 0 if input_tokens is None else input_tokens
   out = 0 if output_tokens is None else output_tokens
-  ic = 0.0 if input_cost_per_1k is None else input_cost_per_1k
-  oc = 0.0 if output_cost_per_1k is None else output_cost_per_1k
-  if not (
-      math.isfinite(inp)
-      and math.isfinite(out)
-      and math.isfinite(ic)
-      and math.isfinite(oc)
+  if not (math.isfinite(inp) and math.isfinite(out)):
+    return 0.0
+  if (input_cost_per_1k is None and inp > 0) or (
+      output_cost_per_1k is None and out > 0
   ):
     return 0.0
+  ic = 0.0 if input_cost_per_1k is None else input_cost_per_1k
+  oc = 0.0 if output_cost_per_1k is None else output_cost_per_1k
+  if not (math.isfinite(ic) and math.isfinite(oc)):
+    return 0.0
   cost = (inp / 1000) * ic + (out / 1000) * oc
-  if math.isnan(cost):
+  if not math.isfinite(cost):
     return 0.0
   if cost <= 0:
     return 1.0
@@ -344,7 +343,6 @@ def score_cost(
       max_cost_usd is None
       or math.isnan(max_cost_usd)
       or max_cost_usd <= 0
-      or math.isinf(cost)
       or cost >= max_cost_usd
   ):
     return 0.0
@@ -394,22 +392,22 @@ def normalize_event_label(event_type: str) -> str:
 
 
 def eval_summary_json(
-    avg_latency_ms: float,
-    tool_calls: int,
-    tool_errors: int,
-    turn_count: int,
-    total_tokens: int,
-    avg_ttft_ms: float,
-    input_tokens: int,
-    output_tokens: int,
-    threshold_ms: float,
-    max_error_rate: float,
-    max_turns: int,
-    max_tokens: int,
-    ttft_threshold_ms: float,
-    max_cost_usd: float,
-    input_cost_per_1k: float = 0.00025,
-    output_cost_per_1k: float = 0.00125,
+    avg_latency_ms: Optional[float],
+    tool_calls: Optional[int],
+    tool_errors: Optional[int],
+    turn_count: Optional[int],
+    total_tokens: Optional[int],
+    avg_ttft_ms: Optional[float],
+    input_tokens: Optional[int],
+    output_tokens: Optional[int],
+    threshold_ms: Optional[float],
+    max_error_rate: Optional[float],
+    max_turns: Optional[int],
+    max_tokens: Optional[int],
+    ttft_threshold_ms: Optional[float],
+    max_cost_usd: Optional[float],
+    input_cost_per_1k: Optional[float] = 0.00025,
+    output_cost_per_1k: Optional[float] = 0.00125,
 ) -> str:
   """Compute all six scores and return a JSON STRING summary.
 
