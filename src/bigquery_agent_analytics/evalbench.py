@@ -1570,6 +1570,14 @@ def classify_sessions(
   ``event_rows`` are ``to_agent_event_rows()`` rows and ``score_rows`` are
   ``to_score_rows()`` rows for one ``(job_id, import_version)``. The SQL and
   this function must agree; tests pin the contract here.
+
+  Missing session ids and the strings ``none``, ``null``, ``nan``, and
+  ``<NA>`` (case-insensitive, after trimming) are skipped here. SQL groups
+  stored ids without that normalization, so counts can differ for those ids;
+  ``to_agent_event_rows()`` normally emits namespaced, non-null text ids. A
+  non-string tool error such as ``0``, ``False`` or ``[]`` is stringified and
+  counts as a populated error, so its ``TOOL_ERROR`` row marks the session
+  failed.
   """
   policy = policy or EvalScorePolicy()
   sessions: dict[str, dict[str, Any]] = {}

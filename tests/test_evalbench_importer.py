@@ -2467,7 +2467,17 @@ def test_classify_sessions_ignores_nullable_event_type_for_completion() -> None:
 
 @pytest.mark.parametrize("nullable_row_kind", ["event", "score"])
 @pytest.mark.parametrize(
-    "missing_name", ["pd.NA", "NaN", "None", "null", "<NA>", "whitespace"]
+    "missing_name",
+    [
+        "pd.NA",
+        "NaN",
+        "None",
+        "null",
+        "none text",
+        "nan text",
+        "<NA>",
+        "whitespace",
+    ],
 )
 def test_classify_sessions_skips_nullable_session_ids(
     nullable_row_kind, missing_name
@@ -2480,6 +2490,8 @@ def test_classify_sessions_skips_nullable_session_ids(
         "NaN": float("nan"),
         "None": None,
         "null": "null",
+        "none text": "NoNe",
+        "nan text": " NaN ",
         "<NA>": "<NA>",
         "whitespace": "   ",
     }[missing_name]
