@@ -711,14 +711,20 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Raises:
         ValueError: If ``embeddings_table`` is a wildcard (the index is
             written to ``embeddings_table``, which must be one table
-            name) or matches ``source_table`` (case-insensitive).
-            Checked before any query.
+            name), equals ``source_table``, or matches a trailing-``*``
+            wildcard ``source_table`` (case-insensitive). Checked before
+            any query.
     """
     _validate_table_name(self.embeddings_table, "embeddings_table")
-    if self.embeddings_table.lower() == self.source_table.lower():
+    emb_lower = self.embeddings_table.lower()
+    src_lower = self.source_table.lower()
+    if emb_lower == src_lower or (
+        src_lower.endswith("*") and emb_lower.startswith(src_lower[:-1])
+    ):
       raise ValueError(
-          "embeddings_table must differ from source_table to avoid "
-          "overwriting the source events table."
+          "embeddings_table must differ from source_table and must not match"
+          " a source_table wildcard, to avoid overwriting a source events"
+          " table."
       )
     if self.embedding_model and self.embedding_model.count(".") >= 2:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(

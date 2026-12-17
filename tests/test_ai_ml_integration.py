@@ -376,16 +376,25 @@ class TestEmbeddingSearchClient:
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
-  @pytest.mark.parametrize("embeddings_table", ["agent_events", "Agent_Events"])
+  @pytest.mark.parametrize(
+      "source_table,embeddings_table",
+      [
+          ("agent_events", "agent_events"),
+          ("agent_events", "Agent_Events"),
+          ("agent_events_*", "agent_events_20260101"),
+          ("agent_events_*", "agent_events_embeddings"),
+          ("AGENT_EVENTS*", "agent_events"),
+      ],
+  )
   async def test_build_embeddings_index_rejects_same_source_table(
-      self, mock_client, embedding_model, embeddings_table
+      self, mock_client, embedding_model, source_table, embeddings_table
   ):
-    """build_embeddings_index must not overwrite source_table."""
+    """build_embeddings_index must not overwrite source_table or its wildcard matches."""
     kwargs = {"embedding_model": embedding_model} if embedding_model else {}
     client = EmbeddingSearchClient(
         project_id="test-project",
         dataset_id="test-dataset",
-        source_table="agent_events",
+        source_table=source_table,
         embeddings_table=embeddings_table,
         client=mock_client,
         **kwargs,

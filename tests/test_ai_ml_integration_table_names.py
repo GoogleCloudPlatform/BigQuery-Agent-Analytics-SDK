@@ -205,3 +205,10 @@ def test_index_refuses_wildcard_embeddings_table(method, table):
   with pytest.raises(ValueError, match="^embeddings_table must be one table"):
     _send(send, instance)
   assert _sent_sql(bq) == []
+
+
+def test_read_sinks_keep_index_source_table_and_exclude_embeddings_table():
+  assert {f"{m}-source_table" for m in _INDEX_METHODS} <= set(_READ_SINKS)
+  assert {f"{m}-embeddings_table" for m in _INDEX_METHODS}.isdisjoint(
+      _READ_SINKS
+  )
