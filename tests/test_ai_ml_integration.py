@@ -374,6 +374,28 @@ class TestEmbeddingSearchClient:
     assert "PARTITION BY DATE(timestamp)" in build_sql
     assert "CLUSTER BY user_id, event_type" in build_sql
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  @pytest.mark.parametrize("embeddings_table", ["agent_events", "Agent_Events"])
+  async def test_build_embeddings_index_rejects_same_source_table(
+      self, mock_client, embedding_model, embeddings_table
+  ):
+    """build_embeddings_index must not overwrite source_table."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        source_table="agent_events",
+        embeddings_table=embeddings_table,
+        client=mock_client,
+        **kwargs,
+    )
+
+    with pytest.raises(ValueError, match="embeddings_table must differ"):
+      await client.build_embeddings_index()
+
+    mock_client.query.assert_not_called()
+
 
 class TestAnomalyDetector:
   """Tests for AnomalyDetector class."""

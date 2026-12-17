@@ -752,18 +752,15 @@ class TestBigQueryMemoryService:
     assert episodes[0].session_id == "sess-old"
 
   def test_forwards_embeddings_table_id(self, mock_client):
-    """The service can target an existing indexed embeddings table."""
+    """The service can target an existing embeddings table."""
     service = BigQueryMemoryService(
         "project",
         "dataset",
         client=mock_client,
-        embeddings_table_id="trace_embeddings_indexed",
+        embeddings_table_id="trace_embeddings",
     )
 
-    assert (
-        service.episodic_memory.embeddings_table_id
-        == "trace_embeddings_indexed"
-    )
+    assert service.episodic_memory.embeddings_table_id == "trace_embeddings"
 
   def test_constructs_all_readers_for_wildcard_event_table(self, mock_client):
     """Sharded event tables remain valid for non-vector memory APIs."""

@@ -1302,7 +1302,8 @@ results = client.query(formatted, job_config=job_config)
 | `memory_service.py` | `_USER_MESSAGES_QUERY` | Recent user messages for profiling |
 | `ai_ml_integration.py` | `_AI_GENERATE_QUERY` | Direct text generation |
 | `ai_ml_integration.py` | `_VECTOR_SEARCH_QUERY` | Embedding vector search |
-| `ai_ml_integration.py` | `_INDEX_EMBEDDINGS_QUERY` | Build/refresh embeddings index |
+| `ai_ml_integration.py` | `_AI_EMBED_INDEX_QUERY` | Build/refresh embeddings index via AI.EMBED |
+| `ai_ml_integration.py` | `_LEGACY_INDEX_EMBEDDINGS_QUERY` | Legacy build/refresh embeddings index |
 | `ai_ml_integration.py` | `_CREATE_LATENCY_MODEL_QUERY` | ARIMA model training DDL |
 | `ai_ml_integration.py` | `_DETECT_LATENCY_ANOMALIES_QUERY` | ARIMA anomaly detection |
 | `ai_ml_integration.py` | `_CREATE_BEHAVIOR_MODEL_QUERY` | Autoencoder model training DDL |

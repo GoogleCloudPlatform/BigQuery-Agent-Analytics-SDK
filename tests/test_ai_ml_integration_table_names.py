@@ -106,7 +106,7 @@ _SINKS = {
 _READ_SINKS = {
     name: sink
     for name, sink in _SINKS.items()
-    if not any(name.startswith(m) for m in _INDEX_METHODS)
+    if not (sink[0] in _INDEX_METHODS and sink[1] == "embeddings_table")
 }
 
 
@@ -175,8 +175,11 @@ class TestEveryQuery:
   @pytest.mark.parametrize("table", _TABLE_NAMES)
   def test_table_name_reaches_the_query(self, method, attribute, path, table):
     cls, options, send = _METHODS[method]
+    extra = {attribute: table}
+    if method in _INDEX_METHODS and attribute == "embeddings_table":
+      extra.setdefault("source_table", "raw_events")
     bq = _bq_client()
-    _send(send, _built(cls, bq, **{**options, attribute: table}))
+    _send(send, _built(cls, bq, **{**options, **extra}))
     assert any(path.format(table) in sql for sql in _sent_sql(bq))
 
 

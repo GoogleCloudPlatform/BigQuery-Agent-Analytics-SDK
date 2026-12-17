@@ -67,9 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `build_embeddings_index()` writes the index to `embeddings_table`, the
   table `EmbeddingSearchClient.search()` reads, instead of
-  `{embeddings_table}_indexed`, and keeps `PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type`; the unused
-  `_CREATE_EMBEDDINGS_TABLE_QUERY` is removed. **Upgrade note:** the
+  `{embeddings_table}_indexed`, adds `PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type`, and rejects `embeddings_table ==
+  source_table` (case-insensitive) with `ValueError`; the unused
+  `_CREATE_EMBEDDINGS_TABLE_QUERY` is removed. Each build replaces the entire
+  `embeddings_table` with the last `since_days` window. **Upgrade note:** the
   `_indexed` table is no longer refreshed, so a `search()` or
   `BigQueryMemoryService(embeddings_table_id=...)` that reads it should read
   `embeddings_table` instead; an existing unpartitioned table with that name

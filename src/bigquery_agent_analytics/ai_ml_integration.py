@@ -697,7 +697,8 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   ) -> bool:
     """Builds or refreshes the embeddings index.
 
-    Uses ``AI.EMBED`` by default.  Falls back to
+    Replaces the entire ``embeddings_table`` with rows from the last
+    ``since_days`` days. Uses ``AI.EMBED`` by default. Falls back to
     ``ML.GENERATE_EMBEDDING`` when ``embedding_model`` is a legacy
     BQ ML model reference (fully-qualified ``project.dataset.model``).
 
@@ -708,11 +709,17 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         True if successful, False otherwise.
 
     Raises:
-        ValueError: If ``embeddings_table`` is a wildcard: the index is
-            written to ``embeddings_table``, which must be one
-            table name. Checked before any query.
+        ValueError: If ``embeddings_table`` is a wildcard (the index is
+            written to ``embeddings_table``, which must be one table
+            name) or matches ``source_table`` (case-insensitive).
+            Checked before any query.
     """
     _validate_table_name(self.embeddings_table, "embeddings_table")
+    if self.embeddings_table.lower() == self.source_table.lower():
+      raise ValueError(
+          "embeddings_table must differ from source_table to avoid "
+          "overwriting the source events table."
+      )
     if self.embedding_model and self.embedding_model.count(".") >= 2:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(
           project=self.project_id,
