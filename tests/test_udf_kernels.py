@@ -511,10 +511,8 @@ class TestNormalizeEventLabel:
     assert normalize_event_label(event_type) == expected
 
   def test_all_event_label_map_entries(self):
-    from bigquery_agent_analytics.udf_kernels import (
-        _EVENT_LABEL_MAP,
-        normalize_event_label,
-    )
+    from bigquery_agent_analytics.udf_kernels import _EVENT_LABEL_MAP
+    from bigquery_agent_analytics.udf_kernels import normalize_event_label
 
     for event_type, expected in _EVENT_LABEL_MAP.items():
       assert normalize_event_label(event_type) == expected
@@ -696,16 +694,14 @@ class TestEvalSummaryJson:
     import json
     import math
 
-    from bigquery_agent_analytics.udf_kernels import (
-        eval_summary_json,
-        is_error_event,
-        score_cost,
-        score_error_rate,
-        score_latency,
-        score_token_efficiency,
-        score_ttft,
-        score_turn_count,
-    )
+    from bigquery_agent_analytics.udf_kernels import eval_summary_json
+    from bigquery_agent_analytics.udf_kernels import is_error_event
+    from bigquery_agent_analytics.udf_kernels import score_cost
+    from bigquery_agent_analytics.udf_kernels import score_error_rate
+    from bigquery_agent_analytics.udf_kernels import score_latency
+    from bigquery_agent_analytics.udf_kernels import score_token_efficiency
+    from bigquery_agent_analytics.udf_kernels import score_ttft
+    from bigquery_agent_analytics.udf_kernels import score_turn_count
 
     assert is_error_event(None, None, None) is False
     assert score_error_rate(5, 0, 0.0) == 1.0

@@ -345,10 +345,8 @@ class TestBodyParity:
 
   def test_normalize_event_label_parity(self):
     from bigquery_agent_analytics.event_semantics import ALL_KNOWN_EVENT_TYPES
-    from bigquery_agent_analytics.udf_kernels import (
-        _EVENT_LABEL_MAP,
-        normalize_event_label,
-    )
+    from bigquery_agent_analytics.udf_kernels import _EVENT_LABEL_MAP
+    from bigquery_agent_analytics.udf_kernels import normalize_event_label
 
     fn = self._exec_udf("bqaa_normalize_event_label")
     for ev, expected in _EVENT_LABEL_MAP.items():
@@ -569,10 +567,8 @@ class TestBodyParity:
     from pathlib import Path
     import re
 
-    from bigquery_agent_analytics.udf_sql_templates import (
-        generate_all_udfs,
-        generate_udf,
-    )
+    from bigquery_agent_analytics.udf_sql_templates import generate_all_udfs
+    from bigquery_agent_analytics.udf_sql_templates import generate_udf
 
     # Valid GCP project IDs, domain-scoped projects, and template placeholders
     assert "`my-project.analytics.bqaa_is_error_event`" in generate_udf(
@@ -624,4 +620,6 @@ class TestBodyParity:
           example_sql,
           flags=re.DOTALL,
       )
-      assert len(matches) == 2, f"Expected 2 zero-coalesced {col} in example SQL"
+      assert (
+          len(matches) == 2
+      ), f"Expected 2 zero-coalesced {col} in example SQL"
