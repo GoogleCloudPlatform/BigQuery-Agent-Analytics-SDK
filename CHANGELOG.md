@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions
+  (#860)** — an empty list was treated like `None`, so up to `max_sessions`
+  unrelated sessions were sent to `AI.GENERATE`. It now returns an empty
+  frame; `None` keeps the previous default.
 - `build_embeddings_index()` writes the index to `embeddings_table`, the
   table `EmbeddingSearchClient.search()` reads, instead of
   `{embeddings_table}_indexed`, adds `PARTITION BY DATE(timestamp)
