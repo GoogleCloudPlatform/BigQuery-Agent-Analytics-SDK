@@ -49,6 +49,7 @@ from collections import Counter
 from datetime import datetime
 import json
 import logging
+import math
 import os
 import sys
 
@@ -141,11 +142,27 @@ def _span_label(span):
   return " > ".join(parts) if len(parts) > 1 else parts[0]
 
 
+def _is_missing_content(value):
+  """Return whether span content is a supported missing scalar."""
+  if value is None:
+    return True
+  if isinstance(value, float):
+    return math.isnan(value)
+  pandas = sys.modules.get("pandas")
+  if pandas is None:
+    return False
+  return value is getattr(pandas, "NA", None) or value is getattr(
+      pandas, "NaT", None
+  )
+
+
 def _extract_text(span):
   """Extract text content from a span for verbose mode."""
   c = span.content
   if not isinstance(c, dict):
-    return str(c)[:120] if c else None
+    if _is_missing_content(c):
+      return None
+    return str(c)[:120] or None
 
   # User message
   text = c.get("text_summary") or c.get("text")
