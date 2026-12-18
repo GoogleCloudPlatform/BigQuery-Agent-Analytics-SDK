@@ -8603,15 +8603,19 @@ def test_child_prompt_stops_parent_late_recovery():
   ]
 
 
-def test_promptless_current_run_must_follow_latest_prompt():
+@pytest.mark.parametrize("event_type", ["LLM_RESPONSE", "AGENT_COMPLETED"])
+def test_promptless_current_run_must_follow_latest_prompt(event_type):
+  def unprompted_response(text):
+    return row(event_type, {"response": text}, agent="root", inv="resume")
+
   trace = Trace(
       "t",
       "promptless-ordering",
       [
           user("Q1 from the earlier run", "a"),
-          reply("Earlier run started.", "root", "resume"),
+          unprompted_response("Earlier run started."),
           user("Q2 is the latest prompt", "b"),
-          reply("Earlier run finished late.", "root", "resume"),
+          unprompted_response("Earlier run finished late."),
       ],
   )
 
@@ -8620,6 +8624,415 @@ def test_promptless_current_run_must_follow_latest_prompt():
   assert result["question"] == "Q2 is the latest prompt"
   assert result["response"] == ""
   assert result["answered_by"] == "no_response"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Q1 from the earlier run"},
+      {"role": "agent", "text": "Earlier run started."},
+      {"role": "user", "text": "Q2 is the latest prompt"},
+  ]
+
+
+def test_idless_prompts_keep_shared_invocation_answers():
+  trace = Trace(
+      "t",
+      "idless-prompts-shared-invocation",
+      [
+          user("Q1", None),
+          reply("Answer one.", "root", "shared"),
+          user("Q2", None),
+          reply("Answer two.", "root", "shared"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Answer two."
+  assert result["answered_by"] == "root"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Q1"},
+      {"role": "agent", "text": "Answer one."},
+      {"role": "user", "text": "Q2"},
+      {"role": "agent", "text": "Answer two."},
+  ]
+
+
+def test_idless_prompt_keeps_answer_after_invocation_start():
+  trace = Trace(
+      "t",
+      "start-before-idless-prompt",
+      [
+          row("INVOCATION_STARTING", {}, inv="x"),
+          user("Q1", None),
+          reply("Answer one.", "root", "x"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Answer one."
+  assert result["answered_by"] == "root"
+  assert result["conversation"] == []
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Q1"},
+      {"role": "agent", "text": "Answer one."},
+  ]
+
+
+def test_pre_prompt_other_root_is_excluded_from_headline_and_conversation():
+  trace = Trace(
+      "t",
+      "other-root-start-before-prompt",
+      [
+          row("INVOCATION_STARTING", {}, inv="x"),
+          user("Q1", "user-turn"),
+          reply("Answer one.", "root", "x"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == ""
+  assert result["answered_by"] == "no_response"
+  assert result["conversation"] == []
+  assert _extract_conversation(trace) == [{"role": "user", "text": "Q1"}]
+
+
+def test_promptless_answer_after_latest_prompt_survives_empty_resume():
+  trace = Trace(
+      "t",
+      "promptless-answer-after-empty-resume",
+      [
+          user("Q0", "z"),
+          reply("Zero answer.", "root", "z"),
+          user("Q", "b"),
+          reply("Started work.", "root", "resume"),
+          user("", "b"),
+          reply("Finished work.", "root", "resume"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Finished work."
+  assert result["answered_by"] == "root"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Q0"},
+      {"role": "agent", "text": "Zero answer."},
+      {"role": "user", "text": "Q"},
+      {"role": "agent", "text": "Finished work."},
+  ]
+
+
+def test_pre_prompt_other_root_pause_does_not_leak_into_later_turn():
+  trace = Trace(
+      "t",
+      "pre-prompt-other-root-pause",
+      [
+          user("Q1", "a"),
+          reply("Earlier run started.", "root", "resume"),
+          user("Q2", "b"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "approve"},
+              inv="resume",
+              attributes={"adk": {"pause_kind": "hitl_confirmation"}},
+          ),
+          reply("Answer B.", "other", "b"),
+          user("", "b"),
+          reply("Later B text.", "other", "b"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Answer B."
+  assert result["answered_by"] == "other"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Q1"},
+      {"role": "agent", "text": "Earlier run started."},
+      {"role": "user", "text": "Q2"},
+      {"role": "agent", "text": "Answer B."},
+  ]
+
+
+@pytest.mark.parametrize(
+    "event_type,attributes,summary,expected_response,expected_agent",
+    [
+        (
+            "AGENT_RESPONSE",
+            {},
+            "text: 'Hi there friend'",
+            "text: 'Hi there friend'",
+            "support",
+        ),
+        ("AGENT_RESPONSE", {}, "call: support", "", "no_response"),
+        (
+            "LLM_RESPONSE",
+            {"writer": {"name": "sdk"}},
+            "text: 'Hi there friend'",
+            "text: 'Hi there friend'",
+            "support",
+        ),
+        (
+            "LLM_RESPONSE",
+            {"writer": {"name": "sdk"}},
+            "call: support",
+            "",
+            "no_response",
+        ),
+    ],
+)
+def test_sdk_literal_summary_rows_stay_verbatim(
+    event_type,
+    attributes,
+    summary,
+    expected_response,
+    expected_agent,
+):
+  response = row(
+      event_type,
+      {"response": None, "text_summary": summary},
+      agent="support",
+      inv="a",
+      attributes=attributes,
+  )
+  sequential = Trace("t", "literal-summary-main", [user("Q", "a"), response])
+  interleaved = Trace(
+      "t",
+      "literal-summary-late",
+      [
+          user("Q", "a"),
+          user("Other question", "b"),
+          reply("Other answer.", "other", "b"),
+          response,
+      ],
+  )
+
+  result = resolve_trace_responses([sequential])[0]
+
+  assert quality_report_module._span_turn_answer(response) == (
+      "answer",
+      summary,
+  )
+  assert result["response"] == expected_response
+  assert result["answered_by"] == expected_agent
+  assert get_responding_agent(sequential) == "support"
+  assert _extract_conversation(sequential) == [
+      {"role": "user", "text": "Q"},
+      {"role": "agent", "text": summary},
+  ]
+  assert _extract_conversation(interleaved) == [
+      {"role": "user", "text": "Q"},
+      {"role": "agent", "text": summary},
+      {"role": "user", "text": "Other question"},
+      {"role": "agent", "text": "Other answer."},
+  ]
+
+
+@pytest.mark.parametrize(
+    "request_type,completion_type,pause_kind",
+    [
+        (
+            "HITL_CONFIRMATION_REQUEST",
+            "HITL_CONFIRMATION_REQUEST_COMPLETED",
+            "hitl_confirmation",
+        ),
+        (
+            "HITL_CREDENTIAL_REQUEST",
+            "HITL_CREDENTIAL_REQUEST_COMPLETED",
+            "hitl_credential",
+        ),
+        (
+            "HITL_INPUT_REQUEST",
+            "HITL_INPUT_REQUEST_COMPLETED",
+            "hitl_input",
+        ),
+    ],
+)
+@pytest.mark.parametrize("request_first", [False, True])
+def test_main_hitl_dedupe_is_scoped_to_turn_root(
+    request_type, completion_type, pause_kind, request_first
+):
+  pause_a = row(
+      "TOOL_PAUSED",
+      {"tool": "approve"},
+      inv="a",
+      attributes={"adk": {"pause_kind": pause_kind}},
+  )
+  request_b = row(request_type, {"tool": "approve"}, inv="b")
+  pause_rows = [request_b, pause_a] if request_first else [pause_a, request_b]
+  trace = Trace(
+      "t",
+      f"main-root-hitl-{pause_kind}-{request_first}",
+      [
+          user("Delete report A", "a"),
+          user("Delete report B", "b"),
+          *pause_rows,
+          reply("Waiting for approval on B.", "reports", "b"),
+          user("", "b"),
+          row(completion_type, {"tool": "approve"}, inv="b"),
+          reply("Report B deleted.", "reports", "b"),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Report B deleted."
+  assert result["answered_by"] == "reports"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Delete report A"},
+      {"role": "user", "text": "Delete report B"},
+      {"role": "agent", "text": "Report B deleted."},
+  ]
+
+
+@pytest.mark.parametrize(
+    "summary,expected",
+    [
+        ("text: 'Checking.' | call: fetch_data", ""),
+        ("text: 'Final answer here.'", "Final answer here."),
+    ],
+)
+def test_llm_null_response_summary_uses_local_turn_parser(summary, expected):
+  response = row(
+      "LLM_RESPONSE",
+      {"response": None, "text_summary": summary},
+      agent="analyst",
+      inv="a",
+  )
+  sequential = Trace("t", "null-summary-main", [user("Q", "a"), response])
+  interleaved = Trace(
+      "t",
+      "null-summary-late",
+      [
+          user("Q", "a"),
+          user("Other question", "b"),
+          reply("Other answer.", "other", "b"),
+          response,
+      ],
+  )
+
+  result = resolve_trace_responses([sequential])[0]
+  conversation = _extract_conversation(sequential)
+  late_conversation = _extract_conversation(interleaved)
+
+  assert result["response"] == expected
+  assert get_responding_agent(sequential) == (
+      "analyst" if expected else "no_response"
+  )
+  expected_main = [{"role": "user", "text": "Q"}]
+  expected_late = [{"role": "user", "text": "Q"}]
+  if expected:
+    expected_main.append({"role": "agent", "text": expected})
+    expected_late.append({"role": "agent", "text": expected})
+  expected_late.extend(
+      [
+          {"role": "user", "text": "Other question"},
+          {"role": "agent", "text": "Other answer."},
+      ]
+  )
+  assert conversation == expected_main
+  assert late_conversation == expected_late
+
+
+def test_late_call_clears_main_completed_fallback():
+  trace = Trace(
+      "t",
+      "late-call-clears-main-completion",
+      [
+          user("Run A", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Intermediate summary."},
+              agent="analyst",
+              inv="a",
+          ),
+          user("Question B", "b"),
+          reply("Answer B.", "other", "b"),
+          reply("call: fetch_data", "analyst", "a"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Run A"},
+      {"role": "user", "text": "Question B"},
+      {"role": "agent", "text": "Answer B."},
+  ]
+
+
+@pytest.mark.parametrize(
+    "completion_type,pause_kind",
+    [
+        ("TOOL_COMPLETED", "tool"),
+        ("HITL_CONFIRMATION_REQUEST_COMPLETED", "hitl_confirmation"),
+        ("HITL_CREDENTIAL_REQUEST_COMPLETED", "hitl_credential"),
+        ("HITL_INPUT_REQUEST_COMPLETED", "hitl_input"),
+    ],
+)
+def test_other_root_idless_completion_does_not_close_turn_pause(
+    completion_type, pause_kind
+):
+  pause = {"adk": {"pause_kind": pause_kind}}
+  trace = Trace(
+      "t",
+      f"other-root-idless-{completion_type}",
+      [
+          user("Delete report A", "a"),
+          row(
+              "TOOL_PAUSED",
+              {"tool": "approve"},
+              inv="a",
+              attributes=pause,
+          ),
+          reply("Waiting for approval on A.", "reports", "a"),
+          user("Question B", "b"),
+          row(completion_type, {"tool": "approve"}, inv="b"),
+          reply("Answer B.", "other", "b"),
+          user("", "a"),
+          reply("First resumed answer A.", "reports", "a"),
+          user("", "a"),
+          reply("Final resumed answer A.", "reports", "a"),
+      ],
+  )
+
+  assert _extract_conversation(trace) == [
+      {"role": "user", "text": "Delete report A"},
+      {"role": "agent", "text": "Final resumed answer A."},
+      {"role": "user", "text": "Question B"},
+      {"role": "agent", "text": "Answer B."},
+  ]
+
+
+def test_main_call_allows_completed_answer_after_empty_resume():
+  trace = Trace(
+      "t",
+      "main-call-empty-resume-completion",
+      [
+          user("Run analysis A", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Intermediate summary."},
+              agent="sub-agent",
+              inv="a",
+          ),
+          reply("call: fetch_data", "root", "a"),
+          user("", "a"),
+          row(
+              "AGENT_COMPLETED",
+              {"response": "Real final analysis A."},
+              agent="analyst",
+              inv="a",
+          ),
+      ],
+  )
+
+  result = resolve_trace_responses([trace])[0]
+
+  assert result["response"] == "Real final analysis A."
+  assert result["answered_by"] == "analyst"
+  assert result["conversation"] == [
+      {"role": "user", "text": "Run analysis A"},
+      {"role": "agent", "text": "Real final analysis A."},
+  ]
 
 
 def test_null_response_keeps_call_shaped_summary_literal():
