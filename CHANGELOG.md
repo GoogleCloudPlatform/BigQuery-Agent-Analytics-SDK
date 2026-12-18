@@ -70,7 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as
   its filter already does, so the model sees the `event_type` (or the `status`
   when `event_type` is blank) instead of the placeholder.
-
+- **Continuous query templates pass a start time to `APPENDS()`** — without
+  one it starts at table creation, so the query failed to start on a table
+  older than the time travel window. The templates now start 10 minutes back.
 - **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
   run** — an empty `session_ids` sequence was treated like `None`, omitting
   `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire
