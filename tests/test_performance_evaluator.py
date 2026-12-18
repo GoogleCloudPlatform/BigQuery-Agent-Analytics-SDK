@@ -17,6 +17,7 @@
 from datetime import datetime
 from datetime import timezone
 import json
+import math
 import threading
 from unittest.mock import AsyncMock
 from unittest.mock import call
@@ -179,6 +180,43 @@ class TestTraceEvent:
       assert event.content == value
       trace = SessionTrace(session_id="session", user_id="user", events=[event])
       assert trace.extract_final_response() == expected
+
+  @pytest.mark.parametrize(
+      "content, expected_content, expected_response",
+      [
+          ("NaN", {"raw": "NaN"}, "NaN"),
+          ("Infinity", {"raw": "Infinity"}, "Infinity"),
+          ("-Infinity", {"raw": "-Infinity"}, "-Infinity"),
+          ('"NaN"', "NaN", "NaN"),
+          ("1.5", 1.5, "1.5"),
+      ],
+  )
+  def test_from_bigquery_row_keeps_nonstandard_constants_as_text(
+      self, content, expected_content, expected_response
+  ):
+    event = TraceEvent.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=content, attributes={}
+        )
+    )
+
+    assert event.content == expected_content
+    trace = SessionTrace(session_id="session", user_id="user", events=[event])
+    assert trace.extract_final_response() == expected_response
+
+  def test_from_bigquery_row_keeps_nested_nonstandard_constant(self):
+    content = '{"response": "hi", "score": NaN}'
+
+    event = TraceEvent.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=content, attributes={}
+        )
+    )
+
+    assert event.content["response"] == "hi"
+    assert math.isnan(event.content["score"])
+    trace = SessionTrace(session_id="session", user_id="user", events=[event])
+    assert trace.extract_final_response() == "hi"
 
   @pytest.mark.parametrize(
       ("kind", "expected"),
