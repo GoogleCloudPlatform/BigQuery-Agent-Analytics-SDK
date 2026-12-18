@@ -182,7 +182,8 @@ class BigFramesEvaluator:
 
     Args:
         session_ids: Optional list of session IDs.  If ``None``,
-            the most recent *max_sessions* are used.
+            the most recent *max_sessions* are used.  An empty list
+            selects no sessions.
         max_sessions: Maximum sessions when *session_ids* is
             ``None``.
 
@@ -196,7 +197,11 @@ class BigFramesEvaluator:
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
-    if session_ids:
+    if session_ids is None:
+      where = "TRUE"
+    elif not session_ids:
+      where = "FALSE"
+    else:
       import re
 
       _SESSION_ID_RE = re.compile(r"^[\w\-\.]+$")
@@ -209,8 +214,6 @@ class BigFramesEvaluator:
           )
       ids_str = ", ".join(f"'{s}'" for s in session_ids)
       where = f"session_id IN ({ids_str})"
-    else:
-      where = "TRUE"
 
     query = (
         "SELECT session_id, STRING_AGG("
