@@ -25,7 +25,8 @@
 -- Prerequisites:
 --   1. Enterprise reservation (see setup_reservation.md)
 --   2. Bigtable instance + table with column family "metrics"
---   3. BQ connection with Bigtable write access
+--   3. Bigtable write access (e.g. roles/bigtable.user) for the principal
+--      running the query; no BigQuery connection is needed
 --
 -- Placeholders:
 --   PROJECT      — GCP project ID
@@ -73,4 +74,8 @@ SELECT
     CAST(timestamp AS STRING) AS event_timestamp
   ) AS metrics
 FROM
-  APPENDS(TABLE `PROJECT.DATASET.agent_events`);
+  APPENDS(
+    TABLE `PROJECT.DATASET.agent_events`,
+    -- Start time: keep it inside the table's time travel window.
+    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+  );

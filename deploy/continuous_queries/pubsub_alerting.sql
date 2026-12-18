@@ -53,7 +53,11 @@ SELECT
     )
   ) AS message
 FROM
-  APPENDS(TABLE `PROJECT.DATASET.agent_events`)
+  APPENDS(
+    TABLE `PROJECT.DATASET.agent_events`,
+    -- Start time: keep it inside the table's time travel window.
+    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+  )
 WHERE
   ENDS_WITH(event_type, '_ERROR')
   OR LOWER(TRIM(error_message)) NOT IN
