@@ -65,6 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
+  run** — an empty `session_ids` sequence was treated like `None`, omitting
+  `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire
+  `agent_events` table. It now returns an empty `NativeAgentEventsRun`
+  without querying BigQuery; `None` keeps reading all sessions, and
+  `evalbench-native-import` normalizes an empty `--session-id` list from
+  older Typer releases to `None`.
 - **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions
   (#860)** — an empty list was treated like `None`, so up to `max_sessions`
   unrelated sessions were sent to `AI.GENERATE`. It now returns an empty
