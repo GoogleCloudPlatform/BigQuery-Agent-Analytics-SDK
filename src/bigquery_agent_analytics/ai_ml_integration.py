@@ -465,23 +465,12 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   LIMIT @top_k
   """
 
-  _CREATE_EMBEDDINGS_TABLE_QUERY = """
-  CREATE TABLE IF NOT EXISTS `{project}.{dataset}.{table}` (
-    session_id STRING,
-    invocation_id STRING,
-    event_type STRING,
-    content STRING,
-    timestamp TIMESTAMP,
-    user_id STRING,
-    embedding ARRAY<FLOAT64>
-  )
-  PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type
-  """
-
   # Primary: AI.EMBED (scalar, no model creation needed)
   _AI_EMBED_INDEX_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     e.session_id,
     e.invocation_id,
@@ -506,7 +495,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     session_id,
     invocation_id,
@@ -584,7 +576,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Every assignment, the constructor's included, checks that it is one
     table name or one wildcard read, so any other value raises
     ``ValueError`` and the client keeps its current table.
-    ``build_embeddings_index`` writes ``{table}_indexed``, so it refuses a
+    ``build_embeddings_index`` writes this same table, so it refuses a
     wildcard.
     """
     return self._embeddings_table
@@ -705,7 +697,8 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   ) -> bool:
     """Builds or refreshes the embeddings index.
 
-    Uses ``AI.EMBED`` by default.  Falls back to
+    Replaces the entire ``embeddings_table`` with rows from the last
+    ``since_days`` days. Uses ``AI.EMBED`` by default. Falls back to
     ``ML.GENERATE_EMBEDDING`` when ``embedding_model`` is a legacy
     BQ ML model reference (fully-qualified ``project.dataset.model``).
 
@@ -716,11 +709,23 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         True if successful, False otherwise.
 
     Raises:
-        ValueError: If ``embeddings_table`` is a wildcard: the index is
-            written to ``{embeddings_table}_indexed``, which must be one
-            table name. Checked before any query.
+        ValueError: If ``embeddings_table`` is a wildcard (the index is
+            written to ``embeddings_table``, which must be one table
+            name), equals ``source_table``, or matches a trailing-``*``
+            wildcard ``source_table`` (case-insensitive). Checked before
+            any query.
     """
     _validate_table_name(self.embeddings_table, "embeddings_table")
+    emb_lower = self.embeddings_table.lower()
+    src_lower = self.source_table.lower()
+    if emb_lower == src_lower or (
+        src_lower.endswith("*") and emb_lower.startswith(src_lower[:-1])
+    ):
+      raise ValueError(
+          "embeddings_table must differ from source_table and must not match"
+          " a source_table wildcard, to avoid overwriting a source events"
+          " table."
+      )
     if self.embedding_model and self.embedding_model.count(".") >= 2:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(
           project=self.project_id,

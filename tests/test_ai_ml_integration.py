@@ -344,6 +344,67 @@ class TestEmbeddingSearchClient:
     assert success is True
     mock_client.query.assert_called_once()
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  async def test_search_reads_the_table_the_index_writes(
+      self, mock_client, embedding_model
+  ):
+    """build_embeddings_index then search() must use the same table."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        embeddings_table="my_embeddings",
+        client=mock_client,
+        **kwargs,
+    )
+    mock_client.query.return_value.result.return_value = []
+
+    assert await client.build_embeddings_index() is True
+    await client.search([0.1, 0.2])
+
+    build_sql = mock_client.query.call_args_list[0].args[0]
+    search_sql = mock_client.query.call_args_list[1].args[0]
+    assert (
+        "CREATE OR REPLACE TABLE `test-project.test-dataset.my_embeddings`\n"
+        in build_sql
+    )
+    assert "FROM `test-project.test-dataset.my_embeddings`" in search_sql
+    assert "_indexed" not in build_sql
+    assert "PARTITION BY DATE(timestamp)" in build_sql
+    assert "CLUSTER BY user_id, event_type" in build_sql
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  @pytest.mark.parametrize(
+      "source_table,embeddings_table",
+      [
+          ("agent_events", "agent_events"),
+          ("agent_events", "Agent_Events"),
+          ("agent_events_*", "agent_events_20260101"),
+          ("agent_events_*", "agent_events_embeddings"),
+          ("AGENT_EVENTS*", "agent_events"),
+      ],
+  )
+  async def test_build_embeddings_index_rejects_same_source_table(
+      self, mock_client, embedding_model, source_table, embeddings_table
+  ):
+    """build_embeddings_index must not overwrite source_table or its wildcard matches."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        source_table=source_table,
+        embeddings_table=embeddings_table,
+        client=mock_client,
+        **kwargs,
+    )
+
+    with pytest.raises(ValueError, match="embeddings_table must differ"):
+      await client.build_embeddings_index()
+
+    mock_client.query.assert_not_called()
+
 
 class TestAnomalyDetector:
   """Tests for AnomalyDetector class."""
