@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bare non-standard JSON constants remain trace response text (#631)** —
+  A content value that is exactly a bare `NaN`, `Infinity`, or `-Infinity`
+  now keeps its text instead of being treated as missing.
 - **Continuous-query error classification with placeholder messages (#856)** —
   `deploy/continuous_queries/realtime_error_analysis.sql` now treats `''`,
   `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as
