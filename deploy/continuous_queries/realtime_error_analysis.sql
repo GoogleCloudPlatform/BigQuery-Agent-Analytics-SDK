@@ -79,12 +79,12 @@ FROM
           '"severity": "...", "action": "..."}\n\nError: ',
           -- Placeholder messages count as missing, as in the filter below.
           COALESCE(
-            IF(
-              LOWER(TRIM(e.error_message)) IN
-              ('', '<na>', 'nan', 'nat', 'none', 'null'),
-              NULL,
-              e.error_message
-            ),
+            CASE
+              WHEN LOWER(TRIM(e.error_message)) IN
+                ('', '<na>', 'nan', 'nat', 'none', 'null')
+                THEN NULL
+              ELSE e.error_message
+            END,
             NULLIF(TRIM(e.event_type), ''),
             e.status
           )
