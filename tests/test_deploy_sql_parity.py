@@ -239,6 +239,8 @@ def test_cloud_bigtable_export_is_well_formed():
         "",
         uncast,
     )
+    # A field may be named timestamp; CAST(x AS TIMESTAMP) is still caught.
+    uncast = re.sub(r"(?i)\bAS\s+timestamp\b(?!\s*\))", "", uncast)
     assert not re.search(r"(?i)\btimestamp\b", uncast), "Uncast timestamp"
     assert re.search(
         r"(?i)\bCAST\(\s*timestamp\s+AS\s+STRING\s*\)\s+AS\s+event_timestamp\b",
