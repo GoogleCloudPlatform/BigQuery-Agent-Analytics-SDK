@@ -212,8 +212,18 @@ def test_cloud_bigtable_export_is_well_formed():
   )
   assert set(config) == {"columnFamilies"}
   families = config["columnFamilies"]
+  assert [family.get("familyId") for family in families] == ["metrics"]
   for family in families:
     assert set(family) <= {"familyId", "encoding", "columns"}
+
+  # Every other top-level column is read as a column family, so the outer
+  # projection is exactly the rowkey and the mapped STRUCT.
+  projection = re.search(r"(?ms)^SELECT$(.*?)^FROM$", code)[1]
+  assert re.fullmatch(
+      r"(?s)\s*CONCAT\([^\n]*\) AS rowkey,\n"
+      r"  STRUCT\(\n.*?\n  \) AS metrics\s*",
+      projection,
+  ), "Outer SELECT must project only rowkey and the metrics STRUCT"
 
   # Each column family is a STRUCT column; raw TIMESTAMP cells are rejected.
   for family in families:
@@ -221,11 +231,38 @@ def test_cloud_bigtable_export_is_well_formed():
         rf"(?ms)^  STRUCT\($(.*?)^  \) AS {family['familyId']}$", code
     )
     assert struct, f"No STRUCT column for family {family['familyId']}"
-    assert not re.search(r"(?m)^\s*timestamp,?$", struct[1])
+    # Drop string literals (e.g. '$.timestamp') and the allowed casts; any
+    # remaining reference to timestamp, aliased or not, is a raw TIMESTAMP.
+    uncast = re.sub(r"'[^'\n]*'", "''", struct[1])
+    uncast = re.sub(
+        r"(?i)\bCAST\(\s*timestamp\s+AS\s+STRING\s*\)(\s+AS\s+\w+)?",
+        "",
+        uncast,
+    )
+    # A field may be named timestamp; CAST(x AS TIMESTAMP) is still caught.
+    uncast = re.sub(r"(?i)\bAS\s+timestamp\b(?!\s*\))", "", uncast)
+    assert not re.search(r"(?i)\btimestamp\b", uncast), "Uncast timestamp"
     assert re.search(
         r"(?i)\bCAST\(\s*timestamp\s+AS\s+STRING\s*\)\s+AS\s+event_timestamp\b",
         struct[1],
     ), "event_timestamp must be the event time cast to STRING"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "bigtable_dashboard.sql",
+        "pubsub_alerting.sql",
+        "realtime_error_analysis.sql",
+        "session_scoring.sql",
+    ],
+)
+def test_continuous_query_appends_has_start_timestamp(template):
+  # Without one, APPENDS starts at table creation, and the query fails to
+  # start once that is older than the time travel window.
+  sql = _read_required(_ROOT / "deploy" / "continuous_queries" / template)
+  code = _without_full_line_comments(sql)
+  assert re.search(r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,", code)
 
 
 def _extract_where_clause(sql):

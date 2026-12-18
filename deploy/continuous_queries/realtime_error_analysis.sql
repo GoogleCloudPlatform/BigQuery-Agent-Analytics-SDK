@@ -79,7 +79,11 @@ FROM
           '"severity": "...", "action": "..."}\n\nError: ',
           COALESCE(e.error_message, e.event_type)
         ) AS prompt
-      FROM APPENDS(TABLE `PROJECT.DATASET.agent_events`) AS e
+      FROM APPENDS(
+        TABLE `PROJECT.DATASET.agent_events`,
+        -- Start time: keep it inside the table's time travel window.
+        CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+      ) AS e
       WHERE
         ENDS_WITH(e.event_type, '_ERROR')
         OR LOWER(TRIM(e.error_message)) NOT IN
