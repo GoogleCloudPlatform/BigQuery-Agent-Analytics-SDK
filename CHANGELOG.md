@@ -65,6 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Continuous-query error classification with placeholder messages (#856)** —
+  `deploy/continuous_queries/realtime_error_analysis.sql` now treats `''`,
+  `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as
+  its filter already does, so the model sees the `event_type` (or the `status`
+  when `event_type` is blank) instead of the placeholder.
+
 - **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
   run** — an empty `session_ids` sequence was treated like `None`, omitting
   `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire

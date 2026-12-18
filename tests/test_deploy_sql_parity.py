@@ -345,6 +345,20 @@ def _prompt_expression(query):
   return query[name:index].strip()
 
 
+def _output_columns(query):
+  """Returns the column names the input query's SELECT list produces."""
+  body = query.strip()[1:-1].strip()
+  assert body.upper().startswith("SELECT"), "expected a SELECT subquery"
+  names = []
+  for item in _split_top_level_args(body[len("SELECT") :]):
+    # The last projected item is followed by the FROM and WHERE clauses.
+    projection, *rest = re.split(r"(?m)^\s*FROM\b", item)
+    names.append(re.search(r"\w+$", projection.strip()).group(0))
+    if rest:
+      break
+  return names
+
+
 def _assert_prompt_uses_event_type(expression):
   connection = _sqlite_connection()
   connection.create_function("CONCAT", -1, _bq_concat)
@@ -359,6 +373,13 @@ def _assert_prompt_uses_event_type(expression):
       (("AGENT_ERROR", None, "OK"), "AGENT_ERROR"),
       (("INVOCATION_ERROR", None, "ERROR"), "INVOCATION_ERROR"),
       (("TOOL_ERROR", "boom", "OK"), "boom"),
+      # Without a usable event_type the status still names the failure.
+      ((None, None, "ERROR"), "ERROR"),
+      (("  ", "null", "ERROR"), "ERROR"),
+  ) + tuple(
+      (("LLM_ERROR", placeholder, "OK"), "LLM_ERROR")
+      for missing in sorted(udf_kernels._MISSING_ERROR_TEXT)
+      for placeholder in (missing, f" {missing.upper()} ")
   )
   for row, expected in cases:
     text = connection.execute(statement, row).fetchone()[0]
@@ -400,8 +421,9 @@ def _assert_realtime_error_analysis(sql):
   assert re.search(
       r"\(\s*SELECT\b", query, re.IGNORECASE
   ), "the second argument must be a query with a prompt column"
-  for column in ("session_id", "timestamp", "error_message"):
-    assert re.search(rf"\b{column}\b", query), f"input query drops {column}"
+  columns = _output_columns(query)
+  for column in ("session_id", "timestamp", "error_message", "prompt"):
+    assert column in columns, f"input query drops {column}"
   _assert_prompt_uses_event_type(_prompt_expression(query))
   assert re.search(
       r"JSON_VALUE\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.result\s*,",

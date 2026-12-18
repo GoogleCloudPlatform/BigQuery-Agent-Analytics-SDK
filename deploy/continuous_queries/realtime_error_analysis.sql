@@ -77,7 +77,17 @@ FROM
           'timeout, internal, unknown) and severity (critical, high, ',
           'medium, low). Return JSON only: {"category": "...", ',
           '"severity": "...", "action": "..."}\n\nError: ',
-          COALESCE(e.error_message, e.event_type)
+          -- Placeholder messages count as missing, as in the filter below.
+          COALESCE(
+            IF(
+              LOWER(TRIM(e.error_message)) IN
+              ('', '<na>', 'nan', 'nat', 'none', 'null'),
+              NULL,
+              e.error_message
+            ),
+            NULLIF(TRIM(e.event_type), ''),
+            e.status
+          )
         ) AS prompt
       FROM APPENDS(TABLE `PROJECT.DATASET.agent_events`) AS e
       WHERE
