@@ -465,23 +465,12 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   LIMIT @top_k
   """
 
-  _CREATE_EMBEDDINGS_TABLE_QUERY = """
-  CREATE TABLE IF NOT EXISTS `{project}.{dataset}.{table}` (
-    session_id STRING,
-    invocation_id STRING,
-    event_type STRING,
-    content STRING,
-    timestamp TIMESTAMP,
-    user_id STRING,
-    embedding ARRAY<FLOAT64>
-  )
-  PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type
-  """
-
   # Primary: AI.EMBED (scalar, no model creation needed)
   _AI_EMBED_INDEX_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     e.session_id,
     e.invocation_id,
@@ -506,7 +495,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     session_id,
     invocation_id,
@@ -584,7 +576,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Every assignment, the constructor's included, checks that it is one
     table name or one wildcard read, so any other value raises
     ``ValueError`` and the client keeps its current table.
-    ``build_embeddings_index`` writes ``{table}_indexed``, so it refuses a
+    ``build_embeddings_index`` writes this same table, so it refuses a
     wildcard.
     """
     return self._embeddings_table
@@ -705,7 +697,8 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   ) -> bool:
     """Builds or refreshes the embeddings index.
 
-    Uses ``AI.EMBED`` by default.  Falls back to
+    Replaces the entire ``embeddings_table`` with rows from the last
+    ``since_days`` days. Uses ``AI.EMBED`` by default. Falls back to
     ``ML.GENERATE_EMBEDDING`` when ``embedding_model`` is a legacy
     BQ ML model reference (fully-qualified ``project.dataset.model``).
 
@@ -716,11 +709,23 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         True if successful, False otherwise.
 
     Raises:
-        ValueError: If ``embeddings_table`` is a wildcard: the index is
-            written to ``{embeddings_table}_indexed``, which must be one
-            table name. Checked before any query.
+        ValueError: If ``embeddings_table`` is a wildcard (the index is
+            written to ``embeddings_table``, which must be one table
+            name), equals ``source_table``, or matches a trailing-``*``
+            wildcard ``source_table`` (case-insensitive). Checked before
+            any query.
     """
     _validate_table_name(self.embeddings_table, "embeddings_table")
+    emb_lower = self.embeddings_table.lower()
+    src_lower = self.source_table.lower()
+    if emb_lower == src_lower or (
+        src_lower.endswith("*") and emb_lower.startswith(src_lower[:-1])
+    ):
+      raise ValueError(
+          "embeddings_table must differ from source_table and must not match"
+          " a source_table wildcard, to avoid overwriting a source events"
+          " table."
+      )
     if self.embedding_model and self.embedding_model.count(".") >= 2:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(
           project=self.project_id,
@@ -793,6 +798,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
       WHERE event_type = 'LLM_RESPONSE'
         AND latency_ms IS NOT NULL
         AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)
+        AND timestamp < TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)
       GROUP BY hour
       HAVING avg_latency IS NOT NULL
     ),
@@ -801,7 +807,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
         TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
         AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
       FROM `{project}.{dataset}.{table}`
-      WHERE timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
+      WHERE timestamp >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)
         AND event_type = 'LLM_RESPONSE'
         AND latency_ms IS NOT NULL
       GROUP BY hour
@@ -811,7 +817,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     timestamp_col => 'hour',
     data_col => 'avg_latency'
   )
-  WHERE is_anomaly = TRUE
+  WHERE is_anomaly = TRUE OR COALESCE(ai_detect_anomalies_status, '') != ''
   """
 
   # ---- AI.FORECAST (primary, no model training needed) ---- #
@@ -885,7 +891,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
   SELECT *
   FROM ML.FORECAST(
     MODEL `{project}.{dataset}.latency_anomaly_model`,
-    STRUCT(@horizon AS horizon, @confidence_level AS confidence_level)
+    STRUCT({horizon} AS horizon, {confidence_level} AS confidence_level)
   )
   """
 
@@ -914,9 +920,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
   """
 
   _DETECT_BEHAVIOR_ANOMALIES_QUERY = """
-  SELECT
-    session_id,
-    *
+  SELECT *
   FROM ML.DETECT_ANOMALIES(
     MODEL `{project}.{dataset}.behavior_anomaly_model`,
     STRUCT(0.01 AS contamination),
@@ -931,6 +935,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
         TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS session_duration
       FROM `{project}.{dataset}.{table}`
       WHERE timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
+        AND session_id IS NOT NULL
       GROUP BY session_id
       HAVING total_events > 0
     )
@@ -1006,6 +1011,10 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         True if training successful or not needed.
     """
+    training_days = _whole_int(training_days, "training_days")
+    if training_days < 1:
+      raise ValueError(f"training_days must be >= 1; got {training_days!r}")
+
     if not self.use_legacy_anomaly_model:
       logger.info(
           "AI.DETECT_ANOMALIES uses built-in TimesFM — "
@@ -1063,6 +1072,18 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of detected anomalies.
     """
+    since_hours = _whole_int(since_hours, "since_hours")
+    if since_hours < 1:
+      raise ValueError(f"since_hours must be >= 1; got {since_hours!r}")
+    training_days = _whole_int(training_days, "training_days")
+    if training_days < 1:
+      raise ValueError(f"training_days must be >= 1; got {training_days!r}")
+    if not self.use_legacy_anomaly_model and training_days * 24 <= since_hours:
+      raise ValueError(
+          "training_days * 24 must be greater than since_hours "
+          f"(got training_days={training_days}, since_hours={since_hours})"
+      )
+
     if self.use_legacy_anomaly_model:
       query = self._LEGACY_DETECT_LATENCY_ANOMALIES_QUERY.format(
           project=self.project_id,
@@ -1081,6 +1102,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     params = [
         bigquery.ScalarQueryParameter("hours", "INT64", since_hours),
     ]
+
     if not self.use_legacy_anomaly_model:
       params.append(
           bigquery.ScalarQueryParameter(
@@ -1106,16 +1128,33 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
 
       anomalies = []
       for row in results:
+        # AI.DETECT_ANOMALIES returns per-row ai_detect_anomalies_status
+        # (empty on success); log and skip failed rows instead of emitting
+        # false-positive anomalies.
+        status = row.get("ai_detect_anomalies_status") or ""
+        if status:
+          logger.warning(
+              "AI.DETECT_ANOMALIES row error (status: %s)",
+              escape_log_text(str(status)),
+          )
+          continue
+
         # AI.DETECT_ANOMALIES returns time_series_timestamp/time_series_data;
         # legacy ML.DETECT_ANOMALIES returns hour/avg_latency.
-        hour = row.get("time_series_timestamp") or row.get("hour")
+        hour = row.get("time_series_timestamp")
+        if hour is None:
+          hour = row.get("hour")
         if isinstance(hour, datetime):
           timestamp = hour
         else:
           timestamp = datetime.now(timezone.utc)
 
-        anomaly_prob = row.get("anomaly_probability", 0.5)
-        avg_latency = row.get("time_series_data") or row.get("avg_latency") or 0
+        raw_prob = row.get("anomaly_probability")
+        anomaly_prob = 0.5 if raw_prob is None else float(raw_prob)
+        raw_latency = row.get("time_series_data")
+        if raw_latency is None:
+          raw_latency = row.get("avg_latency")
+        avg_latency = 0.0 if raw_latency is None else float(raw_latency)
 
         anomalies.append(
             Anomaly(
@@ -1161,17 +1200,27 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of LatencyForecast points.
     """
+    horizon_hours = _whole_int(horizon_hours, "horizon_hours")
+    if horizon_hours < 1:
+      raise ValueError(f"horizon_hours must be >= 1; got {horizon_hours!r}")
+    confidence_level = _finite_float(confidence_level, "confidence_level")
+    if not (0.0 <= confidence_level < 1.0):
+      raise ValueError(
+          f"confidence_level must be in [0.0, 1.0); got {confidence_level!r}"
+      )
+    training_days = _whole_int(training_days, "training_days")
+    if training_days < 1:
+      raise ValueError(f"training_days must be >= 1; got {training_days!r}")
+
     if self.use_legacy_anomaly_model:
+      # ML.FORECAST requires compile-time literal constants inside STRUCT(...).
       query = self._LEGACY_FORECAST_LATENCY_QUERY.format(
           project=self.project_id,
           dataset=self.dataset_id,
+          horizon=horizon_hours,
+          confidence_level=confidence_level,
       )
-      params = [
-          bigquery.ScalarQueryParameter("horizon", "INT64", horizon_hours),
-          bigquery.ScalarQueryParameter(
-              "confidence_level", "FLOAT64", confidence_level
-          ),
-      ]
+      params = []
       ai_function = "ml-forecast"
     else:
       # AI.FORECAST requires literal values for named arguments
@@ -1181,8 +1230,8 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
           project=self.project_id,
           dataset=self.dataset_id,
           table=self.table_id,
-          horizon=int(horizon_hours),
-          confidence_level=float(confidence_level),
+          horizon=horizon_hours,
+          confidence_level=confidence_level,
       )
       params = [
           bigquery.ScalarQueryParameter(
@@ -1212,15 +1261,25 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
         # AI.FORECAST returns per-row ai_forecast_status (empty on success).
         status = row.get("ai_forecast_status") or ""
         if status:
-          logger.warning("AI.FORECAST row error (status: %s)", status)
+          logger.warning(
+              "AI.FORECAST row error (status: %s)",
+              escape_log_text(str(status)),
+          )
 
-        ts = row.get("time_series_timestamp") or row.get("forecast_timestamp")
+        ts = row.get("forecast_timestamp")
+        if ts is None:
+          ts = row.get("time_series_timestamp")
         if not isinstance(ts, datetime):
           ts = datetime.now(timezone.utc)
 
-        val = row.get("time_series_data") or row.get("forecast_value") or 0
-        lower = row.get("prediction_interval_lower_bound") or 0
-        upper = row.get("prediction_interval_upper_bound") or 0
+        raw_val = row.get("forecast_value")
+        if raw_val is None:
+          raw_val = row.get("time_series_data")
+        val = 0.0 if raw_val is None else float(raw_val)
+        raw_lower = row.get("prediction_interval_lower_bound")
+        lower = 0.0 if raw_lower is None else float(raw_lower)
+        raw_upper = row.get("prediction_interval_upper_bound")
+        upper = 0.0 if raw_upper is None else float(raw_upper)
 
         forecasts.append(
             LatencyForecast(
@@ -1313,6 +1372,10 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of detected anomalies.
     """
+    since_hours = _whole_int(since_hours, "since_hours")
+    if since_hours < 1:
+      raise ValueError(f"since_hours must be >= 1; got {since_hours!r}")
+
     query = self._DETECT_BEHAVIOR_ANOMALIES_QUERY.format(
         project=self.project_id,
         dataset=self.dataset_id,
@@ -1340,9 +1403,11 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
 
       anomalies = []
       for row in results:
-        session_id = row.get("session_id", "unknown")
-        tool_errors = row.get("tool_errors", 0)
-        tool_calls = row.get("tool_calls", 0)
+        session_id = row.get("session_id") or "unknown"
+        raw_tool_errors = row.get("tool_errors")
+        tool_errors = 0 if raw_tool_errors is None else raw_tool_errors
+        raw_tool_calls = row.get("tool_calls")
+        tool_calls = 0 if raw_tool_calls is None else raw_tool_calls
 
         if tool_errors > 0 and tool_calls > 0:
           anomaly_type = AnomalyType.TOOL_FAILURE_PATTERN

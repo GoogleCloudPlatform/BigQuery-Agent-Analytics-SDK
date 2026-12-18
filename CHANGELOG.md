@@ -65,6 +65,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Continuous-query error classification with placeholder messages (#856)** —
+  `deploy/continuous_queries/realtime_error_analysis.sql` now treats `''`,
+  `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as
+  its filter already does, so the model sees the `event_type` (or the `status`
+  when `event_type` is blank) instead of the placeholder.
+- **Continuous query templates pass a start time to `APPENDS()`** — without
+  one it starts at table creation, so the query failed to start on a table
+  older than the time travel window. The templates now start 10 minutes back.
+- **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
+  run** — an empty `session_ids` sequence was treated like `None`, omitting
+  `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire
+  `agent_events` table. It now returns an empty `NativeAgentEventsRun`
+  without querying BigQuery; `None` keeps reading all sessions, and
+  `evalbench-native-import` normalizes an empty `--session-id` list from
+  older Typer releases to `None`.
+- **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions
+  (#860)** — an empty list was treated like `None`, so up to `max_sessions`
+  unrelated sessions were sent to `AI.GENERATE`. It now returns an empty
+  frame; `None` keeps the previous default.
+- `build_embeddings_index()` writes the index to `embeddings_table`, the
+  table `EmbeddingSearchClient.search()` reads, instead of
+  `{embeddings_table}_indexed`, adds `PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type`, and rejects `embeddings_table` values that
+  equal `source_table` or match a trailing-`*` `source_table` wildcard
+  (case-insensitive) with `ValueError`; the unused
+  `_CREATE_EMBEDDINGS_TABLE_QUERY` is removed. Each build replaces the entire
+  `embeddings_table` with the last `since_days` window. **Upgrade note:** the
+  `_indexed` table is no longer refreshed, so a `search()` or
+  `BigQueryMemoryService(embeddings_table_id=...)` that reads it should read
+  `embeddings_table` instead; an existing unpartitioned table with that name
+  must be dropped before the first build, because BigQuery does not replace a
+  table with a different partitioning spec (and because
+  `build_embeddings_index()` catches query errors, logs them, and returns
+  `False`, callers that ignore the return value will silently fail to refresh
+  until it is dropped). (#898)
 - `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` check masked
   NumPy object cells before reading their array payloads, so hidden values and
   self-references remain absent. (#878)

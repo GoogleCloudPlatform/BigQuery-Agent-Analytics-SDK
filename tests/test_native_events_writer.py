@@ -1346,6 +1346,22 @@ def test_from_bigquery_reads_only_the_agent_events_table() -> None:
   assert run.results == () and run.scores == () and run.config_rows == ()
 
 
+@pytest.mark.parametrize("session_ids", [[], ()])
+def test_from_bigquery_empty_session_ids_returns_empty_run_without_querying(
+    session_ids: Any,
+) -> None:
+  fake = _FakeReadClient(_stuck_events() + _gold_events())
+  run = NativeAgentEventsRun.from_bigquery(
+      source_table=_SOURCE_TABLE,
+      job_id=_JOB_ID,
+      session_ids=session_ids,
+      bq_client=fake,
+  )
+  assert fake.calls == []
+  assert run.source_events == ()
+  assert run.results == () and run.scores == () and run.config_rows == ()
+
+
 def test_publish_never_touches_the_source_dataset() -> None:
   fake = _FakeWriteClient()
   _materialize(_acceptance_run(), fake)

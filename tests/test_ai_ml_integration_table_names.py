@@ -24,7 +24,7 @@ attributes, now run drift's table-name check, so a bad value raises
 ``ValueError`` before any query. The queries only read these tables, so a
 wildcard read (one table name and a single trailing ``*``) keeps working,
 and so do table names with dashes, spaces or non-ASCII letters.
-``build_embeddings_index`` also writes ``{embeddings_table}_indexed``, so it
+``build_embeddings_index`` also writes ``embeddings_table``, so it
 refuses a wildcard ``embeddings_table`` before its query.
 """
 
@@ -92,7 +92,7 @@ _SINKS = {
         f"{method}-embeddings_table": (
             method,
             "embeddings_table",
-            "`p.d.{}_indexed`",
+            "`p.d.{}`",
         )
         for method in _INDEX_METHODS
     },
@@ -102,9 +102,11 @@ _SINKS = {
     },
 }
 
-# The sinks that read their table; the other two write {table}_indexed.
+# The sinks that only read their table; the index methods also write it.
 _READ_SINKS = {
-    name: sink for name, sink in _SINKS.items() if "_indexed" not in sink[2]
+    name: sink
+    for name, sink in _SINKS.items()
+    if not (sink[0] in _INDEX_METHODS and sink[1] == "embeddings_table")
 }
 
 
@@ -173,8 +175,11 @@ class TestEveryQuery:
   @pytest.mark.parametrize("table", _TABLE_NAMES)
   def test_table_name_reaches_the_query(self, method, attribute, path, table):
     cls, options, send = _METHODS[method]
+    extra = {attribute: table}
+    if method in _INDEX_METHODS and attribute == "embeddings_table":
+      extra.setdefault("source_table", "raw_events")
     bq = _bq_client()
-    _send(send, _built(cls, bq, **{**options, attribute: table}))
+    _send(send, _built(cls, bq, **{**options, **extra}))
     assert any(path.format(table) in sql for sql in _sent_sql(bq))
 
 
@@ -192,7 +197,7 @@ def test_wildcard_read_reaches_the_query(method, attribute, path, table):
 @pytest.mark.parametrize("method", _INDEX_METHODS)
 @pytest.mark.parametrize("table", _WILDCARDS)
 def test_index_refuses_wildcard_embeddings_table(method, table):
-  # The index is written to {embeddings_table}_indexed, which can't hold a
+  # The index is written to embeddings_table, which can't hold a
   # '*'. search() still reads a wildcard embeddings table.
   cls, options, send = _METHODS[method]
   bq = _bq_client()
@@ -200,3 +205,10 @@ def test_index_refuses_wildcard_embeddings_table(method, table):
   with pytest.raises(ValueError, match="^embeddings_table must be one table"):
     _send(send, instance)
   assert _sent_sql(bq) == []
+
+
+def test_read_sinks_keep_index_source_table_and_exclude_embeddings_table():
+  assert {f"{m}-source_table" for m in _INDEX_METHODS} <= set(_READ_SINKS)
+  assert {f"{m}-embeddings_table" for m in _INDEX_METHODS}.isdisjoint(
+      _READ_SINKS
+  )

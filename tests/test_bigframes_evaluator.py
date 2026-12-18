@@ -14,6 +14,7 @@
 
 """Tests for BigFrames evaluator."""
 
+import itertools
 import sys
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -428,6 +429,19 @@ class TestBigFramesEvaluatorFacets:
       assert mock_result.call_order == ["cache", "explode"]
       assert out["session_id"] == ["s1"]
 
+  @pytest.mark.parametrize("session_ids", [[], ()])
+  def test_extract_facets_empty_session_ids_selects_nothing(self, session_ids):
+    """An empty ID list must not fall back to the unfiltered query."""
+    modules, mock_bpd, _ = _install_mock_bigframes()
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      ev.extract_facets(session_ids=session_ids)
+
+      query = mock_bpd.read_gbq.call_args.args[0]
+      assert "WHERE FALSE " in query
+      assert "WHERE TRUE" not in query
+
 
 class TestBigFramesEvaluatorSqlPlan:
   """SQL-level regression tests using BigFrames' real query planner."""
@@ -460,10 +474,13 @@ class TestBigFramesEvaluatorSqlPlan:
         return t
       return default_table
 
+    job_ids = itertools.count(1)
+
     def _query(sql, job_config=None, **kwargs):
-      executed_sqls.append(sql)
+      if getattr(job_config, "dry_run", False) is not True:
+        executed_sqls.append(sql)
       job = MagicMock(spec=bigquery.QueryJob)
-      job.job_id = f"mock-job-{len(executed_sqls)}"
+      job.job_id = f"mock-job-{next(job_ids)}"
       job.destination = (
           job_config.destination
           if job_config and job_config.destination
@@ -511,7 +528,7 @@ class TestBigFramesEvaluatorSqlPlan:
     with patch.object(bpd, "read_gbq", return_value=df):
       out = getattr(ev, method_name)()
 
-    assert any(sql.count("AI.GENERATE(") == 1 for sql in executed_sqls)
+    assert sum(sql.count("AI.GENERATE(") for sql in executed_sqls) == 1
     compiled_sql = out.sql
     assert "cached_eval_table" in compiled_sql
     assert compiled_sql.count("AI.GENERATE(") == 0
