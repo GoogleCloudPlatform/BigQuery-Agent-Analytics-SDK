@@ -16,14 +16,17 @@ export const PROJECT_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 export const DATASET_RE = /^[A-Za-z_][A-Za-z0-9_]{0,1023}$/;
 export const TABLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}$/;
 
-export const DEFAULT_DEMO_TABLE = Object.freeze({
-  project: "test-project-0728-467323",
-  dataset: "bqaa_fixture_adk_1_27_0",
-  table: "agent_events",
-  billingProject: "test-project-0728-467323",
-  windowEndDate: "auto",
-  lookbackDays: 90,
-  useStorageApi: true,
+export const PLACEHOLDER_TABLES = Object.freeze({
+  adk: Object.freeze({
+    project: "my-project",
+    dataset: "my_dataset",
+    table: "agent_events",
+  }),
+  bqca: Object.freeze({
+    project: "my-project",
+    dataset: "my_dataset",
+    table: "bqca_prompt_response_logs",
+  }),
 });
 
 export const PROFILE_META = Object.freeze({
@@ -35,7 +38,7 @@ export const PROFILE_META = Object.freeze({
     expressionsKey:
       "BQAA_Agent_Analytics.SemanticModel/definition/expressions.tmdl",
     placeholder: "my-project.my_dataset.agent_events",
-    eyebrow: "BigQuery Agent Analytics · Power BI Port",
+    eyebrow: "BigQuery Agent Analytics · Power BI",
   }),
   bqca: Object.freeze({
     id: "bqca",
@@ -45,7 +48,7 @@ export const PROFILE_META = Object.freeze({
     expressionsKey:
       "BQAA_BQCA_Analytics.SemanticModel/definition/expressions.tmdl",
     placeholder: "my-project.my_dataset.bqca_prompt_response_logs",
-    eyebrow: "BigQuery Conversational Analytics (BQCA) · Power BI Port",
+    eyebrow: "BigQuery Conversational Analytics · Power BI",
   }),
 });
 
@@ -53,80 +56,83 @@ export function normalizeProfile(value) {
   return String(value ?? "").trim().toLowerCase() === "bqca" ? "bqca" : "adk";
 }
 
+// Public configurator preview tabs use concise plain-English titles; the
+// downloaded PBIP report keeps the full canonical tab displayNames listed in
+// dashboards/power_bi/USER_MANUAL.md.
 export const BQCA_PREVIEW_PAGES = Object.freeze([
   {
     id: "token-consumption",
     title: "1. Token Consumption",
     caption:
-      "Total, Input, Output, Thinking, and Cached token KPIs, Token Usage by Data Agent (Top 15), and Daily Token Usage (Input / Output / Thinking).",
+      "Total, input, output, thinking, and cached token KPIs, top 15 data agents by token usage, and daily token usage over time.",
     tiles: [
       { kind: "Scorecards (5)", title: "Token Breakdown KPIs", detail: "Total Tokens (with period-over-period change %), Input, Output, Thinking, and Cached Tokens." },
-      { kind: "Bar Chart", title: "Token Usage by Data Agent", detail: "Top 15 BQCA data agents ranked by total tokens consumed." },
-      { kind: "Column Chart", title: "Daily Token Usage (Input / Output / Thinking)", detail: "Multi-series daily column breakdown over the active UTC date window." },
+      { kind: "Bar Chart", title: "Token Usage by Data Agent", detail: "Top 15 data agents ranked by total tokens consumed." },
+      { kind: "Column Chart", title: "Daily Token Usage (Input / Output / Thinking)", detail: "Daily input, output, and thinking tokens over the selected date range." },
     ],
   },
   {
     id: "data-agents-and-turns",
     title: "2. Data Agents & Turns",
     caption:
-      "Active Data Agents, Total Turns, Completed Turns, Generated SQL Queries, Turns by Data Agent, and the Data Agent Volume, Latency & Errors table.",
+      "Active data agents, total turns, completed turns, generated SQL queries, turns by data agent, and a per-agent volume, latency, and error table.",
     tiles: [
-      { kind: "Scorecards (4)", title: "Agent & Turn Throughput", detail: "Active Data Agents, Total Turns (with change %), Completed Turns, and Generated SQL Queries." },
-      { kind: "Bar Chart", title: "Turns by Data Agent", detail: "Top 15 data agents by distinct invocation turns." },
-      { kind: "Table", title: "Data Agent Volume, Latency & Errors", detail: "Per-agent turns, average end-to-end turn latency (ms), total tokens, and 3-condition error events." },
+      { kind: "Scorecards (4)", title: "Agent & Turn Throughput", detail: "Active Data Agents, Total Turns (with period-over-period change %), Completed Turns, and Generated SQL Queries." },
+      { kind: "Bar Chart", title: "Turns by Data Agent", detail: "Top 15 data agents ranked by total turns." },
+      { kind: "Table", title: "Data Agent Volume, Latency & Errors", detail: "Per-agent turns, average end-to-end turn latency (ms), total tokens, and error events." },
     ],
   },
   {
     id: "llm-interactions",
     title: "3. LLM & Embeddings",
     caption:
-      "LLM Responses, Avg LLM Call Latency, Avg Time to First Token, Suggested Columns Proposed, Tokens by Model Version, and Suggested Columns by Reason.",
+      "LLM responses, average LLM latency, average time to first token, suggested columns proposed, tokens by model version, and suggested columns by reason.",
     tiles: [
-      { kind: "Scorecards (4)", title: "Model & Embedding KPIs", detail: "LLM Responses (with change %), Avg LLM Call Latency (ms), Avg TTFT (ms), and Suggested Columns Proposed." },
+      { kind: "Scorecards (4)", title: "Model & Embedding KPIs", detail: "LLM Responses (with period-over-period change %), Avg LLM Call Latency (ms), Avg Time to First Token (ms), and Suggested Columns Proposed." },
       { kind: "Bar Chart", title: "Tokens by Model Version", detail: "Top 15 model versions ranked by total tokens." },
-      { kind: "Bar Chart", title: "Suggested Columns by Reason", detail: "Embedding suggestion column counts grouped by suggestion reason." },
+      { kind: "Bar Chart", title: "Suggested Columns by Reason", detail: "Suggested columns grouped by recommendation reason." },
     ],
   },
   {
     id: "user-and-persona-analytics",
     title: "4. User & Persona",
     caption:
-      "Distinct Personas, Distinct User IDs, Distinct Conversations, Turns by Persona, and the Persona & Data Agent Activity breakdown table.",
+      "Distinct personas, users, and conversations, turns by persona, and a persona and data agent activity table.",
     tiles: [
-      { kind: "Scorecards (3)", title: "Adoption & Reach", detail: "Distinct Personas (with change %), Distinct User IDs, and Distinct Conversations." },
-      { kind: "Bar Chart", title: "Turns by Persona", detail: "Top 15 user personas ranked by distinct turns." },
-      { kind: "Table", title: "Persona & Data Agent Activity", detail: "Cross-tabulation of persona and data agent with turns, tokens, and average turn latency." },
+      { kind: "Scorecards (3)", title: "Adoption & Reach", detail: "Distinct Personas (with period-over-period change %), Distinct User IDs, and Distinct Conversations." },
+      { kind: "Bar Chart", title: "Turns by Persona", detail: "Top 15 user personas ranked by total turns." },
+      { kind: "Table", title: "Persona & Data Agent Activity", detail: "Activity by persona and data agent, including turns, tokens, and average turn latency." },
     ],
   },
   {
     id: "latency-and-fast-path",
-    title: "5. Latency & Fast-Path ROI",
+    title: "5. Latency & Fast-Path",
     caption:
-      "Avg End-to-End Turn Latency, Avg LLM Latency, Avg Event Latency, Fast-Path vs Standard NL2SQL split, and latency comparison by execution path.",
+      "Average end-to-end turn latency, LLM latency, and event latency, plus Fast-Path versus standard SQL generation volume and latency comparisons.",
     tiles: [
-      { kind: "Scorecards (3)", title: "Latency Benchmarks", detail: "Avg End-to-End Turn Latency (with change %), Avg LLM Latency (ms), and Avg Event Latency (ms)." },
-      { kind: "Donut Chart", title: "Fast-Path vs Standard NL2SQL Turns", detail: "Turn volume share across fast_path and standard_nl2sql execution paths." },
-      { kind: "Bar Chart", title: "Avg Turn Latency: Fast-Path vs Standard NL2SQL", detail: "Direct side-by-side latency comparison proving Fast-Path speedup." },
+      { kind: "Scorecards (3)", title: "Latency Benchmarks", detail: "Avg End-to-End Turn Latency (with period-over-period change %), Avg LLM Latency (ms), and Avg Event Latency (ms)." },
+      { kind: "Donut Chart", title: "Fast-Path vs Standard SQL Turns", detail: "Share of turns handled by Fast-Path versus standard SQL generation." },
+      { kind: "Bar Chart", title: "Avg Turn Latency: Fast-Path vs Standard SQL", detail: "Side-by-side latency comparison between Fast-Path and standard SQL generation." },
     ],
   },
   {
     id: "errors",
-    title: "6. Errors (3-Condition)",
+    title: "6. Errors",
     caption:
-      "3-condition BQCA Error Events (status=ERROR, non-empty error_message, or *_ERROR event_type), Distinct Error Signatures, and breakdowns by Event Type and Data Agent.",
+      "Total error events, distinct error messages, and error breakdowns by event type and data agent.",
     tiles: [
-      { kind: "Scorecards (2)", title: "Error Volume & Uniqueness", detail: "Error Events (3-Condition, with change %) and Distinct Error Signatures." },
-      { kind: "Bar Chart", title: "Error Events by BQCA Event Type", detail: "Errors grouped across the 9 allowed BQCA event types." },
-      { kind: "Bar Chart", title: "Error Events by Data Agent", detail: "Top 15 data agents by 3-condition error count." },
+      { kind: "Scorecards (2)", title: "Error Volume & Uniqueness", detail: "Error Events (with period-over-period change %) and Distinct Error Signatures." },
+      { kind: "Bar Chart", title: "Error Events by Event Type", detail: "Errors grouped by event type." },
+      { kind: "Bar Chart", title: "Error Events by Data Agent", detail: "Top 15 data agents ranked by error count." },
     ],
   },
   {
     id: "prompt-response-sql-inspector",
     title: "7. Prompt & SQL Inspector",
     caption:
-      "Event-level inspection table with timestamp, session, data agent, persona, event type, execution path, user prompt, extracted SQL, response summary, error, latency, and tokens — plus a hidden Prompt Details drill-through page.",
+      "Event-level table with timestamps, sessions, data agents, personas, prompts, generated SQL, response summaries, errors, latency, and tokens, plus a Prompt Details drill-through page.",
     tiles: [
-      { kind: "Inspector Table", title: "Event-Level Prompt, Response & Extracted SQL", detail: "13-column event table sorted newest first by timestamp across all 5 synced slicers." },
+      { kind: "Inspector Table", title: "Event-Level Prompt, Response & Extracted SQL", detail: "Detailed event table sorted newest first and synchronized with all page filters." },
       { kind: "Drill-Through Page", title: "Prompt Details (Hidden)", detail: "Right-click any data agent, persona, execution path, or date to inspect matching prompts and generated SQL." },
     ],
   },
@@ -186,7 +192,7 @@ export const PREVIEW_PAGES = Object.freeze([
     id: "trace-inspector",
     title: "8. Trace Inspector",
     caption:
-      "Event-level inspection table (timestamp, event_type, agent, user_id, trace_id, span_id, status) sorted newest first.",
+      "Event-level table showing timestamps, event types, agents, users, trace and span IDs, and status, sorted newest first.",
     screenshot: "../screenshots/08-trace-inspector.png",
   },
 ]);
@@ -315,7 +321,7 @@ export function validateQualifiedTableId(value) {
   if (!trimmed) {
     throw new ConfigurationError(
       "tableId",
-      "Enter the fully qualified BQAA table ID as project.dataset.table.",
+      "Enter your BigQuery table ID as project.dataset.table.",
     );
   }
   if (URL_SHAPED_RE.test(trimmed)) {
@@ -410,7 +416,7 @@ export function validatePowerBIConfig(input) {
             String(input.useStorageApi).toLowerCase() === "true",
         );
 
-  return Object.freeze({
+  const validated = {
     project,
     dataset,
     table,
@@ -418,7 +424,11 @@ export function validatePowerBIConfig(input) {
     windowEndDate,
     lookbackDays,
     useStorageApi,
-  });
+  };
+  if (input?.profile !== undefined) {
+    validated.profile = normalizeProfile(input.profile);
+  }
+  return Object.freeze(validated);
 }
 
 export function rewriteExpressionsTmdl(exprText, config) {
@@ -499,8 +509,8 @@ export function buildCustomPbipBundle(bundle, config, profile = undefined) {
   const resolvedProfile =
     profile !== undefined
       ? normalizeProfile(profile)
-      : config?.profile !== undefined
-        ? normalizeProfile(config.profile)
+      : valid.profile !== undefined
+        ? valid.profile
         : PROFILE_META.bqca.expressionsKey in bundle &&
             !(PROFILE_META.adk.expressionsKey in bundle)
           ? "bqca"
@@ -634,7 +644,7 @@ export function buildPkZip(fileMap, rootPrefix = "BQAA_Agent_Analytics") {
 
 export function buildSetupUrl(input, pageUrl) {
   const valid = validatePowerBIConfig(input);
-  const profile = normalizeProfile(input?.profile);
+  const profile = normalizeProfile(valid.profile);
   const url = new URL(pageUrl);
   const params = new URLSearchParams();
   if (profile === "bqca") {
@@ -665,7 +675,7 @@ export function buildSetupUrl(input, pageUrl) {
 
 export function buildCliZipCommand(input) {
   const valid = validatePowerBIConfig(input);
-  const profile = normalizeProfile(input?.profile);
+  const profile = normalizeProfile(valid.profile);
   const meta = PROFILE_META[profile];
   const args = [
     "python dashboards/power_bi/tools/generate_pbip.py",
@@ -695,8 +705,8 @@ export function buildCliZipCommand(input) {
 }
 
 export function buildFabricDeployCommand(input) {
-  validatePowerBIConfig(input);
-  const profile = normalizeProfile(input?.profile);
+  const valid = validatePowerBIConfig(input);
+  const profile = normalizeProfile(valid.profile);
   const meta = PROFILE_META[profile];
   const args = [
     "python dashboards/power_bi/tools/deploy_fabric.py",
@@ -724,8 +734,6 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
   const windowEndInput = doc.getElementById("window-end-date");
   const lookbackInput = doc.getElementById("lookback-days");
   const storageApiInput = doc.getElementById("use-storage-api");
-  const demoPresetBtn = doc.getElementById("use-demo-fixture");
-  const demoPresetRow = doc.getElementById("demo-preset-row");
   const bqcaTableHint = doc.getElementById("bqca-table-hint");
   const profileAdkBtn = doc.getElementById("profile-adk");
   const profileBqcaBtn = doc.getElementById("profile-bqca");
@@ -784,20 +792,9 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
   }
 
   function applyProfileUi(nextProfile) {
-    const prevProfile = activeProfile;
     activeProfile = normalizeProfile(nextProfile);
     const meta = PROFILE_META[activeProfile];
     const isBqca = activeProfile === "bqca";
-    const adkDemoTableId = `${DEFAULT_DEMO_TABLE.project}.${DEFAULT_DEMO_TABLE.dataset}.${DEFAULT_DEMO_TABLE.table}`;
-    if (
-      isBqca &&
-      prevProfile !== "bqca" &&
-      tableInput &&
-      tableInput.value.trim() === adkDemoTableId
-    ) {
-      // Do not carry the ADK demo table ID over when switching to BQCA.
-      tableInput.value = "";
-    }
     if (profileAdkBtn) {
       profileAdkBtn.setAttribute("aria-pressed", isBqca ? "false" : "true");
     }
@@ -818,9 +815,6 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
     }
     if (cardIntroBqca) {
       cardIntroBqca.hidden = !isBqca;
-    }
-    if (demoPresetRow) {
-      demoPresetRow.hidden = isBqca;
     }
     if (bqcaTableHint) {
       bqcaTableHint.hidden = !isBqca;
@@ -854,20 +848,12 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
   }
 
   function renderPlaceholderCommands() {
+    const placeholder = PLACEHOLDER_TABLES[activeProfile];
     const placeholderCfg = {
       profile: activeProfile,
-      project:
-        activeProfile === "bqca"
-          ? "my-gcp-project"
-          : DEFAULT_DEMO_TABLE.project,
-      dataset:
-        activeProfile === "bqca"
-          ? "my_bqca_dataset"
-          : DEFAULT_DEMO_TABLE.dataset,
-      table:
-        activeProfile === "bqca"
-          ? "bqca_prompt_response_logs"
-          : DEFAULT_DEMO_TABLE.table,
+      project: placeholder.project,
+      dataset: placeholder.dataset,
+      table: placeholder.table,
     };
     if (cliZipCode) {
       cliZipCode.textContent = buildCliZipCommand(placeholderCfg);
@@ -889,8 +875,8 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
         statusEl.dataset.kind = "";
         statusEl.textContent =
           activeProfile === "bqca"
-            ? "Enter your BQCA project.dataset.table ID above (for example project.dataset.bqca_prompt_response_logs)."
-            : "Enter your project.dataset.table ID or click 'Use public demo fixture' above.";
+            ? "Enter your BigQuery Conversational Analytics log table ID above (for example, my-project.my_dataset.bqca_prompt_response_logs)."
+            : "Enter your BigQuery Agent Analytics table ID above (for example, my-project.my_dataset.agent_events).";
       }
       renderPlaceholderCommands();
       return null;
@@ -992,26 +978,6 @@ export function initPowerBIConfigurator(doc = globalThis.document) {
       el.addEventListener("input", refreshState);
       el.addEventListener("change", refreshState);
     }
-  }
-
-  if (demoPresetBtn && tableInput) {
-    demoPresetBtn.addEventListener("click", () => {
-      applyProfileUi("adk");
-      tableInput.value = `${DEFAULT_DEMO_TABLE.project}.${DEFAULT_DEMO_TABLE.dataset}.${DEFAULT_DEMO_TABLE.table}`;
-      if (billingInput) {
-        billingInput.value = "";
-      }
-      if (windowEndInput) {
-        windowEndInput.value = "auto";
-      }
-      if (lookbackInput) {
-        lookbackInput.value = "90";
-      }
-      if (storageApiInput) {
-        storageApiInput.checked = true;
-      }
-      refreshState();
-    });
   }
 
   if (downloadBtn) {
@@ -1153,7 +1119,7 @@ if (typeof globalThis.window !== "undefined") {
     PROJECT_RE,
     DATASET_RE,
     TABLE_RE,
-    DEFAULT_DEMO_TABLE,
+    PLACEHOLDER_TABLES,
     PROFILE_META,
     normalizeProfile,
     PREVIEW_PAGES,

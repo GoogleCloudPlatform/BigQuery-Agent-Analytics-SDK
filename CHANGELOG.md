@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`gm import-dataplex-glossary` entry links (#612)** — opt-in
+  `--include-links` imports a glossary's `synonym` and `related` entry
+  links and `--include-definitions` its `definition` links, with one
+  `LookupEntryLinks` lookup per term in each location searched. A lookup
+  finds only the links stored in its location (a definition link is
+  stored in its data asset's location), so the repeatable
+  `--link-location` lists the locations to search, by default the
+  glossary's own (a `global` glossary whose terms define BigQuery tables
+  in `us` needs `--link-location global --link-location us`), and the
+  summary lists the locations searched. A synonym between two terms of
+  the glossary adds each term's display name to the other's
+  `skos:altLabel` and one abstract `skos_exactMatch` relationship, and a
+  related link one abstract `skos_related` relationship; a link to
+  anything else, such as a term of another glossary, is kept on the term
+  as `skos:exactMatch` or `skos:relatedMatch`, and a definition keeps its
+  data asset (with `#<path>` for a column) in `dataplex:defined_assets`.
+  A link whose other end the caller may not read, which the service
+  masks as `*`, is not imported: it is listed in
+  `dataplex:redacted_entry_links` and counted in the summary. A link type
+  is read the same whether the service gives the project of the system
+  link types as `dataplex-types` or as its number.
+  `--max-links-per-term` (default 100) caps the links read per term in
+  each location, in pages of at most 10, and a term with more fails the
+  import (`import-api-error`) instead of producing a partial ontology, as
+  does a lookup that returns the same page token twice. Without either
+  flag no lookup is made and the output is unchanged. From Python,
+  `import_dataplex_glossary()` takes `include_links=`,
+  `include_definitions=`, `max_links_per_term=`, `link_locations=` and
+  `catalog_client=`, and `map_dataplex_glossary()` takes the fetched
+  links as `entry_links=` (and the locations searched, for the summary,
+  as `link_locations=`). The `[dataplex]` extra now requires
+  `google-cloud-dataplex>=2.17.0`, the first release with
+  `CatalogServiceClient.lookup_entry_links`; a glossary without its entry
+  links still imports with 2.12.0 or later.
+
 ### Changed
 
 - **The Grafana efficiency trial is now the main dashboard (#661)** —
@@ -28,9 +65,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Continuous-query error classification with placeholder messages (#856)** —
+  `deploy/continuous_queries/realtime_error_analysis.sql` now treats `''`,
+  `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as
+  its filter already does, so the model sees the `event_type` (or the `status`
+  when `event_type` is blank) instead of the placeholder.
+- **Continuous query templates pass a start time to `APPENDS()`** — without
+  one it starts at table creation, so the query failed to start on a table
+  older than the time travel window. The templates now start 10 minutes back.
+- **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
+  run** — an empty `session_ids` sequence was treated like `None`, omitting
+  `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire
+  `agent_events` table. It now returns an empty `NativeAgentEventsRun`
+  without querying BigQuery; `None` keeps reading all sessions, and
+  `evalbench-native-import` normalizes an empty `--session-id` list from
+  older Typer releases to `None`.
+- **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions
+  (#860)** — an empty list was treated like `None`, so up to `max_sessions`
+  unrelated sessions were sent to `AI.GENERATE`. It now returns an empty
+  frame; `None` keeps the previous default.
+- `build_embeddings_index()` writes the index to `embeddings_table`, the
+  table `EmbeddingSearchClient.search()` reads, instead of
+  `{embeddings_table}_indexed`, adds `PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type`, and rejects `embeddings_table` values that
+  equal `source_table` or match a trailing-`*` `source_table` wildcard
+  (case-insensitive) with `ValueError`; the unused
+  `_CREATE_EMBEDDINGS_TABLE_QUERY` is removed. Each build replaces the entire
+  `embeddings_table` with the last `since_days` window. **Upgrade note:** the
+  `_indexed` table is no longer refreshed, so a `search()` or
+  `BigQueryMemoryService(embeddings_table_id=...)` that reads it should read
+  `embeddings_table` instead; an existing unpartitioned table with that name
+  must be dropped before the first build, because BigQuery does not replace a
+  table with a different partitioning spec (and because
+  `build_embeddings_index()` catches query errors, logs them, and returns
+  `False`, callers that ignore the return value will silently fail to refresh
+  until it is dropped). (#898)
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` check masked
+  NumPy object cells before reading their array payloads, so hidden values and
+  self-references remain absent. (#878)
+- `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now
+  materialize `session_id` together with the struct returned by
+  `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
+  `.struct.explode()` (so `AI.GENERATE` runs once per session), normalize and
+  forward `connection_id`, and select explicit output columns (omitting
+  `full_response` and `status`; in `extract_facets()`, failed rows surface
+  as `NULL` for scalar facets and `[]` for `ARRAY` facets). (#857)
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
+  dictionary keys in `content` and decode JSON from zero-dimensional NumPy
+  string arrays in `content` and `attributes`. Non-object JSON and non-text or
+  masked zero-dimensional attribute values fall back to `{}`; cyclic and
+  masked `content` values and NumPy matrices are normalized without recursive
+  failures. (#631, #865)
 - `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
   on a remote model and keeps a prompt when `error_message` is NULL by
   falling back to `event_type`. (#623)
+- Rows whose `AI.GENERATE` call failed (non-empty `status`) are excluded from
+  question category counts and facet metrics, with the excluded count shown
+  in summaries, and batch evaluation reports the `AI.GENERATE` error instead
+  of a parse error. (#848)
 - **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
   compile** — the five templates called `AI.GENERATE` as a table
   function and passed flat `model_params`. They now call it as a scalar

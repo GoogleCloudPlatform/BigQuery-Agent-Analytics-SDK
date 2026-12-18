@@ -1235,6 +1235,28 @@ def _validate_bqca_model_spec(
           f"Invalid TMDL dataType {dt!r} on column {c.get('name')!r}"
       )
 
+  expected_rel = {
+      "from_table": "bqca_events_v1",
+      "from_column": "event_date",
+      "to_table": "Date",
+      "to_column": "Date",
+  }
+  rels = model_spec.get("relationships")
+  rel_ok = False
+  if isinstance(rels, list) and len(rels) == 1 and isinstance(rels[0], dict):
+    rel = rels[0]
+    allowed_keys = set(expected_rel) | {"is_active"}
+    endpoints_match = all(rel.get(k) == v for k, v in expected_rel.items())
+    is_active_ok = "is_active" not in rel or rel["is_active"] is True
+    rel_ok = (
+        set(rel).issubset(allowed_keys) and endpoints_match and is_active_ok
+    )
+  if not rel_ok:
+    raise ValueError(
+        f"BQCA relationships mismatch: expected active {[expected_rel]},"
+        f" got {rels!r}"
+    )
+
   measures = model_spec.get("measures")
   if not isinstance(measures, list) or len(measures) != len(BQCA_MEASURE_NAMES):
     count = len(measures) if isinstance(measures, list) else 0

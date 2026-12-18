@@ -2730,8 +2730,10 @@ class TestDocumentation:
     readme = (POWER_BI / "README.md").read_text()
     index_html = (POWER_BI / "docs" / "index.html").read_text()
     assert f"{count} DAX measures" in readme
-    assert f"{count} DAX measures" in index_html
-    for stale in ("49 DAX measures", "49 measures"):
+    assert f"{count} prebuilt metrics" in index_html
+    for jargon in ("DAX measures", "parity charts", "test-project-0728-467323"):
+      assert jargon not in index_html
+    for stale in ("49 DAX measures", "49 measures", "49 prebuilt metrics"):
       assert stale not in readme
       assert stale not in index_html
 
@@ -2806,66 +2808,833 @@ class TestDocumentation:
     assert "dashboards/power_bi/README.md" in text
     assert "dashboards/power_bi/USER_MANUAL.md" in text
     assert url in text
-    assert "This is not an officially supported Google product." in text
+    norm_text = " ".join(text.split())
+    assert "This is not an officially supported Google product." in norm_text
 
-  def test_public_template_guardrails_and_pbit_docs(self):
-    """Power BI docs cover sample data, IAM/cost, .pbit, and disclaimer."""
+  @staticmethod
+  def _extract_markdown_section_span(
+      text: str, heading: str
+  ) -> tuple[int, int]:
+    """Return (start, end) character offsets of *heading*'s body in *text*.
+
+    Stops at the earliest horizontal rule or heading of the same or higher
+    level outside fenced code blocks, without being tripped by Markdown table
+    dividers (``| --- |``), four-space/tab-indented code, or fenced examples.
+    """
+    atx_heading_re = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+    closing_hashes_re = re.compile(r"(?:^|(?<=[ \t]))#+[ \t]*$")
+
+    def _parse_atx(raw_line: str) -> tuple[int, str] | None:
+      m = atx_heading_re.match(raw_line)
+      if not m:
+        return None
+      title = closing_hashes_re.sub("", (m.group(2) or "").strip()).strip()
+      return len(m.group(1)), title
+
+    parsed_target = _parse_atx(heading.rstrip("\r\n"))
+    assert parsed_target is not None, f"Expected Markdown heading: {heading!r}"
+    level, target_title = parsed_target
+
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+    hr_re = re.compile(
+        r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+    )
+
+    in_fence_char = ""
+    in_fence_len = 0
+    body_start: int | None = None
+    offset = 0
+
+    for raw_line in text.splitlines(keepends=True):
+      line = raw_line.rstrip("\r\n")
+      line_start = offset
+      offset += len(raw_line)
+
+      fm = fence_re.match(line)
+      if fm:
+        marker = fm.group(1)
+        rest = line[fm.end() :]
+        if not in_fence_char:
+          if marker[0] != "`" or "`" not in rest:
+            in_fence_char = marker[0]
+            in_fence_len = len(marker)
+            continue
+        elif (
+            marker[0] == in_fence_char
+            and len(marker) >= in_fence_len
+            and not rest.strip()
+        ):
+          in_fence_char = ""
+          in_fence_len = 0
+          continue
+
+      if in_fence_char:
+        continue
+
+      if body_start is None:
+        parsed = _parse_atx(line)
+        if parsed == (level, target_title):
+          body_start = offset
+        continue
+
+      parsed = _parse_atx(line)
+      if parsed is not None and parsed[0] <= level:
+        return body_start, line_start
+      if hr_re.match(line):
+        return body_start, line_start
+
+    assert body_start is not None, f"Heading {heading!r} not found"
+    return body_start, len(text)
+
+  @classmethod
+  def _extract_markdown_section(cls, text: str, heading: str) -> str:
+    """Return the body under *heading* up to the next section boundary."""
+    start, end = cls._extract_markdown_section_span(text, heading)
+    return text[start:end].rstrip("\r\n")
+
+  _SEED_CMD_RE = re.compile(
+      r"(?:^|[;&|]\s*)bqaa[ \t]+seed-events(?=[ \t;&|]|$)"
+  )
+
+  @staticmethod
+  def _clean_shell_lines(lines: list[str]) -> str:
+    """Strip shell comments and join escaped physical newlines."""
+    in_single = False
+    in_double = False
+    word_start = True
+    cleaned: list[str] = []
+    for line in lines:
+      line_start = len(cleaned)
+      i = 0
+      comment = False
+      while i < len(line):
+        ch = line[i]
+        if in_single:
+          cleaned.append(ch)
+          if ch == "'":
+            in_single = False
+          i += 1
+          continue
+        if ch == "\\" and i + 1 < len(line):
+          cleaned.extend(line[i : i + 2])
+          word_start = False
+          i += 2
+          continue
+        if in_double:
+          cleaned.append(ch)
+          if ch == '"':
+            in_double = False
+          i += 1
+          continue
+        if ch == "#" and word_start:
+          comment = True
+          break
+        cleaned.append(ch)
+        if ch == "'":
+          in_single = True
+          word_start = False
+        elif ch == '"':
+          in_double = True
+          word_start = False
+        else:
+          word_start = ch in " \t;&|()"
+        i += 1
+
+      slash_count = 0
+      for ch in reversed(cleaned[line_start:]):
+        if ch != "\\":
+          break
+        slash_count += 1
+      continued = not comment and not in_single and slash_count % 2 == 1
+      if continued:
+        cleaned.pop()
+      else:
+        cleaned.append("\n")
+        if not in_single and not in_double:
+          word_start = True
+    return "".join(cleaned)
+
+  @staticmethod
+  def _update_html_comment_state(
+      line: str, in_comment: bool, code_ticks: int, soft_wrap_tail: str
+  ) -> tuple[bool, int]:
+    """Advance HTML comment and inline-code state across a non-fence line."""
+    if not line.strip():
+      code_ticks = 0
+    i = 0
+    n = len(line)
+    while i < n:
+      if in_comment:
+        end = line.find("-->", i)
+        if end == -1:
+          return True, 0
+        in_comment = False
+        i = end + 3
+        continue
+      if line[i] == "`":
+        j = i
+        while j < n and line[j] == "`":
+          j += 1
+        run_len = j - i
+        if code_ticks:
+          if run_len == code_ticks:
+            code_ticks = 0
+        else:
+          remaining = line[j:]
+          if soft_wrap_tail:
+            remaining += "\n" + soft_wrap_tail
+          closing_run = "`" * run_len
+          if re.search(rf"(?<!`){re.escape(closing_run)}(?!`)", remaining):
+            code_ticks = run_len
+        i = j
+        continue
+      if not code_ticks and line.startswith("<!--", i):
+        in_comment = True
+        i += 4
+        continue
+      i += 1
+    return in_comment, code_ticks
+
+  @classmethod
+  def _has_fenced_shell_command(
+      cls, text: str, cmd_re: re.Pattern[str]
+  ) -> bool:
+    """Return True if a fenced shell block has a command matching *cmd_re*.
+
+    Ignores HTML ``<!-- ... -->`` comments outside fences/code spans, strips
+    shell comments while carrying quote and word state across bash backslash
+    continuations, and strips an optional leading ``$ `` prompt only inside
+    ``console`` fences.
+    """
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+    shell_langs = frozenset({"bash", "sh", "shell", "zsh", "console"})
+    in_fence_char = ""
+    in_fence_len = 0
+    fence_lang = ""
+    is_shell_fence = False
+    in_html_comment = False
+    inline_code_ticks = 0
+    block_lines: list[str] = []
+
+    def _check_block(lines: list[str], is_console: bool) -> bool:
+      logical = cls._clean_shell_lines(lines)
+      for cmd_line in logical.splitlines():
+        stripped = cmd_line.strip()
+        if is_console:
+          stripped = re.sub(r"^\$[ \t]+", "", stripped)
+        if not stripped:
+          continue
+        if cmd_re.search(stripped):
+          return True
+      return False
+
+    raw_lines = text.splitlines()
+    for line_index, raw_line in enumerate(raw_lines):
+      if not in_fence_char:
+        if in_html_comment:
+          in_html_comment, inline_code_ticks = cls._update_html_comment_state(
+              raw_line, True, inline_code_ticks, ""
+          )
+          continue
+        indent = 0
+        for ch in raw_line:
+          if ch == " ":
+            indent += 1
+          elif ch == "\t":
+            indent += 4 - (indent % 4)
+          else:
+            break
+        if indent >= 4:
+          continue
+        fm = fence_re.match(raw_line)
+        if fm:
+          marker = fm.group(1)
+          rest = raw_line[fm.end() :]
+          if marker[0] != "`" or "`" not in rest:
+            in_fence_char = marker[0]
+            in_fence_len = len(marker)
+            info = rest.strip().split(None, 1)
+            fence_lang = info[0].lower() if info else ""
+            is_shell_fence = fence_lang in shell_langs
+            block_lines = []
+            continue
+        soft_wrap_lines = []
+        for following_line in raw_lines[line_index + 1 :]:
+          if not following_line.strip() or fence_re.match(following_line):
+            break
+          soft_wrap_lines.append(following_line)
+        in_html_comment, inline_code_ticks = cls._update_html_comment_state(
+            raw_line,
+            False,
+            inline_code_ticks,
+            "\n".join(soft_wrap_lines),
+        )
+        continue
+      fm = fence_re.match(raw_line)
+      if fm:
+        marker = fm.group(1)
+        rest = raw_line[fm.end() :]
+        if (
+            marker[0] == in_fence_char
+            and len(marker) >= in_fence_len
+            and not rest.strip()
+        ):
+          if is_shell_fence and _check_block(
+              block_lines, fence_lang == "console"
+          ):
+            return True
+          in_fence_char = ""
+          in_fence_len = 0
+          fence_lang = ""
+          is_shell_fence = False
+          block_lines = []
+          continue
+      if is_shell_fence:
+        block_lines.append(raw_line)
+    return (
+        bool(in_fence_char)
+        and is_shell_fence
+        and _check_block(block_lines, fence_lang == "console")
+    )
+
+  @classmethod
+  def _check_public_template_guardrails(
+      cls, readme: str, manual: str, html: str
+  ) -> None:
+    """Validate IAM/cost guardrails, metadata-query counts, .pbit, and hints."""
     guardrail_sections = (
+        ("README.md", readme, "### BigQuery IAM and cost guardrails"),
         (
-            POWER_BI / "README.md",
-            "### BigQuery IAM and cost guardrails",
-            "## ",
-        ),
-        (
-            POWER_BI / "USER_MANUAL.md",
+            "USER_MANUAL.md",
+            manual,
             "### BigQuery permissions and cost guardrails",
-            "---",
         ),
     )
-    for path, heading, stop in guardrail_sections:
-      text = path.read_text(encoding="utf-8")
-      assert "bqaa seed-events" in text, path
-      assert ".pbit" in text, path
-      assert "This is not an officially supported Google product." in text, path
-      assert "metadata query" not in " ".join(text.lower().split()), path
-      section = text.split(heading, 1)[1].split(stop, 1)[0]
-      assert "roles/bigquery.dataViewer" in section, path
-      assert "roles/bigquery.jobUser" in section, path
-      assert "roles/bigquery.readSessionUser" in section, path
-      assert "day-partition" in section.lower(), path
-      assert "two metadata queries" in section, path
-      assert "INFORMATION_SCHEMA.PARTITIONS" in section, path
-      assert "MAX(timestamp)" in section, path
-      assert "2 × BQAA_LookbackDays" in section, path
-      assert "unpartitioned" in section.lower(), path
-    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
-    perm_heading = "### Refresh fails with a BigQuery permission error"
-    perm_section = manual.split(perm_heading, 1)[1].split("### ", 1)[0]
+    for label, text, heading in guardrail_sections:
+      norm_text = " ".join(text.split())
+      assert cls._has_fenced_shell_command(text, cls._SEED_CMD_RE), label
+      assert ".pbit" in text, label
+      assert (
+          "This is not an officially supported Google product." in norm_text
+      ), label
+      section = cls._extract_markdown_section(text, heading)
+      norm_section_exact = " ".join(section.split())
+      norm_section = norm_section_exact.lower()
+      assert "roles/bigquery.dataViewer" in section, label
+      assert "roles/bigquery.jobUser" in section, label
+      assert "roles/bigquery.readSessionUser" in section, label
+      assert "day-partition" in norm_section, label
+      assert "metadata query" not in norm_section, label
+      assert "two metadata queries" in norm_section, label
+      assert "INFORMATION_SCHEMA.PARTITIONS" in section, label
+      assert "MAX(timestamp)" in section, label
+      assert "2 × BQAA_LookbackDays" in norm_section_exact, label
+      assert "unpartitioned" in norm_section, label
+
+    metadata_sections = (
+        (
+            "README.md",
+            readme,
+            "### Default behavior (`BQAA_WindowEndDate = auto`)",
+            "two metadata queries",
+        ),
+        (
+            "README.md",
+            readme,
+            "### Explicit window",
+            "skip the metadata queries",
+        ),
+        (
+            "USER_MANUAL.md",
+            manual,
+            "### Step 4 — Refresh",
+            "two anchor metadata queries",
+        ),
+        (
+            "USER_MANUAL.md",
+            manual,
+            "### Performance is slow",
+            "skip the metadata queries",
+        ),
+    )
+    for label, text, heading, expected_phrase in metadata_sections:
+      sec = cls._extract_markdown_section(text, heading)
+      norm = " ".join(sec.lower().split())
+      assert "metadata query" not in norm, (label, heading)
+      assert expected_phrase in norm, (label, heading, expected_phrase)
+
+    perm_section = cls._extract_markdown_section(
+        manual, "### Refresh fails with a BigQuery permission error"
+    )
     assert "roles/bigquery.readSessionUser" in perm_section
-    opt_c_heading = "### Option C — Single-File `.pbit` Template"
-    opt_c = manual.split(opt_c_heading, 1)[1].split("### ", 1)[0]
+
+    opt_c = cls._extract_markdown_section(
+        manual,
+        "### Option C — Single-File `.pbit` Template (Power BI Desktop)",
+    )
+    opt_c_norm = " ".join(opt_c.split())
     assert "BQAA_ProjectId" in opt_c
     assert "BQAA_DatasetId" in opt_c
     assert "BQAA_TableId" in opt_c
     assert "BQAA_BillingProjectId" in opt_c
-    assert "no fallback to `BQAA_ProjectId`" in opt_c
-    assert "`BQAA_WindowEndDate` (`auto`)" in opt_c
-    assert "`BQAA_LookbackDays` (`90`)" in opt_c
-    assert "`BQAA_UseStorageApi` (`true`)" in opt_c
+    assert "no fallback to `BQAA_ProjectId`" in opt_c_norm
+    assert "`BQAA_WindowEndDate` (`auto`)" in opt_c_norm
+    assert "`BQAA_LookbackDays` (`90`)" in opt_c_norm
+    assert "`BQAA_UseStorageApi` (`true`)" in opt_c_norm
     assert "optional" not in opt_c.lower()
     assert opt_c.index("**Load**") < opt_c.index("OAuth2")
-    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
-    pbit_heading = "### Option 4 — Export a single-file `.pbit` template"
-    pbit_section = readme.split(pbit_heading, 1)[1].split("### ", 1)[0]
+
+    pbit_section = cls._extract_markdown_section(
+        readme,
+        "### Option 4 — Export a single-file `.pbit` template"
+        " (Power BI Desktop)",
+    )
+    pbit_norm = " ".join(pbit_section.split())
     assert "Ctrl+click" in pbit_section
     assert "Filters" in pbit_section
-    assert 'Date[Window] = "Current"' in pbit_section
-    assert "no active filter values" not in pbit_section
+    assert 'Date[Window] = "Current"' in pbit_norm
+    assert "no active filter values" not in pbit_norm.lower()
+
+    hint_matches = list(
+        re.finditer(
+            r'<span\b[^>]*\sid="billing-project-hint"[^>]*>(.*?)</span>',
+            html,
+            re.DOTALL,
+        )
+    )
+    hint_err = (
+        f"expected unique billing-project-hint span, found {len(hint_matches)}"
+    )
+    assert len(hint_matches) == 1, hint_err
+    billing_hint = " ".join(hint_matches[0].group(1).lower().split())
+    assert "defaults to the source project" in billing_hint
+    assert "when packaging" in billing_hint
+    assert "optional" not in billing_hint
+
+    input_matches = list(
+        re.finditer(
+            r'<input\b[^>]*\sid="billing-project"[^>]*>', html, re.DOTALL
+        )
+    )
+    input_err = (
+        f"expected unique billing-project input, found {len(input_matches)}"
+    )
+    assert len(input_matches) == 1, input_err
+    placeholder_match = re.search(
+        r'\splaceholder="([^"]*)"', input_matches[0].group(0)
+    )
+    assert placeholder_match is not None, "billing-project placeholder missing"
+    placeholder_norm = " ".join(placeholder_match.group(1).lower().split())
+    assert "defaults to the source project" in placeholder_norm
+    assert "when packaging" in placeholder_norm
+    assert "optional" not in placeholder_norm
+
+  def test_public_template_guardrails_and_pbit_docs(self):
+    """Power BI docs cover sample data, IAM/cost, .pbit, and disclaimer."""
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
     html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
-    hint_start = 'id="billing-project-hint">'
-    billing_hint = html.split(hint_start, 1)[1].split("</span>", 1)[0]
-    assert "when packaging" in billing_hint.lower()
-    assert "optional" not in billing_hint.lower()
+    self._check_public_template_guardrails(readme, manual, html)
+
+  def test_public_template_guardrail_checks_reject_mutations(self):
+    """Doc guardrails stop at sibling headings and check billing/metadata."""
+    readme = (POWER_BI / "README.md").read_text(encoding="utf-8")
+    manual = (POWER_BI / "USER_MANUAL.md").read_text(encoding="utf-8")
+    html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
+
+    def _replace_in_section(
+        text: str, heading: str, pattern: str, repl: str
+    ) -> str:
+      start, end = self._extract_markdown_section_span(text, heading)
+      new_body, count = re.subn(
+          pattern, repl, text[start:end], flags=re.IGNORECASE
+      )
+      assert count == 1, (heading, pattern, count)
+      return text[:start] + new_body + text[end:]
+
+    def _append_to_section(text: str, heading: str, addition: str) -> str:
+      _, end = self._extract_markdown_section_span(text, heading)
+      return text[:end] + addition + text[end:]
+
+    def _replace_billing_input_attr(doc: str, pat: str, repl: str) -> str:
+      matches = list(
+          re.finditer(
+              r'<input\b[^>]*\sid="billing-project"[^>]*>', doc, re.DOTALL
+          )
+      )
+      assert len(matches) == 1, len(matches)
+      tag_m = matches[0]
+      new_tag, tag_count = re.subn(pat, repl, tag_m.group(0))
+      assert tag_count == 1, (pat, tag_count)
+      return doc[: tag_m.start()] + new_tag + doc[tag_m.end() :]
+
+    # Fence-, indent-, and table-aware section extraction ignores table
+    # dividers, fenced headings/rules, 4-space/tab-indented code, missing-space
+    # hashes, and prefix-only heading matches, strips CommonMark closing hashes,
+    # and stops at 0-3 space indented sibling/higher headings, empty ATX
+    # headings, and horizontal rules.
+    sample = (
+        "### Guardrails extra\n"
+        "wrong section\n"
+        "  ### Guardrails ###  \n"
+        "| Col | Val |\n"
+        "| --- | --- |\n"
+        "```markdown\n"
+        "### Fenced heading\n"
+        "---\n"
+        "```\n"
+        "    ### Four-space code heading\n"
+        "\t### Tab-indented code heading\n"
+        "###NoSpace\n"
+        "    ---\n"
+        "\t---\n"
+        "kept line\n"
+        "   ### Indented sibling\n"
+        "excluded sibling\n"
+    )
+    extracted = self._extract_markdown_section(sample, "### Guardrails")
+    assert "wrong section" not in extracted
+    assert "kept line" in extracted
+    assert "excluded sibling" not in extracted
+
+    # Tab-indented fences and backtick info strings with backticks do not open
+    # a fence (tested independently so neither can mask the other).
+    for non_fence in ("\t```markdown", "```not-a-fence`inline"):
+      nf_doc = f"### Guardrails\ninside\n{non_fence}\n### Sibling\noutside\n"
+      nf_sec = self._extract_markdown_section(nf_doc, "### Guardrails")
+      assert "inside" in nf_sec, non_fence
+      assert "outside" not in nf_sec, non_fence
+
+    # Asymmetric C# check (catches over-stripping trailing #) and cross-level
+    # same-title heading check (## C# must not satisfy ### C#).
+    c_sharp = self._extract_markdown_section(
+        "### C\nwrong c\n## C#\nwrong level\n### C#\nright c-sharp\n",
+        "### C#",
+    )
+    assert "wrong c" not in c_sharp
+    assert "wrong level" not in c_sharp
+    assert "right c-sharp" in c_sharp
+
+    deep_sec = self._extract_markdown_section(
+        "###### Deep\n####### Seven hashes\nkept deep\n###### Next\nout\n",
+        "###### Deep",
+    )
+    assert "kept deep" in deep_sec
+    assert "out" not in deep_sec
+
+    with pytest.raises(AssertionError):
+      self._extract_markdown_section(
+          "### Guardrails extra\nbody\n", "### Guardrails"
+      )
+    with pytest.raises(AssertionError):
+      self._extract_markdown_section("####### Seven\nbody\n", "####### Seven")
+
+    for boundary in ("---", "   ---", "## Higher heading", "###", "  ###\t"):
+      bounded = f"### Guardrails\ninside line\n{boundary}\nafter boundary\n"
+      sec = self._extract_markdown_section(bounded, "### Guardrails")
+      assert "inside line" in sec, boundary
+      assert "after boundary" not in sec, boundary
+
+    # 1. Inserting an unindented or 1-3 space indented sibling ### heading
+    # before the cost bullet fails in both USER_MANUAL.md and README.md, even
+    # when the bullet line itself has leading indentation.
+    for prefix in ("", " ", "  ", "   "):
+      manual_split = _replace_in_section(
+          manual,
+          "### BigQuery permissions and cost guardrails",
+          r"(?m)^[ \t]*-\s+Keep\s+`agent_events`\s+day-partitioned",
+          f"{prefix}### Performance tips\n\n\\g<0>",
+      )
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme, manual_split, html)
+
+      readme_split = _replace_in_section(
+          readme,
+          "### BigQuery IAM and cost guardrails",
+          r"(?m)^[ \t]*-\s+\*\*Predictable\s+scan\s+volume:\*\*",
+          f"{prefix}### Performance tips\n\n\\g<0>",
+      )
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme_split, manual, html)
+
+    # 2. Billing hint/input/placeholder checks reject missing default copy and
+    # reject data-* attribute spoofing (data-id / data-placeholder), regardless
+    # of attribute ordering on <input id="billing-project">.
+    bad_hint_html, n = re.subn(
+        r'(<span\b[^>]*\sid="billing-project-hint"[^>]*>).*?(</span>)',
+        r"\1Enter your billing project when packaging the ZIP.\2",
+        html,
+        flags=re.DOTALL,
+    )
+    assert n == 1, n
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual, bad_hint_html)
+
+    for attr_pat, attr_repl in (
+        (r'\sid="billing-project-hint"', ' data-id="billing-project-hint"'),
+        (r'\sid="billing-project"', ' data-id="billing-project"'),
+    ):
+      mut_html, count = re.subn(attr_pat, attr_repl, html)
+      assert count == 1, (attr_pat, count)
+      with pytest.raises(AssertionError):
+        self._check_public_template_guardrails(readme, manual, mut_html)
+
+    # Negative controls for duplicate IDs: adding a second valid element with
+    # the same id must be rejected by the len == 1 uniqueness checks.
+    dup_hint_html = (
+        html
+        + '<span id="billing-project-hint">'
+        + "Defaults to the source project when packaging</span>"
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual, dup_hint_html)
+    dup_input_html = (
+        html
+        + '<input id="billing-project"'
+        + ' placeholder="Defaults to the source project when packaging">'
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(readme, manual, dup_input_html)
+
+    def _swap_billing_input_id_and_placeholder(doc: str) -> str:
+      matches = list(
+          re.finditer(
+              r'<input\b[^>]*\sid="billing-project"[^>]*>', doc, re.DOTALL
+          )
+      )
+      assert len(matches) == 1, len(matches)
+      tag_m = matches[0]
+      tag = tag_m.group(0)
+      id_matches = list(re.finditer(r'\sid="billing-project"', tag))
+      ph_matches = list(re.finditer(r'\splaceholder="[^"]*"', tag))
+      assert len(id_matches) == 1, len(id_matches)
+      assert len(ph_matches) == 1, len(ph_matches)
+      first, second = sorted(
+          (id_matches[0], ph_matches[0]), key=lambda m: m.start()
+      )
+      swapped_tag = (
+          tag[: first.start()]
+          + second.group(0)
+          + tag[first.end() : second.start()]
+          + first.group(0)
+          + tag[second.end() :]
+      )
+      return doc[: tag_m.start()] + swapped_tag + doc[tag_m.end() :]
+
+    # Exercise both the shipped attribute order and the swapped order, starting
+    # from either order independently.
+    reordered_html = _swap_billing_input_id_and_placeholder(html)
+    assert reordered_html != html
+    assert _swap_billing_input_id_and_placeholder(reordered_html) == html
+    self._check_public_template_guardrails(readme, manual, reordered_html)
+
+    for base_html in (html, reordered_html):
+      for inp_pat, inp_repl in (
+          (r'\splaceholder="', ' data-placeholder="'),
+          (
+              r'\splaceholder="[^"]*"',
+              ' placeholder="Enter billing project when packaging"',
+          ),
+      ):
+        mut_html = _replace_billing_input_attr(base_html, inp_pat, inp_repl)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(readme, manual, mut_html)
+
+    # Shell command parser cases run on controlled synthetic markdown so doc
+    # layout edits (e.g. sh opener, split blocks, or wrapped commands) do not
+    # break the test while the guard accepts them.
+    valid_shell_samples = (
+        "```bash\nbqaa seed-events --sessions 1\n```\n",
+        "```sh\nbqaa \\\n  seed-events --sessions 1\n```\n",
+        "```console\n$ bqaa seed-events --sessions 1\n```\n",
+        "```console\n$ bqaa \\\n  seed-events --sessions 1\n```\n",
+        "```bash\n# comment \\\nbqaa seed-events --sessions 1\n```\n",
+        '```bash\necho "a#b"; bqaa seed-events --tag v1#2\n```\n',
+        '```bash\necho "a # b"; bqaa seed-events\n```\n',
+        "```bash\necho v1#2; bqaa seed-events\n```\n",
+        ('```bash\necho "hello \\\n' '#world"; bqaa seed-events\n```\n'),
+        "Use `<!--` to comment.\n\n```bash\nbqaa seed-events\n```\n",
+        "`literal marker\n<!--`\n\n```bash\nbqaa seed-events\n```\n",
+        "```html\n<!-- example\n```\n\n```bash\nbqaa seed-events\n```\n",
+        "    <!-- indented code\n\n```bash\nbqaa seed-events\n```\n",
+        " \t<!-- indented code\n\n```bash\nbqaa seed-events\n```\n",
+        "<!-- note -->\n```bash\nbqaa seed-events\n```\n",
+        "```bash\nbqaa seed-events",
+    )
+    for sample_md in valid_shell_samples:
+      matched = self._has_fenced_shell_command(sample_md, self._SEED_CMD_RE)
+      assert matched, sample_md
+
+    invalid_shell_samples = (
+        "```bash\nbqaa\nseed-events\n```\n",
+        "```bash\nbqaa\\\nseed-events\n```\n",
+        "```bash\nbqaa \\\\\n  seed-events\n```\n",
+        "```bash\nbqaa seed-events\\\n#old\n```\n",
+        "```bash\n# bqaa seed-events\n```\n",
+        (
+            "```bash\n"
+            "pip install bigquery-agent-analytics"
+            "  # optional; bqaa seed-events --help\n"
+            "```\n"
+        ),
+        "```bash\n$ bqaa seed-events\n```\n",
+        "```console\n$VAR=1 bqaa seed-events\n```\n",
+        "```console\n$(bqaa seed-events)\n```\n",
+        "```console\n$bqaa seed-events\n```\n",
+        "```console\n# bqaa seed-events\n```\n",
+        "```console\n$ # bqaa seed-events\n```\n",
+        "```text\nbqaa seed-events\n```\n",
+        "<!--\n```bash\nbqaa seed-events\n```\n-->\n",
+        "<!-- unclosed\n```bash\nbqaa seed-events\n```\n",
+        "` unmatched\n<!--\n```bash\nbqaa seed-events\n```\n",
+    )
+    for sample_md in invalid_shell_samples:
+      matched = self._has_fenced_shell_command(sample_md, self._SEED_CMD_RE)
+      assert not matched, sample_md
+
+    # Verify _check_public_template_guardrails wires _has_fenced_shell_command
+    # for both README.md and USER_MANUAL.md independently of sample layout.
+    for is_readme, doc in ((True, readme), (False, manual)):
+      stripped_doc, sub_n = re.subn(r"seed-events", "other-cmd", doc)
+      assert sub_n >= 1, sub_n
+      with pytest.raises(AssertionError):
+        if is_readme:
+          self._check_public_template_guardrails(stripped_doc, manual, html)
+        else:
+          self._check_public_template_guardrails(readme, stripped_doc, html)
+
+      console_doc = (
+          "```console\n$ bqaa seed-events --sessions 1\n```\n\n" + stripped_doc
+      )
+      if is_readme:
+        self._check_public_template_guardrails(console_doc, manual, html)
+      else:
+        self._check_public_template_guardrails(readme, console_doc, html)
+
+      html_commented_doc = (
+          "<!--\n```bash\nbqaa seed-events --sessions 1\n```\n-->\n\n"
+          + stripped_doc
+      )
+      with pytest.raises(AssertionError):
+        if is_readme:
+          self._check_public_template_guardrails(
+              html_commented_doc, manual, html
+          )
+        else:
+          self._check_public_template_guardrails(
+              readme, html_commented_doc, html
+          )
+
+    # Soft-wrapped, mixed-case banned Option 4 wording must also be rejected.
+    wrapped_ban = _append_to_section(
+        readme,
+        "### Option 4 — Export a single-file `.pbit` template"
+        " (Power BI Desktop)",
+        "\nAvoid exporting with No Active\nFilter Values.\n",
+    )
+    with pytest.raises(AssertionError):
+      self._check_public_template_guardrails(wrapped_ban, manual, html)
+
+    # 3. Positive phrase checks accept both joined and line-wrapped reflows and
+    # catch regressions across all four metadata sections in either form.
+    for sep in (" ", "\n"):
+      reflowed_manual = _replace_in_section(
+          manual,
+          "### Step 4 — Refresh",
+          r"\btwo\s+anchor\s+metadata\s+queries\b",
+          f"two anchor{sep}metadata queries",
+      )
+      reflowed_manual = _replace_in_section(
+          reflowed_manual,
+          "### Performance is slow",
+          r"\bskip\s+the\s+metadata\s+queries\b",
+          f"skip the{sep}metadata queries",
+      )
+      reflowed_readme = _replace_in_section(
+          readme,
+          "### Default behavior (`BQAA_WindowEndDate = auto`)",
+          r"\btwo\s+metadata\s+queries\b",
+          f"two{sep}metadata queries",
+      )
+      reflowed_readme = _replace_in_section(
+          reflowed_readme,
+          "### Explicit window",
+          r"\bskip\s+the\s+metadata\s+queries\b",
+          f"skip the{sep}metadata queries",
+      )
+      self._check_public_template_guardrails(
+          reflowed_readme, reflowed_manual, html
+      )
+
+      for is_readme, heading, pat, repl in (
+          (
+              False,
+              "### Step 4 — Refresh",
+              r"\btwo\s+anchor\s+metadata\s+queries\b",
+              "three anchor metadata queries",
+          ),
+          (
+              True,
+              "### Default behavior (`BQAA_WindowEndDate = auto`)",
+              r"\btwo\s+metadata\s+queries\b",
+              "three metadata queries",
+          ),
+          (
+              True,
+              "### Explicit window",
+              r"\bskip\s+the\s+metadata\s+queries\b",
+              "run extra metadata queries",
+          ),
+          (
+              False,
+              "### Performance is slow",
+              r"\bskip\s+the\s+metadata\s+queries\b",
+              "run extra metadata queries",
+          ),
+      ):
+        if is_readme:
+          bad_r = _replace_in_section(reflowed_readme, heading, pat, repl)
+          with pytest.raises(AssertionError):
+            self._check_public_template_guardrails(bad_r, reflowed_manual, html)
+        else:
+          bad_m = _replace_in_section(reflowed_manual, heading, pat, repl)
+          with pytest.raises(AssertionError):
+            self._check_public_template_guardrails(reflowed_readme, bad_m, html)
+
+    # 4. Adding a separate singular "metadata query" sentence while keeping the
+    # valid plural phrase intact fails independently in every scoped section.
+    singular_addition = "\n\nEach refresh runs one metadata query.\n\n"
+    for is_readme, heading in (
+        (True, "### BigQuery IAM and cost guardrails"),
+        (False, "### BigQuery permissions and cost guardrails"),
+        (True, "### Default behavior (`BQAA_WindowEndDate = auto`)"),
+        (True, "### Explicit window"),
+        (False, "### Step 4 — Refresh"),
+        (False, "### Performance is slow"),
+    ):
+      if is_readme:
+        bad_r = _append_to_section(readme, heading, singular_addition)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(bad_r, manual, html)
+      else:
+        bad_m = _append_to_section(manual, heading, singular_addition)
+        with pytest.raises(AssertionError):
+          self._check_public_template_guardrails(readme, bad_m, html)
+
+    # Positive control: an accurate singular mention inside an unscoped section
+    # (## License and disclaimer, matched via the shared ATX parser so it
+    # accepts CommonMark closing hashes without relying on a preceding rule)
+    # passes.
+    accurate_note = _append_to_section(
+        manual,
+        "## License and disclaimer",
+        "\n\nEach table can make one metadata query.\n",
+    )
+    license_sec = self._extract_markdown_section(
+        accurate_note, "## License and disclaimer"
+    )
+    assert "one metadata query" in license_sec
+    self._check_public_template_guardrails(readme, accurate_note, html)
 
   def test_tool_series_are_not_described_as_stacked(self):
     """Tool Calls Over Time draws one line per tool, so no doc says stacked."""
@@ -2911,30 +3680,29 @@ class TestDocumentation:
     assert "A chart that is empty on both sides is `EMPTY`" not in readme
 
   def test_preview_heading_names_its_capture_revision(self):
-    """The static preview says which revision it shows and that it is static."""
+    """The static preview tracks its capture metadata without noisy UI text."""
     html = (POWER_BI / "docs" / "index.html").read_text(encoding="utf-8")
-    match = re.search(
-        r'<h2 id="preview-heading" data-capture-revision="([0-9a-f]{7,40})">'
-        r"(.*?)</h2>",
-        html,
-        re.DOTALL,
+    pattern = (
+        r'<h2 id="preview-heading"'
+        r' data-capture-revision="([0-9a-f]{7,40})"'
+        r' data-capture-date="(\d{4}-\d{2}-\d{2})">(.*?)</h2>'
     )
-    assert match, "the preview heading names no capture revision"
+    match = re.search(pattern, html, re.DOTALL)
+    assert match, "the preview heading must carry capture revision/date attrs"
     revision = match.group(1)
-    heading = " ".join(match.group(2).split())
-    captured = re.search(
-        rf"static capture at {revision} on (\d{{4}}-\d{{2}}-\d{{2}});", heading
-    )
-    assert captured, heading
-    assert "not a live check of the current package" in heading
+    captured_date = match.group(2)
+    heading = " ".join(match.group(3).split())
+    assert "sample data preview" in heading.lower(), heading
+    assert revision not in heading, heading
+    assert "not a live check" not in heading.lower(), heading
     # The configurator never rewrites the heading.
     configurator = (POWER_BI / "docs" / "configurator.mjs").read_text(
         encoding="utf-8"
     )
     assert "preview-heading" not in configurator
-    # Where the capture revision is in this clone's history, the label carries
-    # its commit date and the screenshots are unchanged since it, so a
-    # recapture must update the label.
+    # Where the capture revision is in this clone's history, the data attribute
+    # carries its commit date and the screenshots are unchanged since it, so a
+    # recapture must update the attributes.
     try:
       known = _git("cat-file", "-e", f"{revision}^{{commit}}").returncode == 0
     except FileNotFoundError:
@@ -2943,7 +3711,7 @@ class TestDocumentation:
         _git("merge-base", "--is-ancestor", revision, "HEAD").returncode == 0
     ):
       shown = _git("show", "-s", "--format=%cs", revision)
-      assert shown.stdout.strip() == captured.group(1)
+      assert shown.stdout.strip() == captured_date
       changed = _git(
           "diff",
           "--name-only",
@@ -3145,7 +3913,7 @@ function makeElement(id) {
 
 const PAGE_IDS = [
   "configurator", "table-id", "billing-project", "window-end-date",
-  "lookback-days", "use-storage-api", "use-demo-fixture", "download-pbip",
+  "lookback-days", "use-storage-api", "download-pbip",
   "copy-link", "form-status", "cli-zip-cmd", "fabric-deploy-cmd",
   "table-id-error", "billing-project-error", "window-end-date-error",
   "lookback-days-error",

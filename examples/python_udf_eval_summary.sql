@@ -70,7 +70,8 @@ WITH session_summary AS (
       ) AS INT64),
       CAST(JSON_VALUE(
         attributes, '$.input_tokens'
-      ) AS INT64)
+      ) AS INT64),
+      0
     )) AS input_tokens,
     SUM(COALESCE(
       CAST(JSON_VALUE(
@@ -81,7 +82,8 @@ WITH session_summary AS (
       ) AS INT64),
       CAST(JSON_VALUE(
         attributes, '$.output_tokens'
-      ) AS INT64)
+      ) AS INT64),
+      0
     )) AS output_tokens
   FROM
     `PROJECT.DATASET.agent_events`
@@ -157,7 +159,8 @@ WITH session_summary AS (
       ) AS INT64),
       CAST(JSON_VALUE(
         attributes, '$.input_tokens'
-      ) AS INT64)
+      ) AS INT64),
+      0
     )) AS input_tokens,
     SUM(COALESCE(
       CAST(JSON_VALUE(
@@ -168,7 +171,8 @@ WITH session_summary AS (
       ) AS INT64),
       CAST(JSON_VALUE(
         attributes, '$.output_tokens'
-      ) AS INT64)
+      ) AS INT64),
+      0
     )) AS output_tokens
   FROM
     `PROJECT.DATASET.agent_events`

@@ -1168,8 +1168,8 @@ The SDK may create additional tables for derived data:
 | `trace_embeddings` | `EmbeddingSearchClient.build_embeddings_index()` | Vector embeddings for semantic search |
 | `session_features` | `AnomalyDetector.train_behavior_model()` | Aggregated session features for autoencoder |
 | `session_evaluations` | `BatchEvaluator.store_evaluation_results()` | Persisted evaluation scores |
-| `latency_arima_model` | `AnomalyDetector.train_latency_model()` | ARIMA time-series model |
-| `behavior_autoencoder_model` | `AnomalyDetector.train_behavior_model()` | Autoencoder anomaly detection model |
+| `latency_anomaly_model` | `AnomalyDetector.train_latency_model()` | ARIMA time-series model |
+| `behavior_anomaly_model` | `AnomalyDetector.train_behavior_model()` | Autoencoder anomaly detection model |
 | `context_graph_biz_nodes` | `ContextGraphManager.extract_biz_nodes()` | Business entities extracted from traces via AI.GENERATE |
 | `context_graph_cross_links` | `ContextGraphManager.create_cross_links()` | Cross-link edges connecting BizNodes to TechNodes |
 | `agent_context_graph` | `ContextGraphManager.create_property_graph()` | BigQuery Property Graph (DDL) with TechNode, BizNode, Caused, Evaluated |
@@ -1302,8 +1302,8 @@ results = client.query(formatted, job_config=job_config)
 | `memory_service.py` | `_USER_MESSAGES_QUERY` | Recent user messages for profiling |
 | `ai_ml_integration.py` | `_AI_GENERATE_QUERY` | Direct text generation |
 | `ai_ml_integration.py` | `_VECTOR_SEARCH_QUERY` | Embedding vector search |
-| `ai_ml_integration.py` | `_CREATE_EMBEDDINGS_TABLE_QUERY` | Create embeddings table DDL |
-| `ai_ml_integration.py` | `_INDEX_EMBEDDINGS_QUERY` | Build/refresh embeddings index |
+| `ai_ml_integration.py` | `_AI_EMBED_INDEX_QUERY` | Build/refresh embeddings index via AI.EMBED |
+| `ai_ml_integration.py` | `_LEGACY_INDEX_EMBEDDINGS_QUERY` | Legacy build/refresh embeddings index |
 | `ai_ml_integration.py` | `_CREATE_LATENCY_MODEL_QUERY` | ARIMA model training DDL |
 | `ai_ml_integration.py` | `_DETECT_LATENCY_ANOMALIES_QUERY` | ARIMA anomaly detection |
 | `ai_ml_integration.py` | `_CREATE_BEHAVIOR_MODEL_QUERY` | Autoencoder model training DDL |

@@ -39,18 +39,18 @@ review).
 
 An 8-page Power BI report — Token Consumption, Agent & Sessions, Tool
 Usage, LLM Interactions, User Analytics, Latency, Errors, and a Trace
-Inspector — with 37 parity charts, 9 non-data elements, 45 synced
+Inspector — with 37 prebuilt charts, 9 non-data elements, 45 synced
 slicers, and 50 DAX measures that match the 37 oracle SQL queries.
 Every report page also has a **Reset filters** button and searchable ID
 slicers, and any bar or day can be drilled through to **Trace Details**:
 a hidden page with the same slicers, a **Back** button, and the
 16-column Trace Inspector table filtered to that member (D12, D15–D17).
 
-### BQCA Prompt & Response Logging profile (`--profile bqca`)
+### BigQuery Conversational Analytics profile (`--profile bqca`)
 
-In addition to the 8-page ADK template (`BQAA_Agent_Analytics.pbip`), this
-directory ships a dedicated 7-page tool-free **BigQuery Conversational
-Analytics (BQCA)** Prompt & Response Logging template
+In addition to the 8-page BigQuery Agent Analytics template
+(`BQAA_Agent_Analytics.pbip`), this directory ships a 7-page **BigQuery
+Conversational Analytics** Prompt & Response Logging template
 (`BQAA_BQCA_Analytics.pbip`, generated from
 `dashboards/looker_studio/spec/bqca_product_contract.yaml`,
 `dashboards/looker_studio/spec/bqca_chart_manifest.yaml`, and
@@ -75,13 +75,31 @@ Analytics (BQCA)** Prompt & Response Logging template
   `timestamp` with raw `total_latency_ms` and `total_tokens` columns (mirroring
   ADK Page 8's Trace Inspector rather than grouping by dimensions with averaged
   latency and summed tokens as Looker Studio's table does).
+- **Row-cap differences vs. Looker Studio:** The Looker Studio BQCA chart
+  manifest caps `chart_tokens_over_time` at 90 rows, `chart_events_by_agent`,
+  `chart_persona_breakdown`, and `tbl_prompt_response_sql` at 100 rows,
+  `chart_fast_path_pie` at 10 categories, and `chart_latency_by_fast_path` at
+  15 categories. Power BI renders all matching rows/categories in the active
+  date window for those six visuals without row caps (while the seven `Top 15`
+  bar charts keep their explicit 15-category `TOPN` limits).
+- **Shared-workspace visibility (Import mode):** Unlike Looker Studio's
+  `VIEWERS` credential mode, `BQAA_BQCA_Analytics` uses Import mode with no
+  Row-Level Security roles and loads all 41 `bqca_events_v1` columns —
+  including raw `user_prompt_text`, `extracted_sql`, `summary_text`, and
+  `error_message` (displayed on Page 7 and **Prompt Details**), `user_id`
+  (exposed in the report-level filter), and `agent_response_text` (imported
+  into the semantic model). Anyone granted access to the published Power BI or
+  Fabric workspace can read those imported logs without BigQuery IAM
+  permissions — restrict workspace access to users authorized to read the raw
+  BQCA logs.
 - **Web Configurator & CLI support:** The committed `BQAA_BQCA_Analytics.pbip`
   defaults to the public BQCA sentinel table
   `test-project-0728-467323.bqaa_fixture_adk_1_27_0.sentinelbqaaevents`
   (matching the BQCA Looker Studio template binding), while CLI `--output-zip
   --profile bqca` defaults `--table` to `bqca_prompt_response_logs`. Switch to
-  **BQCA Prompt & Response (7 pages)** in the Web Configurator to package
-  `BQAA_BQCA_Analytics_<project>_<dataset>_<table>.zip` (114 files) or run:
+  **BigQuery Conversational Analytics (7 pages)** in the Web Configurator to
+  package `BQAA_BQCA_Analytics_<project>_<dataset>_<table>.zip` (114 files) or
+  run:
 
 ```bash
 python dashboards/power_bi/tools/generate_pbip.py \
@@ -106,9 +124,9 @@ metrics are DAX measures computed in the VertiPaq engine.
 
 ## Prerequisites
 
-1. **A BQAA table with data in it.** If your agents run with the ADK
-   BigQuery Agent Analytics plugin, this table already exists (normally
-   named `agent_events`).
+1. **A BigQuery Agent Analytics table with data in it.** If your agents run
+   with the ADK BigQuery Agent Analytics plugin, this table already exists
+   (normally named `agent_events`).
 2. **A Google account that can read that table and run BigQuery jobs**
    in the project that will pay for queries.
 3. **A Power BI license.** A per-user Premium (PPU) license or a
@@ -117,7 +135,7 @@ metrics are DAX measures computed in the VertiPaq engine.
 
 ### Try it with sample data
 
-No agent traffic yet? You can use the default public synthetic fixture (`test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events`), or seed synthetic events into your own BigQuery dataset:
+No agent traffic yet? Seed synthetic events into your own BigQuery dataset:
 
 ```bash
 pip install bigquery-agent-analytics
@@ -253,7 +271,7 @@ range.
 
 ## Deploy
 
-### Option 0 — 1-click Web Configurator or CLI `.zip` packager
+### Option 0 — Web Configurator or CLI `.zip` packager
 
 Open the browser-based [**Power BI Web Configurator**](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/power-bi/) on GitHub Pages (or, for local development, serve over HTTP via `python3 -m http.server 8799 --directory dashboards/power_bi` and open `http://localhost:8799/docs/index.html`, because browsers block ES module imports such as `./configurator.mjs` over `file://`) to enter your `project.dataset.table` ID, preview all 8 dashboard pages interactively, and download a pre-configured `BQAA_Agent_Analytics_<project>_<dataset>_<table>.zip` archive with zero server-side processing. **Copy setup link** stores your settings in the URL fragment (the part after `#`), which browsers never send in HTTP requests to the host, so share copied links deliberately.
 
