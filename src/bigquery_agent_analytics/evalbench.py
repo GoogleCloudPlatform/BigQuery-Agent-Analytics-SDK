@@ -1569,15 +1569,24 @@ def classify_sessions(
 
   ``event_rows`` are ``to_agent_event_rows()`` rows and ``score_rows`` are
   ``to_score_rows()`` rows for one ``(job_id, import_version)``. The SQL and
-  this function must agree; tests pin the contract here.
+  this function must agree for that producer output; tests pin the contract
+  here.
 
-  Missing session ids and the strings ``none``, ``null``, ``nan``, and
-  ``<NA>`` (case-insensitive, after trimming) are skipped here. SQL groups
-  stored ids without that normalization, so counts can differ for those ids;
-  ``to_agent_event_rows()`` normally emits namespaced, non-null text ids. A
-  non-string tool error such as ``0``, ``False`` or ``[]`` is stringified and
-  counts as a populated error, so its ``TOOL_ERROR`` row marks the session
-  failed.
+  Missing session ids, blank strings, and the strings ``none``, ``null``,
+  ``nan``, and ``<NA>`` (case-insensitive, after trimming) are skipped here.
+  SQL groups stored ids without that normalization, so counts can differ for
+  those ids. ``EvalBenchRun.to_agent_event_rows()`` builds namespaced ids
+  from each result's scenario id and raises when that is missing;
+  ``NativeAgentEventsRun.to_agent_event_rows()`` emits raw ADK session ids
+  and rejects null-like ids, so neither ``to_agent_event_rows()``
+  implementation emits null-like ids. A ``to_score_rows()`` row without a
+  scenario id has a null ``session_id``; it is ignored here and never
+  matches the SQL join.
+
+  In ``EvalBenchRun.to_agent_event_rows()``, a non-missing, non-string tool
+  error such as ``0``, ``False`` or ``[]`` is rendered as text (containers as
+  JSON) and counts as a populated error, so its ``TOOL_ERROR`` row carries
+  ``status='ERROR'``, which marks the session failed.
   """
   policy = policy or EvalScorePolicy()
   sessions: dict[str, dict[str, Any]] = {}

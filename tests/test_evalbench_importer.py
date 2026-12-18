@@ -300,6 +300,42 @@ def test_failed_tool_emits_tool_error_for_session_summary() -> None:
 
 
 @pytest.mark.parametrize(
+    ("tool_error_value", "expected_error_message"),
+    [(0, "0"), (False, "False"), ([], "[]")],
+)
+def test_non_string_tool_error_marks_session_failed(
+    tool_error_value, expected_error_message
+) -> None:
+  rows = _run(
+      {
+          "eval_id": "non-string-tool-error",
+          "prompt": "Find the order",
+          "response": "done",
+          "tool_calls": [
+              {
+                  "name": "lookup",
+                  "error": tool_error_value,
+              }
+          ],
+      }
+  ).to_agent_event_rows()
+
+  assert [row["event_type"] for row in rows] == [
+      "USER_MESSAGE_RECEIVED",
+      "TOOL_STARTING",
+      "TOOL_ERROR",
+      "AGENT_COMPLETED",
+  ]
+  tool_row = rows[2]
+  assert tool_row["status"] == "ERROR"
+  assert tool_row["error_message"] == expected_error_message
+  verdict = classify_sessions(rows, [])[0]
+  assert verdict.process_failed is True
+  assert verdict.missing_completion is False
+  assert verdict.failed is True
+
+
+@pytest.mark.parametrize(
     "missing_error",
     [None, "pd.NaT", "pd.NA", float("nan"), "np.nan", "", "  ", "null"],
 )
