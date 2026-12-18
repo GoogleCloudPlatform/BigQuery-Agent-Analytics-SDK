@@ -15,17 +15,17 @@
 """Negative regression tests for the public-demo SQL policy lint.
 
 Review of the Grafana public demo raised three adversarial queries the lint
-accepted. Two are now rejected and stay rejected here:
+accepted. They are now rejected and stay rejected here:
 
 1. the required 72-hour predicate present only inside a `/* ... */` block
    comment, with a wider bound the one that actually runs;
 2. a correctly-placeholdered table UNIONed with a real project path such as
    `customer-prod.private.agent_events` — quoted, bare, or quoted identifier by
-   identifier, since BigQuery reads all of those as the same table.
-
-The third, `WHERE <required predicate> OR TRUE`, is not caught today. It is a
-gap, not a permitted pattern: such a query is unbounded and must fail review.
-`test_or_true_mutant_is_not_caught_today` pins that so it stays visible.
+   identifier, since BigQuery reads all of those as the same table;
+3. an `OR` disjunction at the same or enclosing parenthesis level as a required
+   72-hour time bound in a `WHERE`, `JOIN ... ON`, `HAVING`, or `QUALIFY`
+   clause, such as `WHERE (<bound>) OR TRUE` or
+   `JOIN ... ON ... (<bound>) OR TRUE`.
 """
 
 import importlib.util
@@ -113,7 +113,7 @@ FOREIGN_PATH_MUTANT_MIXED_QUOTED = FOREIGN_PATH_MUTANT.replace(
 )
 
 # Mutant 3: both halves of the window are present and uncommented, so the lint
-# counts them and passes, even though `OR TRUE` makes the scan unbounded.
+# used to count them and pass, even though `OR TRUE` makes the scan unbounded.
 OR_TRUE_MUTANT = """SELECT COUNT(DISTINCT session_id) AS sessions
 FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
 WHERE (timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
@@ -213,19 +213,307 @@ def test_unquoted_table_path_needs_backticks_stripped():
   ]
 
 
-def test_or_true_mutant_is_not_caught_today():
-  """`WHERE <bound> OR TRUE` passes the lint. That is a gap, not a licence.
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "OR TRUE",
+        "or true",
+        "OR (TRUE)",
+        "OR /* note */ TRUE",
+        "OR(TRUE)",
+        "OR ( (TRUE) )",
+        "OR TRUE AND status = 'OK'",
+        "OR TRUE = TRUE",
+        "OR TRUE IS TRUE",
+        "OR 1 = 1",
+    ],
+)
+def test_or_true_mutant_is_rejected(suffix, capsys):
+  query = OR_TRUE_MUTANT.replace("OR TRUE", suffix)
+  assert _lint(query, "mutant_or_true.sql") > 0
+  assert "mutant_or_true.sql" in capsys.readouterr().err
 
-  Such a query is unbounded and must still fail review. If a future change
-  makes the lint reject it, replace this test with one asserting rejection and
-  update the CI-scope note in `dashboards/grafana/queries/public-demo/README.md`.
-  """
 
-  assert _lint(OR_TRUE_MUTANT, "mutant_or_true.sql") == 0
+@pytest.mark.parametrize(
+    ("name", "query"),
+    [
+        (
+            "compact_paren_before_or",
+            OR_TRUE_MUTANT.replace(")\n  OR TRUE", ")OR TRUE"),
+        ),
+        (
+            "intervening_condition",
+            OR_TRUE_MUTANT.replace(
+                "AND timestamp < CURRENT_TIMESTAMP())",
+                "AND timestamp < CURRENT_TIMESTAMP()\n  AND status = 'OK')",
+            ),
+        ),
+        (
+            "reversed_bounds",
+            """SELECT COUNT(DISTINCT session_id) AS sessions
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
+WHERE (timestamp < CURRENT_TIMESTAMP()
+  AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR))
+  OR TRUE
+""",
+        ),
+        (
+            "leading_true_or",
+            """SELECT COUNT(DISTINCT session_id) AS sessions
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
+WHERE TRUE OR (timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND timestamp < CURRENT_TIMESTAMP())
+""",
+        ),
+        (
+            "nested_or_true_with_outer_and",
+            """SELECT COUNT(DISTINCT session_id) AS sessions
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
+WHERE ((timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND timestamp < CURRENT_TIMESTAMP()) OR TRUE)
+  AND status = 'OK'
+""",
+        ),
+        (
+            "upper_bound_only_or_true",
+            """SELECT COUNT(DISTINCT session_id) AS sessions
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
+WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND (timestamp < CURRENT_TIMESTAMP() OR TRUE)
+""",
+        ),
+        (
+            "comment_quote_smuggling",
+            OR_TRUE_MUTANT.replace(")\n  OR TRUE", ") -- '\n  OR TRUE -- '"),
+        ),
+        (
+            "where_left_function_before_or_true",
+            OR_TRUE_MUTANT.replace(
+                "AND timestamp < CURRENT_TIMESTAMP())",
+                "AND timestamp < CURRENT_TIMESTAMP()\n"
+                "  AND LEFT(session_id, 3) = 'abc')",
+            ),
+        ),
+        (
+            "join_on_or_true",
+            """SELECT a.session_id
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events` a
+JOIN `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors` b
+  ON a.session_id = b.session_id
+  AND (b.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+    AND b.timestamp < CURRENT_TIMESTAMP())
+  OR TRUE
+WHERE a.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND a.timestamp < CURRENT_TIMESTAMP()
+""",
+        ),
+        (
+            "multi_join_second_on_or_true",
+            """SELECT a.session_id
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events` a
+JOIN `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors` b
+  ON a.session_id = b.session_id
+  AND b.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND b.timestamp < CURRENT_TIMESTAMP()
+LEFT OUTER JOIN `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses` c
+  ON a.session_id = c.session_id
+  AND (c.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+    AND c.timestamp < CURRENT_TIMESTAMP()) -- '
+  OR /* note */ (TRUE) -- '
+WHERE a.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND a.timestamp < CURRENT_TIMESTAMP()
+""",
+        ),
+        (
+            "or_true_after_case_expression",
+            BASELINE_QUERY.replace(
+                "HAVING COUNT(*) > 0",
+                "AND CASE WHEN status = 'OK' THEN TRUE END OR TRUE\n"
+                "HAVING COUNT(*) > 0",
+            ),
+        ),
+        (
+            "bound_inside_case_with_or_true",
+            """SELECT COUNT(DISTINCT session_id) AS sessions
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
+WHERE CASE
+  WHEN timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+    AND timestamp < CURRENT_TIMESTAMP() OR TRUE THEN TRUE
+  ELSE FALSE
+END
+""",
+        ),
+        (
+            "dotted_case_field_or_true",
+            BASELINE_QUERY.replace(
+                "HAVING COUNT(*) > 0",
+                "AND adk_events.case = 1 OR TRUE\nHAVING COUNT(*) > 0",
+            ),
+        ),
+    ],
+)
+def test_additional_or_bypasses_are_rejected(name, query, capsys):
+  filename = f"mutant_{name}.sql"
+  assert _lint(query, filename) > 0
+  assert filename in capsys.readouterr().err
 
 
-def test_readme_documents_the_or_true_gap():
-  """Keep the uncaught case documented where an editor of the SQL will see it."""
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "status = 'OR TRUE'",
+        'status = "OR TRUE"',
+        "status = '''OR TRUE'''",
+        'status = """OR TRUE"""',
+        "`OR` IS NULL",
+        r"`field\` OR name` IS NULL",
+        "TRUE -- OR TRUE",
+        "TRUE # OR TRUE",
+        "TRUE /* OR TRUE */",
+    ],
+)
+def test_quoted_or_and_comments_next_to_bounds_pass(condition):
+  query = BASELINE_QUERY.replace("HAVING", f"AND {condition}\nHAVING")
+  assert _lint(query) == 0
+
+
+def test_bounded_nested_disjunction_does_not_fail():
+  query = BASELINE_QUERY.replace(
+      "HAVING COUNT(*) > 0",
+      "AND (session_id IS NOT NULL OR TRUE)\nHAVING COUNT(*) > 0",
+  )
+  assert _lint(query) == 0
+
+
+def test_parenthesized_bounds_with_sibling_or_group_does_not_fail():
+  query = """SELECT COUNT(DISTINCT session_id) AS sessions
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`
+WHERE (timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND timestamp < CURRENT_TIMESTAMP())
+  AND (event_type = 'ERROR' OR error_message IS NOT NULL)
+HAVING COUNT(*) > 0
+"""
+  assert _lint(query) == 0
+
+
+@pytest.mark.parametrize(
+    "case_filter",
+    [
+        "AND CASE WHEN event_type = 'ERROR' OR status = 'FAILED' THEN TRUE"
+        " ELSE FALSE END",
+        "AND CASE event_type WHEN 'ERROR' THEN status = 'FAILED' OR TRUE"
+        " ELSE FALSE END",
+        "AND CASE WHEN status IS NULL OR status = '' THEN FALSE"
+        " ELSE CASE WHEN latency_ms > 0 OR error_message IS NULL THEN TRUE END"
+        " END",
+    ],
+    ids=["searched_case", "simple_case", "nested_case"],
+)
+def test_case_expression_with_or_does_not_fail(case_filter):
+  """`CASE ... END` holds its own `OR`, like a parenthesized group."""
+
+  query = BASELINE_QUERY.replace(
+      "HAVING COUNT(*) > 0", f"{case_filter}\nHAVING COUNT(*) > 0"
+  )
+  assert _lint(query) == 0
+
+
+def test_valid_join_on_with_nested_or_and_multi_join_does_not_fail():
+  query = """SELECT a.session_id
+FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events` a
+JOIN `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors` b
+  ON a.session_id = b.session_id
+  AND b.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND b.timestamp < CURRENT_TIMESTAMP()
+  AND (b.error_message IS NOT NULL OR b.status = 'ERROR')
+LEFT JOIN `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses` c
+  ON a.session_id = c.session_id OR a.trace_id = c.trace_id
+WHERE a.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND a.timestamp < CURRENT_TIMESTAMP()
+  AND c.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND c.timestamp < CURRENT_TIMESTAMP()
+"""
+  assert _lint(query) == 0
+
+
+LOWER, UPPER = check.PUBLIC_DEMO_TIME_PREDICATES
+BOUNDS = f"{LOWER}\nAND {UPPER}"
+
+
+@pytest.mark.parametrize(
+    ("condition", "has_or"),
+    [
+        ("fields.group IS NULL OR ready", True),
+        ("fields.where.on.having.qualify.or", False),
+        ("items[OFFSET(0)].or", False),
+        ("(STRUCT(TRUE AS `or`)).or", False),
+        ("fields.`flag` OR ready", True),
+        ("amount>1. OR ready", True),
+        ("amount > 1. HAVING COUNT(*) > 1 OR COUNT(*) = 0", False),
+        ("tags = ['a', 'b'] OR ready", True),
+        ("flags = [ready OR pending]", False),
+        ("status IS DISTINCT FROM 'ok' OR ready", True),
+    ],
+)
+def test_field_and_expression_boundaries(condition, has_or):
+  assert (
+      check.has_or_bypassing_time_bound(f"WHERE {BOUNDS} AND {condition}")
+      == has_or
+  )
+
+
+@pytest.mark.parametrize(
+    ("expression", "has_or"),
+    [
+        (
+            f"WHERE {BOUNDS} AND (ok OR id IN (SELECT id FROM items WHERE {BOUNDS}))",
+            False,
+        ),
+        (
+            f"WHERE {BOUNDS} AND EXISTS (SELECT 1 FROM items WHERE {BOUNDS} HAVING x OR y)",
+            False,
+        ),
+        (f"WHERE EXISTS (SELECT 1 FROM items WHERE {BOUNDS} OR ok)", True),
+        (f"WHERE (SELECT {BOUNDS} FROM UNNEST([1])) OR ok", True),
+        (f"WHERE (SELECT {BOUNDS}) OR ok", True),
+        (
+            f"WHERE (SELECT FALSE WHERE FALSE UNION ALL SELECT {BOUNDS} OR ok)",
+            True,
+        ),
+        (
+            f"WHERE EXISTS (SELECT 1 FROM UNNEST([1]) WHERE {BOUNDS}) OR ok",
+            True,
+        ),
+        # A qualified inner bound may refer to the outer row, so it counts.
+        (
+            "SELECT COUNT(*) FROM items o WHERE EXISTS (SELECT 1 FROM items i"
+            f" WHERE i.{LOWER} AND i.{UPPER}) OR TRUE",
+            True,
+        ),
+        (f"SELECT * FROM a JOIN b JOIN c ON {BOUNDS} ON x OR y", False),
+        (f"SELECT * FROM a JOIN b JOIN c ON x OR y ON {BOUNDS}", False),
+        (
+            f"SELECT * FROM a JOIN b ON {BOUNDS} AND s = STRUCT<x INT64, y INT64>(1, 2) OR ok",
+            True,
+        ),
+        (
+            f"SELECT timestamp, COUNT(*) FROM items GROUP BY timestamp HAVING ({BOUNDS}) OR ok",
+            True,
+        ),
+        (
+            f"SELECT timestamp, ROW_NUMBER() OVER () AS n FROM items QUALIFY ({BOUNDS}) OR n = 1",
+            True,
+        ),
+    ],
+)
+def test_filter_scopes(expression, has_or):
+  assert check.has_or_bypassing_time_bound(expression) == has_or
+
+
+def test_readme_documents_or_true():
+  """Keep the check and its limitations visible to editors of the SQL."""
 
   readme = (PUBLIC_DEMO_QUERIES / "README.md").read_text(encoding="utf-8")
-  assert "OR TRUE" in readme
+  assert "rejects an `OR`" in readme
+  assert "`HAVING`, or `QUALIFY`" in readme
+  assert "Such a query must still fail review" in readme
