@@ -70,6 +70,7 @@ from .trace import _final_answer
 from .trace import _from_numpy
 from .trace import _is_json_text
 from .trace import _is_missing
+from .trace import _loads_row_content
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -127,7 +128,7 @@ class TraceEvent:
     content = _from_numpy(row_content)
     if _is_json_text(row_content, content):
       try:
-        content = json.loads(content)
+        content = _loads_row_content(content)
       except (ValueError, TypeError, RecursionError):
         content = {"raw": content}
     if _is_missing(content):
