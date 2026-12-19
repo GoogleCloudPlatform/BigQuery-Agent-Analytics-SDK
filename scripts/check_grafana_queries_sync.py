@@ -134,6 +134,38 @@ PUBLIC_DEMO_TABLE_PLACEHOLDER = "YOUR_PROJECT_ID.YOUR_DATASET_ID"
 UNQUOTED_TABLE_PATH = re.compile(
     r"\b(?:FROM|JOIN)\s+([A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+)", re.IGNORECASE
 )
+# Used only by `has_or_bypassing_time_bound()` to mask
+# comments, string literals, and backticked identifiers before tokenizing.
+# Leaving `active_sql()` unchanged preserves existing interpolation and
+# table-path checks.
+_SQL_QUOTED_OR_COMMENT = re.compile(
+    r"'''(?:\\.|(?!''')[\s\S])*'''"
+    r'|"""(?:\\.|(?!""")[\s\S])*"""'
+    r"|'(?:\\.|''|[^'\\])*'"
+    r'|"(?:\\.|""|[^"\\])*"'
+    r"|`(?:\\[\s\S]|[^`\\])*`"
+    r"|/\*[\s\S]*?\*/"
+    r"|(?:--|#)[^\r\n]*"
+)
+# Match each canonical predicate as one token, even after a table qualifier.
+# Consume the decimal point in a number so it cannot introduce a field.
+_SQL_TOKEN = re.compile(
+    "|".join(map(re.escape, PUBLIC_DEMO_TIME_PREDICATES))
+    + r"|\d+(?:\.\d*)?|[A-Za-z_]\w*|[^\s]"
+)
+_FILTER_CLAUSES = frozenset({"WHERE", "ON", "HAVING", "QUALIFY"})
+_CLAUSE_BOUNDARIES = _FILTER_CLAUSES | {
+    "JOIN",
+    "USING",
+    "GROUP",
+    "WINDOW",
+    "ORDER",
+    "LIMIT",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    ";",
+}
 
 
 def normalize(query: str) -> str:
@@ -390,6 +422,106 @@ def active_sql(query: str) -> str:
   )
 
 
+def _filter_has_disjunction(tokens: list[str], start: int) -> bool:
+  """Check one filter, leaving nested filters to their own clause walks."""
+  # A group's opening offset is its unique identity, even among siblings.
+  groups = [start]
+  # Each nested query remembers its depth and whether its SELECT list ended.
+  queries: list[tuple[int, bool]] = []
+  or_groups = set()
+  bound_groups = set()
+  direct_bounds = set()
+  nested_bounds = {bound: set() for bound in PUBLIC_DEMO_TIME_PREDICATES}
+  for index in range(start + 1, len(tokens)):
+    token = tokens[index]
+    depth = len(groups) - 1
+    query_depth, after_projection = queries[-1] if queries else (-1, False)
+    if token in ("(", "[", "CASE"):
+      groups.append(index)
+      if (
+          token == "("
+          and index + 1 < len(tokens)
+          and tokens[index + 1] in ("SELECT", "WITH")
+      ):
+        queries.append((depth + 1, False))
+    elif token in (")", "]", "END"):
+      if token == "END" and tokens[groups[-1]] != "CASE":
+        continue
+      if depth == 0:
+        break
+      if depth == query_depth:
+        queries.pop()
+      groups.pop()
+    elif depth == query_depth and token == "SELECT":
+      # A set operation starts a new projected expression at the same depth.
+      groups[-1] = index
+      queries[-1] = (depth, False)
+    elif (
+        token in _CLAUSE_BOUNDARIES
+        and not (
+            token == "EXCEPT"
+            and tokens[index - 1] in ("*", ".*")
+            and index + 1 < len(tokens)
+            and tokens[index + 1] == "("
+        )
+    ) or (
+        depth == query_depth
+        and token == "FROM"
+        and tokens[index - 1] != "DISTINCT"
+    ):
+      if depth == 0:
+        break
+      if depth == query_depth:
+        queries[-1] = (depth, True)
+    elif token in nested_bounds:
+      if after_projection:
+        # Inner filters get their own walks. Their bounds can also refer to
+        # the outer row. Without alias binding, retain qualified references
+        # conservatively. A bare bound needs a matching outer guard.
+        ancestors = groups[:query_depth]
+        if tokens[index - 1] == ".":
+          bound_groups.update(ancestors)
+        else:
+          nested_bounds[token].update(ancestors)
+      else:
+        bound_groups.update(groups)
+        if not queries and tokens[index - 1] != ".":
+          direct_bounds.add(token)
+    elif token == "OR" and not after_projection:
+      or_groups.add(groups[-1])
+
+  if or_groups & bound_groups:
+    return True
+  return any(
+      bound not in direct_bounds and or_groups & ancestors
+      for bound, ancestors in nested_bounds.items()
+  )
+
+
+def has_or_bypassing_time_bound(query: str) -> bool:
+  """Look for a disjunction enclosing a canonical bound in a filter clause."""
+  # Preserve a quoted operand between a selector and the next keyword.
+  # Comments, in contrast, separate tokens just like whitespace.
+  masked = _SQL_QUOTED_OR_COMMENT.sub(
+      lambda m: " " if m[0].startswith(("--", "#", "/*")) else "?", query
+  )
+  tokens = []
+  previous = ""
+  for token in _SQL_TOKEN.findall(masked):
+    if token in PUBLIC_DEMO_TIME_PREDICATES:
+      tokens.append(token)
+    elif previous == ".":
+      tokens.append("." + token)
+    else:
+      tokens.append(token.upper())
+    previous = token
+  return any(
+      _filter_has_disjunction(tokens, index)
+      for index, token in enumerate(tokens)
+      if token in _FILTER_CLAUSES
+  )
+
+
 def check_public_demo_queries(canonical_queries: dict[str, str]) -> int:
   """Lint the shipped public demo SQL against its documented conventions.
 
@@ -397,16 +529,25 @@ def check_public_demo_queries(canonical_queries: dict[str, str]) -> int:
   variables, so each one has to bound its own scan, interpolate nothing, and
   name its table through the shipped placeholders only.
 
-  Works on comment-stripped text: it catches an edit that drops a bound, leaves
-  a variable in, or pastes a real table path, not SQL written to slip past it
-  (`WHERE <bound> OR TRUE` still reads as bounded). Review of these files, not
-  this script, clears the public dashboard.
+  Checks comment-stripped SQL for required bounds, forbidden interpolation,
+  foreign table paths, and `OR` disjunctions that sit at the same or enclosing
+  parenthesis level as a required time bound in a `WHERE`, `JOIN ... ON`,
+  `HAVING`, or `QUALIFY` clause. Reviewers still need to verify that each
+  table scan is bounded.
   """
 
   errors = 0
   for filename, query in sorted(canonical_queries.items()):
     label = repository_path(PUBLIC_DEMO_QUERIES_DIRECTORY / filename)
     executable = active_sql(query)
+
+    if has_or_bypassing_time_bound(query):
+      fail(
+          f"public demo query {label} has an OR at the same or outer "
+          "parenthesis level as a required 72-hour time bound; the window "
+          "may not restrict the scan"
+      )
+      errors += 1
 
     for syntax in PUBLIC_DEMO_FORBIDDEN_SYNTAX:
       if syntax in executable:
