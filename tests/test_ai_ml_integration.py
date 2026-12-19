@@ -161,14 +161,26 @@ class TestBigQueryAIClient:
     assert client.endpoint == "gemini-2.5-pro"
 
   def test_connection_id(self, mock_client):
-    """Test connection_id parameter."""
+    """The connection ID is normalized at construction."""
     client = BigQueryAIClient(
         project_id="p",
         dataset_id="d",
         client=mock_client,
-        connection_id="us.conn",
+        connection_id="  us.conn  ",
     )
     assert client.connection_id == "us.conn"
+
+  def test_non_string_connection_id_rejected(self, mock_client):
+    """A non-string connection is rejected before any query."""
+    with pytest.raises(ValueError, match="connection_id must be a string"):
+      BigQueryAIClient(
+          project_id="p",
+          dataset_id="d",
+          client=mock_client,
+          connection_id=123,
+      )
+
+    mock_client.query.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_generate_text(self, ai_client, mock_client):
@@ -187,6 +199,99 @@ class TestBigQueryAIClient:
     query_str = call_args[0][0]
     assert "AI.GENERATE" in query_str
     assert "endpoint" in query_str
+
+  @pytest.mark.asyncio
+  async def test_generate_text_uses_default_connection(self, mock_client):
+    """The client's connection is passed to AI.GENERATE."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.default_connection",
+    )
+
+    await client.generate_text("Test prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.default_connection'" in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_connection_override_wins(self, mock_client):
+    """A per-call connection replaces the client's default."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.default_connection",
+    )
+
+    await client.generate_text(
+        "Test prompt", connection_id="us.override_connection"
+    )
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.override_connection'" in query
+    assert "us.default_connection" not in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_without_connection_keeps_sql(self, mock_client):
+    """Omitting a connection preserves the previous SQL byte for byte."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+    )
+
+    await client.generate_text("Test prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id" not in query
+    old_query = (
+        "\n"
+        "  SELECT\n"
+        "    gen.*\n"
+        "  FROM (\n"
+        "    SELECT\n"
+        "      AI.GENERATE(\n"
+        "        prompt => @prompt,\n"
+        "        endpoint => 'gemini-3.8-flash',\n"
+        "        model_params => JSON "
+        '\'{"generationConfig": {"temperature": 0.3, '
+        '"maxOutputTokens": 1024}}\'\n'
+        "      ) AS gen\n"
+        "  )\n"
+        "  "
+    )
+    assert query == old_query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_blank_connection_uses_default(self, mock_client):
+    """A blank per-call connection falls back to the client's."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.default_connection",
+    )
+
+    await client.generate_text("Test prompt", connection_id="  ")
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.default_connection'" in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_rejects_non_string_connection(
+      self, ai_client, mock_client
+  ):
+    """A bad per-call connection is rejected before querying."""
+    with pytest.raises(ValueError, match="connection_id must be a string"):
+      await ai_client.generate_text("Test prompt", connection_id=123)
+
+    mock_client.query.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_null_result_with_status(self, ai_client, mock_client, caplog):
@@ -231,6 +336,43 @@ class TestBigQueryAIClient:
     assert len(results) == 2
     assert results[0].text == "Text 1"
     assert results[0].embedding == [0.1, 0.2, 0.3]
+
+  @pytest.mark.asyncio
+  async def test_generate_embeddings_uses_connection(self, mock_client):
+    """The client's connection is passed to AI.EMBED."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.embedding_connection",
+    )
+
+    await client.generate_embeddings(["Text"])
+
+    query = mock_client.query.call_args.args[0]
+    assert (
+        "endpoint => 'text-embedding-005',\n"
+        "      connection_id => 'us.embedding_connection'"
+    ) in query
+
+  @pytest.mark.asyncio
+  async def test_legacy_embeddings_do_not_add_connection(self, mock_client):
+    """The model-backed legacy path does not render a connection."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.embedding_connection",
+        embedding_model="p.d.embedding_model",
+    )
+
+    await client.generate_embeddings(["Text"])
+
+    query = mock_client.query.call_args.args[0]
+    assert "ML.GENERATE_EMBEDDING" in query
+    assert "connection_id" not in query
 
   @pytest.mark.asyncio
   async def test_generate_embeddings_empty(self, ai_client):

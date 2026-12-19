@@ -170,7 +170,7 @@ class BigQueryAIClient:
     SELECT
       AI.GENERATE(
         prompt => @prompt,
-        endpoint => '{endpoint}',
+        endpoint => '{endpoint}'{connection_arg},
         model_params => JSON '{{"generationConfig": {{"temperature": {temperature}, "maxOutputTokens": {max_tokens}}}}}'
       ) AS gen
   )
@@ -182,7 +182,7 @@ class BigQueryAIClient:
     content,
     AI.EMBED(
       content,
-      endpoint => '{endpoint}'
+      endpoint => '{endpoint}'{connection_arg}
     ).result AS embedding
   FROM UNNEST(@texts) AS content
   """
@@ -229,7 +229,8 @@ class BigQueryAIClient:
         location: BigQuery location.
         endpoint: AI.GENERATE endpoint (default
             ``gemini-3.8-flash``).
-        connection_id: Optional BigQuery connection resource ID.
+        connection_id: Optional BigQuery connection resource ID used by
+            ``AI.GENERATE`` and ``AI.EMBED``.
         embedding_endpoint: Vertex AI endpoint for ``AI.EMBED``
             (default ``text-embedding-005``).
     """
@@ -238,7 +239,9 @@ class BigQueryAIClient:
     self._client = client
     self._warned_unlabeled_client = False
     self.location = location
-    self.connection_id = connection_id
+    if connection_id is not None and not isinstance(connection_id, str):
+      raise ValueError("connection_id must be a string")
+    self.connection_id = (connection_id or "").strip() or None
 
     # Resolve endpoint: explicit > text_model alias > default
     self.endpoint = endpoint or text_model or self._DEFAULT_ENDPOINT
@@ -283,16 +286,16 @@ class BigQueryAIClient:
         temperature: Sampling temperature.
         max_tokens: Maximum output tokens.
         endpoint: Override the default endpoint for this call.
-        connection_id: Override the default connection for this
-            call.
+        connection_id: Override the default BigQuery connection used by
+            ``AI.GENERATE`` for this call.
 
     Returns:
         Generated text.
 
     Raises:
-        ValueError: If *temperature* is not a finite number or
-            *max_tokens* is not a whole number. Checked before any
-            query.
+        ValueError: If *temperature* is not a finite number,
+            *max_tokens* is not a whole number, or *connection_id* is
+            not a string. Checked before any query.
     """
     # Both are formatted into the model_params JSON literal, so only a
     # plain float and int may reach it: a string or a subclass's
@@ -300,8 +303,18 @@ class BigQueryAIClient:
     temperature = _finite_float(temperature, "temperature")
     max_tokens = _whole_int(max_tokens, "max_tokens")
     ep = endpoint or self.endpoint
+    if connection_id is not None and not isinstance(connection_id, str):
+      raise ValueError("connection_id must be a string")
+    # Like *endpoint*, a missing or blank override uses the client's.
+    connection = (connection_id or "").strip() or self.connection_id
+    connection_arg = ""
+    if connection:
+      connection_arg = (
+          f",\n        connection_id => '{_escape_sql_quoted(connection)}'"
+      )
     query = self._AI_GENERATE_QUERY.format(
         endpoint=_escape_sql_quoted(ep),
+        connection_arg=connection_arg,
         temperature=temperature,
         max_tokens=max_tokens,
     )
@@ -342,7 +355,8 @@ class BigQueryAIClient:
   ) -> list[EmbeddingResult]:
     """Generates embeddings for texts.
 
-    Uses ``AI.EMBED`` (scalar, no model creation needed) by default.
+    Uses ``AI.EMBED`` (scalar, no model creation needed) with the
+    client's BigQuery connection by default.
     Falls back to ``ML.GENERATE_EMBEDDING`` when ``embedding_model``
     is set to a pre-created BQ ML model reference (two or more dots).
 
@@ -362,8 +376,15 @@ class BigQueryAIClient:
       )
       ai_function = "ml-generate-embedding"
     else:
+      connection_arg = ""
+      if self.connection_id:
+        connection_arg = (
+            ",\n      connection_id => "
+            f"'{_escape_sql_quoted(self.connection_id)}'"
+        )
       query = self._AI_EMBED_QUERY.format(
           endpoint=_escape_sql_quoted(self.embedding_endpoint),
+          connection_arg=connection_arg,
       )
       ai_function = "ai-embed"
 
