@@ -7,3 +7,7 @@
 # Pinned exactly because the report reads mutmut's on-disk results
 # (mutants/*.meta) and mutant naming, which follow this version.
 mutmut==3.8.0
+# pytest 9.2 removed the private Function._nodeid that mutmut 3.8.0 reads while
+# it collects stats, so no mutant gets tested. Capped here only: the regular
+# test suite does not need it. Recheck when bumping mutmut.
+pytest>=7.0,<9.2

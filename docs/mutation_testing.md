@@ -116,8 +116,8 @@ UTC and on demand, from **Run workflow** in the Actions tab or with
 `gh workflow run mutation-testing.yml --ref <branch>`. It never runs on pull
 requests and is not a required check:
 
-- the mutation step has `continue-on-error: true`, so survivors or a mutmut
-  failure never fail the job;
+- survivors and a partial run never fail the job, but a run that tested no
+  mutant does (exit status `1` above), and its report is still published;
 - the script stops mutmut after 20 minutes, and the job has a 30-minute limit;
 - the selected tests mock BigQuery, so no cloud credentials are needed;
 - the Markdown report goes to the job summary, and `build/mutation/report/` is
