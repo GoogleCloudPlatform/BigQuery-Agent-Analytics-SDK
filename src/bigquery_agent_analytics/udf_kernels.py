@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from typing import Any, Optional
 
 _MISSING_ERROR_TEXT = frozenset({"", "<na>", "nan", "none", "null", "nat"})
@@ -53,6 +54,26 @@ def has_error_signal(status: Any, error_message: Any = None) -> bool:
 # ------------------------------------------------------------------ #
 # Event Semantics Kernels                                              #
 # ------------------------------------------------------------------ #
+
+
+def _has_response_value(value: Any) -> bool:
+  """Returns whether a response candidate is present.
+
+  ``None``, NaN (a value unequal to itself, such as NumPy NaN or
+  ``pd.NaT``) and ``pd.NA`` are missing. Anything else keeps the old
+  truthy rule, so ``0`` and ``""`` still fall through.
+  """
+  if value is None:
+    return False
+  pandas = sys.modules.get("pandas")
+  if pandas is not None and value is getattr(pandas, "NA", None):
+    return False
+  try:
+    if bool(value != value):
+      return False
+  except Exception:  # Arrays and odd types: the truth test below decides.
+    pass
+  return bool(value)
 
 
 def is_error_event(
@@ -102,7 +123,8 @@ def extract_response_text_from_dict(
   UDF kernel (``extract_response_text``).
 
   Checks keys in priority order: ``response``, ``text_summary``,
-  ``text``, ``raw``.
+  ``text``, ``raw``. A missing candidate (``None``, NaN, ``pd.NA``)
+  falls through to the next key like any other falsy value.
 
   Args:
       content: The parsed ``content`` JSON column (dict expected).
@@ -111,14 +133,12 @@ def extract_response_text_from_dict(
       The response text or ``None``.
   """
   if not isinstance(content, dict):
-    return str(content) if content else None
-  return (
-      content.get("response")
-      or content.get("text_summary")
-      or content.get("text")
-      or content.get("raw")
-      or None
-  )
+    return str(content) if _has_response_value(content) else None
+  for key in ("response", "text_summary", "text", "raw"):
+    value = content.get(key)
+    if _has_response_value(value):
+      return value
+  return None
 
 
 def extract_response_text(content_json: Optional[str]) -> Optional[str]:
@@ -127,6 +147,8 @@ def extract_response_text(content_json: Optional[str]) -> Optional[str]:
   This is a parse-wrapper for BigQuery Python UDFs (which do not
   support the ``JSON`` type): it accepts a JSON ``STRING``, parses
   it, then delegates to :func:`extract_response_text_from_dict`.
+  A top-level JSON number that is not finite (``NaN``, ``Infinity``)
+  is returned as its original text, as the trace loaders do.
 
   Args:
       content_json: The ``content`` column as a JSON-formatted string.
@@ -140,6 +162,9 @@ def extract_response_text(content_json: Optional[str]) -> Optional[str]:
     content = json.loads(content_json)
   except (json.JSONDecodeError, TypeError):
     return str(content_json) if content_json else None
+  if isinstance(content, float) and not math.isfinite(content):
+    # A bare NaN or Infinity is text, as in the trace loaders.
+    return content_json
   return extract_response_text_from_dict(content)
 
 

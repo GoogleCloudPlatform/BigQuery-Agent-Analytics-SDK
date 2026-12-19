@@ -292,6 +292,14 @@ class TestBodyParity:
         None,
         "",
         "not json",
+        '{"response": NaN, "text": "fallback"}',
+        '{"response": null, "text_summary": NaN, "text": null, "raw": NaN}',
+        '{"response": 0, "text": "fallback"}',
+        '{"response": "", "text": "fallback"}',
+        '{"response": false, "text": "fallback"}',
+        "NaN",
+        "Infinity",
+        "-Infinity",
     ]
     for c in cases:
       assert fn(c) == extract_response_text(c), f"Mismatch: {c}"
