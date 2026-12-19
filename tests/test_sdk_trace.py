@@ -19,6 +19,7 @@ import dataclasses
 from datetime import datetime
 from datetime import timezone
 import json
+import math
 import types
 
 from google.cloud.bigquery.table import Row
@@ -715,6 +716,43 @@ class TestSpan:
       assert span.summary == expected
       trace = Trace(trace_id="trace", session_id="session", spans=[span])
       assert trace.final_response == expected
+
+  @pytest.mark.parametrize(
+      "content, expected_content, expected_response",
+      [
+          ("NaN", {"raw": "NaN"}, "NaN"),
+          ("Infinity", {"raw": "Infinity"}, "Infinity"),
+          ("-Infinity", {"raw": "-Infinity"}, "-Infinity"),
+          ('"NaN"', "NaN", "NaN"),
+          ("1.5", 1.5, "1.5"),
+      ],
+  )
+  def test_from_bigquery_row_keeps_nonstandard_constants_as_text(
+      self, content, expected_content, expected_response
+  ):
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=content, attributes={}
+        )
+    )
+
+    assert span.content == expected_content
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response == expected_response
+
+  def test_from_bigquery_row_keeps_nested_nonstandard_constant(self):
+    content = '{"response": "hi", "score": NaN}'
+
+    span = Span.from_bigquery_row(
+        _bigquery_row(
+            event_type="AGENT_RESPONSE", content=content, attributes={}
+        )
+    )
+
+    assert span.content["response"] == "hi"
+    assert math.isnan(span.content["score"])
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert trace.final_response == "hi"
 
   @pytest.mark.parametrize(
       ("kind", "expected"),

@@ -463,6 +463,14 @@ def _decode_row_attributes(raw: Any) -> dict[str, Any]:
   return decoded if isinstance(decoded, dict) else {}
 
 
+def _loads_row_content(text: str) -> Any:
+  """Decodes JSON unless its top-level value is a non-finite number."""
+  decoded = json.loads(text)
+  if isinstance(decoded, float) and not math.isfinite(decoded):
+    raise ValueError("Top-level JSON number is not finite")
+  return decoded
+
+
 def _is_zero_dimensional_numpy_array(value: Any) -> bool:
   """Returns whether value is a zero-dimensional NumPy array."""
   numpy = sys.modules.get("numpy")
@@ -1145,7 +1153,7 @@ class Span:
     content = _from_numpy(row_content)
     if _is_json_text(row_content, content):
       try:
-        content = json.loads(content)
+        content = _loads_row_content(content)
       except (ValueError, TypeError, RecursionError):
         content = {"raw": content}
     if _is_missing(content):
