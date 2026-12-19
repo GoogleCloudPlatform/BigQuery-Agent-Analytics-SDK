@@ -15,9 +15,9 @@
 # Report-only mutation testing (scripts/mutation_testing.py, see
 # docs/mutation_testing.md). Weekly and on demand only: it never runs on pull
 # requests and is not a required check. Surviving mutants are published to the
-# job summary and the mutation-report artifact; they never fail the run, and
-# neither does a mutmut failure (continue-on-error). No cloud credentials: the
-# selected tests mock BigQuery.
+# job summary and the mutation-report artifact; they never fail the run. A run
+# that tested no mutant at all does fail, and still publishes its report. No
+# cloud credentials: the selected tests mock BigQuery.
 
 name: Mutation testing (report-only)
 
@@ -51,7 +51,6 @@ jobs:
         run: pip install -e ".[dev]" -r scripts/requirements-mutation.txt
 
       - name: Run mutation testing (report-only)
-        continue-on-error: true
         run: python scripts/mutation_testing.py --time-budget-minutes 20
 
       - name: Publish the report to the job summary
