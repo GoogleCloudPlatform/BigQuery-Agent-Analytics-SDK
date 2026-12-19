@@ -510,10 +510,117 @@ def test_filter_scopes(expression, has_or):
   assert check.has_or_bypassing_time_bound(expression) == has_or
 
 
+@pytest.mark.parametrize(
+    ("name", "query"),
+    [
+        (
+            "dash_comment_lone_cr",
+            f"WHERE {LOWER} AND {UPPER} -- note\rOR TRUE\n",
+        ),
+        (
+            "hash_comment_lone_cr",
+            f"WHERE {LOWER} AND {UPPER} # note\rOR TRUE\n",
+        ),
+        (
+            "cr_only_query",
+            "\r".join(
+                [
+                    "-- header",
+                    "SELECT COUNT(DISTINCT session_id) AS sessions",
+                    "FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_events`",
+                    f"WHERE {LOWER} AND {UPPER}",
+                    "  OR TRUE",
+                    "",
+                ]
+            ),
+        ),
+    ],
+)
+def test_lone_cr_ends_line_comment(name, query):
+  """BigQuery ends `--` and `#` comments at `\\r` as well as `\\n`."""
+
+  assert check.has_or_bypassing_time_bound(query), name
+  stripped = check.active_sql(query)
+  assert "OR TRUE" in stripped
+  assert LOWER in stripped and UPPER in stripped
+  assert "note" not in stripped and "header" not in stripped
+
+
+@pytest.mark.parametrize(
+    ("query", "has_or"),
+    [
+        (
+            "WHERE (SELECT AS STRUCT * EXCEPT (a),\n"
+            f"  {LOWER}\n"
+            f"  AND {UPPER} OR TRUE AS ok\n"
+            "FROM UNNEST([STRUCT(1 AS a, 2 AS b)])).ok",
+            True,
+        ),
+        (
+            "WHERE (SELECT AS STRUCT t.* EXCEPT (a),\n"
+            f"  {LOWER}\n"
+            f"  AND {UPPER} OR TRUE AS ok\n"
+            "FROM UNNEST([STRUCT(1 AS a, 2 AS b)]) AS t).ok",
+            True,
+        ),
+        (
+            f"WHERE {BOUNDS} AND EXISTS ("
+            f"SELECT * FROM a WHERE {BOUNDS} "
+            "EXCEPT DISTINCT "
+            "SELECT * FROM b WHERE x OR y)",
+            False,
+        ),
+        (f"WHERE (SELECT {BOUNDS} EXCEPT DISTINCT SELECT x OR y)", False),
+    ],
+    ids=[
+        "star_except",
+        "qualified_star_except",
+        "set_op_except_distinct",
+        "set_op_except_distinct_projection",
+    ],
+)
+def test_star_except_in_nested_projection(query, has_or):
+  assert check.has_or_bypassing_time_bound(query) == has_or
+
+
+@pytest.mark.parametrize(
+    ("query", "has_or"),
+    [
+        (f"WHERE {BOUNDS} AND status = '''it's OR TRUE'''", False),
+        (f'WHERE {BOUNDS} AND status = """a"b OR TRUE"""', False),
+        (
+            f"WHERE {BOUNDS} AND a = '''it's''' OR TRUE AND b = '''don't'''",
+            True,
+        ),
+        (
+            f'WHERE {BOUNDS} AND a = """x"y""" OR TRUE AND b = """p"q"""',
+            True,
+        ),
+    ],
+    ids=[
+        "single_triple_quoted_safe",
+        "double_triple_quoted_safe",
+        "single_triple_quoted_bypass",
+        "double_triple_quoted_bypass",
+    ],
+)
+def test_triple_quoted_literals_with_embedded_quotes(query, has_or):
+  assert check.has_or_bypassing_time_bound(query) == has_or
+
+
+def test_nested_is_distinct_from_keeps_projection_open():
+  query = (
+      f"WHERE (SELECT status IS DISTINCT FROM 'ok' AND {BOUNDS} OR TRUE"
+      " FROM UNNEST([1]))"
+  )
+  assert check.has_or_bypassing_time_bound(query) is True
+
+
 def test_readme_documents_or_true():
   """Keep the check and its limitations visible to editors of the SQL."""
 
   readme = (PUBLIC_DEMO_QUERIES / "README.md").read_text(encoding="utf-8")
   assert "rejects an `OR`" in readme
   assert "`HAVING`, or `QUALIFY`" in readme
-  assert "Such a query must still fail review" in readme
+  assert "nested `FROM` expression" in readme
+  assert "Bypasses that pass lint must still fail review." in readme

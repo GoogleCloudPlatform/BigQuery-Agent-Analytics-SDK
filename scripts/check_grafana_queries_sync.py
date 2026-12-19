@@ -145,7 +145,7 @@ _SQL_QUOTED_OR_COMMENT = re.compile(
     r'|"(?:\\.|""|[^"\\])*"'
     r"|`(?:\\[\s\S]|[^`\\])*`"
     r"|/\*[\s\S]*?\*/"
-    r"|(?:--|#)[^\n]*"
+    r"|(?:--|#)[^\r\n]*"
 )
 # Match each canonical predicate as one token, even after a table qualifier.
 # Consume the decimal point in a number so it cannot introduce a field.
@@ -456,7 +456,15 @@ def _filter_has_disjunction(tokens: list[str], start: int) -> bool:
       # A set operation starts a new projected expression at the same depth.
       groups[-1] = index
       queries[-1] = (depth, False)
-    elif token in _CLAUSE_BOUNDARIES or (
+    elif (
+        token in _CLAUSE_BOUNDARIES
+        and not (
+            token == "EXCEPT"
+            and tokens[index - 1] in ("*", ".*")
+            and index + 1 < len(tokens)
+            and tokens[index + 1] == "("
+        )
+    ) or (
         depth == query_depth
         and token == "FROM"
         and tokens[index - 1] != "DISTINCT"

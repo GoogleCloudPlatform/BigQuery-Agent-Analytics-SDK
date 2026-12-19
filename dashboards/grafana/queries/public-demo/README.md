@@ -29,8 +29,10 @@ Two reasons, both about keeping things simple:
 > flag a qualified inner bound under an outer disjunction. It does not resolve
 > aliases or prove partition pruning. A bypass without `OR`, such as
 > `NOT (<bound>)` or `IF(TRUE, TRUE, <bound>)`, still passes, and
-> `((<bound>) OR TRUE) AND FALSE` is rejected although it is safe.
-> Such a query must still fail review.
+> `((<bound>) OR TRUE) AND FALSE` is rejected although it is safe. As a known
+> limitation, an `OR` inside a nested `FROM` expression (for example,
+> `WHERE EXISTS (SELECT 1 FROM UNNEST([<bounds> OR TRUE]) AS v WHERE v)`) is
+> also not caught. Bypasses that pass lint must still fail review.
 > Formatting, style, and edge cases are review's job, not CI's.
 
 ## Conventions for every file in this directory
