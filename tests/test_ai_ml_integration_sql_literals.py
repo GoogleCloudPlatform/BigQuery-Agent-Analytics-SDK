@@ -34,6 +34,7 @@ import pytest
 from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
 from bigquery_agent_analytics.ai_ml_integration import BigQueryAIClient
 from bigquery_agent_analytics.ai_ml_integration import EmbeddingSearchClient
+from tests.test_judge_sql_literals import _CONNECTION_PAYLOADS
 from tests.test_judge_sql_literals import _ENDPOINT_PAYLOADS
 from tests.test_judge_sql_literals import _LEGACY_MODEL_PAYLOADS
 from tests.test_judge_sql_literals import _token_after
@@ -76,8 +77,21 @@ def _generate_with_call_endpoint(bq, value):
   asyncio.run(_ai_client(bq).generate_text("hello", endpoint=value))
 
 
+def _generate_with_client_connection(bq, value):
+  asyncio.run(_ai_client(bq, connection_id=value).generate_text("hello"))
+
+
+def _generate_with_call_connection(bq, value):
+  asyncio.run(_ai_client(bq).generate_text("hello", connection_id=value))
+
+
 def _embed_with_endpoint(bq, value):
   ai = _ai_client(bq, embedding_endpoint=value)
+  asyncio.run(ai.generate_embeddings(["hello"]))
+
+
+def _embed_with_connection(bq, value):
+  ai = _ai_client(bq, connection_id=value)
   asyncio.run(ai.generate_embeddings(["hello"]))
 
 
@@ -151,6 +165,25 @@ _MODEL_SINKS = {
     ),
 }
 
+# Each way a connection reaches an AI function's single-quoted literal.
+_CONNECTION_SINKS = {
+    "generate_text-client_connection": (
+        _generate_with_client_connection,
+        ",\n        model_params => JSON '",
+        "my-project.us.connection",
+    ),
+    "generate_text-call_connection": (
+        _generate_with_call_connection,
+        ",\n        model_params => JSON '",
+        "my-project.us.connection",
+    ),
+    "generate_embeddings-connection": (
+        _embed_with_connection,
+        "\n    ).result AS embedding\n",
+        "my-project.us.connection",
+    ),
+}
+
 
 def _sent_sql(send, value):
   """The one query *send* sends with *value* in place."""
@@ -205,6 +238,32 @@ class TestModelReferences:
   def test_valid_model_reference_renders_unchanged(self, send, then, valid):
     sql = _sent_sql(send, valid)
     assert f"MODEL `{valid}`{then}" in sql
+
+
+@pytest.mark.parametrize(
+    "send,then,valid",
+    list(_CONNECTION_SINKS.values()),
+    ids=list(_CONNECTION_SINKS),
+)
+class TestConnectionLiterals:
+  """``connection_id => '...'`` stays one string literal."""
+
+  @pytest.mark.parametrize(
+      "connection_id",
+      list(_CONNECTION_PAYLOADS.values()),
+      ids=list(_CONNECTION_PAYLOADS),
+  )
+  def test_connection_stays_one_string_literal(
+      self, send, then, valid, connection_id
+  ):
+    sql = _sent_sql(send, connection_id)
+    value, end = _token_after(sql, "connection_id => ")
+    assert value == connection_id.strip()
+    assert sql[end:].startswith(then)
+
+  def test_valid_connection_renders_unchanged(self, send, then, valid):
+    sql = _sent_sql(send, valid)
+    assert f"connection_id => '{valid}'{then}" in sql
 
 
 def test_batch_evaluator_audit_payload_renders_escaped():
