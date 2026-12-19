@@ -99,6 +99,14 @@ OPTIONS (
 )
 AS r"""
 import json
+import math
+
+def _has_response_value(value):
+    if value is None:
+        return False
+    if isinstance(value, float) and math.isnan(value):
+        return False
+    return bool(value)
 
 def bqaa_extract_response_text(content_json):
     if not content_json:
@@ -107,15 +115,15 @@ def bqaa_extract_response_text(content_json):
         content = json.loads(content_json)
     except (json.JSONDecodeError, TypeError):
         return str(content_json) if content_json else None
+    if isinstance(content, float) and not math.isfinite(content):
+        return content_json
     if not isinstance(content, dict):
-        return str(content) if content else None
-    return (
-        content.get("response")
-        or content.get("text_summary")
-        or content.get("text")
-        or content.get("raw")
-        or None
-    )
+        return str(content) if _has_response_value(content) else None
+    for key in ("response", "text_summary", "text", "raw"):
+        value = content.get(key)
+        if _has_response_value(value):
+            return value
+    return None
 """;
 
 -- Normalize event_type to a high-level category (llm, tool, tool_error, user, agent, compaction, workflow, other).

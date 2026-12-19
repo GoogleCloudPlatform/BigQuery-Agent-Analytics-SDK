@@ -33,6 +33,7 @@ import pytest
 
 from bigquery_agent_analytics.evaluators import SystemEvaluator
 from bigquery_agent_analytics.udf_kernels import extract_response_text
+from bigquery_agent_analytics.udf_kernels import extract_response_text_from_dict
 from bigquery_agent_analytics.udf_kernels import is_error_event
 from bigquery_agent_analytics.udf_kernels import score_cost
 from bigquery_agent_analytics.udf_kernels import score_error_rate
@@ -150,6 +151,54 @@ class TestExtractResponseText:
 
   def test_array_json(self):
     assert extract_response_text("[1,2,3]") == "[1, 2, 3]"
+
+  def test_nan_response_falls_through(self):
+    content = {"response": float("nan"), "text": "fallback"}
+
+    assert extract_response_text_from_dict(content) == "fallback"
+    assert extract_response_text('{"response": NaN, "text": "fallback"}') == (
+        "fallback"
+    )
+
+  def test_all_response_keys_missing(self):
+    content = {
+        "response": None,
+        "text_summary": float("nan"),
+        "text": None,
+        "raw": float("nan"),
+    }
+
+    assert extract_response_text_from_dict(content) is None
+
+  @pytest.mark.parametrize("value", [0, "", False])
+  def test_falsy_response_behavior_is_unchanged(self, value):
+    content = {"response": value, "text": "fallback"}
+
+    assert extract_response_text_from_dict(content) == "fallback"
+
+  def test_top_level_nan_is_missing(self):
+    assert extract_response_text_from_dict(float("nan")) is None
+
+  @pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity"])
+  def test_bare_json_constant_stays_text(self, text):
+    # Same as the trace loaders: a bare constant is text, not a number.
+    assert extract_response_text(text) == text
+
+  def test_ambiguous_truth_value_still_raises(self):
+    np = pytest.importorskip("numpy")
+    content = {"response": np.array(["a", "b"]), "text": "fallback"}
+
+    with pytest.raises(ValueError):
+      extract_response_text_from_dict(content)
+
+  def test_pandas_and_numpy_missing_values(self):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+
+    for missing in (pd.NA, pd.NaT, np.float64("nan")):
+      content = {"response": missing, "text": "fallback"}
+      assert extract_response_text_from_dict(content) == "fallback"
+    assert extract_response_text_from_dict(pd.NA) is None
 
 
 # ------------------------------------------------------------------ #

@@ -70,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now passed to `AI.GENERATE`, and the client's connection to `AI.EMBED`;
   before, both were accepted and silently ignored. A non-string connection is
   rejected and a blank one is treated as unset.
+- **Response-text extraction skips missing candidates (#631)** —
+  `extract_response_text_from_dict()` and the `bqaa_extract_response_text`
+  UDF now fall through from a NaN or `pd.NA` candidate to the next key instead
+  of returning NaN or raising; other falsy values fall through as before. The
+  string wrapper and the UDF return a top-level non-finite JSON number (bare
+  `NaN`, `Infinity`) as its text, matching the trace loaders. Re-register the
+  Python UDF to update deployed copies.
 - **Bare non-standard JSON constants remain trace response text (#631)** —
   A content value that is exactly a bare `NaN`, `Infinity`, or `-Infinity`
   now keeps its text instead of being treated as missing.
