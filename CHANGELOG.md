@@ -65,6 +65,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`AggregateGrader` honors per-grader `weight=` and rejects invalid weights/scores (#916)** —
+  weights passed to `add_system_grader`, `add_code_grader`, `add_llm_grader`,
+  `add_performance_grader`, and `add_custom_grader` are now applied by
+  `WeightedStrategy` when a grader is not explicitly overridden in
+  `WeightedStrategy(weights=...)`. Negative, boolean, or non-finite weights and
+  thresholds raise `ValueError`, zero total weight fails closed even at
+  `threshold=0.0`, and non-finite scores in `GraderResult.scores` fail closed
+  across `WeightedStrategy`, `BinaryStrategy`, `MajorityStrategy`, and
+  `AggregateGrader._run_grader()`.
 - **`BigQueryAIClient` uses its `connection_id` (#898)** — the client's
   connection (or the per-call `generate_text(connection_id=...)` override) is
   now passed to `AI.GENERATE`, and the client's connection to `AI.EMBED`;
