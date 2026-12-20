@@ -21837,7 +21837,16 @@ def _is_pem_status_digits_before_diagnostic(
     return False
   if _PEM_STATUS_DIAGNOSTIC_ASCII_RE.fullmatch(next_line) is None:
     return False
-  if len([token for token in next_line.split(" ") if token]) < 2:
+  if (
+      len(
+          [
+              token
+              for token in next_line.split(" ")
+              if any(character.isalnum() for character in token)
+          ]
+      )
+      < 2
+  ):
     return False
   return _PEM_STATUS_DIAGNOSTIC_RE.search(next_line) is not None
 
@@ -22246,7 +22255,6 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
           tail_suffix = extra
           break
         if kind == "TINY_TAIL":
-          previous_last_consumed = last_consumed
           last_consumed = k
           p2 = k + 1
           while p2 < n and isinstance(items[p2], str) and not items[p2].strip():
@@ -22260,7 +22268,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
           elif k + 1 < n and isinstance(items[k + 1], str):
             next_line = _bounded_raw_line(items[k + 1], 0)
             if _is_pem_status_digits_before_diagnostic(items[k], next_line):
-              last_consumed = previous_last_consumed
+              last_consumed = k - 1
           break
         if kind == "CONT":
           last_consumed = k
@@ -22744,8 +22752,6 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
         if _is_pem_truncated_cont_line(line_text, saw_body=saw_body):
           s = line_text.strip()
           is_tiny_tail = _is_pem_unpadded_short_token(s)
-          previous_last_end = last_end
-          previous_stop_pos = stop_pos
           if _PEM_RFC1421_HDR_RE.match(s) is None:
             saw_body = True
           last_end = l_end
@@ -22774,8 +22780,10 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
             if raw_start and raw_end:
               next_line = _bounded_raw_line(text, nxt_pos)
               if _is_pem_status_digits_before_diagnostic(s, next_line):
-                last_end = previous_last_end
-                stop_pos = previous_stop_pos
+                last_end = cur_pos - (
+                    2 if text[cur_pos - 2 : cur_pos] == "\r\n" else 1
+                )
+                stop_pos = cur_pos
             break
           cur_pos = nxt_pos
           continue
