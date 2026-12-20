@@ -71,6 +71,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`AggregateGrader` honors per-grader `weight=` and rejects invalid weights/scores (#916)** —
+  weights passed to `add_system_grader`, `add_code_grader`, `add_llm_grader`,
+  `add_performance_grader`, and `add_custom_grader` are now applied by
+  `WeightedStrategy` when a grader is not explicitly overridden in
+  `WeightedStrategy(weights=...)`, also when a `WeightedStrategy` subclass
+  forwards the results (or a shallow copy of them) to `super().aggregate()`;
+  `WeightedStrategy` now copies the `weights` mapping it is given. A weight
+  must be a finite, non-negative `numbers.Real` and a threshold a finite
+  `numbers.Real` of either sign (for example `fractions.Fraction`; `bool` is
+  rejected). Other weights and thresholds raise `ValueError`, including values
+  too large for `float` such as `10**400` and negative weights that round to
+  `-0.0`. Zero total weight fails closed even at `threshold=0.0`, and
+  non-finite scores in `GraderResult.scores` fail closed across
+  `WeightedStrategy`, `BinaryStrategy`, `MajorityStrategy`, and
+  `AggregateGrader._run_grader()`. With `WeightedStrategy`, a positively
+  weighted grader that reports non-finite or overflowing scores, or that in
+  `AggregateGrader.evaluate()` raises, returns no `GraderResult`, or has its
+  result sanitized (including an invalid `PerformanceEvaluator` run), fails
+  the verdict at any threshold, including `threshold <= 0.0`, while
+  `final_score` stays finite. A custom grader's result with non-finite scores
+  keeps its `GraderResult` subclass and extra fields when it is marked failed.
 - **Vector search handles unusable embeddings and invalid limits (#898)** —
   `EmbeddingSearchClient` excludes empty, zero-norm, or
   dimension-mismatched stored vectors, filters null, NaN, and infinite
