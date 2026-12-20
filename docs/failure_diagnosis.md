@@ -52,7 +52,7 @@ the same way on every backend.
 - **`BigQueryJudgeBackend`** (built in; start here) keeps trace text in the project.
   - A Gemini endpoint runs through `AI.GENERATE`, with an optional
     `connection_id` and the reply schema as `output_schema`. The
-    endpoint can be a model name (`gemini-2.5-flash`), a Vertex AI
+    endpoint can be a model name (`gemini-3.8-flash`), a Vertex AI
     `https://` URL or a `projects/.../models/...` resource name.
   - `AI.GENERATE` only accepts Gemini endpoints. To judge with another
     model family and stay in BigQuery, create a remote model over a

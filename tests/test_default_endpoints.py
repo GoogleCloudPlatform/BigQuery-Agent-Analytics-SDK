@@ -92,6 +92,7 @@ def test_retired_runtime_default_uses_shared_endpoint(
     default_getter,
 ) -> None:
   """Each item 1 SDK entry point uses the one shared default."""
+  assert DEFAULT_ENDPOINT == "gemini-3.8-flash"
   assert default_getter() == DEFAULT_ENDPOINT
 
 

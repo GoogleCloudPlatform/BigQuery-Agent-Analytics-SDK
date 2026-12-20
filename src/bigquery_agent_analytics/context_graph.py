@@ -1039,9 +1039,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
   def _resolve_endpoint(self) -> str:
     """Resolves the AI.GENERATE endpoint to a full Vertex AI URL.
 
-    Short model names like ``gemini-2.5-flash`` work for older models,
-    but newer models (Gemini 3.x+) require the full Vertex AI endpoint
-    URL.  This method converts short names to full URLs when necessary.
+    Short model names like ``gemini-3.8-flash`` are expanded to the
+    global publisher URL.  Full ``https://`` URLs are returned unchanged.
 
     Raises:
         ValueError: If the endpoint looks like a legacy BQ ML model

@@ -97,6 +97,55 @@ def _install_mock_bigframes():
   return modules, mock_bpd, mock_bbq
 
 
+def _generated_endpoint(
+    method_name,
+    *,
+    endpoint=DEFAULT_ENDPOINT,
+    dataframe_location=None,
+    fallback_location=None,
+):
+  """Runs one evaluator method and returns its generated endpoint."""
+  modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+  input_column = (
+      "trace_text" if method_name == "evaluate_sessions" else "transcript"
+  )
+  mock_df = _FakeDataFrame(
+      {
+          "session_id": ["s1"],
+          input_column: _FakeTextSeries(["transcript"]),
+      }
+  )
+  if dataframe_location is not None:
+    mock_df.bqclient = MagicMock(location=dataframe_location)
+  mock_bpd.options.bigquery.location = fallback_location
+  mock_bpd.read_gbq = MagicMock(return_value=mock_df)
+  mock_bbq.ai.generate = MagicMock(
+      return_value=_FakeStructSeries(
+          {
+              "score": [8],
+              "justification": ["good"],
+              "goal_categories": [["test"]],
+              "outcome": ["success"],
+              "satisfaction": ["high"],
+              "friction_types": [[]],
+              "session_type": ["qa"],
+              "agent_effectiveness": [8],
+              "primary_success": [True],
+              "key_topics": [["test"]],
+              "summary": ["done"],
+          }
+      )
+  )
+
+  with patch.dict(sys.modules, modules):
+    evaluator = BigFramesEvaluator(
+        project_id="proj", dataset_id="ds", endpoint=endpoint
+    )
+    getattr(evaluator, method_name)()
+
+  return mock_bbq.ai.generate.call_args.kwargs["endpoint"], evaluator
+
+
 class _FakeTextSeries:
   """Minimal string Series stub supporting ``str + series``."""
 
@@ -214,6 +263,73 @@ class _FakeStructSeries:
 
 class TestBigFramesEvaluatorEvaluate:
   """Tests for BigFramesEvaluator.evaluate_sessions()."""
+
+  @pytest.mark.parametrize(
+      ("method_name", "location"),
+      [
+          ("evaluate_sessions", "asia-south1"),
+          ("evaluate_sessions", "AsIa-SoUtH1"),
+          ("extract_facets", "asia-south1"),
+          ("extract_facets", "AsIa-SoUtH1"),
+      ],
+  )
+  def test_default_endpoint_expands_in_asia_south1(self, method_name, location):
+    endpoint, evaluator = _generated_endpoint(
+        method_name, dataframe_location=location
+    )
+
+    assert endpoint == (
+        "https://aiplatform.googleapis.com/v1/projects/proj/"
+        "locations/global/publishers/google/models/gemini-3.8-flash"
+    )
+    assert evaluator.endpoint == DEFAULT_ENDPOINT
+
+  @pytest.mark.parametrize("location", ["US", "EU", "unknown-location"])
+  def test_default_endpoint_stays_short_outside_asia_south1(self, location):
+    endpoint, _ = _generated_endpoint(
+        "evaluate_sessions", dataframe_location=location
+    )
+
+    assert endpoint == DEFAULT_ENDPOINT
+
+  @pytest.mark.parametrize(
+      "endpoint",
+      [
+          "https://example.test/v1/projects/p/locations/global/models/m",
+          "gemini-2.5-flash",
+      ],
+  )
+  def test_explicit_endpoint_is_unchanged_in_asia_south1(self, endpoint):
+    generated_endpoint, _ = _generated_endpoint(
+        "evaluate_sessions",
+        endpoint=endpoint,
+        dataframe_location="asia-south1",
+    )
+
+    assert generated_endpoint == endpoint
+
+  @pytest.mark.parametrize(
+      "dataframe_location",
+      [None, "", MagicMock()],
+      ids=["missing", "blank", "non-string"],
+  )
+  def test_location_falls_back_to_bigframes_option(self, dataframe_location):
+    endpoint, _ = _generated_endpoint(
+        "evaluate_sessions",
+        dataframe_location=dataframe_location,
+        fallback_location="asia-south1",
+    )
+
+    assert endpoint.endswith("/models/gemini-3.8-flash")
+
+  def test_dataframe_location_precedes_bigframes_option(self):
+    endpoint, _ = _generated_endpoint(
+        "evaluate_sessions",
+        dataframe_location="US",
+        fallback_location="asia-south1",
+    )
+
+    assert endpoint == DEFAULT_ENDPOINT
 
   def test_evaluate_sessions(self):
     """Test evaluate_sessions unpacks struct Series and forwards connection_id."""
