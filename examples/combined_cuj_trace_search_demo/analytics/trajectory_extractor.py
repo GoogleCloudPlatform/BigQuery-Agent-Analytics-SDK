@@ -21968,6 +21968,37 @@ def _scan_pem_truncated_lines(
 
 
 _PEM_LINE_END_CHARS = ("\n", "\r", "\u2028", "\u2029")
+_PEM_CONTROL_LINE_END_CHARS = "\v\f\x1c\x1d\x1e\x85"
+_PEM_SPLITLINE_END_CHARS = (
+    *_PEM_LINE_END_CHARS,
+    *_PEM_CONTROL_LINE_END_CHARS,
+)
+
+
+def _scan_pem_truncated_outer_line(
+    line: str, *, saw_body: bool = False
+) -> tuple[int, bool, bool, bool, bool]:
+  """Scans control-separated segments within one outer PEM line."""
+  if not any(c in line for c in _PEM_CONTROL_LINE_END_CHARS):
+    return 0, False, bool(line.strip()), saw_body, False
+  sub_lines = line.splitlines(keepends=True)
+  last, saw_footer, has_trailing, saw_body = _scan_pem_truncated_lines(
+      sub_lines, 0, initial_saw_body=saw_body
+  )
+  if last < 0:
+    return 0, saw_footer, has_trailing, saw_body, False
+  consumed = sum(len(part) for part in sub_lines[: last + 1])
+  last_line = sub_lines[last]
+  terminal_tiny_tail = (
+      not saw_footer
+      and not has_trailing
+      and _is_pem_unpadded_short_token(last_line.strip())
+  )
+  if last_line.endswith("\r\n"):
+    consumed -= 2
+  elif last_line and last_line[-1] in _PEM_SPLITLINE_END_CHARS:
+    consumed -= 1
+  return consumed, saw_footer, has_trailing, saw_body, terminal_tiny_tail
 
 
 def _pem_chunk_bounds(chunk: str) -> tuple[bool, int]:
@@ -22005,7 +22036,10 @@ def _has_non_ws(text: str, start: int) -> bool:
 
 
 def _scan_pem_truncated_tail_offset(
-    text: str, start: int
+    text: str,
+    start: int,
+    *,
+    _line0_span: tuple[int, int, str] | None = None,
 ) -> tuple[int, bool, bool, str, bool]:
   """Scans multiline truncated PEM tail from ``start`` in O(consumed_bytes).
 
@@ -22015,7 +22049,10 @@ def _scan_pem_truncated_tail_offset(
   if start >= n:
     return n, False, False, "", False
   # Advance past rest of BEGIN line (line 0).
-  _, pos, last_sep = _iter_pem_line_spans(text, start)
+  if _line0_span is None:
+    _, pos, last_sep = _iter_pem_line_spans(text, start)
+  else:
+    _, pos, last_sep = _line0_span
   saw_body = False
   last_consumed_sep = last_sep
   consumed_any = False
@@ -22023,6 +22060,15 @@ def _scan_pem_truncated_tail_offset(
   while pos < n:
     line_end, next_pos, line_sep = _iter_pem_line_spans(text, pos)
     line = text[pos:line_end]
+    m_begin = _PEM_BEGIN_RE.search(line)
+    if m_begin is not None:
+      consumed, _, has_trailing, saw_body, _ = _scan_pem_truncated_outer_line(
+          line[: m_begin.start()], saw_body=saw_body
+      )
+      if consumed and not has_trailing:
+        if line[consumed] in _PEM_CONTROL_LINE_END_CHARS:
+          return pos + consumed + 1, False, True, line[consumed], saw_body
+        return pos + consumed, False, True, "", saw_body
     if _is_pem_truncated_end_line(line):
       return next_pos, True, _has_non_ws(text, next_pos), line_sep, saw_body
     if _is_pem_truncated_cont_line(line, saw_body=saw_body):
@@ -22057,7 +22103,9 @@ def _scan_pem_truncated_tail_offset(
         l2_end, n2_pos, _ = _iter_pem_line_spans(text, p2)
         cand = text[p2:l2_end]
         if cand.strip():
-          nxt_line = cand
+          nxt_line = next(
+              (part for part in cand.splitlines() if part.strip()), cand
+          )
           break
         p2 = n2_pos
       if nxt_line is not None and _is_strong_pem_body_or_end(nxt_line):
@@ -22067,10 +22115,58 @@ def _scan_pem_truncated_tail_offset(
         resume_after = next_pos
         pos = next_pos
         continue
+    consumed, saw_footer, has_trailing, saw_body, terminal_tiny_tail = (
+        _scan_pem_truncated_outer_line(line, saw_body=saw_body)
+    )
+    if consumed:
+      consumed_any = True
+      if has_trailing:
+        sep = line[consumed]
+        return pos + consumed + 1, saw_footer, True, sep, saw_body
+      if saw_footer:
+        return next_pos, True, _has_non_ws(text, next_pos), line_sep, saw_body
+      if terminal_tiny_tail:
+        p2 = next_pos
+        while p2 < n:
+          l2_end, n2_pos, l2_sep = _iter_pem_line_spans(text, p2)
+          l2 = text[p2:l2_end]
+          if not l2.strip():
+            p2 = n2_pos
+            continue
+          if _is_pem_truncated_end_line(l2):
+            return n2_pos, True, _has_non_ws(text, n2_pos), l2_sep, saw_body
+          return next_pos, False, True, line_sep, saw_body
+        return n, False, False, "", saw_body
+      last_consumed_sep = line_sep
+      resume_after = next_pos
+      pos = next_pos
+      continue
     if not consumed_any:
       return pos, False, True, last_sep, saw_body
     return resume_after, False, True, last_consumed_sep, saw_body
   return n, False, False, "", saw_body
+
+
+def _scan_pem_truncated_tail_cached(
+    text: str,
+    start: int,
+    cached: (
+        tuple[
+            int,
+            tuple[int, bool, bool, str, bool],
+        ]
+        | None
+    ),
+) -> tuple[
+    tuple[int, bool, bool, str, bool],
+    tuple[int, tuple[int, bool, bool, str, bool]],
+]:
+  """Reuses a tail scan for BEGIN markers ending on the same first line."""
+  if cached is not None and start <= cached[0]:
+    return cached[1], cached
+  line0_span = _iter_pem_line_spans(text, start)
+  result = _scan_pem_truncated_tail_offset(text, start, _line0_span=line0_span)
+  return result, (line0_span[0], result)
 
 
 def _classify_pem_array_cont_elem(
@@ -22094,14 +22190,20 @@ def _classify_pem_array_cont_elem(
         last_sub = sub_lines[sub_last]
         sep = (
             last_sub[-1]
-            if last_sub and last_sub[-1] in _PEM_LINE_END_CHARS
+            if last_sub and last_sub[-1] in _PEM_SPLITLINE_END_CHARS
             else "\n"
         )
-        suffix = rem if rem.startswith(_PEM_LINE_END_CHARS) else sep + rem
+        suffix = rem if rem.startswith(_PEM_SPLITLINE_END_CHARS) else sep + rem
         return "TAIL", suffix, sub_saw_body
       return ("END" if saw_footer else "CONT"), "", sub_saw_body
     return ("STOP" if has_trailing else "BLANK"), "", False
-  if _PEM_BEGIN_RE.search(elem) is not None:
+  m_begin = _PEM_BEGIN_RE.search(elem)
+  if m_begin is not None:
+    consumed, _, _, saw_body, _ = _scan_pem_truncated_outer_line(
+        elem[: m_begin.start()], saw_body=saw_body
+    )
+    if consumed:
+      return "TAIL", elem[consumed:], saw_body
     return "BEGIN", "", False
   if _is_pem_truncated_end_line(elem):
     return "END", "", False
@@ -22120,11 +22222,18 @@ def _classify_pem_array_cont_elem(
               (ln for ln in next_non_empty_elem.splitlines() if ln.strip()),
               "",
           )
-          if any(c in next_non_empty_elem for c in _PEM_LINE_END_CHARS)
-          else next_non_empty_elem
       )
   ):
     return "CONT", "", True
+  consumed, saw_footer, has_trailing, sub_saw_body, terminal_tiny_tail = (
+      _scan_pem_truncated_outer_line(elem, saw_body=saw_body)
+  )
+  if consumed:
+    if has_trailing:
+      return "TAIL", elem[consumed:], sub_saw_body
+    if terminal_tiny_tail:
+      return "TINY_TAIL", "", sub_saw_body
+    return ("END" if saw_footer else "CONT"), "", sub_saw_body
   return "STOP", "", False
 
 
@@ -22159,6 +22268,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
     parts: list[str] = []
     cur_chunk = item
     chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
+    tail_scan_cache = None
     scan_off = 0
     next_idx = i + 1
     while True:
@@ -22196,6 +22306,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
             parts.append("[REDACTED]")
             cur_chunk = elem_j
             chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
+            tail_scan_cache = None
             scan_off = m_end.end()
             next_idx = j + 1
             matched_end = True
@@ -22206,11 +22317,13 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
       if matched_end:
         continue
 
-      tail_start, saw_footer, has_trailing, sep, tail_saw_body = (
-          _scan_pem_truncated_tail_offset(cur_chunk, m_begin.end())
-          if m_begin.end() <= chunk_last_eol
-          else (len(cur_chunk), False, False, "", False)
-      )
+      if m_begin.end() <= chunk_last_eol:
+        tail_result, tail_scan_cache = _scan_pem_truncated_tail_cached(
+            cur_chunk, m_begin.end(), tail_scan_cache
+        )
+      else:
+        tail_result = (len(cur_chunk), False, False, "", False)
+      tail_start, saw_footer, has_trailing, sep, tail_saw_body = tail_result
       if has_trailing:
         parts.append("[REDACTED]")
         if (
@@ -22283,6 +22396,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
       if tail_suffix:
         cur_chunk = tail_suffix
         chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
+        tail_scan_cache = None
         scan_off = 0
         continue
       break
@@ -22505,6 +22619,7 @@ def _scrub_json_array_pem_spans(text: str) -> str:
     cur_parts: list[str] = []
     cur_chunk = cur_val
     chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
+    tail_scan_cache = None
     scan_off = 0
     while True:
       m_begin = _PEM_BEGIN_RE.search(cur_chunk, scan_off)
@@ -22544,6 +22659,7 @@ def _scrub_json_array_pem_spans(text: str) -> str:
             cur_parts.append("[REDACTED]")
             cur_chunk = e_val
             chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
+            tail_scan_cache = None
             scan_off = m_end.end()
             cur_end = e_end
             matched_end = True
@@ -22554,11 +22670,13 @@ def _scrub_json_array_pem_spans(text: str) -> str:
       if matched_end:
         continue
 
-      tail_start, saw_footer, has_trailing, sep, tail_saw_body = (
-          _scan_pem_truncated_tail_offset(cur_chunk, m_begin.end())
-          if m_begin.end() <= chunk_last_eol
-          else (len(cur_chunk), False, False, "", False)
-      )
+      if m_begin.end() <= chunk_last_eol:
+        tail_result, tail_scan_cache = _scan_pem_truncated_tail_cached(
+            cur_chunk, m_begin.end(), tail_scan_cache
+        )
+      else:
+        tail_result = (len(cur_chunk), False, False, "", False)
+      tail_start, saw_footer, has_trailing, sep, tail_saw_body = tail_result
       if has_trailing:
         cur_parts.append("[REDACTED]")
         if (
@@ -22641,6 +22759,7 @@ def _scrub_json_array_pem_spans(text: str) -> str:
       if tail_suffix:
         cur_chunk = tail_suffix
         chunk_has_end, chunk_last_eol = _pem_chunk_bounds(cur_chunk)
+        tail_scan_cache = None
         scan_off = 0
         continue
       break
@@ -22726,8 +22845,35 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
         hit_quote = True
         stop_pos = last_end
       else:
-        hit_quote = True
-        stop_pos = last_end
+        consumed, saw_footer, has_trailing, saw_body, terminal_tiny_tail = (
+            _scan_pem_truncated_outer_line(rest)
+        )
+        if consumed:
+          last_end += consumed
+          if has_trailing:
+            stop_pos = last_end + 1
+            hit_quote = True
+          elif saw_footer:
+            stop_pos = line_end
+            hit_quote = True
+          elif terminal_tiny_tail:
+            p2 = next_pos
+            while p2 < n:
+              l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(text, p2)
+              l2_txt = text[p2:l2_end]
+              if not l2_txt.strip() and not l2_hq:
+                p2 = n2_pos
+                continue
+              if _is_pem_truncated_end_line(l2_txt):
+                last_end = p2 + len(l2_txt.rstrip(" \t"))
+                stop_pos = last_end
+              break
+            hit_quote = True
+          else:
+            last_end = line_end
+        else:
+          hit_quote = True
+          stop_pos = last_end
 
     if not hit_quote and m_same_end is None:
       cur_pos = next_pos
@@ -22743,6 +22889,12 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
           stop_pos = last_end
           break
         if m_next_b is not None:
+          before_begin = line_text[: m_next_b.start()]
+          consumed, _, _, saw_body, _ = _scan_pem_truncated_outer_line(
+              before_begin, saw_body=saw_body
+          )
+          if consumed:
+            last_end = cur_pos + consumed
           stop_pos = cur_pos + m_next_b.start()
           break
         if _is_pem_truncated_end_line(line_text):
@@ -22800,7 +22952,9 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
             l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(text, p2)
             cand = text[p2:l2_end]
             if cand.strip():
-              nxt_line = cand
+              nxt_line = next(
+                  (part for part in cand.splitlines() if part.strip()), cand
+              )
               break
             if l2_hq:
               break
@@ -22811,6 +22965,36 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
             stop_pos = nxt_pos
             cur_pos = nxt_pos
             continue
+        consumed, saw_footer, has_trailing, saw_body, terminal_tiny_tail = (
+            _scan_pem_truncated_outer_line(line_text, saw_body=saw_body)
+        )
+        if consumed:
+          last_end = cur_pos + consumed
+          if has_trailing:
+            stop_pos = last_end + 1
+            break
+          if saw_footer:
+            stop_pos = l_end
+            break
+          if terminal_tiny_tail:
+            p2 = nxt_pos
+            while p2 < n:
+              l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(text, p2)
+              l2_txt = text[p2:l2_end]
+              if not l2_txt.strip() and not l2_hq:
+                p2 = n2_pos
+                continue
+              if _is_pem_truncated_end_line(l2_txt):
+                last_end = p2 + len(l2_txt.rstrip(" \t"))
+                stop_pos = last_end
+              break
+            break
+          last_end = l_end
+          stop_pos = nxt_pos
+          if l_hit_quote:
+            break
+          cur_pos = nxt_pos
+          continue
         stop_pos = nxt_pos
         break
 

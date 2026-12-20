@@ -26427,6 +26427,313 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertLess(dt_lg, 2.5)
         self.assertLess(dt_lg / max(dt_sm, 0.01), 6.0)
 
+  def test_pem_control_line_separators(self):
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body_1 = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    body_2 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"
+    diagnostic = "ERROR: fake key rejected"
+    separators = (
+        ("vertical_tab", "\v"),
+        ("form_feed", "\f"),
+        ("file_separator", "\x1c"),
+        ("group_separator", "\x1d"),
+        ("record_separator", "\x1e"),
+        ("next_line", "\x85"),
+    )
+    for label, separator in separators:
+      raw = separator.join((begin, body_1, body_2, diagnostic))
+      expected = "[REDACTED]" + separator + diagnostic
+      with self.subTest(control_boundary=label):
+        split_value = separator.join((body_1, body_2, diagnostic))
+        cases = (
+            (te_mod.scrub_sensitive_text(raw), expected),
+            (te_mod.scrub_sensitive_data({"log": raw}), {"log": expected}),
+            (te_mod.scrub_sensitive_data([begin, split_value]), [expected]),
+            (
+                json.loads(
+                    te_mod.scrub_sensitive_text(
+                        json.dumps([begin, split_value])
+                    )
+                ),
+                [expected],
+            ),
+        )
+        for actual, wanted in cases:
+          self.assertEqual(actual, wanted)
+        status_raw = separator.join(
+            (begin, body_1, "404", "Error: fake key rejected")
+        )
+        self.assertEqual(
+            te_mod.scrub_sensitive_text(status_raw),
+            "[REDACTED]" + separator + "Error: fake key rejected",
+        )
+
+    self.assertEqual(
+        te_mod.scrub_sensitive_text(
+            "\f".join((begin, body_1, "-----END PRIV", diagnostic))
+        ),
+        "[REDACTED]\f" + diagnostic,
+    )
+    mixed = [begin, body_1 + "\f" + body_2 + "\n" + body_1, diagnostic]
+    self.assertEqual(
+        te_mod.scrub_sensitive_data(mixed), ["[REDACTED]", diagnostic]
+    )
+    self.assertEqual(
+        json.loads(te_mod.scrub_sensitive_text(json.dumps(mixed))),
+        ["[REDACTED]", diagnostic],
+    )
+
+    before_next_begin = (
+        begin
+        + "\f"
+        + body_1
+        + "\f"
+        + body_2
+        + "\f"
+        + begin
+        + "\n"
+        + body_1
+        + "\n"
+        + diagnostic
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_text(before_next_begin),
+        "[REDACTED]\f[REDACTED]\n" + diagnostic,
+    )
+    self.assertNotIn(body_1, te_mod.scrub_sensitive_text(before_next_begin))
+    self.assertNotIn(body_2, te_mod.scrub_sensitive_text(before_next_begin))
+
+    self.assertEqual(
+        te_mod.scrub_sensitive_data(
+            [begin, body_1 + "\x85\n" + body_2, "INFO: done"]
+        ),
+        ["[REDACTED]", "INFO: done"],
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_data([begin, "\v", body_1, "INFO: done"]),
+        ["[REDACTED]", "INFO: done"],
+    )
+
+    split_before_begin = body_1 + "\v" + body_2 + "\v" + begin + "\v" + body_1
+    expected_split_before_begin = ["[REDACTED]\v[REDACTED]", "INFO: done"]
+    self.assertEqual(
+        te_mod.scrub_sensitive_data([begin, split_before_begin, "INFO: done"]),
+        expected_split_before_begin,
+    )
+    self.assertEqual(
+        json.loads(
+            te_mod.scrub_sensitive_text(
+                json.dumps([begin, split_before_begin, "INFO: done"])
+            )
+        ),
+        expected_split_before_begin,
+    )
+    for scrubbed in (
+        te_mod.scrub_sensitive_data([begin, split_before_begin, "INFO: done"]),
+        json.loads(
+            te_mod.scrub_sensitive_text(
+                json.dumps([begin, split_before_begin, "INFO: done"])
+            )
+        ),
+    ):
+      self.assertNotIn(body_1, str(scrubbed))
+      self.assertNotIn(body_2, str(scrubbed))
+
+    tail_offset_before_begin = (
+        begin
+        + "\n"
+        + body_1
+        + "\v"
+        + body_2
+        + "\v"
+        + begin
+        + "\v"
+        + body_1
+        + "\nINFO: done"
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_text(tail_offset_before_begin),
+        "[REDACTED]\v[REDACTED]\nINFO: done",
+    )
+
+  def test_pem_control_exempt_word_lookahead(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    self.assertEqual(
+        scrub_sensitive_text(
+            begin + "\nERROR\n" + body + "\v" + body + "\vINFO: done"
+        ),
+        "[REDACTED]\vINFO: done",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [begin, body, "SIGKILL", body + "\v" + body + "\vINFO: done"]
+        ),
+        ["[REDACTED]\vINFO: done"],
+    )
+
+  def test_pem_control_separator_main_parity(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    text_cases = (
+        (
+            json.dumps({"a": [begin + "\x1eBODY\\\\fBODY2"]}),
+            '{"a":["[REDACTED]"]}',
+        ),
+        (begin + "\rProc-Type: 4,ENCRYPTED\x1cnote ...", "[REDACTED]"),
+        (
+            json.dumps([begin, "ERROR\f", body]),
+            '["[REDACTED]"]',
+        ),
+        (
+            begin + "\nCORP\\fsmith login denied",
+            "[REDACTED]\nCORP\\fsmith login denied",
+        ),
+    )
+    for raw, expected in text_cases:
+      self.assertEqual(scrub_sensitive_text(raw), expected)
+    self.assertEqual(
+        scrub_sensitive_data([begin, "ERROR\f", body]), ["[REDACTED]"]
+    )
+    self.assertEqual(
+        scrub_sensitive_data([begin + "\nERROR\f\n" + body + "\nINFO: done"]),
+        ["[REDACTED]\nINFO: done"],
+    )
+    label_before_begin = (
+        begin
+        + "\n"
+        + body
+        + "\nCertificate "
+        + begin
+        + "\n"
+        + body
+        + "\nINFO: done"
+    )
+    self.assertEqual(
+        scrub_sensitive_text(label_before_begin),
+        "[REDACTED]\nCertificate [REDACTED]\nINFO: done",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [begin, "Certificate " + begin, body, "INFO: done"]
+        ),
+        ["[REDACTED]", "Certificate [REDACTED]", "INFO: done"],
+    )
+
+  def test_pem_control_segment_scaling(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+
+    def one_line(count):
+      return begin + "\v" + "\v".join([body] * count) + "\vERROR: done"
+
+    out_small, dt_small = _timed_scrub_median_sec(
+        scrub_sensitive_text, one_line(25_000)
+    )
+    out_large, dt_large = _timed_scrub_median_sec(
+        scrub_sensitive_text, one_line(100_000)
+    )
+    self.assertEqual(out_small, "[REDACTED]\vERROR: done")
+    self.assertEqual(out_large, "[REDACTED]\vERROR: done")
+    self.assertLess(dt_large, 2.5)
+    self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
+
+  def test_pem_many_begins_reuse_tail_scan(self):
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    payload = begin * 40 + "\n" + (body + "\v") * 40 + "\n"
+    original = te_mod._scan_pem_truncated_tail_offset
+    with mock.patch.object(
+        te_mod, "_scan_pem_truncated_tail_offset", wraps=original
+    ) as scan:
+      te_mod.scrub_sensitive_data([payload])
+      self.assertLessEqual(scan.call_count, 1)
+      scan.reset_mock()
+      te_mod.scrub_sensitive_text(json.dumps([payload]))
+      self.assertLessEqual(scan.call_count, 1)
+
+  def test_pem_control_bare_word_matches_lf(self):
+    """A Base64-shaped word after a body segment is read as key text, as LF."""
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "RkFLRUtFWUJPRFlGQUtFS0VZQk9EWQ"
+    expected = "[REDACTED]\nfoo bar"
+    for sep in ("\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85"):
+      value = sep.join((begin + "\n" + body, "Restarting", "foo bar"))
+      with self.subTest(sep=ascii(sep)):
+        for actual in (
+            scrub_sensitive_text(value),
+            scrub_sensitive_data({"log": value})["log"],
+            scrub_sensitive_data([value])[0],
+            json.loads(scrub_sensitive_text(json.dumps([value])))[0],
+        ):
+          self.assertEqual(actual.replace(sep, "\n"), expected)
+
+  def test_pem_control_tiny_tail_stops_before_diagnostics(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    expected_lines = "[REDACTED]\nRestarting\nfoo bar"
+    for label, footer in (
+        ("no_footer", ""),
+        ("partial_footer", "\n\n-----END PRIV"),
+    ):
+      raw = begin + "\n" + body + "\vAb" + footer + "\nRestarting\nfoo bar"
+      cases = (
+          ("text", scrub_sensitive_text(raw), expected_lines),
+          ("list", scrub_sensitive_data([raw]), [expected_lines]),
+          ("dict", scrub_sensitive_data({"log": raw}), {"log": expected_lines}),
+          (
+              "json_array",
+              json.loads(scrub_sensitive_text(json.dumps([raw]))),
+              [expected_lines],
+          ),
+      )
+      for shape, actual, expected in cases:
+        with self.subTest(footer=label, shape=shape):
+          self.assertEqual(actual, expected)
+
+    elements = [begin, body + "\vAb", "Restarting", "foo bar"]
+    self.assertEqual(
+        scrub_sensitive_data(elements), ["[REDACTED]", "Restarting", "foo bar"]
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(elements))),
+        ["[REDACTED]", "Restarting", "foo bar"],
+    )
+    elements_with_footer = [
+        begin,
+        body + "\vAb",
+        "",
+        "-----END PRIV",
+        "Restarting",
+        "foo bar",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(elements_with_footer),
+        ["[REDACTED]", "Restarting", "foo bar"],
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(elements_with_footer))),
+        ["[REDACTED]", "Restarting", "foo bar"],
+    )
+
   def test_pem_numeric_status_tail_restoration(self):
     from analytics.trajectory_extractor import extract_s3_outcome_first
     from analytics.trajectory_extractor import scrub_sensitive_data
@@ -26519,6 +26826,14 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             base.replace("\n", "\r\n") + "\r\n404\r\nError: not found",
             "[REDACTED]\r\n404\r\nError: not found",
         ),
+        "lf_two_blank_lines": (
+            base + "\n\n404\nError: not found",
+            "[REDACTED]\n404\nError: not found",
+        ),
+        "lf_whitespace_blank_line": (
+            base + " \t \n404\nError: not found",
+            "[REDACTED]\n404\nError: not found",
+        ),
     }
     for label, (raw, expected) in blank_line_text.items():
       with self.subTest(blank_line_text=label):
@@ -26535,6 +26850,23 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         ),
         ["[REDACTED]", "404", "Error: not found"],
     )
+    for label, blank_elements in (
+        ("two_blank_lines", ["", ""]),
+        ("whitespace_blank_line", [" \t "]),
+    ):
+      with self.subTest(blank_line_list=label):
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVGa2V5",
+                    *blank_elements,
+                    "404",
+                    "Error: not found",
+                ]
+            ),
+            ["[REDACTED]", "404", "Error: not found"],
+        )
 
     diagnostic_suffixes = (
         "RuntimeError: deploy stopped",
