@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Vector-search numeric arguments are validated strictly (#898)** —
+  `search(since_days=0)`, which previously omitted the recency filter, now
+  raises `ValueError`, as do float or string values for `top_k` and
+  `since_days`. All-zero query embeddings and embeddings with non-real
+  elements such as strings, booleans, and Decimal values are also rejected
+  before querying.
 - **The Grafana efficiency trial is now the main dashboard (#661)** —
   `dashboards/grafana/bqaa-dashboard.json` takes the trial's panels and
   queries and keeps its `bqaa-dashboard` uid and *BigQuery Agent Analytics*
@@ -86,6 +92,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the verdict at any threshold, including `threshold <= 0.0`, while
   `final_score` stays finite. A custom grader's result with non-finite scores
   keeps its `GraderResult` subclass and extra fields when it is marked failed.
+- **Vector search handles unusable embeddings and invalid limits (#898)** —
+  `EmbeddingSearchClient` excludes empty, zero-norm, or
+  dimension-mismatched stored vectors, filters null, NaN, and infinite
+  distances before applying `top_k`, and rejects invalid query embeddings,
+  non-positive recency windows, and invalid numeric arguments before querying
+  BigQuery.
 - **`BigQueryAIClient` uses its `connection_id` (#898)** — the client's
   connection (or the per-call `generate_text(connection_id=...)` override) is
   now passed to `AI.GENERATE`, and the client's connection to `AI.EMBED`;
