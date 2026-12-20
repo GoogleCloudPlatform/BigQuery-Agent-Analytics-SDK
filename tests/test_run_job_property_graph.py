@@ -23,9 +23,14 @@ BigQuery.
 from __future__ import annotations
 
 import importlib.util
+import inspect
+import json
 import pathlib
 
 import pytest
+
+from bigquery_agent_analytics._defaults import DEFAULT_ENDPOINT
+from bigquery_agent_analytics.materialize_window import run_materialize_window
 
 _RUN_JOB = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -76,7 +81,7 @@ def _drive(monkeypatch, env):
       run_job, "_find_artifact", lambda name: pathlib.Path("/staged") / name
   )
 
-  for key in ("BQAA_PROPERTY_GRAPH",):
+  for key in ("BQAA_ENDPOINT", "BQAA_GRAPH", "BQAA_PROPERTY_GRAPH"):
     monkeypatch.delenv(key, raising=False)
   for key, value in env.items():
     monkeypatch.setenv(key, value)
@@ -187,20 +192,42 @@ def test_explicit_mode_unchanged(monkeypatch) -> None:
   assert kwargs["dataset_id"] == "events_ds"
 
 
-def test_endpoint_env_forwarded(monkeypatch) -> None:
-  # BQAA_ENDPOINT must reach run_materialize_window so scheduled deploys can
-  # pick the AI.GENERATE model (e.g. gemini-3.5-flash). Without this the cron
-  # path is pinned to the SDK default regardless of operator intent.
+def test_sdk_materialize_window_endpoint_default() -> None:
+  assert (
+      inspect.signature(run_materialize_window).parameters["endpoint"].default
+      is DEFAULT_ENDPOINT
+  )
+
+
+def test_endpoint_env_forwarded(monkeypatch, capsys) -> None:
   rc, kwargs, _ = _drive(
-      monkeypatch, {**_BASE_ENV, "BQAA_ENDPOINT": "gemini-3.5-flash"}
+      monkeypatch, {**_BASE_ENV, "BQAA_ENDPOINT": "  custom-model  "}
   )
   assert rc == 0
-  assert kwargs["endpoint"] == "gemini-3.5-flash"
+  assert kwargs["endpoint"] == "custom-model"
+  startup = json.loads(capsys.readouterr().out.splitlines()[0])
+  assert startup["endpoint"] == "custom-model"
 
 
-def test_endpoint_defaults_when_env_unset(monkeypatch) -> None:
-  # Unset BQAA_ENDPOINT keeps the SDK default — no behavior change for
-  # existing deploys.
-  rc, kwargs, _ = _drive(monkeypatch, _BASE_ENV)  # no BQAA_ENDPOINT
+@pytest.mark.parametrize(
+    "spec_env",
+    [
+        {},
+        {"BQAA_GRAPH": "deployed_graph"},
+        {"BQAA_PROPERTY_GRAPH": "property_graph.sql"},
+    ],
+    ids=["explicit", "deployed-graph", "property-graph"],
+)
+@pytest.mark.parametrize(
+    "endpoint_env",
+    [{}, {"BQAA_ENDPOINT": ""}, {"BQAA_ENDPOINT": "   "}],
+    ids=["unset", "empty", "whitespace"],
+)
+def test_endpoint_default_omitted(
+    monkeypatch, capsys, spec_env, endpoint_env
+) -> None:
+  rc, kwargs, _ = _drive(monkeypatch, {**_BASE_ENV, **spec_env, **endpoint_env})
   assert rc == 0
-  assert kwargs["endpoint"] == "gemini-2.5-flash"
+  assert "endpoint" not in kwargs
+  startup = json.loads(capsys.readouterr().out.splitlines()[0])
+  assert startup["endpoint"] == "SDK default"
