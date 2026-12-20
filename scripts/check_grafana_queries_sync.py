@@ -134,8 +134,9 @@ PUBLIC_DEMO_TABLE_PLACEHOLDER = "YOUR_PROJECT_ID.YOUR_DATASET_ID"
 UNQUOTED_TABLE_PATH = re.compile(
     r"\b(?:FROM|JOIN)\s+([A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+)", re.IGNORECASE
 )
-# Used only by `has_or_bypassing_time_bound()` to mask
-# comments, string literals, and backticked identifiers before tokenizing.
+# Used by `has_or_bypassing_time_bound()` to mask
+# comments, string literals, and backticked identifiers before tokenizing, and
+# by `strip_comments()` to drop only the comments.
 # Leaving `active_sql()` unchanged preserves existing interpolation and
 # table-path checks.
 _SQL_QUOTED_OR_COMMENT = re.compile(
@@ -419,6 +420,42 @@ def active_sql(query: str) -> str:
   query = re.sub(r"/\*.*?\*/", " ", query, flags=re.DOTALL)
   return "\n".join(
       re.split(r"--|#", line, maxsplit=1)[0] for line in query.splitlines()
+  )
+
+
+def strip_comments(query: str) -> str:
+  """Return the query without comments, keeping literals that look like one.
+
+  `active_sql()` would cut a line at a `#` or `--` inside quotes. For the All
+  sentinel check that could hide a filter, so it would pass unchecked.
+  """
+
+  return _SQL_QUOTED_OR_COMMENT.sub(
+      lambda m: " " if m[0].startswith(("--", "#", "/*")) else m[0], query
+  )
+
+
+def all_branch_pattern(
+    variable_name: str, formatter: str, sentinel: str
+) -> re.Pattern[str]:
+  """Match one filter that pairs a variable with its own All sentinel.
+
+  This is the form documented in dashboards/grafana/queries/README.md. The
+  parentheses are part of it: without them the `OR` would also bypass the
+  filters around it.
+  """
+
+  values = re.escape("${" + variable_name + ":" + formatter + "}")
+  if formatter == "sqlstring":
+    values = rf"\[\s*{values}\s*\]"
+  in_values = (
+      r"\s+(?i:IN)\s+(?i:UNNEST)\s*\(\s*(?i:ARRAY)\s*<\s*(?i:STRING)\s*>\s*"
+      + values
+      + r"\s*\)"
+  )
+  return re.compile(
+      rf"\(\s*{re.escape(sentinel)}{in_values}\s+(?i:OR)\s+"
+      rf"(?:\w+\.)?{re.escape(variable_name)}{in_values}\s*\)"
   )
 
 
@@ -767,18 +804,18 @@ def check_main_dashboard() -> int:
     all_value = variable.get("allValue")
     if all_value is None:
       continue
-    if not isinstance(all_value, str) or not all_value:
+    if not isinstance(all_value, str) or not all_value.strip():
       fail(
           f"template variable {variable_name} allValue must be a "
-          "non-empty string when set"
+          "non-blank string when set"
       )
       errors += 1
       continue
     # A filter reaches the SQL through :sqlstring, where the custom All value
     # is the quoted sentinel itself ('___ALL___'), or through :json, where it
-    # is a JSON array holding the sentinel (["___ALL___"]). Either way a query
-    # that interpolates the variable must test for the sentinel, or picking
-    # All would filter on the sentinel as a literal value and match nothing.
+    # is a JSON array holding the sentinel (["___ALL___"]). Either way every
+    # filter on the variable must test for the sentinel itself, or picking All
+    # would filter on the sentinel as a literal value and match nothing.
     try:
       decoded = json.loads(all_value)
     except ValueError:
@@ -798,7 +835,10 @@ def check_main_dashboard() -> int:
       interpolation = "${" + variable_name + ":" + formatter + "}"
       for filename in PANEL_QUERIES.values():
         canonical_query = check.canonical_queries.get(filename)
-        if canonical_query is None or interpolation not in canonical_query:
+        if canonical_query is None:
+          continue
+        query = strip_comments(canonical_query)
+        if interpolation not in query:
           continue
         if sentinel is None:
           fail(
@@ -807,10 +847,13 @@ def check_main_dashboard() -> int:
               f"array holding a non-blank string, found {all_value!r}"
           )
           errors += 1
-        elif sentinel not in canonical_query:
+        elif interpolation in all_branch_pattern(
+            variable_name, formatter, sentinel
+        ).sub("", query):
           fail(
-              f"canonical query {filename} uses {interpolation} but does not "
-              f"contain the variable's allValue sentinel {sentinel!r}"
+              f"canonical query {filename} does not pair every active "
+              f"{interpolation} with the variable's allValue sentinel "
+              f"{sentinel!r}"
           )
           errors += 1
 
