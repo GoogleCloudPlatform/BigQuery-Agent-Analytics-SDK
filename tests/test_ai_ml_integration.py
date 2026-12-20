@@ -18,7 +18,10 @@ from datetime import datetime
 from datetime import timezone
 from decimal import Decimal
 import json
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -203,6 +206,119 @@ class TestBigQueryAIClient:
     assert "endpoint" in query_str
 
   @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("location", "expected"),
+      [
+          ("US", "gemini-3.8-flash"),
+          ("EU", "gemini-3.8-flash"),
+          (
+              "asia-south1",
+              "https://aiplatform.googleapis.com/v1/projects/p/"
+              "locations/global/publishers/google/models/"
+              "gemini-3.8-flash",
+          ),
+      ],
+  )
+  async def test_generate_text_resolves_endpoint_by_location(
+      self, mock_client, location, expected
+  ):
+    """The emitted endpoint follows the query client's location."""
+    mock_client.location = location
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient("p", "d", client=mock_client)
+
+    await client.generate_text("prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert f"endpoint => '{expected}'" in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_client_location_precedes_configured(
+      self, mock_client
+  ):
+    """The submitting client's location wins over configured location."""
+    mock_client.location = "US"
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        "p", "d", client=mock_client, location="asia-south1"
+    )
+
+    await client.generate_text("prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert "endpoint => 'gemini-3.8-flash'" in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_ignores_non_string_client_location(
+      self, mock_client
+  ):
+    """An odd client location is unset, so configured location applies."""
+    mock_client.location = object()
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        "p", "d", client=mock_client, location="asia-south1"
+    )
+
+    await client.generate_text("prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert (
+        "endpoint => 'https://aiplatform.googleapis.com/v1/projects/p/"
+        "locations/global/publishers/google/models/gemini-3.8-flash'"
+    ) in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_resolves_per_call_endpoint(self, mock_client):
+    """A location-sensitive per-call override is also resolved."""
+    mock_client.location = "asia-south1"
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        "p", "d", client=mock_client, endpoint="custom-model"
+    )
+
+    await client.generate_text("prompt", endpoint="gemini-3.8-pro")
+
+    query = mock_client.query.call_args.args[0]
+    assert (
+        "endpoint => 'https://aiplatform.googleapis.com/v1/projects/p/"
+        "locations/global/publishers/google/models/gemini-3.8-pro'"
+    ) in query
+    mock_client.get_dataset.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_generate_text_catches_lazy_client_failure(self):
+    """Lazy-client construction failures retain the empty fallback."""
+    with patch(
+        "bigquery_agent_analytics.ai_ml_integration.make_bq_client",
+        side_effect=RuntimeError("no credentials"),
+    ):
+      client = BigQueryAIClient("p", "d")
+
+      assert await client.generate_text("prompt") == ""
+
+  @pytest.mark.asyncio
+  async def test_generate_text_builds_lazy_client_off_event_loop(self):
+    """Lazy-client construction does not block the event-loop thread."""
+    event_loop_thread = threading.get_ident()
+    client_thread = None
+    mock_client = MagicMock(location="US")
+    mock_client.query.return_value.result.return_value = []
+
+    def make_client(*args, **kwargs):
+      nonlocal client_thread
+      client_thread = threading.get_ident()
+      return mock_client
+
+    with patch(
+        "bigquery_agent_analytics.ai_ml_integration.make_bq_client",
+        side_effect=make_client,
+    ):
+      client = BigQueryAIClient("p", "d")
+      assert await client.generate_text("prompt") == ""
+
+    assert client_thread != event_loop_thread
+
+  @pytest.mark.asyncio
   async def test_generate_text_uses_default_connection(self, mock_client):
     """The client's connection is passed to AI.GENERATE."""
     mock_client.query.return_value.result.return_value = []
@@ -294,6 +410,19 @@ class TestBigQueryAIClient:
       await ai_client.generate_text("Test prompt", connection_id=123)
 
     mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_generate_text_validates_before_lazy_client_access(self):
+    """Argument validation precedes lazy-client construction."""
+    with patch(
+        "bigquery_agent_analytics.ai_ml_integration.make_bq_client"
+    ) as make_client:
+      client = BigQueryAIClient("p", "d")
+
+      with pytest.raises(ValueError, match="connection_id must be a string"):
+        await client.generate_text("prompt", connection_id=123)
+
+    make_client.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_null_result_with_status(self, ai_client, mock_client, caplog):
@@ -975,6 +1104,156 @@ class TestBatchEvaluator:
     )
     assert ev.endpoint == "p.d.eval_model"
     assert ev.eval_model == "p.d.eval_model"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("location", "expected"),
+      [
+          ("US", "gemini-3.8-flash"),
+          ("EU", "gemini-3.8-flash"),
+          (
+              "asia-south1",
+              "https://aiplatform.googleapis.com/v1/projects/p/"
+              "locations/global/publishers/google/models/"
+              "gemini-3.8-flash",
+          ),
+      ],
+  )
+  async def test_evaluate_resolves_endpoint_by_location(
+      self, mock_client, location, expected
+  ):
+    """The emitted endpoint follows the query client's location."""
+    mock_client.location = location
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+
+    query = mock_client.query.call_args.args[0]
+    assert f"endpoint => '{expected}'" in query
+    assert evaluator.endpoint == "gemini-3.8-flash"
+
+  @pytest.mark.asyncio
+  async def test_evaluate_client_location_precedes_configured(
+      self, mock_client
+  ):
+    """The submitting client's location wins over configured location."""
+    mock_client.location = "US"
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator(
+        "p", "d", client=mock_client, location="asia-south1"
+    )
+
+    await evaluator.evaluate_recent_sessions()
+
+    query = mock_client.query.call_args.args[0]
+    assert "endpoint => 'gemini-3.8-flash'" in query
+
+  @pytest.mark.asyncio
+  async def test_evaluate_passes_location_to_lazy_client(self):
+    """A configured location reaches the client that submits the job."""
+    mock_client = MagicMock(location="asia-south1")
+    mock_client.query.return_value.result.return_value = []
+    with patch(
+        "bigquery_agent_analytics.ai_ml_integration.make_bq_client",
+        return_value=mock_client,
+    ) as make_client:
+      evaluator = BatchEvaluator("p", "d", location="asia-south1")
+      await evaluator.evaluate_recent_sessions()
+
+    make_client.assert_called_once_with("p", location="asia-south1")
+
+  @pytest.mark.asyncio
+  async def test_evaluate_catches_lazy_client_failure(self):
+    """Lazy-client construction failures retain the empty fallback."""
+    with patch(
+        "bigquery_agent_analytics.ai_ml_integration.make_bq_client",
+        side_effect=RuntimeError("no credentials"),
+    ):
+      evaluator = BatchEvaluator("p", "d")
+
+      assert await evaluator.evaluate_recent_sessions() == []
+
+  @pytest.mark.asyncio
+  async def test_evaluate_builds_lazy_client_off_event_loop(self):
+    """Lazy-client construction does not block the event-loop thread."""
+    event_loop_thread = threading.get_ident()
+    client_thread = None
+    mock_client = MagicMock(location="US")
+    mock_client.query.return_value.result.return_value = []
+
+    def make_client(*args, **kwargs):
+      nonlocal client_thread
+      client_thread = threading.get_ident()
+      return mock_client
+
+    with patch(
+        "bigquery_agent_analytics.ai_ml_integration.make_bq_client",
+        side_effect=make_client,
+    ):
+      evaluator = BatchEvaluator("p", "d")
+      assert await evaluator.evaluate_recent_sessions() == []
+
+    assert client_thread != event_loop_thread
+
+  @pytest.mark.asyncio
+  async def test_evaluate_uses_dataset_location_fallback(self, mock_client):
+    """A dataset lookup supplies the location only when otherwise unset."""
+    mock_client.location = None
+    mock_client.get_dataset.return_value = SimpleNamespace(
+        location="asia-south1"
+    )
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+
+    mock_client.get_dataset.assert_called_once_with("p.d")
+    query = mock_client.query.call_args.args[0]
+    assert (
+        "endpoint => 'https://aiplatform.googleapis.com/v1/projects/p/"
+        "locations/global/publishers/google/models/gemini-3.8-flash'"
+    ) in query
+
+  @pytest.mark.asyncio
+  async def test_evaluate_failed_dataset_lookup_keeps_endpoint(
+      self, mock_client, caplog
+  ):
+    """A failed location hint lookup is debug-only and non-fatal."""
+    mock_client.location = None
+    mock_client.get_dataset.side_effect = RuntimeError("no metadata")
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    with caplog.at_level("DEBUG"):
+      await evaluator.evaluate_recent_sessions()
+
+    query = mock_client.query.call_args.args[0]
+    assert "endpoint => 'gemini-3.8-flash'" in query
+    assert "Could not read the dataset location: no metadata" in caplog.text
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "endpoint",
+      [
+          "gemini-2.5-pro",
+          "https://aiplatform.googleapis.com/v1/projects/p/locations/"
+          "global/publishers/google/models/gemini-3.8-flash",
+      ],
+  )
+  async def test_evaluate_skips_unneeded_dataset_lookup(
+      self, mock_client, endpoint
+  ):
+    """Location-independent endpoint forms need no metadata lookup."""
+    mock_client.location = None
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client, endpoint=endpoint)
+
+    await evaluator.evaluate_recent_sessions()
+
+    mock_client.get_dataset.assert_not_called()
+    query = mock_client.query.call_args.args[0]
+    assert f"endpoint => '{endpoint}'" in query
 
   @pytest.mark.asyncio
   async def test_evaluate_recent_sessions(self, evaluator, mock_client):
