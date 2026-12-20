@@ -76,6 +76,7 @@ from ._ci_log import escape_log_text
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
+from .categorical_evaluator import resolve_ai_generate_endpoint
 from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted
@@ -85,6 +86,41 @@ from .feedback import _validate_source_table
 from .feedback import _validate_table_name
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
+
+
+async def _resolved_ai_generate_endpoint(
+    project: str,
+    dataset: str,
+    endpoint: str,
+    client: bigquery.Client,
+    location: Optional[str],
+    *,
+    use_dataset_location: bool,
+) -> str:
+  """Resolves an endpoint for the location of the client running the job."""
+  for known in (getattr(client, "location", None), location):
+    if isinstance(known, str) and known.strip():
+      return resolve_ai_generate_endpoint(project, endpoint, known.strip())
+  if (
+      not use_dataset_location
+      or resolve_ai_generate_endpoint(project, endpoint, "asia-south1")
+      == endpoint
+  ):
+    return endpoint
+  loop = asyncio.get_running_loop()
+  try:
+    dataset_ref = await loop.run_in_executor(
+        None, lambda: client.get_dataset(f"{project}.{dataset}")
+    )
+  except Exception as e:
+    logger.debug("Could not read the dataset location: %s", e)
+    return endpoint
+  dataset_location = getattr(dataset_ref, "location", None)
+  if isinstance(dataset_location, str) and dataset_location.strip():
+    return resolve_ai_generate_endpoint(
+        project, endpoint, dataset_location.strip()
+    )
+  return endpoint
 
 
 class AnomalyType(Enum):
@@ -315,13 +351,6 @@ class BigQueryAIClient:
       connection_arg = (
           f",\n        connection_id => '{_escape_sql_quoted(connection)}'"
       )
-    query = self._AI_GENERATE_QUERY.format(
-        endpoint=_escape_sql_quoted(ep),
-        connection_arg=connection_arg,
-        temperature=temperature,
-        max_tokens=max_tokens,
-    )
-
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ScalarQueryParameter("prompt", "STRING", prompt),
@@ -333,9 +362,24 @@ class BigQueryAIClient:
 
     loop = asyncio.get_event_loop()
     try:
+      client = await loop.run_in_executor(None, lambda: self.client)
+      ep = await _resolved_ai_generate_endpoint(
+          self.project_id,
+          self.dataset_id,
+          ep,
+          client,
+          self.location,
+          use_dataset_location=False,
+      )
+      query = self._AI_GENERATE_QUERY.format(
+          endpoint=_escape_sql_quoted(ep),
+          connection_arg=connection_arg,
+          temperature=temperature,
+          max_tokens=max_tokens,
+      )
       query_job = await loop.run_in_executor(
           None,
-          lambda: self.client.query(query, job_config=job_config),
+          lambda: client.query(query, job_config=job_config),
       )
       results = await loop.run_in_executor(
           None, lambda: list(query_job.result())
@@ -1606,6 +1650,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       client: Optional[bigquery.Client] = None,
       eval_model: Optional[str] = None,
       endpoint: Optional[str] = None,
+      location: Optional[str] = None,
   ) -> None:
     """Initializes BatchEvaluator.
 
@@ -1618,6 +1663,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
             backward compatibility.
         endpoint: AI.GENERATE endpoint (default
             ``gemini-3.8-flash``).
+        location: BigQuery location for a lazily created client.
 
     Raises:
         ValueError: If *project_id* or *dataset_id* fails the project or
@@ -1629,6 +1675,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self.table_id = table_id
     self._client = client
     self._warned_unlabeled_client = False
+    self.location = location
     self.endpoint = endpoint or eval_model or self._DEFAULT_ENDPOINT
     # Keep eval_model for backward compatibility
     self.eval_model = eval_model or self.endpoint
@@ -1637,7 +1684,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   def client(self) -> bigquery.Client:
     """Lazily initializes and returns the BigQuery client."""
     if self._client is None:
-      self._client = make_bq_client(self.project_id)
+      self._client = make_bq_client(self.project_id, location=self.location)
     elif isinstance(self._client, bigquery.Client) and not isinstance(
         self._client, LabeledBigQueryClient
     ):
@@ -1666,13 +1713,6 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of BatchEvaluationResult objects.
     """
-    query = self._BATCH_EVALUATION_QUERY.format(
-        project=self.project_id,
-        dataset=self.dataset_id,
-        table=self.table_id,
-        endpoint=_escape_sql_quoted(self.endpoint),
-    )
-
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ScalarQueryParameter("days", "INT64", days),
@@ -1685,9 +1725,24 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
     loop = asyncio.get_event_loop()
     try:
+      client = await loop.run_in_executor(None, lambda: self.client)
+      endpoint = await _resolved_ai_generate_endpoint(
+          self.project_id,
+          self.dataset_id,
+          self.endpoint,
+          client,
+          self.location,
+          use_dataset_location=True,
+      )
+      query = self._BATCH_EVALUATION_QUERY.format(
+          project=self.project_id,
+          dataset=self.dataset_id,
+          table=self.table_id,
+          endpoint=_escape_sql_quoted(endpoint),
+      )
       query_job = await loop.run_in_executor(
           None,
-          lambda: self.client.query(query, job_config=job_config),
+          lambda: client.query(query, job_config=job_config),
       )
       results = await loop.run_in_executor(
           None, lambda: list(query_job.result())
