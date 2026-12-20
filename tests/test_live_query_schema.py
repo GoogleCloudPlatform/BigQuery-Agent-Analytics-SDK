@@ -32,12 +32,14 @@ LIVE_TEST = importlib.import_module(
 
 AGENT_EVENTS_COLUMNS = {field[0] for field in _EVENT_SCHEMA_FIELDS}
 IGNORED_SQL = re.compile(
-    r"(?sx)'''(?:\\.|[^\\])*?'''|\"\"\"(?:\\.|[^\\])*?\"\"\"|"
-    r"'(?:\\.|''|[^'])*'|\"(?:\\.|\"\"|[^\"])*\"|"
-    r"`(?:\\.|``|[^`])*`|--[^\r\n]*|\#[^\r\n]*|/\*.*?\*/|"
+    r"(?s)'''(?:\\.|(?!''')[^\\])*'''|"
+    r'"""(?:\\.|(?!""")[^\\])*"""|'
+    r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"|"
+    r"`(?P<quoted>[A-Za-z_]\w*)`|`(?:\\.|``|[^`\\])*`|"
+    r"--[^\r\n]*|#[^\r\n]*|/\*.*?\*/|"
     r"@[A-Za-z_]\w*"
 )
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+IDENTIFIER = re.compile(r"(?<![0-9A-Za-z_])[A-Za-z_]\w*")
 SQL_KEYWORDS = {
     "AND",
     "AS",
@@ -64,16 +66,30 @@ DOC_DEFAULT_MODEL = re.compile(
 def _assert_query_columns_exist(query: str) -> None:
   """Fail on any identifier that is not a column, keyword, function or alias."""
 
-  scrubbed = IGNORED_SQL.sub(" ", query)
+  scrubbed = IGNORED_SQL.sub(
+      lambda match: match[0] if match["quoted"] else " ",
+      query,
+  )
   identifiers = list(IDENTIFIER.finditer(scrubbed))
   columns = []
   for index, match in enumerate(identifiers):
     identifier = match.group()
-    if identifier.upper() in SQL_KEYWORDS:
+    quoted = scrubbed[match.start() - 1 : match.start()] == "`"
+    if not quoted and identifier.upper() in SQL_KEYWORDS:
       continue
     if re.match(r"\s*\(", scrubbed[match.end() :]):
       continue
-    if index and identifiers[index - 1].group().upper() == "AS":
+    if (
+        index
+        and identifiers[index - 1].group().upper() == "AS"
+        and scrubbed[
+            identifiers[index - 1].start() - 1 : identifiers[index - 1].start()
+        ]
+        != "`"
+        and re.fullmatch(
+            r"\s+`?", scrubbed[identifiers[index - 1].end() : match.start()]
+        )
+    ):
       continue
     columns.append(identifier)
 
@@ -133,6 +149,30 @@ def test_revalidate_doc_query_uses_agent_events_columns():
             "WHERE event_type = 'x' AND kind IS NOT NULL",
             "kind",
         ),
+        (
+            "SELECT `event_timestamp` FROM `p.d.agent_events`\n"
+            "WHERE event_type = 'x'",
+            "event_timestamp",
+        ),
+        (
+            "SELECT `order` FROM `p.d.agent_events`\n" "WHERE event_type = 'x'",
+            "order",
+        ),
+        (
+            "SELECT event_type FROM `p.d.agent_events`\n"
+            "ORDER BY `event_timestamp` DESC",
+            "event_timestamp",
+        ),
+        (
+            "SELECT event_type AS `kind`, bad_column\n"
+            "FROM `p.d.agent_events` WHERE event_type = 'x'",
+            "bad_column",
+        ),
+        (
+            "SELECT event_type AS, bad_column\n"
+            "FROM `p.d.agent_events` WHERE event_type = 'x'",
+            "bad_column",
+        ),
     ],
     ids=[
         "projection",
@@ -141,6 +181,11 @@ def test_revalidate_doc_query_uses_agent_events_columns():
         "inline_or",
         "second_order_key",
         "alias_used_as_column",
+        "backticked_projection",
+        "backticked_keyword",
+        "backticked_order_key",
+        "backticked_alias_before_bad_column",
+        "punctuation_after_as",
     ],
 )
 def test_query_column_guard_rejects_unknown_columns(query, unknown):
@@ -151,8 +196,25 @@ def test_query_column_guard_rejects_unknown_columns(query, unknown):
 def test_query_column_guard_ignores_literals_and_comments():
   _assert_query_columns_exist(
       "SELECT event_type FROM `p.d.agent_events`\n"
-      "WHERE event_type = 'fake_literal_column' -- fake_comment_column"
+      "WHERE event_type = 'fake_literal_column'\n"
+      '  AND event_type != "fake_double_quoted_column"\n'
+      "  AND event_type != '''fake_triple_single_column'''\n"
+      '  AND event_type != """fake_triple_double_column"""\n'
+      "  AND timestamp > 1e5 -- fake_dash_comment_column\n"
+      "  # fake_hash_comment_column\n"
+      "  /* fake_block_comment_column */"
   )
+
+
+def test_query_column_guard_accepts_backticked_alias():
+  _assert_query_columns_exist(
+      "SELECT event_type AS `kind` FROM `p.d.agent_events`"
+  )
+
+
+def test_query_column_guard_rejects_query_without_columns():
+  with pytest.raises(AssertionError, match="no agent_events columns found"):
+    _assert_query_columns_exist("SELECT 1 FROM `p.d.agent_events`")
 
 
 def test_live_bka_default_model_matches_sdk_default():
@@ -161,6 +223,4 @@ def test_live_bka_default_model_matches_sdk_default():
 
 def test_bka_measurement_doc_default_model_matches_live_test():
   markdown = BKA_MEASUREMENT_DOC.read_text(encoding="utf-8")
-  match = DOC_DEFAULT_MODEL.search(markdown)
-  assert match, "BQAA_LLM_COMPILE_MODEL default line not found"
-  assert match.group(1) == LIVE_TEST._DEFAULT_MODEL
+  assert DOC_DEFAULT_MODEL.findall(markdown) == [LIVE_TEST._DEFAULT_MODEL]
