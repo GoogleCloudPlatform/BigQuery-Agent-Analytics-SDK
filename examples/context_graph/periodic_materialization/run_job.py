@@ -99,7 +99,7 @@ Env vars (all set by the deploy script via
   gaps). ``compiled-only`` skips ``AI.GENERATE`` entirely; any
   span the compiled extractors don't cover surfaces as a typed
   ``empty_extraction`` failure with sample diagnostics.
-* ``BQAA_ENDPOINT`` (default ``gemini-2.5-flash``) — Vertex AI
+* ``BQAA_ENDPOINT`` (default: the SDK default) — Vertex AI
   model for the ``ai-fallback`` AI.GENERATE call. Short names
   resolve to a ``locations/global`` publisher URL, so Gemini 3.x
   names (e.g. ``gemini-3.5-flash``) work. Ignored under
@@ -474,11 +474,10 @@ def main() -> int:
   extraction_mode = (
       os.environ.get("BQAA_EXTRACTION_MODE") or "ai-fallback"
   ).strip()
-  # AI.GENERATE model for the ai-fallback path. Short names resolve to a
-  # locations/global publisher URL inside the SDK, so Gemini 3.x names
-  # (e.g. ``gemini-3.5-flash``) work. Default matches the SDK default so
-  # an unset env var is a no-op. Ignored under ``compiled-only`` (no AI call).
-  endpoint = (os.environ.get("BQAA_ENDPOINT") or "gemini-2.5-flash").strip()
+  # AI.GENERATE model for the ai-fallback path. An unset, empty, or
+  # whitespace-only value is omitted below so the installed SDK supplies its
+  # own default. Ignored under ``compiled-only`` (no AI call).
+  endpoint = (os.environ.get("BQAA_ENDPOINT") or "").strip() or None
   # Reference module + bundles root. Both default to None;
   # ``compiled-only`` mode requires at least one of them to be set
   # at the SDK boundary (else the manager has no structured
@@ -545,7 +544,7 @@ def main() -> int:
       to_time=to_time_raw,
       state_key_suffix=state_key_suffix,
       extraction_mode=extraction_mode,
-      endpoint=endpoint,
+      endpoint=endpoint or "SDK default",
       graph=graph,
       bundles_root=bundles_root,
       reference_extractors_module=reference_extractors_module,
@@ -632,8 +631,9 @@ def main() -> int:
         state_key_suffix=state_key_suffix,
         extraction_mode=extraction_mode,
         max_session_age_hours=max_session_age_hours,
-        endpoint=endpoint,
     )
+    if endpoint is not None:
+      common_kwargs["endpoint"] = endpoint
 
     if graph:
       # Deployed-graph mode: the runtime reads the graph's DDL back from

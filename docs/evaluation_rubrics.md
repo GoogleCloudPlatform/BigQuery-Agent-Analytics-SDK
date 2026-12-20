@@ -153,7 +153,7 @@ metrics = build_metrics(
     scope_context=" The agent answers employee HR policy questions only.",
     has_scope=True,          # enables the `declined` category
 )
-config = CategoricalEvaluationConfig(metrics=metrics, endpoint="gemini-2.5-flash")
+config = CategoricalEvaluationConfig(metrics=metrics, endpoint="gemini-3.8-flash")
 report = Client(project_id=..., dataset_id=...).evaluate_categorical(config)
 ```
 
@@ -173,7 +173,7 @@ metrics = three_pillar_scorecard_metrics(
     scope_context=" The agent answers employee HR policy questions only.",
     has_scope=True,
 )
-config = CategoricalEvaluationConfig(metrics=metrics, endpoint="gemini-2.5-flash")
+config = CategoricalEvaluationConfig(metrics=metrics, endpoint="gemini-3.8-flash")
 # Stable order: response_usefulness, task_grounding, policy_compliance.
 ```
 

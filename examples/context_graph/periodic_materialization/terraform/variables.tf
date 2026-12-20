@@ -87,7 +87,7 @@ variable "property_graph" {
 }
 
 variable "endpoint" {
-  description = "AI.GENERATE model selection (#298). Vertex AI model for the ``ai-fallback`` extraction call, wired as ``BQAA_ENDPOINT`` on the Job. Short names resolve to the ``locations/global`` publisher URL, so Gemini 3.x models (e.g. ``gemini-3.5-flash``) work. Empty string (default) leaves ``BQAA_ENDPOINT`` unset so the runtime keeps its own ``gemini-2.5-flash`` default. Ignored under ``extraction_mode = \"compiled-only\"`` (no AI call is made)."
+  description = "AI.GENERATE model selection (#298). Vertex AI model for the ``ai-fallback`` extraction call, wired as ``BQAA_ENDPOINT`` on the Job. Short names resolve to the ``locations/global`` publisher URL, so Gemini 3.x models (e.g. ``gemini-3.5-flash``) work. Empty string (default) leaves ``BQAA_ENDPOINT`` unset so the installed SDK supplies its default. Ignored under ``extraction_mode = \"compiled-only\"`` (no AI call is made)."
   type        = string
   default     = ""
 }
