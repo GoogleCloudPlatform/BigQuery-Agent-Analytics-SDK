@@ -21975,6 +21975,14 @@ _PEM_SPLITLINE_END_CHARS = (
 )
 
 
+def _is_strong_pem_lookahead(line: str) -> bool:
+  """Returns True if an outer line, or a segment of it, is PEM body or END."""
+  return _is_strong_pem_body_or_end(line) or (
+      any(c in line for c in _PEM_CONTROL_LINE_END_CHARS)
+      and any(_is_strong_pem_body_or_end(part) for part in line.splitlines())
+  )
+
+
 def _scan_pem_truncated_outer_line(
     line: str, *, saw_body: bool = False
 ) -> tuple[int, bool, bool, bool, bool]:
@@ -22024,6 +22032,17 @@ def _iter_pem_line_spans(text: str, pos: int) -> tuple[int, int, str]:
   return n, n, "\n"
 
 
+def _first_pem_line(text: str) -> str:
+  """Returns the first non-blank outer line of ``text``."""
+  pos = 0
+  while pos < len(text):
+    line_end, next_pos, _ = _iter_pem_line_spans(text, pos)
+    if text[pos:line_end].strip():
+      return text[pos:line_end]
+    pos = next_pos
+  return ""
+
+
 def _has_non_ws(text: str, start: int) -> bool:
   """Returns True if any non-whitespace char exists in text[start:]."""
   n = len(text)
@@ -22060,15 +22079,6 @@ def _scan_pem_truncated_tail_offset(
   while pos < n:
     line_end, next_pos, line_sep = _iter_pem_line_spans(text, pos)
     line = text[pos:line_end]
-    m_begin = _PEM_BEGIN_RE.search(line)
-    if m_begin is not None:
-      consumed, _, has_trailing, saw_body, _ = _scan_pem_truncated_outer_line(
-          line[: m_begin.start()], saw_body=saw_body
-      )
-      if consumed and not has_trailing:
-        if line[consumed] in _PEM_CONTROL_LINE_END_CHARS:
-          return pos + consumed + 1, False, True, line[consumed], saw_body
-        return pos + consumed, False, True, "", saw_body
     if _is_pem_truncated_end_line(line):
       return next_pos, True, _has_non_ws(text, next_pos), line_sep, saw_body
     if _is_pem_truncated_cont_line(line, saw_body=saw_body):
@@ -22103,18 +22113,27 @@ def _scan_pem_truncated_tail_offset(
         l2_end, n2_pos, _ = _iter_pem_line_spans(text, p2)
         cand = text[p2:l2_end]
         if cand.strip():
-          nxt_line = next(
-              (part for part in cand.splitlines() if part.strip()), cand
-          )
+          nxt_line = cand
           break
         p2 = n2_pos
-      if nxt_line is not None and _is_strong_pem_body_or_end(nxt_line):
+      if nxt_line is not None and _is_strong_pem_lookahead(nxt_line):
         consumed_any = True
         saw_body = True
         last_consumed_sep = line_sep
         resume_after = next_pos
         pos = next_pos
         continue
+    m_begin = _PEM_BEGIN_RE.search(line)
+    if m_begin is not None:
+      consumed, _, has_trailing, seg_saw_body, _ = (
+          _scan_pem_truncated_outer_line(
+              line[: m_begin.start()], saw_body=saw_body
+          )
+      )
+      if consumed and not has_trailing:
+        if line[consumed] in _PEM_CONTROL_LINE_END_CHARS:
+          return pos + consumed + 1, False, True, line[consumed], seg_saw_body
+        return pos + consumed, False, True, "", seg_saw_body
     consumed, saw_footer, has_trailing, saw_body, terminal_tiny_tail = (
         _scan_pem_truncated_outer_line(line, saw_body=saw_body)
     )
@@ -22217,12 +22236,7 @@ def _classify_pem_array_cont_elem(
   if (
       next_non_empty_elem is not None
       and _is_pem_b64_safe_peek_candidate(elem)
-      and _is_strong_pem_body_or_end(
-          next(
-              (ln for ln in next_non_empty_elem.splitlines() if ln.strip()),
-              "",
-          )
-      )
+      and _is_strong_pem_lookahead(_first_pem_line(next_non_empty_elem))
   ):
     return "CONT", "", True
   consumed, saw_footer, has_trailing, sub_saw_body, terminal_tiny_tail = (
@@ -22952,14 +22966,12 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
             l2_end, n2_pos, l2_hq = _scan_pem_fallback_line(text, p2)
             cand = text[p2:l2_end]
             if cand.strip():
-              nxt_line = next(
-                  (part for part in cand.splitlines() if part.strip()), cand
-              )
+              nxt_line = cand
               break
             if l2_hq:
               break
             p2 = n2_pos
-          if nxt_line is not None and _is_strong_pem_body_or_end(nxt_line):
+          if nxt_line is not None and _is_strong_pem_lookahead(nxt_line):
             saw_body = True
             last_end = l_end
             stop_pos = nxt_pos

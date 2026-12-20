@@ -26577,6 +26577,64 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         ["[REDACTED]\vINFO: done"],
     )
 
+  def test_pem_control_lookahead_sees_past_short_header(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    end = "-----END PRIVATE KEY-----"
+    body_1 = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    body_2 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"
+    for sep in "\v\f\x1c\x1d\x1e\x85":
+      for word in ("ERROR", "INFO"):
+        for label, line in (
+            ("header", "PROC-TYPE: 4" + sep + body_1),
+            ("exempt_word", "INFO" + sep + body_1),
+            ("end_marker", "x y" + sep + end),
+        ):
+          parts = [begin, body_2, word, line, body_2]
+          raw = "\n".join(parts)
+          outputs = {
+              "text": scrub_sensitive_text(raw),
+              "dict": str(scrub_sensitive_data({"log": raw})),
+              "list": str(scrub_sensitive_data(parts)),
+              "json_array": scrub_sensitive_text(json.dumps(parts)),
+              "open_json_array": scrub_sensitive_text(json.dumps(parts)[:-1]),
+              "open_json_string": scrub_sensitive_text('{"log": "' + raw),
+          }
+          for shape, output in outputs.items():
+            with self.subTest(
+                sep=ascii(sep), word=word, line=label, shape=shape
+            ):
+              self.assertNotIn(word, output)
+              if label != "end_marker":
+                self.assertNotIn(body_1, output)
+                self.assertNotIn(body_2, output)
+
+  def test_pem_control_header_before_next_begin(self):
+    """The header takes its whole line, so the short key tail stays hidden."""
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    expected = "[REDACTED]\nfoo bar"
+    padding = "word " * 60_000
+    for sep in "\v\f\x1c\x1d\x1e\x85":
+      for header in ("Version: 1", "Comment: x"):
+        raw = "\n".join((begin, body, header + sep + begin, "AbC", "foo bar"))
+        oversized = scrub_sensitive_text(json.dumps([raw, padding]))
+        for shape, actual in (
+            ("list", scrub_sensitive_data([raw])[0]),
+            (
+                "json_array",
+                json.loads(scrub_sensitive_text(json.dumps([raw])))[0],
+            ),
+            ("oversized_json_array", json.loads(oversized)[0]),
+        ):
+          with self.subTest(sep=ascii(sep), header=header, shape=shape):
+            self.assertEqual(actual, expected)
+
   def test_pem_control_separator_main_parity(self):
     from analytics.trajectory_extractor import scrub_sensitive_data
     from analytics.trajectory_extractor import scrub_sensitive_text
