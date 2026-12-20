@@ -24,10 +24,14 @@ import json
 from pathlib import Path
 import sys
 
+from packaging.requirements import Requirement
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "mutation_testing.py"
+REQUIREMENTS = ROOT / "scripts" / "requirements-mutation.txt"
+WORKFLOW = ROOT / ".github" / "workflows" / "mutation-testing.yml"
 
 
 def _load_script():
@@ -491,3 +495,38 @@ def test_missing_mutmut_exits_2_without_touching_work_dir(
 
   assert mt.main(["--work-dir", str(work)]) == 2
   assert not work.exists()
+
+
+def test_requirements_keep_pytest_compatible_with_mutmut():
+  lines = REQUIREMENTS.read_text("utf-8").splitlines()
+  requirements = {
+      requirement.name: requirement.specifier
+      for requirement in (
+          Requirement(line) for line in lines if line and line[0] != "#"
+      )
+  }
+
+  assert str(requirements["mutmut"]) == f"=={mt.PINNED_MUTMUT_VERSION}"
+  # mutmut 3.8.0 reads Function._nodeid, which pytest 9.2 removed.
+  assert requirements["pytest"].contains("9.1.1")
+  assert not requirements["pytest"].contains("9.2.0")
+
+
+def test_workflow_fails_when_the_mutation_run_fails():
+  workflow = yaml.safe_load(WORKFLOW.read_text("utf-8"))
+  job = workflow["jobs"]["mutation"]
+  steps = job["steps"]
+  (run_index,) = (
+      index
+      for index, step in enumerate(steps)
+      if "scripts/mutation_testing.py" in step.get("run", "")
+  )
+
+  # The script exits non-zero only when no mutant was tested, so nothing may
+  # turn that into a green run.
+  assert not job.get("continue-on-error")
+  assert not steps[run_index].get("continue-on-error")
+  # The summary and the artifact are what explain the failure.
+  publish_steps = steps[run_index + 1 :]
+  assert len(publish_steps) == 2
+  assert all(step.get("if") == "always()" for step in publish_steps)
