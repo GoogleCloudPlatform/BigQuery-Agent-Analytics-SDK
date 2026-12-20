@@ -183,7 +183,7 @@ Optional (defaults match `deploy_cloud_run_job.sh`):
 * `location` — `"US"`
 * `job_name` — `"bqaa-periodic-materialization"`
 * `extraction_mode` — `"ai-fallback"`
-* `endpoint` — `""` (AI.GENERATE model; wires `BQAA_ENDPOINT` when non-empty, e.g. `"gemini-3.5-flash"`; `""` → runtime default `gemini-2.5-flash`)
+* `endpoint` — `""` (AI.GENERATE model; wires `BQAA_ENDPOINT` when non-empty, e.g. `"gemini-3.5-flash"`; `""` → the installed SDK's default)
 * `max_retries` — `2`
 * `max_session_age_hours` — `null` (watchdog disabled)
 * `single_sa` — `false` (split-SA default)

@@ -114,7 +114,9 @@ graph lookup + split-dataset wiring before deploying.
 
 To validate a specific `AI.GENERATE` model here too, add
 `BQAA_ENDPOINT="gemini-3.5-flash"` to the env block above — the same knob the
-deploy wires from `--endpoint` (bash) / `endpoint` (Terraform).
+deploy wires from `--endpoint` (bash) / `endpoint` (Terraform). With a PyPI
+release up to 0.8.0, set it: those releases default to the retired
+`gemini-2.5-flash`.
 
 ## 3. Deploy on a schedule
 
@@ -143,7 +145,7 @@ and wires the Cloud Scheduler trigger. (`--graph` is incompatible with
 
 To pick the `AI.GENERATE` extraction model — e.g. a Gemini 3.x model — add
 `--endpoint`; it's wired as `BQAA_ENDPOINT` on the Job. Default is unset, so the
-runtime keeps its `gemini-2.5-flash` default:
+runtime uses the installed SDK's default:
 
 ```bash
 ./examples/context_graph/periodic_materialization/deploy_cloud_run_job.sh \
@@ -181,7 +183,7 @@ graph             = "agent_decisions_graph"
 
 Set `endpoint` to pick the `AI.GENERATE` model (e.g. a Gemini 3.x model); it
 wires `BQAA_ENDPOINT` on the Job. Leave it at its `""` default to keep the
-runtime's `gemini-2.5-flash`.
+installed SDK's default.
 
 ```bash
 cd examples/context_graph/periodic_materialization/terraform
@@ -229,14 +231,14 @@ your graph lives in a *different* dataset on purpose, pass a qualified name:
 `--graph other_dataset.agent_decisions_graph`.
 
 **`404 NOT_FOUND ... Publisher Model ... was not found or your project does not
-have access to it`** when you set `--endpoint` / `BQAA_ENDPOINT` to a Gemini 3.x
-model. This is almost always a *location* mismatch, not an access problem:
-Gemini 3.x models on Vertex AI are served from the **`global`** location, and
-the SDK already resolves a short model name (`gemini-3.5-flash`) to a
-`locations/global` publisher URL. If you still hit a 404, pass the model name
-exactly as published for Vertex AI's `global` endpoint (a regional name like a
-`us-central1`-only model will 404), and confirm the model is enabled for your
-project. The runtime's default `gemini-2.5-flash` works without any of this.
+have access to it`** with a Gemini 3.x model, either the SDK default or one set
+with `--endpoint` / `BQAA_ENDPOINT`. This is almost always a *location*
+mismatch, not an access problem: Gemini 3.x models on Vertex AI are served from
+the **`global`** location, and the SDK already resolves a short model name
+(`gemini-3.5-flash`) to a `locations/global` publisher URL. If you still hit a
+404, pass the model name exactly as published for Vertex AI's `global` endpoint
+(a regional name like a `us-central1`-only model will 404), and confirm the
+model is enabled for your project.
 
 ## When to use explicit `--ontology` / `--binding` instead
 

@@ -198,7 +198,9 @@ pip install -e .
 #     mode: the runtime derives the spec from the property graph
 #     you already created in BigQuery, read back via
 #     INFORMATION_SCHEMA.PROPERTY_GRAPHS. Use this for unmodified
-#     production use.
+#     production use. Releases up to 0.8.0 default to the retired
+#     gemini-2.5-flash, so set BQAA_ENDPOINT=gemini-3.8-flash
+#     with them.
 pip install 'bigquery-agent-analytics>=0.3.4'
 
 # Either way, install the example's ancillary deps:
@@ -312,10 +314,11 @@ Requirements / limits:
 
 **Pick the `AI.GENERATE` model.** Add `--endpoint MODEL` to choose the
 extraction model; it wires `BQAA_ENDPOINT` on the Job. Default is unset, so the
-runtime keeps its `gemini-2.5-flash` default. Short names resolve to the Vertex
-`locations/global` publisher URL, so Gemini 3.x models such as
-`gemini-3.5-flash` work. Ignored under `--extraction-mode=compiled-only` (no AI
-call is made). Applies to both the deployed-graph and explicit paths (#298).
+runtime uses the SDK default (currently `gemini-3.8-flash`). Short names
+resolve to the Vertex `locations/global` publisher URL, so Gemini 3.x models
+such as `gemini-3.5-flash` work. Ignored under
+`--extraction-mode=compiled-only` (no AI call is made). Applies to both the
+deployed-graph and explicit paths (#298).
 
 **Advanced — explicit ontology + binding.** Omit `--graph` to keep the
 default MAKO path: descriptions for AI prompting, entity inheritance, derived

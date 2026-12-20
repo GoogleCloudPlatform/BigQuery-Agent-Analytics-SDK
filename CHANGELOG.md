@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gemini-2.5-flash`. Explicit endpoint values still override the default.
   BigFrames evaluation expands Gemini 3.x short names to the global publisher
   URL when its query runs in `asia-south1`, where BigQuery requires it.
+- **Scheduled context-graph jobs defer to the SDK endpoint default (#769)** —
+  `run_job.py` no longer falls back to the retired `gemini-2.5-flash`. Jobs
+  with `BQAA_ENDPOINT` unset use the SDK default once their image is rebuilt
+  with this version and redeployed. Setting `BQAA_ENDPOINT`, `--endpoint`, or
+  Terraform `endpoint` still pins a model.
 - **`AggregateGrader` honors per-grader `weight=` and rejects invalid weights/scores (#916)** —
   weights passed to `add_system_grader`, `add_code_grader`, `add_llm_grader`,
   `add_performance_grader`, and `add_custom_grader` are now applied by
