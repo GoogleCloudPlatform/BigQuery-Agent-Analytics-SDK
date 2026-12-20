@@ -176,7 +176,7 @@ Optional:
                                Short names resolve to the locations/global
                                publisher URL, so Gemini 3.x models (e.g.
                                gemini-3.5-flash) work. Default unset → the
-                               runtime's gemini-2.5-flash. Ignored under
+                               installed SDK's default. Ignored under
                                --extraction-mode=compiled-only (no AI call).
   --max-session-age-hours N    Enable the orphan-session watchdog (issue
                                #180). When set, each cron pass additionally
@@ -781,8 +781,8 @@ if [[ -n "$PROPERTY_GRAPH" ]]; then
   ENV_VARS+=("BQAA_PROPERTY_GRAPH=property_graph.sql")
 fi
 # AI.GENERATE model selection (#298). Only wired when the operator opts in via
-# ``--endpoint``; default deploys leave it unset so the runtime keeps its own
-# gemini-2.5-flash default. No-op under compiled-only (run_job ignores it).
+# ``--endpoint``; default deploys leave it unset so the installed SDK supplies
+# its default. No-op under compiled-only (run_job ignores it).
 if [[ -n "$ENDPOINT" ]]; then
   ENV_VARS+=("BQAA_ENDPOINT=${ENDPOINT}")
 fi
