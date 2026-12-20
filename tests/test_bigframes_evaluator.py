@@ -322,6 +322,29 @@ class TestBigFramesEvaluatorEvaluate:
 
     assert endpoint.endswith("/models/gemini-3.8-flash")
 
+  @pytest.mark.parametrize(
+      ("dataframe_location", "fallback_location", "expanded"),
+      [
+          (None, None, False),
+          (" asia-south1 ", None, True),
+          ("   ", "asia-south1", True),
+          ("   ", "   ", False),
+      ],
+  )
+  def test_location_whitespace_and_missing_values(
+      self, dataframe_location, fallback_location, expanded
+  ):
+    endpoint, _ = _generated_endpoint(
+        "evaluate_sessions",
+        dataframe_location=dataframe_location,
+        fallback_location=fallback_location,
+    )
+
+    if expanded:
+      assert endpoint.endswith("/models/gemini-3.8-flash")
+    else:
+      assert endpoint == DEFAULT_ENDPOINT
+
   def test_dataframe_location_precedes_bigframes_option(self):
     endpoint, _ = _generated_endpoint(
         "evaluate_sessions",
@@ -564,7 +587,7 @@ class TestBigFramesEvaluatorSqlPlan:
   """SQL-level regression tests using BigFrames' real query planner."""
 
   @staticmethod
-  def _make_mock_session(table_schema):
+  def _make_mock_session(table_schema, location="US"):
     import datetime
 
     bigframes_mocks = pytest.importorskip("bigframes.testing.mocks")
@@ -572,7 +595,7 @@ class TestBigFramesEvaluatorSqlPlan:
 
     session = bigframes_mocks.create_bigquery_session(
         table_schema=table_schema,
-        location="US",
+        location=location,
         ordering_mode="partial",
     )
     bqclient = session.bqclient
@@ -605,7 +628,7 @@ class TestBigFramesEvaluatorSqlPlan:
       )
       iterator = MagicMock()
       iterator._is_almost_completely_cached.return_value = False
-      iterator.location = "US"
+      iterator.location = location
       iterator.total_rows = 2
       job.result.return_value = iterator
       job.error_result = None
@@ -649,3 +672,38 @@ class TestBigFramesEvaluatorSqlPlan:
     compiled_sql = out.sql
     assert "cached_eval_table" in compiled_sql
     assert compiled_sql.count("AI.GENERATE(") == 0
+
+  @pytest.mark.parametrize(
+      ("method_name", "input_col"),
+      [
+          ("evaluate_sessions", "trace_text"),
+          ("extract_facets", "transcript"),
+      ],
+  )
+  def test_asia_south1_plan_uses_global_endpoint(self, method_name, input_col):
+    """The real planner receives the global URL for asia-south1."""
+    bpd = pytest.importorskip("bigframes.pandas")
+    bigquery = pytest.importorskip("google.cloud.bigquery")
+
+    schema = [
+        bigquery.SchemaField("session_id", "STRING"),
+        bigquery.SchemaField(input_col, "STRING"),
+    ]
+    session, executed_sqls = self._make_mock_session(
+        schema, location="asia-south1"
+    )
+    df = session.read_gbq("test_project.test_dataset.test_table")
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="gemini-3.8-flash",
+    )
+
+    with patch.object(bpd, "read_gbq", return_value=df):
+      getattr(ev, method_name)()
+
+    endpoint = (
+        "https://aiplatform.googleapis.com/v1/projects/proj/"
+        "locations/global/publishers/google/models/gemini-3.8-flash"
+    )
+    assert any(endpoint in sql for sql in executed_sqls)
