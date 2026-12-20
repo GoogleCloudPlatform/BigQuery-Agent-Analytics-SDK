@@ -26453,6 +26453,89 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertEqual(scrub_sensitive_text(raw), expected)
 
     base = "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n"
+    hidden_diagnostics = (
+        "request completed",
+        "*** ERROR ***",
+        "Error " + ("x" * 195),
+        "request invalidated successfully",
+    )
+    for diagnostic in hidden_diagnostics:
+      with self.subTest(hidden_diagnostic_text=diagnostic[:24]):
+        self.assertEqual(
+            scrub_sensitive_text(base + "404\n" + diagnostic),
+            "[REDACTED]\n" + diagnostic,
+        )
+      with self.subTest(hidden_diagnostic_list=diagnostic[:24]):
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVGa2V5",
+                    "404",
+                    diagnostic,
+                ]
+            ),
+            ["[REDACTED]", diagnostic],
+        )
+
+    self.assertEqual(
+        scrub_sensitive_text(base + "101\nError: switching protocols"),
+        "[REDACTED]\n101\nError: switching protocols",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGa2V5",
+                "101",
+                "Error: switching protocols",
+            ]
+        ),
+        ["[REDACTED]", "101", "Error: switching protocols"],
+    )
+
+    lone_cr = base.replace("\n", "\r") + "404\rError: not found"
+    self.assertEqual(
+        scrub_sensitive_text(lone_cr), "[REDACTED]\rError: not found"
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGa2V5",
+                "404\r",
+                "Error: not found",
+            ]
+        ),
+        ["[REDACTED]", "Error: not found"],
+    )
+
+    blank_line_text = {
+        "lf": (
+            base + "\n404\nError: not found",
+            "[REDACTED]\n404\nError: not found",
+        ),
+        "crlf": (
+            base.replace("\n", "\r\n") + "\r\n404\r\nError: not found",
+            "[REDACTED]\r\n404\r\nError: not found",
+        ),
+    }
+    for label, (raw, expected) in blank_line_text.items():
+      with self.subTest(blank_line_text=label):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGa2V5",
+                "",
+                "404",
+                "Error: not found",
+            ]
+        ),
+        ["[REDACTED]", "404", "Error: not found"],
+    )
+
     diagnostic_suffixes = (
         "RuntimeError: deploy stopped",
         "ConnectionError: request stopped",
