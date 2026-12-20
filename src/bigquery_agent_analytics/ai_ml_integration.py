@@ -73,10 +73,10 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from ._ci_log import escape_log_text
+from ._defaults import resolve_ai_generate_endpoint
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
-from .categorical_evaluator import resolve_ai_generate_endpoint
 from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted

@@ -14,10 +14,14 @@
 
 """Regression coverage for the SDK's shared AI.GENERATE default."""
 
+import ast
 import inspect
+from pathlib import Path
 
 import pytest
 
+from bigquery_agent_analytics import _defaults
+from bigquery_agent_analytics import bigframes_evaluator
 from bigquery_agent_analytics import categorical_evaluator
 from bigquery_agent_analytics import evaluators
 from bigquery_agent_analytics._defaults import DEFAULT_ENDPOINT
@@ -108,6 +112,31 @@ def test_retired_runtime_default_uses_shared_endpoint(
 )
 def test_compatibility_export_uses_shared_endpoint(exported_default) -> None:
   assert exported_default == DEFAULT_ENDPOINT
+
+
+def test_endpoint_resolver_compatibility_export() -> None:
+  assert (
+      _defaults.resolve_ai_generate_endpoint
+      is categorical_evaluator.resolve_ai_generate_endpoint
+  )
+
+
+def test_bigframes_evaluator_does_not_import_categorical_evaluator() -> None:
+  source_path = Path(bigframes_evaluator.__file__)
+  source = source_path.read_text(encoding="utf-8")
+  tree = ast.parse(source, filename=str(source_path))
+
+  imports = []
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+      imports.extend(alias.name for alias in node.names)
+    elif isinstance(node, ast.ImportFrom) and node.module:
+      imports.append(node.module)
+
+  assert not any(
+      name == "categorical_evaluator" or name.endswith(".categorical_evaluator")
+      for name in imports
+  )
 
 
 def test_explicit_retired_endpoint_is_not_rewritten() -> None:
