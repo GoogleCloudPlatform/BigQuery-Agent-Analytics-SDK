@@ -71,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Claude Code hook counts transcript token usage once per message** —
+  Claude Code writes one transcript line per content block and repeats the
+  message's `usage` on each, so `Stop` and `SubagentStop` rows could report
+  inflated `usage_metadata` token counts. Usage is now counted once per
+  `message.id`. Rows already written are not changed.
+
 - **`AggregateGrader` honors per-grader `weight=` and rejects invalid weights/scores (#916)** —
   weights passed to `add_system_grader`, `add_code_grader`, `add_llm_grader`,
   `add_performance_grader`, and `add_custom_grader` are now applied by
