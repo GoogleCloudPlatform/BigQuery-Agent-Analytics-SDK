@@ -101,7 +101,7 @@ class CategoricalEvaluationConfig(BaseModel):
         description="Metrics to evaluate.",
     )
     endpoint: str = Field(
-        default="gemini-2.5-flash",
+        default="gemini-3.8-flash",
         description="Model endpoint for classification.",
     )
     temperature: float = Field(

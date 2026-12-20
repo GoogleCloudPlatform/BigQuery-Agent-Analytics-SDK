@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
+from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
 from bigquery_agent_analytics.ontology_graph import _build_edge_node_ref
 from bigquery_agent_analytics.ontology_graph import _build_node_id
 from bigquery_agent_analytics.ontology_graph import _hydrate_graph
@@ -117,7 +118,7 @@ class TestOntologyGraphManagerInit:
     assert mgr.project_id == "proj"
     assert mgr.dataset_id == "ds"
     assert mgr.table_id == "agent_events"
-    assert mgr.endpoint == "gemini-2.5-flash"
+    assert mgr.endpoint == DEFAULT_ENDPOINT
     assert mgr.location is None
 
   def test_custom_table_and_endpoint(self):
@@ -258,7 +259,7 @@ class TestGetExtractionSql:
     )
     sql = mgr.get_extraction_sql()
     assert "aiplatform.googleapis.com" in sql
-    assert "gemini-2.5-flash" in sql
+    assert DEFAULT_ENDPOINT in sql
 
   def test_sql_contains_output_schema(self):
     mgr = OntologyGraphManager(

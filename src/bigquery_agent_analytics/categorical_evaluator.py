@@ -74,6 +74,7 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 
+from bigquery_agent_analytics._defaults import DEFAULT_ENDPOINT
 from bigquery_agent_analytics.evaluators import _escape_sql_quoted
 from bigquery_agent_analytics.evaluators import _finite_float
 from bigquery_agent_analytics.evaluators import _whole_int
@@ -86,9 +87,6 @@ from bigquery_agent_analytics.trace import TraceScope
 from bigquery_agent_analytics.utils import strip_markdown_fences
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
-
-# gemini-2.5-flash was retired on Vertex AI on 2026-10-20.
-DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
 
 class CategoricalContextSource(str, Enum):

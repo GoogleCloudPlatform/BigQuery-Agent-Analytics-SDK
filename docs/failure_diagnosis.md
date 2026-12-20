@@ -23,7 +23,7 @@ from bigquery_agent_analytics.failure_judge import BigQueryJudgeBackend
 from bigquery_agent_analytics.rule_taxonomy import ToolProfile
 
 client = Client(project_id="my-project", dataset_id="agent_analytics")
-backend = BigQueryJudgeBackend.from_client(client)  # gemini-2.5-flash
+backend = BigQueryJudgeBackend.from_client(client)  # gemini-3.8-flash
 profile = ToolProfile(compute_tools={"run_python"}, purpose_arg="purpose")
 
 diagnosis = diagnose_failed_session(rows, backend, profile=profile,
@@ -52,7 +52,7 @@ the same way on every backend.
 - **`BigQueryJudgeBackend`** (built in; start here) keeps trace text in the project.
   - A Gemini endpoint runs through `AI.GENERATE`, with an optional
     `connection_id` and the reply schema as `output_schema`. The
-    endpoint can be a model name (`gemini-2.5-flash`), a Vertex AI
+    endpoint can be a model name (`gemini-3.8-flash`), a Vertex AI
     `https://` URL or a `projects/.../models/...` resource name.
   - `AI.GENERATE` only accepts Gemini endpoints. To judge with another
     model family and stay in BigQuery, create a remote model over a

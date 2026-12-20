@@ -48,6 +48,7 @@ from typing import Literal, Optional
 
 from google.cloud import bigquery
 
+from ._defaults import DEFAULT_ENDPOINT
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -387,7 +388,7 @@ class OntologyGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       dataset_id: str,
       spec: ResolvedGraph,
       table_id: str = "agent_events",
-      endpoint: str = "gemini-2.5-flash",
+      endpoint: str = DEFAULT_ENDPOINT,
       location: Optional[str] = None,
       bq_client: Optional[bigquery.Client] = None,
       extractors: Optional[dict[str, StructuredExtractor]] = None,
@@ -419,7 +420,7 @@ class OntologyGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       binding: "Binding",
       lineage_config: Optional[dict] = None,
       table_id: str = "agent_events",
-      endpoint: str = "gemini-2.5-flash",
+      endpoint: str = DEFAULT_ENDPOINT,
       location: Optional[str] = None,
       bq_client: Optional[bigquery.Client] = None,
       extractors: Optional[dict[str, StructuredExtractor]] = None,
@@ -477,7 +478,7 @@ class OntologyGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       fallback_extractors: dict[str, StructuredExtractor],
       lineage_config: Optional[dict] = None,
       table_id: str = "agent_events",
-      endpoint: str = "gemini-2.5-flash",
+      endpoint: str = DEFAULT_ENDPOINT,
       location: Optional[str] = None,
       bq_client: Optional[bigquery.Client] = None,
       event_type_allowlist: Optional[tuple[str, ...]] = None,
@@ -608,7 +609,7 @@ class OntologyGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       raise ValueError(
           f"Legacy BQ ML model reference '{ep}' is not supported "
           f"for AI.GENERATE. Use a Vertex AI model name "
-          f"(e.g. 'gemini-2.5-flash') or a full endpoint URL."
+          f"(e.g. '{DEFAULT_ENDPOINT}') or a full endpoint URL."
       )
     return (
         f"https://aiplatform.googleapis.com/v1/projects/"
