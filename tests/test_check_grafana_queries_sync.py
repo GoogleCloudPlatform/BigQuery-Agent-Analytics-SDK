@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Negative regression tests for the public-demo SQL policy lint.
+"""Negative regression tests for the Grafana query sync checks.
+
+The main-dashboard tests run check_main_dashboard() on a temporary copy of the
+interactive dashboard and its queries, pinning the `:json` allValue sentinel
+guard. The rest cover the public-demo SQL policy lint.
 
 Review of the Grafana public demo raised three adversarial queries the lint
 accepted. They are now rejected and stay rejected here:
@@ -29,7 +33,9 @@ accepted. They are now rejected and stay rejected here:
 """
 
 import importlib.util
+import json
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -51,6 +57,118 @@ def _load_check():
 
 
 check = _load_check()
+
+
+@pytest.fixture
+def main_dashboard_copy(tmp_path, monkeypatch):
+  """Copy the interactive dashboard and queries under a temporary root."""
+
+  source_directory = ROOT / "dashboards" / "grafana"
+  source_dashboard = source_directory / "bqaa-dashboard.json"
+  source_queries = source_directory / "queries"
+  assert source_dashboard.is_file(), f"missing fixture {source_dashboard}"
+  assert source_queries.is_dir(), f"missing fixture {source_queries}"
+  assert list(
+      source_queries.glob("*.sql")
+  ), f"no .sql fixture files found in {source_queries}"
+
+  repository_root = tmp_path / "repository"
+  dashboard_directory = repository_root / "dashboards" / "grafana"
+  dashboard_directory.mkdir(parents=True)
+  dashboard_path = dashboard_directory / source_dashboard.name
+  queries_directory = dashboard_directory / "queries"
+  shutil.copy2(source_dashboard, dashboard_path)
+  shutil.copytree(source_queries, queries_directory)
+
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", repository_root)
+  monkeypatch.setattr(check, "DASHBOARD_PATH", dashboard_path)
+  monkeypatch.setattr(check, "QUERIES_DIRECTORY", queries_directory)
+  return dashboard_path, queries_directory
+
+
+def _read_dashboard(path):
+  return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_dashboard(path, dashboard):
+  path.write_text(json.dumps(dashboard), encoding="utf-8")
+
+
+def test_shipped_main_dashboard_copy_passes(main_dashboard_copy):
+  assert check.check_main_dashboard() == 0
+
+
+def test_main_dashboard_query_without_all_value_sentinel_fails(
+    main_dashboard_copy, capsys
+):
+  dashboard_path, queries_directory = main_dashboard_copy
+  filename = "errors_over_time.sql"
+  query_path = queries_directory / filename
+  query = query_path.read_text(encoding="utf-8")
+  mutated_query = query
+  for variable_name in ("agent", "user_id", "session_id"):
+    original = (
+        "('___ALL___' IN UNNEST(ARRAY<STRING>${"
+        f"{variable_name}:json}}) OR {variable_name} IN "
+        f"UNNEST(ARRAY<STRING>${{{variable_name}:json}}))"
+    )
+    replacement = (
+        f"{variable_name} IN UNNEST(ARRAY<STRING>${{{variable_name}:json}})"
+    )
+    assert mutated_query.count(original) == 1
+    mutated_query = mutated_query.replace(original, replacement)
+  query_path.write_text(mutated_query, encoding="utf-8")
+
+  dashboard = _read_dashboard(dashboard_path)
+  panel = next(panel for panel in dashboard["panels"] if panel["id"] == 7)
+  embedded_query = panel["targets"][0]["rawSql"]
+  assert embedded_query == query
+  panel["targets"][0]["rawSql"] = mutated_query
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() > 0
+  message = capsys.readouterr().err
+  assert filename in message
+  assert "${agent:json}" in message
+  assert "sentinel" in message
+
+
+@pytest.mark.parametrize(
+    "all_value",
+    [
+        "___ALL___",
+        '["___ALL___", "another"]',
+        "[1]",
+        '[""]',
+        '[" "]',
+    ],
+    ids=[
+        "not_json",
+        "two_elements",
+        "non_string",
+        "empty_string",
+        "blank_string",
+    ],
+)
+def test_main_dashboard_malformed_json_all_value_fails(
+    main_dashboard_copy, all_value, capsys
+):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  variable = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  variable["allValue"] = all_value
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() > 0
+  message = capsys.readouterr().err
+  assert "overview_totals.sql" in message
+  assert "template variable agent" in message
+  assert "must be a one-element JSON array" in message
+
 
 # A query that satisfies every public-demo convention: one backticked
 # placeholder table path, both halves of the half-open 72-hour window, no

@@ -788,6 +788,7 @@ def check_main_dashboard() -> int:
         if isinstance(decoded, list)
         and len(decoded) == 1
         and isinstance(decoded[0], str)
+        and decoded[0].strip()
         else None
     )
     for formatter, sentinel in (
@@ -803,7 +804,7 @@ def check_main_dashboard() -> int:
           fail(
               f"canonical query {filename} uses {interpolation}, so template "
               f"variable {variable_name} allValue must be a one-element JSON "
-              f"array of strings, found {all_value!r}"
+              f"array holding a non-blank string, found {all_value!r}"
           )
           errors += 1
         elif sentinel not in canonical_query:
