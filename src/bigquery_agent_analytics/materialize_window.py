@@ -76,6 +76,7 @@ import secrets
 import traceback
 from typing import Any, Callable, Optional, Sequence
 
+from ._defaults import DEFAULT_ENDPOINT
 from ._streaming_evaluation import compute_scan_start
 from ._streaming_evaluation import DEFAULT_OVERLAP_MINUTES
 
@@ -1391,7 +1392,7 @@ def run_materialize_window(
     state_key_suffix: Optional[str] = None,
     extraction_mode: str = EXTRACTION_MODE_AI_FALLBACK,
     max_session_age_hours: Optional[float] = None,
-    endpoint: str = "gemini-2.5-flash",
+    endpoint: str = DEFAULT_ENDPOINT,
 ) -> MaterializeWindowResult:
   """The end-to-end run.
 
@@ -1500,7 +1501,7 @@ def run_materialize_window(
     endpoint: Vertex AI model for the ``AI.GENERATE`` extraction
       fallback (``ai-fallback`` / ``ai-only`` modes). Resolved to a
       ``locations/global`` publisher URL, so Gemini 3.x names such as
-      ``gemini-3.5-flash`` work here. Defaults to ``gemini-2.5-flash``.
+      ``gemini-3.8-flash`` work here. Defaults to ``gemini-3.8-flash``.
       Ignored when extraction is fully served by compiled/reference
       extractors (no AI fallback is invoked).
   """
@@ -2322,7 +2323,7 @@ def _build_manager(
     outcome_callback: Callable[[str, Any], None],
     table_id: str,
     expected_fingerprint: Optional[str] = None,
-    endpoint: str = "gemini-2.5-flash",
+    endpoint: str = DEFAULT_ENDPOINT,
 ) -> Any:
   """Construct the OntologyGraphManager — with compiled bundles
   wired when ``bundles_root`` is set, otherwise the plain

@@ -28,6 +28,7 @@ from bigquery_agent_analytics.context_graph import ContextGraphManager
 from bigquery_agent_analytics.context_graph import DecisionPoint
 from bigquery_agent_analytics.context_graph import WorldChangeAlert
 from bigquery_agent_analytics.context_graph import WorldChangeReport
+from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
 
 # ------------------------------------------------------------------ #
 # Data Model Tests                                                     #
@@ -189,7 +190,7 @@ class TestContextGraphManager:
     assert ep == (
         "https://aiplatform.googleapis.com/v1/projects/"
         "test-project/locations/global/publishers/google/"
-        "models/gemini-2.5-flash"
+        f"models/{DEFAULT_ENDPOINT}"
     )
 
   def test_resolve_endpoint_full_url(self):
