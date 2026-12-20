@@ -26427,6 +26427,258 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertLess(dt_lg, 2.5)
         self.assertLess(dt_lg / max(dt_sm, 0.01), 6.0)
 
+  def test_pem_numeric_status_tail_restoration(self):
+    from analytics.trajectory_extractor import extract_s3_outcome_first
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    kept_text = {
+        "lf_1": (
+            "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n1\n"
+            "make: *** [deploy] Error 1",
+            "[REDACTED]\n1\nmake: *** [deploy] Error 1",
+        ),
+        "lf_500": (
+            "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n500\nFatal error occurred",
+            "[REDACTED]\n500\nFatal error occurred",
+        ),
+        "crlf_404": (
+            "-----BEGIN PRIVATE KEY-----\r\nQUJDREVGa2V5\r\n404\r\n"
+            "Error: not found",
+            "[REDACTED]\r\n404\r\nError: not found",
+        ),
+    }
+    for label, (raw, expected) in kept_text.items():
+      with self.subTest(kept_text=label):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+    base = "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n"
+    diagnostic_suffixes = (
+        "RuntimeError: deploy stopped",
+        "ConnectionError: request stopped",
+        "java.lang.NullPointerException: request stopped",
+        "WorkerErrors: request stopped",
+        "TaskExceptions: request stopped",
+        "request failures detected",
+        "request warnings detected",
+        "request timeouts detected",
+    )
+    for diagnostic in diagnostic_suffixes:
+      with self.subTest(kept_diagnostic_text=diagnostic):
+        self.assertEqual(
+            scrub_sensitive_text(base + "500\n" + diagnostic),
+            "[REDACTED]\n500\n" + diagnostic,
+        )
+      with self.subTest(kept_diagnostic_list=diagnostic):
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVGa2V5",
+                    "500",
+                    diagnostic,
+                ]
+            ),
+            ["[REDACTED]", "500", diagnostic],
+        )
+
+    kept_list = [
+        "-----BEGIN PRIVATE KEY-----",
+        "QUJDREVGa2V5",
+        "404",
+        "Error: not found",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(kept_list),
+        ["[REDACTED]", "404", "Error: not found"],
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            {
+                "log": (
+                    "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n500\n"
+                    "Fatal error occurred"
+                )
+            }
+        ),
+        {"log": "[REDACTED]\n500\nFatal error occurred"},
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(kept_list))),
+        ["[REDACTED]", "404", "Error: not found"],
+    )
+
+    pem_log = kept_text["lf_1"][0]
+    s3 = extract_s3_outcome_first(
+        {
+            "turns": [
+                {
+                    "events": [
+                        {
+                            "author": "agent",
+                            "content": {
+                                "role": "user",
+                                "parts": [
+                                    {
+                                        "function_response": {
+                                            "name": "deploy",
+                                            "response": {
+                                                "ok": False,
+                                                "error_code": "DEPLOY_FAILED",
+                                                "log": pem_log,
+                                            },
+                                        }
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    self.assertIn("log=[REDACTED] 1 make=*** deploy Error 1", s3)
+
+    still_hidden = {
+        "at_end": (base + "404", "[REDACTED]"),
+        "full_footer": (
+            base + "404\n-----END PRIVATE KEY-----\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "partial_footer": (
+            base + "404\n-----END PRIVATE\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "base64_word": (base + "404\nNotFound", "[REDACTED]\nNotFound"),
+        "quoted_diagnostic": (
+            base + '404\n"Error: not found"',
+            '[REDACTED]\n"Error: not found"',
+        ),
+        "password_line": (
+            base + "404\npassword=error secret",
+            "[REDACTED]\npassword=[REDACTED] secret",
+        ),
+        "token_line": (
+            base + "404\ntoken: invalid secret",
+            "[REDACTED]\ntoken: [REDACTED] secret",
+        ),
+        "four_digits": (
+            base + "1234\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "three_digits_600": (
+            base + "600\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "three_digits_999": (
+            base + "999\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "three_digits_012": (
+            base + "012\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "letters": (
+            base + "ABC\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "escaped_json_fallback": (
+            "-----BEGIN PRIVATE KEY-----\\nQUJDREVGa2V5\\n404\\nError: not found",
+            "[REDACTED]\\nError: not found",
+        ),
+        "second_begin": (
+            base + "404\n-----BEGIN CERTIFICATE-----\nError: not found",
+            "[REDACTED]\n-----BEGIN CERTIFICATE-----\nError: not found",
+        ),
+        "blank_between": (
+            base + "404\n\nError: not found",
+            "[REDACTED]\n\nError: not found",
+        ),
+    }
+    for label, (raw, expected) in still_hidden.items():
+      with self.subTest(still_hidden=label):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+  def test_emoji_authorization_inputs_mask_tokens_and_keep_diagnostics(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    emoji_inputs = (
+        (
+            "Authorization🔑: Bearer\n  R21TOKEN; status=401",
+            ("R21TOKEN",),
+            ("status=401",),
+        ),
+        (
+            "Authorization: Bearer R21_LITERAL_TOKEN\\nstatus=401\\nKEEP",
+            ("R21_LITERAL_TOKEN",),
+            ("status=401", "KEEP"),
+        ),
+        (
+            "🔑 Credentials: [\n  'R21_FIRST_SECRET',\n  'R21_SECOND_SECRET'\n]"
+            "\nnext=KEEP",
+            ("R21_FIRST_SECRET", "R21_SECOND_SECRET"),
+            ("next=KEEP",),
+        ),
+        (
+            "auth_header😀: Authorization: Bearer\nError: CARD_EXPIRED",
+            (),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "Authorization🔑: Bearer\nR20WRAPTOKEN, next=KEEP",
+            ("R20WRAPTOKEN",),
+            ("next=KEEP",),
+        ),
+        (
+            "auth_header😀: Authorization: Bearer R20TOKA R20TOKB",
+            ("R20TOKA",),
+            (),
+        ),
+        (
+            "password😀: Authorization: Bearer abc R20PWSECRET",
+            ("abc",),
+            (),
+        ),
+        (
+            'payload🔑: "Authorization: Bearer tok123_AAA; extra_secret_BBB"',
+            ("tok123_AAA",),
+            (),
+        ),
+        (
+            'password🔑: "-----BEGIN PRIVATE KEY-----\n'
+            "MIIEvQ...SECRET_LINE_2\nstatus=CARD_EXPIRED\nnext=KEEP",
+            (),
+            ("CARD_EXPIRED", "next=KEEP"),
+        ),
+    )
+    for raw, masked_canaries, kept_diagnostics in emoji_inputs:
+      with self.subTest(emoji_input=raw[:40]):
+        actual = scrub_sensitive_text(raw)
+        for canary in masked_canaries:
+          self.assertNotIn(canary, actual)
+        for diagnostic in kept_diagnostics:
+          self.assertIn(diagnostic, actual)
+
+  def test_pem_numeric_status_tail_restoration_scales_and_handles_depth(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    deep = "payload😀: " + ("[" * 1200) + ("]" * 1200)
+    self.assertEqual(scrub_sensitive_text(deep), deep)
+
+    block = (
+        "-----BEGIN PRIVATE KEY-----\nbodyvalue012345\n404\nError: not found\n"
+    )
+    out_small, dt_small = _timed_scrub_median_sec(
+        scrub_sensitive_text, block * 250
+    )
+    out_large, dt_large = _timed_scrub_median_sec(
+        scrub_sensitive_text, block * 1000
+    )
+    self.assertEqual(out_small.count("\n404\n"), 250)
+    self.assertEqual(out_large.count("\n404\n"), 1000)
+    self.assertLess(dt_large, 2.0)
+    self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
+
 
 if __name__ == "__main__":
   unittest.main()
