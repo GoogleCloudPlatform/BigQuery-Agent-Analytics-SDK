@@ -24,11 +24,12 @@ Example usage::
     from bigquery_agent_analytics.aggregate_grader import WeightedStrategy
 
     pipeline = (
-        AggregateGrader(WeightedStrategy(
-            weights={"latency": 0.3, "correctness": 0.7},
-        ))
+        AggregateGrader(WeightedStrategy(threshold=0.5))
         .add_system_grader(SystemEvaluator.latency(), weight=0.3)
     )
+
+    # Or specify weights centrally by grader name:
+    # WeightedStrategy(weights={"latency_evaluator": 0.3, "correctness_judge": 0.7})
 
     verdict = await pipeline.evaluate(
         session_summary={"session_id": "s1", "avg_latency_ms": 2000},
@@ -40,8 +41,11 @@ Example usage::
 from __future__ import annotations
 
 import abc
+from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 import logging
 import math
+import numbers
 from typing import Any, Callable
 
 from pydantic import BaseModel
@@ -53,6 +57,67 @@ from .performance_evaluator import PerformanceEvaluator
 from .system_evaluator import SystemEvaluator
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
+
+
+def _try_finite_float(value: Any) -> float | None:
+  """Returns *value* as a finite float, or ``None`` if it is not one.
+
+  Accepts any ``numbers.Real`` (``int``, ``float``, ``fractions.Fraction``,
+  NumPy scalars, ...) except ``bool``.
+  """
+  if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    return None
+  try:
+    result = float(value)
+  except (OverflowError, TypeError, ValueError):
+    return None
+  return result if math.isfinite(result) else None
+
+
+def _validate_finite_float(value: Any, name: str) -> float:
+  """Returns *value* as a finite float, rejecting booleans and non-finite inputs."""
+  result = _try_finite_float(value)
+  if result is None:
+    raise ValueError(f"{name} must be a finite number, got {value!r}")
+  return result
+
+
+def _validate_weight(value: Any, name: str = "weight") -> float:
+  """Returns *value* as a finite non-negative float."""
+  weight = _validate_finite_float(value, name)
+  # A tiny negative value such as Fraction(-1, 10**400) converts to -0.0.
+  if weight < 0.0 or (weight == 0.0 and value < 0):
+    raise ValueError(f"{name} must be >= 0, got {value!r}")
+  return 0.0 if weight == 0.0 else weight
+
+
+def _has_valid_scores(scores: Mapping[str, Any]) -> bool:
+  """Returns True when every score is a finite non-boolean real number."""
+  return all(_try_finite_float(value) is not None for value in scores.values())
+
+
+def _finite_result_scores(result: GraderResult) -> tuple[bool, list[float]]:
+  """Returns ``(scores_valid, finite_scores)`` for a ``GraderResult``."""
+  if not result.scores:
+    return True, []
+  finite_scores = [_try_finite_float(value) for value in result.scores.values()]
+  if None in finite_scores:
+    return False, []
+  return True, finite_scores
+
+
+# Whether _run_grader() sanitized the result of the grader that
+# AggregateGrader.evaluate() is running. evaluate() scopes it to each grader;
+# as an immutable bool, a child task's copy cannot change the parent's value.
+_RUN_INVALID: ContextVar[bool] = ContextVar("_RUN_INVALID", default=False)
+
+# (strategy, grader_results, entry_weights, invalid_entries) for the
+# WeightedStrategy.aggregate() call AggregateGrader.evaluate() is making, so
+# per-grader weights and invalid flags reach it while aggregate() keeps its
+# one-argument signature.
+_AGGREGATE_CONTEXT: ContextVar[tuple[Any, ...] | None] = ContextVar(
+    "_AGGREGATE_CONTEXT", default=None
+)
 
 
 # ------------------------------------------------------------------ #
@@ -119,7 +184,12 @@ class ScoringStrategy(abc.ABC):
 
 
 class WeightedStrategy(ScoringStrategy):
-  """Weighted average of grader scores; pass if >= threshold."""
+  """Weighted average of grader scores; pass if >= threshold.
+
+  A positively weighted grader with invalid evidence (non-finite or
+  overflowing scores, or in ``AggregateGrader.evaluate()`` a grader that
+  raised or whose scores were sanitized) fails the verdict at any threshold.
+  """
 
   def __init__(
       self,
@@ -129,39 +199,119 @@ class WeightedStrategy(ScoringStrategy):
     """Initializes the weighted strategy.
 
     Args:
-        weights: Mapping of grader name to weight. If None, all graders are
-          weighted equally.
+        weights: Mapping of grader name to weight. When a grader name appears
+          here, its strategy weight takes precedence over the ``weight=``
+          argument passed to ``AggregateGrader.add_*_grader(...)``; otherwise
+          the per-grader ``weight=`` (default ``1.0``) is used.
         threshold: Minimum weighted score to pass.
+
+    Raises:
+        ValueError: If any weight is negative, boolean, or non-finite, or if
+          ``threshold`` is boolean or non-finite.
     """
-    self.weights = weights or {}
-    self.threshold = threshold
+    if weights is None:
+      self.weights: dict[str, float] = {}
+    else:
+      if not isinstance(weights, Mapping):
+        raise ValueError(
+            f"weights must be a mapping of grader name to weight, got {weights!r}"
+        )
+      self.weights = {
+          name: _validate_weight(weight, f"weights[{name!r}]")
+          for name, weight in weights.items()
+      }
+    self.threshold = _validate_finite_float(threshold, "threshold")
 
   def aggregate(
       self,
       grader_results: list[GraderResult],
   ) -> AggregateVerdict:
+    context = _AGGREGATE_CONTEXT.get()
+    if context is not None:
+      strategy, results, entry_weights, invalid_entries = context
+      # AggregateGrader's per-grader weights and invalid flags apply only to
+      # its own strategy and exact results (also via super() or a copy).
+      if (
+          strategy is self
+          and len(grader_results) == len(results)
+          and all(a is b for a, b in zip(grader_results, results))
+      ):
+        return self._aggregate_with_weights(
+            grader_results, entry_weights, invalid_entries
+        )
+    return self._aggregate_with_weights(grader_results)
+
+  def _aggregate_with_weights(
+      self,
+      grader_results: list[GraderResult],
+      entry_weights: Sequence[float] | None = None,
+      invalid_entries: Sequence[bool] | None = None,
+  ) -> AggregateVerdict:
     if not grader_results:
       return AggregateVerdict(strategy_name="weighted")
 
+    for name, values in (
+        ("entry_weights", entry_weights),
+        ("invalid_entries", invalid_entries),
+    ):
+      if values is not None and len(values) != len(grader_results):
+        raise ValueError(f"{name} length must match grader_results length")
+
+    threshold = _validate_finite_float(self.threshold, "threshold")
     total_weight = 0.0
     weighted_sum = 0.0
+    has_invalid_evidence = False
 
-    for result in grader_results:
-      weight = self.weights.get(result.grader_name, 1.0)
-      # Average the grader's metric scores
-      if result.scores:
-        avg_score = sum(result.scores.values()) / len(result.scores)
+    for idx, result in enumerate(grader_results):
+      if result.grader_name in self.weights:
+        raw_weight = self.weights[result.grader_name]
+      elif entry_weights is not None:
+        raw_weight = entry_weights[idx]
+      else:
+        raw_weight = 1.0
+      weight = _validate_weight(
+          raw_weight, f"weight for grader {result.grader_name!r}"
+      )
+      # Average the grader's metric scores. Invalid evidence counts as 0.0
+      # and, on a positive weight, fails the verdict at any threshold.
+      invalid = bool(invalid_entries and invalid_entries[idx])
+      scores_valid, finite_scores = _finite_result_scores(result)
+      if not scores_valid:
+        invalid = True
+        avg_score = 0.0
+      elif finite_scores:
+        avg_score = sum(finite_scores) / len(finite_scores)
+        if not math.isfinite(avg_score):
+          invalid = True
+          avg_score = 0.0
       else:
         avg_score = 1.0 if result.passed else 0.0
+      if invalid and weight > 0.0:
+        has_invalid_evidence = True
       weighted_sum += avg_score * weight
       total_weight += weight
 
-    final_score = weighted_sum / total_weight if total_weight > 0 else 0.0
+    score_valid = (
+        total_weight > 0
+        and math.isfinite(weighted_sum)
+        and math.isfinite(total_weight)
+    )
+    if score_valid:
+      final_score = weighted_sum / total_weight
+      if not math.isfinite(final_score):
+        score_valid = False
+        final_score = 0.0
+    else:
+      final_score = 0.0
 
     return AggregateVerdict(
         grader_results=grader_results,
         final_score=final_score,
-        passed=final_score >= self.threshold,
+        passed=(
+            score_valid
+            and not has_invalid_evidence
+            and final_score >= threshold
+        ),
         strategy_name="weighted",
     )
 
@@ -176,17 +326,22 @@ class BinaryStrategy(ScoringStrategy):
     if not grader_results:
       return AggregateVerdict(strategy_name="binary")
 
-    all_passed = all(r.passed for r in grader_results)
-
-    # Average of all scores
-    all_scores = []
+    all_passed = True
+    all_scores: list[float] = []
     for r in grader_results:
-      all_scores.extend(r.scores.values())
+      scores_valid, finite_scores = _finite_result_scores(r)
+      if not scores_valid or not r.passed:
+        all_passed = False
+      all_scores.extend(finite_scores)
+
     final_score = (
         sum(all_scores) / len(all_scores)
         if all_scores
         else (1.0 if all_passed else 0.0)
     )
+    if not math.isfinite(final_score):
+      all_passed = False
+      final_score = 0.0
 
     return AggregateVerdict(
         grader_results=grader_results,
@@ -206,18 +361,23 @@ class MajorityStrategy(ScoringStrategy):
     if not grader_results:
       return AggregateVerdict(strategy_name="majority")
 
-    num_passed = sum(1 for r in grader_results if r.passed)
-    majority = num_passed > len(grader_results) / 2
-
-    # Average of all scores
-    all_scores = []
+    num_passed = 0
+    all_scores: list[float] = []
     for r in grader_results:
-      all_scores.extend(r.scores.values())
+      scores_valid, finite_scores = _finite_result_scores(r)
+      if scores_valid and r.passed:
+        num_passed += 1
+      all_scores.extend(finite_scores)
+
+    majority = num_passed > len(grader_results) / 2
     final_score = (
         sum(all_scores) / len(all_scores)
         if all_scores
         else (1.0 if majority else 0.0)
     )
+    if not math.isfinite(final_score):
+      majority = False
+      final_score = 0.0
 
     return AggregateVerdict(
         grader_results=grader_results,
@@ -244,7 +404,7 @@ class _GraderEntry:
   ) -> None:
     self.name = name
     self.evaluate_fn = evaluate_fn
-    self.weight = weight
+    self.weight = _validate_weight(weight, "weight")
     self.is_async = is_async
 
 
@@ -412,25 +572,44 @@ class AggregateGrader:
         AggregateVerdict with combined results.
     """
     session_summary = session_summary or {}
+    # Snapshot the graders: ones added while this call awaits join the next.
+    entries = list(self._graders)
     grader_results: list[GraderResult] = []
+    invalid_entries: list[bool] = []
 
-    for entry in self._graders:
+    for entry in entries:
+      run_token = _RUN_INVALID.set(False)
       try:
         result = await self._run_grader(
             entry, session_summary, trace_text, final_response, session_id
         )
-        grader_results.append(result)
+        entry_invalid = _RUN_INVALID.get()
       except Exception as e:
         logger.warning("Grader %s failed: %s", entry.name, e)
-        grader_results.append(
-            GraderResult(
-                grader_name=entry.name,
-                scores={},
-                passed=False,
-            )
+        result = GraderResult(
+            grader_name=entry.name,
+            scores={},
+            passed=False,
         )
+        entry_invalid = True
+      finally:
+        _RUN_INVALID.reset(run_token)
+      grader_results.append(result)
+      invalid_entries.append(entry_invalid)
 
-    return self.strategy.aggregate(grader_results)
+    if not isinstance(self.strategy, WeightedStrategy):
+      return self.strategy.aggregate(grader_results)
+    context = (
+        self.strategy,
+        tuple(grader_results),
+        tuple(entry.weight for entry in entries),
+        tuple(invalid_entries),
+    )
+    token = _AGGREGATE_CONTEXT.set(context)
+    try:
+      return self.strategy.aggregate(grader_results)
+    finally:
+      _AGGREGATE_CONTEXT.reset(token)
 
   async def _run_grader(
       self,
@@ -445,6 +624,17 @@ class AggregateGrader:
 
     if isinstance(evaluator, SystemEvaluator):
       score = evaluator.evaluate_session(session_summary)
+      if not _has_valid_scores(score.scores):
+        logger.warning(
+            "Grader %s returned non-finite score(s); marking failed.",
+            entry.name,
+        )
+        _RUN_INVALID.set(True)
+        return GraderResult(
+            grader_name=entry.name,
+            scores={},
+            passed=False,
+        )
       return GraderResult(
           grader_name=entry.name,
           scores=score.scores,
@@ -469,8 +659,10 @@ class AggregateGrader:
           bool(score.scores)
           and score.eval_status != EvalStatus.NOT_EVALUATED
           and not score.details.get("errors")
-          and all(math.isfinite(value) for value in score.scores.values())
+          and _has_valid_scores(score.scores)
       )
+      if not valid:
+        _RUN_INVALID.set(True)
       return GraderResult(
           grader_name=entry.name,
           scores=score.scores if valid else {},
@@ -482,6 +674,17 @@ class AggregateGrader:
           trace_text=trace_text,
           final_response=final_response,
       )
+      if not _has_valid_scores(score.scores):
+        logger.warning(
+            "Grader %s returned non-finite score(s); marking failed.",
+            entry.name,
+        )
+        _RUN_INVALID.set(True)
+        return GraderResult(
+            grader_name=entry.name,
+            scores={},
+            passed=False,
+        )
       return GraderResult(
           grader_name=entry.name,
           scores=score.scores,
@@ -495,7 +698,20 @@ class AggregateGrader:
         "final_response": final_response,
         "session_id": session_id,
     }
-    return evaluator(context)
+    result = evaluator(context)
+    if not isinstance(result, GraderResult):
+      raise TypeError(
+          f"Custom grader {entry.name!r} must return a GraderResult, got"
+          f" {type(result).__name__}"
+      )
+    if not _has_valid_scores(result.scores):
+      logger.warning(
+          "Custom grader %s returned non-finite score(s); marking failed.",
+          entry.name,
+      )
+      _RUN_INVALID.set(True)
+      return result.model_copy(update={"scores": {}, "passed": False})
+    return result
 
 
 # Keep aliases for backward compatibility
