@@ -1306,6 +1306,30 @@ class TestBatchEvaluator:
     assert "endpoint => 'gemini-3.8-flash'" in explicit
 
   @pytest.mark.asyncio
+  async def test_evaluate_client_location_change_wins_over_cache(
+      self, mock_client
+  ):
+    """A client location set later takes precedence over the cache."""
+    mock_client.location = None
+    mock_client.get_dataset.return_value = SimpleNamespace(location="US")
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    mock_client.location = "asia-south1"
+    await evaluator.evaluate_recent_sessions()
+
+    mock_client.get_dataset.assert_called_once_with("p.d")
+    cached, client_location = [
+        call.args[0] for call in mock_client.query.call_args_list
+    ]
+    assert "endpoint => 'gemini-3.8-flash'" in cached
+    assert (
+        "endpoint => 'https://aiplatform.googleapis.com/v1/projects/p/"
+        "locations/global/publishers/google/models/gemini-3.8-flash'"
+    ) in client_location
+
+  @pytest.mark.asyncio
   @pytest.mark.parametrize(
       ("field", "value", "dataset_ref"),
       [
@@ -1318,9 +1342,10 @@ class TestBatchEvaluator:
   ):
     """Changing either dataset identity cannot reuse its old location."""
     mock_client.location = None
-    mock_client.get_dataset.return_value = SimpleNamespace(
-        location="asia-south1"
-    )
+    mock_client.get_dataset.side_effect = [
+        SimpleNamespace(location="asia-south1"),
+        SimpleNamespace(location="US"),
+    ]
     mock_client.query.return_value.result.return_value = []
     evaluator = BatchEvaluator("p", "d", client=mock_client)
 
@@ -1329,9 +1354,55 @@ class TestBatchEvaluator:
     setattr(evaluator, field, value)
     await evaluator.evaluate_recent_sessions()
 
+    first, cached, changed = [
+        call.args[0] for call in mock_client.query.call_args_list
+    ]
+    expected = (
+        "endpoint => 'https://aiplatform.googleapis.com/v1/projects/p/"
+        "locations/global/publishers/google/models/gemini-3.8-flash'"
+    )
+    assert expected in first
+    assert expected in cached
+    assert "endpoint => 'gemini-3.8-flash'" in changed
     assert [
         call.args[0] for call in mock_client.get_dataset.call_args_list
     ] == ["p.d", dataset_ref]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("endpoint", "expected"),
+      [
+          (
+              "gemini-3.9-pro",
+              "https://aiplatform.googleapis.com/v1/projects/p/"
+              "locations/global/publishers/google/models/gemini-3.9-pro",
+          ),
+          (
+              "https://aiplatform.googleapis.com/v1/projects/p/locations/"
+              "global/publishers/google/models/gemini-3.9-pro",
+              "https://aiplatform.googleapis.com/v1/projects/p/locations/"
+              "global/publishers/google/models/gemini-3.9-pro",
+          ),
+      ],
+  )
+  async def test_evaluate_cached_location_resolves_changed_endpoint(
+      self, mock_client, endpoint, expected
+  ):
+    """A cached location resolves each later endpoint independently."""
+    mock_client.location = None
+    mock_client.get_dataset.return_value = SimpleNamespace(
+        location="asia-south1"
+    )
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    evaluator.endpoint = endpoint
+    await evaluator.evaluate_recent_sessions()
+
+    mock_client.get_dataset.assert_called_once_with("p.d")
+    query = mock_client.query.call_args.args[0]
+    assert f"endpoint => '{expected}'" in query
 
   @pytest.mark.asyncio
   async def test_evaluate_failed_dataset_lookup_keeps_endpoint(
@@ -1339,7 +1410,9 @@ class TestBatchEvaluator:
   ):
     """A failed location hint lookup warns with safe, useful context."""
     mock_client.location = None
-    mock_client.get_dataset.side_effect = RuntimeError("no metadata")
+    mock_client.get_dataset.side_effect = RuntimeError(
+        "no metadata\n##[warning]"
+    )
     mock_client.query.return_value.result.return_value = []
     evaluator = BatchEvaluator("p", "d", client=mock_client)
 
@@ -1351,6 +1424,9 @@ class TestBatchEvaluator:
     assert caplog.records[-1].levelname == "WARNING"
     assert "dataset p.d" in caplog.text
     assert "endpoint gemini-3.8-flash" in caplog.text
+    assert "no metadata\\n##\\x5bwarning]" in caplog.text
+    assert "no metadata\n##[warning]" not in caplog.text
+    assert "##[" not in caplog.text
     assert "Grant bigquery.datasets.get or pass location" in caplog.text
 
   @pytest.mark.asyncio
