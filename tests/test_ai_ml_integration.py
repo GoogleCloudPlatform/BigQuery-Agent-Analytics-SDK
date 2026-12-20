@@ -16,6 +16,8 @@
 
 from datetime import datetime
 from datetime import timezone
+from decimal import Decimal
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -447,13 +449,22 @@ class TestEmbeddingSearchClient:
     assert results[0]["session_id"] == "sess-1"
     assert results[0]["similarity"] == 0.9  # 1.0 - 0.1
 
-  def test_search_sql_excludes_unusable_vectors_and_sorts_nulls_last(self):
-    """Search must not let NULL cosine distances consume top-k slots."""
+  def test_search_sql_guards_zero_vectors_and_filters_invalid_distances(self):
+    """Search must guard cosine distance and filter invalid results."""
     query = EmbeddingSearchClient._VECTOR_SEARCH_QUERY
 
     assert "ARRAY_LENGTH(embedding) > 0" in query
     assert "ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)" in query
-    assert "ORDER BY distance ASC NULLS LAST" in query
+    assert "SELECT SUM(x * x) FROM UNNEST(embedding) AS x" in query
+    assert "ML.DISTANCE(embedding, @query_embedding, 'COSINE')" in query
+    finite_filter = (
+        "WHERE distance IS NOT NULL\n"
+        "    AND NOT IS_NAN(distance)\n"
+        "    AND NOT IS_INF(distance)"
+    )
+    assert finite_filter in query
+    assert query.index(finite_filter) < query.index("ORDER BY distance ASC")
+    assert query.index(finite_filter) < query.index("LIMIT @top_k")
 
   @pytest.mark.asyncio
   async def test_search_skips_non_finite_distance_rows(
@@ -462,8 +473,8 @@ class TestEmbeddingSearchClient:
     """Invalid distances must not discard otherwise valid results."""
     mock_client.query.return_value.result.return_value = [
         {
-            "session_id": "zero-norm",
-            "content": "No cosine distance",
+            "session_id": "null-distance",
+            "content": "Generic missing distance",
             "timestamp": datetime.now(timezone.utc),
             "distance": None,
         },
@@ -472,6 +483,24 @@ class TestEmbeddingSearchClient:
             "content": "Non-finite cosine distance",
             "timestamp": datetime.now(timezone.utc),
             "distance": float("nan"),
+        },
+        {
+            "session_id": "positive-infinity",
+            "content": "Positive infinite distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": float("inf"),
+        },
+        {
+            "session_id": "negative-infinity",
+            "content": "Negative infinite distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": -float("inf"),
+        },
+        {
+            "session_id": "exact-match",
+            "content": "An exact match",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": 0.0,
         },
         {
             "session_id": "valid",
@@ -483,8 +512,12 @@ class TestEmbeddingSearchClient:
 
     results = await search_client.search([0.1, 0.2])
 
-    assert [result["session_id"] for result in results] == ["valid"]
-    assert results[0]["similarity"] == 0.75
+    assert [result["session_id"] for result in results] == [
+        "exact-match",
+        "valid",
+    ]
+    assert results[0]["similarity"] == 1.0
+    assert results[1]["similarity"] == 0.75
 
   @pytest.mark.asyncio
   async def test_search_with_filters(self, search_client, mock_client):
@@ -538,6 +571,7 @@ class TestEmbeddingSearchClient:
         if param.name == "query_embedding"
     )
     assert embedding_param.values == [0.1, 0.2]
+    assert all(type(value) is float for value in embedding_param.values)
 
   @pytest.mark.asyncio
   async def test_search_rejects_empty_numpy_embedding(
@@ -556,6 +590,56 @@ class TestEmbeddingSearchClient:
   ):
     with pytest.raises(
         ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(query_embedding)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "query_embedding",
+      [
+          b"12",
+          bytearray(b"12"),
+          "123",
+          ["1.0", "2.0"],
+          [Decimal("1.0")],
+          {1: "a"},
+          {1.0},
+          [True, False],
+          [10**400],
+      ],
+  )
+  async def test_search_rejects_non_real_embedding_values(
+      self, search_client, mock_client, query_embedding
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(query_embedding)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_numpy_boolean_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(np.array([True, False]))
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("query_embedding", [[0.0, -0.0], [1e-300, 0.0]])
+  async def test_search_rejects_all_zero_embedding(
+      self, search_client, mock_client, query_embedding
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must not be all zeros"
     ):
       await search_client.search(query_embedding)
 
@@ -616,6 +700,7 @@ class TestEmbeddingSearchClient:
     assert type(params["top_k"].value) is int
     assert params["since_days"].value == 1
     assert type(params["since_days"].value) is int
+    json.dumps(job_config.to_api_repr())
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("top_k", [0, -1, True, "3", 2.5])
@@ -664,9 +749,10 @@ class TestEmbeddingSearchClient:
     days_param = job_config.query_parameters[0]
     assert days_param.value == 1
     assert type(days_param.value) is int
+    json.dumps(job_config.to_api_repr())
 
   @pytest.mark.asyncio
-  @pytest.mark.parametrize("since_days", [0, -1, True, "3", 2.5])
+  @pytest.mark.parametrize("since_days", [None, False, True, 0, -1, "3", 2.5])
   async def test_build_embeddings_index_rejects_invalid_since_days(
       self, search_client, mock_client, since_days
   ):

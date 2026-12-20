@@ -56,6 +56,7 @@ Example usage:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
@@ -480,12 +481,26 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     session_id,
     content,
     timestamp,
-    ML.DISTANCE(embedding, @query_embedding, 'COSINE') as distance
-  FROM `{project}.{dataset}.{table}`
-  WHERE ARRAY_LENGTH(embedding) > 0
-    AND ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)
-    {filters}
-  ORDER BY distance ASC NULLS LAST
+    distance
+  FROM (
+    SELECT
+      session_id,
+      content,
+      timestamp,
+      IF(
+        (SELECT SUM(x * x) FROM UNNEST(embedding) AS x) > 0,
+        ML.DISTANCE(embedding, @query_embedding, 'COSINE'),
+        NULL
+      ) AS distance
+    FROM `{project}.{dataset}.{table}`
+    WHERE ARRAY_LENGTH(embedding) > 0
+      AND ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)
+      {filters}
+  )
+  WHERE distance IS NOT NULL
+    AND NOT IS_NAN(distance)
+    AND NOT IS_INF(distance)
+  ORDER BY distance ASC
   LIMIT @top_k
   """
 
@@ -662,14 +677,28 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
             finite numbers, ``top_k`` is not a positive integer, or
             ``since_days`` is neither ``None`` nor a positive integer.
     """
+    invalid_types = (str, bytes, bytearray, Mapping, Set)
+    if isinstance(query_embedding, invalid_types):
+      raise ValueError("query_embedding must be a sequence of numbers")
     try:
-      values = [float(value) for value in query_embedding]
-    except (TypeError, ValueError) as exc:
+      raw_values = list(query_embedding)
+    except (TypeError, ValueError, OverflowError) as exc:
       raise ValueError("query_embedding must be a sequence of numbers") from exc
-    if not values:
+    if not raw_values:
       raise ValueError("query_embedding must not be empty")
+    if not all(
+        isinstance(value, numbers.Real) and not isinstance(value, bool)
+        for value in raw_values
+    ):
+      raise ValueError("query_embedding must be a sequence of numbers")
+    try:
+      values = [float(value) for value in raw_values]
+    except (TypeError, ValueError, OverflowError) as exc:
+      raise ValueError("query_embedding must be a sequence of numbers") from exc
     if not all(math.isfinite(value) for value in values):
       raise ValueError("query_embedding must hold finite numbers")
+    if math.fsum(value * value for value in values) == 0.0:
+      raise ValueError("query_embedding must not be all zeros")
     if (
         not isinstance(top_k, numbers.Integral)
         or isinstance(top_k, bool)
