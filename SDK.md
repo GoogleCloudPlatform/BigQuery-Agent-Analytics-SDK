@@ -867,8 +867,8 @@ Agents are non-deterministic -- a single evaluation run is not statistically mea
 
 | Metric | Formula | Meaning |
 |--------|---------|---------|
-| `pass@k` | `1 - C(n-c, k) / C(n, k)` | Probability that at least 1 of k trials passes |
-| `pass^k` | `(c/n)^n` | Probability that all k trials pass |
+| `pass@k` | `1 - C(n-c, k) / C(n, k)` | Probability that at least 1 of k trials passes (`k` defaults to `n`) |
+| `pass^k` | `(c/n)^k` | Probability that all k trials pass (`k` defaults to `n`) |
 | `per_trial_pass_rate` | `c / n` | Simple fraction of trials that passed |
 
 ### Run Multi-Trial Evaluation
@@ -885,6 +885,7 @@ runner = MultiTrialPerformanceEvaluator(
     evaluator,
     num_trials=10,    # run each task 10 times
     concurrency=3,    # max 3 concurrent evaluations
+    k=2,              # optional: evaluate pass@2 and pass^2 (defaults to num_trials)
 )
 
 report = await runner.run_trials(
@@ -894,8 +895,8 @@ report = await runner.run_trials(
     thresholds={"trajectory_exact_match": 0.8},
 )
 
-print(f"pass@k:  {report.pass_at_k:.3f}")       # e.g. 0.998
-print(f"pass^k:  {report.pass_pow_k:.3f}")       # e.g. 0.349
+print(f"pass@k:  {report.pass_at_k:.3f}")       # e.g. 0.978 (for 8/10, k=2)
+print(f"pass^k:  {report.pass_pow_k:.3f}")       # e.g. 0.640 (for 8/10, k=2)
 print(f"Pass rate: {report.per_trial_pass_rate:.0%}")  # e.g. 80%
 print(f"Mean scores: {report.mean_scores}")
 print(f"Std dev:     {report.score_std_dev}")
@@ -929,9 +930,13 @@ from bigquery_agent_analytics.multi_trial import (
     compute_pass_pow_k,
 )
 
-# 8 of 10 trials passed
-pass_at_k = compute_pass_at_k(num_trials=10, num_passed=8)   # ~1.0
-pass_pow_k = compute_pass_pow_k(num_trials=10, num_passed=8)  # ~0.107
+# 8 of 10 trials passed (default k = num_trials = 10)
+pass_at_10 = compute_pass_at_k(num_trials=10, num_passed=8)         # 1.0
+pass_pow_10 = compute_pass_pow_k(num_trials=10, num_passed=8)       # ~0.107
+
+# Explicit k < num_trials
+pass_at_2 = compute_pass_at_k(num_trials=10, num_passed=8, k=2)     # ~0.978
+pass_pow_2 = compute_pass_pow_k(num_trials=10, num_passed=8, k=2)   # 0.640
 ```
 
 ---
