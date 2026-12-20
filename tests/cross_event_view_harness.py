@@ -122,6 +122,13 @@ def _safe_timestamp_micros(value):
     return None
 
 
+def _unix_micros(value):
+  if value is None:
+    return None
+  timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+  return (timestamp - _EPOCH) // timedelta(microseconds=1)
+
+
 def _strpos(value, substring):
   if value is None or substring is None:
     return None
@@ -173,6 +180,7 @@ def execute_cross_event_view(vm, view_key, events):
     connection.create_function(
         "SAFE_TIMESTAMP_MICROS", 1, _safe_timestamp_micros
     )
+    connection.create_function("UNIX_MICROS", 1, _unix_micros)
     connection.create_function("STRPOS", 2, _strpos)
     connection.create_function("REGEXP_REPLACE", 3, _regexp_replace)
     connection.execute(f"CREATE TABLE agent_events ({column_list})")

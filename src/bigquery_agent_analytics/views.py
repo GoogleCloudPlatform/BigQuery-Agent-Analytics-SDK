@@ -361,8 +361,7 @@ _EVENT_VIEW_DEFS: dict[str, tuple[str, str]] = {
 # after every per-event view; a view that reads another cross-event
 # view must come after it.
 #
-# The ADK 2.0 consumer views register here as they land (#212-#217);
-# long_running_tool_durations (#215) is still to come.
+# ADK 2.0 consumer views (#212-#217).
 
 _CROSS_EVENT_VIEW_DEFS: dict[str, tuple[str, str]] = {
     "compaction_windows": (
@@ -599,6 +598,67 @@ LEFT JOIN nodes AS parent
   AND nodes.session_id = parent.session_id
   AND nodes.invocation_id = parent.invocation_id
   AND nodes.parent_path = parent.node_path
+""",
+    ),
+    # A tool can finish in a different invocation. Keep orphan completions
+    # separate even when their pause arrives later (#215).
+    "long_running_tool_durations": (
+        "long_running_tool_durations",
+        """\
+WITH parsed AS (
+  SELECT
+    NULLIF(JSON_VALUE(attributes, '$.adk.app_name'), '') AS app_name,
+    NULLIF(user_id, '') AS user_id,
+    NULLIF(session_id, '') AS session_id,
+    NULLIF(JSON_VALUE(attributes, '$.adk.function_call_id'), '') AS function_call_id,
+    NULLIF(invocation_id, '') AS invocation_id,
+    event_type,
+    timestamp,
+    COALESCE(LOWER(JSON_VALUE(attributes, '$.adk.pause_orphan')) = 'true',
+             FALSE) AS is_orphan
+  FROM `{project}.{dataset}.{table}`
+  WHERE event_type IN ('TOOL_PAUSED', 'TOOL_COMPLETED')
+    AND JSON_VALUE(attributes, '$.adk.pause_kind') = 'tool'
+    AND timestamp IS NOT NULL
+), identified AS (
+  SELECT * FROM parsed
+  WHERE app_name IS NOT NULL AND user_id IS NOT NULL
+    AND session_id IS NOT NULL AND function_call_id IS NOT NULL
+), pauses AS (
+  SELECT
+    app_name, user_id, session_id, function_call_id,
+    MIN(timestamp) AS pause_ts
+  FROM identified
+  WHERE event_type = 'TOOL_PAUSED'
+  GROUP BY app_name, user_id, session_id, function_call_id
+), completions AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY app_name, user_id, session_id, function_call_id, is_orphan
+      ORDER BY timestamp DESC, invocation_id IS NULL, invocation_id
+    ) AS rn
+  FROM identified
+  WHERE event_type = 'TOOL_COMPLETED'
+)
+SELECT
+  c.app_name,
+  c.user_id,
+  c.session_id,
+  c.invocation_id,
+  c.function_call_id,
+  p.pause_ts,
+  c.timestamp AS complete_ts,
+  UNIX_MICROS(c.timestamp) - UNIX_MICROS(p.pause_ts) AS duration_us,
+  CASE WHEN c.is_orphan THEN 'orphan_completion' ELSE 'completed' END AS status
+FROM completions AS c
+LEFT JOIN pauses AS p
+  ON NOT c.is_orphan
+  AND c.app_name = p.app_name
+  AND c.user_id = p.user_id
+  AND c.session_id = p.session_id
+  AND c.function_call_id = p.function_call_id
+WHERE c.rn = 1 AND (c.is_orphan OR c.timestamp >= p.pause_ts)
 """,
     ),
 }
