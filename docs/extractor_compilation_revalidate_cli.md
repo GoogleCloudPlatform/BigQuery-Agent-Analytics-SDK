@@ -47,7 +47,7 @@ SELECT TO_JSON_STRING(STRUCT(
   content
 )) AS event_json
 FROM `my-project.my_dataset.agent_events`
-WHERE event_timestamp BETWEEN TIMESTAMP('2026-05-01') AND TIMESTAMP('2026-05-12')
+WHERE timestamp BETWEEN TIMESTAMP('2026-05-01') AND TIMESTAMP('2026-05-12')
 LIMIT 10000
 ```
 
