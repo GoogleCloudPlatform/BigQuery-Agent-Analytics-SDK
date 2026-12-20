@@ -317,6 +317,7 @@ class TestBigQueryAIClient:
       assert await client.generate_text("prompt") == ""
 
     assert client_thread != event_loop_thread
+    assert client_thread is not None
 
   @pytest.mark.asyncio
   async def test_generate_text_uses_default_connection(self, mock_client):
@@ -1195,6 +1196,7 @@ class TestBatchEvaluator:
       assert await evaluator.evaluate_recent_sessions() == []
 
     assert client_thread != event_loop_thread
+    assert client_thread is not None
 
   @pytest.mark.asyncio
   async def test_evaluate_uses_dataset_location_fallback(self, mock_client):
@@ -1216,21 +1218,140 @@ class TestBatchEvaluator:
     ) in query
 
   @pytest.mark.asyncio
+  async def test_evaluate_caches_successful_dataset_location(self, mock_client):
+    """A successful dataset location lookup is reused on later calls."""
+    mock_client.location = None
+    mock_client.get_dataset.return_value = SimpleNamespace(
+        location="asia-south1"
+    )
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+
+    mock_client.get_dataset.assert_called_once_with("p.d")
+    for call in mock_client.query.call_args_list:
+      assert "locations/global/publishers/google/models" in call.args[0]
+
+  @pytest.mark.asyncio
+  async def test_evaluate_retries_failed_dataset_location(self, mock_client):
+    """A failed dataset lookup is retried and a later success is cached."""
+    mock_client.location = None
+    mock_client.get_dataset.side_effect = [
+        RuntimeError("no metadata"),
+        SimpleNamespace(location="asia-south1"),
+    ]
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+
+    assert mock_client.get_dataset.call_count == 2
+    queries = [call.args[0] for call in mock_client.query.call_args_list]
+    assert "endpoint => 'gemini-3.8-flash'" in queries[0]
+    assert all(
+        "locations/global/publishers/google/models" in query
+        for query in queries[1:]
+    )
+
+  @pytest.mark.asyncio
+  async def test_evaluate_does_not_cache_blank_dataset_location(
+      self, mock_client
+  ):
+    """A blank dataset location is retried rather than cached."""
+    mock_client.location = None
+    mock_client.get_dataset.side_effect = [
+        SimpleNamespace(location="  "),
+        SimpleNamespace(location="asia-south1"),
+    ]
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+
+    assert mock_client.get_dataset.call_count == 2
+    assert "endpoint => 'gemini-3.8-flash'" in (
+        mock_client.query.call_args_list[0].args[0]
+    )
+    assert "locations/global/publishers/google/models" in (
+        mock_client.query.call_args_list[1].args[0]
+    )
+
+  @pytest.mark.asyncio
+  async def test_evaluate_location_change_wins_over_cache(self, mock_client):
+    """A location configured later takes precedence over the cache."""
+    mock_client.location = None
+    mock_client.get_dataset.return_value = SimpleNamespace(
+        location="asia-south1"
+    )
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+    evaluator.location = "US"
+    await evaluator.evaluate_recent_sessions()
+
+    mock_client.get_dataset.assert_called_once_with("p.d")
+    first, cached, explicit = [
+        call.args[0] for call in mock_client.query.call_args_list
+    ]
+    assert "locations/global/publishers/google/models" in first
+    assert "locations/global/publishers/google/models" in cached
+    assert "endpoint => 'gemini-3.8-flash'" in explicit
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("field", "value", "dataset_ref"),
+      [
+          ("project_id", "new-project", "new-project.d"),
+          ("dataset_id", "new_dataset", "p.new_dataset"),
+      ],
+  )
+  async def test_evaluate_cache_is_scoped_to_dataset(
+      self, mock_client, field, value, dataset_ref
+  ):
+    """Changing either dataset identity cannot reuse its old location."""
+    mock_client.location = None
+    mock_client.get_dataset.return_value = SimpleNamespace(
+        location="asia-south1"
+    )
+    mock_client.query.return_value.result.return_value = []
+    evaluator = BatchEvaluator("p", "d", client=mock_client)
+
+    await evaluator.evaluate_recent_sessions()
+    await evaluator.evaluate_recent_sessions()
+    setattr(evaluator, field, value)
+    await evaluator.evaluate_recent_sessions()
+
+    assert [
+        call.args[0] for call in mock_client.get_dataset.call_args_list
+    ] == ["p.d", dataset_ref]
+
+  @pytest.mark.asyncio
   async def test_evaluate_failed_dataset_lookup_keeps_endpoint(
       self, mock_client, caplog
   ):
-    """A failed location hint lookup is debug-only and non-fatal."""
+    """A failed location hint lookup warns with safe, useful context."""
     mock_client.location = None
     mock_client.get_dataset.side_effect = RuntimeError("no metadata")
     mock_client.query.return_value.result.return_value = []
     evaluator = BatchEvaluator("p", "d", client=mock_client)
 
-    with caplog.at_level("DEBUG"):
+    with caplog.at_level("WARNING"):
       await evaluator.evaluate_recent_sessions()
 
     query = mock_client.query.call_args.args[0]
     assert "endpoint => 'gemini-3.8-flash'" in query
-    assert "Could not read the dataset location: no metadata" in caplog.text
+    assert caplog.records[-1].levelname == "WARNING"
+    assert "dataset p.d" in caplog.text
+    assert "endpoint gemini-3.8-flash" in caplog.text
+    assert "Grant bigquery.datasets.get or pass location" in caplog.text
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize(
