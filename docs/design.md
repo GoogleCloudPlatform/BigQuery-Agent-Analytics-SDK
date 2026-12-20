@@ -626,29 +626,33 @@ persisted evaluation schemas.
 
 Agents are non-deterministic. A single evaluation run is not statistically meaningful. `MultiTrialPerformanceEvaluator` addresses this.
 
-**`MultiTrialPerformanceEvaluator(evaluator, num_trials, concurrency)`:**
+**`MultiTrialPerformanceEvaluator(evaluator, num_trials, concurrency, k=None)`:**
 
 Runs N trials of the same evaluation task with bounded concurrency via `asyncio.Semaphore`.
 
 **Key metrics:**
 
 ```python
-def compute_pass_at_k(n: int, c: int) -> float:
+def compute_pass_at_k(n: int, c: int, k: Optional[int] = None) -> float:
     """Probability at least 1 of k trials passes.
 
     Formula: 1 - C(n-c, k) / C(n, k)
-    where n=total trials, c=passed trials, k=n
+    where n=total trials, c=passed trials, k defaults to n.
     """
-    if c == n: return 1.0
-    if c == 0: return 0.0
-    return 1.0 - math.comb(n - c, n) / math.comb(n, n)
+    k = n if k is None else k
+    if n <= 0 or c <= 0: return 0.0
+    if c >= n or n - c < k: return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
-def compute_pass_pow_k(n: int, c: int) -> float:
+def compute_pass_pow_k(n: int, c: int, k: Optional[int] = None) -> float:
     """Probability all k trials pass.
 
-    Formula: (c/n)^n
+    Formula: (min(c, n) / n) ** k (k defaults to n).
     """
-    return (c / n) ** n if n > 0 else 0.0
+    k = n if k is None else k
+    if n <= 0 or c <= 0: return 0.0
+    if c >= n: return 1.0
+    return (c / n) ** k
 ```
 
 **`MultiTrialReport`:**
