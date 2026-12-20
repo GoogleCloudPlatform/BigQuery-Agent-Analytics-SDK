@@ -504,8 +504,8 @@ class TestCrossEventViewsOnWorkflowFixture:
 def _set_identity(event, field, value):
   """Returns a copy of ``event`` with one telemetry identity field set."""
   event = copy.deepcopy(event)
-  if field == "app_name":
-    event["attributes"]["adk"]["app_name"] = value
+  if field in ("app_name", "function_call_id"):
+    event["attributes"]["adk"][field] = value
   else:
     event[field] = value
   return event
@@ -996,3 +996,99 @@ class TestWorkflowInvocationsView:
   )
   def test_denied_columns(self, column, deployed):
     assert _deploys_with_denied(self._KEY, column) is deployed
+
+
+class TestLongRunningToolDurations:
+  _KEY = "long_running_tool_durations"
+
+  def _run(self, vm, events):
+    return execute_cross_event_view(vm, self._KEY, events)
+
+  def test_cross_invocation_pair_excludes_hitl_orphan(self, vm):
+    assert self._run(vm, fixture_events()) == [
+        {
+            "app_name": "team_app",
+            "user_id": "user-1",
+            "session_id": "sess-1",
+            "invocation_id": "inv-2",
+            "function_call_id": "fc-long-1",
+            "pause_ts": "2026-06-01T10:00:08.000000Z",
+            "complete_ts": "2026-06-01T10:00:18.500000Z",
+            "duration_us": 10_500_000,
+            "status": "completed",
+        }
+    ]
+
+  def test_orphan_stays_unpaired_when_pause_becomes_visible(self, vm):
+    pause, complete = fixture_events("row-14", "row-15")
+    complete["attributes"]["adk"]["pause_orphan"] = True
+    for events in ([complete], [complete, pause, complete]):
+      (row,) = self._run(vm, events)
+      assert row["status"] == "orphan_completion"
+      assert row["pause_ts"] is None
+      assert row["complete_ts"] == complete["timestamp"]
+      assert row["duration_us"] is None
+
+  def test_repeated_call_uses_first_pause_and_last_completion(self, vm):
+    pause, complete, again, last = fixture_events(
+        "row-14", "row-15", "row-14", "row-15"
+    )
+    again["timestamp"] = "2026-06-01T10:00:21.000000Z"
+    last.update(timestamp="2026-06-01T10:00:25.000001Z", invocation_id="inv-3")
+    last["attributes"]["adk"]["pause_orphan"] = False
+    (row,) = self._run(vm, [last, again, complete, pause, last, pause])
+    assert row["pause_ts"] == pause["timestamp"]
+    assert row["complete_ts"] == last["timestamp"]
+    assert row["invocation_id"] == "inv-3"
+    assert row["duration_us"] == 17_000_001
+
+  @pytest.mark.parametrize(
+      "field", ["app_name", "user_id", "session_id", "function_call_id"]
+  )
+  def test_pair_requires_full_key(self, vm, field):
+    pause, complete = fixture_events("row-14", "row-15")
+
+    assert not self._run(vm, [pause, _set_identity(complete, field, "other")])
+    for value in ("", None):
+      assert not self._run(
+          vm,
+          [
+              _set_identity(pause, field, value),
+              _set_identity(complete, field, value),
+          ],
+      )
+
+  def test_both_sides_must_be_tools(self, vm):
+    for index in (0, 1):
+      events = fixture_events("row-14", "row-15")
+      events[index]["attributes"]["adk"]["pause_kind"] = "hitl_input"
+      assert not self._run(vm, events)
+
+  def test_clock_skew_excluded_but_zero_allowed(self, vm):
+    pause, complete = fixture_events("row-14", "row-15")
+    complete["timestamp"] = "2026-06-01T10:00:07.999999Z"
+    assert not self._run(vm, [pause, complete])
+    complete["timestamp"] = pause["timestamp"]
+    (row,) = self._run(vm, [pause, complete])
+    assert row["duration_us"] == 0
+
+  def test_orphan_does_not_replace_a_healthy_completion(self, vm):
+    pause, complete, orphan = fixture_events("row-14", "row-15", "row-15")
+    orphan["attributes"]["adk"]["pause_orphan"] = True
+    orphan["timestamp"] = "2026-06-01T10:00:30.000000Z"
+    rows = self._run(vm, [pause, complete, orphan])
+    assert sorted((row["status"], row["complete_ts"]) for row in rows) == [
+        ("completed", complete["timestamp"]),
+        ("orphan_completion", orphan["timestamp"]),
+    ]
+
+  @pytest.mark.parametrize("missing", [None, ""])
+  def test_tied_completions_prefer_a_known_invocation(self, vm, missing):
+    pause, complete, duplicate = fixture_events("row-14", "row-15", "row-15")
+    duplicate["invocation_id"] = missing
+    for orphan in (False, True):
+      for event in (complete, duplicate):
+        event["attributes"]["adk"]["pause_orphan"] = orphan
+      (row,) = self._run(vm, [pause, duplicate, complete])
+      assert row["invocation_id"] == complete["invocation_id"]
+      assert row["duration_us"] == (None if orphan else 10_500_000)

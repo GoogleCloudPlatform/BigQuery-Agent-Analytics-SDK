@@ -867,8 +867,8 @@ Agents are non-deterministic -- a single evaluation run is not statistically mea
 
 | Metric | Formula | Meaning |
 |--------|---------|---------|
-| `pass@k` | `1 - C(n-c, k) / C(n, k)` | Probability that at least 1 of k trials passes |
-| `pass^k` | `(c/n)^n` | Probability that all k trials pass |
+| `pass@k` | `1 - C(n-c, k) / C(n, k)` | Probability that at least 1 of k trials passes (`k` defaults to `n`) |
+| `pass^k` | `(c/n)^k` | Probability that all k trials pass (`k` defaults to `n`) |
 | `per_trial_pass_rate` | `c / n` | Simple fraction of trials that passed |
 
 ### Run Multi-Trial Evaluation
@@ -885,6 +885,7 @@ runner = MultiTrialPerformanceEvaluator(
     evaluator,
     num_trials=10,    # run each task 10 times
     concurrency=3,    # max 3 concurrent evaluations
+    k=2,              # optional: evaluate pass@2 and pass^2 (defaults to num_trials)
 )
 
 report = await runner.run_trials(
@@ -894,8 +895,8 @@ report = await runner.run_trials(
     thresholds={"trajectory_exact_match": 0.8},
 )
 
-print(f"pass@k:  {report.pass_at_k:.3f}")       # e.g. 0.998
-print(f"pass^k:  {report.pass_pow_k:.3f}")       # e.g. 0.349
+print(f"pass@k:  {report.pass_at_k:.3f}")       # e.g. 0.978 (for 8/10, k=2)
+print(f"pass^k:  {report.pass_pow_k:.3f}")       # e.g. 0.640 (for 8/10, k=2)
 print(f"Pass rate: {report.per_trial_pass_rate:.0%}")  # e.g. 80%
 print(f"Mean scores: {report.mean_scores}")
 print(f"Std dev:     {report.score_std_dev}")
@@ -929,9 +930,13 @@ from bigquery_agent_analytics.multi_trial import (
     compute_pass_pow_k,
 )
 
-# 8 of 10 trials passed
-pass_at_k = compute_pass_at_k(num_trials=10, num_passed=8)   # ~1.0
-pass_pow_k = compute_pass_pow_k(num_trials=10, num_passed=8)  # ~0.107
+# 8 of 10 trials passed (default k = num_trials = 10)
+pass_at_10 = compute_pass_at_k(num_trials=10, num_passed=8)         # 1.0
+pass_pow_10 = compute_pass_pow_k(num_trials=10, num_passed=8)       # ~0.107
+
+# Explicit k < num_trials
+pass_at_2 = compute_pass_at_k(num_trials=10, num_passed=8, k=2)     # ~0.978
+pass_pow_2 = compute_pass_pow_k(num_trials=10, num_passed=8, k=2)   # 0.640
 ```
 
 ---
@@ -1801,12 +1806,12 @@ bq-agent-sdk views create compaction_windows \
 
 The cross-event registry includes `compaction_windows` (#216),
 `agent_transfer_chains` (#213), `branch_fanout` (#214), `scope_cardinality`
-(#217) and `workflow_invocations` (#212). Both `create_all_views()` and
-`views create-all` deploy them after the per-event views, in that order.
-`long_running_tool_durations` (#215) registers when it lands. Existing
-per-event SQL is unchanged. Each of these views keys its rows on the full
+(#217), `workflow_invocations` (#212) and `long_running_tool_durations` (#215).
+Both `create_all_views()` and `views create-all` deploy them after the
+per-event views, in that order.
+Existing per-event SQL is unchanged. The first five views key rows on the full
 telemetry identity (`attributes.adk.app_name`, `user_id`, `session_id`,
-`invocation_id`) and leaves out rows where any of the four is null or empty,
+`invocation_id`) and leave out rows where any of the four is null or empty,
 so rows from different applications or users never merge.
 
 `adk_compaction_windows` (or `<view_prefix>compaction_windows`) reads
@@ -1912,6 +1917,25 @@ aggregate over events and expose no event `timestamp` (`first_seen_ts` and
 `last_seen_ts` are aggregates), so, like `adk_compaction_windows`, a query
 through them reads every partition of the events table and fails on a table
 that sets `require_partition_filter`.
+
+`adk_long_running_tool_durations` measures elapsed wall time across
+invocations. It matches `TOOL_PAUSED` to `TOOL_COMPLETED` by app name,
+user ID, session ID and `attributes.adk.function_call_id`. All four must
+be present and nonempty. Both events must have `pause_kind = 'tool'`.
+
+- A `completed` row spans the earliest `pause_ts` through the latest
+  unflagged `complete_ts` for that key, including repeated pauses. Its
+  `invocation_id` identifies the completing invocation. For equal completion
+  times the view prefers a nonempty ID, then the lexically first ID.
+  `duration_us` is elapsed microseconds. Missing pairs and negative
+  durations are omitted.
+- A completion flagged `pause_orphan = true` appears only as an
+  `orphan_completion`, even if its pause becomes visible later. The view
+  keeps the latest flagged completion per key, with null `pause_ts` and
+  `duration_us`. A missing flag permits pairing with a visible pause.
+
+Like the other aggregate views, this view cannot supply a partition filter
+on the source `timestamp` for tables with `require_partition_filter`.
 
 A registry entry maps a view key to `(view_suffix, query_sql)`. `query_sql` is
 the full `SELECT` body, rendered with `str.format` (double any literal braces)

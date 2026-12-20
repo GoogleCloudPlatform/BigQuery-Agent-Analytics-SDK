@@ -251,8 +251,7 @@ class TestQueries:
 
 
 def test_bigquery_ai_client_formats_neither_id_into_sql():
-  # BigQueryAIClient keeps both IDs but its queries read neither, so it
-  # needs no check. If one starts to, give it the check the others have.
+  # In the default location, BigQueryAIClient's queries format neither ID.
   bq = _bq_client()
   ai = BigQueryAIClient(
       project_id="unused-project",
@@ -269,3 +268,25 @@ def test_bigquery_ai_client_formats_neither_id_into_sql():
   for sql in sent:
     assert "unused-project" not in sql
     assert "unused_dataset" not in sql
+
+
+def test_bigquery_ai_client_formats_project_only_in_vertex_url():
+  """The asia-south1 Vertex URL safely carries only the project ID."""
+  bq = _bq_client()
+  bq.location = "asia-south1"
+  ai = BigQueryAIClient(
+      project_id="project'quoted",
+      dataset_id="unused_dataset",
+      client=bq,
+  )
+
+  asyncio.run(ai.generate_text("hello"))
+
+  sql = _sent_sql(bq)[0]
+  vertex_url = (
+      "https://aiplatform.googleapis.com/v1/projects/"
+      "project\\'quoted/locations/global/publishers/google/models/"
+  )
+  assert vertex_url in sql
+  assert sql.count("project\\'quoted") == 1
+  assert "unused_dataset" not in sql

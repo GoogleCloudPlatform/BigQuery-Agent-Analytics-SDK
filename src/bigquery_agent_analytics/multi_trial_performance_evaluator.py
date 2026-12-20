@@ -42,8 +42,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import numbers
 import statistics
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from pydantic import BaseModel
 from pydantic import Field
@@ -51,6 +52,9 @@ from pydantic import Field
 from .performance_evaluator import EvalStatus
 from .performance_evaluator import MatchType
 from .performance_evaluator import PerformanceEvaluator
+from .performance_evaluator import SessionTrace
+from .trace import Trace
+from .trace import TraceSelector
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 
@@ -111,66 +115,98 @@ class MultiTrialReport(BaseModel):
 # ------------------------------------------------------------------ #
 
 
+def _require_int(value: Any, name: str) -> int:
+  """Validates that *value* is a non-boolean integer."""
+  if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    raise ValueError(f"{name} must be an integer, got {value!r}")
+  return int(value)
+
+
 def compute_pass_at_k(
     num_trials: int,
     num_passed: int,
+    k: Optional[int] = None,
 ) -> float:
   """Computes pass@k: P(>=1 pass in k trials).
 
-  Uses the formula: 1 - C(n-c, k) / C(n, k)
-  where n = num_trials, c = num_passed, k = num_trials.
+  Uses the unbiased estimator ``1 - C(n - c, k) / C(n, k)`` where
+  ``n = num_trials`` and ``c = min(num_passed, num_trials)``.  When
+  ``k`` is omitted it defaults to ``num_trials``.
 
   Args:
-      num_trials: Total number of trials (k).
+      num_trials: Total number of trials (n).
       num_passed: Number of trials that passed (c).
+      k: Sample size k (1 <= k <= num_trials). Defaults to ``num_trials``.
 
   Returns:
-      Probability that at least one trial passes.
+      Probability in ``[0.0, 1.0]`` that at least one of ``k`` trials passes.
+
+  Raises:
+      ValueError: If ``num_trials``, ``num_passed``, or ``k`` is not a
+          non-boolean integer, or if ``k < 1`` or ``k > num_trials``.
   """
-  if num_trials <= 0:
+  n = _require_int(num_trials, "num_trials")
+  c = _require_int(num_passed, "num_passed")
+  if k is not None:
+    k_val = _require_int(k, "k")
+    if k_val < 1:
+      raise ValueError(f"k must be >= 1, got {k_val}")
+    if k_val > n:
+      raise ValueError(f"k ({k_val}) cannot exceed num_trials ({n})")
+  else:
+    k_val = n
+
+  if n <= 0 or c <= 0:
     return 0.0
-  if num_passed <= 0:
-    return 0.0
-  if num_passed >= num_trials:
+  if c >= n or n - c < k_val:
     return 1.0
 
-  # 1 - C(n-c, k) / C(n, k)
-  n = num_trials
-  c = num_passed
-  k = num_trials
-
-  # C(n-c, k) / C(n, k) -- if n-c < k then C(n-c,k)=0 => pass@k=1
-  if n - c < k:
-    return 1.0
-
-  # Use log to avoid overflow for large values
-  log_numerator = sum(math.log(n - c - i) for i in range(k))
-  log_denominator = sum(math.log(n - i) for i in range(k))
-
-  return 1.0 - math.exp(log_numerator - log_denominator)
+  # Use log-ratio + expm1 for numerical stability across large n and small pass
+  # rates: 1 - C(n - c, k) / C(n, k) = 1 - prod_{i=0}^{k-1} (n - c - i)/(n - i).
+  log_fail_prob = math.fsum(
+      math.log((n - c - i) / (n - i)) for i in range(k_val)
+  )
+  return max(0.0, min(1.0, -math.expm1(log_fail_prob)))
 
 
 def compute_pass_pow_k(
     num_trials: int,
     num_passed: int,
+    k: Optional[int] = None,
 ) -> float:
   """Computes pass^k: P(all k trials pass).
 
-  Uses the formula: (num_passed / num_trials) ** num_trials.
+  Uses the formula ``(min(num_passed, num_trials) / num_trials) ** k``.
+  When ``k`` is omitted it defaults to ``num_trials``.
 
   Args:
-      num_trials: Total number of trials.
-      num_passed: Number of trials that passed.
+      num_trials: Total number of trials (n).
+      num_passed: Number of trials that passed (c).
+      k: Number of consecutive passing trials required (>= 1). Defaults to
+          ``num_trials``.
 
   Returns:
-      Probability that all trials pass.
+      Probability in ``[0.0, 1.0]`` that all ``k`` trials pass.
+
+  Raises:
+      ValueError: If ``num_trials``, ``num_passed``, or ``k`` is not a
+          non-boolean integer, or if ``k < 1``.
   """
-  if num_trials <= 0:
+  n = _require_int(num_trials, "num_trials")
+  c = _require_int(num_passed, "num_passed")
+  if k is not None:
+    k_val = _require_int(k, "k")
+    if k_val < 1:
+      raise ValueError(f"k must be >= 1, got {k_val}")
+  else:
+    k_val = n
+
+  if n <= 0 or c <= 0:
     return 0.0
-  if num_passed <= 0:
-    return 0.0
-  rate = num_passed / num_trials
-  return rate**num_trials
+  if c >= n:
+    return 1.0
+  rate = c / n
+  return rate**k_val
 
 
 # ------------------------------------------------------------------ #
@@ -201,17 +237,41 @@ class MultiTrialPerformanceEvaluator:
       evaluator: PerformanceEvaluator,
       num_trials: int = 5,
       concurrency: int = 3,
+      k: Optional[int] = None,
   ) -> None:
     """Initializes the MultiTrialPerformanceEvaluator.
 
     Args:
         evaluator: The PerformanceEvaluator to wrap.
-        num_trials: Number of trials to run per task.
-        concurrency: Maximum concurrent evaluations.
+        num_trials: Number of trials to run per task (>= 0).
+        concurrency: Maximum concurrent evaluations (>= 1).
+        k: Optional k for ``pass@k`` and ``pass^k`` (1 <= k <= num_trials).
+            Defaults to ``num_trials``.
+
+    Raises:
+        ValueError: If ``num_trials``, ``concurrency``, or ``k`` is invalid.
     """
+    num_trials_val = _require_int(num_trials, "num_trials")
+    if num_trials_val < 0:
+      raise ValueError(f"num_trials must be >= 0, got {num_trials_val}")
+    concurrency_val = _require_int(concurrency, "concurrency")
+    if concurrency_val < 1:
+      raise ValueError(f"concurrency must be >= 1, got {concurrency_val}")
+    if k is not None:
+      k_val = _require_int(k, "k")
+      if k_val < 1:
+        raise ValueError(f"k must be >= 1, got {k_val}")
+      if k_val > num_trials_val:
+        raise ValueError(
+            f"k ({k_val}) cannot exceed num_trials ({num_trials_val})"
+        )
+    else:
+      k_val = None
+
     self.evaluator = evaluator
-    self.num_trials = num_trials
-    self.concurrency = concurrency
+    self.num_trials = num_trials_val
+    self.concurrency = concurrency_val
+    self.k = k_val
 
   async def run_trials(
       self,
@@ -222,22 +282,47 @@ class MultiTrialPerformanceEvaluator:
       task_description: Optional[str] = None,
       use_llm_judge: bool = False,
       thresholds: Optional[dict[str, float]] = None,
+      custom_metrics: Optional[dict[str, Callable]] = None,
+      selector: Optional[TraceSelector] = None,
+      *,
+      trace: Trace | SessionTrace | None = None,
   ) -> MultiTrialReport:
     """Runs N trials of evaluation for a single session."""
+    if trace is not None:
+      if selector is not None:
+        raise ValueError("Pass either trace or selector, not both.")
+      if not isinstance(trace, (Trace, SessionTrace)):
+        raise TypeError("trace must be a Trace or SessionTrace.")
+      if trace.session_id != session_id:
+        raise ValueError("trace.session_id must match session_id.")
+    elif selector is not None:
+      if type(selector) is not TraceSelector:
+        raise TypeError("selector must be a TraceSelector.")
+      if selector.session_id != session_id:
+        raise ValueError("selector.session_id must match session_id.")
+
+    eval_kwargs: dict[str, Any] = {
+        "session_id": session_id,
+        "golden_trajectory": golden_trajectory,
+        "golden_response": golden_response,
+        "match_type": match_type,
+        "task_description": task_description,
+        "use_llm_judge": use_llm_judge,
+        "thresholds": thresholds,
+    }
+    if custom_metrics is not None:
+      eval_kwargs["custom_metrics"] = custom_metrics
+    if selector is not None:
+      eval_kwargs["selector"] = selector
+    if trace is not None:
+      eval_kwargs["trace"] = trace
+
     semaphore = asyncio.Semaphore(self.concurrency)
     trial_results: list[TrialResult] = []
 
     async def _run_one(trial_index: int) -> TrialResult:
       async with semaphore:
-        result = await self.evaluator.evaluate_session(
-            session_id=session_id,
-            golden_trajectory=golden_trajectory,
-            golden_response=golden_response,
-            match_type=match_type,
-            task_description=task_description,
-            use_llm_judge=use_llm_judge,
-            thresholds=thresholds,
-        )
+        result = await self.evaluator.evaluate_session(**eval_kwargs)
         return TrialResult(
             trial_index=trial_index,
             passed=result.eval_status == EvalStatus.PASSED,
@@ -259,14 +344,33 @@ class MultiTrialPerformanceEvaluator:
     """Runs multi-trial evaluation for a batch of tasks."""
     reports = []
     for item in eval_dataset:
+      raw_selector = item.get("selector")
+      selector = None
+      if raw_selector is not None:
+        if type(raw_selector) is TraceSelector:
+          selector = raw_selector
+        elif type(raw_selector) is dict:
+          selector = TraceSelector(**raw_selector)
+        else:
+          raise TypeError(
+              "eval dataset selector must be a TraceSelector or mapping."
+          )
+      session_id = item.get("session_id")
+      if session_id is None and selector is not None:
+        session_id = selector.session_id
+      if session_id is None:
+        raise ValueError("eval dataset item requires session_id or selector.")
       report = await self.run_trials(
-          session_id=item["session_id"],
+          session_id=session_id,
           golden_trajectory=item.get("expected_trajectory"),
           golden_response=item.get("expected_response"),
           match_type=match_type,
           task_description=item.get("task_description"),
           use_llm_judge=use_llm_judge,
           thresholds=item.get("thresholds"),
+          custom_metrics=item.get("custom_metrics"),
+          selector=selector,
+          trace=item.get("trace"),
       )
       reports.append(report)
     return reports
@@ -286,7 +390,8 @@ class MultiTrialPerformanceEvaluator:
 
     num_passed = sum(1 for t in trial_results if t.passed)
 
-    # Aggregate scores
+    # Aggregate only observed finite numeric scores per metric so failed or
+    # incomplete trials do not fabricate 0.0 values or leak NaN/inf.
     all_metric_names: set[str] = set()
     for t in trial_results:
       all_metric_names.update(t.scores.keys())
@@ -295,7 +400,19 @@ class MultiTrialPerformanceEvaluator:
     score_std_dev: dict[str, float] = {}
 
     for metric in sorted(all_metric_names):
-      values = [t.scores.get(metric, 0.0) for t in trial_results]
+      values: list[float] = []
+      for t in trial_results:
+        if metric not in t.scores:
+          continue
+        raw = t.scores[metric]
+        if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+          continue
+        val = float(raw)
+        if not math.isfinite(val):
+          continue
+        values.append(val)
+      if not values:
+        continue
       mean_scores[metric] = statistics.mean(values)
       if len(values) >= 2:
         score_std_dev[metric] = statistics.stdev(values)
@@ -306,8 +423,8 @@ class MultiTrialPerformanceEvaluator:
         session_id=session_id,
         num_trials=num_trials,
         trial_results=trial_results,
-        pass_at_k=compute_pass_at_k(num_trials, num_passed),
-        pass_pow_k=compute_pass_pow_k(num_trials, num_passed),
+        pass_at_k=compute_pass_at_k(num_trials, num_passed, k=self.k),
+        pass_pow_k=compute_pass_pow_k(num_trials, num_passed, k=self.k),
         per_trial_pass_rate=num_passed / num_trials,
         mean_scores=mean_scores,
         score_std_dev=score_std_dev,
