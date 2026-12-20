@@ -43,7 +43,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-_DEFAULT_ENDPOINT = "gemini-2.5-flash"
+from ._defaults import DEFAULT_ENDPOINT
 
 _JUDGE_PROMPT = (
     "You are evaluating an AI agent session. "
@@ -71,7 +71,7 @@ class BigFramesEvaluator:
       dataset_id: BigQuery dataset ID.
       table_id: Events table name.
       endpoint: AI.GENERATE endpoint (default
-          ``gemini-2.5-flash``).
+          ``gemini-3.8-flash``).
       connection_id: Optional BigQuery connection resource ID.
   """
 
@@ -86,7 +86,7 @@ class BigFramesEvaluator:
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
-    self.endpoint = endpoint or _DEFAULT_ENDPOINT
+    self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = (connection_id or "").strip() or None
 
   def evaluate_sessions(

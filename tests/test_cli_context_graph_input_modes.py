@@ -147,5 +147,7 @@ def test_cli_endpoint_forwarded() -> None:
   )
 
 
-def test_cli_endpoint_defaults_to_gemini_25_flash() -> None:
-  assert _invoke_capturing_endpoint([]) == "gemini-2.5-flash"
+def test_cli_endpoint_defaults_to_shared_endpoint() -> None:
+  from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
+
+  assert _invoke_capturing_endpoint([]) == DEFAULT_ENDPOINT

@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from bigquery_agent_analytics.bigframes_evaluator import BigFramesEvaluator
+from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
 
 
 class TestBigFramesEvaluatorInit:
@@ -32,7 +33,7 @@ class TestBigFramesEvaluatorInit:
         project_id="proj",
         dataset_id="ds",
     )
-    assert ev.endpoint == "gemini-2.5-flash"
+    assert ev.endpoint == DEFAULT_ENDPOINT
     assert ev.connection_id is None
     assert ev.table_id == "agent_events"
 

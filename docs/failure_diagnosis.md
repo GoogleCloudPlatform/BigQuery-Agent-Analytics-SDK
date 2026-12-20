@@ -23,7 +23,7 @@ from bigquery_agent_analytics.failure_judge import BigQueryJudgeBackend
 from bigquery_agent_analytics.rule_taxonomy import ToolProfile
 
 client = Client(project_id="my-project", dataset_id="agent_analytics")
-backend = BigQueryJudgeBackend.from_client(client)  # gemini-2.5-flash
+backend = BigQueryJudgeBackend.from_client(client)  # gemini-3.8-flash
 profile = ToolProfile(compute_tools={"run_python"}, purpose_arg="purpose")
 
 diagnosis = diagnose_failed_session(rows, backend, profile=profile,

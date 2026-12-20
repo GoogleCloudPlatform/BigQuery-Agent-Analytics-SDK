@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Remaining SDK runtime defaults use `gemini-3.8-flash` (#769)** —
+  BigFrames evaluation, context and ontology graph extraction, materialization,
+  and their CLI options no longer default to the retired
+  `gemini-2.5-flash`. Explicit endpoint values are still used as given.
 - **`AggregateGrader` honors per-grader `weight=` and rejects invalid weights/scores (#916)** —
   weights passed to `add_system_grader`, `add_code_grader`, `add_llm_grader`,
   `add_performance_grader`, and `add_custom_grader` are now applied by

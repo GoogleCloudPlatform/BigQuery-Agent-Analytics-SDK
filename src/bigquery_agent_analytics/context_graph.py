@@ -77,6 +77,7 @@ from pydantic import Field
 from pydantic import field_validator
 from pydantic import ValidationInfo
 
+from ._defaults import DEFAULT_ENDPOINT
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -271,7 +272,7 @@ class ContextGraphConfig(BaseModel):
   made_decision_edges_table: str = Field(default="made_decision_edges")
   candidate_edges_table: str = Field(default="candidate_edges")
   graph_name: str = Field(default="agent_context_graph")
-  endpoint: str = Field(default="gemini-2.5-flash")
+  endpoint: str = Field(default=DEFAULT_ENDPOINT)
   entity_types: list[str] = Field(
       default_factory=lambda: [
           "Product",
@@ -1055,7 +1056,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       raise ValueError(
           f"Legacy BQ ML model reference '{ep}' is not supported "
           f"for AI.GENERATE. Use a Vertex AI model name "
-          f"(e.g. 'gemini-2.5-flash') or a full endpoint URL."
+          f"(e.g. '{DEFAULT_ENDPOINT}') or a full endpoint URL."
       )
     return (
         f"https://aiplatform.googleapis.com/v1/projects/"
