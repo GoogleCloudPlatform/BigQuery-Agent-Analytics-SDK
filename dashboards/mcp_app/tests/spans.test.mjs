@@ -207,3 +207,15 @@ test("deep chains keep full collapse ancestry past the display cap (#5-r13)", ()
   }
   assert.equal(reachable.size, 9, "the whole chain is reachable from the root");
 });
+
+test("placeholder messages do not mark grouped or orphan spans as errors (#636)", () => {
+  for (const span_id of [null, "s1"]) {
+    const event = ev({ span_id, event_type: "TOOL_COMPLETED", error_message: " None " });
+    const span = (over) => buildSpans([{ ...event, ...over }]).spans[0];
+    assert.equal(span({}).error, false);
+    assert.equal(span({}).detail, "");
+    assert.equal(span({ status: "ERROR" }).error, true);
+    assert.equal(span({ event_type: "TOOL_ERROR" }).error, true);
+    assert.equal(span({ error_message: "null pointer" }).detail, "null pointer");
+  }
+});

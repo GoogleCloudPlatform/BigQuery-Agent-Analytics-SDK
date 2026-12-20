@@ -72,7 +72,7 @@ test("tool stats include separate TOOL_ERROR failure events", () => {
 
 test("model comparison includes canonical LLM_ERROR events and exact sums", () => {
   assert.match(sql.models, /'LLM_RESPONSE', 'LLM_ERROR'/);
-  assert.ok(sql.models.includes(ERROR_EXPR), "models must use the canonical error predicate");
+  assert.ok(sql.models.includes(`${ERROR_EXPR} AS failed,`), "models must use the canonical error predicate");
   // latency/token averages must come from successful responses only
   assert.match(sql.models, /IF\(event_type = 'LLM_RESPONSE'/);
   // cost needs exact sums, never average × attempts
@@ -160,7 +160,22 @@ test("error-traces query is parameterized and errors-only", () => {
 
 // ---- fresh-review fixes: canonical errors, budget, delegation, sessions
 
-import { ERROR_EXPR, splitBudget } from "../src/queries.js";
+import { ERROR_EXPR, isErrorEvent, splitBudget } from "../src/queries.js";
+
+test("trace errors match the SQL message, status and event signals (#636)", () => {
+  for (const message of [null, "", "  ", " <NA> ", "NaN", "nat", " NONE ", "Null",
+    "\u0085None\u0085", "\uFEFFNone\uFEFF", "none!", "null pointer", "0"]) {
+    const meaningful = ["\uFEFFNone\uFEFF", "none!", "null pointer", "0"].includes(message);
+    for (const [event_type, status, expected] of [
+      ["TOOL_COMPLETED", "OK", meaningful],
+      ["LLM_RESPONSE", null, meaningful],
+      ["TOOL_ERROR", "OK", true],
+      ["LLM_RESPONSE", "ERROR", true],
+    ]) {
+      assert.equal(isErrorEvent({ event_type, status, error_message: message }), expected, JSON.stringify({ event_type, status, message }));
+    }
+  }
+});
 
 test("one canonical error predicate is used on every surface (#10)", () => {
   // Match the SDK's null-safe ERROR_SQL_PREDICATE, including blank and placeholder messages (#636).
@@ -168,9 +183,11 @@ test("one canonical error predicate is used on every surface (#10)", () => {
     ERROR_EXPR,
     "(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE))",
   );
-  for (const section of ["overview", "timeseries", "tools", "models"]) {
-    assert.ok(sql[section].includes(ERROR_EXPR), `${section} must use ERROR_EXPR`);
+  for (const section of ["overview", "timeseries"]) {
+    assert.ok(sql[section].includes(`COUNTIF(${ERROR_EXPR}) AS errors,`), `${section} must count errors`);
   }
+  assert.ok(sql.tools.includes(`${ERROR_EXPR} AS failed`));
+  assert.ok(sql.models.includes(`${ERROR_EXPR} AS failed,`));
   assert.ok(buildErrorTracesSql("`p.d.t`").includes(ERROR_EXPR));
   assert.ok(WIDGET_MEASURES.errors.sql.includes(ERROR_EXPR));
   assert.ok(WIDGET_MEASURES.tool_failures.sql.includes(ERROR_EXPR));
@@ -262,9 +279,8 @@ test("success metrics exclude errored LLM_RESPONSE rows (#1-r17)", () => {
 
 test("error samples aggregate only error rows (#2-r17)", () => {
   const sql = buildErrorTracesSql("`p.d.t`");
-  const sampleAgg = sql.slice(sql.indexOf("sample_errors") - 400, sql.indexOf("sample_errors"));
-  assert.match(sampleAgg, /STRING_AGG\(DISTINCT IF\(/, "the aggregate is gated per-row");
-  assert.match(sampleAgg, /status = 'ERROR'/, "gated on the canonical error predicate");
+  assert.ok(sql.includes(`STRING_AGG(DISTINCT IF(${ERROR_EXPR},`));
+  assert.ok(sql.includes("SUBSTR(IF(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), error_message, event_type)"));
   // agents/counts still aggregate over the WHOLE trace (membership subquery intact)
   assert.match(sql, /STRING_AGG\(DISTINCT agent LIMIT 5\)/);
 });

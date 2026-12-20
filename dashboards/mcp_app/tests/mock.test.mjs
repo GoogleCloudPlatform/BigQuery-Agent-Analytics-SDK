@@ -15,6 +15,7 @@
  */
 
 // Mock-data truthfulness — filters honored, one row set drives everything (r9).
+import { isErrorEvent } from "../src/queries.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mockWidget, mockAsk, mockErrorTraces, mockTrace, mockDashboard, mockTracesList } from "../src/mock.js";
@@ -66,16 +67,15 @@ test("mockAsk escapes a hostile agent value in the sample SQL (#9-r9)", () => {
 });
 
 test("every listed error trace round-trips to its listed error count (#13-r10)", () => {
-  const isError = (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null;
   for (const row of mockErrorTraces()) {
     const events = mockTrace(row.trace_id);
-    const errors = events.filter(isError);
+    const errors = events.filter(isErrorEvent);
     assert.equal(errors.length, row.error_events, `${row.trace_id} must show exactly its listed count`);
     assert.ok(errors.every((e) => e.error_message === row.sample_errors), "drill-down shows the listed message");
   }
   // and a trace NOT on the list must be error-free, so the list is complete
   const other = mockTrace("traceffffffff9");
-  assert.equal(other.filter(isError).length, 0, "unlisted traces cannot contradict the error list");
+  assert.equal(other.filter(isErrorEvent).length, 0, "unlisted traces cannot contradict the error list");
 });
 
 test("mock error-trace list honors the requested window (#6-r11)", () => {
@@ -103,9 +103,7 @@ test("impossible cross-filters return zero widget rows for every dimension (#8-r
 test("mockTracesList round-trips exactly to mockTrace (explorer truth)", () => {
   for (const row of mockTracesList(720)) {
     const events = mockTrace(row.trace_id);
-    const errors = events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errors = events.filter(isErrorEvent).length;
     assert.equal(row.events, events.length, `${row.trace_id} event count`);
     assert.equal(row.error_events, errors, `${row.trace_id} error count`);
   }
@@ -157,9 +155,7 @@ test("boundary-clipped traces list exactly what drill-down shows (#4-r13)", () =
   // error list too: windowed error counts, no empty-window rows
   for (const row of mockErrorTraces(3)) {
     const events = mockTrace(row.trace_id, 3);
-    const errors = events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errors = events.filter(isErrorEvent).length;
     assert.equal(row.error_events, errors, `${row.trace_id} windowed error count`);
     assert.ok(errors > 0, "an errorless windowed slice must not be listed");
   }

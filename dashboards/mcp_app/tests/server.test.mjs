@@ -16,6 +16,7 @@
 
 // Integration tests: spawn the real server (mock data mode) and exercise the
 // HTTP + MCP surfaces, including auth, Origin policy, and config validation.
+import { isErrorEvent } from "../src/queries.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { after, before, test } from "node:test";
@@ -974,7 +975,7 @@ test("list_traces returns summary rows consistent with trace drill-downs", async
   const first = errRows[0];
   const trace = await rpc(BASE, "tools/call", { name: "get_trace", arguments: { trace_id: first.trace_id, time_range_hours: 720 } });
   const events = trace.body.result.structuredContent?.data?.events;
-  const errCount = events.filter((e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null).length;
+  const errCount = events.filter(isErrorEvent).length;
   assert.equal(errCount, first.error_events, "list and drill-down must agree");
 });
 

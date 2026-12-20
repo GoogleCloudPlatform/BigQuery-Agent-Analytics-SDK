@@ -22,6 +22,7 @@
 // producers log only the completion event with latency_ms; some events have
 // no span at all. All three shapes must render truthfully.
 
+import { errorMessage, isErrorEvent } from "./queries.js";
 import type { TraceEvent } from "./types.js";
 
 export type SpanKind = "llm" | "tool" | "other";
@@ -45,10 +46,6 @@ export interface TraceSpan {
 
 const MAX_DEPTH = 6;
 const START_TYPES = /(_STARTING|_REQUEST)$/;
-
-function isErrorEvent(e: TraceEvent): boolean {
-  return e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null;
-}
 
 function kindOf(eventTypes: string[]): SpanKind {
   if (eventTypes.some((t) => t.startsWith("LLM"))) return "llm";
@@ -180,7 +177,7 @@ export function buildSpans(events: TraceEvent[]): { spans: TraceSpan[]; totalMs:
       error: !!err,
       instant: endMs <= startMs,
       detail:
-        err?.error_message ??
+        (err && errorMessage(err.error_message)) ??
         g.map((e) => e.tool_origin).find(Boolean) ??
         g.map((e) => e.llm_response).find(Boolean)?.slice(0, 120) ??
         "",
@@ -199,7 +196,7 @@ export function buildSpans(events: TraceEvent[]): { spans: TraceSpan[]; totalMs:
       parentId: null,
       error: isErrorEvent(e),
       instant: endAbs <= startAbs,
-      detail: e.error_message ?? "",
+      detail: errorMessage(e.error_message) ?? "",
     });
   });
 
