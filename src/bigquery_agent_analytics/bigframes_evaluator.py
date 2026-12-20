@@ -41,9 +41,10 @@ Requires the optional ``bigframes`` dependency::
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
-_DEFAULT_ENDPOINT = "gemini-2.5-flash"
+from ._defaults import DEFAULT_ENDPOINT
+from .categorical_evaluator import resolve_ai_generate_endpoint
 
 _JUDGE_PROMPT = (
     "You are evaluating an AI agent session. "
@@ -59,6 +60,23 @@ _FACET_PROMPT = (
 )
 
 
+def _resolve_endpoint_for_dataframe(
+    project_id: str, endpoint: str, dataframe: Any, bpd: Any
+) -> str:
+  """Resolves an endpoint using the DataFrame's effective BQ location."""
+  bqclient = getattr(dataframe, "bqclient", None)
+  location = getattr(bqclient, "location", None)
+  if not isinstance(location, str) or not location.strip():
+    options = getattr(bpd, "options", None)
+    bigquery_options = getattr(options, "bigquery", None)
+    location = getattr(bigquery_options, "location", None)
+  if not isinstance(location, str) or not location.strip():
+    location = None
+  else:
+    location = location.strip()
+  return resolve_ai_generate_endpoint(project_id, endpoint, location)
+
+
 class BigFramesEvaluator:
   """Evaluate agent sessions using BigFrames + AI.GENERATE.
 
@@ -71,7 +89,7 @@ class BigFramesEvaluator:
       dataset_id: BigQuery dataset ID.
       table_id: Events table name.
       endpoint: AI.GENERATE endpoint (default
-          ``gemini-2.5-flash``).
+          ``gemini-3.8-flash``).
       connection_id: Optional BigQuery connection resource ID.
   """
 
@@ -86,7 +104,7 @@ class BigFramesEvaluator:
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
-    self.endpoint = endpoint or _DEFAULT_ENDPOINT
+    self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = (connection_id or "").strip() or None
 
   def evaluate_sessions(
@@ -139,11 +157,14 @@ class BigFramesEvaluator:
     )
 
     df = bpd.read_gbq(query)
+    endpoint = _resolve_endpoint_for_dataframe(
+        self.project_id, self.endpoint, df, bpd
+    )
     df["prompt"] = prompt_prefix + df["trace_text"]
 
     df["_gen"] = bbq.ai.generate(
         df["prompt"],
-        endpoint=self.endpoint,
+        endpoint=endpoint,
         connection_id=self.connection_id,
         output_schema={
             "score": "INT64",
@@ -233,6 +254,9 @@ class BigFramesEvaluator:
     )
 
     df = bpd.read_gbq(query)
+    endpoint = _resolve_endpoint_for_dataframe(
+        self.project_id, self.endpoint, df, bpd
+    )
     df["prompt"] = _FACET_PROMPT + df["transcript"]
 
     facet_schema = {
@@ -248,7 +272,7 @@ class BigFramesEvaluator:
     }
     df["_gen"] = bbq.ai.generate(
         df["prompt"],
-        endpoint=self.endpoint,
+        endpoint=endpoint,
         connection_id=self.connection_id,
         output_schema=facet_schema,
     )

@@ -855,10 +855,11 @@ class TestEndpointThreading:
         == "gemini-3.5-flash"
     )
 
-  def test_endpoint_defaults_to_gemini_25_flash(self, fixture_paths):
-    """Omitting ``endpoint`` preserves the prior default — this
-    change must not move the model for existing callers."""
-    assert self._run_capturing_endpoint(fixture_paths) == "gemini-2.5-flash"
+  def test_endpoint_defaults_to_shared_endpoint(self, fixture_paths):
+    """Omitting ``endpoint`` uses the SDK-wide runtime default."""
+    from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
+
+    assert self._run_capturing_endpoint(fixture_paths) == DEFAULT_ENDPOINT
 
 
 class TestCheckpointCarryForward:

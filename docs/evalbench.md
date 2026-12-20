@@ -591,7 +591,7 @@ bq-agent-sdk evalbench-score \
   --project-id analytics-project --dataset-id bqaa --job-id abc123 \
   [--table-id evalbench_agent_events] [--import-version v1] \
   [--evaluator correctness|hallucination|sentiment] [--threshold 0.7] \
-  [--strict] [--exit-code] [--endpoint gemini-2.5-flash] [--connection-id ID] \
+  [--strict] [--exit-code] [--endpoint gemini-3.8-flash] [--connection-id ID] \
   [--location US] [--format json|text|table]
 ```
 

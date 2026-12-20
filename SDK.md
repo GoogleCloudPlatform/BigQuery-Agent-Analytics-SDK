@@ -21,7 +21,7 @@ client = Client(
     table_id="agent_events",          # default table name
     location="US",                    # BigQuery dataset location (None = auto)
     gcs_bucket_name="my-trace-bucket",# optional: for GCS-offloaded payloads
-    endpoint="gemini-2.5-flash",      # AI.GENERATE endpoint for LLM evals
+    endpoint="gemini-3.8-flash",      # AI.GENERATE endpoint for LLM evals
     connection_id="us.my-connection", # optional: BQ connection for AI funcs
 )
 ```
@@ -1453,7 +1453,7 @@ from bigquery_agent_analytics import BigQueryAIClient
 ai_client = BigQueryAIClient(
     project_id="my-project",
     dataset_id="agent_analytics",
-    endpoint="gemini-2.5-flash",
+    endpoint="gemini-3.8-flash",
 )
 
 # Generate text using BigQuery AI.GENERATE
@@ -1550,7 +1550,7 @@ from bigquery_agent_analytics import BatchEvaluator
 batch_eval = BatchEvaluator(
     project_id="my-project",
     dataset_id="agent_analytics",
-    endpoint="gemini-2.5-flash",
+    endpoint="gemini-3.8-flash",
 )
 
 # Evaluate recent sessions using AI.GENERATE with typed output
@@ -1588,7 +1588,7 @@ from bigquery_agent_analytics import BigFramesEvaluator
 bf_eval = BigFramesEvaluator(
     project_id="my-project",
     dataset_id="agent_analytics",
-    endpoint="gemini-2.5-flash",
+    endpoint="gemini-3.8-flash",
 )
 
 # Returns a BigFrames DataFrame with score + justification columns
@@ -2021,7 +2021,7 @@ Key options:
 | `--persist` | `false` | Write results to BigQuery |
 | `--results-table` | `categorical_results` | Destination table name |
 | `--prompt-version` | `None` | Version tag for reproducibility |
-| `--endpoint` | `gemini-2.5-flash` | Model endpoint for classification |
+| `--endpoint` | `gemini-3.8-flash` | Model endpoint for classification |
 | `--limit` | `100` | Max sessions to evaluate |
 
 ### Step 2 (Alternative): Run via Python SDK
@@ -2259,7 +2259,7 @@ The **Agent Context Graph** module extracts decision traces from your agent's co
 from bigquery_agent_analytics import ContextGraphManager, ContextGraphConfig
 
 config = ContextGraphConfig(
-    endpoint="gemini-2.5-flash",
+    endpoint="gemini-3.8-flash",
     graph_name="agent_context_graph",
 )
 
