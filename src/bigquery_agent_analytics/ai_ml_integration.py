@@ -63,6 +63,8 @@ from datetime import timezone
 from enum import Enum
 import json
 import logging
+import math
+import numbers
 from typing import Any, Optional
 
 from google.cloud import bigquery
@@ -480,9 +482,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     timestamp,
     ML.DISTANCE(embedding, @query_embedding, 'COSINE') as distance
   FROM `{project}.{dataset}.{table}`
-  WHERE embedding IS NOT NULL
+  WHERE ARRAY_LENGTH(embedding) > 0
+    AND ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)
     {filters}
-  ORDER BY distance ASC
+  ORDER BY distance ASC NULLS LAST
   LIMIT @top_k
   """
 
@@ -653,26 +656,54 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
     Returns:
         List of matching results with similarity scores.
+
+    Raises:
+        ValueError: If ``query_embedding`` is not a non-empty iterable of
+            finite numbers, ``top_k`` is not a positive integer, or
+            ``since_days`` is neither ``None`` nor a positive integer.
     """
+    try:
+      values = [float(value) for value in query_embedding]
+    except (TypeError, ValueError) as exc:
+      raise ValueError("query_embedding must be a sequence of numbers") from exc
+    if not values:
+      raise ValueError("query_embedding must not be empty")
+    if not all(math.isfinite(value) for value in values):
+      raise ValueError("query_embedding must hold finite numbers")
+    if (
+        not isinstance(top_k, numbers.Integral)
+        or isinstance(top_k, bool)
+        or top_k <= 0
+    ):
+      raise ValueError("top_k must be a positive integer")
+    if since_days is not None and (
+        not isinstance(since_days, numbers.Integral)
+        or isinstance(since_days, bool)
+        or since_days < 1
+    ):
+      raise ValueError("since_days must be a positive integer")
+
     filters = []
     params = [
         bigquery.ArrayQueryParameter(
-            "query_embedding", "FLOAT64", query_embedding
+            "query_embedding",
+            "FLOAT64",
+            values,
         ),
-        bigquery.ScalarQueryParameter("top_k", "INT64", top_k),
+        bigquery.ScalarQueryParameter("top_k", "INT64", int(top_k)),
     ]
 
     if user_id:
       filters.append("AND user_id = @user_id")
       params.append(bigquery.ScalarQueryParameter("user_id", "STRING", user_id))
 
-    if since_days:
+    if since_days is not None:
       filters.append(
           "AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
           "INTERVAL @since_days DAY)"
       )
       params.append(
-          bigquery.ScalarQueryParameter("since_days", "INT64", since_days)
+          bigquery.ScalarQueryParameter("since_days", "INT64", int(since_days))
       )
 
     query = self._VECTOR_SEARCH_QUERY.format(
@@ -698,15 +729,20 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           None, lambda: list(query_job.result())
       )
 
-      return [
-          {
-              "session_id": row.get("session_id"),
-              "content": row.get("content"),
-              "timestamp": row.get("timestamp"),
-              "similarity": 1.0 - row.get("distance", 1.0),
-          }
-          for row in results
-      ]
+      matches = []
+      for row in results:
+        distance = row.get("distance")
+        if distance is None or not math.isfinite(distance):
+          continue
+        matches.append(
+            {
+                "session_id": row.get("session_id"),
+                "content": row.get("content"),
+                "timestamp": row.get("timestamp"),
+                "similarity": 1.0 - distance,
+            }
+        )
+      return matches
 
     except Exception as e:
       logger.warning("Vector search failed: %s", e)
@@ -724,18 +760,25 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     BQ ML model reference (fully-qualified ``project.dataset.model``).
 
     Args:
-        since_days: Number of days of data to index.
+        since_days: Positive number of days of data to index.
 
     Returns:
         True if successful, False otherwise.
 
     Raises:
-        ValueError: If ``embeddings_table`` is a wildcard (the index is
-            written to ``embeddings_table``, which must be one table
-            name), equals ``source_table``, or matches a trailing-``*``
-            wildcard ``source_table`` (case-insensitive). Checked before
-            any query.
+        ValueError: If ``since_days`` is not a positive integer, or
+            ``embeddings_table`` is a wildcard (the index is written to
+            ``embeddings_table``, which must be one table name), equals
+            ``source_table``, or matches a trailing-``*`` wildcard
+            ``source_table`` (case-insensitive). Checked before any query.
     """
+    if (
+        not isinstance(since_days, numbers.Integral)
+        or isinstance(since_days, bool)
+        or since_days < 1
+    ):
+      raise ValueError("since_days must be a positive integer")
+
     _validate_table_name(self.embeddings_table, "embeddings_table")
     emb_lower = self.embeddings_table.lower()
     src_lower = self.source_table.lower()
@@ -768,7 +811,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ScalarQueryParameter("days", "INT64", since_days),
+            bigquery.ScalarQueryParameter("days", "INT64", int(since_days)),
         ]
     )
     job_config = with_sdk_labels(

@@ -447,6 +447,45 @@ class TestEmbeddingSearchClient:
     assert results[0]["session_id"] == "sess-1"
     assert results[0]["similarity"] == 0.9  # 1.0 - 0.1
 
+  def test_search_sql_excludes_unusable_vectors_and_sorts_nulls_last(self):
+    """Search must not let NULL cosine distances consume top-k slots."""
+    query = EmbeddingSearchClient._VECTOR_SEARCH_QUERY
+
+    assert "ARRAY_LENGTH(embedding) > 0" in query
+    assert "ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)" in query
+    assert "ORDER BY distance ASC NULLS LAST" in query
+
+  @pytest.mark.asyncio
+  async def test_search_skips_non_finite_distance_rows(
+      self, search_client, mock_client
+  ):
+    """Invalid distances must not discard otherwise valid results."""
+    mock_client.query.return_value.result.return_value = [
+        {
+            "session_id": "zero-norm",
+            "content": "No cosine distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": None,
+        },
+        {
+            "session_id": "nan-distance",
+            "content": "Non-finite cosine distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": float("nan"),
+        },
+        {
+            "session_id": "valid",
+            "content": "A valid match",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": 0.25,
+        },
+    ]
+
+    results = await search_client.search([0.1, 0.2])
+
+    assert [result["session_id"] for result in results] == ["valid"]
+    assert results[0]["similarity"] == 0.75
+
   @pytest.mark.asyncio
   async def test_search_with_filters(self, search_client, mock_client):
     """Test search with user and time filters."""
@@ -475,6 +514,132 @@ class TestEmbeddingSearchClient:
     mock_client.query.assert_called_once()
 
   @pytest.mark.asyncio
+  async def test_search_rejects_empty_embedding(
+      self, search_client, mock_client
+  ):
+    with pytest.raises(ValueError, match="query_embedding must not be empty"):
+      await search_client.search([])
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_accepts_numpy_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    mock_client.query.return_value.result.return_value = []
+
+    await search_client.search(np.array([0.1, 0.2]))
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    embedding_param = next(
+        param
+        for param in job_config.query_parameters
+        if param.name == "query_embedding"
+    )
+    assert embedding_param.values == [0.1, 0.2]
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_empty_numpy_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    with pytest.raises(ValueError, match="query_embedding must not be empty"):
+      await search_client.search(np.array([]))
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("query_embedding", [None, [0.1, None]])
+  async def test_search_rejects_non_numeric_embedding(
+      self, search_client, mock_client, query_embedding
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(query_embedding)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_non_finite_embedding(
+      self, search_client, mock_client
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must hold finite numbers"
+    ):
+      await search_client.search([0.1, float("nan")])
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_accepts_generator_embedding(
+      self, search_client, mock_client
+  ):
+    mock_client.query.return_value.result.return_value = []
+
+    await search_client.search(value for value in [0.1, 0.2])
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    embedding_param = next(
+        param
+        for param in job_config.query_parameters
+        if param.name == "query_embedding"
+    )
+    assert embedding_param.values == [0.1, 0.2]
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_two_dimensional_numpy_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(np.array([[0.1, 0.2]]))
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_accepts_numpy_integer_parameters(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    mock_client.query.return_value.result.return_value = []
+
+    await search_client.search([0.1], top_k=np.int64(3), since_days=np.int64(1))
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    params = {param.name: param for param in job_config.query_parameters}
+    assert params["top_k"].value == 3
+    assert type(params["top_k"].value) is int
+    assert params["since_days"].value == 1
+    assert type(params["since_days"].value) is int
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("top_k", [0, -1, True, "3", 2.5])
+  async def test_search_rejects_invalid_top_k(
+      self, search_client, mock_client, top_k
+  ):
+    with pytest.raises(ValueError, match="top_k must be a positive integer"):
+      await search_client.search([0.1], top_k=top_k)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("since_days", [0, -1, True, "3", 2.5])
+  async def test_search_rejects_invalid_since_days(
+      self, search_client, mock_client, since_days
+  ):
+    with pytest.raises(
+        ValueError, match="since_days must be a positive integer"
+    ):
+      await search_client.search([0.1], since_days=since_days)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
   async def test_build_embeddings_index(self, search_client, mock_client):
     """Test building embeddings index."""
     mock_query_job = MagicMock()
@@ -485,6 +650,32 @@ class TestEmbeddingSearchClient:
 
     assert success is True
     mock_client.query.assert_called_once()
+
+  @pytest.mark.asyncio
+  async def test_build_embeddings_index_accepts_numpy_integer(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    mock_client.query.return_value.result.return_value = None
+
+    assert await search_client.build_embeddings_index(np.int64(1)) is True
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    days_param = job_config.query_parameters[0]
+    assert days_param.value == 1
+    assert type(days_param.value) is int
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("since_days", [0, -1, True, "3", 2.5])
+  async def test_build_embeddings_index_rejects_invalid_since_days(
+      self, search_client, mock_client, since_days
+  ):
+    with pytest.raises(
+        ValueError, match="since_days must be a positive integer"
+    ):
+      await search_client.build_embeddings_index(since_days=since_days)
+
+    mock_client.query.assert_not_called()
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])

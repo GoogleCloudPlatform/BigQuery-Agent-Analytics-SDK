@@ -65,6 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Vector search handles unusable embeddings and invalid limits (#898)** —
+  `EmbeddingSearchClient` excludes empty or dimension-mismatched vectors,
+  sorts null distances last, skips non-finite-distance results, and rejects
+  invalid query embeddings, non-positive recency windows, and invalid numeric
+  arguments before querying BigQuery.
 - **`BigQueryAIClient` uses its `connection_id` (#898)** — the client's
   connection (or the per-call `generate_text(connection_id=...)` override) is
   now passed to `AI.GENERATE`, and the client's connection to `AI.EMBED`;
