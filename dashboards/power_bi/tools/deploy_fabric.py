@@ -50,6 +50,34 @@ MAX_LRO_SECONDS = 600
 DEFAULT_RETRY_AFTER = 10
 MODEL_DIR_NAME = "BQAA_Agent_Analytics.SemanticModel"
 REPORT_DIR_NAME = "BQAA_Agent_Analytics.Report"
+BQCA_MODEL_DIR_NAME = "BQAA_BQCA_Analytics.SemanticModel"
+BQCA_REPORT_DIR_NAME = "BQAA_BQCA_Analytics.Report"
+
+
+def resolve_project_dirs(project_dir, profile=None):
+  """Return (model_dir, report_dir, default_display_name) for *project_dir*."""
+  root = pathlib.Path(project_dir)
+  if profile == "bqca":
+    return (
+        root / BQCA_MODEL_DIR_NAME,
+        root / BQCA_REPORT_DIR_NAME,
+        "BQAA BQCA Analytics",
+    )
+  if profile == "adk":
+    return (
+        root / MODEL_DIR_NAME,
+        root / REPORT_DIR_NAME,
+        "BQAA Agent Analytics",
+    )
+  adk_model = root / MODEL_DIR_NAME
+  bqca_model = root / BQCA_MODEL_DIR_NAME
+  if not adk_model.is_dir() and bqca_model.is_dir():
+    return (
+        bqca_model,
+        root / BQCA_REPORT_DIR_NAME,
+        "BQAA BQCA Analytics",
+    )
+  return adk_model, root / REPORT_DIR_NAME, "BQAA Agent Analytics"
 
 
 def validate_guid(value, label="workspace ID"):
@@ -422,15 +450,27 @@ def main(argv=None):
   parser.add_argument("--workspace-id", required=True)
   parser.add_argument("--token-file")
   parser.add_argument("--project-dir", required=True)
-  parser.add_argument("--display-name", default="BQAA Agent Analytics")
+  parser.add_argument(
+      "--profile",
+      choices=("adk", "bqca"),
+      default=None,
+      help=(
+          "Template profile ('adk' or 'bqca'). Defaults to auto-detecting the"
+          " item folders in --project-dir."
+      ),
+  )
+  parser.add_argument("--display-name", default=None)
   parser.add_argument("--dry-run", action="store_true")
   parser.add_argument("--update", action="store_true")
   args = parser.parse_args(argv)
 
   validate_guid(args.workspace_id)
-  project_dir = pathlib.Path(args.project_dir)
-  model_dir = project_dir / MODEL_DIR_NAME
-  report_dir = project_dir / REPORT_DIR_NAME
+  model_dir, report_dir, default_name = resolve_project_dirs(
+      args.project_dir, profile=args.profile
+  )
+  display_name = (
+      default_name if args.display_name is None else args.display_name
+  )
 
   model_parts = collect_parts(model_dir)
 
@@ -456,7 +496,7 @@ def main(argv=None):
       args.workspace_id,
       "semanticModels",
       model_parts,
-      args.display_name,
+      display_name,
       args.update,
   )
   if not model_id:
@@ -478,7 +518,7 @@ def main(argv=None):
       args.workspace_id,
       "reports",
       report_parts,
-      args.display_name,
+      display_name,
       args.update,
   )
   if not report_id:

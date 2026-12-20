@@ -158,30 +158,36 @@ _LEGACY_SEMANTIC_DRIFT_QUERY = """\
 WITH golden AS (
   SELECT
     question,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(question AS content)
-    ).ml_generate_embedding_result AS embedding
-  FROM `{project}.{dataset}.{golden_table}`
+    ml_generate_embedding_result AS embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (
+      SELECT question, question AS content
+      FROM `{project}.{dataset}.{golden_table}`
+    )
+  )
 ),
 production AS (
   SELECT
     session_id,
-    JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(
-        JSON_EXTRACT_SCALAR(content, '$.text_summary')
-        AS content
-      )
-    ).ml_generate_embedding_result AS embedding
-  FROM `{project}.{dataset}.{table}`
-  WHERE event_type = 'USER_MESSAGE_RECEIVED'
-    AND JSON_EXTRACT_SCALAR(
-      content, '$.text_summary'
-    ) IS NOT NULL
-    AND {where}
-  LIMIT @trace_limit
+    question,
+    ml_generate_embedding_result AS embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (
+      SELECT
+        session_id,
+        JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
+        JSON_EXTRACT_SCALAR(content, '$.text_summary') AS content
+      FROM `{project}.{dataset}.{table}`
+      WHERE event_type = 'USER_MESSAGE_RECEIVED'
+        AND JSON_EXTRACT_SCALAR(
+          content, '$.text_summary'
+        ) IS NOT NULL
+        AND {where}
+      LIMIT @trace_limit
+    )
+  )
 )
 SELECT
   g.question AS golden_question,
@@ -225,6 +231,10 @@ class QuestionDistribution(BaseModel):
   """Results of question distribution analysis."""
 
   total_questions: int = Field(default=0)
+  failed_questions: int = Field(
+      default=0,
+      description="Number of questions excluded due to AI.GENERATE failure.",
+  )
   categories: list[QuestionCategory] = Field(
       default_factory=list,
   )
@@ -235,8 +245,12 @@ class QuestionDistribution(BaseModel):
     lines = [
         "Question Distribution Analysis",
         f"  Total questions: {self.total_questions}",
-        "  Categories:",
     ]
+    if self.failed_questions:
+      lines.append(
+          f"  Questions excluded (AI.GENERATE failed): {self.failed_questions}"
+      )
+    lines.append("  Categories:")
     for cat in sorted(self.categories, key=lambda c: c.count, reverse=True):
       lines.append(f"    {cat.name}: {cat.count} ({cat.percentage:.1f}%)")
     return "\n".join(lines)
@@ -334,19 +348,24 @@ WITH questions AS (
 )
 SELECT
   question,
-  result.category
-FROM questions,
-AI.GENERATE(
-  prompt => CONCAT(
-    'Classify this question into exactly one category.\\n',
-    'Categories: {categories}\\n',
-    'Question: ', question, '\\n',
-    'Respond with ONLY the category name.'
-  ),
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.0, "max_output_tokens": 50}}',
-  output_schema => 'category STRING'
-) AS result
+  gen.category AS category,
+  gen.status AS status
+FROM (
+  SELECT
+    question,
+    AI.GENERATE(
+      prompt => CONCAT(
+        'Classify this question into exactly one category.\\n',
+        'Categories: {categories}\\n',
+        'Question: ', question, '\\n',
+        'Respond with ONLY the category name.'
+      ),
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.0, "maxOutputTokens": 2048}}}}',
+      output_schema => 'category STRING'
+    ) AS gen
+  FROM questions
+)
 """
 
 # Legacy template kept for backward compatibility with pre-created
@@ -367,19 +386,26 @@ WITH questions AS (
 )
 SELECT
   question,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS category
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      question,
       CONCAT(
         'Classify this question into exactly one category.\\n',
         'Categories: {categories}\\n',
         'Question: ', question, '\\n',
         'Respond with ONLY the category name.'
       ) AS prompt
-    ),
-    STRUCT(0.0 AS temperature, 50 AS max_output_tokens)
-  ).ml_generate_text_result AS category
-FROM questions
+    FROM questions
+  ),
+  STRUCT(
+    0.0 AS temperature,
+    50 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 
@@ -1118,12 +1144,24 @@ async def _run_grouping_query(
       lambda: list(job.result()),
   )
 
-  # Aggregate by category
+  # Aggregate by category, excluding rows where AI.GENERATE failed
   cat_data: dict[str, list[str]] = {}
+  failed_count = 0
   for r in rows:
+    # A whitespace-only status carries no error message: treat it as success.
+    status = (r.get("status") or "").strip()
+    if status:
+      failed_count += 1
+      continue
     cat = (r.get("category") or "Other").strip()
     q = r.get("question", "")
     cat_data.setdefault(cat, []).append(q)
+
+  if failed_count:
+    logger.warning(
+        "Excluded %d failed AI.GENERATE row(s) from question distribution.",
+        failed_count,
+    )
 
   total = sum(len(v) for v in cat_data.values())
   result_cats = []
@@ -1140,5 +1178,6 @@ async def _run_grouping_query(
 
   return QuestionDistribution(
       total_questions=total,
+      failed_questions=failed_count,
       categories=result_cats,
   )

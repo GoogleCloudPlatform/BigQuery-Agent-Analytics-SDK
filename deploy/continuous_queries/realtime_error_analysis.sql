@@ -18,22 +18,27 @@
 -- then writes to a sink table.  No GROUP BY or aggregation — each row
 -- is processed independently, which is the continuous-query requirement.
 --
--- NOTE: This query uses AI.GENERATE_TEXT (table-valued function) rather
--- than AI.GENERATE (scalar function) because continuous queries using
--- APPENDS() require the table-valued function form with a MODEL reference.
+-- NOTE: AI.GENERATE_TEXT is a table-valued function. Continuous queries
+-- call it in FROM over a remote model and a query that projects `prompt`.
+-- A connection id is not a model: create the remote model with that
+-- connection first (see the setup below).
 --
 -- Prerequisites:
 --   1. Enterprise reservation (see setup_reservation.md)
---   2. BQ connection with Vertex AI access
+--   2. A remote model over Gemini in the same region as the dataset
 --   3. Sink table created separately (see CREATE TABLE below — run once,
 --      NOT as part of the continuous query)
 --
 -- Placeholders:
---   PROJECT    — GCP project ID
---   DATASET    — BigQuery dataset
---   CONNECTION — BQ connection ID (e.g. PROJECT.REGION.my-connection)
+--   PROJECT      — GCP project ID
+--   DATASET      — BigQuery dataset
+--   REMOTE_MODEL — remote model name in that dataset
 --
 -- One-time setup (run before starting the continuous query):
+--
+--   CREATE OR REPLACE MODEL `PROJECT.DATASET.REMOTE_MODEL`
+--   REMOTE WITH CONNECTION `PROJECT.REGION.connection`
+--   OPTIONS (endpoint = 'gemini-3.8-flash');
 --
 --   CREATE TABLE IF NOT EXISTS `PROJECT.DATASET.error_analysis` (
 --     session_id STRING,
@@ -51,30 +56,48 @@
 
 INSERT INTO `PROJECT.DATASET.error_analysis`
 SELECT
-  e.session_id,
-  e.timestamp AS event_timestamp,
-  e.error_message,
-  JSON_VALUE(classification, '$.category') AS error_category,
-  JSON_VALUE(classification, '$.severity') AS severity,
-  JSON_VALUE(classification, '$.action') AS suggested_action,
+  classified.session_id,
+  classified.timestamp AS event_timestamp,
+  classified.error_message,
+  JSON_VALUE(classified.result, '$.category') AS error_category,
+  JSON_VALUE(classified.result, '$.severity') AS severity,
+  JSON_VALUE(classified.result, '$.action') AS suggested_action,
   CURRENT_TIMESTAMP() AS analyzed_at
 FROM
-  APPENDS(TABLE `PROJECT.DATASET.agent_events`) AS e,
-  UNNEST([
-    AI.GENERATE_TEXT(
-      MODEL `CONNECTION`,
-      CONCAT(
-        'Classify this agent error into exactly one category ',
-        '(configuration, authentication, rate_limit, data_quality, ',
-        'timeout, internal, unknown) and severity (critical, high, ',
-        'medium, low). Return JSON only: {"category": "...", ',
-        '"severity": "...", "action": "..."}\n\nError: ',
-        e.error_message
-      )
-    ).ml_generate_text_llm_result
-  ]) AS classification
-WHERE
-  ENDS_WITH(e.event_type, '_ERROR')
-  OR LOWER(TRIM(e.error_message)) NOT IN
-     ('', '<na>', 'nan', 'nat', 'none', 'null')
-  OR e.status = 'ERROR';
+  AI.GENERATE_TEXT(
+    MODEL `PROJECT.DATASET.REMOTE_MODEL`,
+    (
+      SELECT
+        e.session_id,
+        e.timestamp,
+        e.error_message,
+        CONCAT(
+          'Classify this agent error into exactly one category ',
+          '(configuration, authentication, rate_limit, data_quality, ',
+          'timeout, internal, unknown) and severity (critical, high, ',
+          'medium, low). Return JSON only: {"category": "...", ',
+          '"severity": "...", "action": "..."}\n\nError: ',
+          -- Placeholder messages count as missing, as in the filter below.
+          COALESCE(
+            CASE
+              WHEN LOWER(TRIM(e.error_message)) IN
+                ('', '<na>', 'nan', 'nat', 'none', 'null')
+                THEN NULL
+              ELSE e.error_message
+            END,
+            NULLIF(TRIM(e.event_type), ''),
+            e.status
+          )
+        ) AS prompt
+      FROM APPENDS(
+        TABLE `PROJECT.DATASET.agent_events`,
+        -- Start time: keep it inside the table's time travel window.
+        CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+      ) AS e
+      WHERE
+        ENDS_WITH(e.event_type, '_ERROR')
+        OR LOWER(TRIM(e.error_message)) NOT IN
+           ('', '<na>', 'nan', 'nat', 'none', 'null')
+        OR e.status = 'ERROR'
+    )
+  ) AS classified;

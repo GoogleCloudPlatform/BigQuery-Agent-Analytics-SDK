@@ -56,6 +56,7 @@ Example usage:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
@@ -63,12 +64,15 @@ from datetime import timezone
 from enum import Enum
 import json
 import logging
+import math
+import numbers
 from typing import Any, Optional
 
 from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._ci_log import escape_log_text
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -159,17 +163,20 @@ class BigQueryAIClient:
   ML functions for agent analytics use cases.
   """
 
-  _DEFAULT_ENDPOINT = "gemini-2.5-flash"
+  _DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
   # SQL for AI.GENERATE text analysis
   _AI_GENERATE_QUERY = """
   SELECT
-    result.*
-  FROM AI.GENERATE(
-    prompt => @prompt,
-    endpoint => '{endpoint}',
-    model_params => JSON '{{"temperature": {temperature}, "max_output_tokens": {max_tokens}}}'
-  ) AS result
+    gen.*
+  FROM (
+    SELECT
+      AI.GENERATE(
+        prompt => @prompt,
+        endpoint => '{endpoint}'{connection_arg},
+        model_params => JSON '{{"generationConfig": {{"temperature": {temperature}, "maxOutputTokens": {max_tokens}}}}}'
+      ) AS gen
+  )
   """
 
   # SQL for embedding generation using AI.EMBED (primary, no model needed)
@@ -178,7 +185,7 @@ class BigQueryAIClient:
     content,
     AI.EMBED(
       content,
-      endpoint => '{endpoint}'
+      endpoint => '{endpoint}'{connection_arg}
     ).result AS embedding
   FROM UNNEST(@texts) AS content
   """
@@ -188,11 +195,11 @@ class BigQueryAIClient:
   _LEGACY_GENERATE_EMBEDDING_QUERY = """
   SELECT
     content,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(content AS content)
-    ).ml_generate_embedding_result as embedding
-  FROM UNNEST(@texts) as content
+    ml_generate_embedding_result as embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (SELECT content FROM UNNEST(@texts) as content)
+  )
   """
 
   _DEFAULT_EMBEDDING_ENDPOINT = "text-embedding-005"
@@ -224,8 +231,9 @@ class BigQueryAIClient:
             *embedding_endpoint* is preferred.
         location: BigQuery location.
         endpoint: AI.GENERATE endpoint (default
-            ``gemini-2.5-flash``).
-        connection_id: Optional BigQuery connection resource ID.
+            ``gemini-3.8-flash``).
+        connection_id: Optional BigQuery connection resource ID used by
+            ``AI.GENERATE`` and ``AI.EMBED``.
         embedding_endpoint: Vertex AI endpoint for ``AI.EMBED``
             (default ``text-embedding-005``).
     """
@@ -234,7 +242,9 @@ class BigQueryAIClient:
     self._client = client
     self._warned_unlabeled_client = False
     self.location = location
-    self.connection_id = connection_id
+    if connection_id is not None and not isinstance(connection_id, str):
+      raise ValueError("connection_id must be a string")
+    self.connection_id = (connection_id or "").strip() or None
 
     # Resolve endpoint: explicit > text_model alias > default
     self.endpoint = endpoint or text_model or self._DEFAULT_ENDPOINT
@@ -279,16 +289,16 @@ class BigQueryAIClient:
         temperature: Sampling temperature.
         max_tokens: Maximum output tokens.
         endpoint: Override the default endpoint for this call.
-        connection_id: Override the default connection for this
-            call.
+        connection_id: Override the default BigQuery connection used by
+            ``AI.GENERATE`` for this call.
 
     Returns:
         Generated text.
 
     Raises:
-        ValueError: If *temperature* is not a finite number or
-            *max_tokens* is not a whole number. Checked before any
-            query.
+        ValueError: If *temperature* is not a finite number,
+            *max_tokens* is not a whole number, or *connection_id* is
+            not a string. Checked before any query.
     """
     # Both are formatted into the model_params JSON literal, so only a
     # plain float and int may reach it: a string or a subclass's
@@ -296,8 +306,18 @@ class BigQueryAIClient:
     temperature = _finite_float(temperature, "temperature")
     max_tokens = _whole_int(max_tokens, "max_tokens")
     ep = endpoint or self.endpoint
+    if connection_id is not None and not isinstance(connection_id, str):
+      raise ValueError("connection_id must be a string")
+    # Like *endpoint*, a missing or blank override uses the client's.
+    connection = (connection_id or "").strip() or self.connection_id
+    connection_arg = ""
+    if connection:
+      connection_arg = (
+          f",\n        connection_id => '{_escape_sql_quoted(connection)}'"
+      )
     query = self._AI_GENERATE_QUERY.format(
         endpoint=_escape_sql_quoted(ep),
+        connection_arg=connection_arg,
         temperature=temperature,
         max_tokens=max_tokens,
     )
@@ -322,7 +342,10 @@ class BigQueryAIClient:
       )
 
       if results:
-        return results[0].get("result", "")
+        row = results[0]
+        if row.get("status"):
+          logger.warning("AI.GENERATE status: %s", row.get("status"))
+        return row.get("result") or ""
       return ""
 
     except Exception as e:
@@ -335,7 +358,8 @@ class BigQueryAIClient:
   ) -> list[EmbeddingResult]:
     """Generates embeddings for texts.
 
-    Uses ``AI.EMBED`` (scalar, no model creation needed) by default.
+    Uses ``AI.EMBED`` (scalar, no model creation needed) with the
+    client's BigQuery connection by default.
     Falls back to ``ML.GENERATE_EMBEDDING`` when ``embedding_model``
     is set to a pre-created BQ ML model reference (two or more dots).
 
@@ -355,8 +379,15 @@ class BigQueryAIClient:
       )
       ai_function = "ml-generate-embedding"
     else:
+      connection_arg = ""
+      if self.connection_id:
+        connection_arg = (
+            ",\n      connection_id => "
+            f"'{_escape_sql_quoted(self.connection_id)}'"
+        )
       query = self._AI_EMBED_QUERY.format(
           endpoint=_escape_sql_quoted(self.embedding_endpoint),
+          connection_arg=connection_arg,
       )
       ai_function = "ai-embed"
 
@@ -450,31 +481,35 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     session_id,
     content,
     timestamp,
-    ML.DISTANCE(embedding, @query_embedding, 'COSINE') as distance
-  FROM `{project}.{dataset}.{table}`
-  WHERE embedding IS NOT NULL
-    {filters}
+    distance
+  FROM (
+    SELECT
+      session_id,
+      content,
+      timestamp,
+      IF(
+        (SELECT SUM(x * x) FROM UNNEST(embedding) AS x) > 0,
+        ML.DISTANCE(embedding, @query_embedding, 'COSINE'),
+        NULL
+      ) AS distance
+    FROM `{project}.{dataset}.{table}`
+    WHERE ARRAY_LENGTH(embedding) > 0
+      AND ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)
+      {filters}
+  )
+  WHERE distance IS NOT NULL
+    AND NOT IS_NAN(distance)
+    AND NOT IS_INF(distance)
   ORDER BY distance ASC
   LIMIT @top_k
   """
 
-  _CREATE_EMBEDDINGS_TABLE_QUERY = """
-  CREATE TABLE IF NOT EXISTS `{project}.{dataset}.{table}` (
-    session_id STRING,
-    invocation_id STRING,
-    event_type STRING,
-    content STRING,
-    timestamp TIMESTAMP,
-    user_id STRING,
-    embedding ARRAY<FLOAT64>
-  )
-  PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type
-  """
-
   # Primary: AI.EMBED (scalar, no model creation needed)
   _AI_EMBED_INDEX_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
     e.session_id,
     e.invocation_id,
@@ -499,27 +534,39 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}_indexed` AS
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
   SELECT
-    e.session_id,
-    e.invocation_id,
-    e.event_type,
-    JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,
-    e.timestamp,
-    e.user_id,
-    ML.GENERATE_EMBEDDING(
-      MODEL `{model}`,
-      STRUCT(JSON_EXTRACT_SCALAR(e.content, '$.text_summary') AS content)
-    ).ml_generate_embedding_result as embedding
-  FROM `{project}.{dataset}.{source_table}` e
-  WHERE e.event_type IN (
-    'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
+    session_id,
+    invocation_id,
+    event_type,
+    content,
+    timestamp,
+    user_id,
+    ml_generate_embedding_result as embedding
+  FROM ML.GENERATE_EMBEDDING(
+    MODEL `{model}`,
+    (
+      SELECT
+        e.session_id,
+        e.invocation_id,
+        e.event_type,
+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,
+        e.timestamp,
+        e.user_id
+      FROM `{project}.{dataset}.{source_table}` e
+      WHERE e.event_type IN (
+        'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
+      )
+        AND COALESCE(
+          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          JSON_EXTRACT_SCALAR(e.content, '$.response')
+        ) IS NOT NULL
+        AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
+    )
   )
-    AND COALESCE(
-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
-      JSON_EXTRACT_SCALAR(e.content, '$.response')
-    ) IS NOT NULL
-    AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
   """
 
   def __init__(
@@ -568,7 +615,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Every assignment, the constructor's included, checks that it is one
     table name or one wildcard read, so any other value raises
     ``ValueError`` and the client keeps its current table.
-    ``build_embeddings_index`` writes ``{table}_indexed``, so it refuses a
+    ``build_embeddings_index`` writes this same table, so it refuses a
     wildcard.
     """
     return self._embeddings_table
@@ -624,26 +671,68 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
     Returns:
         List of matching results with similarity scores.
+
+    Raises:
+        ValueError: If ``query_embedding`` is not a non-empty iterable of
+            finite numbers, ``top_k`` is not a positive integer, or
+            ``since_days`` is neither ``None`` nor a positive integer.
     """
+    invalid_types = (str, bytes, bytearray, Mapping, Set)
+    if isinstance(query_embedding, invalid_types):
+      raise ValueError("query_embedding must be a sequence of numbers")
+    try:
+      raw_values = list(query_embedding)
+    except (TypeError, ValueError, OverflowError) as exc:
+      raise ValueError("query_embedding must be a sequence of numbers") from exc
+    if not raw_values:
+      raise ValueError("query_embedding must not be empty")
+    if not all(
+        isinstance(value, numbers.Real) and not isinstance(value, bool)
+        for value in raw_values
+    ):
+      raise ValueError("query_embedding must be a sequence of numbers")
+    try:
+      values = [float(value) for value in raw_values]
+    except (TypeError, ValueError, OverflowError) as exc:
+      raise ValueError("query_embedding must be a sequence of numbers") from exc
+    if not all(math.isfinite(value) for value in values):
+      raise ValueError("query_embedding must hold finite numbers")
+    if math.fsum(value * value for value in values) == 0.0:
+      raise ValueError("query_embedding must not be all zeros")
+    if (
+        not isinstance(top_k, numbers.Integral)
+        or isinstance(top_k, bool)
+        or top_k <= 0
+    ):
+      raise ValueError("top_k must be a positive integer")
+    if since_days is not None and (
+        not isinstance(since_days, numbers.Integral)
+        or isinstance(since_days, bool)
+        or since_days < 1
+    ):
+      raise ValueError("since_days must be a positive integer")
+
     filters = []
     params = [
         bigquery.ArrayQueryParameter(
-            "query_embedding", "FLOAT64", query_embedding
+            "query_embedding",
+            "FLOAT64",
+            values,
         ),
-        bigquery.ScalarQueryParameter("top_k", "INT64", top_k),
+        bigquery.ScalarQueryParameter("top_k", "INT64", int(top_k)),
     ]
 
     if user_id:
       filters.append("AND user_id = @user_id")
       params.append(bigquery.ScalarQueryParameter("user_id", "STRING", user_id))
 
-    if since_days:
+    if since_days is not None:
       filters.append(
           "AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
           "INTERVAL @since_days DAY)"
       )
       params.append(
-          bigquery.ScalarQueryParameter("since_days", "INT64", since_days)
+          bigquery.ScalarQueryParameter("since_days", "INT64", int(since_days))
       )
 
     query = self._VECTOR_SEARCH_QUERY.format(
@@ -669,15 +758,20 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           None, lambda: list(query_job.result())
       )
 
-      return [
-          {
-              "session_id": row.get("session_id"),
-              "content": row.get("content"),
-              "timestamp": row.get("timestamp"),
-              "similarity": 1.0 - row.get("distance", 1.0),
-          }
-          for row in results
-      ]
+      matches = []
+      for row in results:
+        distance = row.get("distance")
+        if distance is None or not math.isfinite(distance):
+          continue
+        matches.append(
+            {
+                "session_id": row.get("session_id"),
+                "content": row.get("content"),
+                "timestamp": row.get("timestamp"),
+                "similarity": 1.0 - distance,
+            }
+        )
+      return matches
 
     except Exception as e:
       logger.warning("Vector search failed: %s", e)
@@ -689,22 +783,42 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
   ) -> bool:
     """Builds or refreshes the embeddings index.
 
-    Uses ``AI.EMBED`` by default.  Falls back to
+    Replaces the entire ``embeddings_table`` with rows from the last
+    ``since_days`` days. Uses ``AI.EMBED`` by default. Falls back to
     ``ML.GENERATE_EMBEDDING`` when ``embedding_model`` is a legacy
     BQ ML model reference (fully-qualified ``project.dataset.model``).
 
     Args:
-        since_days: Number of days of data to index.
+        since_days: Positive number of days of data to index.
 
     Returns:
         True if successful, False otherwise.
 
     Raises:
-        ValueError: If ``embeddings_table`` is a wildcard: the index is
-            written to ``{embeddings_table}_indexed``, which must be one
-            table name. Checked before any query.
+        ValueError: If ``since_days`` is not a positive integer, or
+            ``embeddings_table`` is a wildcard (the index is written to
+            ``embeddings_table``, which must be one table name), equals
+            ``source_table``, or matches a trailing-``*`` wildcard
+            ``source_table`` (case-insensitive). Checked before any query.
     """
+    if (
+        not isinstance(since_days, numbers.Integral)
+        or isinstance(since_days, bool)
+        or since_days < 1
+    ):
+      raise ValueError("since_days must be a positive integer")
+
     _validate_table_name(self.embeddings_table, "embeddings_table")
+    emb_lower = self.embeddings_table.lower()
+    src_lower = self.source_table.lower()
+    if emb_lower == src_lower or (
+        src_lower.endswith("*") and emb_lower.startswith(src_lower[:-1])
+    ):
+      raise ValueError(
+          "embeddings_table must differ from source_table and must not match"
+          " a source_table wildcard, to avoid overwriting a source events"
+          " table."
+      )
     if self.embedding_model and self.embedding_model.count(".") >= 2:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(
           project=self.project_id,
@@ -726,7 +840,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ScalarQueryParameter("days", "INT64", since_days),
+            bigquery.ScalarQueryParameter("days", "INT64", int(since_days)),
         ]
     )
     job_config = with_sdk_labels(
@@ -777,6 +891,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
       WHERE event_type = 'LLM_RESPONSE'
         AND latency_ms IS NOT NULL
         AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)
+        AND timestamp < TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)
       GROUP BY hour
       HAVING avg_latency IS NOT NULL
     ),
@@ -785,7 +900,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
         TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
         AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
       FROM `{project}.{dataset}.{table}`
-      WHERE timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
+      WHERE timestamp >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)
         AND event_type = 'LLM_RESPONSE'
         AND latency_ms IS NOT NULL
       GROUP BY hour
@@ -795,7 +910,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     timestamp_col => 'hour',
     data_col => 'avg_latency'
   )
-  WHERE is_anomaly = TRUE
+  WHERE is_anomaly = TRUE OR COALESCE(ai_detect_anomalies_status, '') != ''
   """
 
   # ---- AI.FORECAST (primary, no model training needed) ---- #
@@ -869,7 +984,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
   SELECT *
   FROM ML.FORECAST(
     MODEL `{project}.{dataset}.latency_anomaly_model`,
-    STRUCT(@horizon AS horizon, @confidence_level AS confidence_level)
+    STRUCT({horizon} AS horizon, {confidence_level} AS confidence_level)
   )
   """
 
@@ -898,9 +1013,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
   """
 
   _DETECT_BEHAVIOR_ANOMALIES_QUERY = """
-  SELECT
-    session_id,
-    *
+  SELECT *
   FROM ML.DETECT_ANOMALIES(
     MODEL `{project}.{dataset}.behavior_anomaly_model`,
     STRUCT(0.01 AS contamination),
@@ -915,6 +1028,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
         TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS session_duration
       FROM `{project}.{dataset}.{table}`
       WHERE timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
+        AND session_id IS NOT NULL
       GROUP BY session_id
       HAVING total_events > 0
     )
@@ -990,6 +1104,10 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         True if training successful or not needed.
     """
+    training_days = _whole_int(training_days, "training_days")
+    if training_days < 1:
+      raise ValueError(f"training_days must be >= 1; got {training_days!r}")
+
     if not self.use_legacy_anomaly_model:
       logger.info(
           "AI.DETECT_ANOMALIES uses built-in TimesFM — "
@@ -1047,6 +1165,18 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of detected anomalies.
     """
+    since_hours = _whole_int(since_hours, "since_hours")
+    if since_hours < 1:
+      raise ValueError(f"since_hours must be >= 1; got {since_hours!r}")
+    training_days = _whole_int(training_days, "training_days")
+    if training_days < 1:
+      raise ValueError(f"training_days must be >= 1; got {training_days!r}")
+    if not self.use_legacy_anomaly_model and training_days * 24 <= since_hours:
+      raise ValueError(
+          "training_days * 24 must be greater than since_hours "
+          f"(got training_days={training_days}, since_hours={since_hours})"
+      )
+
     if self.use_legacy_anomaly_model:
       query = self._LEGACY_DETECT_LATENCY_ANOMALIES_QUERY.format(
           project=self.project_id,
@@ -1065,6 +1195,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     params = [
         bigquery.ScalarQueryParameter("hours", "INT64", since_hours),
     ]
+
     if not self.use_legacy_anomaly_model:
       params.append(
           bigquery.ScalarQueryParameter(
@@ -1090,16 +1221,33 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
 
       anomalies = []
       for row in results:
+        # AI.DETECT_ANOMALIES returns per-row ai_detect_anomalies_status
+        # (empty on success); log and skip failed rows instead of emitting
+        # false-positive anomalies.
+        status = row.get("ai_detect_anomalies_status") or ""
+        if status:
+          logger.warning(
+              "AI.DETECT_ANOMALIES row error (status: %s)",
+              escape_log_text(str(status)),
+          )
+          continue
+
         # AI.DETECT_ANOMALIES returns time_series_timestamp/time_series_data;
         # legacy ML.DETECT_ANOMALIES returns hour/avg_latency.
-        hour = row.get("time_series_timestamp") or row.get("hour")
+        hour = row.get("time_series_timestamp")
+        if hour is None:
+          hour = row.get("hour")
         if isinstance(hour, datetime):
           timestamp = hour
         else:
           timestamp = datetime.now(timezone.utc)
 
-        anomaly_prob = row.get("anomaly_probability", 0.5)
-        avg_latency = row.get("time_series_data") or row.get("avg_latency") or 0
+        raw_prob = row.get("anomaly_probability")
+        anomaly_prob = 0.5 if raw_prob is None else float(raw_prob)
+        raw_latency = row.get("time_series_data")
+        if raw_latency is None:
+          raw_latency = row.get("avg_latency")
+        avg_latency = 0.0 if raw_latency is None else float(raw_latency)
 
         anomalies.append(
             Anomaly(
@@ -1145,17 +1293,27 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of LatencyForecast points.
     """
+    horizon_hours = _whole_int(horizon_hours, "horizon_hours")
+    if horizon_hours < 1:
+      raise ValueError(f"horizon_hours must be >= 1; got {horizon_hours!r}")
+    confidence_level = _finite_float(confidence_level, "confidence_level")
+    if not (0.0 <= confidence_level < 1.0):
+      raise ValueError(
+          f"confidence_level must be in [0.0, 1.0); got {confidence_level!r}"
+      )
+    training_days = _whole_int(training_days, "training_days")
+    if training_days < 1:
+      raise ValueError(f"training_days must be >= 1; got {training_days!r}")
+
     if self.use_legacy_anomaly_model:
+      # ML.FORECAST requires compile-time literal constants inside STRUCT(...).
       query = self._LEGACY_FORECAST_LATENCY_QUERY.format(
           project=self.project_id,
           dataset=self.dataset_id,
+          horizon=horizon_hours,
+          confidence_level=confidence_level,
       )
-      params = [
-          bigquery.ScalarQueryParameter("horizon", "INT64", horizon_hours),
-          bigquery.ScalarQueryParameter(
-              "confidence_level", "FLOAT64", confidence_level
-          ),
-      ]
+      params = []
       ai_function = "ml-forecast"
     else:
       # AI.FORECAST requires literal values for named arguments
@@ -1165,8 +1323,8 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
           project=self.project_id,
           dataset=self.dataset_id,
           table=self.table_id,
-          horizon=int(horizon_hours),
-          confidence_level=float(confidence_level),
+          horizon=horizon_hours,
+          confidence_level=confidence_level,
       )
       params = [
           bigquery.ScalarQueryParameter(
@@ -1196,15 +1354,25 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
         # AI.FORECAST returns per-row ai_forecast_status (empty on success).
         status = row.get("ai_forecast_status") or ""
         if status:
-          logger.warning("AI.FORECAST row error (status: %s)", status)
+          logger.warning(
+              "AI.FORECAST row error (status: %s)",
+              escape_log_text(str(status)),
+          )
 
-        ts = row.get("time_series_timestamp") or row.get("forecast_timestamp")
+        ts = row.get("forecast_timestamp")
+        if ts is None:
+          ts = row.get("time_series_timestamp")
         if not isinstance(ts, datetime):
           ts = datetime.now(timezone.utc)
 
-        val = row.get("time_series_data") or row.get("forecast_value") or 0
-        lower = row.get("prediction_interval_lower_bound") or 0
-        upper = row.get("prediction_interval_upper_bound") or 0
+        raw_val = row.get("forecast_value")
+        if raw_val is None:
+          raw_val = row.get("time_series_data")
+        val = 0.0 if raw_val is None else float(raw_val)
+        raw_lower = row.get("prediction_interval_lower_bound")
+        lower = 0.0 if raw_lower is None else float(raw_lower)
+        raw_upper = row.get("prediction_interval_upper_bound")
+        upper = 0.0 if raw_upper is None else float(raw_upper)
 
         forecasts.append(
             LatencyForecast(
@@ -1297,6 +1465,10 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of detected anomalies.
     """
+    since_hours = _whole_int(since_hours, "since_hours")
+    if since_hours < 1:
+      raise ValueError(f"since_hours must be >= 1; got {since_hours!r}")
+
     query = self._DETECT_BEHAVIOR_ANOMALIES_QUERY.format(
         project=self.project_id,
         dataset=self.dataset_id,
@@ -1324,9 +1496,11 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
 
       anomalies = []
       for row in results:
-        session_id = row.get("session_id", "unknown")
-        tool_errors = row.get("tool_errors", 0)
-        tool_calls = row.get("tool_calls", 0)
+        session_id = row.get("session_id") or "unknown"
+        raw_tool_errors = row.get("tool_errors")
+        tool_errors = 0 if raw_tool_errors is None else raw_tool_errors
+        raw_tool_calls = row.get("tool_calls")
+        tool_calls = 0 if raw_tool_calls is None else raw_tool_calls
 
         if tool_errors > 0 and tool_calls > 0:
           anomaly_type = AnomalyType.TOOL_FAILURE_PATTERN
@@ -1370,7 +1544,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   ``output_schema`` for typed structured results.
   """
 
-  _DEFAULT_ENDPOINT = "gemini-2.5-flash"
+  _DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
   _BATCH_EVALUATION_QUERY = """
   WITH session_traces AS (
@@ -1403,20 +1577,25 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   SELECT
     session_id,
     trace_text,
-    result.*
-  FROM session_traces,
-  AI.GENERATE(
-    prompt => CONCAT(
-      'Evaluate this agent trace on a scale of 1-10 for:\\n',
-      '1. Task completion\\n',
-      '2. Efficiency\\n',
-      '3. Tool usage\\n',
-      'Trace:\\n', trace_text
-    ),
-    endpoint => '{endpoint}',
-    model_params => JSON '{{"temperature": 0.1, "max_output_tokens": 500}}',
-    output_schema => 'task_completion INT64, efficiency INT64, tool_usage INT64'
-  ) AS result
+    gen.*
+  FROM (
+    SELECT
+      session_id,
+      trace_text,
+      AI.GENERATE(
+        prompt => CONCAT(
+          'Evaluate this agent trace on a scale of 1-10 for:\\n',
+          '1. Task completion\\n',
+          '2. Efficiency\\n',
+          '3. Tool usage\\n',
+          'Trace:\\n', trace_text
+        ),
+        endpoint => '{endpoint}',
+        model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 2048}}}}',
+        output_schema => 'task_completion INT64, efficiency INT64, tool_usage INT64'
+      ) AS gen
+    FROM session_traces
+  )
   """
 
   def __init__(
@@ -1438,7 +1617,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         eval_model: Deprecated alias for *endpoint*. Kept for
             backward compatibility.
         endpoint: AI.GENERATE endpoint (default
-            ``gemini-2.5-flash``).
+            ``gemini-3.8-flash``).
 
     Raises:
         ValueError: If *project_id* or *dataset_id* fails the project or
@@ -1517,6 +1696,27 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       evaluations = []
       for row in results:
         session_id = row.get("session_id", "unknown")
+        # A whitespace-only status carries no error message: treat it as
+        # success.
+        status = (row.get("status") or "").strip()
+        if status:
+          logger.warning(
+              "AI.GENERATE evaluation failed for session %s: %s",
+              escape_log_text(str(session_id)),
+              escape_log_text(status),
+          )
+          evaluations.append(
+              BatchEvaluationResult(
+                  session_id=session_id,
+                  task_completion=0.0,
+                  efficiency=0.0,
+                  tool_usage=0.0,
+                  evaluation_text=None,
+                  error=f"AI.GENERATE error: {status}",
+              )
+          )
+          continue
+
         error = None
 
         # Read typed columns from AI.GENERATE output_schema

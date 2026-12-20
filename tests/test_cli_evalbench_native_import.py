@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 from bigquery_agent_analytics import evalbench
 from bigquery_agent_analytics import native_events
 from bigquery_agent_analytics.cli import app
+from bigquery_agent_analytics.cli import evalbench_native_import
 
 runner = CliRunner()
 
@@ -260,3 +261,31 @@ def test_native_import_rejects_reserved_span_labels_table(
   assert result.exit_code == 2
   assert "reserved ADK plugin table" in result.output
   assert calls == []
+
+
+def test_native_import_normalizes_empty_session_id_list_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # Typer 0.9.x passes [] instead of None for Optional[list[str]] options
+  # when --session-id is omitted; forward None so all sessions are imported.
+  calls = _patch_from_bigquery(monkeypatch)
+  evalbench_native_import(
+      source_table=_SOURCE_TABLE,
+      job_id="mvp-e2e-real-traces",
+      target_dataset="bqaa",
+      target_project=None,
+      events_table="evalbench_agent_events",
+      scores_table="evalbench_scores_imported",
+      session_id=[],
+      import_version=None,
+      replace=False,
+      snapshot_at=None,
+      failed_sessions_view="evalbench_failed_sessions",
+      skip_failed_sessions_view=False,
+      span_labels_table=None,
+      min_score=None,
+      missing_score_passes=False,
+      location=None,
+      fmt="json",
+  )
+  assert calls[0]["from_bigquery"]["session_ids"] is None

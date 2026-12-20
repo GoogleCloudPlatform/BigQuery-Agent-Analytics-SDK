@@ -42,12 +42,12 @@ from tests.test_judge_sql_literals import _read_quoted
 # What follows each endpoint literal in drift's AI.EMBED query.
 _THEN_EMBEDDING = "\n    ).result AS embedding\n"
 # What follows the endpoint literal in the AI.GENERATE grouping query.
-_THEN_MODEL_PARAMS = ",\n  model_params => JSON '"
+_THEN_MODEL_PARAMS = ",\n      model_params => JSON '"
 # What follows the golden and the production MODEL in drift's legacy query.
-_THEN_GOLDEN_STRUCT = ",\n      STRUCT(question AS content)\n"
-_THEN_PRODUCTION_STRUCT = ",\n      STRUCT(\n        JSON_EXTRACT_SCALAR("
+_THEN_GOLDEN_INPUT = ",\n    (\n      SELECT question, question AS content\n"
+_THEN_PRODUCTION_INPUT = ",\n    (\n      SELECT\n        session_id,\n"
 # What follows the MODEL in the legacy grouping query.
-_THEN_PROMPT_STRUCT = ",\n    STRUCT(\n      CONCAT(\n"
+_THEN_PROMPT_INPUT = ",\n  (\n    SELECT\n      question,\n      CONCAT(\n"
 
 
 def _bq_client(fail_on=None):
@@ -166,7 +166,7 @@ _MODEL_SINKS = {
         f"{name}-ML.GENERATE_EMBEDDING": (
             call,
             "ML.GENERATE_EMBEDDING(",
-            [_THEN_GOLDEN_STRUCT, _THEN_PRODUCTION_STRUCT],
+            [_THEN_GOLDEN_INPUT, _THEN_PRODUCTION_INPUT],
         )
         for name, call in _DRIFT_CALLS.items()
     },
@@ -174,7 +174,7 @@ _MODEL_SINKS = {
         f"{name}-ML.GENERATE_TEXT": (
             call,
             "ML.GENERATE_TEXT(",
-            [_THEN_PROMPT_STRUCT],
+            [_THEN_PROMPT_INPUT],
         )
         for name, call in _DISTRIBUTION_CALLS.items()
     },
@@ -294,7 +294,7 @@ def test_grouping_fallback_model_renders_unchanged():
   bq = _bq_client(fail_on="AI.GENERATE(")
   _compute_question_distribution(bq, "gemini-2.5-flash")
   sql = _query_calling(bq, "ML.GENERATE_TEXT(")
-  assert f"MODEL `p.d.gemini_text_model`{_THEN_PROMPT_STRUCT}" in sql
+  assert f"MODEL `p.d.gemini_text_model`{_THEN_PROMPT_INPUT}" in sql
 
 
 # Custom categories that left the prompt's categories literal, or changed

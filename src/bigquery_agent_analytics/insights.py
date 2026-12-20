@@ -169,6 +169,10 @@ class SessionFacet(BaseModel):
       default="",
       description="Brief session summary.",
   )
+  extraction_error: Optional[str] = Field(
+      default=None,
+      description="Error status when AI.GENERATE facet extraction failed.",
+  )
 
 
 class SessionMetadata(BaseModel):
@@ -195,6 +199,10 @@ class AggregatedInsights(BaseModel):
   """Aggregated facet distributions across all sessions."""
 
   total_sessions: int = Field(default=0)
+  failed_sessions: int = Field(
+      default=0,
+      description="Number of sessions excluded due to facet extraction failure.",
+  )
   goal_distribution: dict[str, int] = Field(
       default_factory=dict,
       description="Count per goal category.",
@@ -321,6 +329,12 @@ class InsightsReport(BaseModel):
         f"  Error rate: {agg.error_rate:.1%}",
         "",
     ]
+    if agg.failed_sessions:
+      lines.insert(
+          3,
+          "  Sessions excluded (facet extraction failed):"
+          f" {agg.failed_sessions}",
+      )
 
     if agg.goal_distribution:
       lines.append("  Top Goals:")
@@ -467,34 +481,32 @@ WITH transcripts AS (
 SELECT
   session_id,
   transcript,
-  result.*
-FROM transcripts,
-AI.GENERATE(
-  prompt => CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript),
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.1, "max_output_tokens": 1024}}',
-  output_schema => CONCAT(
-    'goal_categories ARRAY<STRING>, ',
-    'outcome STRING, ',
-    'satisfaction STRING, ',
-    'friction_types ARRAY<STRING>, ',
-    'session_type STRING, ',
-    'agent_effectiveness INT64, ',
-    'primary_success BOOL, ',
-    'key_topics ARRAY<STRING>, ',
-    'summary STRING'
-  )
-) AS result
+  gen.*
+FROM (
+  SELECT
+    session_id,
+    transcript,
+    AI.GENERATE(
+      prompt => CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript),
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.1, "maxOutputTokens": 2048}}}}',
+      output_schema => 'goal_categories ARRAY<STRING>, outcome STRING, satisfaction STRING, friction_types ARRAY<STRING>, session_type STRING, agent_effectiveness INT64, primary_success BOOL, key_topics ARRAY<STRING>, summary STRING'
+    ) AS gen
+  FROM transcripts
+)
 """
 
 _AI_GENERATE_ANALYSIS_QUERY = """\
 SELECT
-  result.*
-FROM AI.GENERATE(
-  prompt => @analysis_prompt,
-  endpoint => '{endpoint}',
-  model_params => JSON '{{"temperature": 0.3, "max_output_tokens": 2048}}'
-) AS result
+  gen.*
+FROM (
+  SELECT
+    AI.GENERATE(
+      prompt => @analysis_prompt,
+      endpoint => '{endpoint}',
+      model_params => JSON '{{"generationConfig": {{"temperature": 0.3, "maxOutputTokens": 2048}}}}'
+    ) AS gen
+)
 """
 
 # Legacy templates kept for backward compatibility with pre-created
@@ -524,24 +536,37 @@ WITH transcripts AS (
 SELECT
   session_id,
   transcript,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS facets_json
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      session_id,
+      transcript,
       CONCAT(@facet_prompt, '\\n\\nTranscript:\\n', transcript)
       AS prompt
-    ),
-    STRUCT(0.1 AS temperature, 1024 AS max_output_tokens)
-  ).ml_generate_text_result AS facets_json
-FROM transcripts
+    FROM transcripts
+  ),
+  STRUCT(
+    0.1 AS temperature,
+    1024 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 _LEGACY_ANALYSIS_QUERY = """\
 SELECT
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(@analysis_prompt AS prompt),
-    STRUCT(0.3 AS temperature, 2048 AS max_output_tokens)
-  ).ml_generate_text_result AS analysis
+  ml_generate_text_llm_result AS analysis
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (SELECT @analysis_prompt AS prompt),
+  STRUCT(
+    0.3 AS temperature,
+    2048 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 
 # Keep backward-compatible aliases.
@@ -588,7 +613,7 @@ Be specific about what users need help with.""",
         "prompt": """\
 Analyze how users interact with the agent based on these metrics:
 
-Sessions: {total}
+Sessions: {total_all}
 Avg turns per session: {avg_turns:.1f}
 Avg latency: {avg_latency:.0f}ms
 Session type distribution: {session_type_dist}
@@ -630,7 +655,7 @@ likely root causes.""",
         "prompt": """\
 Analyze tool usage patterns across agent sessions:
 
-Total sessions: {total}
+Total sessions: {total_all}
 Avg tool calls per session: {avg_tool_calls:.1f}
 Tool error rate: {tool_error_rate:.1%}
 Top tools: {top_tools}
@@ -659,7 +684,7 @@ prioritized by potential impact.""",
         "prompt": """\
 Identify trends and anomalies in the agent analytics data:
 
-Total sessions: {total}
+Total sessions: {total_label}
 Time range: {time_range}
 Goal distribution: {goal_dist}
 Outcome over time: {outcome_dist}
@@ -707,44 +732,53 @@ def aggregate_facets(
   Returns:
       AggregatedInsights with distributions and averages.
   """
-  total = len(facets)
-  if total == 0:
+  if not facets:
     return AggregatedInsights()
+
+  scored_facets = [f for f in facets if not f.extraction_error]
+  failed_count = len(facets) - len(scored_facets)
+  if failed_count:
+    logger.warning(
+        "Excluded %d failed facet row(s) from aggregated insights.",
+        failed_count,
+    )
+
+  total = len(scored_facets)
 
   # Goal distribution
   goal_counter: Counter = Counter()
-  for f in facets:
+  for f in scored_facets:
     for g in f.goal_categories:
       goal_counter[g] += 1
 
   # Outcome distribution
-  outcome_counter = Counter(f.outcome for f in facets)
+  outcome_counter = Counter(f.outcome for f in scored_facets)
 
   # Satisfaction distribution
-  satisfaction_counter = Counter(f.satisfaction for f in facets)
+  satisfaction_counter = Counter(f.satisfaction for f in scored_facets)
 
   # Friction distribution
   friction_counter: Counter = Counter()
-  for f in facets:
+  for f in scored_facets:
     for ft in f.friction_types:
       friction_counter[ft] += 1
 
   # Session type distribution
-  session_type_counter = Counter(f.session_type for f in facets)
+  session_type_counter = Counter(f.session_type for f in scored_facets)
 
   # Effectiveness and success
-  effectiveness_scores = [f.agent_effectiveness for f in facets]
+  effectiveness_scores = [f.agent_effectiveness for f in scored_facets]
   avg_eff = (
       sum(effectiveness_scores) / len(effectiveness_scores)
       if effectiveness_scores
       else 0.0
   )
-  success_count = sum(1 for f in facets if f.primary_success)
+  success_count = sum(1 for f in scored_facets if f.primary_success)
   success_rate = success_count / total if total else 0.0
 
   # Topics
   topic_counter: Counter = Counter()
-  for f in facets:
+  for f in scored_facets:
     for t in f.key_topics:
       topic_counter[t] += 1
 
@@ -772,6 +806,7 @@ def aggregate_facets(
 
   return AggregatedInsights(
       total_sessions=total,
+      failed_sessions=failed_count,
       goal_distribution=dict(goal_counter),
       outcome_distribution=dict(outcome_counter),
       satisfaction_distribution=dict(satisfaction_counter),
@@ -857,6 +892,14 @@ def parse_facet_from_ai_generate_row(
       SessionFacet with validated fields, falling back to
       defaults for any missing or invalid values.
   """
+  # A whitespace-only status carries no error message: treat it as success.
+  status = (row.get("status") or "").strip()
+  if status:
+    return SessionFacet(
+        session_id=session_id,
+        extraction_error=status,
+    )
+
   raw_goals = row.get("goal_categories") or []
   goals = [g for g in raw_goals if g in GOAL_CATEGORIES] or ["other"]
 
@@ -909,6 +952,17 @@ def build_facet_prompt() -> str:
       friction_types=", ".join(FRICTION_TYPES),
       session_types=", ".join(SESSION_TYPES),
   )
+
+
+def _scored_sessions_label(agg: AggregatedInsights) -> str:
+  """Formats the scored session count, noting any excluded sessions."""
+  label = str(agg.total_sessions)
+  if agg.failed_sessions:
+    label += (
+        f" (plus {agg.failed_sessions} excluded: facet extraction failed;"
+        " error rate and latency include them)"
+    )
+  return label
 
 
 def build_analysis_context(
@@ -982,6 +1036,10 @@ def build_analysis_context(
 
   return {
       "total": agg.total_sessions,
+      "total_label": _scored_sessions_label(agg),
+      # Tool and interaction metrics are computed over every session,
+      # including those whose facet extraction failed.
+      "total_all": len(metadata) or agg.total_sessions + agg.failed_sessions,
       "goal_dist": dict(
           sorted(
               agg.goal_distribution.items(),
@@ -1156,10 +1214,9 @@ async def generate_executive_summary(
       f"## {s.title}\n{s.content}" for s in report.analysis_sections
   )
   agg = report.aggregated
-
   prompt = _EXECUTIVE_SUMMARY_PROMPT.format(
       sections_text=sections_text,
-      total=agg.total_sessions,
+      total=_scored_sessions_label(agg),
       success_rate=agg.success_rate,
       avg_effectiveness=agg.avg_effectiveness,
       error_rate=agg.error_rate,

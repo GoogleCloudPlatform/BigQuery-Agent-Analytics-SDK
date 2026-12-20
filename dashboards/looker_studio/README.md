@@ -145,7 +145,7 @@ to pick up the fix.
 
 For the standard BQAA layout, open the
 [dashboard configurator](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/)
-and enter only the **fully qualified BQAA table ID** —
+and enter only the **BigQuery event table ID** —
 `project.dataset.table`, one value naming all three identifiers (the
 standard table segment is `agent_events`). Paste it straight from the
 BigQuery console's copy-table-ID control or paste the console table link;

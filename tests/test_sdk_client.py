@@ -17,13 +17,17 @@
 import asyncio
 from datetime import datetime
 from datetime import timezone
+import re
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from google.api_core import exceptions as gcp_exceptions
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
+from bigquery_agent_analytics import make_bq_client
 from bigquery_agent_analytics.categorical_evaluator import _resolved_selector_key
 from bigquery_agent_analytics.categorical_evaluator import CATEGORICAL_RESULTS_MIGRATIONS
 from bigquery_agent_analytics.categorical_evaluator import CategoricalContextSource
@@ -37,6 +41,7 @@ from bigquery_agent_analytics.evaluators import EvaluationReport
 from bigquery_agent_analytics.evaluators import LLMAsJudge
 from bigquery_agent_analytics.evaluators import SystemEvaluator
 from bigquery_agent_analytics.failure_judge import BigQueryJudgeBackend
+from bigquery_agent_analytics.failure_judge import JudgeRequest
 from bigquery_agent_analytics.feedback import AnalysisConfig
 from bigquery_agent_analytics.performance_evaluator import PerformanceEvaluator
 from bigquery_agent_analytics.trace import AmbiguousSessionError
@@ -3071,15 +3076,26 @@ _GLOBAL_URL = (
     "locations/global/publishers/google/models/gemini-3.8-flash"
 )
 
+# `analytics` as a whole name next to a qualifier dot on either side,
+# quoted or not (hyphens count as part of a name, as in project IDs): a
+# dataset reference in the SQL would tie the job to the dataset location.
+_ANALYTICS_DATASET_QUALIFIER_RE = re.compile(
+    r"(?:\.\s*`?analytics(?![A-Za-z0-9_-])|"
+    r"(?<![A-Za-z0-9_-])`?analytics`?\s*\.)",
+    re.IGNORECASE,
+)
+
 
 class TestDefaultEndpointInSql:
   """The endpoint each AI.GENERATE caller puts in its SQL, by location."""
 
   @staticmethod
-  def _client(location, dataset_location=None):
+  def _client(location, dataset_location=None, bq_location=None):
     bq_client = MagicMock()
     bq_client.query.return_value.result.return_value = []
     bq_client.get_dataset.return_value.location = dataset_location
+    if bq_location is not None:
+      bq_client.location = bq_location
     return Client(
         project_id="test-project",
         dataset_id="analytics",
@@ -3136,5 +3152,430 @@ class TestDefaultEndpointInSql:
 
     assert f"endpoint => '{expected}'" in sql
 
+  @pytest.mark.parametrize(
+      "path",
+      ["_judge", "_facets", "_failure_judge", "_question_distribution"],
+  )
+  @pytest.mark.parametrize(
+      "location, bq_location, expected",
+      [
+          (None, "asia-south1", _GLOBAL_URL),
+          ("US", "asia-south1", _GLOBAL_URL),
+          ("asia-south1", "US", "gemini-3.8-flash"),
+          ("EU", "asia-south1", _GLOBAL_URL),
+          ("asia-south1", "EU", "gemini-3.8-flash"),
+      ],
+  )
+  def test_sql_endpoint_follows_bq_client_location(
+      self, path, location, bq_location, expected
+  ):
+    """The job runs where the injected client says, on every SQL path."""
+    client = self._client(location, bq_location=bq_location)
+
+    sql = getattr(self, path)(client)
+
+    assert f"endpoint => '{expected}'" in sql
+    client.bq_client.get_dataset.assert_not_called()
+
   def test_judge_output_cap_leaves_room_for_thinking(self):
     assert '"maxOutputTokens": 2048' in self._judge(self._client("US"))
+
+  @pytest.mark.parametrize(
+      "sql, expected_match",
+      [
+          pytest.param(
+              "FROM test-project.analytics",
+              True,
+              id="dataset_only_unquoted",
+          ),
+          pytest.param(
+              "FROM `test-project.analytics`",
+              True,
+              id="dataset_only_quoted_path",
+          ),
+          pytest.param(
+              "FROM `test-project`.`analytics`",
+              True,
+              id="dataset_only_separate_quotes",
+          ),
+          pytest.param(
+              "FROM test-project.analytics .agent_events",
+              True,
+              id="spaced_dot_unquoted",
+          ),
+          pytest.param(
+              "FROM `test-project.analytics` .`agent_events`",
+              True,
+              id="spaced_dot_quoted_path",
+          ),
+          pytest.param(
+              "FROM analytics .agent_events",
+              True,
+              id="spaced_dot_two_part",
+          ),
+          pytest.param(
+              "FROM test-project.analytics.agent_events",
+              True,
+              id="three_part_unquoted",
+          ),
+          pytest.param(
+              "FROM `test-project`.`analytics`.agent_events",
+              True,
+              id="three_part_separate_quotes",
+          ),
+          pytest.param(
+              "FROM analytics.agent_events",
+              True,
+              id="two_part_unquoted",
+          ),
+          pytest.param(
+              "FROM `analytics`.agent_events",
+              True,
+              id="two_part_quoted_dataset",
+          ),
+          pytest.param(
+              "FROM ANALYTICS.AGENT_EVENTS",
+              True,
+              id="uppercase",
+          ),
+          pytest.param(
+              "FROM UNNEST(@judge_inputs)",
+              False,
+              id="judge_unnest",
+          ),
+          pytest.param(
+              "FROM my_analytics.agent_events",
+              False,
+              id="dataset_suffix",
+          ),
+          pytest.param(
+              "FROM analytics_v2.agent_events",
+              False,
+              id="dataset_version_suffix",
+          ),
+          pytest.param(
+              "FROM `analytics-v2`.t",
+              False,
+              id="hyphenated_quoted_dataset",
+          ),
+          pytest.param(
+              "FROM `test-project.analytics-v2`",
+              False,
+              id="hyphenated_dataset_after_dot",
+          ),
+          pytest.param(
+              "FROM acme-analytics.ds.t",
+              False,
+              id="hyphenated_project_suffix",
+          ),
+          pytest.param("SELECT 'analytics'", False, id="bare_string_literal"),
+          pytest.param("SELECT analytics_score", False, id="column_name"),
+          pytest.param(
+              "The analytics output has no dataset reference",
+              False,
+              id="prose_without_dot",
+          ),
+      ],
+  )
+  def test_analytics_dataset_qualifier_pattern(self, sql, expected_match):
+    assert bool(_ANALYTICS_DATASET_QUALIFIER_RE.search(sql)) is expected_match
+
+  def test_dataset_free_failure_judge_keeps_default_job_location(self):
+    """No client location: global endpoint, no job location.
+
+    Pins what the _ai_endpoint_location docstring describes for a query
+    with no dataset reference. Explicit per-job location (#775) should
+    update this test on purpose.
+    """
+    bq_client = make_bq_client(
+        "test-project", location=None, credentials=AnonymousCredentials()
+    )
+    bq_client.get_dataset = MagicMock()
+    bq_client.get_dataset.return_value.location = "asia-south1"
+    client = Client(
+        project_id="test-project",
+        dataset_id="analytics",
+        verify_schema=False,
+        location=None,
+        bq_client=bq_client,
+    )
+    request = JudgeRequest(
+        key="one", system="system", prompt="prompt", output_schema={}
+    )
+
+    # Patch the base class so the SDK's labeled query() wrapper still runs.
+    with patch.object(bigquery.Client, "query") as query:
+      query.return_value.result.return_value = []
+      BigQueryJudgeBackend.from_client(client).complete([request])
+
+    sql = query.call_args.args[0]
+    assert "FROM UNNEST(@judge_inputs)" in sql
+    assert not _ANALYTICS_DATASET_QUALIFIER_RE.search(sql)
+    assert f"endpoint => '{_GLOBAL_URL}'" in sql
+    assert "location" not in query.call_args.kwargs
+    assert bq_client.location is None
+    bq_client.get_dataset.assert_called_once_with("test-project.analytics")
+
+
+_SHORT_NAME = "gemini-3.8-flash"
+
+# evaluate_categorical() runs AI.CLASSIFY without a justification and
+# AI.GENERATE with one; both name the endpoint in their SQL.
+_BOTH_CATEGORICAL_PATHS = pytest.mark.parametrize(
+    "include_justification",
+    [
+        pytest.param(False, id="ai_classify"),
+        pytest.param(True, id="ai_generate"),
+    ],
+)
+
+
+class TestCategoricalEndpointLocation:
+  """evaluate_categorical() names the endpoint for where its job runs.
+
+  ``Client`` submits queries without a per-job location, so BigQuery runs
+  them in the BigQuery client's own ``location`` when it has one, ahead of
+  ``Client(location=...)`` and of the dataset's location (#755).
+  """
+
+  @staticmethod
+  def _labeled_bq_client(location):
+    """A ``make_bq_client`` client whose calls never leave the process."""
+    bq_client = make_bq_client(
+        "test-project", location=location, credentials=AnonymousCredentials()
+    )
+    bq_client.query = MagicMock()
+    bq_client.query.return_value.result.return_value = []
+    # A caller may lack bigquery.datasets.get, so the lookup has to be
+    # unnecessary, not merely survivable.
+    bq_client.get_dataset = MagicMock(
+        side_effect=gcp_exceptions.Forbidden("bigquery.datasets.get denied")
+    )
+    return bq_client
+
+  @staticmethod
+  def _mock_bq_client(dataset_location=None, **attributes):
+    """A mock client; ``location=...`` gives it one, else it is a mock."""
+    bq_client = MagicMock(**attributes)
+    bq_client.query.return_value.result.return_value = []
+    bq_client.get_dataset.return_value.location = dataset_location
+    return bq_client
+
+  @staticmethod
+  def _client(bq_client, location=None):
+    return Client(
+        project_id="test-project",
+        dataset_id="analytics",
+        verify_schema=False,
+        location=location,
+        bq_client=bq_client,
+    )
+
+  @staticmethod
+  def _sql(client, include_justification, **config):
+    """The statement evaluate_categorical() sent on the expected path."""
+    report = client.evaluate_categorical(
+        config=_make_categorical_config(
+            include_justification=include_justification, **config
+        )
+    )
+    sql = client.bq_client.query.call_args.args[0]
+    # A failed statement falls back silently, so pin the path that ran.
+    if include_justification:
+      assert report.details["execution_mode"] == "ai_generate"
+      assert "AI.GENERATE" in sql
+      assert "AI.CLASSIFY" not in sql
+    else:
+      assert report.details["execution_mode"] == "ai_classify"
+      assert "AI.CLASSIFY" in sql
+    return sql
+
+  @_BOTH_CATEGORICAL_PATHS
+  @pytest.mark.parametrize(
+      "bq_location, expected",
+      [("asia-south1", _GLOBAL_URL), ("US", _SHORT_NAME)],
+  )
+  def test_make_bq_client_location_decides_endpoint(
+      self, bq_location, expected, include_justification
+  ):
+    """The documented setup: a location only on the make_bq_client client."""
+    bq_client = self._labeled_bq_client(bq_location)
+    client = self._client(bq_client)
+
+    sql = self._sql(client, include_justification)
+
+    assert f"endpoint => '{expected}'" in sql
+    bq_client.get_dataset.assert_not_called()
+
+  @_BOTH_CATEGORICAL_PATHS
+  @pytest.mark.parametrize(
+      "location, bq_location, expected",
+      [
+          ("US", "asia-south1", _GLOBAL_URL),
+          ("asia-south1", "US", _SHORT_NAME),
+          ("EU", "asia-south1", _GLOBAL_URL),
+          ("asia-south1", "EU", _SHORT_NAME),
+      ],
+  )
+  def test_categorical_endpoint_location_disagreement(
+      self, location, bq_location, expected, include_justification
+  ):
+    """The job runs where the injected client says, not Client.location."""
+    bq_client = self._labeled_bq_client(bq_location)
+    client = self._client(bq_client, location=location)
+
+    sql = self._sql(client, include_justification)
+
+    assert f"endpoint => '{expected}'" in sql
+    assert ("locations/global" in sql) is (expected == _GLOBAL_URL)
+    bq_client.get_dataset.assert_not_called()
+
+  @_BOTH_CATEGORICAL_PATHS
+  def test_bq_client_without_location_uses_client_location(
+      self, include_justification
+  ):
+    bq_client = self._labeled_bq_client(None)
+    assert bq_client.location is None
+    client = self._client(bq_client, location="asia-south1")
+
+    sql = self._sql(client, include_justification)
+
+    assert f"endpoint => '{_GLOBAL_URL}'" in sql
+    bq_client.get_dataset.assert_not_called()
+
+  @_BOTH_CATEGORICAL_PATHS
+  @pytest.mark.parametrize(
+      "location, bq_attributes, expected",
+      [
+          # MagicMock().location is itself a mock, not a location.
+          pytest.param("asia-south1", {}, _GLOBAL_URL, id="mock-mumbai"),
+          pytest.param("us-central1", {}, _SHORT_NAME, id="mock-us-central1"),
+          pytest.param(
+              "asia-south1", {"location": None}, _GLOBAL_URL, id="none"
+          ),
+          pytest.param(
+              "asia-south1", {"location": ""}, _GLOBAL_URL, id="empty"
+          ),
+          pytest.param(
+              "asia-south1", {"location": "   "}, _GLOBAL_URL, id="blank"
+          ),
+      ],
+  )
+  def test_bq_client_location_that_names_no_location_is_skipped(
+      self, location, bq_attributes, expected, include_justification
+  ):
+    bq_client = self._mock_bq_client(**bq_attributes)
+    client = self._client(bq_client, location=location)
+
+    sql = self._sql(client, include_justification)
+
+    assert f"endpoint => '{expected}'" in sql
+    bq_client.get_dataset.assert_not_called()
+
+  @_BOTH_CATEGORICAL_PATHS
+  def test_padded_mixed_case_bq_client_location_is_recognized(
+      self, include_justification
+  ):
+    bq_client = self._mock_bq_client(location=" ASIA-SOUTH1 ")
+    client = self._client(bq_client)
+
+    sql = self._sql(client, include_justification)
+
+    assert f"endpoint => '{_GLOBAL_URL}'" in sql
+    assert client._ai_endpoint_location(_SHORT_NAME) == "ASIA-SOUTH1"
+    bq_client.get_dataset.assert_not_called()
+
+  @_BOTH_CATEGORICAL_PATHS
+  @pytest.mark.parametrize(
+      "location, bq_attributes, dataset_location, expected",
+      [
+          pytest.param(
+              None, {"location": None}, "asia-south1", _GLOBAL_URL, id="mumbai"
+          ),
+          pytest.param(None, {}, "US", _SHORT_NAME, id="us"),
+          pytest.param(
+              "   ",
+              {"location": None},
+              "asia-south1",
+              _GLOBAL_URL,
+              id="blank-client-location",
+          ),
+          pytest.param(
+              None,
+              {"location": None},
+              " asia-south1 ",
+              _GLOBAL_URL,
+              id="padded-dataset-location",
+          ),
+      ],
+  )
+  def test_dataset_location_is_the_last_resort_and_looked_up_once(
+      self,
+      location,
+      bq_attributes,
+      dataset_location,
+      expected,
+      include_justification,
+  ):
+    bq_client = self._mock_bq_client(
+        dataset_location=dataset_location, **bq_attributes
+    )
+    client = self._client(bq_client, location=location)
+
+    first = self._sql(client, include_justification)
+    second = self._sql(client, include_justification)
+
+    assert f"endpoint => '{expected}'" in first
+    assert f"endpoint => '{expected}'" in second
+    bq_client.get_dataset.assert_called_once_with("test-project.analytics")
+
+  @_BOTH_CATEGORICAL_PATHS
+  def test_failed_dataset_lookup_keeps_the_short_name(
+      self, include_justification
+  ):
+    bq_client = self._mock_bq_client(location=None)
+    bq_client.get_dataset.side_effect = gcp_exceptions.Forbidden("denied")
+    client = self._client(bq_client)
+
+    sql = self._sql(client, include_justification)
+
+    assert f"endpoint => '{_SHORT_NAME}'" in sql
+    bq_client.get_dataset.assert_called_once_with("test-project.analytics")
+
+  @_BOTH_CATEGORICAL_PATHS
+  @pytest.mark.parametrize("endpoint", ["gemini-2.5-flash", _GLOBAL_URL])
+  def test_endpoint_with_one_form_skips_the_dataset_lookup(
+      self, endpoint, include_justification
+  ):
+    bq_client = self._mock_bq_client(
+        dataset_location="asia-south1", location=None
+    )
+    client = self._client(bq_client)
+
+    sql = self._sql(client, include_justification, endpoint=endpoint)
+
+    assert f"endpoint => '{endpoint}'" in sql
+    assert client._ai_endpoint_location(endpoint) is None
+    bq_client.get_dataset.assert_not_called()
+
+  def test_resolving_does_not_build_the_lazy_bq_client(self):
+    client = Client(
+        project_id="test-project",
+        dataset_id="analytics",
+        verify_schema=False,
+        location="asia-south1",
+    )
+
+    assert client._resolve_ai_endpoint(_SHORT_NAME) == _GLOBAL_URL
+    assert client._bq_client is None
+
+  def test_bq_client_location_is_read_on_every_call(self):
+    """A location the client gets later wins over the cached dataset's."""
+    bq_client = self._mock_bq_client(dataset_location="US", location=None)
+    client = self._client(bq_client)
+    assert client._resolve_ai_endpoint(_SHORT_NAME) == _SHORT_NAME
+
+    bq_client.location = "asia-south1"
+
+    assert client._resolve_ai_endpoint(_SHORT_NAME) == _GLOBAL_URL
+    bq_client.get_dataset.assert_called_once_with("test-project.analytics")

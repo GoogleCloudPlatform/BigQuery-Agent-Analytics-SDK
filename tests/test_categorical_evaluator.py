@@ -3087,3 +3087,35 @@ class TestResolveAiGenerateEndpoint:
     assert (f"{self._URL}gemini-3.8-flash" in sql) is expanded
     if not expanded:
       assert "endpoint => 'gemini-3.8-flash'" in sql
+
+  def test_classify_path_reads_the_bq_client_location(self):
+    """A bare instance with a location only on its BigQuery client."""
+    from unittest import mock
+
+    from bigquery_agent_analytics.client import Client
+
+    client = Client.__new__(Client)
+    client.project_id = "p"
+    client.dataset_id = "d"
+    client.location = None
+    bq = mock.MagicMock()
+    bq.location = "asia-south1"
+    bq.query.return_value.result.return_value = []
+    client._bq_client = bq
+    config = CategoricalEvaluationConfig(
+        metrics=[
+            CategoricalMetricDefinition(
+                name="m",
+                definition="d",
+                categories=[
+                    CategoricalMetricCategory(name="a", definition="a"),
+                    CategoricalMetricCategory(name="b", definition="b"),
+                ],
+            )
+        ],
+        include_justification=False,
+    )
+    client._categorical_ai_classify(config, "t", "TRUE", [], "gemini-3.8-flash")
+    sql = bq.query.call_args[0][0]
+    assert f"endpoint => '{self._URL}gemini-3.8-flash'" in sql
+    bq.get_dataset.assert_not_called()

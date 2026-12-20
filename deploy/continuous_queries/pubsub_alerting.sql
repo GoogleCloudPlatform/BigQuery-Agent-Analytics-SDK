@@ -21,6 +21,7 @@
 -- Prerequisites:
 --   1. Enterprise reservation (see setup_reservation.md)
 --   2. Pub/Sub topic: projects/PROJECT/topics/agent-alerts
+--      For the export URI, see the Placeholders section below.
 --   3. BQ connection with Pub/Sub write access
 --
 -- Placeholders:
@@ -52,7 +53,11 @@ SELECT
     )
   ) AS message
 FROM
-  APPENDS(TABLE `PROJECT.DATASET.agent_events`)
+  APPENDS(
+    TABLE `PROJECT.DATASET.agent_events`,
+    -- Start time: keep it inside the table's time travel window.
+    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+  )
 WHERE
   ENDS_WITH(event_type, '_ERROR')
   OR LOWER(TRIM(error_message)) NOT IN

@@ -792,6 +792,77 @@ def test_step_2a_rejects_braced_graph_subqueries(query):
   assert "'unverified': ['" in result
 
 
+def test_step_2a_rejects_backspace_braced_graph_subquery():
+  query = (
+      "SELECT *, VALUE {\x08GRAPH `other_proj.ds.secret_graph`"
+      " MATCH (n) RETURN n.secret LIMIT 1 } AS leaked FROM"
+      f" `{_LINEAGE_SOURCE}`"
+  )
+  result = _run_step_2a(query)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "'unverified': ['" in result
+
+
+def test_step_2a_accepts_generated_view_with_backspace_keyword_separator():
+  from bigquery_agent_analytics.views import ViewManager
+
+  manager = ViewManager(
+      project_id=_LINEAGE_PROJECT,
+      dataset_id=_LINEAGE_DATASET,
+      table_id=_LINEAGE_TABLE,
+  )
+  query = _stored_view_query(manager.get_view_sql("LLM_RESPONSE"))
+  query_with_backspace = query.replace(
+      f"FROM `{_LINEAGE_SOURCE}`", f"FROM\x08`{_LINEAGE_SOURCE}`", 1
+  )
+  assert query_with_backspace != query
+  assert _run_step_2a(query_with_backspace) == "EXISTING_VIEWS_OK"
+
+
+@pytest.mark.parametrize(
+    "select_clause",
+    [
+        "\x27{\x08GRAPH\x27",
+        '"{\x08GRAPH"',
+        "1 -- \x08{\x08GRAPH\n",
+        "1 # \x08{\x08GRAPH\n",
+        "1 /* \x08{\x08GRAPH */",
+        "\x27\x27\x27a\x27{\x08GRAPH\x27\x27\x27",
+        '"""a"{\x08GRAPH"""',
+    ],
+    ids=[
+        "single-quoted-string",
+        "double-quoted-string",
+        "line-comment",
+        "hash-comment",
+        "block-comment",
+        "single-triple-quoted-string",
+        "double-triple-quoted-string",
+    ],
+)
+def test_step_2a_ignores_backspaces_inside_quoted_tokens(select_clause):
+  query = f"SELECT {select_clause} FROM `{_LINEAGE_SOURCE}`"
+  assert _run_step_2a(query) == "EXISTING_VIEWS_OK"
+
+
+def test_step_2a_accepts_backspace_inside_backticked_source():
+  actual_table = f"{_LINEAGE_TABLE}\x08archive"
+  source = f"{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}.{actual_table}"
+  query = f"SELECT * FROM `{source}`"
+  expected_table = f"{_LINEAGE_TABLE}\x08archive"
+  assert _run_step_2a(query, table=expected_table) == "EXISTING_VIEWS_OK"
+
+
+def test_step_2a_rejects_backspaced_source_for_space_expected_table():
+  expected_table = f"{_LINEAGE_TABLE} archive"
+  actual_table = f"{_LINEAGE_TABLE}\x08archive"
+  source = f"{_LINEAGE_PROJECT}.{_LINEAGE_DATASET}.{actual_table}"
+  result = _run_step_2a(f"SELECT * FROM `{source}`", table=expected_table)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "'mismatched': [('" in result
+  assert "'unverified': []" in result
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -813,7 +884,8 @@ def test_step_2a_rejects_braced_graph_subqueries(query):
 def test_step_2a_rejects_space_prefixed_backticked_sources(query):
   result = _run_step_2a(query)
   assert result.startswith("VIEW_CHECK_DIFF")
-  assert "mismatched" in result
+  assert "'mismatched': [('" in result
+  assert "'unverified': []" in result
 
 
 def test_step_2a_accepts_generated_view_for_space_prefixed_table():
@@ -847,7 +919,8 @@ def test_step_2a_preserves_rewrite_tokens_in_backticked_sources(
   )
   result = _run_step_2a(query, table=expected_table)
   assert result.startswith("VIEW_CHECK_DIFF")
-  assert "mismatched" in result
+  assert "'mismatched': [('" in result
+  assert "'unverified': []" in result
 
 
 @pytest.mark.parametrize(
@@ -1166,6 +1239,17 @@ def test_step_2a_rejects_tokens_outside_generated_source_shape(suffix):
             f" `{_LINEAGE_SOURCE}`",
         ),
         (
+            "backspace_whitespace",
+            "SELECT *, VALUE {\x08GRAPH `other_proj.ds.secret_graph`"
+            " MATCH (n) RETURN n.secret LIMIT 1 } AS leaked FROM"
+            f" `{_LINEAGE_SOURCE}`",
+        ),
+        (
+            "source_count",
+            f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE session_id IN"
+            f" (FROM `{_LINEAGE_SOURCE}`)",
+        ),
+        (
             "source_depth",
             f"(SELECT * FROM `{_LINEAGE_SOURCE}` WHERE TRUE)",
         ),
@@ -1208,6 +1292,10 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
     mutated = snippet.replace('"IS_DISTINCT_FROM",', '"DISTINCT FROM",', 1)
   elif guard == "unreadable_target":
     mutated = snippet.replace("if unreadable_target or ", "if ", 1)
+  elif guard == "source_count":
+    mutated = snippet.replace(
+        "len(source_targets) != 1 or bool(ctes)", "bool(ctes)", 1
+    )
   elif guard == "select_count":
     mutated = snippet.replace(
         'len(re.findall(r"\\bSELECT\\b", keyword_sql, re.IGNORECASE)) != 1',
@@ -1224,6 +1312,8 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
     mutated = snippet.replace(r'|\|>|\{\s*GRAPH\b"', r'|\{\s*GRAPH\b"', 1)
   elif guard == "graph_subquery":
     mutated = snippet.replace(r"|\{\s*GRAPH\b", "", 1)
+  elif guard == "backspace_whitespace":
+    mutated = snippet.replace(r"\x08|", "", 1)
   elif guard == "source_depth":
     mutated = snippet.replace(
         "or bool(source_targets)\n"
@@ -1247,6 +1337,16 @@ def test_step_2a_each_lineage_guard_has_regression_coverage(guard, query):
   expected = _run_step_2a(query)
   actual = _run_step_2a(query, snippet=mutated)
   assert actual != expected, f"Removing {guard} did not change the verdict"
+
+
+def test_step_2a_rejects_from_only_self_subquery():
+  query = (
+      f"SELECT * FROM `{_LINEAGE_SOURCE}` WHERE session_id IN"
+      f" (FROM `{_LINEAGE_SOURCE}`)"
+  )
+  result = _run_step_2a(query)
+  assert result.startswith("VIEW_CHECK_DIFF")
+  assert "'unverified': ['" in result
 
 
 @pytest.mark.parametrize(

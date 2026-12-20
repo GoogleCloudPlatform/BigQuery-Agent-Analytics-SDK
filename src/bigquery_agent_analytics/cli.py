@@ -2730,7 +2730,7 @@ def evalbench_native_import(
     run = NativeAgentEventsRun.from_bigquery(
         source_table=source_table,
         job_id=job_id,
-        session_ids=session_id,
+        session_ids=session_id or None,
         location=location,
         snapshot_at=parsed_snapshot,
     )

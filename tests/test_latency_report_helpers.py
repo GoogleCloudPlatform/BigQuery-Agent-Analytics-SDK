@@ -184,6 +184,36 @@ class TestSpanLabel:
 
 class TestExtractText:
 
+  @pytest.mark.parametrize(
+      ("content", "expected"),
+      [
+          (False, "False"),
+          (0, "0"),
+          ([], "[]"),
+          ("", None),
+          (None, None),
+          (float("nan"), None),
+          ("plain string", "plain string"),
+      ],
+  )
+  def test_non_dict_content(self, content, expected):
+    span = _FakeSpan("USER_MESSAGE_RECEIVED", content)
+    assert _extract_text(span) == expected
+
+  def test_pandas_missing_content(self):
+    pd = pytest.importorskip("pandas")
+
+    for content in (pd.NA, pd.NaT):
+      span = _FakeSpan("USER_MESSAGE_RECEIVED", content)
+      assert _extract_text(span) is None
+
+  def test_multi_element_numpy_array_content(self):
+    np = pytest.importorskip("numpy")
+    content = np.array(["first", "second"])
+    span = _FakeSpan("USER_MESSAGE_RECEIVED", content)
+
+    assert _extract_text(span) == str(content)[:120]
+
   def test_user_message(self):
     span = _FakeSpan("USER_MESSAGE_RECEIVED", {"text": "Hello world"})
     assert _extract_text(span) == "Hello world"

@@ -68,8 +68,8 @@ FROM ML.FORECAST(
 -- ================================================================
 WITH ai_forecast AS (
   SELECT
-    time_series_timestamp AS ts,
-    time_series_data AS forecast_value,
+    forecast_timestamp AS ts,
+    forecast_value,
     prediction_interval_upper_bound - prediction_interval_lower_bound AS interval_width
   FROM AI.FORECAST(
     (

@@ -7,8 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`gm import-dataplex-glossary` entry links (#612)** — opt-in
+  `--include-links` imports a glossary's `synonym` and `related` entry
+  links and `--include-definitions` its `definition` links, with one
+  `LookupEntryLinks` lookup per term in each location searched. A lookup
+  finds only the links stored in its location (a definition link is
+  stored in its data asset's location), so the repeatable
+  `--link-location` lists the locations to search, by default the
+  glossary's own (a `global` glossary whose terms define BigQuery tables
+  in `us` needs `--link-location global --link-location us`), and the
+  summary lists the locations searched. A synonym between two terms of
+  the glossary adds each term's display name to the other's
+  `skos:altLabel` and one abstract `skos_exactMatch` relationship, and a
+  related link one abstract `skos_related` relationship; a link to
+  anything else, such as a term of another glossary, is kept on the term
+  as `skos:exactMatch` or `skos:relatedMatch`, and a definition keeps its
+  data asset (with `#<path>` for a column) in `dataplex:defined_assets`.
+  A link whose other end the caller may not read, which the service
+  masks as `*`, is not imported: it is listed in
+  `dataplex:redacted_entry_links` and counted in the summary. A link type
+  is read the same whether the service gives the project of the system
+  link types as `dataplex-types` or as its number.
+  `--max-links-per-term` (default 100) caps the links read per term in
+  each location, in pages of at most 10, and a term with more fails the
+  import (`import-api-error`) instead of producing a partial ontology, as
+  does a lookup that returns the same page token twice. Without either
+  flag no lookup is made and the output is unchanged. From Python,
+  `import_dataplex_glossary()` takes `include_links=`,
+  `include_definitions=`, `max_links_per_term=`, `link_locations=` and
+  `catalog_client=`, and `map_dataplex_glossary()` takes the fetched
+  links as `entry_links=` (and the locations searched, for the summary,
+  as `link_locations=`). The `[dataplex]` extra now requires
+  `google-cloud-dataplex>=2.17.0`, the first release with
+  `CatalogServiceClient.lookup_entry_links`; a glossary without its entry
+  links still imports with 2.12.0 or later.
+
 ### Changed
 
+- **Vector-search numeric arguments are validated strictly (#898)** —
+  `search(since_days=0)`, which previously omitted the recency filter, now
+  raises `ValueError`, as do float or string values for `top_k` and
+  `since_days`. All-zero query embeddings and embeddings with non-real
+  elements such as strings, booleans, and Decimal values are also rejected
+  before querying.
 - **The Grafana efficiency trial is now the main dashboard (#661)** —
   `dashboards/grafana/bqaa-dashboard.json` takes the trial's panels and
   queries and keeps its `bqaa-dashboard` uid and *BigQuery Agent Analytics*
@@ -28,6 +71,153 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`AggregateGrader` honors per-grader `weight=` and rejects invalid weights/scores (#916)** —
+  weights passed to `add_system_grader`, `add_code_grader`, `add_llm_grader`,
+  `add_performance_grader`, and `add_custom_grader` are now applied by
+  `WeightedStrategy` when a grader is not explicitly overridden in
+  `WeightedStrategy(weights=...)`, also when a `WeightedStrategy` subclass
+  forwards the results (or a shallow copy of them) to `super().aggregate()`;
+  `WeightedStrategy` now copies the `weights` mapping it is given. A weight
+  must be a finite, non-negative `numbers.Real` and a threshold a finite
+  `numbers.Real` of either sign (for example `fractions.Fraction`; `bool` is
+  rejected). Other weights and thresholds raise `ValueError`, including values
+  too large for `float` such as `10**400` and negative weights that round to
+  `-0.0`. Zero total weight fails closed even at `threshold=0.0`, and
+  non-finite scores in `GraderResult.scores` fail closed across
+  `WeightedStrategy`, `BinaryStrategy`, `MajorityStrategy`, and
+  `AggregateGrader._run_grader()`. With `WeightedStrategy`, a positively
+  weighted grader that reports non-finite or overflowing scores, or that in
+  `AggregateGrader.evaluate()` raises, returns no `GraderResult`, or has its
+  result sanitized (including an invalid `PerformanceEvaluator` run), fails
+  the verdict at any threshold, including `threshold <= 0.0`, while
+  `final_score` stays finite. A custom grader's result with non-finite scores
+  keeps its `GraderResult` subclass and extra fields when it is marked failed.
+- **Vector search handles unusable embeddings and invalid limits (#898)** —
+  `EmbeddingSearchClient` excludes empty, zero-norm, or
+  dimension-mismatched stored vectors, filters null, NaN, and infinite
+  distances before applying `top_k`, and rejects invalid query embeddings,
+  non-positive recency windows, and invalid numeric arguments before querying
+  BigQuery.
+- **`BigQueryAIClient` uses its `connection_id` (#898)** — the client's
+  connection (or the per-call `generate_text(connection_id=...)` override) is
+  now passed to `AI.GENERATE`, and the client's connection to `AI.EMBED`;
+  before, both were accepted and silently ignored. A non-string connection is
+  rejected and a blank one is treated as unset.
+- **Response-text extraction skips missing candidates (#631)** —
+  `extract_response_text_from_dict()` and the `bqaa_extract_response_text`
+  UDF now fall through from a NaN or `pd.NA` candidate to the next key instead
+  of returning NaN or raising; other falsy values fall through as before. The
+  string wrapper and the UDF return a top-level non-finite JSON number (bare
+  `NaN`, `Infinity`) as its text, matching the trace loaders. Re-register the
+  Python UDF to update deployed copies.
+- **Bare non-standard JSON constants remain trace response text (#631)** —
+  A content value that is exactly a bare `NaN`, `Infinity`, or `-Infinity`
+  now keeps its text instead of being treated as missing.
+- **Continuous-query error classification with placeholder messages (#856)** —
+  `deploy/continuous_queries/realtime_error_analysis.sql` now treats `''`,
+  `<na>`, `nan`, `nat`, `none` and `null` messages as missing in the prompt, as
+  its filter already does, so the model sees the `event_type` (or the `status`
+  when `event_type` is blank) instead of the placeholder.
+- **Continuous query templates pass a start time to `APPENDS()`** — without
+  one it starts at table creation, so the query failed to start on a table
+  older than the time travel window. The templates now start 10 minutes back.
+- **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
+  run** — an empty `session_ids` sequence was treated like `None`, omitting
+  `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire
+  `agent_events` table. It now returns an empty `NativeAgentEventsRun`
+  without querying BigQuery; `None` keeps reading all sessions, and
+  `evalbench-native-import` normalizes an empty `--session-id` list from
+  older Typer releases to `None`.
+- **`BigFramesEvaluator.extract_facets(session_ids=[])` selects no sessions
+  (#860)** — an empty list was treated like `None`, so up to `max_sessions`
+  unrelated sessions were sent to `AI.GENERATE`. It now returns an empty
+  frame; `None` keeps the previous default.
+- `build_embeddings_index()` writes the index to `embeddings_table`, the
+  table `EmbeddingSearchClient.search()` reads, instead of
+  `{embeddings_table}_indexed`, adds `PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type`, and rejects `embeddings_table` values that
+  equal `source_table` or match a trailing-`*` `source_table` wildcard
+  (case-insensitive) with `ValueError`; the unused
+  `_CREATE_EMBEDDINGS_TABLE_QUERY` is removed. Each build replaces the entire
+  `embeddings_table` with the last `since_days` window. **Upgrade note:** the
+  `_indexed` table is no longer refreshed, so a `search()` or
+  `BigQueryMemoryService(embeddings_table_id=...)` that reads it should read
+  `embeddings_table` instead; an existing unpartitioned table with that name
+  must be dropped before the first build, because BigQuery does not replace a
+  table with a different partitioning spec (and because
+  `build_embeddings_index()` catches query errors, logs them, and returns
+  `False`, callers that ignore the return value will silently fail to refresh
+  until it is dropped). (#898)
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` check masked
+  NumPy object cells before reading their array payloads, so hidden values and
+  self-references remain absent. (#878)
+- `BigFramesEvaluator.evaluate_sessions()` and `extract_facets()` now
+  materialize `session_id` together with the struct returned by
+  `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
+  `.struct.explode()` (so `AI.GENERATE` runs once per session), normalize and
+  forward `connection_id`, and select explicit output columns (omitting
+  `full_response` and `status`; in `extract_facets()`, failed rows surface
+  as `NULL` for scalar facets and `[]` for `ARRAY` facets). (#857)
+- `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
+  dictionary keys in `content` and decode JSON from zero-dimensional NumPy
+  string arrays in `content` and `attributes`. Non-object JSON and non-text or
+  masked zero-dimensional attribute values fall back to `{}`; cyclic and
+  masked `content` values and NumPy matrices are normalized without recursive
+  failures. (#631, #865)
+- `realtime_error_analysis.sql` calls `AI.GENERATE_TEXT` as a table function
+  on a remote model and keeps a prompt when `error_message` is NULL by
+  falling back to `event_type`. (#623)
+- Rows whose `AI.GENERATE` call failed (non-empty `status`) are excluded from
+  question category counts and facet metrics, with the excluded count shown
+  in summaries, and batch evaluation reports the `AI.GENERATE` error instead
+  of a parse error. (#848)
+- **`AI.GENERATE` queries in feedback, insights and the AI/ML wrappers now
+  compile** — the five templates called `AI.GENERATE` as a table
+  function and passed flat `model_params`. They now call it as a scalar
+  function in a subquery, nest the options under `generationConfig`, and pass
+  `output_schema` as a literal. Output token limits fixed in SQL are now 2048;
+  `generate_text()` returns `""` and logs the status when the result is NULL.
+  `BigQueryAIClient` and `BatchEvaluator` default to `gemini-3.8-flash`. (#812)
+- **`bigtable_dashboard.sql` uses the `CLOUD_BIGTABLE` export shape (#814)** —
+  it now sets the required `uri`, keeps only `columnFamilies` in
+  `bigtable_options`, and writes the metrics as a `STRUCT` named `metrics`,
+  with the event time cast to `STRING` as `event_timestamp`.
+- `SessionTrace.extract_tool_trajectory()` no longer raises on a non-string
+  `event_type` such as pandas `NA` (follow-up to #830/#831; #836).
+- `TraceReplayRunner.replay_session()` no longer raises on a non-string
+  `event_type` such as pandas `NA`: it matches such events as `UNKNOWN`;
+  full and step replay pass the original event unchanged to `step_callback`;
+  `tool_only` replay skips it (follow-up to #836; #840, #843).
+- **Legacy BQML model paths compile again** — the judge, facet,
+  analysis, semantic grouping, semantic drift and embedding templates called
+  `ML.GENERATE_TEXT` / `ML.GENERATE_EMBEDDING` in `SELECT` position. Both are
+  table-valued functions, so they now appear in `FROM`, and the text queries
+  read `ml_generate_text_llm_result` with `flatten_json_output`. (#813)
+- A non-string `event_type` (for example pandas `NA`) no longer raises in
+  `Span.label`, `Span.summary`, `Span.tool_name`, `Span.failure_context`,
+  `Trace.errors()`, `Trace.tool_calls`, `Trace.final_response` or
+  `SessionTrace.extract_final_response`; these read it as `UNKNOWN`.
+  (#631 / #621)
+- `Client` now resolves SQL `AI.CLASSIFY` and `AI.GENERATE` endpoints from an
+  injected `bq_client.location` before falling back to `Client.location` and
+  dataset metadata lookup, matching the effective BigQuery job location when
+  `bq_client` is configured via `make_bq_client()` or disagrees with
+  `Client.location`; `scripts/README.md` also clarifies that direct
+  (non-BigQuery) judging uses `GOOGLE_CLOUD_LOCATION` (`global`, `us`, or `eu`,
+  kept separate from `DATASET_LOCATION`). (#755)
+- Streaming trigger parsing now treats pandas NA, NaN, and NaT trigger fields,
+  plus 0-d NumPy NaN and NaT values, as missing instead of raising or keeping
+  them as raw field values. Missing optional trace and span IDs (pandas NA,
+  NaN or NaT) become `None`, while legacy falsy-value handling remains
+  unchanged. (#796 / #804)
+- Streaming missing-value detection now handles comparison result types with
+  non-string module metadata without raising. (#811)
+- Streaming-evaluation trigger classification now handles nullable event,
+  status, and error-message values without changing which strings launch an
+  evaluation. (#623)
+- The Streamlit dashboard setup lineage check now treats a backspace outside
+  quoted tokens as GoogleSQL whitespace, so braced `GRAPH` subqueries using it
+  are reported as unverified. (#797)
 - The Streamlit dashboard setup lineage check now treats custom multi-source,
   subquery, `UNNEST`, and table-function view SQL as unverified and no longer
   mistakes `IS [NOT] DISTINCT FROM` operands for source tables. (#724)

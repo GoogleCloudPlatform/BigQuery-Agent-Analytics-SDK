@@ -633,14 +633,14 @@ bq query --project_id=myproject --use_legacy_sql=false \
   '
 INSERT INTO `myproject.analytics.realtime_error_analysis`
 SELECT
-  base.session_id,
-  base.agent,
-  base.event_type,
-  base.error_message,
-  base.timestamp,
-  JSON_VALUE(analysis.ml_generate_text_llm_result, "$.root_cause") AS root_cause,
-  JSON_VALUE(analysis.ml_generate_text_llm_result, "$.severity") AS severity,
-  JSON_VALUE(analysis.ml_generate_text_llm_result, "$.suggested_fix") AS suggested_fix,
+  analysis.session_id,
+  analysis.agent,
+  analysis.event_type,
+  analysis.error_message,
+  analysis.timestamp,
+  JSON_VALUE(analysis.result, "$.root_cause") AS root_cause,
+  JSON_VALUE(analysis.result, "$.severity") AS severity,
+  JSON_VALUE(analysis.result, "$.suggested_fix") AS suggested_fix,
   CURRENT_TIMESTAMP() AS analyzed_at
 FROM
   AI.GENERATE_TEXT(
@@ -749,18 +749,18 @@ EXPORT DATA
   OPTIONS (
     format = "CLOUD_BIGTABLE",
     overwrite = TRUE,
-    uri = "https://bigtable.googleapis.com/projects/myproject/instances/agent-metrics/tables/session-scores"
+    uri = "https://bigtable.googleapis.com/projects/myproject/instances/agent-metrics/appProfiles/bq-export/tables/session-scores"
   )
 AS (
   SELECT
-    CONCAT(base.session_id, "#", CAST(base.timestamp AS STRING)) AS rowkey,
+    CONCAT(analysis.session_id, "#", CAST(analysis.timestamp AS STRING)) AS rowkey,
     STRUCT(
-      base.session_id,
-      base.agent,
-      base.timestamp,
-      JSON_VALUE(analysis.ml_generate_text_llm_result, "$.quality_score") AS quality_score,
-      JSON_VALUE(analysis.ml_generate_text_llm_result, "$.outcome") AS outcome,
-      JSON_VALUE(analysis.ml_generate_text_llm_result, "$.summary") AS summary
+      analysis.session_id,
+      analysis.agent,
+      CAST(analysis.timestamp AS STRING) AS event_timestamp,
+      JSON_VALUE(analysis.result, "$.quality_score") AS quality_score,
+      JSON_VALUE(analysis.result, "$.outcome") AS outcome,
+      JSON_VALUE(analysis.result, "$.summary") AS summary
     ) AS metrics
   FROM
     AI.GENERATE_TEXT(

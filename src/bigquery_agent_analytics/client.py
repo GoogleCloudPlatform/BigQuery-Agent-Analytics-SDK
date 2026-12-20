@@ -646,8 +646,12 @@ class Client:
           *dataset_id*, or a wildcard read over sharded tables such as
           ``agent_events_*``. Pass ``"auto"`` to auto-detect (tries
           ``agent_events`` first, then ``agent_events_v2``).
-      location: BigQuery dataset location. When *None* (default),
-          the BigQuery client uses its own default (typically ``US``).
+      location: BigQuery location for the client the SDK creates when
+          *bq_client* is not given. When *None* (default), that client
+          uses its own default (typically ``US``). An injected
+          *bq_client* is used as is, so set the location on it: this
+          value is not applied to its jobs, though it is still read when
+          choosing the AI endpoint form if that client has no location.
       gcs_bucket_name: Optional GCS bucket name (reserved for future
           GCS-offloaded payload resolution; not yet implemented).
       verify_schema: Whether to verify the table schema on init.
@@ -2684,12 +2688,30 @@ class Client:
   def _ai_endpoint_location(self, endpoint: str) -> Optional[str]:
     """The query location that decides how *endpoint* is written in SQL.
 
-    Without a ``location``, BigQuery runs the query where the dataset is,
-    so the dataset is looked up, but only for a model name whose form
-    depends on the answer.
+    Queries go through ``bq_client`` with no per-job location, so BigQuery
+    runs them in that client's own ``location`` when it has one, even when
+    an injected client disagrees with ``location``. That is read first,
+    from ``_bq_client`` so the lazy client is not built just to ask, then
+    ``location``. Blank and non-string values count as unset. With neither,
+    the dataset location is used as a fallback hint: the cached value, else
+    a dataset lookup, which runs only for a model name whose form depends
+    on the answer.
+
+    The dataset location decides where the job runs only when the query
+    references that dataset. A query with no dataset reference, such as the
+    failure judge's ``UNNEST(@judge_inputs)``, can run in BigQuery's default
+    location instead. When the endpoint form must match where such a job
+    runs, set ``location`` on the BigQuery client that submits the job
+    (``bq_client``); if the SDK creates that client lazily, pass
+    ``Client(location=...)``.
     """
-    if self.location or self._dataset_location:
-      return self.location or self._dataset_location
+    for known in (
+        getattr(getattr(self, "_bq_client", None), "location", None),
+        self.location,
+        getattr(self, "_dataset_location", None),
+    ):
+      if isinstance(known, str) and known.strip():
+        return known.strip()
     if (
         resolve_ai_generate_endpoint(self.project_id, endpoint, "asia-south1")
         == endpoint
@@ -2702,9 +2724,10 @@ class Client:
     except Exception as e:
       logger.debug("Could not read the dataset location: %s", e)
       return None
-    if isinstance(dataset.location, str):
-      self._dataset_location = dataset.location
-    return self._dataset_location
+    if isinstance(dataset.location, str) and dataset.location.strip():
+      self._dataset_location = dataset.location.strip()
+      return self._dataset_location
+    return None
 
   def _resolve_ai_endpoint(self, endpoint: str) -> str:
     """*endpoint* as this client's AI.GENERATE SQL has to name it."""

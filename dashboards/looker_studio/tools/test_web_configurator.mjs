@@ -1492,16 +1492,16 @@ assert.throws(
   (error) =>
     error.field === "tableId" &&
     error.segment === null &&
-    /BQCA logging table ID/.test(error.message),
-  "BQCA empty tableId error names BQCA logging table ID",
+    /BigQuery Conversational Analytics log table ID/.test(error.message),
+  "BQCA empty tableId error names BigQuery Conversational Analytics log table ID",
 );
 assert.throws(
   () => validateQualifiedTableId("", adkProfile),
   (error) =>
     error.field === "tableId" &&
     error.segment === null &&
-    /BQAA table ID/.test(error.message),
-  "ADK empty tableId error names BQAA table ID",
+    /BigQuery Agent Analytics table ID/.test(error.message),
+  "ADK empty tableId error names BigQuery Agent Analytics table ID",
 );
 assert.deepEqual(
   validateQualifiedTableId("my-project.my_dataset.my_table", bqcaProfile),
@@ -1596,7 +1596,7 @@ assert.match(
   /placeholder="my-project\.my_dataset\.bqca_prompt_response_logs"/,
 );
 assert.doesNotMatch(bqcaPageSource, /placeholder="my-project\.my_dataset\.agent_events"/);
-assert.match(pageSource, /role="group" aria-label="Dashboard surface"/);
+assert.match(pageSource, /role="group" aria-label="Dashboard template"/);
 const idsOf = (source) =>
   [...source.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]).sort();
 assert.deepEqual(idsOf(bqcaPageSource), idsOf(pageSource));
@@ -1622,18 +1622,13 @@ assert.equal(
 );
 assert.match(
   pageSource,
-  /id="bqca-template-note"[^>]*data-profile-only="bqca" hidden>/s,
-  "the BQCA template note ships with the BQCA surface",
+  /class="advanced-bqca-options"[^>]*data-profile-only="bqca" hidden>/s,
+  "the BQCA alternative options ship collapsed with the BQCA surface",
 );
 assert.match(
   pageSource,
   /dashboards\/looker_studio\/sql\/bqca_events_v1\.sql\.tmpl/,
-  "the BQCA note links the BQCA custom query",
-);
-assert.match(
-  bqcaPageSource,
-  /<aside[^>]*class="notice notice-warning"[^>]*id="bqca-template-note"[^>]*>.*Public link sharing is on; the outside-account copy check is pending\..*<details class="advanced-bqca-options">/s,
-  "the BQCA note says public link sharing is on (with the 1-click link pending external access verification) and collapses advanced CLI/Streamlit options",
+  "the BQCA options link the BQCA custom query",
 );
 for (const [label, source] of [
   ["docs/index.html", pageSource],
@@ -1641,8 +1636,8 @@ for (const [label, source] of [
 ]) {
   assert.doesNotMatch(
     source,
-    /bqca-column-id-note|legacy generic column IDs|issues\/559/,
-    `${label} omits the resolved #559 column ID notice inside #bqca-template-note`,
+    /bqca-template-note|bqca-column-id-note|legacy generic column IDs|issues\/559|outside-account copy check|2026-10-09|2026-11-01|parity charts|tool-free|BQCA-native/,
+    `${label} omits internal engineering notes and jargon from the public page`,
   );
 }
 const bqcaHeroLedeMatch = bqcaPageSource.match(
@@ -1656,38 +1651,38 @@ assert.doesNotMatch(
 );
 assert.match(
   bqcaPageSource,
-  /7-page tool-free BQCA Looker Studio dashboard/,
-  "the BQCA hero describes the dedicated 7-page tool-free BQCA Looker Studio dashboard",
+  /7-page Looker Studio dashboard/,
+  "the BQCA hero describes the 7-page Looker Studio dashboard",
 );
 assert.match(
   bqcaPageSource,
-  /34 BQCA-native charts &amp; KPIs/,
-  "the BQCA hero fact pill lists 34 BQCA-native charts & KPIs",
+  /34 prebuilt charts &amp; KPIs/,
+  "the BQCA hero fact pill lists 34 prebuilt charts & KPIs",
 );
 assert.match(
   bqcaPageSource,
-  /7 tool-free report pages/,
-  "the BQCA hero fact pill lists 7 tool-free report pages",
+  /7 report pages/,
+  "the BQCA hero fact pill lists 7 report pages",
 );
 assert.match(
   bqcaPageSource,
-  /Self-Hosted Streamlit BQCA Dashboard/,
-  "the BQCA hero links the Self-Hosted Streamlit BQCA Dashboard",
+  /Self-Hosted Streamlit Dashboard/,
+  "the BQCA page links the Self-Hosted Streamlit Dashboard",
 );
 assert.match(
   bqcaPageSource,
-  /Create my BQCA dashboard/,
-  "the BQCA CTA button names the BQCA dashboard",
+  /Create my dashboard/,
+  "the BQCA CTA button names the dashboard",
 );
 assert.match(
   bqcaPageSource,
-  /id="report-not-shared"[\s\S]*?<span data-profile-only="bqca">[\s\S]*?pull\/515"[\s\S]*?Self-Hosted Streamlit BQCA Dashboard/,
-  "the BQCA #report-not-shared explainer links PR #515 and the Self-Hosted Streamlit BQCA Dashboard",
+  /id="report-not-shared"[\s\S]*?<span data-profile-only="bqca">[\s\S]*?Self-Hosted Streamlit Dashboard/,
+  "the BQCA #report-not-shared explainer links the Self-Hosted Streamlit Dashboard",
 );
 assert.match(
   bqcaPageSource,
-  /No generated views required\.[\s\S]*?<span data-profile-only="bqca">BQCA logging table<\/span>/,
-  "the BQCA No-generated-views notice names the BQCA logging table",
+  /No generated views required\.[\s\S]*?<span data-profile-only="bqca">BigQuery Conversational Analytics log table<\/span>/,
+  "the BQCA No-generated-views notice names the BigQuery Conversational Analytics log table",
 );
 assert.match(bqcaPageSource, /https:\/\/googlecloudplatform\.github\.io\/BigQuery-Agent-Analytics-SDK\/bqca\//);
 
@@ -1792,14 +1787,10 @@ assert.equal(
 );
 
 typeIntoField("my-project.my_dataset.bqca_prompt_response_logs");
-assert.match(
+assert.equal(
   formStatus.textContent,
-  /^Ready for my-project\.my_dataset\.bqca_prompt_response_logs\./,
-);
-assert.match(
-  formStatus.textContent,
-  /dedicated 7-page tool-free BQCA Looker Studio template \(public link sharing for external accounts is pending verification/,
-  "BQCA Ready status describes the dedicated 7-page tool-free BQCA template and pending public sharing notice",
+  "Ready for my-project.my_dataset.bqca_prompt_response_logs.",
+  "BQCA Ready status stays concise without internal audit notes",
 );
 assert.doesNotMatch(
   formStatus.textContent,
@@ -1961,8 +1952,8 @@ delete window.location.pathname;
 delete window.history;
 resetPageState("");
 
-// N6 & P3-6: Verify in both index.html and bqca/index.html that
-// #bqca-template-note is placed inside <form id="configurator"> above
+// Verify in both index.html and bqca/index.html that the collapsed BQCA
+// alternative options sit inside <form id="configurator"> above
 // #create-dashboard, and that the BQCA-specific #report-not-shared copy does
 // not tell BQCA users to try a personal account, report account class, or read
 // raw CLI flags outside <details class="advanced-bqca-options">.
@@ -1971,11 +1962,11 @@ for (const [relPath, html] of [
   ["docs/bqca/index.html", bqcaPageSource],
 ]) {
   const formBlock = html.split('id="configurator"', 2)[1].split("</form>", 1)[0];
-  const noteIdx = formBlock.indexOf('id="bqca-template-note"');
+  const noteIdx = formBlock.indexOf('class="advanced-bqca-options"');
   const ctaIdx = formBlock.indexOf('id="create-dashboard"');
   assert.ok(
     noteIdx !== -1 && ctaIdx !== -1 && noteIdx < ctaIdx,
-    `${relPath}: #bqca-template-note must precede #create-dashboard inside #configurator`,
+    `${relPath}: .advanced-bqca-options must precede #create-dashboard inside #configurator`,
   );
 
   const reportNotShared = html

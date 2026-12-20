@@ -64,9 +64,13 @@ from bigquery_agent_analytics.utils import strip_markdown_fences
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
+from .trace import _decode_row_attributes
+from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
+from .trace import _is_json_text
 from .trace import _is_missing
+from .trace import _loads_row_content
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -122,22 +126,15 @@ class TraceEvent:
     """Creates a TraceEvent from a BigQuery row."""
     row_content = row.get("content")
     content = _from_numpy(row_content)
-    if isinstance(row_content, str):  # a NumPy str_ is a str too
+    if _is_json_text(row_content, content):
       try:
-        content = json.loads(content)
-      except (json.JSONDecodeError, TypeError):
+        content = _loads_row_content(content)
+      except (ValueError, TypeError, RecursionError):
         content = {"raw": content}
     if _is_missing(content):
       content = {}
 
-    attributes = row.get("attributes")
-    if isinstance(attributes, str):
-      try:
-        attributes = json.loads(attributes)
-      except (json.JSONDecodeError, TypeError):
-        attributes = {}
-    elif not isinstance(attributes, dict):
-      attributes = {}
+    attributes = _decode_row_attributes(row.get("attributes"))
 
     event_type = row.get("event_type", "UNKNOWN")
     if not isinstance(event_type, str):
@@ -198,8 +195,9 @@ class SessionTrace:
     """Extracts tool calls even when stable SQL ties put terminals first."""
     tool_calls = []
     tool_starts: dict[tuple[str, str], deque[TraceEvent]] = {}
-    for event in self.events:
-      if event.event_type == "TOOL_STARTING":
+    events = [(event, _event_type_of(event)) for event in self.events]
+    for event, event_type in events:
+      if event_type == "TOOL_STARTING":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)
@@ -209,8 +207,8 @@ class SessionTrace:
         key = ("span", event.span_id) if event.span_id else ("tool", tool_name)
         tool_starts.setdefault(key, deque()).append(event)
 
-    for event in self.events:
-      if event.event_type == "TOOL_COMPLETED":
+    for event, event_type in events:
+      if event_type == "TOOL_COMPLETED":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)
@@ -242,7 +240,7 @@ class SessionTrace:
             )
         )
 
-      elif event.event_type == "TOOL_ERROR":
+      elif event_type == "TOOL_ERROR":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)
@@ -1307,8 +1305,9 @@ class TraceReplayRunner:
     replay_context = ReplayContext()
 
     for event in trace.events:
+      event_type = _event_type_of(event)
       # Filter by mode
-      if replay_mode == "tool_only" and event.event_type not in [
+      if replay_mode == "tool_only" and event_type not in [
           "TOOL_STARTING",
           "TOOL_COMPLETED",
           "TOOL_ERROR",
@@ -1316,7 +1315,7 @@ class TraceReplayRunner:
         continue
 
       # Inject responses for replay
-      if event.event_type == "LLM_RESPONSE":
+      if event_type == "LLM_RESPONSE":
         content = event.content
         response_text = ""
         if isinstance(content, dict):
@@ -1327,7 +1326,7 @@ class TraceReplayRunner:
           response_text = _answer_text(content)
         replay_context.inject_llm_response(response_text)
 
-      elif event.event_type == "TOOL_COMPLETED":
+      elif event_type == "TOOL_COMPLETED":
         content = (
             event.content
             if isinstance(event.content, collections.abc.Mapping)

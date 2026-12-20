@@ -16,6 +16,8 @@
 
 from datetime import datetime
 from datetime import timezone
+from decimal import Decimal
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -126,7 +128,7 @@ class TestBigQueryAIClient:
         dataset_id="d",
         client=mock_client,
     )
-    assert client.endpoint == "gemini-2.5-flash"
+    assert client.endpoint == "gemini-3.8-flash"
 
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""
@@ -161,14 +163,26 @@ class TestBigQueryAIClient:
     assert client.endpoint == "gemini-2.5-pro"
 
   def test_connection_id(self, mock_client):
-    """Test connection_id parameter."""
+    """The connection ID is normalized at construction."""
     client = BigQueryAIClient(
         project_id="p",
         dataset_id="d",
         client=mock_client,
-        connection_id="us.conn",
+        connection_id="  us.conn  ",
     )
     assert client.connection_id == "us.conn"
+
+  def test_non_string_connection_id_rejected(self, mock_client):
+    """A non-string connection is rejected before any query."""
+    with pytest.raises(ValueError, match="connection_id must be a string"):
+      BigQueryAIClient(
+          project_id="p",
+          dataset_id="d",
+          client=mock_client,
+          connection_id=123,
+      )
+
+    mock_client.query.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_generate_text(self, ai_client, mock_client):
@@ -187,6 +201,114 @@ class TestBigQueryAIClient:
     query_str = call_args[0][0]
     assert "AI.GENERATE" in query_str
     assert "endpoint" in query_str
+
+  @pytest.mark.asyncio
+  async def test_generate_text_uses_default_connection(self, mock_client):
+    """The client's connection is passed to AI.GENERATE."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.default_connection",
+    )
+
+    await client.generate_text("Test prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.default_connection'" in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_connection_override_wins(self, mock_client):
+    """A per-call connection replaces the client's default."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.default_connection",
+    )
+
+    await client.generate_text(
+        "Test prompt", connection_id="us.override_connection"
+    )
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.override_connection'" in query
+    assert "us.default_connection" not in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_without_connection_keeps_sql(self, mock_client):
+    """Omitting a connection preserves the previous SQL byte for byte."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+    )
+
+    await client.generate_text("Test prompt")
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id" not in query
+    old_query = (
+        "\n"
+        "  SELECT\n"
+        "    gen.*\n"
+        "  FROM (\n"
+        "    SELECT\n"
+        "      AI.GENERATE(\n"
+        "        prompt => @prompt,\n"
+        "        endpoint => 'gemini-3.8-flash',\n"
+        "        model_params => JSON "
+        '\'{"generationConfig": {"temperature": 0.3, '
+        '"maxOutputTokens": 1024}}\'\n'
+        "      ) AS gen\n"
+        "  )\n"
+        "  "
+    )
+    assert query == old_query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_blank_connection_uses_default(self, mock_client):
+    """A blank per-call connection falls back to the client's."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.default_connection",
+    )
+
+    await client.generate_text("Test prompt", connection_id="  ")
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.default_connection'" in query
+
+  @pytest.mark.asyncio
+  async def test_generate_text_rejects_non_string_connection(
+      self, ai_client, mock_client
+  ):
+    """A bad per-call connection is rejected before querying."""
+    with pytest.raises(ValueError, match="connection_id must be a string"):
+      await ai_client.generate_text("Test prompt", connection_id=123)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_null_result_with_status(self, ai_client, mock_client, caplog):
+    """A row with a NULL result and a status must not surface as None."""
+    mock_query_job = MagicMock()
+    mock_query_job.result.return_value = [
+        {"result": None, "status": "quota exceeded"}
+    ]
+    mock_client.query.return_value = mock_query_job
+
+    assert await ai_client.generate_text("Test prompt") == ""
+    assert "quota exceeded" in caplog.text
+    assert await ai_client.analyze_trace("trace", "analyze") == {
+        "raw_analysis": ""
+    }
 
   @pytest.mark.asyncio
   async def test_generate_text_empty_result(self, ai_client, mock_client):
@@ -216,6 +338,43 @@ class TestBigQueryAIClient:
     assert len(results) == 2
     assert results[0].text == "Text 1"
     assert results[0].embedding == [0.1, 0.2, 0.3]
+
+  @pytest.mark.asyncio
+  async def test_generate_embeddings_uses_connection(self, mock_client):
+    """The client's connection is passed to AI.EMBED."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.embedding_connection",
+    )
+
+    await client.generate_embeddings(["Text"])
+
+    query = mock_client.query.call_args.args[0]
+    assert (
+        "endpoint => 'text-embedding-005',\n"
+        "      connection_id => 'us.embedding_connection'"
+    ) in query
+
+  @pytest.mark.asyncio
+  async def test_legacy_embeddings_do_not_add_connection(self, mock_client):
+    """The model-backed legacy path does not render a connection."""
+    mock_client.query.return_value.result.return_value = []
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        connection_id="us.embedding_connection",
+        embedding_model="p.d.embedding_model",
+    )
+
+    await client.generate_embeddings(["Text"])
+
+    query = mock_client.query.call_args.args[0]
+    assert "ML.GENERATE_EMBEDDING" in query
+    assert "connection_id" not in query
 
   @pytest.mark.asyncio
   async def test_generate_embeddings_empty(self, ai_client):
@@ -290,6 +449,76 @@ class TestEmbeddingSearchClient:
     assert results[0]["session_id"] == "sess-1"
     assert results[0]["similarity"] == 0.9  # 1.0 - 0.1
 
+  def test_search_sql_guards_zero_vectors_and_filters_invalid_distances(self):
+    """Search must guard cosine distance and filter invalid results."""
+    query = EmbeddingSearchClient._VECTOR_SEARCH_QUERY
+
+    assert "ARRAY_LENGTH(embedding) > 0" in query
+    assert "ARRAY_LENGTH(embedding) = ARRAY_LENGTH(@query_embedding)" in query
+    assert "SELECT SUM(x * x) FROM UNNEST(embedding) AS x" in query
+    assert "ML.DISTANCE(embedding, @query_embedding, 'COSINE')" in query
+    finite_filter = (
+        "WHERE distance IS NOT NULL\n"
+        "    AND NOT IS_NAN(distance)\n"
+        "    AND NOT IS_INF(distance)"
+    )
+    assert finite_filter in query
+    assert query.index(finite_filter) < query.index("ORDER BY distance ASC")
+    assert query.index(finite_filter) < query.index("LIMIT @top_k")
+
+  @pytest.mark.asyncio
+  async def test_search_skips_non_finite_distance_rows(
+      self, search_client, mock_client
+  ):
+    """Invalid distances must not discard otherwise valid results."""
+    mock_client.query.return_value.result.return_value = [
+        {
+            "session_id": "null-distance",
+            "content": "Generic missing distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": None,
+        },
+        {
+            "session_id": "nan-distance",
+            "content": "Non-finite cosine distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": float("nan"),
+        },
+        {
+            "session_id": "positive-infinity",
+            "content": "Positive infinite distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": float("inf"),
+        },
+        {
+            "session_id": "negative-infinity",
+            "content": "Negative infinite distance",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": -float("inf"),
+        },
+        {
+            "session_id": "exact-match",
+            "content": "An exact match",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": 0.0,
+        },
+        {
+            "session_id": "valid",
+            "content": "A valid match",
+            "timestamp": datetime.now(timezone.utc),
+            "distance": 0.25,
+        },
+    ]
+
+    results = await search_client.search([0.1, 0.2])
+
+    assert [result["session_id"] for result in results] == [
+        "exact-match",
+        "valid",
+    ]
+    assert results[0]["similarity"] == 1.0
+    assert results[1]["similarity"] == 0.75
+
   @pytest.mark.asyncio
   async def test_search_with_filters(self, search_client, mock_client):
     """Test search with user and time filters."""
@@ -318,6 +547,184 @@ class TestEmbeddingSearchClient:
     mock_client.query.assert_called_once()
 
   @pytest.mark.asyncio
+  async def test_search_rejects_empty_embedding(
+      self, search_client, mock_client
+  ):
+    with pytest.raises(ValueError, match="query_embedding must not be empty"):
+      await search_client.search([])
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_accepts_numpy_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    mock_client.query.return_value.result.return_value = []
+
+    await search_client.search(np.array([0.1, 0.2]))
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    embedding_param = next(
+        param
+        for param in job_config.query_parameters
+        if param.name == "query_embedding"
+    )
+    assert embedding_param.values == [0.1, 0.2]
+    assert all(type(value) is float for value in embedding_param.values)
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_empty_numpy_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    with pytest.raises(ValueError, match="query_embedding must not be empty"):
+      await search_client.search(np.array([]))
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("query_embedding", [None, [0.1, None]])
+  async def test_search_rejects_non_numeric_embedding(
+      self, search_client, mock_client, query_embedding
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(query_embedding)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "query_embedding",
+      [
+          b"12",
+          bytearray(b"12"),
+          "123",
+          ["1.0", "2.0"],
+          [Decimal("1.0")],
+          {1: "a"},
+          {1.0},
+          [True, False],
+          [10**400],
+      ],
+  )
+  async def test_search_rejects_non_real_embedding_values(
+      self, search_client, mock_client, query_embedding
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(query_embedding)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_numpy_boolean_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(np.array([True, False]))
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("query_embedding", [[0.0, -0.0], [1e-300, 0.0]])
+  async def test_search_rejects_all_zero_embedding(
+      self, search_client, mock_client, query_embedding
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must not be all zeros"
+    ):
+      await search_client.search(query_embedding)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_non_finite_embedding(
+      self, search_client, mock_client
+  ):
+    with pytest.raises(
+        ValueError, match="query_embedding must hold finite numbers"
+    ):
+      await search_client.search([0.1, float("nan")])
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_accepts_generator_embedding(
+      self, search_client, mock_client
+  ):
+    mock_client.query.return_value.result.return_value = []
+
+    await search_client.search(value for value in [0.1, 0.2])
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    embedding_param = next(
+        param
+        for param in job_config.query_parameters
+        if param.name == "query_embedding"
+    )
+    assert embedding_param.values == [0.1, 0.2]
+
+  @pytest.mark.asyncio
+  async def test_search_rejects_two_dimensional_numpy_embedding(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+
+    with pytest.raises(
+        ValueError, match="query_embedding must be a sequence of numbers"
+    ):
+      await search_client.search(np.array([[0.1, 0.2]]))
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_search_accepts_numpy_integer_parameters(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    mock_client.query.return_value.result.return_value = []
+
+    await search_client.search([0.1], top_k=np.int64(3), since_days=np.int64(1))
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    params = {param.name: param for param in job_config.query_parameters}
+    assert params["top_k"].value == 3
+    assert type(params["top_k"].value) is int
+    assert params["since_days"].value == 1
+    assert type(params["since_days"].value) is int
+    json.dumps(job_config.to_api_repr())
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("top_k", [0, -1, True, "3", 2.5])
+  async def test_search_rejects_invalid_top_k(
+      self, search_client, mock_client, top_k
+  ):
+    with pytest.raises(ValueError, match="top_k must be a positive integer"):
+      await search_client.search([0.1], top_k=top_k)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("since_days", [0, -1, True, "3", 2.5])
+  async def test_search_rejects_invalid_since_days(
+      self, search_client, mock_client, since_days
+  ):
+    with pytest.raises(
+        ValueError, match="since_days must be a positive integer"
+    ):
+      await search_client.search([0.1], since_days=since_days)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
   async def test_build_embeddings_index(self, search_client, mock_client):
     """Test building embeddings index."""
     mock_query_job = MagicMock()
@@ -328,6 +735,94 @@ class TestEmbeddingSearchClient:
 
     assert success is True
     mock_client.query.assert_called_once()
+
+  @pytest.mark.asyncio
+  async def test_build_embeddings_index_accepts_numpy_integer(
+      self, search_client, mock_client
+  ):
+    np = pytest.importorskip("numpy")
+    mock_client.query.return_value.result.return_value = None
+
+    assert await search_client.build_embeddings_index(np.int64(1)) is True
+
+    job_config = mock_client.query.call_args.kwargs["job_config"]
+    days_param = job_config.query_parameters[0]
+    assert days_param.value == 1
+    assert type(days_param.value) is int
+    json.dumps(job_config.to_api_repr())
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("since_days", [None, False, True, 0, -1, "3", 2.5])
+  async def test_build_embeddings_index_rejects_invalid_since_days(
+      self, search_client, mock_client, since_days
+  ):
+    with pytest.raises(
+        ValueError, match="since_days must be a positive integer"
+    ):
+      await search_client.build_embeddings_index(since_days=since_days)
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  async def test_search_reads_the_table_the_index_writes(
+      self, mock_client, embedding_model
+  ):
+    """build_embeddings_index then search() must use the same table."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        embeddings_table="my_embeddings",
+        client=mock_client,
+        **kwargs,
+    )
+    mock_client.query.return_value.result.return_value = []
+
+    assert await client.build_embeddings_index() is True
+    await client.search([0.1, 0.2])
+
+    build_sql = mock_client.query.call_args_list[0].args[0]
+    search_sql = mock_client.query.call_args_list[1].args[0]
+    assert (
+        "CREATE OR REPLACE TABLE `test-project.test-dataset.my_embeddings`\n"
+        in build_sql
+    )
+    assert "FROM `test-project.test-dataset.my_embeddings`" in search_sql
+    assert "_indexed" not in build_sql
+    assert "PARTITION BY DATE(timestamp)" in build_sql
+    assert "CLUSTER BY user_id, event_type" in build_sql
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  @pytest.mark.parametrize(
+      "source_table,embeddings_table",
+      [
+          ("agent_events", "agent_events"),
+          ("agent_events", "Agent_Events"),
+          ("agent_events_*", "agent_events_20260101"),
+          ("agent_events_*", "agent_events_embeddings"),
+          ("AGENT_EVENTS*", "agent_events"),
+      ],
+  )
+  async def test_build_embeddings_index_rejects_same_source_table(
+      self, mock_client, embedding_model, source_table, embeddings_table
+  ):
+    """build_embeddings_index must not overwrite source_table or its wildcard matches."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        source_table=source_table,
+        embeddings_table=embeddings_table,
+        client=mock_client,
+        **kwargs,
+    )
+
+    with pytest.raises(ValueError, match="embeddings_table must differ"):
+      await client.build_embeddings_index()
+
+    mock_client.query.assert_not_called()
 
 
 class TestAnomalyDetector:
@@ -458,7 +953,7 @@ class TestBatchEvaluator:
         dataset_id="d",
         client=mock_client,
     )
-    assert ev.endpoint == "gemini-2.5-flash"
+    assert ev.endpoint == "gemini-3.8-flash"
 
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""
@@ -902,10 +1397,8 @@ class TestAIForecastMigration:
     mock_job = MagicMock()
     mock_job.result.return_value = [
         {
-            "time_series_timestamp": datetime(
-                2026, 4, 1, 12, tzinfo=timezone.utc
-            ),
-            "time_series_data": 250.0,
+            "forecast_timestamp": datetime(2026, 4, 1, 12, tzinfo=timezone.utc),
+            "forecast_value": 250.0,
             "prediction_interval_lower_bound": 200.0,
             "prediction_interval_upper_bound": 300.0,
             "ai_forecast_status": "",
@@ -965,8 +1458,8 @@ class TestAIForecastMigration:
     ts = datetime(2026, 4, 1, 13, tzinfo=timezone.utc)
     mock_job.result.return_value = [
         {
-            "time_series_timestamp": ts,
-            "time_series_data": 320.5,
+            "forecast_timestamp": ts,
+            "forecast_value": 320.5,
             "prediction_interval_lower_bound": 280.0,
             "prediction_interval_upper_bound": 360.0,
             "ai_forecast_status": "",
@@ -997,19 +1490,15 @@ class TestAIForecastMigration:
     mock_job = MagicMock()
     mock_job.result.return_value = [
         {
-            "time_series_timestamp": datetime(
-                2026, 4, 1, 12, tzinfo=timezone.utc
-            ),
-            "time_series_data": 250.0,
+            "forecast_timestamp": datetime(2026, 4, 1, 12, tzinfo=timezone.utc),
+            "forecast_value": 250.0,
             "prediction_interval_lower_bound": 200.0,
             "prediction_interval_upper_bound": 300.0,
             "ai_forecast_status": "",
         },
         {
-            "time_series_timestamp": datetime(
-                2026, 4, 1, 13, tzinfo=timezone.utc
-            ),
-            "time_series_data": 0.0,
+            "forecast_timestamp": datetime(2026, 4, 1, 13, tzinfo=timezone.utc),
+            "forecast_value": 0.0,
             "prediction_interval_lower_bound": 0.0,
             "prediction_interval_upper_bound": 0.0,
             "ai_forecast_status": "Insufficient history for forecasting",
@@ -1031,6 +1520,224 @@ class TestAIForecastMigration:
     # Callers filter with: [f for f in forecasts if not f.status]
     ok = [f for f in forecasts if not f.status]
     assert len(ok) == 1
+
+
+class TestAnomalyDetectorFixes:
+  """Regression tests for issue #901 AnomalyDetector SQL and parsing fixes."""
+
+  @pytest.mark.asyncio
+  async def test_ai_detect_anomalies_disjoint_hour_truncated_windows(self):
+    """History and target windows are disjoint on an hour-truncated cutoff."""
+    mock_bq = MagicMock()
+    mock_bq.query.return_value.result.return_value = []
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    await detector.detect_latency_anomalies(since_hours=24, training_days=30)
+
+    sql = mock_bq.query.call_args[0][0]
+    cutoff = (
+        "TIMESTAMP_TRUNC("
+        "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)"
+    )
+    assert f"timestamp < {cutoff}" in sql
+    assert f"timestamp >= {cutoff}" in sql
+    assert "COALESCE(ai_detect_anomalies_status, '') != ''" in sql
+
+  @pytest.mark.asyncio
+  async def test_ai_detect_anomalies_rejects_non_disjoint_window(self):
+    """training_days * 24 <= since_hours raises ValueError before querying."""
+    mock_bq = MagicMock()
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    with pytest.raises(ValueError, match="training_days"):
+      await detector.detect_latency_anomalies(since_hours=24, training_days=1)
+    mock_bq.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_ai_detect_anomalies_logs_and_skips_status_rows(self, caplog):
+    """Non-empty ai_detect_anomalies_status rows are warned and skipped."""
+    mock_bq = MagicMock()
+    mock_bq.query.return_value.result.return_value = [
+        {
+            "time_series_timestamp": datetime(
+                2026, 4, 1, 12, tzinfo=timezone.utc
+            ),
+            "time_series_data": 5000.0,
+            "is_anomaly": True,
+            "anomaly_probability": 0.99,
+            "ai_detect_anomalies_status": "",
+        },
+        {
+            "time_series_timestamp": datetime(
+                2026, 4, 1, 13, tzinfo=timezone.utc
+            ),
+            "time_series_data": None,
+            "is_anomaly": None,
+            "anomaly_probability": None,
+            "ai_detect_anomalies_status": "The time series data is too short.",
+        },
+    ]
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    with caplog.at_level("WARNING"):
+      anomalies = await detector.detect_latency_anomalies()
+
+    assert len(anomalies) == 1
+    assert anomalies[0].severity == 0.99
+    assert "The time series data is too short." in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_detect_latency_anomalies_handles_null_fields(self):
+    """NULL anomaly_probability or time_series_data does not drop the batch."""
+    mock_bq = MagicMock()
+    mock_bq.query.return_value.result.return_value = [
+        {
+            "time_series_timestamp": datetime(
+                2026, 4, 1, 12, tzinfo=timezone.utc
+            ),
+            "time_series_data": 0.0,
+            "is_anomaly": True,
+            "anomaly_probability": None,
+        },
+    ]
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    anomalies = await detector.detect_latency_anomalies()
+
+    assert len(anomalies) == 1
+    assert anomalies[0].severity == 0.5
+    assert anomalies[0].details["avg_latency_ms"] == 0.0
+
+  @pytest.mark.asyncio
+  async def test_legacy_ml_forecast_inlines_literal_struct(self):
+    """Legacy ML.FORECAST inlines literal horizon and confidence_level."""
+    mock_bq = MagicMock()
+    mock_bq.query.return_value.result.return_value = []
+    detector = AnomalyDetector(
+        project_id="p",
+        dataset_id="d",
+        client=mock_bq,
+        use_legacy_anomaly_model=True,
+    )
+
+    await detector.forecast_latency(horizon_hours=12, confidence_level=0.9)
+
+    sql = mock_bq.query.call_args[0][0]
+    job_config = mock_bq.query.call_args.kwargs["job_config"]
+    assert "STRUCT(12 AS horizon, 0.9 AS confidence_level)" in sql
+    assert "@horizon" not in sql
+    assert "@confidence_level" not in sql
+    assert job_config.query_parameters == []
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "kwargs",
+      [
+          {"horizon_hours": True},
+          {"horizon_hours": 0},
+          {"confidence_level": float("nan")},
+          {"confidence_level": float("inf")},
+          {"confidence_level": 1.0},
+          {"confidence_level": -0.1},
+          {"confidence_level": False},
+          {"training_days": 0},
+          {"training_days": True},
+      ],
+  )
+  async def test_forecast_latency_validates_numeric_parameters(self, kwargs):
+    """Invalid horizon_hours, confidence_level, or training_days raise ValueError."""
+    mock_bq = MagicMock()
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    with pytest.raises(ValueError):
+      await detector.forecast_latency(**kwargs)
+    mock_bq.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_window_parameter_validation_on_sibling_methods(self):
+    """train_latency_model, detect_latency_anomalies, detect_behavior_anomalies validate ints."""
+    mock_bq = MagicMock()
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    with pytest.raises(ValueError):
+      await detector.train_latency_model(training_days=0)
+    with pytest.raises(ValueError):
+      await detector.train_latency_model(training_days=True)
+    with pytest.raises(ValueError):
+      await detector.detect_latency_anomalies(since_hours=0)
+    with pytest.raises(ValueError):
+      await detector.detect_behavior_anomalies(since_hours=False)
+    mock_bq.query.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_detect_behavior_anomalies_sql_and_null_handling(self):
+    """Behavior query avoids duplicate session_id, filters NULL, handles NULL counts."""
+    mock_bq = MagicMock()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "tool_errors": 2, "tool_calls": 3},
+        {"session_id": None, "tool_errors": None, "tool_calls": None},
+    ]
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    anomalies = await detector.detect_behavior_anomalies(since_hours=12)
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "SELECT session_id," not in sql
+    assert "session_id IS NOT NULL" in sql
+    assert len(anomalies) == 2
+    assert anomalies[0].anomaly_type == AnomalyType.TOOL_FAILURE_PATTERN
+    assert anomalies[1].anomaly_type == AnomalyType.UNUSUAL_BEHAVIOR
+    assert anomalies[1].affected_sessions == ["unknown"]
+
+  @pytest.mark.asyncio
+  async def test_forecast_latency_fallback_columns_and_preserves_zero(self):
+    """forecast_latency preserves 0.0 values and falls back to time_series_* columns."""
+    ts_primary = datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc)
+    ts_fallback = datetime(2026, 3, 1, 11, 0, tzinfo=timezone.utc)
+    mock_bq = MagicMock()
+    mock_bq.query.return_value.result.return_value = [
+        {
+            "forecast_timestamp": ts_primary,
+            "forecast_value": 0.0,
+            "time_series_data": 999.0,
+            "prediction_interval_lower_bound": 0.0,
+            "prediction_interval_upper_bound": 0.0,
+        },
+        {
+            "time_series_timestamp": ts_fallback,
+            "time_series_data": 42.5,
+            "prediction_interval_lower_bound": None,
+            "prediction_interval_upper_bound": 50.0,
+        },
+    ]
+    detector = AnomalyDetector(project_id="p", dataset_id="d", client=mock_bq)
+
+    forecasts = await detector.forecast_latency(horizon_hours=2)
+
+    assert len(forecasts) == 2
+    assert forecasts[0].timestamp == ts_primary
+    assert forecasts[0].forecast_value == 0.0
+    assert forecasts[0].lower_bound == 0.0
+    assert forecasts[0].upper_bound == 0.0
+    assert forecasts[1].timestamp == ts_fallback
+    assert forecasts[1].forecast_value == 42.5
+    assert forecasts[1].lower_bound == 0.0
+    assert forecasts[1].upper_bound == 50.0
+
+  def test_ai_forecast_side_by_side_example_uses_default_columns(self):
+    """examples/ai_forecast_side_by_side.sql selects forecast_timestamp/forecast_value."""
+    from pathlib import Path
+
+    sql_path = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "ai_forecast_side_by_side.sql"
+    )
+    sql = sql_path.read_text(encoding="utf-8")
+    assert "time_series_timestamp AS ts" not in sql
+    assert "time_series_data AS forecast_value" not in sql
+    assert "forecast_timestamp AS ts" in sql
+    assert "forecast_value," in sql
 
 
 class TestModuleDocstring:

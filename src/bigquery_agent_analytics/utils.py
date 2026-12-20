@@ -51,21 +51,12 @@ def _parse_json_from_text(text: str) -> Optional[dict[str, Any]]:
   except (json.JSONDecodeError, TypeError):
     pass
 
-  # Try raw JSON extraction (brace matching)
+  # Try raw JSON extraction from the first object in surrounding prose.
   if "{" in stripped:
     try:
       start = stripped.index("{")
-      brace = 0
-      end = start
-      for i, ch in enumerate(stripped[start:], start):
-        if ch == "{":
-          brace += 1
-        elif ch == "}":
-          brace -= 1
-          if brace == 0:
-            end = i + 1
-            break
-      return json.loads(stripped[start:end])
+      result, _ = json.JSONDecoder().raw_decode(stripped[start:])
+      return result
     except (ValueError, json.JSONDecodeError):
       pass
 

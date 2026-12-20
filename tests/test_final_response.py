@@ -199,6 +199,15 @@ class TestCurrentInvocation:
     ]
     assert _answers(rows) == "Fixed the bug."
 
+  def test_a_trailing_nullable_type_with_its_own_id_is_ignored(self):
+    pd = pytest.importorskip("pandas")
+    rows = [
+        _user(invocation="turn-1", attributes=_WRITER),
+        _llm("Fixed the bug.", invocation="turn-1", attributes=_WRITER),
+        _row(pd.NA, invocation="x1", attributes=_WRITER),
+    ]
+    assert _answers(rows) == "Fixed the bug."
+
   def test_an_id_less_row_before_the_invocation_is_not_read(self):
     rows = [
         _llm("text: 'Old answer'", invocation=None),

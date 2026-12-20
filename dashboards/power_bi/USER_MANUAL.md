@@ -8,11 +8,14 @@ need to write SQL or read the rest of this repository. If you want to
 change or validate the dashboard itself, see the
 [contributor README](README.md) instead.
 
-**What you get:** your own copy of an 8-page Power BI dashboard — token
-consumption, sessions, tool usage, LLM calls, user analytics, latency,
-tool errors, and a trace inspector — built on the `agent_events` table
-your agents already write. Your copy is private, reads your data with
-your credentials, and bills your project.
+**What you get:** your own copy of either the 8-page **BigQuery Agent
+Analytics events** Power BI dashboard (`BQAA_Agent_Analytics.pbip` over
+`agent_events`) or the 7-page **BigQuery Conversational Analytics** Power BI
+dashboard (`BQAA_BQCA_Analytics.pbip` over `bqca_prompt_response_logs`). Your
+copy refreshes from BigQuery with your configured OAuth2 credentials and bills
+your project; because the semantic model uses Import mode with no Row-Level
+Security roles, anyone granted access to a published Power BI or Fabric
+workspace can view all imported rows without needing BigQuery IAM permissions.
 
 ---
 
@@ -20,9 +23,9 @@ your credentials, and bills your project.
 
 You need four things:
 
-1. **A BQAA table with data in it.** If your agents run with the ADK
-   BigQuery Agent Analytics plugin, this table already exists — it is
-   the table the plugin writes to, normally named `agent_events`.
+1. **A BigQuery Agent Analytics table with data in it.** If your agents run
+   with the ADK BigQuery Agent Analytics plugin, this table already exists — it
+   is the table the plugin writes to, normally named `agent_events`.
 2. **A Google account that can read that table _and_ run BigQuery jobs**
    in the project that will pay for queries.
 3. **A Power BI license.** A per-user Premium (PPU) license or a Fabric
@@ -34,7 +37,7 @@ You need four things:
 
 ### Try it with sample data
 
-No agent data yet? You can click **Use public demo fixture** in the Web Configurator (`test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events`), or seed synthetic events into your own BigQuery dataset:
+No agent data yet? Seed synthetic events into your own BigQuery dataset:
 
 ```bash
 pip install bigquery-agent-analytics
@@ -51,16 +54,18 @@ bqaa seed-events --scenario retail-returns \
 
 ## Deploy your dashboard
 
-### Option A — 1-Click Web Configurator & `.zip` Template Download (Fastest, No Clone Required)
+### Option A — Web Configurator & `.zip` Template Download (Fastest, No Clone Required)
 
-1. Open the [**Power BI Web Configurator**](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/power-bi/) (or, for local use, serve over HTTP via `python3 -m http.server 8799 --directory dashboards/power_bi` and open `http://localhost:8799/docs/index.html`, because browsers block ES module imports such as `./configurator.mjs` over `file://`) — you can also explore all 8 dashboard pages immediately in the interactive **8-Page Dashboard Tour** on that page.
-2. Paste your `project.dataset.table` (or click **Use public demo fixture** to try `test-project-0728-467323.bqaa_fixture_adk_1_27_0.agent_events`).
-3. Click **Download pre-configured PBIP (.zip)** to download `BQAA_Agent_Analytics_<project>_<dataset>_<table>.zip` with your BigQuery parameters already baked into `expressions.tmdl`.
+1. Open the [**Power BI Web Configurator**](https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/power-bi/) (or, for local use, serve over HTTP via `python3 -m http.server 8799 --directory dashboards/power_bi` and open `http://localhost:8799/docs/index.html`, because browsers block ES module imports such as `./configurator.mjs` over `file://`) — you can also explore all 8 dashboard pages in the **Dashboard preview** on that page.
+2. Choose your template (**BigQuery Agent Analytics events** or **BigQuery Conversational Analytics**) and paste your `project.dataset.table`.
+3. Click **Download Power BI project (.zip)** to download `BQAA_Agent_Analytics_<project>_<dataset>_<table>.zip` with your BigQuery parameters already baked into `expressions.tmdl`.
 4. Extract the `.zip` and open `BQAA_Agent_Analytics.pbip` in Power BI Desktop (Developer Mode enabled), or deploy to a Power BI / Fabric workspace.
 
 To share your settings with a teammate, click **Copy setup link**. The link keeps them in the URL fragment (the part of the address after `#`), which browsers never send to the server in HTTP requests, so share copied links deliberately.
 
-You can also generate the same pre-configured `.zip` bundle from the CLI:
+You can also generate the same pre-configured `.zip` bundle from the CLI
+(add `--profile bqca` and `--table bqca_prompt_response_logs` for BigQuery
+Conversational Analytics prompt & response logs):
 
 ```bash
 python dashboards/power_bi/tools/generate_pbip.py \
@@ -108,14 +113,26 @@ When a `BQAA_Agent_Analytics.pbit` release asset is attached to a GitHub Release
 
 In Power BI Service, open the semantic model, go to **Settings → Data
 source credentials → Edit credentials**, choose **Google BigQuery →
-OAuth2**, sign in with a Google account that can read your BQAA table,
+OAuth2**, sign in with a Google account that can read your BigQuery table,
 and set the privacy level to **Organizational**.
 
 ### Step 4 — Refresh
 
-Click **Refresh now** on the semantic model. The first refresh runs
-the anchor metadata query and the Import-mode BigQuery scan, then loads
-the data into the VertiPaq engine.
+Click **Refresh now** on the semantic model. The first refresh runs up
+to two anchor metadata queries (in `auto` mode) and the Import-mode
+BigQuery scan, then loads the data into the VertiPaq engine.
+
+> **Workspace access & raw log visibility (Import mode):** Unlike Looker
+> Studio's viewer-credential mode, this Power BI model imports events into
+> VertiPaq under the semantic model owner's BigQuery OAuth2 credentials and
+> defines no Row-Level Security roles. In particular, the BigQuery
+> Conversational Analytics template
+> imports all 41 `bqca_events_v1` columns into the semantic model — including
+> raw `user_prompt_text`, `extracted_sql`, `summary_text`, and `error_message`
+> (displayed on Page 7, **Prompt, Response & SQL Inspector**, and **Prompt
+> Details**), `user_id` (available in the report-level filter), and
+> `agent_response_text`. Limit published workspace and report access to people
+> authorized to read the underlying raw BigQuery logs.
 
 ---
 
@@ -127,7 +144,7 @@ any code. In Power BI Service, open the semantic model and go to
 
 | Parameter | What it does |
 | :-- | :-- |
-| `BQAA_ProjectId` | The GCP project containing your BQAA table |
+| `BQAA_ProjectId` | The GCP project containing your BigQuery table |
 | `BQAA_DatasetId` | The BigQuery dataset |
 | `BQAA_TableId` | The BigQuery table (normally `agent_events`) |
 | `BQAA_BillingProjectId` | The project that pays for queries |
@@ -190,6 +207,23 @@ user, trace ID, or span ID using the slicers at the top. To see only the
 events behind a chart, drill through from it instead (see
 [Drill-through](#drill-through)).
 
+### BigQuery Conversational Analytics (7 pages, `--profile bqca`)
+
+If you select **BigQuery Conversational Analytics (7 pages)** in the Web
+Configurator or pass `--profile bqca` to `generate_pbip.py`, you receive a
+`BQAA_BQCA_Analytics.pbip` project with 7 visible pages — **1. Token
+Consumption** (input, output, thinking, and cached tokens), **2. Data Agents &
+Turns** (active agents, turns, and generated SQL queries), **3. LLM Interactions
+& Embedding Suggestions** (model calls and column recommendations), **4. User &
+Persona Analytics**, **5. Latency & Fast-Path ROI** (Fast-Path versus standard
+SQL generation), **6. Errors (BQCA 3-Condition)**, and **7. Prompt, Response &
+SQL Inspector** — plus a hidden **Prompt Details**
+drill-through page and 5 report-wide slicers (Date, Data Agent, Persona, Fast
+Path, Event Type). Because this model uses Import mode without Row-Level
+Security roles and displays raw prompts, extracted SQL, and response summaries
+on Page 7 and **Prompt Details**, publish it only to workspaces restricted to
+users allowed to read those raw logs.
+
 ---
 
 ## Using the dashboard
@@ -244,6 +278,16 @@ Details is hidden from the page tabs and opens only this way, so a
 drill-through never leaves a filter behind on the Trace Inspector page;
 use **Back** to return to the page you came from.
 
+In the 7-page **BigQuery Conversational Analytics** template (`--profile bqca`),
+right-click a data agent, persona, execution path, or date bar and choose
+**Drill through → Prompt Details** to open the hidden 13-column prompt,
+response, and extracted SQL inspector table; use **Back** to return. The
+synced **Event Type** slicer (which stays visible in the header bar) and the
+visible-page **model_version** filter intentionally do not filter the
+**Prompt Details** table so user prompts (`USER_MESSAGE_RECEIVED`) and
+extracted SQL (`AGENT_RESPONSE`) stay visible when drilling from an error or
+model chart.
+
 ---
 
 ## Troubleshooting
@@ -277,7 +321,7 @@ setting `BQAA_WindowEndDate` to an explicit date that has data.
 
 The Import-mode model scans BigQuery once per refresh, loading 2× the
 lookback days of data. For large tables, reduce `BQAA_LookbackDays`
-or set an explicit `BQAA_WindowEndDate` to skip the metadata query.
+or set an explicit `BQAA_WindowEndDate` to skip the metadata queries.
 
 ---
 

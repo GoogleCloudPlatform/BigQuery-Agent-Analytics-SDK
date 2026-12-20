@@ -28,7 +28,7 @@ Skipped by default. To run, set:
     BQAA_RUN_LIVE_LLM_COMPILE_TESTS=1
     PROJECT_ID=...
     DATASET_ID=...                 # contains the agent_events table
-    BQAA_LLM_COMPILE_MODEL=...     # optional, defaults to gemini-2.5-flash
+    BQAA_LLM_COMPILE_MODEL=...     # optional, defaults to gemini-3.8-flash
 
 Assertions are contract-level invariants — ``ok=True``,
 ``parity_ok=True``, ``n_attempts<=3`` — *not* exact LLM wording.
@@ -60,7 +60,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-_DEFAULT_MODEL = "gemini-2.5-flash"
+_DEFAULT_MODEL = "gemini-3.8-flash"
 
 # Pool size for the BigQuery fetch. We need a sample that covers
 # both span-handling branches (events with ``content.reasoning_text``
@@ -90,7 +90,7 @@ SELECT
 FROM `{project}.{dataset}.agent_events`
 WHERE event_type = 'bka_decision'
   AND content IS NOT NULL
-ORDER BY event_timestamp DESC
+ORDER BY timestamp DESC
 LIMIT @pool_size
 """
 

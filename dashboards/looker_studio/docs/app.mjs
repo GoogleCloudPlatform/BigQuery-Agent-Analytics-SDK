@@ -187,12 +187,8 @@ function refresh() {
     });
     createLink.removeAttribute("aria-disabled");
     copyButton.disabled = false;
-    const readySuffix =
-      activeProfile === "bqca"
-        ? " Opens the dedicated 7-page tool-free BQCA Looker Studio template (public link sharing for external accounts is pending verification — see note below)."
-        : "";
     setStatus(
-      `Ready for ${derived.project}.${derived.dataset}.${derived.table}.${readySuffix}`,
+      `Ready for ${derived.project}.${derived.dataset}.${derived.table}.`,
       "ready",
     );
   } catch (error) {
