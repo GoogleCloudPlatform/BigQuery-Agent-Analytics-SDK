@@ -21799,6 +21799,49 @@ def _is_pem_tiny_b64_tail_line(line: str, *, saw_body: bool) -> bool:
   return _PEM_B64_LINE_RE.fullmatch(s) is not None
 
 
+_PEM_STATUS_DIAGNOSTIC_RE = re.compile(
+    r"(?:errors?|exceptions?)\b|\b(?:failed|failures?|fatal|denied|refused|"
+    r"timeouts?|timed out|not found|unavailable|invalid|expired|warnings?|"
+    r"unauthorized|forbidden)\b",
+    re.IGNORECASE,
+)
+_PEM_STATUS_DIAGNOSTIC_ASCII_RE = re.compile(r"[A-Za-z0-9 .,:;*_/()\[\]#-]*\Z")
+
+
+def _bounded_raw_line(text: str, pos: int) -> str:
+  """Returns the next raw line, looking at no more than 201 characters."""
+  prefix = text[pos : pos + 201]
+  raw_breaks = [
+      index for index in (prefix.find("\r"), prefix.find("\n")) if index >= 0
+  ]
+  return prefix[: min(raw_breaks)] if raw_breaks else prefix
+
+
+def _is_pem_status_digits_before_diagnostic(
+    digits_line: str, next_line: str
+) -> bool:
+  """Returns whether an exit/HTTP status precedes a bounded diagnostic.
+
+  Accepted statuses are 1-2 digits or 100-599. The deliberate trade-off is
+  that a key truncated exactly at such a fragment right before a diagnostic
+  line shows at most those 3 digits.
+  """
+  digits = digits_line.strip(" \t")
+  if not (1 <= len(digits) <= 3) or any(
+      digit < "0" or digit > "9" for digit in digits
+  ):
+    return False
+  if len(digits) == 3 and not ("100" <= digits <= "599"):
+    return False
+  if len(next_line) > 200 or "REDACTED" in next_line or "-----" in next_line:
+    return False
+  if _PEM_STATUS_DIAGNOSTIC_ASCII_RE.fullmatch(next_line) is None:
+    return False
+  if len([token for token in next_line.split(" ") if token]) < 2:
+    return False
+  return _PEM_STATUS_DIAGNOSTIC_RE.search(next_line) is not None
+
+
 def _is_pem_b64_safe_peek_candidate(line: str) -> bool:
   """Returns True if line is valid Base64 (>=4 chars) exempted as a safe token."""
   s = line.strip()
@@ -22203,6 +22246,7 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
           tail_suffix = extra
           break
         if kind == "TINY_TAIL":
+          previous_last_consumed = last_consumed
           last_consumed = k
           p2 = k + 1
           while p2 < n and isinstance(items[p2], str) and not items[p2].strip():
@@ -22213,6 +22257,10 @@ def _redact_pem_spans_in_sequence(items: list[Any]) -> list[Any]:
               and _is_pem_truncated_end_line(items[p2])
           ):
             last_consumed = p2
+          elif k + 1 < n and isinstance(items[k + 1], str):
+            next_line = _bounded_raw_line(items[k + 1], 0)
+            if _is_pem_status_digits_before_diagnostic(items[k], next_line):
+              last_consumed = previous_last_consumed
           break
         if kind == "CONT":
           last_consumed = k
@@ -22696,6 +22744,8 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
         if _is_pem_truncated_cont_line(line_text, saw_body=saw_body):
           s = line_text.strip()
           is_tiny_tail = _is_pem_unpadded_short_token(s)
+          previous_last_end = last_end
+          previous_stop_pos = stop_pos
           if _PEM_RFC1421_HDR_RE.match(s) is None:
             saw_body = True
           last_end = l_end
@@ -22717,6 +22767,15 @@ def _scrub_truncated_pem_lines_fallback(text: str) -> str:
                 last_end = p2 + len(l2_txt.rstrip(" \t"))
                 stop_pos = last_end
               break
+            raw_start = cur_pos > 0 and text[cur_pos - 1] == "\n"
+            raw_end = l_end < n and (
+                text[l_end] == "\n" or text[l_end : l_end + 2] == "\r\n"
+            )
+            if raw_start and raw_end:
+              next_line = _bounded_raw_line(text, nxt_pos)
+              if _is_pem_status_digits_before_diagnostic(s, next_line):
+                last_end = previous_last_end
+                stop_pos = previous_stop_pos
             break
           cur_pos = nxt_pos
           continue

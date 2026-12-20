@@ -94,43 +94,264 @@ def _write_dashboard(path, dashboard):
   path.write_text(json.dumps(dashboard), encoding="utf-8")
 
 
+def _edit_panel_query(main_dashboard_copy, filename, edit):
+  """Apply the same query edit to its canonical file and dashboard panel."""
+
+  dashboard_path, queries_directory = main_dashboard_copy
+  query_path = queries_directory / filename
+  query = query_path.read_text(encoding="utf-8")
+  mutated_query = edit(query)
+  assert mutated_query != query
+  query_path.write_text(mutated_query, encoding="utf-8")
+
+  panel_id = next(
+      panel_id
+      for panel_id, panel_filename in check.PANEL_QUERIES.items()
+      if panel_filename == filename
+  )
+  dashboard = _read_dashboard(dashboard_path)
+  panel = next(
+      panel
+      for panel in check.flatten_panels(dashboard["panels"])
+      if panel["id"] == panel_id
+  )
+  assert panel["targets"][0]["rawSql"] == query
+  panel["targets"][0]["rawSql"] = mutated_query
+  _write_dashboard(dashboard_path, dashboard)
+
+
+def _json_branch(variable_name, column=None):
+  column = column or variable_name
+  interpolation = "${" + variable_name + ":json}"
+  return (
+      f"('___ALL___' IN UNNEST(ARRAY<STRING>{interpolation}) OR "
+      f"{column} IN UNNEST(ARRAY<STRING>{interpolation}))"
+  )
+
+
+def _sqlstring_branch(variable_name):
+  interpolation = "${" + variable_name + ":sqlstring}"
+  return (
+      f"('___ALL___' IN UNNEST(ARRAY<STRING>[{interpolation}]) OR "
+      f"{variable_name} IN UNNEST(ARRAY<STRING>[{interpolation}]))"
+  )
+
+
 def test_shipped_main_dashboard_copy_passes(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
-def test_main_dashboard_query_without_all_value_sentinel_fails(
-    main_dashboard_copy, capsys
+@pytest.mark.parametrize("variable_name", ["agent", "user_id", "session_id"])
+def test_each_variable_needs_its_own_all_branch(
+    main_dashboard_copy, variable_name, capsys
 ):
-  dashboard_path, queries_directory = main_dashboard_copy
   filename = "errors_over_time.sql"
-  query_path = queries_directory / filename
-  query = query_path.read_text(encoding="utf-8")
-  mutated_query = query
-  for variable_name in ("agent", "user_id", "session_id"):
-    original = (
-        "('___ALL___' IN UNNEST(ARRAY<STRING>${"
-        f"{variable_name}:json}}) OR {variable_name} IN "
-        f"UNNEST(ARRAY<STRING>${{{variable_name}:json}}))"
-    )
-    replacement = (
-        f"{variable_name} IN UNNEST(ARRAY<STRING>${{{variable_name}:json}})"
-    )
-    assert mutated_query.count(original) == 1
-    mutated_query = mutated_query.replace(original, replacement)
-  query_path.write_text(mutated_query, encoding="utf-8")
+  branch = _json_branch(variable_name)
+  interpolation = "${" + variable_name + ":json}"
+  bare_filter = f"{variable_name} IN UNNEST(ARRAY<STRING>{interpolation})"
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(branch, bare_filter, 1),
+  )
 
-  dashboard = _read_dashboard(dashboard_path)
-  panel = next(panel for panel in dashboard["panels"] if panel["id"] == 7)
-  embedded_query = panel["targets"][0]["rawSql"]
-  assert embedded_query == query
-  panel["targets"][0]["rawSql"] = mutated_query
-  _write_dashboard(dashboard_path, dashboard)
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert filename in message
+  assert interpolation in message
+  assert "sentinel" in message
+  for other_name in {"agent", "user_id", "session_id"} - {variable_name}:
+    assert "${" + other_name + ":json}" not in message
 
-  assert check.check_main_dashboard() > 0
+
+@pytest.mark.parametrize(
+    "comment",
+    ["-- {branch}\n  AND {bare}", "/* {branch} */ {bare}"],
+    ids=["line", "block"],
+)
+def test_commented_all_branch_does_not_count(
+    main_dashboard_copy, comment, capsys
+):
+  filename = "errors_over_time.sql"
+  branch = _json_branch("agent")
+  bare = "agent IN UNNEST(ARRAY<STRING>${agent:json})"
+  replacement = "TRUE " + comment.format(branch=branch, bare=bare)
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(branch, replacement, 1),
+  )
+
+  assert check.check_main_dashboard() == 1
   message = capsys.readouterr().err
   assert filename in message
   assert "${agent:json}" in message
   assert "sentinel" in message
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "agent != '#' AND ",
+        "agent NOT LIKE '--%' AND ",
+        "TRUE -- see queries/*.sql\n  AND ",
+    ],
+    ids=["hash_literal", "dash_literal", "block_opener_in_line_comment"],
+)
+def test_comment_markers_do_not_hide_a_bare_filter(
+    main_dashboard_copy, prefix, capsys
+):
+  filename = "errors_over_time.sql"
+  branch = _json_branch("agent")
+  bare = "agent IN UNNEST(ARRAY<STRING>${agent:json}) /* note */"
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(branch, prefix + bare, 1),
+  )
+
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert filename in message
+  assert "${agent:json}" in message
+
+
+def test_interpolation_only_in_a_comment_is_not_a_use(main_dashboard_copy):
+  _edit_panel_query(
+      main_dashboard_copy,
+      "errors_over_time.sql",
+      lambda query: query + "-- ${event_type:json}\n",
+  )
+
+  assert check.check_main_dashboard() == 0
+
+
+def test_each_use_needs_an_all_branch(main_dashboard_copy, capsys):
+  filename = "tool_errors.sql"
+  branch = _json_branch("agent")
+  bare = "agent IN UNNEST(ARRAY<STRING>${agent:json})"
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(branch, bare, 1),
+  )
+
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert filename in message
+  assert "${agent:json}" in message
+  assert "sentinel" in message
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["{pair}", "(TRUE AND {pair})", "({pair} OR TRUE)"],
+    ids=["none", "extra_and", "extra_or"],
+)
+def test_all_branch_needs_its_own_parentheses(
+    main_dashboard_copy, wrapper, capsys
+):
+  filename = "errors_over_time.sql"
+  branch = _json_branch("agent")
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(branch, wrapper.format(pair=branch[1:-1]), 1),
+  )
+
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert filename in message
+  assert "${agent:json}" in message
+
+
+def test_sentinel_half_must_use_the_same_variable(main_dashboard_copy, capsys):
+  dashboard_path, _ = main_dashboard_copy
+  filename = "errors_over_time.sql"
+  branch = _json_branch("agent")
+  mismatched = branch.replace("${agent:json}", "${user_id:json}", 1)
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(branch, mismatched, 1),
+  )
+  dashboard = _read_dashboard(dashboard_path)
+  user_id = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "user_id"
+  )
+  user_id["allValue"] = None
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert filename in message
+  assert "${agent:json}" in message
+  assert "sentinel" in message
+
+
+def test_sqlstring_all_branch_passes_and_is_required(
+    main_dashboard_copy, capsys
+):
+  dashboard_path, queries_directory = main_dashboard_copy
+  json_branch = _json_branch("event_type")
+  sqlstring_branch = _sqlstring_branch("event_type")
+  filenames = [
+      filename
+      for filename in check.PANEL_QUERIES.values()
+      if json_branch
+      in (queries_directory / filename).read_text(encoding="utf-8")
+  ]
+  assert filenames
+  for filename in filenames:
+    _edit_panel_query(
+        main_dashboard_copy,
+        filename,
+        lambda query: query.replace(json_branch, sqlstring_branch),
+    )
+  dashboard = _read_dashboard(dashboard_path)
+  event_type = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "event_type"
+  )
+  event_type["allValue"] = "'___ALL___'"
+  _write_dashboard(dashboard_path, dashboard)
+  assert check.check_main_dashboard() == 0
+
+  filename = "events_over_time.sql"
+  bare = "event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}])"
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(sqlstring_branch, bare, 1),
+  )
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert filename in message
+  assert "${event_type:sqlstring}" in message
+  assert "sentinel" in message
+
+
+@pytest.mark.parametrize("all_value", [" ", ["___ALL___"]])
+def test_all_value_must_be_a_non_blank_string(
+    main_dashboard_copy, all_value, capsys
+):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  agent["allValue"] = all_value
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 1
+  message = capsys.readouterr().err
+  assert "template variable agent" in message
+  assert "non-blank string when set" in message
 
 
 @pytest.mark.parametrize(
@@ -168,6 +389,7 @@ def test_main_dashboard_malformed_json_all_value_fails(
   assert "overview_totals.sql" in message
   assert "template variable agent" in message
   assert "must be a one-element JSON array" in message
+  assert "holding a non-blank string" in message
 
 
 # A query that satisfies every public-demo convention: one backticked
