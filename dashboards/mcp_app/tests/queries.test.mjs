@@ -163,9 +163,11 @@ test("error-traces query is parameterized and errors-only", () => {
 import { ERROR_EXPR, splitBudget } from "../src/queries.js";
 
 test("one canonical error predicate is used on every surface (#10)", () => {
-  assert.match(ERROR_EXPR, /status = 'ERROR'/);
-  assert.match(ERROR_EXPR, /ENDS_WITH\(event_type, '_ERROR'\)/);
-  assert.match(ERROR_EXPR, /error_message IS NOT NULL/);
+  // Match the SDK's null-safe ERROR_SQL_PREDICATE, including blank and placeholder messages (#636).
+  assert.equal(
+    ERROR_EXPR,
+    "(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE))",
+  );
   for (const section of ["overview", "timeseries", "tools", "models"]) {
     assert.ok(sql[section].includes(ERROR_EXPR), `${section} must use ERROR_EXPR`);
   }
@@ -248,15 +250,12 @@ test("token denominators use responses, never attempts (#2-r16)", () => {
 import { SUCCESSFUL_LLM_RESPONSE_EXPR } from "../src/queries.js";
 
 test("success metrics exclude errored LLM_RESPONSE rows (#1-r17)", () => {
-  // null-safe: OK, NULL-status-without-error pass; ERROR status or an
-  // error_message fail — the predicate is the single source of truth
-  assert.match(SUCCESSFUL_LLM_RESPONSE_EXPR, /COALESCE\(status, 'OK'\) != 'ERROR'/);
-  assert.match(SUCCESSFUL_LLM_RESPONSE_EXPR, /error_message IS NULL/);
+  assert.equal(SUCCESSFUL_LLM_RESPONSE_EXPR, `(event_type = 'LLM_RESPONSE' AND NOT ${ERROR_EXPR})`);
   const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
   // the response count, latency quantiles, and latency population all use it
-  assert.match(sections.timeseries, /COUNTIF\(\(event_type = 'LLM_RESPONSE' AND COALESCE\(status, 'OK'\) != 'ERROR' AND error_message IS NULL\)\) AS llm_responses/);
+  assert.ok(sections.timeseries.includes(`COUNTIF(${SUCCESSFUL_LLM_RESPONSE_EXPR}) AS llm_responses`));
   assert.ok(!/WHERE event_type = 'LLM_RESPONSE' AND/.test(sections.latency), "latency population is successful-only");
-  assert.match(sections.latency, /COALESCE\(status, 'OK'\) != 'ERROR'/);
+  assert.ok(sections.latency.includes(SUCCESSFUL_LLM_RESPONSE_EXPR));
   // token SUMS deliberately remain billed (all response rows) — cost truth
   assert.match(sections.timeseries, /IF\(event_type = 'LLM_RESPONSE',\n\s+COALESCE\(CAST/);
 });
@@ -278,8 +277,8 @@ test("token averages use successful numerators; sums stay billed (#1-r18)", () =
   // 1,100 by 1 response, not 2,050 by 1
   assert.match(sections.timeseries, /AS ok_prompt_tokens/);
   assert.match(sections.timeseries, /AS ok_completion_tokens/);
-  const okAgg = sections.timeseries.slice(sections.timeseries.indexOf("ok_prompt_tokens") - 300, sections.timeseries.indexOf("ok_prompt_tokens"));
-  assert.match(okAgg, /COALESCE\(status, 'OK'\) != 'ERROR'/, "ok sums are gated on the success predicate");
+  const okPrompt = `SUM(IF(${SUCCESSFUL_LLM_RESPONSE_EXPR}, COALESCE(CAST(${PROMPT_TOK_EXPR} AS INT64), 0), 0)), 0) AS ok_prompt_tokens`;
+  assert.ok(sections.timeseries.replace(/\s+/g, " ").includes(okPrompt), "ok sums are gated on the success predicate");
   // model token AVERAGES read the ok columns; the billed SUMS remain
   assert.match(sections.models, /AVG\(ok_total_tokens\)/);
   assert.match(sections.models, /AVG\(ok_prompt_tokens\)/);
@@ -335,7 +334,7 @@ test("status=ERROR matches canonical errors; status=OK excludes them (#3-r20)", 
   // a TOOL_ERROR row with a NULL status column MUST match: the predicate
   // covers event type, status, and error_message — not the raw column
   assert.match(err.sql, /ENDS_WITH\(event_type, '_ERROR'\)/);
-  assert.match(err.sql, /error_message IS NOT NULL/);
+  assert.ok(err.sql.includes(ERROR_EXPR));
   const ok = buildWidgetSql("`p.d.t`", { measure: "tool_calls", dimension: "tool", filters: { status: "OK" } });
   // #2(r21): NOT(NULL) is NULL in GoogleSQL — OK must be the NULL-SAFE
   // complement so OK + ERROR covers the whole population

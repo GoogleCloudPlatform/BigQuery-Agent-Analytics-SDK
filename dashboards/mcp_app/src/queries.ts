@@ -51,21 +51,21 @@ export const SECTIONS = [
 export type Section = (typeof SECTIONS)[number];
 
 const LATENCY_EXPR = "CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64)";
-// #1(r17): the producer can emit LLM_RESPONSE rows with status='ERROR' or an
-// error_message — those are FAILED attempts, not successful responses.
+// Keep the missing-message sentinels and NULL handling in sync with
+// ERROR_SQL_PREDICATE in bigquery_agent_analytics/event_semantics.py.
+export const ERROR_EXPR =
+  "(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)" +
+  " OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)" +
+  " OR COALESCE(status = 'ERROR', FALSE))";
+
+// #1(r17): the producer can emit LLM_RESPONSE rows with status='ERROR' or a
+// populated error_message — those are FAILED attempts, not successful responses.
 // Success metrics (response counts, latency populations) use this null-safe
 // predicate; token SUMS deliberately stay over ALL response rows because
 // billed tokens are billed whether or not the response succeeded.
 export const SUCCESSFUL_LLM_RESPONSE_EXPR =
-  "(event_type = 'LLM_RESPONSE' AND COALESCE(status, 'OK') != 'ERROR' AND error_message IS NULL)";
+  `(event_type = 'LLM_RESPONSE' AND NOT ${ERROR_EXPR})`;
 const LLM_LATENCY_EXPR = `IF(${SUCCESSFUL_LLM_RESPONSE_EXPR}, ${LATENCY_EXPR}, NULL)`;
-
-// Canonical error predicate (SDK contract): an event is an error if its type
-// is *_ERROR, its status says so, or it carries an error message. Every
-// surface (overview, timeseries, tools, models, widgets, error traces) must
-// use this one definition so metrics cannot drift.
-export const ERROR_EXPR =
-  "(status = 'ERROR' OR ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL)";
 
 // BigQuery rejects maximumBytesBilled below 10 MiB, so a valid refresh budget
 // must give every query at least that much. The split is exact — no padding —
