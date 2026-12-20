@@ -95,32 +95,45 @@ async def _resolved_ai_generate_endpoint(
     client: bigquery.Client,
     location: Optional[str],
     *,
-    use_dataset_location: bool,
+    dataset_locations: Optional[dict[str, str]] = None,
 ) -> str:
-  """Resolves an endpoint for the location of the client running the job."""
+  """Resolves an endpoint for the location of the client running the job.
+
+  With *dataset_locations*, a client and caller that name no location fall
+  back to the dataset location. Successful lookups are kept in that dict.
+  """
   for known in (getattr(client, "location", None), location):
     if isinstance(known, str) and known.strip():
       return resolve_ai_generate_endpoint(project, endpoint, known.strip())
   if (
-      not use_dataset_location
+      dataset_locations is None
       or resolve_ai_generate_endpoint(project, endpoint, "asia-south1")
       == endpoint
   ):
     return endpoint
-  loop = asyncio.get_running_loop()
-  try:
-    dataset_ref = await loop.run_in_executor(
-        None, lambda: client.get_dataset(f"{project}.{dataset}")
-    )
-  except Exception as e:
-    logger.debug("Could not read the dataset location: %s", e)
-    return endpoint
-  dataset_location = getattr(dataset_ref, "location", None)
-  if isinstance(dataset_location, str) and dataset_location.strip():
-    return resolve_ai_generate_endpoint(
-        project, endpoint, dataset_location.strip()
-    )
-  return endpoint
+  dataset_path = f"{project}.{dataset}"
+  if dataset_path not in dataset_locations:
+    loop = asyncio.get_running_loop()
+    try:
+      dataset_ref = await loop.run_in_executor(
+          None, lambda: client.get_dataset(dataset_path)
+      )
+    except Exception as e:
+      logger.warning(
+          "Could not read the location of dataset %s, so endpoint %s is used "
+          "as given: %s. Grant bigquery.datasets.get or pass location.",
+          escape_log_text(dataset_path),
+          escape_log_text(endpoint),
+          escape_log_text(str(e)),
+      )
+      return endpoint
+    dataset_location = getattr(dataset_ref, "location", None)
+    if not isinstance(dataset_location, str) or not dataset_location.strip():
+      return endpoint
+    dataset_locations[dataset_path] = dataset_location.strip()
+  return resolve_ai_generate_endpoint(
+      project, endpoint, dataset_locations[dataset_path]
+  )
 
 
 class AnomalyType(Enum):
@@ -369,7 +382,6 @@ class BigQueryAIClient:
           ep,
           client,
           self.location,
-          use_dataset_location=False,
       )
       query = self._AI_GENERATE_QUERY.format(
           endpoint=_escape_sql_quoted(ep),
@@ -1676,6 +1688,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self._client = client
     self._warned_unlabeled_client = False
     self.location = location
+    self._dataset_locations: dict[str, str] = {}
     self.endpoint = endpoint or eval_model or self._DEFAULT_ENDPOINT
     # Keep eval_model for backward compatibility
     self.eval_model = eval_model or self.endpoint
@@ -1732,7 +1745,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           self.endpoint,
           client,
           self.location,
-          use_dataset_location=True,
+          dataset_locations=self._dataset_locations,
       )
       query = self._BATCH_EVALUATION_QUERY.format(
           project=self.project_id,

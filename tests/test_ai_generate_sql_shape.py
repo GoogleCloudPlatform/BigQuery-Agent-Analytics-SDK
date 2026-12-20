@@ -14,6 +14,7 @@ import pytest
 import bigquery_agent_analytics
 from bigquery_agent_analytics import ai_ml_integration
 from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics import feedback
 from bigquery_agent_analytics import insights
 
 _SOURCES = sorted(
@@ -48,6 +49,11 @@ def _rendered_templates():
               **common, connection_id=None
           )
       ),
+      "feedback._AI_GENERATE_SEMANTIC_GROUPING_QUERY": (
+          feedback._AI_GENERATE_SEMANTIC_GROUPING_QUERY.format(
+              **common, categories="one, two"
+          )
+      ),
       "insights._AI_GENERATE_FACET_EXTRACTION_QUERY": (
           insights._AI_GENERATE_FACET_EXTRACTION_QUERY.format(**common)
       ),
@@ -63,6 +69,7 @@ def _owned_templates():
       ("BigQueryAIClient", vars(ai_ml_integration.BigQueryAIClient)),
       ("BatchEvaluator", vars(ai_ml_integration.BatchEvaluator)),
       ("evaluators", vars(evaluators)),
+      ("feedback", vars(feedback)),
       ("insights", vars(insights)),
   ]
   for owner, namespace in owners:
@@ -80,7 +87,10 @@ def _owned_templates():
     "pattern",
     [
         r"FROM\s+(\w+\s*,\s*)?AI\.GENERATE\(",
-        r"model_params\s*=>\s*JSON\s*'\{+\s*\"(temperature|max_output_tokens)\"",
+        (
+            r"model_params\s*=>\s*JSON\s*'\{+\s*\""
+            r"(temperature|max_output_tokens|maxOutputTokens)\""
+        ),
         r"output_schema\s*=>\s*CONCAT\(",
     ],
     ids=["table-function", "flat-model-params", "computed-output-schema"],
@@ -112,3 +122,9 @@ def test_ai_generate_model_params_shape(sql):
       "temperature",
       "maxOutputTokens",
   }
+  temperature = model_params["generationConfig"]["temperature"]
+  max_output_tokens = model_params["generationConfig"]["maxOutputTokens"]
+  assert isinstance(temperature, (int, float))
+  assert not isinstance(temperature, bool)
+  assert isinstance(max_output_tokens, int)
+  assert not isinstance(max_output_tokens, bool)
