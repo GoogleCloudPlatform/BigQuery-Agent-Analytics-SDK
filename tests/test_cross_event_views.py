@@ -500,6 +500,24 @@ class TestCrossEventViewsOnWorkflowFixture:
     events = fixture_events("row-01", "row-02", "row-15", "row-16")
     assert execute_cross_event_view(vm, view_key, events) == []
 
+  @pytest.mark.parametrize(
+      "clear_ids", [False, True], ids=["null-app", "all-null"]
+  )
+  def test_null_app_name_excludes_workflow_events(
+      self, vm, view_key, clear_ids
+  ):
+    events = fixture_events()
+    # An orphan can be emitted without joining a pause on app_name.
+    (orphan,) = fixture_events("row-15")
+    _adk(orphan)["pause_orphan"] = True
+    events.append(orphan)
+    for event in events:
+      if adk := _adk(event):
+        adk["app_name"] = None
+      if clear_ids:
+        event.update(user_id=None, session_id=None, invocation_id=None)
+    assert execute_cross_event_view(vm, view_key, events) == []
+
 
 def _set_identity(event, field, value):
   """Returns a copy of ``event`` with one telemetry identity field set."""
