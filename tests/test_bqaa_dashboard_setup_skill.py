@@ -52,15 +52,18 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _VIEW_CALL_RE = re.compile(r"""refs\.view\(\s*(['"])([a-z0-9_]+)\1\s*\)""")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-# Any `--flag` token (with optional `=value`), including malformed typos like
-# `--dry--run`, `--dry-`, or `--dry-run=true`. Lookbehind/lookahead skip
-# Markdown rules (`---`), table alignment (`:---`), and bare `--`.
+# Any `--flag` token (with optional `=value`, including quoted or empty `=`),
+# including malformed typos like `--dry--run`, `--dry-`, `--dry-run=true`,
+# `--dry-run="true"`, or `--dry-run=`. Lookbehind/lookahead skip Markdown rules
+# (`---`), table alignment (`:---`), bare `--`, and backtracking before `=`.
+_FLAG_EQ_TAIL = r"""(?:=(?:"[^"\n]*"|'[^'\n]*'|[^\s`'"(),;:]*))?"""
 _ANY_DOC_FLAG_RE = re.compile(
-    r"(?<![\w-])--[A-Za-z][A-Za-z0-9_.-]*(?:=[^\s`'\"(),;:]+)?(?![\w-])"
+    rf"(?<![\w-])--[A-Za-z][A-Za-z0-9_.-]*{_FLAG_EQ_TAIL}(?![\w=-])"
 )
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _APPROVAL_NEGATION_RE = re.compile(
-    r"\b(?:no|not|without|skip|bypass|optional|unnecessary|no\s+need\s+for)\b"
+    r"\b(?:no|not|never|don'?t|do\s+not|without|skip|bypass|optional|"
+    r"unnecessary|no\s+need\s+for)\b"
     r"[^.!?]{0,40}\bapproval\b"
     r"|\bapproval\b[^.!?]{0,30}\b(?:not\s+required|not\s+needed|unnecessary|"
     r"optional)\b"
@@ -71,7 +74,9 @@ _APPROVAL_PRE_WRITE_RE = re.compile(
     r"[^.!?]{0,50}\bexplicit\s+(?:user\s+)?approval\b"
     r"[^.!?]{0,50}\bbefore\s+(?:running|executing|applying|writing|seeding|"
     r"creating)\b"
+    r"|\bonly\s+after\b[^.!?]{0,30}\bexplicit\s+(?:user\s+)?approval\b"
 )
+_ABBREV_DOT_RE = re.compile(r"\b(e\.g|i\.e)\.", re.IGNORECASE)
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
 _HRULE_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
 
@@ -94,7 +99,7 @@ _SUBCMD_ALT = "|".join(
     re.escape(k).replace(r"\ ", r"\s+") for k in _SUBCMD_ALIASES
 )
 _FLAG_TOKEN_OPT_VAL = (
-    r"`?(?:--[A-Za-z][A-Za-z0-9_.-]*)(?:=[^\s`]+)?`?"
+    rf"`?(?:--[A-Za-z][A-Za-z0-9_.-]*){_FLAG_EQ_TAIL}`?"
     r"""(?:\s+"?<[^>\n]+>"?)?"""
 )
 _FLAG_LIST_PAT = (
@@ -103,11 +108,11 @@ _FLAG_LIST_PAT = (
 )
 _TOP_LEVEL_CMD_FLAG_RE = re.compile(
     r"(?<![\w-])(bq-agent-sdk|bqaa)`?\s+(`)?"
-    r"(--[A-Za-z][A-Za-z0-9_.-]*(?:=[^\s`'\"(),;:]+)?)(`)?(?![\w-])"
+    rf"(--[A-Za-z][A-Za-z0-9_.-]*{_FLAG_EQ_TAIL})(`)?(?![\w=-])"
 )
 _BARE_SUBCMD_FLAG_RE = re.compile(
     rf"\b({_SUBCMD_ALT})`?\s+(`)?"
-    r"(--[A-Za-z][A-Za-z0-9_.-]*(?:=[^\s`'\"(),;:]+)?)(`)?(?![\w-])"
+    rf"(--[A-Za-z][A-Za-z0-9_.-]*{_FLAG_EQ_TAIL})(`)?(?![\w=-])"
 )
 _FORWARD_ATTR_RE = re.compile(
     rf"{_FLAG_LIST_PAT}\s+(?:to|for|on)\b(.*?)"
@@ -164,8 +169,10 @@ def _normalize_prose_flag(raw: str, *, in_code: bool = False) -> str:
 
 def _has_pre_write_approval_gate(text: str) -> bool:
   """Return True iff visible prose requires explicit approval before running."""
-  visible = _HTML_COMMENT_RE.sub(" ", text)
+  no_fences = _FENCED_BLOCK_RE.sub(" ", text)
+  visible = _HTML_COMMENT_RE.sub(" ", no_fences)
   cleaned = re.sub(r"[*_`]+", "", visible)
+  cleaned = _ABBREV_DOT_RE.sub(lambda m: m.group(1).replace(".", ""), cleaned)
   sentences = [
       re.sub(r"\s+", " ", part).strip().lower()
       for part in re.split(r"[.!?]+", cleaned)
@@ -340,11 +347,12 @@ def _has_guarded_skill_symlink_install(text: str) -> bool:
         tokens = list(lexer)
       except ValueError:
         return False
-      # Split into (commands, operators) while preserving shell operators.
+      # Split into (commands, operators) while preserving all shlex shell
+      # control/separator tokens (`&&`, `||`, `;`, `|`, `&`, `|&`, `;&`, `;;`).
       commands: list[list[str]] = [[]]
       operators: list[str] = []
       for tok in tokens:
-        if tok in ("&&", "||", ";", "|"):
+        if tok and set(tok) <= set(";&|"):
           operators.append(tok)
           commands.append([])
         else:
@@ -590,7 +598,9 @@ def _extract_prose_subcommand_flags(
 
     # 1. Direct top-level SDK flag invocations (e.g. `bq-agent-sdk --version`).
     for m in _TOP_LEVEL_CMD_FLAG_RE.finditer(no_fences):
-      flag = _normalize_prose_flag(m.group(3), in_code=bool(m.group(2)))
+      flag = _normalize_prose_flag(
+          m.group(3), in_code=bool(m.group(2) or m.group(4))
+      )
       if flag != "--help":
         attributed.setdefault((m.group(1), ()), set()).add(flag)
 
@@ -617,7 +627,9 @@ def _extract_prose_subcommand_flags(
 
     # 3. Bare subcommand followed directly by a flag in prose.
     for m in _BARE_SUBCMD_FLAG_RE.finditer(no_fences):
-      flag = _normalize_prose_flag(m.group(3), in_code=bool(m.group(2)))
+      flag = _normalize_prose_flag(
+          m.group(3), in_code=bool(m.group(2) or m.group(4))
+      )
       if flag != "--help":
         attributed.setdefault(_resolve_subcmd_alias(m.group(1)), set()).add(
             flag
@@ -1873,8 +1885,23 @@ def test_skill_md_pins_dry_run_help_hard_gate():
             " before running:",
             True,
         ),
+        (
+            "Review the preview (e.g. row counts) and obtain explicit user"
+            " approval before running.",
+            True,
+        ),
+        (
+            "Run the write command below only after explicit user approval.",
+            True,
+        ),
+        (
+            "```bash\n# obtain explicit user approval before running\n```\n",
+            False,
+        ),
         ("<!-- obtain explicit user approval before running -->", False),
         ("No approval is required before running the write command.", False),
+        ("Never wait for explicit user approval before running.", False),
+        ("Don't obtain explicit user approval before running.", False),
         (
             "Run without user approval before running the write command.",
             False,
@@ -1892,8 +1919,13 @@ def test_skill_md_pins_dry_run_help_hard_gate():
     ids=[
         "seed-affirmative",
         "views-affirmative",
+        "eg-abbreviation",
+        "only-after-approval",
+        "fenced-comment-hidden",
         "html-comment-hidden",
         "no-approval-required",
+        "never-wait",
+        "dont-obtain",
         "without-approval",
         "approval-not-required",
         "after-running",
@@ -1910,16 +1942,17 @@ def test_flag_token_validation_rejects_bool_equals_and_code_trailing_dot(
   bad_fence = tmp_path / "bad_fence.md"
   bad_fence.write_text(
       "```bash\n"
-      "bq-agent-sdk views create-all --dry-run=true --format=json\n"
+      'bq-agent-sdk views create-all --dry-run=true --dry-run="true"'
+      " --dry-run='true' --dry-run= --format=json\n"
       "bqaa seed-events --dry-run.\n"
       "```\n",
       encoding="utf-8",
   )
   extracted = _extract_doc_cli_flags([bad_fence])
-  assert (
-      "--dry-run=true" in extracted[("bq-agent-sdk", ("views", "create-all"))]
-  )
-  assert "--format=json" in extracted[("bq-agent-sdk", ("views", "create-all"))]
+  views_flags = extracted[("bq-agent-sdk", ("views", "create-all"))]
+  assert "--dry-run=true" in views_flags
+  assert "--dry-run=" in views_flags
+  assert "--format=json" in views_flags
   assert "--dry-run." in extracted[("bqaa", ("seed-events",))]
 
   views_specs = _declared_option_specs("bq-agent-sdk", ("views", "create-all"))
@@ -1933,14 +1966,20 @@ def test_flag_token_validation_rejects_bool_equals_and_code_trailing_dot(
       )
       == "--format"
   )
-  with pytest.raises(AssertionError, match="boolean flag"):
-    _assert_flag_token_declared(
-        "--dry-run=true",
-        "bq-agent-sdk",
-        ("views", "create-all"),
-        views_specs,
-        context="test",
-    )
+  for bad_bool_flag in (
+      "--dry-run=true",
+      '--dry-run="true"',
+      "--dry-run='true'",
+      "--dry-run=",
+  ):
+    with pytest.raises(AssertionError, match="boolean flag"):
+      _assert_flag_token_declared(
+          bad_bool_flag,
+          "bq-agent-sdk",
+          ("views", "create-all"),
+          views_specs,
+          context="test",
+      )
 
   seed_specs = _declared_option_specs("bqaa", ("seed-events",))
   with pytest.raises(AssertionError, match="not declared"):
@@ -1954,13 +1993,41 @@ def test_flag_token_validation_rejects_bool_equals_and_code_trailing_dot(
 
   bad_inline = tmp_path / "bad_inline.md"
   bad_inline.write_text(
-      "Use `--dry-run.` or pass --dry-run=true. Plain prose --dry-run.\n",
+      "Use `--dry-run.`, `--dry-run=\"true\"`, `--dry-run='true'`,"
+      " `--dry-run=`, or pass --dry-run=true. Plain prose --dry-run.\n",
       encoding="utf-8",
   )
   scanned = _scan_all_doc_flags([bad_inline])
   assert "--dry-run." in scanned
+  assert '--dry-run="true"' in scanned
+  assert "--dry-run='true'" in scanned
+  assert "--dry-run=" in scanned
   assert "--dry-run=true" in scanned
   assert "--dry-run" in scanned
+
+  # Regression: single-span inline code (`bq-agent-sdk --version.` and
+  # `views create-all --dry-run.`) has only a closing backtick in group 4 and
+  # must still preserve trailing dots verbatim; quoted/empty `=` tails must not
+  # backtrack to bare `--dry-run`.
+  inline_cmd_doc = tmp_path / "inline_cmd.md"
+  inline_cmd_doc.write_text(
+      "Run `bq-agent-sdk --version.` and `views create-all --dry-run.`.\n"
+      'Also avoid `seed-events --dry-run="true"` and `views create-all'
+      " --dry-run='true'` and `seed-events --dry-run=`.\n",
+      encoding="utf-8",
+  )
+  prose_flags = _extract_prose_subcommand_flags([inline_cmd_doc])
+  assert "--version." in prose_flags[("bq-agent-sdk", ())]
+  assert "--version" not in prose_flags[("bq-agent-sdk", ())]
+  assert "--dry-run." in prose_flags[("bq-agent-sdk", ("views", "create-all"))]
+  assert (
+      "--dry-run" not in prose_flags[("bq-agent-sdk", ("views", "create-all"))]
+  )
+  assert "--dry-run" not in prose_flags[("bqaa", ("seed-events",))]
+  assert any(
+      tok.startswith("--dry-run=")
+      for tok in prose_flags[("bqaa", ("seed-events",))]
+  )
 
 
 def test_prose_flag_attribution_handles_soft_wrapped_lines(tmp_path):
@@ -2029,6 +2096,30 @@ def test_prose_flag_attribution_handles_soft_wrapped_lines(tmp_path):
             False,
         ),
         (
+            '```bash\ntrue & ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
+            '```bash\ntrue |& ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
+            '```bash\ntest -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md"'
+            ' && ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup & echo bg\n```\n",
+            False,
+        ),
+        (
+            '```bash\ntest -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md"'
+            ' && ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n"
+            'true & ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
             '```bash\n# test -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md"'
             ' && ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
             " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
@@ -2042,11 +2133,83 @@ def test_prose_flag_attribution_handles_soft_wrapped_lines(tmp_path):
         "or-chain",
         "guard-after-ln",
         "negated-test",
+        "background-amp",
+        "pipe-amp",
+        "trailing-background-amp",
+        "mixed-guarded-and-amp",
         "commented-out",
     ],
 )
 def test_skill_install_guard_helper_discriminates(snippet, expected):
   assert _has_guarded_skill_symlink_install(snippet) is expected
+
+
+def test_doc_accuracy_claims_match_source_contracts():
+  from bigquery_agent_analytics.views import ViewManager
+
+  adk_event_types = set(_LINEAGE_EVENT_TYPES.values())
+
+  # 1. Default ADK views all reference `attributes` (via OTel columns); denying
+  #    payload columns skips the exact view counts documented in the skill.
+  default_vm = ViewManager(
+      project_id="p", dataset_id="d", table_id="agent_events"
+  )
+  for et in adk_event_types:
+    assert re.search(
+        r"\battributes\b", default_vm.get_view_sql(et)
+    ), f"Expected default view {et} to read `attributes`"
+
+  expected_skipped = {
+      "content": adk_event_types,
+      "latency_ms": {"LLM_RESPONSE", "TOOL_COMPLETED", "TOOL_ERROR"},
+      "attributes": {"LLM_RESPONSE", "TOOL_COMPLETED"},
+      "content_parts": set(),
+  }
+  for col, want_skipped in expected_skipped.items():
+    vm = ViewManager(
+        project_id="p",
+        dataset_id="d",
+        table_id="agent_events",
+        denied_columns=(col,),
+    )
+    skipped = {
+        entry["key"]
+        for entry in vm.plan_all_views()
+        if entry["key"] in adk_event_types and entry["denied_columns"]
+    }
+    assert (
+        skipped == want_skipped
+    ), f"Unexpected skipped ADK views for denied_columns=({col!r},): {skipped}"
+
+  skill_text = SKILL_MD.read_text(encoding="utf-8")
+  ref_text = STREAMLIT_REF.read_text(encoding="utf-8")
+  for name, doc_text in (
+      ("SKILL.md", skill_text),
+      ("references/streamlit.md", ref_text),
+  ):
+    assert (
+        "all 4 default views read `content` and `attributes`" in doc_text
+    ), f"{name} must state all 4 default ADK views read content & attributes"
+    assert "`--denied-column attributes`" in doc_text
+    assert (
+        "physically absent from the table schema" in doc_text
+    ), f"{name} must qualify Web SELECT * fallback to physically absent columns"
+    assert (
+        "policy tags" in doc_text.lower()
+    ), f"{name} must note column-level policy tags reject SELECT *"
+    assert "timestamp`-partitioned" in doc_text
+    assert "_PARTITIONTIME" in doc_text
+    assert (
+        "defaulting `<LOCATION>` to `US`" not in doc_text
+    ), f"{name} must not blindly default bq mk --dataset location to US"
+
+  # 2. MCP App mock fallback triggers on any non-production NODE_ENV.
+  mcp_server = (ROOT / "dashboards" / "mcp_app" / "server.ts").read_text(
+      encoding="utf-8"
+  )
+  assert 'process.env.NODE_ENV !== "production"' in mcp_server
+  assert "development mode only" not in skill_text
+  assert "non-`production`" in skill_text
 
 
 @pytest.mark.parametrize(

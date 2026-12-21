@@ -158,11 +158,15 @@ Next run `bq-agent-sdk doctor`:
     `attributes`, or `latency_ms` are absent, Streamlit's 4 ADK views cannot
     all be created (and missing `attributes` without `--denied-column` fails
     all 4). Grafana, Looker Studio, Power BI, MCP App, and BQCA also reference
-    those payload columns directly in SQL, whereas the Web dashboard uses
-    `SELECT *` and degrades gracefully to reduced/zeroed payload metrics when
-    they are absent; recommend restoring/granting access to those payload
-    columns, using the Web dashboard if reduced metrics suffice, or querying
-    only the permitted columns of `agent_events` with custom SQL instead.
+    those payload columns directly in SQL. The Web dashboard uses `SELECT *`
+    and degrades gracefully to reduced/zeroed payload metrics **only when
+    those payload columns are physically absent from the table schema** (if
+    they remain in the schema behind BigQuery column-level policy tags /
+    access control, `SELECT *` fails with `Access Denied`). Recommend
+    restoring physically absent columns (or using the Web dashboard if reduced
+    metrics suffice), or — when restricted by column-level access control —
+    granting read access or querying only the permitted columns of
+    `agent_events` with custom SQL instead.
   - `event_coverage` should show non-zero counts (if the table does not exist,
     `schema.status` is `"warning"` with all columns missing and
     `event_coverage` contains `"error": "...Not found: Table..."`).
@@ -177,8 +181,10 @@ Next run `bq-agent-sdk doctor`:
     Step 4b's bounded-`timestamp` dry-run (0 bytes), and use the optional
     bounded `GROUP BY event_type` query in Step 4a if the user wants actual
     event-type counts. *(Ingestion-time-partitioned tables with
-    `require_partition_filter=True` instead require filtering
-    `_PARTITIONTIME` / `_PARTITIONDATE`.)*
+    `require_partition_filter=True` instead require filtering `_PARTITIONTIME`
+    / `_PARTITIONDATE`; because Step 4b and Streamlit filter on `timestamp`,
+    use a `timestamp`-partitioned table/copy, relax `require_partition_filter`,
+    or query with custom SQL filtering `_PARTITIONTIME` / `_PARTITIONDATE`.)*
   - **BQCA surface note:** `doctor` checks 9 ADK-oriented expected event types;
     5 of them (`AGENT_STARTING`, `AGENT_COMPLETED`, `LLM_REQUEST`,
     `TOOL_STARTING`, `TOOL_COMPLETED`) do not appear in BQCA logs. Missing-event
@@ -393,11 +399,15 @@ else:
      `llm_responses` and `tool_completions`, while missing `attributes` without
      `--denied-column` fails all 4 views), **STOP** instead of applying an
      incomplete set — Grafana, Looker Studio, Power BI, MCP App, and BQCA also
-     reference those payload columns directly in SQL (whereas the Web dashboard
-     uses `SELECT *` and degrades gracefully to reduced/zeroed payload
-     metrics), so recommend restoring/granting access to those payload columns,
-     using the Web dashboard if reduced metrics suffice, or querying only the
-     permitted columns of `agent_events` with custom SQL.
+     reference those payload columns directly in SQL. The Web dashboard uses
+     `SELECT *`, so it degrades gracefully to reduced/zeroed payload metrics
+     **only when those payload columns are physically absent from the table
+     schema** (if they remain in the schema behind BigQuery column-level
+     policy tags / access control, `SELECT *` fails with `Access Denied`).
+     Recommend restoring physically absent columns (or using the Web dashboard
+     if reduced metrics suffice), or — when restricted by column-level access
+     control — granting access or querying only the permitted columns of
+     `agent_events` with custom SQL.
 
   Note that `--dry-run` performs zero BigQuery calls and applying runs
   `CREATE OR REPLACE VIEW` (replacing any existing views with the same names in
@@ -519,7 +529,9 @@ table) with expected `event_coverage` (on BQCA, missing-event warnings for the
 and non-blocking** when `schema.status` is OK (`doctor` queries coverage with
 `WHERE TRUE`); Step 4b's bounded dry-run confirms queryability.
 *(Ingestion-time-partitioned tables with `require_partition_filter=True`
-instead require filtering `_PARTITIONTIME` / `_PARTITIONDATE`.)* If the user
+instead require filtering `_PARTITIONTIME` / `_PARTITIONDATE`; because Step 4b
+and Streamlit filter on `timestamp`, use a `timestamp`-partitioned table/copy,
+relax `require_partition_filter`, or query with custom SQL.)* If the user
 wants actual event-type counts on such a `timestamp`-partitioned table, preview
 this bounded query (prints estimated bytes while `dry = True`) and set
 `dry = False` only after **explicit user approval** (it is billed):
@@ -553,7 +565,9 @@ same way as `app.py`, then dry-runs every BigQuery view/table Streamlit
 queries with a bounded `timestamp` predicate (0 bytes billed; supports
 `timestamp`-partitioned tables with `require_partition_filter=True` and
 non-`US` dataset locations — ingestion-time-partitioned tables instead require
-filtering `_PARTITIONTIME` / `_PARTITIONDATE`). If the
+filtering `_PARTITIONTIME` / `_PARTITIONDATE`, which Step 4b and Streamlit do
+not emit, so use a `timestamp`-partitioned table/copy, relax the filter
+requirement, or query with custom SQL). If the
 user will open `?profile=bqca` while `.env` defaults to the ADK surface, prefix
 this command with `BQAA_PROFILE=bqca` so it checks the BQCA table
 (`load_dotenv` does not override variables already set in the shell):
