@@ -477,3 +477,53 @@ test("withScope strict enforcement withholds unverified steps, SQL, queries, row
   assert.deepEqual(verified.rows, [{ n: 999999 }]);
   assert.equal(verified.answer, unscoped.answer);
 });
+
+test("askConversational wires cfg.strictScope directly into withScope (#636)", async () => {
+  const scope = { startIso: "2026-08-06T00:00:00Z", endIso: "2026-08-07T00:00:00Z", agent: "billing" };
+  const fakeStream = [
+    { systemMessage: { text: { parts: ["Counted 999999 rows in other_agent"], textType: "THOUGHT" } } },
+    { systemMessage: { data: { generatedSql: "SELECT COUNT(*) AS n FROM `proj.data.agent_events`" } } },
+    {
+      systemMessage: {
+        data: {
+          result: {
+            schema: { fields: [{ name: "n" }] },
+            data: [{ n: 999999 }],
+          },
+        },
+      },
+    },
+    { systemMessage: { text: { parts: ["There are 999999 rows."], textType: "FINAL_RESPONSE" } } },
+    { systemMessage: { text: { parts: ["Show other_agent?"], textType: "FOLLOWUP_QUESTIONS" } } },
+  ];
+  const deps = {
+    getAccessToken: async () => "test-token",
+    fetchImpl: async () => new Response(JSON.stringify(fakeStream), { status: 200 }),
+  };
+
+  const strictRes = await askConversational(
+    { project: "proj", dataset: "data", table: "agent_events", scope, strictScope: true },
+    "How many rows?",
+    [],
+    undefined,
+    deps,
+  );
+  assert.equal(strictRes.scope?.verified, false);
+  assert.deepEqual(strictRes.steps, []);
+  assert.equal(strictRes.sql, null);
+  assert.deepEqual(strictRes.queries, []);
+  assert.deepEqual(strictRes.rows, []);
+  assert.ok(!JSON.stringify(strictRes).includes("999999"));
+  assert.ok(!JSON.stringify(strictRes).includes("other_agent"));
+
+  const defaultRes = await askConversational(
+    { project: "proj", dataset: "data", table: "agent_events", scope, strictScope: false },
+    "How many rows?",
+    [],
+    undefined,
+    deps,
+  );
+  assert.equal(defaultRes.scope?.verified, false);
+  assert.equal(defaultRes.rows[0].n, 999999);
+  assert.match(defaultRes.answer, /Scope not verified/);
+});

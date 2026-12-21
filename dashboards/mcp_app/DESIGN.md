@@ -205,9 +205,9 @@ per-tool failure-rate analysis with LAX_STRING extraction, self-written).
 | Runaway work | Global cap of 20 concurrent BigQuery jobs (fail-fast), 3 concurrent Ask requests; one absolute deadline (`BQAA_QUERY_TIMEOUT_MS`, default 90 s) covers the whole query lifecycle — client/ADC setup, job creation, polling, metadata — with **awaited, bounded job cancellation** before the slot is released. Dry runs go through the same admission and deadline. Client disconnects propagate as aborts that cancel per-request jobs. |
 | Caching | 60 s bounded LRU (50 entries) with promise coalescing; **degraded (partial-failure) results are evicted immediately** so recovery is fast; failures are never cached. |
 | Partial failure | Sections run under `Promise.allSettled`; healthy panels render, failed ones surface per-panel (`meta.section_errors`), in dependent KPIs as explicit "unavailable" states (never authoritative zeros), and in the model-facing summary. |
-| Injection | SQL identifiers validated by regex at startup; all values bind as parameters; widget measures/dimensions/filters are whitelist-keyed; CSV cells neutralize spreadsheet formulas; DOM writes use `textContent`; MCP text summaries collapse line breaks/control characters and cap producer-controlled strings. |
-| AuthN | Optional `BQAA_AUTH_TOKEN` (verified with constant-time SHA-256 `crypto.timingSafeEqual`): MCP clients send `Authorization: Bearer`; browsers exchange the token once at `POST /auth/login` (throttled per IP and globally with `429` + `Retry-After`) for an HttpOnly `SameSite=Strict` cookie. Tokens are **never accepted in URLs** (MCP auth spec). |
-| Origin policy | Trust is never derived from the requester-controlled `Host` header, and Express trusts only one reverse-proxy hop (`trust proxy: 1`). Allowed origins are: the `BQAA_ALLOWED_ORIGINS` allowlist, the operator-configured `BQAA_CANONICAL_ORIGIN` (the service's own URL), and loopback origins **only when the server binds a loopback address** (local development). CORS reflects only those. |
+| Injection | SQL identifiers validated by regex at startup; all values bind as parameters; widget measures/dimensions/filters are whitelist-keyed; CSV cells neutralize spreadsheet formulas; DOM writes use `textContent`; MCP text summaries strip bidi/zero-width/C0/C1 control characters, collapse line breaks, and cap producer-controlled strings. |
+| AuthN | Optional `BQAA_AUTH_TOKEN` (verified with constant-time SHA-256 `crypto.timingSafeEqual`): MCP clients send `Authorization: Bearer` (case-insensitive RFC 7235 scheme); browsers exchange the token once at `POST /auth/login` for an HttpOnly `SameSite=Strict` cookie. Both `POST /auth/login` and Bearer/cookie auth share bounded per-IP failure throttling (`429` + `Retry-After`) without cross-IP lockout. Tokens are **never accepted in URLs** (MCP auth spec). |
+| Origin policy | Trust is never derived from the requester-controlled `Host` header, and Express proxy trust is bounded by `BQAA_TRUST_PROXY` (default `1` hop). Allowed origins are: the `BQAA_ALLOWED_ORIGINS` allowlist, the operator-configured `BQAA_CANONICAL_ORIGIN` (the service's own URL), and loopback origins **only when the server binds a loopback address** (local development). CORS reflects only those. |
 | Health | `/healthz` liveness; `/api/health` readiness proves BigQuery access via a cached zero-cost dry run (503 on failure). Readiness is deliberately unauthenticated (for load balancers) but **redacted** — backend detail is logged, never returned. |
 | Truthfulness | Live-data failures keep last-known data with an explicit error banner; sample data only ever backs `file://` preview or explicit mock mode. |
 
@@ -248,7 +248,7 @@ single CSP-safe file and the chart set is small and bespoke.
     overflow verified at 320/375/768 px.
 - **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets).
 
-## 7. Testing strategy (`tests/`, `npm test` — 168 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 170 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,

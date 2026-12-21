@@ -77,11 +77,17 @@ const SYSTEM_INSTRUCTION =
   "$.usage_metadata token counts), latency_ms ($.total_ms, $.time_to_first_token_ms). status is OK or ERROR. " +
   "The table is partitioned on timestamp — always constrain timestamp in queries. Answer concisely with numbers.";
 
+export interface AskDeps {
+  getAccessToken?: () => Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+
 export async function askConversational(
   cfg: CaConfig,
   question: string,
   history: AskExchange[] = [],
   callerSignal?: AbortSignal,
+  deps?: AskDeps,
 ): Promise<AskResult> {
   const location = cfg.location ?? "global";
   const parent = `projects/${cfg.project}/locations/${location}`;
@@ -100,8 +106,10 @@ export async function askConversational(
   const timeout = AbortSignal.timeout(150_000);
   const signal = callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
   if (signal.aborted) throw new Error("Ask aborted before start");
+  const getToken = deps?.getAccessToken ?? accessToken;
+  const fetchFn = deps?.fetchImpl ?? fetch;
   const token = await Promise.race([
-    accessToken(),
+    getToken(),
     new Promise<never>((_, reject) => {
       const fail = (): void => reject(new Error("Ask aborted while acquiring credentials"));
       if (signal.aborted) fail();
@@ -111,7 +119,7 @@ export async function askConversational(
 
   const scopeInstruction = buildScopeInstruction(cfg.scope);
 
-  const res = await fetch(`https://geminidataanalytics.googleapis.com/v1beta/${parent}:chat`, {
+  const res = await fetchFn(`https://geminidataanalytics.googleapis.com/v1beta/${parent}:chat`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,

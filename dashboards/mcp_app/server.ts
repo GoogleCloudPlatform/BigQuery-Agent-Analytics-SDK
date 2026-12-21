@@ -44,7 +44,7 @@ import {
   registerAppResource,
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
-import { askConversational, withScope } from "./src/ca.js";
+import { askConversational } from "./src/ca.js";
 import { mockAsk, mockDashboard, mockErrorTraces, mockTrace, mockTracesList, mockWidget } from "./src/mock.js";
 import {
   BQ_MIN_BYTES_PER_QUERY,
@@ -94,6 +94,11 @@ function intEnv(name: string, fallback: number, min: number, max: number): numbe
   return v;
 }
 
+function boolEnv(name: string): boolean {
+  const raw = (process.env[name] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
 const MAX_HOURS = 2160; // 90 days
 
 const CONFIG = {
@@ -126,9 +131,12 @@ const CONFIG = {
   // Set BQAA_CA_DISABLED=1 for strict BigQuery-only deployments: disables the
   // Ask path (which sends questions + schema context to Gemini Data Analytics).
   caDisabled: process.env.BQAA_CA_DISABLED === "1",
-  // #636: Set BQAA_CA_STRICT_SCOPE=1 to withhold Ask answer text and rows
-  // whenever post-execution SQL verification cannot prove the active scope.
-  caStrictScope: process.env.BQAA_CA_STRICT_SCOPE === "1",
+  // #636: Set BQAA_CA_STRICT_SCOPE=1 (or true) to withhold Ask answer text,
+  // analysis steps, SQL, and rows whenever post-execution verification fails.
+  caStrictScope: boolEnv("BQAA_CA_STRICT_SCOPE"),
+  // #636: Reverse-proxy hop count for Express req.ip / req.secure (default 1
+  // for single-hop Cloud Run / local tunnels; 0 disables proxy trust).
+  trustProxy: intEnv("BQAA_TRUST_PROXY", 1, 0, 10),
   // Comma-separated Origin allowlist, or "*". Unset ⇒ same-origin only:
   // no CORS headers, and cross-origin requests bearing an Origin are refused.
   allowedOrigins: (process.env.BQAA_ALLOWED_ORIGINS ?? "")
@@ -633,18 +641,42 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
         else signal?.addEventListener("abort", onAbort, { once: true });
       });
       if (FAKE_CA === "unverified") {
+        // Route through the REAL askConversational() pipeline with stubbed
+        // auth/fetch so server integration tests pin cfg.strictScope wiring.
         const unscopedSql = `SELECT COUNT(*) AS n FROM \`${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}\``;
-        return withScope(
+        const fakeStream = [
+          { systemMessage: { text: { parts: ["Counted 999999 rows in other_agent"], textType: "THOUGHT" } } },
+          { systemMessage: { data: { generatedSql: unscopedSql } } },
           {
-            ...mockAsk(question, normScope),
-            answer: "Unscoped answer mentioning out-of-scope total 999999.",
-            steps: ["Counted 999999 rows in other_agent"],
-            sql: unscopedSql,
-            queries: [{ sql: unscopedSql, row_count: 3, data_bearing: true }],
+            systemMessage: {
+              data: {
+                result: {
+                  schema: { fields: [{ name: "n" }] },
+                  data: [{ n: 999999 }],
+                },
+              },
+            },
           },
-          normScope,
-          `${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}`,
-          { enforce: CONFIG.caStrictScope },
+          { systemMessage: { text: { parts: ["Unscoped answer mentioning out-of-scope total 999999."], textType: "FINAL_RESPONSE" } } },
+          { systemMessage: { text: { parts: ["Break down other_agent?"], textType: "FOLLOWUP_QUESTIONS" } } },
+        ];
+        return await askConversational(
+          {
+            project: CONFIG.project,
+            dataset: CONFIG.dataset,
+            table: CONFIG.table,
+            location: process.env.BQAA_CA_LOCATION,
+            maxBilledBytes: CONFIG.refreshBytesBudget,
+            scope: normScope,
+            strictScope: CONFIG.caStrictScope,
+          },
+          question,
+          history,
+          signal,
+          {
+            getAccessToken: async () => "fake-ca-token",
+            fetchImpl: async () => new Response(JSON.stringify(fakeStream), { status: 200 }),
+          },
         );
       }
       return {
@@ -856,13 +888,15 @@ async function loadTrace(traceId: string, timeRangeHours: number, signal?: Abort
 
 const n = (v: number | null | undefined): string => (v == null ? "n/a" : v.toLocaleString("en-US"));
 
-// #636: Collapse line breaks / control chars and cap length before interpolating
-// producer-controlled telemetry strings into MCP text summaries so crafted
-// values cannot forge extra summary lines.
+// #636: Collapse line breaks, C0/C1/DEL controls, bidi overrides, and
+// zero-width characters, and cap length before interpolating producer-controlled
+// telemetry strings into MCP text summaries so crafted values cannot forge lines
+// or disguise text.
 function sanitizeSummaryText(value: unknown, maxLen = 120): string {
   const collapsed = String(value ?? "")
-    .replace(/[\r\n\u2028\u2029]+/g, " ")
-    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/[\u200b-\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/[\r\n\u0085\u2028\u2029]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (collapsed.length <= maxLen) return collapsed;
@@ -1256,9 +1290,10 @@ registerAppResource(server, resourceUri, resourceUri, { mimeType: RESOURCE_MIME_
 // ---------------------------------------------------------------- transport
 
 const app = express();
-// #636: trust only the immediate reverse-proxy hop (Cloud Run GFE / local tunnel),
-// not an arbitrary X-Forwarded-For chain.
-app.set("trust proxy", 1);
+// #636: trust only the configured reverse-proxy hop count (default 1 for
+// Cloud Run GFE / local tunnel; override via BQAA_TRUST_PROXY), never an
+// unbounded X-Forwarded-For chain.
+app.set("trust proxy", CONFIG.trustProxy);
 
 function originAllowed(origin: string): boolean {
   return CONFIG.allowedOrigins.includes("*") || CONFIG.allowedOrigins.includes(origin);
@@ -1320,67 +1355,78 @@ function tokenMatches(candidate: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-// #636: Bounded failed-login throttling on POST /auth/login (per-IP + global
-// ceiling so spoofed or rotating IPs still hit 429).
-const LOGIN_WINDOW_MS = 60_000;
-const LOGIN_MAX_FAILS_PER_IP = 5;
-const LOGIN_MAX_FAILS_GLOBAL = 30;
-const LOGIN_MAX_TRACKED_IPS = 1000;
+// #636: Bounded per-IP failed-authentication throttling shared across BOTH
+// POST /auth/login and requireAuth (Bearer / cookie endpoints). Scoped strictly
+// per client IP so unrelated clients' failures can never lock out legitimate
+// users from other IPs.
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_FAILS_PER_IP = 5;
+const AUTH_MAX_TRACKED_IPS = 1000;
 
 interface FailBucket {
   count: number;
   resetAt: number;
 }
-const loginFailsByIp = new Map<string, FailBucket>();
-let loginFailsGlobal: FailBucket = { count: 0, resetAt: 0 };
+const authFailsByIp = new Map<string, FailBucket>();
 
-function loginThrottleRetryAfterSec(ip: string, now: number): number | null {
-  if (loginFailsGlobal.resetAt <= now) loginFailsGlobal = { count: 0, resetAt: now + LOGIN_WINDOW_MS };
-  if (loginFailsGlobal.count >= LOGIN_MAX_FAILS_GLOBAL) {
-    return Math.max(1, Math.ceil((loginFailsGlobal.resetAt - now) / 1000));
-  }
-  const b = loginFailsByIp.get(ip);
+function clientIp(req: express.Request): string {
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+
+function authThrottleRetryAfterSec(ip: string, now: number): number | null {
+  const b = authFailsByIp.get(ip);
   if (!b) return null;
   if (b.resetAt <= now) {
-    loginFailsByIp.delete(ip);
+    authFailsByIp.delete(ip);
     return null;
   }
-  if (b.count >= LOGIN_MAX_FAILS_PER_IP) {
+  if (b.count >= AUTH_MAX_FAILS_PER_IP) {
     return Math.max(1, Math.ceil((b.resetAt - now) / 1000));
   }
   return null;
 }
 
-function recordLoginFailure(ip: string, now: number): void {
-  if (loginFailsGlobal.resetAt <= now) loginFailsGlobal = { count: 0, resetAt: now + LOGIN_WINDOW_MS };
-  loginFailsGlobal.count++;
-
-  let b = loginFailsByIp.get(ip);
+function recordAuthFailure(ip: string, now: number): void {
+  let b = authFailsByIp.get(ip);
   if (!b || b.resetAt <= now) {
     // Keep the map strictly bounded: prune expired entries first, then oldest.
-    if (loginFailsByIp.size >= LOGIN_MAX_TRACKED_IPS) {
-      for (const [k, v] of loginFailsByIp) {
-        if (v.resetAt <= now) loginFailsByIp.delete(k);
+    if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
+      for (const [k, v] of authFailsByIp) {
+        if (v.resetAt <= now) authFailsByIp.delete(k);
       }
-      if (loginFailsByIp.size >= LOGIN_MAX_TRACKED_IPS) {
-        const oldest = loginFailsByIp.keys().next().value;
-        if (oldest !== undefined) loginFailsByIp.delete(oldest);
+      if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
+        const oldest = authFailsByIp.keys().next().value;
+        if (oldest !== undefined) authFailsByIp.delete(oldest);
       }
     }
-    b = { count: 0, resetAt: now + LOGIN_WINDOW_MS };
-    loginFailsByIp.set(ip, b);
+    b = { count: 0, resetAt: now + AUTH_WINDOW_MS };
+    authFailsByIp.set(ip, b);
   }
   b.count++;
 }
 
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
   if (CONFIG.authToken) {
+    const now = Date.now();
+    const ip = clientIp(req);
+    const retryAfter = authThrottleRetryAfterSec(ip, now);
+    if (retryAfter != null) {
+      res.setHeader("Retry-After", String(retryAfter));
+      res.status(429).json({ error: "Too many failed authentication attempts — retry shortly." });
+      return;
+    }
     const header = req.headers.authorization ?? "";
-    const bearer = header.startsWith("Bearer ") ? header.slice(7) : "";
+    // RFC 7235 auth scheme names are case-insensitive.
+    const bearerMatch = /^Bearer (.*)$/i.exec(header);
+    const bearer = bearerMatch ? bearerMatch[1] : "";
+    const hasCookieCred = /(?:^|;\s*)bqaa_token=/.test(req.headers.cookie ?? "");
+    const presentedCred = header !== "" || hasCookieCred;
     if (!tokenMatches(bearer, CONFIG.authToken) && !tokenMatches(cookieToken(req), CONFIG.authToken)) {
+      if (presentedCred) recordAuthFailure(ip, now);
       res.status(401).json({ error: "Unauthorized. Send Authorization: Bearer <token>, or sign in at /auth/login." });
       return;
     }
+    authFailsByIp.delete(ip);
   }
   next();
 }
@@ -1483,8 +1529,8 @@ app.post("/auth/login", checkOrigin, (req, res) => {
     return;
   }
   const now = Date.now();
-  const ip = req.ip || req.socket.remoteAddress || "unknown";
-  const retryAfter = loginThrottleRetryAfterSec(ip, now);
+  const ip = clientIp(req);
+  const retryAfter = authThrottleRetryAfterSec(ip, now);
   if (retryAfter != null) {
     res.setHeader("Retry-After", String(retryAfter));
     res.status(429).json({ error: "Too many failed login attempts — retry shortly." });
@@ -1492,11 +1538,11 @@ app.post("/auth/login", checkOrigin, (req, res) => {
   }
   const token = typeof req.body?.token === "string" ? req.body.token : "";
   if (!tokenMatches(token, CONFIG.authToken)) {
-    recordLoginFailure(ip, now);
+    recordAuthFailure(ip, now);
     res.status(401).json({ error: "Invalid token" });
     return;
   }
-  loginFailsByIp.delete(ip);
+  authFailsByIp.delete(ip);
   const secure = req.secure ? "; Secure" : "";
   res.setHeader(
     "Set-Cookie",

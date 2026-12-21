@@ -221,6 +221,11 @@ test("bearer auth guards data endpoints when configured", async () => {
       headers: { Authorization: "Bearer s3cret" },
     });
     assert.equal(withAuth.status, 200);
+    // RFC 7235 auth schemes are case-insensitive
+    const lowerScheme = await fetch(`${base}/api/dashboard`, {
+      headers: { Authorization: "bearer s3cret" },
+    });
+    assert.equal(lowerScheme.status, 200);
     // page shell stays reachable without auth (it holds no data)
     const page = await fetch(`${base}/`);
     assert.equal(page.status, 200);
@@ -385,27 +390,85 @@ test("URL tokens are rejected; cookie login works (#6)", async () => {
   }
 });
 
-test("POST /auth/login throttles repeated failed attempts with 429 + Retry-After (#636)", async () => {
+test("auth throttling guards /auth/login and Bearer/cookie routes per IP without global lockout (#636)", async () => {
   const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" });
   try {
     const { base } = await waitForReady(srv);
+    // 1. Repeated failed /auth/login guesses from one IP hit 429 + Retry-After
     for (let i = 0; i < 5; i++) {
       const bad = await fetch(`${base}/auth/login`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.10" },
         body: JSON.stringify({ token: `wrong-${i}` }),
       });
       assert.equal(bad.status, 401, `attempt ${i + 1} should return 401`);
     }
-    const throttled = await fetch(`${base}/auth/login`, {
+    const throttledLogin = await fetch(`${base}/auth/login`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.10" },
       body: JSON.stringify({ token: "s3cret" }),
     });
-    assert.equal(throttled.status, 429, "attempt 6 must be throttled with 429");
-    assert.ok(Number(throttled.headers.get("retry-after")) >= 1, "429 must include Retry-After");
-    const body = await throttled.json();
-    assert.match(body.error ?? "", /too many failed login attempts/i);
+    assert.equal(throttledLogin.status, 429, "attempt 6 must be throttled with 429");
+    assert.ok(Number(throttledLogin.headers.get("retry-after")) >= 1, "429 must include Retry-After");
+
+    // 2. Repeated invalid Bearer / cookie guesses on /api/* & /mcp hit 429 on the same IP
+    for (let i = 0; i < 5; i++) {
+      const badBearer = await fetch(`${base}/api/dashboard`, {
+        headers: { Authorization: `Bearer guess-${i}`, "X-Forwarded-For": "203.0.113.20" },
+      });
+      assert.equal(badBearer.status, 401);
+    }
+    const throttledApi = await fetch(`${base}/api/dashboard`, {
+      headers: { Authorization: "Bearer s3cret", "X-Forwarded-For": "203.0.113.20" },
+    });
+    assert.equal(throttledApi.status, 429, "Bearer brute-force IP must be throttled on /api/*");
+    assert.ok(Number(throttledApi.headers.get("retry-after")) >= 1);
+    const throttledMcp = await rpc(base, "tools/list", {}, {
+      Authorization: "Bearer s3cret",
+      "X-Forwarded-For": "203.0.113.20",
+    });
+    assert.equal(throttledMcp.status, 429, "throttled IP must also be blocked on /mcp");
+
+    // 3. Unrelated IPs failing many times must NEVER lock out a legitimate IP presenting the valid token
+    for (let ipNum = 1; ipNum <= 7; ipNum++) {
+      for (let i = 0; i < 5; i++) {
+        await fetch(`${base}/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Forwarded-For": `198.51.100.${ipNum}` },
+          body: JSON.stringify({ token: "wrong" }),
+        });
+      }
+    }
+    const freshUser = await fetch(`${base}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "192.0.2.55" },
+      body: JSON.stringify({ token: "s3cret" }),
+    });
+    assert.equal(freshUser.status, 204, "unrelated failures must never lock out a fresh IP with a valid token");
+  } finally {
+    await stopServer(srv);
+  }
+});
+
+test("BQAA_TRUST_PROXY=0 ignores spoofed X-Forwarded-For for auth throttling (#636)", async () => {
+  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret", BQAA_TRUST_PROXY: "0" });
+  try {
+    const { base } = await waitForReady(srv);
+    for (let i = 0; i < 5; i++) {
+      const res = await fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": `198.51.100.${i + 1}` },
+        body: JSON.stringify({ token: "wrong" }),
+      });
+      assert.equal(res.status, 401);
+    }
+    // Spoofing a new X-Forwarded-For still resolves to loopback socket IP when trust proxy = 0
+    const blocked = await fetch(`${base}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.99" },
+      body: JSON.stringify({ token: "s3cret" }),
+    });
+    assert.equal(blocked.status, 429, "spoofed X-Forwarded-For cannot bypass throttle when BQAA_TRUST_PROXY=0");
   } finally {
     await stopServer(srv);
   }
@@ -858,11 +921,11 @@ test("normal non-mock Ask POSTs are not falsely aborted after body parsing (#3-r
   }
 });
 
-test("BQAA_CA_STRICT_SCOPE=1 withholds unverified Ask steps, SQL, queries, rows, and prose (#636)", async () => {
+test("BQAA_CA_STRICT_SCOPE=true withholds unverified Ask steps, SQL, queries, rows, and prose through askConversational (#636)", async () => {
   const srv = startServer({
     ...FAKE_ENV,
     BQAA_FAKE_CA: "unverified",
-    BQAA_CA_STRICT_SCOPE: "1",
+    BQAA_CA_STRICT_SCOPE: "true",
     GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent/creds.json",
   });
   try {
@@ -959,6 +1022,7 @@ test("MCP text summaries sanitize newlines and cap producer-controlled strings (
     });
     const dashText = dash.body.result.content[0].text;
     assert.ok(!/\n- WARNING: forged line/.test(dashText), "model_id newline must not forge a summary line");
+    assert.ok(!/[\u0085\u200b\u202e]/.test(dashText), "C1, zero-width, and bidi override chars must be stripped");
     assert.ok(!/\n- FORGED: 0 errors/.test(dashText), "tool_name newline must not forge a summary line");
     assert.ok(!/\n- FORGED AGENT LINE/.test(dashText), "agent newline must not forge a summary line");
 

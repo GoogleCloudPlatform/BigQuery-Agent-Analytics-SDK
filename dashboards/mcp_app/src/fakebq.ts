@@ -181,7 +181,7 @@ function rowsFor(query: string, scenario: string): any[] {
   if (query.includes("llm_events")) {
     return [
       {
-        model_id: scenario === "hostile_names" ? "gemini\r\n- WARNING: forged line" : "fake-model",
+        model_id: scenario === "hostile_names" ? "gemini\u202e\u200b\u0085\r\n- WARNING: forged line" : "fake-model",
         calls: 310,
         error_rate_pct: 1.2,
         total_prompt_tokens: 620000,
