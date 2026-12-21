@@ -68,14 +68,21 @@ def _check_judge_rows(rows):
   if not rows:
     pytest.skip("No sessions matched the live test's 24-hour window.")
   for row in rows:
-    assert row.gen_status in (None, ""), (
-        "AI.GENERATE failed for "
-        f"session_id={row.session_id!r}: gen_status={row.gen_status!r}"
-    )
-    assert row.score is not None, (
-        "AI.GENERATE returned a NULL score for "
-        f"session_id={row.session_id!r}: gen_status={row.gen_status!r}"
-    )
+    session_id = row.session_id
+    gen_status = row.gen_status
+    score = row.score
+    if gen_status not in (None, ""):
+      pytest.fail(
+          "AI.GENERATE failed for "
+          f"session_id={session_id!r}: gen_status={gen_status!r}",
+          pytrace=False,
+      )
+    if score is None:
+      pytest.fail(
+          "AI.GENERATE returned a NULL score for "
+          f"session_id={session_id!r}: gen_status={gen_status!r}",
+          pytrace=False,
+      )
 
 
 @pytest.fixture(scope="module")
