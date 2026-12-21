@@ -65,8 +65,8 @@ _APPROVAL_NEGATION_RE = re.compile(
     r"\b(?:no|not|never|don'?t|do\s+not|without|skip|bypass|optional|"
     r"unnecessary|no\s+need\s+for)\b"
     r"[^.!?]{0,40}\bapproval\b"
-    r"|\bapproval\b[^.!?]{0,30}\b(?:not\s+required|not\s+needed|unnecessary|"
-    r"optional)\b"
+    r"|\bapproval\b[^.!?]{0,30}\b(?:not\s+required|not\s+needed|"
+    r"not\s+necessary|unnecessary|optional)\b"
     r"|\bapproval\b[^.!?]{0,25}\bafter\b"
 )
 _APPROVAL_PRE_WRITE_RE = re.compile(
@@ -172,6 +172,7 @@ def _has_pre_write_approval_gate(text: str) -> bool:
   no_fences = _FENCED_BLOCK_RE.sub(" ", text)
   visible = _HTML_COMMENT_RE.sub(" ", no_fences)
   cleaned = re.sub(r"[*_`]+", "", visible)
+  cleaned = re.sub(r"[\u2018\u2019\u02bc]", "'", cleaned)
   cleaned = _ABBREV_DOT_RE.sub(lambda m: m.group(1).replace(".", ""), cleaned)
   sentences = [
       re.sub(r"\s+", " ", part).strip().lower()
@@ -296,6 +297,105 @@ def _extract_adk_views_from_python_fences(text: str) -> list[set[str]]:
   return results
 
 
+def _split_shell_line(
+    line: str,
+) -> tuple[list[list[str]], list[str]] | None:
+  """Split one shell line on all `;&|` control operators via shlex."""
+  lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+  lexer.whitespace_split = True
+  try:
+    tokens = list(lexer)
+  except ValueError:
+    return None
+  commands: list[list[str]] = [[]]
+  operators: list[str] = []
+  idx = 0
+  while idx < len(tokens):
+    tok = tokens[idx]
+    if (
+        tok == "&"
+        and commands[-1]
+        and re.fullmatch(r"\d*[<>]", commands[-1][-1])
+        and idx + 1 < len(tokens)
+        and re.fullmatch(r"(?:\d+|-)", tokens[idx + 1])
+    ):
+      commands[-1][-1] = f"{commands[-1][-1]}&{tokens[idx + 1]}"
+      idx += 2
+      continue
+    if tok and set(tok) <= set(";&|"):
+      operators.append(tok)
+      commands.append([])
+    else:
+      commands[-1].append(tok)
+    idx += 1
+  return commands, operators
+
+
+def _split_shell_commands_lenient(line: str) -> list[list[str]]:
+  """Split a shell line into command token lists, falling back on bad quotes."""
+  parsed = _split_shell_line(line)
+  if parsed is not None:
+    return [cmd for cmd in parsed[0] if cmd]
+  return [
+      seg.split()
+      for seg in re.split(r"\s*(?:&&|\|\||\|&|;&|;;|[;&|])\s*", line)
+      if seg.strip()
+  ]
+
+
+def _is_dry_run_help_gate_fence(body: str) -> bool:
+  """Return True iff the fence pipes `views create-all --help` into a grep for `--dry-run` without `||` fallback."""
+  joined = body.replace("\\\n", " ")
+  saw_gate = False
+  for raw_line in joined.splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+      continue
+    parsed = _split_shell_line(line)
+    if parsed is None:
+      return False
+    commands, operators = parsed
+    help_indices = [
+        idx
+        for idx, cmd in enumerate(commands)
+        if (stripped := _strip_env_prefix(cmd))
+        and len(stripped) >= 4
+        and pathlib.Path(stripped[0]).name == "bq-agent-sdk"
+        and tuple(stripped[1:3]) == ("views", "create-all")
+        and "--help" in stripped[3:]
+    ]
+    if not help_indices:
+      return False
+    if any(op not in ("|", "&&") for op in operators):
+      return False
+    for idx in help_indices:
+      if idx >= len(operators) or operators[idx] != "|":
+        return False
+      checker = _strip_env_prefix(commands[idx + 1])
+      if not checker or pathlib.Path(checker[0]).name not in (
+          "grep",
+          "egrep",
+          "fgrep",
+          "rg",
+      ):
+        return False
+      args = checker[1:]
+      dd = args.index("--") if "--" in args else len(args)
+      inverted = any(
+          tok in ("-v", "--invert-match")
+          or (
+              tok.startswith("-")
+              and not tok.startswith("--")
+              and "v" in tok[1:]
+          )
+          for tok in args[:dd]
+      )
+      if inverted or "--dry-run" not in args:
+        return False
+      saw_gate = True
+  return saw_gate
+
+
 def _find_fenced_command_blocks(
     text: str, cmd: str, subcmd: tuple[str, ...]
 ) -> list[tuple[re.Match[str], list[list[str]]]]:
@@ -309,12 +409,8 @@ def _find_fenced_command_blocks(
       line = line.strip()
       if not line or line.startswith("#"):
         continue
-      for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", line):
-        try:
-          tokens = shlex.split(seg.strip(), comments=True)
-        except ValueError:
-          tokens = seg.split()
-        tokens = _strip_env_prefix(tokens)
+      for raw_tokens in _split_shell_commands_lenient(line):
+        tokens = _strip_env_prefix(raw_tokens)
         if (
             len(tokens) >= 1 + n_sub
             and pathlib.Path(tokens[0]).name == cmd
@@ -341,22 +437,10 @@ def _has_guarded_skill_symlink_install(text: str) -> bool:
       line = raw_line.strip()
       if not line or line.startswith("#"):
         continue
-      lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
-      lexer.whitespace_split = True
-      try:
-        tokens = list(lexer)
-      except ValueError:
+      parsed = _split_shell_line(line)
+      if parsed is None:
         return False
-      # Split into (commands, operators) while preserving all shlex shell
-      # control/separator tokens (`&&`, `||`, `;`, `|`, `&`, `|&`, `;&`, `;;`).
-      commands: list[list[str]] = [[]]
-      operators: list[str] = []
-      for tok in tokens:
-        if tok and set(tok) <= set(";&|"):
-          operators.append(tok)
-          commands.append([])
-        else:
-          commands[-1].append(tok)
+      commands, operators = parsed
       ln_indices = [
           idx
           for idx, cmd in enumerate(commands)
@@ -541,15 +625,8 @@ def _extract_doc_cli_flags(
       line = line.strip()
       if not line or line.startswith("#"):
         continue
-      for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", line):
-        seg = seg.strip()
-        if not seg:
-          continue
-        try:
-          tokens = shlex.split(seg, comments=True)
-        except ValueError:
-          tokens = seg.split()
-        tokens = _strip_env_prefix(tokens)
+      for raw_tokens in _split_shell_commands_lenient(line):
+        tokens = _strip_env_prefix(raw_tokens)
         if not tokens:
           continue
         cmd = pathlib.Path(tokens[0]).name
@@ -754,9 +831,10 @@ def test_views_create_all_split_into_preview_and_apply_fences():
       "Expected Step 1b `--help` hard-gate fence for `views create-all` in"
       f" references/streamlit.md, found {len(help_blocks)}"
   )
-  assert "--dry-run" in help_blocks[0][0].group(
-      2
-  ), "Step 1b hard-gate fence must check for `--dry-run`"
+  assert _is_dry_run_help_gate_fence(help_blocks[0][0].group(2)), (
+      "Step 1b hard-gate fence must pipe `views create-all --help` into grep"
+      " for `--dry-run` without a `||` fallback"
+  )
   assert len(exec_blocks) == 2, (
       "Expected two separate `bq-agent-sdk views create-all` execution fenced"
       " blocks in references/streamlit.md (Step 2a preview then Step 2b apply),"
@@ -1866,9 +1944,114 @@ def test_skill_md_pins_dry_run_help_hard_gate():
       text, "bq-agent-sdk", ("views", "create-all")
   )
   assert any(
-      all("--help" in call for call in calls) and "--dry-run" in match.group(2)
+      all("--help" in call for call in calls)
+      and _is_dry_run_help_gate_fence(match.group(2))
       for match, calls in blocks
-  ), "SKILL.md must include a `views create-all --help` hard gate checking `--dry-run`"
+  ), (
+      "SKILL.md must include a `views create-all --help` hard gate piping into"
+      " grep for `--dry-run` without a `||` fallback"
+  )
+
+
+@pytest.mark.parametrize(
+    ("fence_body", "expected"),
+    [
+        ("bq-agent-sdk views create-all --help | grep -q -- --dry-run\n", True),
+        (
+            ".venv/bin/bq-agent-sdk views create-all --help | grep -q --"
+            ' --dry-run && echo "DRY_RUN_OK"\n',
+            True,
+        ),
+        (
+            "bq-agent-sdk views create-all --help # verify --dry-run\n",
+            False,
+        ),
+        (
+            ".venv/bin/bq-agent-sdk views create-all --help | grep -q --"
+            ' --dry-run || echo "DRY_RUN_OK"\n',
+            False,
+        ),
+        (
+            "bq-agent-sdk views create-all --help; grep -q -- --dry-run\n",
+            False,
+        ),
+        (
+            "bq-agent-sdk views create-all --help & grep -q -- --dry-run\n",
+            False,
+        ),
+        (
+            "bq-agent-sdk views create-all --help | grep -qv -- --dry-run\n",
+            False,
+        ),
+        (
+            "bq-agent-sdk views create-all --help | grep -q -- --format\n",
+            False,
+        ),
+    ],
+    ids=[
+        "skill-md-pipe",
+        "streamlit-pipe-and-echo",
+        "comment-only-dry-run",
+        "or-echo-fallback",
+        "semicolon-not-piped",
+        "background-amp-not-piped",
+        "inverted-grep",
+        "wrong-flag-grep",
+    ],
+)
+def test_dry_run_help_gate_helper_discriminates(fence_body, expected):
+  assert _is_dry_run_help_gate_fence(fence_body) is expected
+
+
+def test_fenced_command_parser_splits_background_and_pipe_amp(tmp_path):
+  amp_md = (
+      "```bash\n"
+      "bqaa seed-events --dry-run & bqaa seed-events --project-id p"
+      " --dataset-id d\n"
+      "```\n"
+  )
+  amp_blocks = _find_fenced_command_blocks(amp_md, "bqaa", ("seed-events",))
+  assert len(amp_blocks) == 1
+  assert len(amp_blocks[0][1]) == 2
+  assert "--dry-run" in amp_blocks[0][1][0]
+  assert "--dry-run" not in amp_blocks[0][1][1]
+
+  pipe_amp_md = (
+      "```bash\n"
+      "true |& bqaa seed-events --project-id p --dataset-id d\n"
+      "```\n"
+  )
+  pipe_amp_blocks = _find_fenced_command_blocks(
+      pipe_amp_md, "bqaa", ("seed-events",)
+  )
+  assert len(pipe_amp_blocks) == 1
+  assert pipe_amp_blocks[0][1] == [["--project-id", "--dataset-id"]]
+
+  # FD redirection `2>&1` must not split a single invocation on `&`.
+  fd_redir_md = (
+      "```bash\n"
+      "bq-agent-sdk views create-all --project-id p 2>&1 --dry-run\n"
+      "```\n"
+  )
+  fd_blocks = _find_fenced_command_blocks(
+      fd_redir_md, "bq-agent-sdk", ("views", "create-all")
+  )
+  assert len(fd_blocks) == 1
+  assert fd_blocks[0][1] == [["--project-id", "--dry-run"]]
+
+  bad_doc = tmp_path / "amp_flags.md"
+  bad_doc.write_text(
+      "```bash\n"
+      "true & bq-agent-sdk views create-all --bogus-amp-flag\n"
+      "true |& bq-agent-sdk doctor --bogus-pipe-amp-flag\n"
+      "```\n",
+      encoding="utf-8",
+  )
+  extracted = _extract_doc_cli_flags([bad_doc])
+  assert (
+      "--bogus-amp-flag" in extracted[("bq-agent-sdk", ("views", "create-all"))]
+  )
+  assert "--bogus-pipe-amp-flag" in extracted[("bq-agent-sdk", ("doctor",))]
 
 
 @pytest.mark.parametrize(
@@ -1886,8 +2069,8 @@ def test_skill_md_pins_dry_run_help_hard_gate():
             True,
         ),
         (
-            "Review the preview (e.g. row counts) and obtain explicit user"
-            " approval before running.",
+            "Review the preview and obtain explicit user approval (e.g. in"
+            " chat) before running.",
             True,
         ),
         (
@@ -1902,6 +2085,12 @@ def test_skill_md_pins_dry_run_help_hard_gate():
         ("No approval is required before running the write command.", False),
         ("Never wait for explicit user approval before running.", False),
         ("Don't obtain explicit user approval before running.", False),
+        ("Don\u2019t wait for explicit user approval before running.", False),
+        (
+            "Asking for explicit user approval is not necessary before"
+            " running.",
+            False,
+        ),
         (
             "Run without user approval before running the write command.",
             False,
@@ -1926,6 +2115,8 @@ def test_skill_md_pins_dry_run_help_hard_gate():
         "no-approval-required",
         "never-wait",
         "dont-obtain",
+        "curly-apostrophe-dont-wait",
+        "approval-not-necessary",
         "without-approval",
         "approval-not-required",
         "after-running",
@@ -2165,6 +2356,7 @@ def test_doc_accuracy_claims_match_source_contracts():
       "attributes": {"LLM_RESPONSE", "TOOL_COMPLETED"},
       "content_parts": set(),
   }
+  skipped_by_col: dict[str, set[str]] = {}
   for col, want_skipped in expected_skipped.items():
     vm = ViewManager(
         project_id="p",
@@ -2180,34 +2372,79 @@ def test_doc_accuracy_claims_match_source_contracts():
     assert (
         skipped == want_skipped
     ), f"Unexpected skipped ADK views for denied_columns=({col!r},): {skipped}"
+    skipped_by_col[col] = skipped
+    if col == "attributes":
+      for et in adk_event_types - skipped:
+        sql = vm.get_view_sql(et)
+        assert not re.search(
+            r"\battributes\b", sql
+        ), f"Expected {et} SQL to omit `attributes` when denied"
+
+  total_adk = len(adk_event_types)
+  content_n = len(skipped_by_col["content"])
+  latency_n = len(skipped_by_col["latency_ms"])
+  attr_n = len(skipped_by_col["attributes"])
+  assert len(skipped_by_col["content_parts"]) == 0
 
   skill_text = SKILL_MD.read_text(encoding="utf-8")
   ref_text = STREAMLIT_REF.read_text(encoding="utf-8")
-  for name, doc_text in (
-      ("SKILL.md", skill_text),
-      ("references/streamlit.md", ref_text),
+  for name, doc_text, expected_select_star_count in (
+      ("SKILL.md", skill_text, 1),
+      ("references/streamlit.md", ref_text, 2),
   ):
+    collapsed = re.sub(r"\s+", " ", doc_text)
     assert (
-        "all 4 default views read `content` and `attributes`" in doc_text
-    ), f"{name} must state all 4 default ADK views read content & attributes"
-    assert "`--denied-column attributes`" in doc_text
+        f"all {content_n} default views read `content` and `attributes`"
+        in collapsed
+    ), f"{name} must state all {content_n} default ADK views read content & attributes"
     assert (
-        "physically absent from the table schema" in doc_text
-    ), f"{name} must qualify Web SELECT * fallback to physically absent columns"
+        f"{attr_n}/{total_adk} — `llm_responses` and `tool_completions`"
+        in collapsed
+    ), f"{name} must state {attr_n}/{total_adk} views read event-specific attributes"
     assert (
-        "policy tags" in doc_text.lower()
-    ), f"{name} must note column-level policy tags reject SELECT *"
+        f"{latency_n}/{total_adk} read `latency_ms`" in collapsed
+    ), f"{name} must state {latency_n}/{total_adk} views read latency_ms"
+    assert "`--denied-column attributes`" in collapsed
+    prose_only = re.sub(r"\s+", " ", _FENCED_BLOCK_RE.sub(" ", doc_text))
+    select_stars = list(
+        re.finditer(r"Web dashboard uses `SELECT \*`", prose_only)
+    )
+    assert len(select_stars) == expected_select_star_count, (
+        f"Expected {expected_select_star_count} Web `SELECT *` prose"
+        f" discussions in {name}, found {len(select_stars)}"
+    )
+    for m in select_stars:
+      window = prose_only[m.start() : m.start() + 360]
+      assert (
+          "physically absent from the table schema" in window
+      ), f"{name} `SELECT *` note must qualify fallback to physically absent columns"
+      assert (
+          "policy tags" in window.lower()
+          and "`SELECT *` fails with `Access Denied`" in window
+      ), f"{name} `SELECT *` note must warn policy tags fail with Access Denied"
     assert "timestamp`-partitioned" in doc_text
     assert "_PARTITIONTIME" in doc_text
     assert (
         "defaulting `<LOCATION>` to `US`" not in doc_text
     ), f"{name} must not blindly default bq mk --dataset location to US"
 
-  # 2. MCP App mock fallback triggers on any non-production NODE_ENV.
+  # 2. MCP App mock fallback triggers on any non-production NODE_ENV and fails
+  #    fast in production when BQAA_PROJECT is unset and BQAA_MOCK !== "1".
   mcp_server = (ROOT / "dashboards" / "mcp_app" / "server.ts").read_text(
       encoding="utf-8"
   )
-  assert 'process.env.NODE_ENV !== "production"' in mcp_server
+  mock_line = re.search(r"^\s*mock:\s*(.+?),\s*$", mcp_server, re.M)
+  assert mock_line and re.fullmatch(
+      r'process\.env\.BQAA_MOCK === "1" \|\| \(!process\.env\.BQAA_PROJECT'
+      r' && process\.env\.NODE_ENV !== "production"\)',
+      mock_line.group(1),
+  ), f"Unexpected CONFIG.mock rule in dashboards/mcp_app/server.ts: {mock_line}"
+  assert re.search(
+      r'if\s*\(\s*process\.env\.NODE_ENV === "production"'
+      r" && !process\.env\.BQAA_PROJECT"
+      r' && process\.env\.BQAA_MOCK !== "1"\s*\)\s*\{[^}]*process\.exit\(1\)',
+      mcp_server,
+  ), "Missing production fail-fast process.exit(1) guard in server.ts"
   assert "development mode only" not in skill_text
   assert "non-`production`" in skill_text
 
