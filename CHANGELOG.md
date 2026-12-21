@@ -71,6 +71,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Embedding index keeps response-only events' text (#845)** —
+  `EmbeddingSearchClient.build_embeddings_index()` kept events whose content
+  has only a `response` (no `text_summary`), but stored and embedded their
+  `text_summary`, so those rows got NULL content. Both the `AI.EMBED` and the
+  legacy `ML.GENERATE_EMBEDDING` paths now store and embed the `text_summary`
+  and fall back to the `response`, the same value the row filter checks.
+  Rebuild the index to refresh existing rows.
+
 - **Claude Code hook counts transcript token usage once per message** —
   Claude Code writes one transcript line per content block and repeats the
   message's `usage` on each, so `Stop` and `SubagentStop` rows could report
