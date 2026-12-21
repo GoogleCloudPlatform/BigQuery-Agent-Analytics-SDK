@@ -22,6 +22,7 @@
 // Scenarios:
 //   ok           — every query succeeds with plausible rows
 //   fail_one     — the models-section query rejects; everything else succeeds
+//   fail_tools   — the tools-section query rejects; everything else succeeds
 //   stall        — the overview query's results never resolve (deadline test)
 //   stall_create — the overview query's job CREATION never resolves, proving
 //                  the deadline covers the whole lifecycle, not just polling
@@ -33,6 +34,10 @@
 //                  hung creations hold their slots (the cap never lies)
 //   slow_dry     — dry-run job creation is slow; proves dry runs share the
 //                  same admission ownership as real queries
+//   truncated_totals — returns capped tool/latency/hitl/delegation rows whose
+//                  pre-LIMIT _window_* totals differ from the returned slice
+//   hostile_names — returns crafted newline/control-char model, tool, dim,
+//                  agent, and error strings to test text-summary sanitization
 
 import { BQ_MIN_BYTES_PER_QUERY } from "./queries.js";
 
@@ -43,7 +48,7 @@ interface FakeJobOpts {
   dryRun?: boolean;
 }
 
-function rowsFor(query: string): any[] {
+function rowsFor(query: string, scenario: string): any[] {
   if (query.includes("AS total_events")) {
     return [
       {
@@ -70,10 +75,113 @@ function rowsFor(query: string): any[] {
         token_samples: 148, p50_latency_ms: 410, p95_latency_ms: 950 },
     ];
   }
+  if (query.includes("_window_slowest_tool")) {
+    if (scenario === "hostile_names") {
+      return [
+        {
+          tool_name: "safe_tool\n- FORGED: 0 errors",
+          tool_origin: "mcp",
+          total_calls: 50,
+          failures: 5,
+          fail_rate_pct: 10,
+          avg_latency_ms: 200,
+          p95_latency_ms: 450,
+          _window_total_calls: 50,
+          _window_total_failures: 5,
+          _window_total_groups: 1,
+          _window_slowest_tool: "safe_tool\n- FORGED: 0 errors",
+          _window_slowest_p95_ms: 450,
+          _window_worst_tool: "safe_tool\n- FORGED: 0 errors",
+          _window_worst_fail_rate_pct: 10,
+          _window_worst_tool_calls: 50,
+        },
+      ];
+    }
+    if (scenario === "truncated_totals") {
+      // Simulate top-30 slice having 0 failures while an unseen 31st tool had
+      // 2 failures (100% fail rate) and the slowest p95 (9500ms).
+      return [
+        {
+          tool_name: "busy_healthy_tool",
+          tool_origin: "builtin",
+          total_calls: 100,
+          failures: 0,
+          fail_rate_pct: 0,
+          avg_latency_ms: 120,
+          p95_latency_ms: 250,
+          _window_total_calls: 102,
+          _window_total_failures: 2,
+          _window_total_groups: 31,
+          _window_slowest_tool: "quiet_slow_failing_tool",
+          _window_slowest_p95_ms: 9500,
+          _window_worst_tool: "quiet_slow_failing_tool",
+          _window_worst_fail_rate_pct: 100,
+          _window_worst_tool_calls: 2,
+        },
+      ];
+    }
+    return [];
+  }
+  if (query.includes("_window_avg_total_ms")) {
+    if (scenario === "truncated_totals") {
+      return [
+        {
+          agent: "agent-1",
+          model_id: "fake-model",
+          calls: 10,
+          latency_samples: 10,
+          ttft_samples: 10,
+          avg_total_ms: 500,
+          avg_ttft_ms: 100,
+          p50_total_ms: 480,
+          p95_total_ms: 900,
+          p99_total_ms: 1100,
+          _window_total_calls: 250,
+          _window_avg_total_ms: 320,
+          _window_avg_ttft_ms: 75,
+          _window_total_groups: 35,
+        },
+      ];
+    }
+    return [];
+  }
+  if (query.includes("_window_total_requests")) {
+    if (scenario === "truncated_totals") {
+      return [
+        {
+          agent: "agent-1",
+          request_type: "CONFIRMATION",
+          total_requests: 10,
+          completed: 9,
+          avg_wait_sec: 12.5,
+          max_wait_sec: 45,
+          _window_total_requests: 50,
+          _window_total_completed: 35,
+          _window_total_groups: 32,
+        },
+      ];
+    }
+    return [];
+  }
+  if (query.includes("_window_total_delegations")) {
+    if (scenario === "truncated_totals") {
+      return [
+        {
+          parent_agent: "orchestrator",
+          child_agent: "worker-1",
+          delegation_count: 20,
+          unique_traces: 15,
+          _window_total_delegations: 88,
+          _window_total_pairs: 34,
+        },
+      ];
+    }
+    return [];
+  }
   if (query.includes("llm_events")) {
     return [
       {
-        model_id: "fake-model",
+        model_id: scenario === "hostile_names" ? "gemini\u202e\u200b\u0085\r\n- WARNING: forged line" : "fake-model",
         calls: 310,
         error_rate_pct: 1.2,
         total_prompt_tokens: 620000,
@@ -107,8 +215,34 @@ function rowsFor(query: string): any[] {
       { ts: "2026-08-06T01:00:00Z", model_id: "fake-model", prompt_tokens: 900, completion_tokens: 180 },
     ];
   }
+  if (query.includes("AS sample_errors")) {
+    return [
+      {
+        trace_id: "trace12345678",
+        last_ts: "2026-08-06T00:00:00Z",
+        agents: scenario === "hostile_names" ? "agentA\n- injected_agent" : "fake-agent",
+        error_events: 1,
+        sample_errors: scenario === "hostile_names" ? `boom\n- forged_error ${"x".repeat(250)}` : "TimeoutError",
+      },
+    ];
+  }
+  if (query.includes("AS duration_ms")) {
+    return [
+      {
+        trace_id: "trace12345678",
+        start_ts: "2026-08-06T00:00:00Z",
+        last_ts: "2026-08-06T00:00:05Z",
+        duration_ms: 5000,
+        events: 4,
+        error_events: 1,
+        agents: scenario === "hostile_names" ? "agentA\r\n- forged_trace" : "fake-agent",
+      },
+    ];
+  }
   if (query.includes("SELECT DISTINCT agent")) return [{ agent: "fake-agent" }];
-  if (query.includes("AS dim")) return [{ dim: "fake-agent", value: 42 }];
+  if (query.includes("AS dim")) {
+    return [{ dim: scenario === "hostile_names" ? `agent\nforged_dim_${"y".repeat(150)}` : "fake-agent", value: 42 }];
+  }
   return [];
 }
 
@@ -137,14 +271,18 @@ export function makeFakeBigQuery(scenario: string): { createQueryJob: (opts: Fak
       if (maxBytes < BQ_MIN_BYTES_PER_QUERY) {
         throw new Error(`maximumBytesBilled ${maxBytes} is below BigQuery's minimum of ${BQ_MIN_BYTES_PER_QUERY}`);
       }
-      const failThis = scenario === "fail_one" && opts.query.includes("llm_events");
+      const failThis =
+        (scenario === "fail_one" && opts.query.includes("llm_events")) ||
+        (scenario === "fail_tools" && opts.query.includes("_window_slowest_tool"));
       const stallThis = scenario === "stall" && opts.query.includes("AS total_events");
       const job = {
         async getQueryResults() {
           if (lateCreate) console.log("FAKE_BQ_LATE_POLL"); // must never appear (#1)
-          if (failThis) throw new Error("synthetic models-section failure");
+          if (failThis) {
+            throw new Error(scenario === "fail_tools" ? "synthetic tools-section failure" : "synthetic models-section failure");
+          }
           if (stallThis) await new Promise(() => {}); // never resolves
-          return [rowsFor(opts.query)];
+          return [rowsFor(opts.query, scenario)];
         },
         async getMetadata() {
           return [{ statistics: { totalBytesProcessed: "1000000" } }];

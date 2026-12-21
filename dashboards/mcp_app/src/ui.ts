@@ -21,7 +21,7 @@
 // open-disclosure keys, both purely presentational.
 
 import { WIDGET_MEASURES } from "./queries.js";
-import type { DashboardData, TimeBucket } from "./types.js";
+import type { AskResult, DashboardData, TimeBucket, TraceListRow } from "./types.js";
 
 // Disclosure keys default to a per-view namespace; the app tells us which
 // view is active without this module knowing view state.
@@ -93,11 +93,42 @@ export function csvButton(filename: string, get: () => { head: string[]; rows: s
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+// #636: Buckets are truncated in UTC on the server — label them in UTC so
+// dates never shift for negative-offset viewers and half-hour offsets never
+// display fabricated :00 local hours.
 export function bucketLabel(iso: string, granularity: "hour" | "day"): string {
   const d = new Date(iso);
-  const md = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
-  if (granularity === "day") return md;
-  return `${md}, ${String(d.getHours()).padStart(2, "0")}:00`;
+  if (Number.isNaN(d.getTime())) return iso;
+  const md = `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+  if (granularity === "day") return `${md} UTC`;
+  return `${md}, ${String(d.getUTCHours()).padStart(2, "0")}:00 UTC`;
+}
+
+// #636: Shared MCP tool-result error extraction so embedded views surface
+// quota/admission errors instead of silently treating failures as empty data.
+export function toolResultError(result: any): string | null {
+  if (!result?.isError) return null;
+  const text = (result.content ?? [])
+    .filter((c: any) => c?.type === "text" && typeof c.text === "string" && c.text.trim())
+    .map((c: any) => c.text.trim())
+    .join(" ");
+  return text || "Tool call failed";
+}
+
+export function validateTraceListRows(rows: unknown): TraceListRow[] {
+  if (!Array.isArray(rows)) throw new Error("no trace list in tool result");
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || typeof (row as any).trace_id !== "string" || typeof (row as any).start_ts !== "string") {
+      throw new Error("malformed trace row in tool result");
+    }
+  }
+  return rows as TraceListRow[];
+}
+
+export function extractTraceListRows(result: any): TraceListRow[] {
+  const err = toolResultError(result);
+  if (err) throw new Error(err);
+  return validateTraceListRows(result?.structuredContent?.data);
 }
 
 // ---------------------------------------------------------------- DOM utils
@@ -125,7 +156,13 @@ export function svgEl<K extends keyof SVGElementTagNameMap>(
 
 // ---------------------------------------------------------------- tooltip
 
-const tooltipEl = document.getElementById("tooltip") as HTMLDivElement;
+let tooltipEl: HTMLDivElement | null = null;
+function getTooltipEl(): HTMLDivElement | null {
+  if (!tooltipEl && typeof document !== "undefined") {
+    tooltipEl = document.getElementById("tooltip") as HTMLDivElement | null;
+  }
+  return tooltipEl;
+}
 
 export interface TooltipRow {
   name: string;
@@ -134,8 +171,10 @@ export interface TooltipRow {
 }
 
 export function showTooltip(title: string, rows: TooltipRow[], clientX: number, clientY: number): void {
-  tooltipEl.replaceChildren();
-  tooltipEl.appendChild(el("div", "tt-title", title));
+  const tip = getTooltipEl();
+  if (!tip) return;
+  tip.replaceChildren();
+  tip.appendChild(el("div", "tt-title", title));
   for (const r of rows) {
     const row = el("div", "tt-row");
     const key = el("span", "tt-key");
@@ -143,20 +182,21 @@ export function showTooltip(title: string, rows: TooltipRow[], clientX: number, 
     row.appendChild(key);
     row.appendChild(el("span", "tt-val", r.value));
     row.appendChild(el("span", "tt-name", r.name));
-    tooltipEl.appendChild(row);
+    tip.appendChild(row);
   }
-  tooltipEl.hidden = false;
-  const rect = tooltipEl.getBoundingClientRect();
+  tip.hidden = false;
+  const rect = tip.getBoundingClientRect();
   let x = clientX + 14;
   let y = clientY + 14;
   if (x + rect.width > window.innerWidth - 8) x = clientX - rect.width - 14;
   if (y + rect.height > window.innerHeight - 8) y = clientY - rect.height - 14;
-  tooltipEl.style.left = `${Math.max(4, x)}px`;
-  tooltipEl.style.top = `${Math.max(4, y)}px`;
+  tip.style.left = `${Math.max(4, x)}px`;
+  tip.style.top = `${Math.max(4, y)}px`;
 }
 
 export function hideTooltip(): void {
-  tooltipEl.hidden = true;
+  const tip = getTooltipEl();
+  if (tip) tip.hidden = true;
 }
 
 // ---------------------------------------------------------------- scales
@@ -231,8 +271,9 @@ export function lineChart(
   base.setAttribute("class", "baseline");
   svg.appendChild(base);
 
-  // x ticks — at most 6
-  const step = Math.max(1, Math.ceil(n / 6));
+  // x ticks — width-aware density, at most 6, so UTC labels never collide
+  const maxXTicks = Math.min(6, Math.max(2, Math.floor(pw / (opts.granularity === "hour" ? 96 : 68))));
+  const step = Math.max(1, Math.ceil(n / maxXTicks));
   for (let i = 0; i < n; i += step) {
     const label = svgEl("text", { x: x(i), y: H - 6, "text-anchor": "middle" });
     label.textContent = bucketLabel(buckets[i].ts, opts.granularity);
@@ -425,7 +466,8 @@ export function stackedColumns(
   base.setAttribute("class", "baseline");
   svg.appendChild(base);
 
-  const tickStep = Math.max(1, Math.ceil(n / 6));
+  const maxXTicks = Math.min(6, Math.max(2, Math.floor(pw / (opts.granularity === "hour" ? 96 : 68))));
+  const tickStep = Math.max(1, Math.ceil(n / maxXTicks));
   for (let i = 0; i < n; i += tickStep) {
     const label = svgEl("text", { x: m.left + band * i + band / 2, y: H - 6, "text-anchor": "middle" });
     label.textContent = bucketLabel(buckets[i].ts, opts.granularity);
@@ -700,8 +742,25 @@ export function statefulDetails(cls: string, summaryText: string, key: string): 
   return details;
 }
 
-export function dataTable(dt: ChartData, stateKey?: string): HTMLElement {
-  const details = statefulDetails("data-table", "Show data", stateKey ?? `${viewKey()}:${dt.head.join("|")}`);
+export function delegationSubtitle(returnedCount: number, totalPairs: number, chartLimit = 12): string {
+  const base = "parent → child span relationships";
+  const effectiveTotal = Math.max(totalPairs, returnedCount);
+  const chartTruncated = returnedCount > chartLimit;
+  const tableTruncated = effectiveTotal > returnedCount;
+  if (chartTruncated && tableTruncated) {
+    return `${base} (chart shows top ${chartLimit}; table & CSV show top ${returnedCount} of ${fmtInt(effectiveTotal)} pairs)`;
+  }
+  if (chartTruncated) {
+    return `${base} (chart shows top ${chartLimit} of ${fmtInt(effectiveTotal)} pairs; table & CSV include all ${fmtInt(returnedCount)})`;
+  }
+  if (tableTruncated) {
+    return `${base} (showing top ${returnedCount} of ${fmtInt(effectiveTotal)} pairs)`;
+  }
+  return base;
+}
+
+export function dataTable(dt: ChartData, stateKey?: string, summaryText = "Show data"): HTMLElement {
+  const details = statefulDetails("data-table", summaryText, stateKey ?? `${viewKey()}:${dt.head.join("|")}`);
   const scroll = el("div", "table-scroll");
   const t = el("table");
   const thead = el("thead");
@@ -753,5 +812,81 @@ export function chartCard(
   const body = el("div");
   card.appendChild(body);
   return { card, body };
+}
+
+// ---------------------------------------------------------------- ask card
+
+// Minimal, injection-safe renderer for the API's markdown-ish answers:
+// headings, bullets, **bold**, `code` — everything else is plain text.
+export function renderAnswer(text: string): HTMLElement {
+  const wrap = el("div", "ans");
+  for (const rawLine of text.split("\n")) {
+    let line = rawLine.trimEnd();
+    if (!line.trim()) continue;
+    let cls = "ans-p";
+    if (/^#{2,4} /.test(line)) {
+      cls = "ans-h";
+      line = line.replace(/^#{2,4} /, "");
+    } else if (/^\s*[-*] /.test(line)) {
+      cls = "ans-li";
+      line = line.replace(/^\s*[-*] /, "");
+    }
+    const p = el("div", cls);
+    for (const tok of line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)) {
+      if (tok.startsWith("**") && tok.endsWith("**")) p.appendChild(el("strong", undefined, tok.slice(2, -2)));
+      else if (tok.startsWith("`") && tok.endsWith("`")) p.appendChild(el("code", undefined, tok.slice(1, -1)));
+      else if (tok) p.appendChild(document.createTextNode(tok));
+    }
+    wrap.appendChild(p);
+  }
+  return wrap;
+}
+
+export function fmtCell(v: unknown): string {
+  if (v == null) return "—";
+  if (typeof v === "number") {
+    if (Number.isInteger(v)) return v.toLocaleString("en-US");
+    return Math.abs(v) < 1 ? v.toFixed(4) : v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  }
+  return String(v);
+}
+
+export function renderAskExchangeCard(ex: AskResult, onFollowup: (question: string) => void): HTMLElement {
+  const card = el("div", "card span-full ask-exchange");
+  card.appendChild(el("div", "ask-q", ex.question));
+  if (ex.steps.length) card.appendChild(el("div", "sub", `${ex.steps.length} analysis steps · ${ex.steps.slice(0, 3).join(" · ")}`));
+  if (ex.scope && ex.scope.verified === false) {
+    card.appendChild(el("div", "empty error", "Scope not verified — the generated SQL may cover a different slice than the label."));
+  }
+  card.appendChild(renderAnswer(ex.answer));
+  if (ex.sql) {
+    const det = statefulDetails("data-table", "Generated SQL", `ask-sql:${ex.question}`);
+    const pre = el("pre", "ask-sql");
+    pre.textContent = ex.sql;
+    det.appendChild(pre);
+    card.appendChild(det);
+  }
+  if (ex.rows.length) {
+    const cols = ex.schema.length ? ex.schema : Object.keys(ex.rows[0]);
+    card.appendChild(
+      dataTable(
+        {
+          head: cols,
+          rows: ex.rows.slice(0, 30).map((r) => cols.map((c) => fmtCell((r as Record<string, unknown>)[c]))),
+        },
+        `ask-data:${ex.question}`, // #22(r5): per-exchange, not per-column-shape
+      ),
+    );
+  }
+  if (ex.followups.length) {
+    const chips = el("div", "ask-hints");
+    for (const f of ex.followups) {
+      const chip = el("button", "chip-btn", f);
+      chip.addEventListener("click", () => onFollowup(f));
+      chips.appendChild(chip);
+    }
+    card.appendChild(chips);
+  }
+  return card;
 }
 

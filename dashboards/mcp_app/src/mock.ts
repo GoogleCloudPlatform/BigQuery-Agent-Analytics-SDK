@@ -19,7 +19,14 @@
 // Browser-safe: no Node APIs.
 
 import { sqlStringLiteral } from "./sqltext.js";
-import { isErrorEvent, widgetSpecError } from "./queries.js";
+import {
+  extractDelegationStats,
+  extractHitlStats,
+  extractLatencyStats,
+  extractToolStats,
+  isErrorEvent,
+  widgetSpecError,
+} from "./queries.js";
 import type {
   AgentLatencyRow,
   AskResult,
@@ -77,8 +84,11 @@ export function mockDashboard(
         agents: 0, users: 0, p95_latency_ms: null, last_event_ts: null,
       },
       prevOverview: null,
-      timeseries: [], latencyByAgent: [], toolStats: [],
-      modelComparison: [], topSessions: [], hitl: [], delegation: [],
+      timeseries: [], latencyByAgent: [], latencyTotals: extractLatencyStats([]).totals,
+      toolStats: [], toolTotals: extractToolStats([]).totals,
+      modelComparison: [], topSessions: [],
+      hitl: [], hitlTotals: extractHitlStats([]).totals,
+      delegation: [], delegationTotals: extractDelegationStats([]).totals,
       agentsList: AGENTS,
       costBuckets: [],
       cost_buckets_truncated: false,
@@ -280,11 +290,15 @@ export function mockDashboard(
     },
     timeseries,
     latencyByAgent,
+    latencyTotals: extractLatencyStats(latencyByAgent).totals,
     toolStats,
+    toolTotals: extractToolStats(toolStats).totals,
     modelComparison,
     topSessions,
     hitl,
+    hitlTotals: extractHitlStats(hitl).totals,
     delegation,
+    delegationTotals: extractDelegationStats(delegation).totals,
     agentsList: AGENTS,
     costBuckets,
     cost_buckets_truncated: false, // the mock series is always complete
