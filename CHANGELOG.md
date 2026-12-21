@@ -100,8 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overlap. The closest match now ignores NULL distances. A golden question
   left with only NULL distances (its own embedding failed) counts as
   uncovered, with no `closest_production`, a warning, and the count in
-  `details["null_distance_count"]`. Production questions whose embedding
-  failed are counted in the same query and reported in
+  `details["null_distance_count"]`. Production rows whose embedding failed
+  are counted in the same query (before deduplication) and reported in
   `details["failed_production_embedding_count"]` with a warning, so a burst
   of production failures no longer passes as real drift. When every
   distance is NULL, `compute_drift` still falls back to keyword overlap

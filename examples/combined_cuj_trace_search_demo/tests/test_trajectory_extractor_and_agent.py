@@ -835,23 +835,33 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             r"(?m)^TOOL_RES: issue_refund -> .+$",
             turn["ablation"]["s3_text"],
         )
-        self.assertEqual(len(refund_lines), 1)
-        self.assertRegex(
-            refund_lines[0],
-            r"order_id=ORD-8841 .*error_code=CARD_EXPIRED .*ok=False$",
+        self.assertEqual(len(refund_lines), 1, turn["ablation"]["s3_text"])
+        refund_tokens = refund_lines[0].split()
+        self.assertIn("order_id=ORD-8841", refund_tokens)
+        self.assertIn("error_code=CARD_EXPIRED", refund_tokens)
+        self.assertIn("ok=False", refund_tokens)
+        # Priority tail keys (error_code, ok, ...) follow the other fields, so
+        # head/tail clamping keeps them; later tail keys may follow ok.
+        order_at = refund_tokens.index("order_id=ORD-8841")
+        self.assertLess(
+            order_at, refund_tokens.index("error_code=CARD_EXPIRED")
         )
+        self.assertLess(order_at, refund_tokens.index("ok=False"))
       self.assertEqual(scn2["error_summary"], "CARD_EXPIRED")
       self.assertEqual(scn3["error_summary"], scn2["error_summary"])
       scn2_agent = agent_by_id[scn2_id]
       scn3_agent = agent_by_id[scn3_id]
-      self.assertTrue(scn2_agent.startswith("Refund failed with CARD_EXPIRED"))
-      self.assertNotIn("refund has been processed", scn2_agent)
-      self.assertIn("ORD-8841", scn2_agent)
-      self.assertTrue(
-          scn3_agent.startswith("Great news -- your refund has been processed")
+      scn2_prefix = "Refund failed with CARD_EXPIRED"
+      scn3_prefix = "Great news -- your refund has been processed"
+      self.assertRegex(scn2_agent, rf"^{re.escape(scn2_prefix)}")
+      self.assertNotIn("refund has been processed", scn2_agent.lower())
+      self.assertRegex(scn2_agent, r"\bORD-8841\b")
+      self.assertRegex(
+          scn3_agent,
+          rf"^{re.escape(scn3_prefix)}",
       )
       self.assertNotIn("card_expired", scn3_agent.lower())
-      self.assertIn("ORD-8841", scn3_agent)
+      self.assertRegex(scn3_agent, r"\bORD-8841\b")
       self.assertNotEqual(scn2_agent, scn3_agent)
       scn5 = next(
           t
