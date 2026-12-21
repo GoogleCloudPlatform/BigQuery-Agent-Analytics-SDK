@@ -189,15 +189,25 @@ export function classifyStandaloneAuthFailure(
       ? { action: "banner", note: `${note} Showing previously loaded data.` }
       : { action: "login", note };
   }
-  if (status === 401 || /unauthorized|401/i.test(detail)) {
+  if (status === 401 || (status == null && /\b(?:unauthorized|401)\b/i.test(detail))) {
     return { action: "login", note: "" };
   }
   return { action: "error", note: detail };
 }
 
+// Clears the standalone login gate while preserving pendingAgent (used right
+// after POST /auth/login or a Traces 200 so a pending #agent=... retry stays intact).
 export function applyStandaloneDashboardSuccess(state: StandaloneAuthState): void {
   state.authRequired = false;
   state.authPromptNote = "";
+}
+
+// Clears both the login gate and any superseded pendingAgent when an
+// authoritative dashboard payload (host push or completed refresh) is published.
+export function applyAuthoritativeDashboardData(state: StandaloneAuthState): void {
+  state.authRequired = false;
+  state.authPromptNote = "";
+  state.pendingAgent = undefined;
 }
 
 export function applyStandaloneDashboardFailure(

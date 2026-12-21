@@ -17,12 +17,14 @@
 // UI primitive unit tests and minimal DOM smoke tests (#636).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { withScope } from "../src/ca.js";
 import { mockDashboard } from "../src/mock.js";
 import {
+  applyAuthoritativeDashboardData,
   applyStandaloneDashboardFailure,
   applyStandaloneDashboardSuccess,
   authFailureNote,
@@ -347,6 +349,81 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   // 5. /api/traces 429 classification mirrors dashboard behavior (login when no data, banner when loaded).
   assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", false).action, "login");
   assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", true).action, "banner");
+});
+
+test("authoritative dashboard push clears stale pendingAgent (specific & all-agents) while preserving newer pendingAgent (#636)", () => {
+  // 1. Failed widget refresh restores a specific agent; a newer authoritative host push clears it.
+  const specific = { authRequired: false, authPromptNote: "", pendingAgent: undefined };
+  applyStandaloneDashboardFailure(specific, 500, "tool error", null, true, "old_agent");
+  assert.equal(specific.pendingAgent, "old_agent");
+  applyAuthoritativeDashboardData(specific);
+  assert.equal(specific.pendingAgent, undefined, "authoritative dashboard push must clear stale specific pendingAgent");
+  assert.equal(specific.authRequired, false);
+
+  // 2. Failed widget refresh restores the empty all-agents sentinel (""); authoritative host push clears it too.
+  const allAgents = { authRequired: false, authPromptNote: "", pendingAgent: undefined };
+  applyStandaloneDashboardFailure(allAgents, 500, "tool error", null, true, "");
+  assert.equal(allAgents.pendingAgent, "");
+  applyAuthoritativeDashboardData(allAgents);
+  assert.equal(allAgents.pendingAgent, undefined, "authoritative dashboard push must clear stale all-agents sentinel");
+
+  // 3. Standalone login success clears authRequired while preserving pendingAgent for post-login refresh().
+  const loginState = { authRequired: true, authPromptNote: "Sign in", pendingAgent: "coder" };
+  applyStandaloneDashboardSuccess(loginState);
+  assert.equal(loginState.authRequired, false);
+  assert.equal(loginState.authPromptNote, "");
+  assert.equal(loginState.pendingAgent, "coder", "standalone login must preserve #agent=... for post-login refresh");
+
+  // 4. Restoring pushedAgent on an older failure must never overwrite a newer pendingAgent (including "").
+  const newerSpecific = { authRequired: false, authPromptNote: "", pendingAgent: "newer_agent" };
+  applyStandaloneDashboardFailure(newerSpecific, 500, "stale error", null, true, "old_agent");
+  assert.equal(newerSpecific.pendingAgent, "newer_agent");
+  const newerAll = { authRequired: false, authPromptNote: "", pendingAgent: "" };
+  applyStandaloneDashboardFailure(newerAll, 500, "stale error", null, true, "old_agent");
+  assert.equal(newerAll.pendingAgent, "");
+});
+
+test("classifyStandaloneAuthFailure honors known non-401 HTTP statuses and word boundaries (#636)", () => {
+  // Known non-401 HTTP statuses must NEVER trigger the Sign-in prompt even if detail mentions "unauthorized" or "401".
+  for (const [status, detail] of [
+    [500, "Google ADC error: unauthorized_client"],
+    [500, "Query exceeded limit: 1401946112 bytes billed"],
+    [403, "Access Denied: unauthorized on dataset"],
+    [502, "Upstream 401 gateway error"],
+    [429, "Rate limit exceeded (job 40123)"],
+  ]) {
+    const out = classifyStandaloneAuthFailure(status, detail, "30", true);
+    assert.equal(out.action, "error", `HTTP ${status} (${detail}) must stay error, not ${out.action}`);
+  }
+  assert.equal(classifyStandaloneAuthFailure(401, "Invalid token", null, true).action, "login");
+  // When HTTP status is unavailable (status === null), word-bounded 401/unauthorized still triggers login,
+  // while bare substrings inside larger numbers (e.g. byte counts) stay errors.
+  assert.equal(classifyStandaloneAuthFailure(null, "HTTP 401 Unauthorized", null, false).action, "login");
+  assert.equal(classifyStandaloneAuthFailure(null, "Query scanned 1401946112 bytes", null, true).action, "error");
+});
+
+test("mcp-app.ts wires post-login DOM teardown, authoritative push reset, traces recovery, and slowest-tool tiebreak (#636)", () => {
+  const src = readFileSync(path.join(root, "src", "mcp-app.ts"), "utf-8");
+  assert.match(
+    src,
+    /if \(res\.ok\) \{\s*applyStandaloneDashboardSuccess\(authState\);\s*loginDraft = "";\s*input\.value = "";\s*renderView\(\);\s*void refresh\(\);/,
+    "successful login must clear input.value and re-render view before post-login refresh()",
+  );
+  assert.match(
+    src,
+    /function setData\(d: DashboardData\): void \{\s*applyAuthoritativeDashboardData\(authState\);/,
+    "setData must clear both authRequired and any superseded pendingAgent",
+  );
+  assert.match(
+    src,
+    /const wasGated = authState\.authRequired;\s*applyStandaloneDashboardSuccess\(authState\);[\s\S]{0,120}if \(wasGated && !embedded && data == null\) void refresh\(\);/,
+    "traces 200 clearing an initial auth gate with data == null must trigger dashboard refresh()",
+  );
+  assert.match(
+    src,
+    /\.filter\(\(r\) => r\.p95_latency_ms != null\)\.sort\(compareSlowestTool\)\[0\]/,
+    "legacy renderTools fallback must use compareSlowestTool",
+  );
 });
 
 test("strict Ask rejection omits result-bearing step titles in both serialized payload and rendered card (#636)", () => {

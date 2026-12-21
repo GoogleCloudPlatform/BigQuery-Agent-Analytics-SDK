@@ -389,6 +389,15 @@ function compareCodePoints(a: string, b: string): number {
   return a.length - b.length;
 }
 
+export function compareSlowestTool(a: ToolStatRow, b: ToolStatRow): number {
+  return (
+    (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) ||
+    b.total_calls - a.total_calls ||
+    compareCodePoints(a.tool_name ?? "", b.tool_name ?? "") ||
+    compareCodePoints(a.tool_origin ?? "", b.tool_origin ?? "")
+  );
+}
+
 export function compareWorstTool(a: ToolStatRow, b: ToolStatRow): number {
   const rateA = a.total_calls > 0 ? a.failures / a.total_calls : a.fail_rate_pct / 100;
   const rateB = b.total_calls > 0 ? b.failures / b.total_calls : b.fail_rate_pct / 100;
@@ -432,13 +441,7 @@ export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals:
   const failures = rows.reduce((a, r) => a + (Number(r.failures) || 0), 0);
   const slowest = [...rows]
     .filter((r) => r.p95_latency_ms != null)
-    .sort(
-      (a, b) =>
-        (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) ||
-        b.total_calls - a.total_calls ||
-        compareCodePoints(a.tool_name ?? "", b.tool_name ?? "") ||
-        compareCodePoints(a.tool_origin ?? "", b.tool_origin ?? ""),
-    )[0];
+    .sort(compareSlowestTool)[0];
   const worst = [...rows].sort(compareWorstTool)[0];
   return {
     rows,

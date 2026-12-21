@@ -20,6 +20,7 @@ import { test } from "node:test";
 import {
   buildDashboardSql,
   buildTraceSql,
+  compareSlowestTool,
   MODEL_EXPR,
   PROMPT_TOK_EXPR,
   COMPLETION_TOK_EXPR,
@@ -906,6 +907,37 @@ test("JS fallback tool tiebreaks match SQL UTF-8 code-point order on mixed-case 
   assert.equal(fallbackOrigins.totals.worst_tool_origin, "MCP");
   assert.equal(fallbackOrigins.totals.slowest_tool_origin, sqlOrigins.slowest_tool_origin);
   assert.equal(fallbackOrigins.totals.worst_tool_origin, sqlOrigins.worst_tool_origin);
+
+  // Non-BMP vs high-BMP tie: UTF-16 `<` puts "\u{1F600}x" (0xD83D) before "\uFF5Ex" (0xFF5E),
+  // whereas UTF-8 code-point order (BigQuery & SQLite BINARY) puts "\uFF5Ex" (U+FF5E) first.
+  const tiedUnicode = [
+    { tool_name: "\u{1F600}x", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "\uFF5Ex", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackUnicode = extractToolStats(tiedUnicode);
+  const sqlUnicode = runSql(tiedUnicode);
+  assert.equal(fallbackUnicode.totals.slowest_tool, "\uFF5Ex");
+  assert.equal(fallbackUnicode.totals.worst_tool, "\uFF5Ex");
+  assert.equal(fallbackUnicode.totals.slowest_tool, sqlUnicode.slowest_tool);
+  assert.equal(fallbackUnicode.totals.worst_tool, sqlUnicode.worst_tool);
+
+  // Prefix tie: shorter prefix "search" must sort before "search_docs".
+  const tiedPrefix = [
+    { tool_name: "search_docs", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackPrefix = extractToolStats(tiedPrefix);
+  const sqlPrefix = runSql(tiedPrefix);
+  assert.equal(fallbackPrefix.totals.slowest_tool, "search");
+  assert.equal(fallbackPrefix.totals.worst_tool, "search");
+  assert.equal(fallbackPrefix.totals.slowest_tool, sqlPrefix.slowest_tool);
+  assert.equal(fallbackPrefix.totals.worst_tool, sqlPrefix.worst_tool);
+
+  // Shared compareSlowestTool used by legacy renderTools fallback matches SQL/extractToolStats tiebreaks.
+  assert.equal([...tiedNames].sort(compareSlowestTool)[0].tool_name, "Search");
+  assert.equal([...tiedOrigins].sort(compareSlowestTool)[0].tool_origin, "MCP");
+  assert.equal([...tiedUnicode].sort(compareSlowestTool)[0].tool_name, "\uFF5Ex");
+  assert.equal([...tiedPrefix].sort(compareSlowestTool)[0].tool_name, "search");
 });
 
 test("HITL SQL handles NULL-agent requests, same-timestamp pairs, and cross-invocation isolation (#636)", () => {

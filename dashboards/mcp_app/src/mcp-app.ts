@@ -22,7 +22,7 @@
 import "./styles.css";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mockAsk, mockDashboard, mockTrace, mockTracesList, mockWidget } from "./mock.js";
-import { errorMessage, isErrorEvent, WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
+import { compareSlowestTool, errorMessage, isErrorEvent, WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
 import { buildSpans } from "./spans.js";
 import type {
   AskResult,
@@ -77,7 +77,8 @@ class HttpError extends Error {
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
   bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
-  authFailureNote, classifyStandaloneAuthFailure, applyStandaloneDashboardSuccess, applyStandaloneDashboardFailure,
+  authFailureNote, classifyStandaloneAuthFailure, applyStandaloneDashboardSuccess,
+  applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
   renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
@@ -383,7 +384,7 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
     ? tt.slowest_p95_ms != null
       ? { tool_name: tt.slowest_tool, tool_origin: tt.slowest_tool_origin ?? null, p95_latency_ms: tt.slowest_p95_ms }
       : undefined
-    : [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
+    : [...rows].filter((r) => r.p95_latency_ms != null).sort(compareSlowestTool)[0];
   const slowestLabel = slowest
     ? `${slowest.tool_name ?? "?"}${slowest.tool_origin ? ` (${slowest.tool_origin})` : ""}`
     : undefined;
@@ -1381,9 +1382,11 @@ async function fetchTracesList(force = false): Promise<void> {
       rows = mockTracesList(currentHours(), tracesState.errorsOnly, agent);
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
+    const wasGated = authState.authRequired;
     applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = key;
+    if (wasGated && !embedded && data == null) void refresh();
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
     const detail = e instanceof Error ? e.message : String(e);
@@ -1731,7 +1734,7 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
-  applyStandaloneDashboardSuccess(authState); // #636: clear auth gate once a 200 dashboard succeeds
+  applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
@@ -1889,6 +1892,8 @@ function renderLoginPrompt(initialNote?: string): void {
     if (res.ok) {
       applyStandaloneDashboardSuccess(authState);
       loginDraft = "";
+      input.value = "";
+      renderView();
       void refresh();
     } else {
       btn.disabled = false;
