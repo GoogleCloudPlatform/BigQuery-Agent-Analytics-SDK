@@ -171,6 +171,7 @@ def test_judge_row_failure():
   )
   repo_root = Path(__file__).parents[1]
   env = os.environ.copy()
+  env.pop("PYTEST_ADDOPTS", None)
   env["PYTHONPATH"] = str(repo_root / "src")
   completed = subprocess.run(
       [
@@ -180,6 +181,8 @@ def test_judge_row_failure():
           "-q",
           "-l",
           "--full-trace",
+          "-p",
+          "no:cacheprovider",
           str(test_file),
       ],
       cwd=repo_root,
@@ -191,13 +194,103 @@ def test_judge_row_failure():
 
   output = completed.stdout + completed.stderr
   assert completed.returncode == 1, output
+  assert "AI.GENERATE failed for session_id='bad-session'" in output
+  assert "SENTINEL-TRACE-TEXT" not in output
+  assert "SENTINEL-FINAL-RESPONSE" not in output
+
+
+def test_full_trace_live_method_does_not_dump_row_payload(tmp_path):
+  test_file = tmp_path / "test_judge_live_method_failure.py"
+  test_file.write_text(
+      """\
+from types import SimpleNamespace
+
+from tests import test_ai_generate_judge_live as live
+
+
+class FakeResult:
+
+  def __init__(self, rows):
+    self._rows = rows
+    self.schema = [
+        SimpleNamespace(name=name)
+        for name in (
+            "session_id",
+            "score",
+            "justification",
+            "gen_status",
+        )
+    ]
+
+  def __iter__(self):
+    return iter(self._rows)
+
+
+def make_result():
+  row = SimpleNamespace(
+      session_id="bad-session",
+      gen_status="quota exceeded",
+      score=None,
+      trace_text="SENTINEL-" + "TRACE-TEXT",
+      final_response="SENTINEL-" + "FINAL-RESPONSE",
+  )
+  return FakeResult([row])
+
+
+def test_judge_live_method_failure(monkeypatch):
+  result = make_result()
+  job = SimpleNamespace(result=lambda: result)
+  client = SimpleNamespace(
+      query=lambda sql, job_config=None: job,
+  )
+  config = {
+      "project": "test-project",
+      "dataset": "test_dataset",
+      "table": "agent_events",
+      "endpoint": "test-endpoint",
+      "connection_id": None,
+  }
+  monkeypatch.setattr(live, "_build_judge_params", lambda: [])
+  monkeypatch.setattr(live, "_query_config", lambda params: None)
+
+  test = live.TestAIGenerateJudgeLiveBigQuery()
+  test.test_returned_columns_match_unit_test_assumption(config, client)
+""",
+      encoding="utf-8",
+  )
+  repo_root = Path(__file__).parents[1]
+  env = os.environ.copy()
+  env.pop("PYTEST_ADDOPTS", None)
+  env["PYTHONPATH"] = str(repo_root / "src")
+  completed = subprocess.run(
+      [
+          sys.executable,
+          "-m",
+          "pytest",
+          "-q",
+          "-l",
+          "--full-trace",
+          "-p",
+          "no:cacheprovider",
+          str(test_file),
+      ],
+      cwd=repo_root,
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+
+  output = completed.stdout + completed.stderr
+  assert completed.returncode == 1, output
+  assert "AI.GENERATE failed for session_id='bad-session'" in output
   assert "SENTINEL-TRACE-TEXT" not in output
   assert "SENTINEL-FINAL-RESPONSE" not in output
 
 
 def test_live_method_checks_schema_before_iteration(monkeypatch):
   result = _FakeResult(
-      [],
+      [_row()],
       schema=("session_id", "score", "justification"),
   )
   job = SimpleNamespace(result=lambda: result)
