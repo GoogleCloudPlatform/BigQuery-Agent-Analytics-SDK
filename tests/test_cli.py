@@ -1087,7 +1087,9 @@ class TestAllEvaluators:
     client = MagicMock()
     client.evaluate.return_value = _mock_report(10, 10)
     mock_build.return_value = client
-    threshold = "0.5" if name == "context_cache_hit_rate" else "100"
+    threshold = (
+        "0.5" if name in ("context_cache_hit_rate", "error_rate") else "100"
+    )
 
     result = runner.invoke(
         app,
