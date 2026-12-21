@@ -44,7 +44,9 @@ _THEN_EMBEDDING = "\n    ).result AS embedding\n"
 # What follows the endpoint literal in the AI.GENERATE grouping query.
 _THEN_MODEL_PARAMS = ",\n      model_params => JSON '"
 # What follows the golden and the production MODEL in drift's legacy query.
-_THEN_GOLDEN_INPUT = ",\n    (\n      SELECT question, question AS content\n"
+_THEN_GOLDEN_INPUT = (
+    ",\n    (\n      SELECT DISTINCT question, question AS content\n"
+)
 _THEN_PRODUCTION_INPUT = ",\n    (\n      SELECT\n        session_id,\n"
 # What follows the MODEL in the legacy grouping query.
 _THEN_PROMPT_INPUT = ",\n  (\n    SELECT\n      question,\n      CONCAT(\n"
