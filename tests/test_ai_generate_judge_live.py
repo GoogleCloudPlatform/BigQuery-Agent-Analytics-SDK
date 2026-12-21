@@ -29,7 +29,7 @@ set:
     BQAA_RUN_LIVE_TESTS=1
     PROJECT_ID=...                    # GCP project with BQ + AI access
     DATASET_ID=...                    # dataset containing agent_events
-    BQAA_JUDGE_ENDPOINT=...           # optional, defaults to gemini-2.5-flash
+    BQAA_JUDGE_ENDPOINT=...           # optional, defaults to gemini-3.8-flash
     BQAA_AI_GENERATE_CONNECTION_ID=...   # optional, e.g. 'us.bqaa_ai_gen'
 
 Both ``connection_id`` paths are exercised when the connection env
@@ -42,6 +42,7 @@ import os
 
 import pytest
 
+from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
 from bigquery_agent_analytics.evaluators import render_ai_generate_judge_query
 from bigquery_agent_analytics.evaluators import split_judge_prompt_template
 
@@ -56,6 +57,27 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _judge_endpoint():
+  """Return the endpoint override, or the SDK default when it is empty."""
+  return os.environ.get("BQAA_JUDGE_ENDPOINT") or DEFAULT_ENDPOINT
+
+
+def _check_judge_rows(rows):
+  """Require every AI.GENERATE row to contain a successful score."""
+  rows = list(rows)
+  if not rows:
+    pytest.skip("No sessions matched the live test's 24-hour window.")
+  for row in rows:
+    assert row.gen_status in (None, ""), (
+        "AI.GENERATE failed for "
+        f"session_id={row.session_id!r}: gen_status={row.gen_status!r}"
+    )
+    assert row.score is not None, (
+        "AI.GENERATE returned a NULL score for "
+        f"session_id={row.session_id!r}: gen_status={row.gen_status!r}"
+    )
+
+
 @pytest.fixture(scope="module")
 def live_config():
   """Resolves environment-supplied live-test configuration."""
@@ -65,7 +87,7 @@ def live_config():
     pytest.skip(
         "PROJECT_ID and DATASET_ID env vars are required for live tests."
     )
-  endpoint = os.environ.get("BQAA_JUDGE_ENDPOINT", "gemini-2.5-flash")
+  endpoint = _judge_endpoint()
   connection_id = os.environ.get("BQAA_AI_GENERATE_CONNECTION_ID") or None
   return {
       "project": project,
@@ -164,7 +186,9 @@ class TestAIGenerateJudgeLiveBigQuery:
         sql,
         job_config=_query_config(_build_judge_params()),
     )
-    schema = {field.name for field in job.result().schema}
+    result = job.result()
+    schema = {field.name for field in result.schema}
+    rows = list(result)
     # _ai_generate_judge() reads these column names from each row.
     assert "session_id" in schema
     assert "score" in schema
@@ -173,6 +197,7 @@ class TestAIGenerateJudgeLiveBigQuery:
     # so callers (or follow-up SDK polish) can distinguish parse
     # errors from low-score outcomes.
     assert "gen_status" in schema
+    _check_judge_rows(rows)
 
   def test_with_connection_id_when_provided(self, live_config, bq_client):
     """If BQAA_AI_GENERATE_CONNECTION_ID is set, the same query also
