@@ -58,10 +58,11 @@ def test_check_judge_rows_rejects_generate_error():
           r"^AI\.GENERATE failed for session_id='bad-session': "
           r"gen_status='quota exceeded'$"
       ),
-  ):
+  ) as excinfo:
     _check_judge_rows(
         _FakeResult([_row("bad-session", gen_status="quota exceeded")])
     )
+  assert excinfo.value.pytrace is False
 
 
 def test_check_judge_rows_rejects_null_score():
@@ -71,8 +72,9 @@ def test_check_judge_rows_rejects_null_score():
           r"^AI\.GENERATE returned a NULL score for "
           r"session_id='null-score': gen_status=None$"
       ),
-  ):
+  ) as excinfo:
     _check_judge_rows(_FakeResult([_row("null-score", score=None)]))
+  assert excinfo.value.pytrace is False
 
 
 def test_check_judge_rows_accepts_successful_rows():
@@ -84,6 +86,24 @@ def test_check_judge_rows_accepts_successful_rows():
           ]
       )
   )
+
+
+def test_check_judge_rows_accepts_zero_score():
+  _check_judge_rows(_FakeResult([_row("zero-score", score=0)]))
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [_row("good-first"), _row("bad-last", gen_status="failed")],
+        [_row("bad-first", gen_status="failed"), _row("good-last")],
+    ],
+    ids=("bad-last", "bad-first"),
+)
+def test_check_judge_rows_rejects_error_in_any_row(rows):
+  with pytest.raises(pytest.fail.Exception) as excinfo:
+    _check_judge_rows(_FakeResult(rows))
+  assert excinfo.value.pytrace is False
 
 
 def test_live_method_rejects_row_without_dumping_payload():
@@ -118,6 +138,7 @@ def test_live_method_rejects_row_without_dumping_payload():
   )
   assert "SECRET-TRACE-TEXT" not in message
   assert "SECRET-FINAL-RESPONSE" not in message
+  assert excinfo.value.pytrace is False
 
 
 @pytest.mark.parametrize("value", [None, ""])

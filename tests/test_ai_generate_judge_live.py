@@ -62,9 +62,9 @@ def _judge_endpoint():
   return os.environ.get("BQAA_JUDGE_ENDPOINT") or DEFAULT_ENDPOINT
 
 
-def _check_judge_rows(rows):
+def _check_judge_rows(result):
   """Require every AI.GENERATE row to contain a successful score."""
-  rows = list(rows)
+  rows = list(result)
   if not rows:
     pytest.skip("No sessions matched the live test's 24-hour window.")
   for row in rows:
@@ -195,7 +195,6 @@ class TestAIGenerateJudgeLiveBigQuery:
     )
     result = job.result()
     schema = {field.name for field in result.schema}
-    rows = list(result)
     # _ai_generate_judge() reads these column names from each row.
     assert "session_id" in schema
     assert "score" in schema
@@ -204,7 +203,7 @@ class TestAIGenerateJudgeLiveBigQuery:
     # so callers (or follow-up SDK polish) can distinguish parse
     # errors from low-score outcomes.
     assert "gen_status" in schema
-    _check_judge_rows(rows)
+    _check_judge_rows(result)
 
   def test_with_connection_id_when_provided(self, live_config, bq_client):
     """If BQAA_AI_GENERATE_CONNECTION_ID is set, the same query also
