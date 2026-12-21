@@ -158,48 +158,110 @@ def _run_child_pytest(tmp_path, test_file):
   if env.get("PYTHONPATH"):
     pythonpath.append(env["PYTHONPATH"])
   env["PYTHONPATH"] = os.pathsep.join(pythonpath)
-  completed = subprocess.run(
-      [
-          sys.executable,
-          "-m",
-          "pytest",
-          "-q",
-          "-l",
-          "--full-trace",
-          "-p",
-          "no:cacheprovider",
-          "-c",
-          str(pytest_ini),
-          str(test_file),
-      ],
-      cwd=repo_root,
-      env=env,
-      capture_output=True,
-      text=True,
-      check=False,
-      timeout=120,
-  )
+  try:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-l",
+            "--full-trace",
+            "-p",
+            "no:cacheprovider",
+            "-c",
+            str(pytest_ini),
+            str(test_file),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+  except subprocess.TimeoutExpired as exc:
+    stdout = exc.stdout
+    stderr = exc.stderr
+    if isinstance(stdout, bytes):
+      stdout = stdout.decode("utf-8", errors="replace")
+    if isinstance(stderr, bytes):
+      stderr = stderr.decode("utf-8", errors="replace")
+    pytest.fail(
+        "Child pytest timed out after 120 seconds.\n"
+        f"stdout:\n{stdout or ''}\n"
+        f"stderr:\n{stderr or ''}",
+        pytrace=False,
+    )
   return completed.stdout + completed.stderr, completed.returncode
 
 
 @pytest.mark.parametrize(
-    "gen_status,score,expected_failure_message",
+    "stdout,stderr,expected_stdout,expected_stderr",
     [
         (
-            None,
+            b"partial stdout",
+            b"partial stderr",
+            "stdout:\npartial stdout\n",
+            "stderr:\npartial stderr",
+        ),
+        (
+            "partial stdout",
+            "partial stderr",
+            "stdout:\npartial stdout\n",
+            "stderr:\npartial stderr",
+        ),
+        (None, None, "stdout:\n\n", "stderr:\n"),
+    ],
+    ids=("bytes", "str", "no-output"),
+)
+def test_run_child_pytest_reports_timeout_output(
+    tmp_path,
+    monkeypatch,
+    stdout,
+    stderr,
+    expected_stdout,
+    expected_stderr,
+):
+  def raise_timeout(*args, **kwargs):
+    del args, kwargs
+    raise subprocess.TimeoutExpired(
+        cmd="pytest",
+        timeout=120,
+        output=stdout,
+        stderr=stderr,
+    )
+
+  monkeypatch.setattr(subprocess, "run", raise_timeout)
+
+  with pytest.raises(pytest.fail.Exception) as excinfo:
+    _run_child_pytest(tmp_path, tmp_path / "test_child.py")
+
+  message = str(excinfo.value)
+  assert "Child pytest timed out after 120 seconds" in message
+  assert expected_stdout in message
+  assert expected_stderr in message
+  assert "b'" not in message
+  assert "None" not in message
+  assert excinfo.value.pytrace is False
+
+
+@pytest.mark.parametrize(
+    "gen_status,expected_failure_message",
+    [
+        (
             None,
             "AI.GENERATE returned a NULL score for session_id='bad-session'",
         ),
         (
             "quota exceeded",
-            None,
             "AI.GENERATE failed for session_id='bad-session'",
         ),
     ],
     ids=("null-score", "generate-error"),
 )
 def test_full_trace_with_locals_does_not_dump_row_payload(
-    tmp_path, gen_status, score, expected_failure_message
+    tmp_path, gen_status, expected_failure_message
 ):
   test_file = tmp_path / "test_judge_row_failure.py"
   test_file.write_text(
@@ -210,12 +272,13 @@ from tests.test_ai_generate_judge_live import _check_judge_rows
 
 
 def test_judge_row_failure():
+  locals_marker = "LOCALS-" + "MARKER"
   _check_judge_rows(
       [
           SimpleNamespace(
               session_id="bad-session",
               gen_status={gen_status!r},
-              score={score!r},
+              score=None,
               trace_text="SENTINEL-" + "TRACE-TEXT",
               final_response="SENTINEL-" + "FINAL-RESPONSE",
           )
@@ -229,6 +292,11 @@ def test_judge_row_failure():
   assert returncode == 1, output
   assert expected_failure_message in output
   assert re.search(
+      r"^locals_marker = ['\"]LOCALS-MARKER",
+      output,
+      re.MULTILINE,
+  ), output
+  assert re.search(
       r"^failure_message = [\'\"]" + re.escape(expected_failure_message),
       output,
       re.MULTILINE,
@@ -237,10 +305,25 @@ def test_judge_row_failure():
   assert "SENTINEL-FINAL-RESPONSE" not in output
 
 
-def test_full_trace_live_method_does_not_dump_row_payload(tmp_path):
+@pytest.mark.parametrize(
+    "gen_status,expected_failure_message",
+    [
+        (
+            None,
+            "AI.GENERATE returned a NULL score for session_id='bad-session'",
+        ),
+        (
+            "quota exceeded",
+            "AI.GENERATE failed for session_id='bad-session'",
+        ),
+    ],
+    ids=("null-score", "generate-error"),
+)
+def test_full_trace_live_method_does_not_dump_row_payload(
+    tmp_path, gen_status, expected_failure_message
+):
   test_file = tmp_path / "test_judge_live_method_failure.py"
-  test_file.write_text(
-      """\
+  child_source = """\
 from types import SimpleNamespace
 
 from tests import test_ai_generate_judge_live as live
@@ -271,7 +354,7 @@ class FakeResult:
 def make_result():
   row = SimpleNamespace(
       session_id="bad-session",
-      gen_status="quota exceeded",
+      gen_status=GEN_STATUS,
       score=None,
       trace_text="SENTINEL-" + "TRACE-TEXT",
       final_response="SENTINEL-" + "FINAL-RESPONSE",
@@ -280,6 +363,7 @@ def make_result():
 
 
 def test_judge_live_method_failure(monkeypatch):
+  locals_marker = "LOCALS-" + "MARKER"
   job = SimpleNamespace(result=make_result)
   client = SimpleNamespace(
       query=lambda sql, job_config=None: job,
@@ -296,16 +380,22 @@ def test_judge_live_method_failure(monkeypatch):
 
   test = live.TestAIGenerateJudgeLiveBigQuery()
   test.test_returned_columns_match_unit_test_assumption(config, client)
-""",
+"""
+  test_file.write_text(
+      child_source.replace("GEN_STATUS", repr(gen_status)),
       encoding="utf-8",
   )
   output, returncode = _run_child_pytest(tmp_path, test_file)
 
   assert returncode == 1, output
-  assert "AI.GENERATE failed for session_id='bad-session'" in output
+  assert expected_failure_message in output
   assert re.search(
-      r"^failure_message = [\'\"]AI\.GENERATE failed for "
-      r"session_id='bad-session'",
+      r"^locals_marker = ['\"]LOCALS-MARKER",
+      output,
+      re.MULTILINE,
+  ), output
+  assert re.search(
+      r"^failure_message = [\'\"]" + re.escape(expected_failure_message),
       output,
       re.MULTILINE,
   ), output
