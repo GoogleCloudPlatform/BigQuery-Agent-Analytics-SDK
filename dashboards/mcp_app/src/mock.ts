@@ -19,7 +19,7 @@
 // Browser-safe: no Node APIs.
 
 import { sqlStringLiteral } from "./sqltext.js";
-import { widgetSpecError } from "./queries.js";
+import { isErrorEvent, widgetSpecError } from "./queries.js";
 import type {
   AgentLatencyRow,
   AskResult,
@@ -379,9 +379,7 @@ export function mockErrorTraces(timeRangeHours = 720): ErrorTraceRow[] {
   // #4(r13): summarize the WINDOWED events, exactly what a drill-down returns
   return ERROR_TRACE_FIXTURE.flatMap((f) => {
     const events = mockTrace(f.trace_id, timeRangeHours);
-    const errors = events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errors = events.filter(isErrorEvent).length;
     if (!errors) return []; // the windowed slice has no errors — not an error trace
     return [{
       trace_id: f.trace_id,
@@ -514,9 +512,7 @@ export function mockTracesList(timeRangeHours = 720, errorsOnly = false, agentFi
     const lastTs = Math.max(...times);
     if (MOCK_EPOCH - lastTs > cutoffMs) continue;
     if (agentFilter && !events.some((e) => e.agent === agentFilter)) continue;
-    const errors = events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errors = events.filter(isErrorEvent).length;
     rows.push({
       trace_id: id,
       start_ts: new Date(Math.min(...times)).toISOString(),

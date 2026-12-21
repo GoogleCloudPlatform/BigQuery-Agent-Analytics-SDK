@@ -115,10 +115,11 @@ shareable (eventually with the Looker block, per #396).
   Claude Code tracing plugin writes `model` / `prompt_tokens` /
   `completion_tokens` and marks rows with `status='ERROR'`. Every reader is a
   `COALESCE` over both spellings (`MODEL_EXPR`, `*_TOK_EXPR`).
-- **One canonical error predicate.** `ERROR_EXPR = status='ERROR' OR
-  ENDS_WITH(event_type,'_ERROR') OR error_message IS NOT NULL`, used by every
-  surface (overview, timeseries, tools, models, widgets, error traces, and the
-  client's trace highlighting) so error metrics cannot drift between panels.
+- **One canonical error predicate.** SQL (`ERROR_EXPR`) and trace views
+  (`isErrorEvent`) count a row if its status is `ERROR`, its event type ends
+  in `_ERROR`, or its error message is meaningful. Ignore null, blank, and
+  placeholder messages (`<na>`, `nan`, `nat`, `none`, `null`, trimmed and
+  case-insensitive) without overriding an explicit error status or event.
 - **Dashboard sections.** One query per panel (`SECTIONS`, currently 10:
   overview, prev_overview, timeseries, latency, tools, models, sessions, hitl,
   delegation, agents). Notable semantics:
