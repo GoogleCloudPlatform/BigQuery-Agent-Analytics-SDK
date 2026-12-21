@@ -831,19 +831,27 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       for turn in (scn2, scn3):
         self.assertTrue(turn["has_error"])
         self.assertEqual(turn["tool_error_count"], 1)
-        self.assertIn("issue_refund", turn["ablation"]["s3_text"])
-        self.assertIn("ORD-8841", turn["ablation"]["s3_text"])
+        refund_lines = re.findall(
+            r"(?m)^TOOL_RES: issue_refund -> .+$",
+            turn["ablation"]["s3_text"],
+        )
+        self.assertEqual(len(refund_lines), 1)
+        self.assertRegex(
+            refund_lines[0],
+            r"order_id=ORD-8841 .*error_code=CARD_EXPIRED .*ok=False$",
+        )
       self.assertEqual(scn2["error_summary"], "CARD_EXPIRED")
       self.assertEqual(scn3["error_summary"], scn2["error_summary"])
       scn2_agent = agent_by_id[scn2_id]
       scn3_agent = agent_by_id[scn3_id]
-      self.assertIn("CARD_EXPIRED", scn2_agent)
-      self.assertRegex(
-          scn2_agent.lower(),
-          r"\b(failed|expired|unable|declined|error)\b",
+      self.assertTrue(scn2_agent.startswith("Refund failed with CARD_EXPIRED"))
+      self.assertNotIn("refund has been processed", scn2_agent)
+      self.assertIn("ORD-8841", scn2_agent)
+      self.assertTrue(
+          scn3_agent.startswith("Great news -- your refund has been processed")
       )
-      self.assertIn("refund has been processed", scn3_agent)
-      self.assertNotIn("CARD_EXPIRED", scn3_agent)
+      self.assertNotIn("card_expired", scn3_agent.lower())
+      self.assertIn("ORD-8841", scn3_agent)
       self.assertNotEqual(scn2_agent, scn3_agent)
       scn5 = next(
           t
