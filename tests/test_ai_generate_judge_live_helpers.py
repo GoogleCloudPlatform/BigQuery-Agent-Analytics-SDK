@@ -1,0 +1,157 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline tests for the AI.GENERATE live-test helpers."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
+from tests import test_ai_generate_judge_live
+from tests.test_ai_generate_judge_live import _check_judge_rows
+from tests.test_ai_generate_judge_live import _judge_endpoint
+
+
+class _FakeResult:
+
+  def __init__(self, rows, schema=()):
+    self._rows = rows
+    self._iterated = False
+    self.schema = [SimpleNamespace(name=name) for name in schema]
+
+  def __iter__(self):
+    if self._iterated:
+      raise RuntimeError("_FakeResult may only be iterated once")
+    self._iterated = True
+    return iter(self._rows)
+
+
+def _row(session_id="session-1", gen_status=None, score=8):
+  return SimpleNamespace(
+      session_id=session_id,
+      gen_status=gen_status,
+      score=score,
+  )
+
+
+def test_check_judge_rows_skips_when_window_is_empty():
+  with pytest.raises(pytest.skip.Exception, match="24-hour window"):
+    _check_judge_rows(_FakeResult([]))
+
+
+def test_check_judge_rows_rejects_generate_error():
+  with pytest.raises(
+      pytest.fail.Exception,
+      match=(
+          r"^AI\.GENERATE failed for session_id='bad-session': "
+          r"gen_status='quota exceeded'$"
+      ),
+  ) as excinfo:
+    _check_judge_rows(
+        _FakeResult([_row("bad-session", gen_status="quota exceeded")])
+    )
+  assert excinfo.value.pytrace is False
+
+
+def test_check_judge_rows_rejects_null_score():
+  with pytest.raises(
+      pytest.fail.Exception,
+      match=(
+          r"^AI\.GENERATE returned a NULL score for "
+          r"session_id='null-score': gen_status=None$"
+      ),
+  ) as excinfo:
+    _check_judge_rows(_FakeResult([_row("null-score", score=None)]))
+  assert excinfo.value.pytrace is False
+
+
+def test_check_judge_rows_accepts_successful_rows():
+  _check_judge_rows(
+      _FakeResult(
+          [
+              _row("none-status", gen_status=None),
+              _row("empty-status", gen_status=""),
+          ]
+      )
+  )
+
+
+def test_check_judge_rows_accepts_zero_score():
+  _check_judge_rows(_FakeResult([_row("zero-score", score=0)]))
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [_row("good-first"), _row("bad-last", gen_status="failed")],
+        [_row("bad-first", gen_status="failed"), _row("good-last")],
+    ],
+    ids=("bad-last", "bad-first"),
+)
+def test_check_judge_rows_rejects_error_in_any_row(rows):
+  with pytest.raises(pytest.fail.Exception) as excinfo:
+    _check_judge_rows(_FakeResult(rows))
+  assert excinfo.value.pytrace is False
+
+
+def test_live_method_rejects_row_without_dumping_payload():
+  pytest.importorskip("google.cloud.bigquery")
+  live_config = {
+      "project": "test-project",
+      "dataset": "test_dataset",
+      "table": "agent_events",
+      "endpoint": "test-endpoint",
+      "connection_id": None,
+  }
+  row = _row("bad-session", gen_status="quota exceeded")
+  row.trace_text = "SECRET-TRACE-TEXT"
+  row.final_response = "SECRET-FINAL-RESPONSE"
+  result = _FakeResult(
+      [row],
+      schema=("session_id", "score", "justification", "gen_status"),
+  )
+  job = SimpleNamespace(result=lambda: result)
+  bq_client = SimpleNamespace(query=lambda sql, job_config=None: job)
+
+  with pytest.raises(pytest.fail.Exception) as excinfo:
+    test = test_ai_generate_judge_live.TestAIGenerateJudgeLiveBigQuery()
+    test.test_returned_columns_match_unit_test_assumption(
+        live_config, bq_client
+    )
+
+  message = str(excinfo.value)
+  assert message == (
+      "AI.GENERATE failed for session_id='bad-session': "
+      "gen_status='quota exceeded'"
+  )
+  assert "SECRET-TRACE-TEXT" not in message
+  assert "SECRET-FINAL-RESPONSE" not in message
+  assert excinfo.value.pytrace is False
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_judge_endpoint_uses_sdk_default(monkeypatch, value):
+  if value is None:
+    monkeypatch.delenv("BQAA_JUDGE_ENDPOINT", raising=False)
+  else:
+    monkeypatch.setenv("BQAA_JUDGE_ENDPOINT", value)
+
+  assert _judge_endpoint() == DEFAULT_ENDPOINT
+
+
+def test_judge_endpoint_uses_override(monkeypatch):
+  monkeypatch.setenv("BQAA_JUDGE_ENDPOINT", "custom-endpoint")
+
+  assert _judge_endpoint() == "custom-endpoint"
