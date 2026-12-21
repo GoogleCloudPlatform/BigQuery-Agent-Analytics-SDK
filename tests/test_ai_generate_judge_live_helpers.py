@@ -16,6 +16,7 @@
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -151,7 +152,12 @@ def _run_child_pytest(tmp_path, test_file):
   pytest_ini.write_text("[pytest]\n", encoding="utf-8")
   env = os.environ.copy()
   env.pop("PYTEST_ADDOPTS", None)
-  env["PYTHONPATH"] = os.pathsep.join([str(repo_root), str(repo_root / "src")])
+  env.pop("PYTEST_PLUGINS", None)
+  env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+  pythonpath = [str(repo_root), str(repo_root / "src")]
+  if env.get("PYTHONPATH"):
+    pythonpath.append(env["PYTHONPATH"])
+  env["PYTHONPATH"] = os.pathsep.join(pythonpath)
   completed = subprocess.run(
       [
           sys.executable,
@@ -176,10 +182,28 @@ def _run_child_pytest(tmp_path, test_file):
   return completed.stdout + completed.stderr, completed.returncode
 
 
-def test_full_trace_with_locals_does_not_dump_row_payload(tmp_path):
+@pytest.mark.parametrize(
+    "gen_status,score,expected_failure_message",
+    [
+        (
+            None,
+            None,
+            "AI.GENERATE returned a NULL score for session_id='bad-session'",
+        ),
+        (
+            "quota exceeded",
+            None,
+            "AI.GENERATE failed for session_id='bad-session'",
+        ),
+    ],
+    ids=("null-score", "generate-error"),
+)
+def test_full_trace_with_locals_does_not_dump_row_payload(
+    tmp_path, gen_status, score, expected_failure_message
+):
   test_file = tmp_path / "test_judge_row_failure.py"
   test_file.write_text(
-      """\
+      f"""\
 from types import SimpleNamespace
 
 from tests.test_ai_generate_judge_live import _check_judge_rows
@@ -190,8 +214,8 @@ def test_judge_row_failure():
       [
           SimpleNamespace(
               session_id="bad-session",
-              gen_status=None,
-              score=None,
+              gen_status={gen_status!r},
+              score={score!r},
               trace_text="SENTINEL-" + "TRACE-TEXT",
               final_response="SENTINEL-" + "FINAL-RESPONSE",
           )
@@ -203,10 +227,12 @@ def test_judge_row_failure():
   output, returncode = _run_child_pytest(tmp_path, test_file)
 
   assert returncode == 1, output
-  assert (
-      "AI.GENERATE returned a NULL score for session_id='bad-session'" in output
-  )
-  assert "failure_message = " in output
+  assert expected_failure_message in output
+  assert re.search(
+      r"^failure_message = [\'\"]" + re.escape(expected_failure_message),
+      output,
+      re.MULTILINE,
+  ), output
   assert "SENTINEL-TRACE-TEXT" not in output
   assert "SENTINEL-FINAL-RESPONSE" not in output
 
@@ -277,7 +303,12 @@ def test_judge_live_method_failure(monkeypatch):
 
   assert returncode == 1, output
   assert "AI.GENERATE failed for session_id='bad-session'" in output
-  assert "failure_message = " in output
+  assert re.search(
+      r"^failure_message = [\'\"]AI\.GENERATE failed for "
+      r"session_id='bad-session'",
+      output,
+      re.MULTILINE,
+  ), output
   assert "SENTINEL-TRACE-TEXT" not in output
   assert "SENTINEL-FINAL-RESPONSE" not in output
 
