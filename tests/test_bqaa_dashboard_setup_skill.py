@@ -14,6 +14,7 @@
 
 """Structural and CLI-drift tests for skills/bqaa-dashboard-setup/."""
 
+import ast
 import contextlib
 import io
 import pathlib
@@ -49,15 +50,30 @@ _FENCE_MARKER_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _VIEW_CALL_RE = re.compile(r"""refs\.view\(\s*(['"])([a-z0-9_]+)\1\s*\)""")
-_ADK_VIEWS_LIST_RE = re.compile(r"adk_views\s*=\s*\[([^\]]+)\]")
-_STRING_LITERAL_RE = re.compile(r"""(['"])([a-z0-9_]+)\1""")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-# Any `--flag` token anywhere in the docs (prose, inline code, or fences),
-# including malformed typos like `--dry--run` or `--dry-`. Lookbehind/lookahead
-# skip Markdown rules (`---`), table alignment (`:---`), and bare `--`; a
-# trailing sentence period is stripped by callers rather than treated as a flag.
-_ANY_DOC_FLAG_RE = re.compile(r"(?<![\w-])--[A-Za-z][A-Za-z0-9_.-]*(?![\w-])")
+# Any `--flag` token (with optional `=value`), including malformed typos like
+# `--dry--run`, `--dry-`, or `--dry-run=true`. Lookbehind/lookahead skip
+# Markdown rules (`---`), table alignment (`:---`), and bare `--`.
+_ANY_DOC_FLAG_RE = re.compile(
+    r"(?<![\w-])--[A-Za-z][A-Za-z0-9_.-]*(?:=[^\s`'\"(),;:]+)?(?![\w-])"
+)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_APPROVAL_NEGATION_RE = re.compile(
+    r"\b(?:no|not|without|skip|bypass|optional|unnecessary|no\s+need\s+for)\b"
+    r"[^.!?]{0,40}\bapproval\b"
+    r"|\bapproval\b[^.!?]{0,30}\b(?:not\s+required|not\s+needed|unnecessary|"
+    r"optional)\b"
+    r"|\bapproval\b[^.!?]{0,25}\bafter\b"
+)
+_APPROVAL_PRE_WRITE_RE = re.compile(
+    r"\b(?:obtain|get|require|wait\s+for|ask\s+for|for)\b"
+    r"[^.!?]{0,50}\bexplicit\s+(?:user\s+)?approval\b"
+    r"[^.!?]{0,50}\bbefore\s+(?:running|executing|applying|writing|seeding|"
+    r"creating)\b"
+)
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+_HRULE_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
 
 _EXPECTED_CLI_GROUPS = (
     ("bq-agent-sdk", ("doctor",)),
@@ -86,17 +102,19 @@ _FLAG_LIST_PAT = (
     r"(?:\s*(?:,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+))?)+)"
 )
 _TOP_LEVEL_CMD_FLAG_RE = re.compile(
-    r"(?<![\w-])(bq-agent-sdk|bqaa)`?\s+`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
+    r"(?<![\w-])(bq-agent-sdk|bqaa)`?\s+(`)?"
+    r"(--[A-Za-z][A-Za-z0-9_.-]*(?:=[^\s`'\"(),;:]+)?)(`)?(?![\w-])"
 )
 _BARE_SUBCMD_FLAG_RE = re.compile(
-    rf"\b({_SUBCMD_ALT})`?\s+`?(--[A-Za-z][A-Za-z0-9_.-]*)`?(?![\w-])"
+    rf"\b({_SUBCMD_ALT})`?\s+(`)?"
+    r"(--[A-Za-z][A-Za-z0-9_.-]*(?:=[^\s`'\"(),;:]+)?)(`)?(?![\w-])"
 )
 _FORWARD_ATTR_RE = re.compile(
     rf"{_FLAG_LIST_PAT}\s+(?:to|for|on)\b(.*?)"
     r"(?=(?:\s+(?:pass|add|give|use|override)\b|\s*,?\s*(?:and\s+)?`?--[A-Za-z]|$))"
 )
 _REVERSE_ATTR_RE = re.compile(
-    rf"\b({_SUBCMD_ALT})\b`?([^;|\n]{{0,45}}?)"
+    rf"\b({_SUBCMD_ALT})\b`?([^;|]{{0,45}}?)"
     rf"\b(?:add|pass|passing|with)\s+(?:repeatable\s+)?{_FLAG_LIST_PAT}"
 )
 _SUBCMD_NAME_RE = re.compile(rf"\b({_SUBCMD_ALT})\b")
@@ -139,8 +157,230 @@ _LINEAGE_EVENT_TYPES = {
 }
 
 
-def _normalize_flag(raw: str) -> str:
-  return raw.rstrip(".")
+def _normalize_prose_flag(raw: str, *, in_code: bool = False) -> str:
+  """Strip trailing sentence punctuation only from bare prose tokens."""
+  return raw if in_code else raw.rstrip(".")
+
+
+def _has_pre_write_approval_gate(text: str) -> bool:
+  """Return True iff visible prose requires explicit approval before running."""
+  visible = _HTML_COMMENT_RE.sub(" ", text)
+  cleaned = re.sub(r"[*_`]+", "", visible)
+  sentences = [
+      re.sub(r"\s+", " ", part).strip().lower()
+      for part in re.split(r"[.!?]+", cleaned)
+      if part.strip()
+  ]
+  if any(_APPROVAL_NEGATION_RE.search(s) for s in sentences):
+    return False
+  return any(_APPROVAL_PRE_WRITE_RE.search(s) for s in sentences)
+
+
+def _prose_clauses(no_fences: str) -> list[str]:
+  """Join soft-wrapped Markdown blocks, then split into sentence/cell clauses."""
+  blocks: list[str] = []
+  current: list[str] = []
+  in_quote = False
+
+  def flush() -> None:
+    if current:
+      blocks.append(" ".join(current))
+      current.clear()
+
+  for raw_line in no_fences.splitlines():
+    stripped = raw_line.strip()
+    if not stripped or _HRULE_RE.match(stripped):
+      flush()
+      in_quote = False
+      continue
+    line_is_quote = stripped.startswith(">")
+    if line_is_quote != in_quote:
+      flush()
+      in_quote = line_is_quote
+    content = re.sub(r"^>+\s*", "", stripped) if line_is_quote else stripped
+    if not content or _HRULE_RE.match(content):
+      flush()
+      continue
+    if _HEADING_RE.match(content) or content.startswith("|"):
+      flush()
+      blocks.append(content)
+      continue
+    if _LIST_ITEM_RE.match(content):
+      flush()
+      current.append(content)
+      continue
+    current.append(content)
+  flush()
+
+  clauses: list[str] = []
+  for block in blocks:
+    for clause in re.split(r"(?:\.(?=\s|[)'\"\]]|$)|[;|])", block):
+      if clause.strip():
+        clauses.append(clause)
+  return clauses
+
+
+def _extract_span_flags(span: str) -> list[str]:
+  """Extract flags from a prose span, keeping code-span tokens verbatim."""
+  flags: list[str] = []
+  for inline in _INLINE_CODE_RE.findall(span):
+    for fm in _ANY_DOC_FLAG_RE.finditer(inline):
+      tok = fm.group(0)
+      if tok != "--help":
+        flags.append(tok)
+  bare = _INLINE_CODE_RE.sub(" ", span)
+  for fm in _ANY_DOC_FLAG_RE.finditer(bare):
+    tok = _normalize_prose_flag(fm.group(0), in_code=False)
+    if tok != "--help":
+      flags.append(tok)
+  return flags
+
+
+def _extract_adk_views_from_python_fences(text: str) -> list[set[str]]:
+  """Parse shell-quoted `python -c '...'` fences and AST-eval `adk_views`."""
+  results: list[set[str]] = []
+  for block in _FENCED_BLOCK_RE.finditer(text):
+    body = block.group(2)
+    if "adk_views" not in body:
+      continue
+    sq_match = re.fullmatch(r".*?python -c '\n(.*)\n'\n?", body, re.DOTALL)
+    assert (
+        sq_match
+    ), "Expected single-quoted `python -c '...'` block for `adk_views`"
+    assert "'" not in sq_match.group(
+        1
+    ), "Unescaped single quote inside single-quoted `python -c '...'` block"
+    tokens = shlex.split(body, comments=True)
+    tokens = _strip_env_prefix(tokens)
+    c_idx: int | None = None
+    for idx, tok in enumerate(tokens):
+      if (
+          tok == "-c"
+          and idx > 0
+          and "python" in pathlib.Path(tokens[idx - 1]).name
+      ):
+        c_idx = idx
+        break
+    assert c_idx is not None and c_idx + 1 < len(
+        tokens
+    ), "Expected `python -c '...'` invocation in `adk_views` fenced block"
+    assert len(tokens) == c_idx + 2, (
+        "Shell-quoted `python -c` block split into unexpected extra tokens"
+        f" (broken inner quoting?): {tokens[c_idx + 2:]!r}"
+    )
+    program = tokens[c_idx + 1]
+    tree = ast.parse(program, filename="streamlit.md python -c")
+    found_lists: list[list[str]] = []
+    for node in ast.walk(tree):
+      if not isinstance(node, ast.Assign):
+        continue
+      if any(
+          isinstance(t, ast.Name) and t.id == "adk_views" for t in node.targets
+      ):
+        val = ast.literal_eval(node.value)
+        assert isinstance(val, list) and all(
+            isinstance(x, str) for x in val
+        ), f"Expected list[str] literal for adk_views, got {val!r}"
+        found_lists.append(val)
+    assert (
+        len(found_lists) == 1
+    ), f"Expected exactly one adk_views assignment per fence, found {len(found_lists)}"
+    results.append(set(found_lists[0]))
+  return results
+
+
+def _find_fenced_command_blocks(
+    text: str, cmd: str, subcmd: tuple[str, ...]
+) -> list[tuple[re.Match[str], list[list[str]]]]:
+  """Return fenced blocks invoking `cmd *subcmd` with exact raw `--*` tokens."""
+  found: list[tuple[re.Match[str], list[list[str]]]] = []
+  n_sub = len(subcmd)
+  for block in _FENCED_BLOCK_RE.finditer(text):
+    joined = block.group(2).replace("\\\n", " ")
+    invocations: list[list[str]] = []
+    for line in joined.splitlines():
+      line = line.strip()
+      if not line or line.startswith("#"):
+        continue
+      for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", line):
+        try:
+          tokens = shlex.split(seg.strip(), comments=True)
+        except ValueError:
+          tokens = seg.split()
+        tokens = _strip_env_prefix(tokens)
+        if (
+            len(tokens) >= 1 + n_sub
+            and pathlib.Path(tokens[0]).name == cmd
+            and tuple(tokens[1 : 1 + n_sub]) == subcmd
+        ):
+          invocations.append(
+              [
+                  tok
+                  for tok in tokens[1 + n_sub :]
+                  if tok.startswith("--") and tok != "--"
+              ]
+          )
+    if invocations:
+      found.append((block, invocations))
+  return found
+
+
+def _has_guarded_skill_symlink_install(text: str) -> bool:
+  """Return True iff every skill `ln` install line is guarded by `test -f ... &&`."""
+  saw_ln = False
+  for block in _FENCED_BLOCK_RE.finditer(text):
+    joined = block.group(2).replace("\\\n", " ")
+    for raw_line in joined.splitlines():
+      line = raw_line.strip()
+      if not line or line.startswith("#"):
+        continue
+      lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+      lexer.whitespace_split = True
+      try:
+        tokens = list(lexer)
+      except ValueError:
+        return False
+      # Split into (commands, operators) while preserving shell operators.
+      commands: list[list[str]] = [[]]
+      operators: list[str] = []
+      for tok in tokens:
+        if tok in ("&&", "||", ";", "|"):
+          operators.append(tok)
+          commands.append([])
+        else:
+          commands[-1].append(tok)
+      ln_indices = [
+          idx
+          for idx, cmd in enumerate(commands)
+          if cmd
+          and pathlib.Path(cmd[0]).name == "ln"
+          and any("bqaa-dashboard-setup" in arg for arg in cmd[1:])
+      ]
+      if not ln_indices:
+        continue
+      saw_ln = True
+      if any(op != "&&" for op in operators):
+        return False
+      guard_indices = [
+          idx
+          for idx, cmd in enumerate(commands)
+          if (
+              len(cmd) == 3
+              and cmd[0] == "test"
+              and cmd[1] == "-f"
+              and cmd[2].endswith("skills/bqaa-dashboard-setup/SKILL.md")
+          )
+          or (
+              len(cmd) == 4
+              and cmd[0] == "["
+              and cmd[1] == "-f"
+              and cmd[3] == "]"
+              and cmd[2].endswith("skills/bqaa-dashboard-setup/SKILL.md")
+          )
+      ]
+      if not guard_indices or min(guard_indices) >= min(ln_indices):
+        return False
+  return saw_ln
 
 
 def _extract_step_2a_python(path: pathlib.Path = STREAMLIT_REF) -> str:
@@ -327,7 +567,7 @@ def _extract_doc_cli_flags(
           subcmd = (args[0],)
           rest = args[1:]
         flags = [
-            _normalize_flag(tok.split("=", 1)[0])
+            tok
             for tok in rest
             if tok.startswith("--") and tok not in ("--help", "--")
         ]
@@ -350,7 +590,7 @@ def _extract_prose_subcommand_flags(
 
     # 1. Direct top-level SDK flag invocations (e.g. `bq-agent-sdk --version`).
     for m in _TOP_LEVEL_CMD_FLAG_RE.finditer(no_fences):
-      flag = _normalize_flag(m.group(2))
+      flag = _normalize_prose_flag(m.group(3), in_code=bool(m.group(2)))
       if flag != "--help":
         attributed.setdefault((m.group(1), ()), set()).add(flag)
 
@@ -373,27 +613,22 @@ def _extract_prose_subcommand_flags(
         continue
       for tok in rest:
         if tok.startswith("--") and tok not in ("--help", "--"):
-          attributed.setdefault(key, set()).add(
-              _normalize_flag(tok.split("=", 1)[0])
-          )
+          attributed.setdefault(key, set()).add(tok)
 
     # 3. Bare subcommand followed directly by a flag in prose.
     for m in _BARE_SUBCMD_FLAG_RE.finditer(no_fences):
-      flag = _normalize_flag(m.group(2))
+      flag = _normalize_prose_flag(m.group(3), in_code=bool(m.group(2)))
       if flag != "--help":
         attributed.setdefault(_resolve_subcmd_alias(m.group(1)), set()).add(
             flag
         )
 
     # 4. Clause-level forward (`--flag... to <subcmds>`) and reverse
-    #    (`<subcmd> ... (add|pass|with) --flag...`) attributions.
-    for clause in re.split(r"[.;|\n]", no_fences):
+    #    (`<subcmd> ... (add|pass|with) --flag...`) attributions across
+    #    soft-wrapped Markdown blocks.
+    for clause in _prose_clauses(no_fences):
       for fwd in _FORWARD_ATTR_RE.finditer(clause):
-        flags = [
-            _normalize_flag(fm.group(0))
-            for fm in _ANY_DOC_FLAG_RE.finditer(fwd.group(1))
-            if _normalize_flag(fm.group(0)) != "--help"
-        ]
+        flags = _extract_span_flags(fwd.group(1))
         for sm in _SUBCMD_NAME_RE.finditer(fwd.group(2)):
           attributed.setdefault(
               _resolve_subcmd_alias(sm.group(1)), set()
@@ -405,11 +640,7 @@ def _extract_prose_subcommand_flags(
         tail = clause[rev.end() :]
         if re.match(r"\s+(?:to|for|on)\b", tail):
           continue
-        flags = [
-            _normalize_flag(fm.group(0))
-            for fm in _ANY_DOC_FLAG_RE.finditer(rev.group(3))
-            if _normalize_flag(fm.group(0)) != "--help"
-        ]
+        flags = _extract_span_flags(rev.group(3))
         if flags:
           attributed.setdefault(
               _resolve_subcmd_alias(rev.group(1)), set()
@@ -468,34 +699,7 @@ def test_relative_markdown_links_and_anchors_resolve():
 
 def test_seed_events_split_into_preview_and_apply_fences():
   text = STREAMLIT_REF.read_text(encoding="utf-8")
-  seed_blocks: list[tuple[re.Match[str], list[set[str]]]] = []
-  for block in _FENCED_BLOCK_RE.finditer(text):
-    joined = block.group(2).replace("\\\n", " ")
-    invocations: list[set[str]] = []
-    for line in joined.splitlines():
-      line = line.strip()
-      if not line or line.startswith("#"):
-        continue
-      for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", line):
-        try:
-          tokens = shlex.split(seg.strip(), comments=True)
-        except ValueError:
-          tokens = seg.split()
-        tokens = _strip_env_prefix(tokens)
-        if (
-            len(tokens) >= 2
-            and pathlib.Path(tokens[0]).name == "bqaa"
-            and tokens[1] == "seed-events"
-        ):
-          invocations.append(
-              {
-                  _normalize_flag(tok.split("=", 1)[0])
-                  for tok in tokens[2:]
-                  if tok.startswith("--") and tok not in ("--help", "--")
-              }
-          )
-    if invocations:
-      seed_blocks.append((block, invocations))
+  seed_blocks = _find_fenced_command_blocks(text, "bqaa", ("seed-events",))
 
   assert len(seed_blocks) == 2, (
       "Expected two separate `bqaa seed-events` fenced blocks in"
@@ -503,17 +707,75 @@ def test_seed_events_split_into_preview_and_apply_fences():
   )
   (preview_match, preview_calls), (apply_match, apply_calls) = seed_blocks
   assert len(preview_calls) == 1 and "--dry-run" in preview_calls[0], (
-      "First `bqaa seed-events` fenced block must contain a single `--dry-run`"
-      " preview"
+      "First `bqaa seed-events` fenced block must contain a single exact"
+      " `--dry-run` preview"
   )
-  assert len(apply_calls) == 1 and "--dry-run" not in apply_calls[0], (
+  assert len(apply_calls) == 1 and not any(
+      tok == "--dry-run" or tok.startswith("--dry-run=")
+      for tok in apply_calls[0]
+  ), (
       "Second `bqaa seed-events` fenced block must contain a single live write"
       " (no `--dry-run`)"
   )
-  between = text[preview_match.end() : apply_match.start()].lower()
-  assert (
-      "approval" in between
-  ), "Expected explicit approval gate text between seed preview and apply blocks"
+  between = text[preview_match.end() : apply_match.start()]
+  assert _has_pre_write_approval_gate(between), (
+      "Expected affirmative pre-write approval gate between seed preview and"
+      " apply blocks"
+  )
+
+
+def test_views_create_all_split_into_preview_and_apply_fences():
+  text = STREAMLIT_REF.read_text(encoding="utf-8")
+  all_blocks = _find_fenced_command_blocks(
+      text, "bq-agent-sdk", ("views", "create-all")
+  )
+  help_blocks = [
+      (m, calls) for m, calls in all_blocks if all("--help" in c for c in calls)
+  ]
+  exec_blocks = [
+      (m, calls)
+      for m, calls in all_blocks
+      if not all("--help" in c for c in calls)
+  ]
+
+  assert len(help_blocks) == 1, (
+      "Expected Step 1b `--help` hard-gate fence for `views create-all` in"
+      f" references/streamlit.md, found {len(help_blocks)}"
+  )
+  assert "--dry-run" in help_blocks[0][0].group(
+      2
+  ), "Step 1b hard-gate fence must check for `--dry-run`"
+  assert len(exec_blocks) == 2, (
+      "Expected two separate `bq-agent-sdk views create-all` execution fenced"
+      " blocks in references/streamlit.md (Step 2a preview then Step 2b apply),"
+      f" found {len(exec_blocks)}"
+  )
+  (preview_match, preview_calls), (apply_match, apply_calls) = exec_blocks
+  assert len(preview_calls) == 1 and "--dry-run" in preview_calls[0], (
+      "Step 2a `views create-all` fenced block must contain a single exact"
+      " `--dry-run` preview"
+  )
+  assert len(apply_calls) == 1 and not any(
+      tok == "--dry-run" or tok.startswith("--dry-run=")
+      for tok in apply_calls[0]
+  ), (
+      "Step 2b `views create-all` fenced block must contain a single live apply"
+      " (no `--dry-run`)"
+  )
+  between = text[preview_match.end() : apply_match.start()]
+  assert _has_pre_write_approval_gate(between), (
+      "Expected affirmative pre-write approval gate between Step 2a preview"
+      " and Step 2b apply blocks"
+  )
+
+
+def test_skill_install_snippet_guards_symlink_with_test_f():
+  assert _has_guarded_skill_symlink_install(
+      SKILL_MD.read_text(encoding="utf-8")
+  ), (
+      "SKILL.md symlink install snippet must guard `ln` with"
+      ' `test -f "...skills/bqaa-dashboard-setup/SKILL.md" &&`'
+  )
 
 
 def test_dashboard_selector_covers_all_six_shipped_dashboards():
@@ -573,20 +835,19 @@ def test_streamlit_verification_views_match_queries_py():
   assert expected_views, "Expected refs.view(...) calls in queries.py"
 
   ref_src = STREAMLIT_REF.read_text(encoding="utf-8")
-  matches = _ADK_VIEWS_LIST_RE.findall(ref_src)
-  assert len(matches) == 2, (
-      "Expected adk_views list in both Step 2a and Step 4 of"
-      " references/streamlit.md"
+  extracted = _extract_adk_views_from_python_fences(ref_src)
+  assert len(extracted) == 2, (
+      "Expected shell-quoted `python -c` `adk_views` list in both Step 2a and"
+      f" Step 4b of references/streamlit.md, found {len(extracted)}"
   )
-  for raw_list in matches:
-    documented_views = {
-        m.group(2) for m in _STRING_LITERAL_RE.finditer(raw_list)
-    }
+  for documented_views in extracted:
     assert documented_views == expected_views
 
 
-def _declared_options(cmd: str, subcmd: tuple[str, ...]) -> set[str]:
-  """Long options Click actually declares (source of truth, not help text).
+def _declared_option_specs(
+    cmd: str, subcmd: tuple[str, ...]
+) -> dict[str, bool]:
+  """Map declared long options to whether they accept a value (False for bool flags).
 
   Duck-typed because newer Typer releases ship their own Click-compatible
   classes that are not subclasses of the installed ``click`` package.
@@ -597,22 +858,67 @@ def _declared_options(cmd: str, subcmd: tuple[str, ...]) -> set[str]:
     assert isinstance(children, dict), f"{cmd} has no group for {subcmd}"
     command = children.get(name)
     assert command is not None, f"Unknown subcommand: {cmd} {' '.join(subcmd)}"
-  return {
-      opt
-      for param in command.params
-      if getattr(param, "param_type_name", "") == "option"
-      and not getattr(param, "hidden", False)
-      for opt in (*param.opts, *param.secondary_opts)
-      if opt.startswith("--")
-  }
+  specs: dict[str, bool] = {}
+  for param in command.params:
+    if getattr(param, "param_type_name", "") != "option" or getattr(
+        param, "hidden", False
+    ):
+      continue
+    takes_value = not bool(getattr(param, "is_flag", False))
+    for opt in (*param.opts, *param.secondary_opts):
+      if opt.startswith("--"):
+        specs[opt] = takes_value
+  return specs
+
+
+def _declared_options(cmd: str, subcmd: tuple[str, ...]) -> set[str]:
+  return set(_declared_option_specs(cmd, subcmd))
+
+
+def _assert_flag_token_declared(
+    token: str,
+    cmd: str,
+    subcmd: tuple[str, ...],
+    specs: dict[str, bool],
+    *,
+    context: str,
+) -> str:
+  """Validate a raw flag token (catching trailing `.` and `=val` on bool flags)."""
+  if "=" in token:
+    opt_name, _, _ = token.partition("=")
+    assert opt_name in specs, (
+        f"{context} {token!r} not declared by {cmd} {' '.join(subcmd)}"
+        f" (declared: {sorted(specs)})"
+    )
+    assert specs[opt_name], (
+        f"{context} {token!r} passes an `=` value to boolean flag {opt_name}"
+        f" on {cmd} {' '.join(subcmd)}"
+    )
+    return opt_name
+  assert token in specs, (
+      f"{context} {token!r} not declared by {cmd} {' '.join(subcmd)}"
+      f" (declared: {sorted(specs)})"
+  )
+  return token
 
 
 def _scan_all_doc_flags(docs: list[pathlib.Path]) -> dict[str, set[str]]:
-  """Every `--flag` token in prose, inline code, and fences -> citing docs."""
+  """Every `--flag` token in fences/inline code (verbatim) and prose -> docs."""
   found: dict[str, set[str]] = {}
   for doc in docs:
-    for match in _ANY_DOC_FLAG_RE.finditer(doc.read_text(encoding="utf-8")):
-      found.setdefault(_normalize_flag(match.group(0)), set()).add(doc.name)
+    text = doc.read_text(encoding="utf-8")
+    for block in _FENCED_BLOCK_RE.finditer(text):
+      for match in _ANY_DOC_FLAG_RE.finditer(block.group(2)):
+        found.setdefault(match.group(0), set()).add(doc.name)
+    no_fences = _FENCED_BLOCK_RE.sub("", text)
+    for inline in _INLINE_CODE_RE.findall(no_fences):
+      for match in _ANY_DOC_FLAG_RE.finditer(inline):
+        found.setdefault(match.group(0), set()).add(doc.name)
+    bare_prose = _INLINE_CODE_RE.sub(" ", no_fences)
+    for match in _ANY_DOC_FLAG_RE.finditer(bare_prose):
+      found.setdefault(
+          _normalize_prose_flag(match.group(0), in_code=False), set()
+      ).add(doc.name)
   return found
 
 
@@ -630,14 +936,13 @@ def test_cited_cli_flags_exist_in_help():
     res = runner.invoke(_CLI_APPS[cmd], [*subcmd, "--help"], env=env)
     assert res.exit_code == 0, f"{cmd} {subcmd} failed: {res.output}"
     plain = _ANSI_RE.sub("", res.output)
-    declared = _declared_options(cmd, subcmd)
+    specs = _declared_option_specs(cmd, subcmd)
     for flag in sorted(flags):
-      assert flag in declared, (
-          f"Documented flag {flag} not declared by {cmd} {' '.join(subcmd)}"
-          f" (declared: {sorted(declared)})"
+      opt_name = _assert_flag_token_declared(
+          flag, cmd, subcmd, specs, context="Documented flag"
       )
-      assert flag in plain, (
-          f"Documented flag {flag} missing from {cmd} {' '.join(subcmd)}"
+      assert opt_name in plain, (
+          f"Documented flag {opt_name} missing from {cmd} {' '.join(subcmd)}"
           " --help output"
       )
 
@@ -651,25 +956,33 @@ def test_prose_cli_flags_declared_by_documented_subcommands():
   # Every flag attributed to a specific SDK command/subcommand in prose must be
   # declared by that exact command (not excused by `_NON_SDK_DOC_FLAGS`).
   for (cmd, subcmd), flags in sorted(prose_subcmd_flags.items()):
-    declared = _declared_options(cmd, subcmd)
+    specs = _declared_option_specs(cmd, subcmd)
     for flag in sorted(flags):
-      assert flag in declared, (
-          f"Prose attributes {flag} to {cmd} {' '.join(subcmd)}, which does"
-          f" not declare it (declared: {sorted(declared)})"
+      _assert_flag_token_declared(
+          flag, cmd, subcmd, specs, context="Prose-attributed flag"
       )
 
   subcommands = (
       set(_EXPECTED_CLI_GROUPS) | set(doc_flags) | set(prose_subcmd_flags)
   )
-  declared_any: set[str] = set()
+  declared_any_specs: dict[str, bool] = {}
   for cmd, subcmd in subcommands:
-    declared_any |= _declared_options(cmd, subcmd)
+    for opt, takes_value in _declared_option_specs(cmd, subcmd).items():
+      declared_any_specs[opt] = (
+          declared_any_specs.get(opt, False) or takes_value
+      )
 
-  undeclared = {
-      flag: sorted(where)
-      for flag, where in cited.items()
-      if flag not in _NON_SDK_DOC_FLAGS and flag not in declared_any
-  }
+  undeclared: dict[str, list[str]] = {}
+  for flag, where in cited.items():
+    if "=" in flag:
+      opt_name = flag.partition("=")[0]
+      if opt_name in _NON_SDK_DOC_FLAGS:
+        continue
+      if opt_name not in declared_any_specs or not declared_any_specs[opt_name]:
+        undeclared[flag] = sorted(where)
+    else:
+      if flag not in _NON_SDK_DOC_FLAGS and flag not in declared_any_specs:
+        undeclared[flag] = sorted(where)
   assert not undeclared, (
       "Flags cited in skill docs are neither declared by a documented"
       f" bq-agent-sdk/bqaa subcommand nor allowlisted: {undeclared}"
@@ -680,9 +993,12 @@ def test_prose_cli_flags_declared_by_documented_subcommands():
   for key, flags in _REQUIRED_SUBCOMMAND_FLAGS.items():
     cmd, subcmd = key
     declared = _declared_options(cmd, subcmd)
-    cited_for_cmd = doc_flags.get(key, set()) | prose_subcmd_flags.get(
-        key, set()
-    )
+    cited_for_cmd = {
+        tok.partition("=")[0]
+        for tok in (
+            doc_flags.get(key, set()) | prose_subcmd_flags.get(key, set())
+        )
+    }
     for flag in sorted(flags):
       assert flag in cited_for_cmd, (
           f"Expected skill docs to cite {flag} specifically for"
@@ -1530,3 +1846,241 @@ def test_step_2a_routes_multiple_window_definitions_to_unverified():
   result = _run_step_2a(query)
   assert result.startswith("VIEW_CHECK_DIFF")
   assert "'unverified': ['" in result
+
+
+def test_skill_md_pins_dry_run_help_hard_gate():
+  text = SKILL_MD.read_text(encoding="utf-8")
+  blocks = _find_fenced_command_blocks(
+      text, "bq-agent-sdk", ("views", "create-all")
+  )
+  assert any(
+      all("--help" in call for call in calls) and "--dry-run" in match.group(2)
+      for match, calls in blocks
+  ), "SKILL.md must include a `views create-all --help` hard gate checking `--dry-run`"
+
+
+@pytest.mark.parametrize(
+    ("between", "expected"),
+    [
+        (
+            "Review the preview and obtain **explicit user approval**\n"
+            "before running the write command below:",
+            True,
+        ),
+        (
+            "### 2b. Obtain Explicit User Approval, Then Apply\n"
+            "Pause and show the dry-run plan to the user for explicit approval"
+            " before running:",
+            True,
+        ),
+        ("<!-- obtain explicit user approval before running -->", False),
+        ("No approval is required before running the write command.", False),
+        (
+            "Run without user approval before running the write command.",
+            False,
+        ),
+        (
+            "Explicit user approval is not required before running.",
+            False,
+        ),
+        (
+            "Obtain explicit user approval after running the write command.",
+            False,
+        ),
+        ("Run the write command below.", False),
+    ],
+    ids=[
+        "seed-affirmative",
+        "views-affirmative",
+        "html-comment-hidden",
+        "no-approval-required",
+        "without-approval",
+        "approval-not-required",
+        "after-running",
+        "no-mention",
+    ],
+)
+def test_approval_gate_helper_discriminates(between, expected):
+  assert _has_pre_write_approval_gate(between) is expected
+
+
+def test_flag_token_validation_rejects_bool_equals_and_code_trailing_dot(
+    tmp_path,
+):
+  bad_fence = tmp_path / "bad_fence.md"
+  bad_fence.write_text(
+      "```bash\n"
+      "bq-agent-sdk views create-all --dry-run=true --format=json\n"
+      "bqaa seed-events --dry-run.\n"
+      "```\n",
+      encoding="utf-8",
+  )
+  extracted = _extract_doc_cli_flags([bad_fence])
+  assert (
+      "--dry-run=true" in extracted[("bq-agent-sdk", ("views", "create-all"))]
+  )
+  assert "--format=json" in extracted[("bq-agent-sdk", ("views", "create-all"))]
+  assert "--dry-run." in extracted[("bqaa", ("seed-events",))]
+
+  views_specs = _declared_option_specs("bq-agent-sdk", ("views", "create-all"))
+  assert (
+      _assert_flag_token_declared(
+          "--format=json",
+          "bq-agent-sdk",
+          ("views", "create-all"),
+          views_specs,
+          context="test",
+      )
+      == "--format"
+  )
+  with pytest.raises(AssertionError, match="boolean flag"):
+    _assert_flag_token_declared(
+        "--dry-run=true",
+        "bq-agent-sdk",
+        ("views", "create-all"),
+        views_specs,
+        context="test",
+    )
+
+  seed_specs = _declared_option_specs("bqaa", ("seed-events",))
+  with pytest.raises(AssertionError, match="not declared"):
+    _assert_flag_token_declared(
+        "--dry-run.",
+        "bqaa",
+        ("seed-events",),
+        seed_specs,
+        context="test",
+    )
+
+  bad_inline = tmp_path / "bad_inline.md"
+  bad_inline.write_text(
+      "Use `--dry-run.` or pass --dry-run=true. Plain prose --dry-run.\n",
+      encoding="utf-8",
+  )
+  scanned = _scan_all_doc_flags([bad_inline])
+  assert "--dry-run." in scanned
+  assert "--dry-run=true" in scanned
+  assert "--dry-run" in scanned
+
+
+def test_prose_flag_attribution_handles_soft_wrapped_lines(tmp_path):
+  doc = tmp_path / "wrapped.md"
+  doc.write_text(
+      "Pass `--events-table` to\n"
+      "`doctor`.\n\n"
+      "Pass `--location` to\n"
+      "`views create-all`.\n\n"
+      "Run `doctor`\n"
+      "with `--prefix`.\n\n"
+      "Pass `--server.port` to\n"
+      "`get-trace`.\n\n"
+      "- Pass `--events-table` for custom tables\n"
+      "- Run `list-traces` to verify\n",
+      encoding="utf-8",
+  )
+  attributed = _extract_prose_subcommand_flags([doc])
+  assert "--events-table" in attributed[("bq-agent-sdk", ("doctor",))]
+  assert "--prefix" in attributed[("bq-agent-sdk", ("doctor",))]
+  assert "--location" in attributed[("bq-agent-sdk", ("views", "create-all"))]
+  assert "--server.port" in attributed[("bq-agent-sdk", ("get-trace",))]
+  assert "--events-table" not in attributed.get(
+      ("bq-agent-sdk", ("list-traces",)), set()
+  )
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected"),
+    [
+        (
+            '```bash\ntest -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md"'
+            " && mkdir -p ~/.claude/skills && ln -sfn"
+            ' "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            True,
+        ),
+        (
+            "```bash\nmkdir -p ~/.claude/skills && ln -sfn"
+            ' "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
+            '```bash\ntest -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md";'
+            ' ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
+            '```bash\ntest -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md" ||'
+            ' ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
+            '```bash\nln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup && test -f"
+            ' "$PWD/skills/bqaa-dashboard-setup/SKILL.md"\n```\n',
+            False,
+        ),
+        (
+            '```bash\n! test -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md"'
+            ' && ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+        (
+            '```bash\n# test -f "$PWD/skills/bqaa-dashboard-setup/SKILL.md"'
+            ' && ln -sfn "$PWD/skills/bqaa-dashboard-setup"'
+            " ~/.claude/skills/bqaa-dashboard-setup\n```\n",
+            False,
+        ),
+    ],
+    ids=[
+        "guarded-and",
+        "unguarded",
+        "semicolon",
+        "or-chain",
+        "guard-after-ln",
+        "negated-test",
+        "commented-out",
+    ],
+)
+def test_skill_install_guard_helper_discriminates(snippet, expected):
+  assert _has_guarded_skill_symlink_install(snippet) is expected
+
+
+@pytest.mark.parametrize(
+    "broken_md",
+    [
+        (
+            "```bash\n"
+            ".venv/bin/python -c '\n"
+            "adk_views = ['llm_responses', 'tool_starts']\n"
+            "'\n"
+            "```\n"
+        ),
+        (
+            "```bash\n"
+            ".venv/bin/python -c '\n"
+            "adk_views = ['llm_responses','tool_starts']\n"
+            "'\n"
+            "```\n"
+        ),
+        (
+            "```bash\n"
+            ".venv/bin/python -c '\n"
+            'adk_views = ["llm_responses", "tool_starts"]\n'
+            "print('hello')\n"
+            "'\n"
+            "```\n"
+        ),
+    ],
+    ids=[
+        "single-quoted-with-spaces",
+        "single-quoted-no-spaces",
+        "stray-single-quote-elsewhere",
+    ],
+)
+def test_python_fence_view_extractor_rejects_broken_shell_quoting(broken_md):
+  with pytest.raises((AssertionError, SyntaxError, ValueError)):
+    _extract_adk_views_from_python_fences(broken_md)
