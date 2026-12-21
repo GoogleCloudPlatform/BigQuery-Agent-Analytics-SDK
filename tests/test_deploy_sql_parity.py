@@ -266,14 +266,22 @@ def test_continuous_query_appends_has_start_timestamp(template):
 
 
 def _extract_where_clause(sql):
-  """Returns the condition of the file's only WHERE clause."""
+  """Returns the condition of the WHERE clause on the APPENDS rows."""
   code = _without_full_line_comments(sql)
-  parts = re.split(r"\bWHERE\b", code, flags=re.IGNORECASE)
-  assert len(parts) == 2, "Expected exactly one WHERE clause outside comments"
-  assert ";" in parts[1], "Could not find the semicolon ending the WHERE clause"
+  appends = list(re.finditer(r"\bAPPENDS\s*\(", code, re.IGNORECASE))
+  assert len(appends) == 1, "Expected exactly one APPENDS source"
+  close = _matching_paren(code, appends[0].end() - 1)
+  # Only an alias may sit between the source and its WHERE, so a later
+  # WHERE (such as one on the generated output) is not picked up instead.
+  match = re.match(
+      r"\s*(?:AS\s+\w+\s*)?WHERE\b", code[close + 1 :], re.IGNORECASE
+  )
+  assert match, "Expected a WHERE clause right after the APPENDS source"
+  rest = code[close + 1 + match.end() :]
+  assert ";" in rest, "Could not find the semicolon ending the WHERE clause"
   # A WHERE inside the GENERATE_TEXT input ends at the subquery's ")",
   # not at the statement semicolon.
-  return _where_condition(parts[1]).strip()
+  return _where_condition(rest).strip()
 
 
 def _where_condition(rest):
@@ -444,6 +452,14 @@ def _assert_realtime_error_analysis(sql):
   ), "do not read AI.GENERATE_TEXT(...).field; it is a table function"
   args = _split_top_level_args(code[call.end() : close])
   assert len(args) >= 2, "AI.GENERATE_TEXT needs a model and a prompt query"
+  _assert_generate_text_options(args[2:])
+  # A failed call leaves result empty and the error in status.
+  assert re.match(
+      r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
+      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''\s*;",
+      code[close + 1 :],
+      re.IGNORECASE,
+  ), "skip rows whose status reports a failed call or whose result is blank"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")
@@ -461,6 +477,9 @@ def _assert_realtime_error_analysis(sql):
   columns = _output_columns(query)
   for column in ("session_id", "timestamp", "error_message", "prompt"):
     assert column in columns, f"input query drops {column}"
+  # AI.GENERATE_TEXT adds its own result and status columns.
+  for column in ("result", "status"):
+    assert column not in columns, f"input query must not project {column}"
   _assert_prompt_uses_event_type(_prompt_expression(query))
   assert re.search(
       r"JSON_VALUE\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.result\s*,",
@@ -470,6 +489,54 @@ def _assert_realtime_error_analysis(sql):
   assert "ml_generate_text_llm_result" not in code.lower()
   for key in ("$.category", "$.severity", "$.action"):
     assert key in code
+
+
+def _assert_generate_text_options(extra_args):
+  assert len(extra_args) == 1, "pass the model options as one STRUCT"
+  match = re.fullmatch(
+      r"STRUCT\(\s*'{3}(?P<params>.*?)'{3}\s+AS\s+model_params\s*\)",
+      extra_args[0].strip(),
+      re.IGNORECASE | re.DOTALL,
+  )
+  # model_params can't be combined with top-level fields such as
+  # max_output_tokens, so it must be the only field.
+  assert match, "the options STRUCT must hold only a model_params string"
+  config = json.loads(match.group("params"))["generation_config"]
+  assert config["response_mime_type"] == "application/json"
+  schema = config["response_schema"]
+  assert set(schema["required"]) == {"category", "severity", "action"}
+  properties = schema["properties"]
+  assert set(properties["category"]["enum"]) == {
+      "configuration",
+      "authentication",
+      "rate_limit",
+      "data_quality",
+      "timeout",
+      "internal",
+      "unknown",
+  }
+  assert set(properties["severity"]["enum"]) == {
+      "critical",
+      "high",
+      "medium",
+      "low",
+  }
+  assert properties["action"]["type"] == "STRING"
+  # Thinking tokens count against the cap; 1024 is the default.
+  assert config["max_output_tokens"] > 1024
+
+
+def test_realtime_error_analysis_documents_connection_placeholders():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  header = _sql_comment_text(_read_required(path))
+  for placeholder in ("REGION", "CONNECTION_ID"):
+    assert re.search(
+        rf"(?m)^{placeholder}\s+—", header
+    ), f"{placeholder} is not listed with the placeholders"
+  assert "CONNECTION `PROJECT.REGION.CONNECTION_ID`" in header
+  assert "locations/global" in header, "show the global endpoint"
+  readme = _read_required(path.parent / "README.md")
+  assert "CONNECTION_ID" in readme
 
 
 def _extract_udf_blocks(sql):
@@ -587,6 +654,25 @@ def test_continuous_query_error_message_normalization(relative_path):
   assert (
       udf_kernels._MISSING_ERROR_TEXT in literal_lists
   ), f"{relative_path} does not contain the normalized error-message predicate"
+
+
+# realtime_error_analysis.sql adds one outer WHERE on the classified rows;
+# every other template filters the APPENDS rows with a single WHERE, so an
+# extra wrapper filter can't slip past the kernel-parity check below.
+_EXPECTED_WHERE_COUNTS = {
+    Path("deploy/continuous_queries/pubsub_alerting.sql"): 1,
+    Path("deploy/continuous_queries/realtime_error_analysis.sql"): 2,
+    Path("examples/continuous_query_alerting.sql"): 1,
+}
+
+
+@pytest.mark.parametrize("relative_path", _WHERE_CLAUSE_FILES, ids=str)
+def test_where_clause_count(relative_path):
+  code = _without_full_line_comments(_read_required(_ROOT / relative_path))
+  count = len(re.findall(r"\bWHERE\b", code, re.IGNORECASE))
+  assert (
+      count == _EXPECTED_WHERE_COUNTS[relative_path]
+  ), f"{relative_path} has {count} WHERE clauses outside comments"
 
 
 @pytest.mark.parametrize("relative_path", _WHERE_CLAUSE_FILES, ids=str)
