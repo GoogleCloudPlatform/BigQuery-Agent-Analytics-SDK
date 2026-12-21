@@ -90,6 +90,7 @@ def _check_judge_rows(result):
     if failure_message is not None:
       break
   if failure_message is not None:
+    # Drop row payloads so pytest -l/--full-trace output cannot show them.
     del result, rows, row, session_id, gen_status, score
     _fail_judge_row(failure_message)
 
