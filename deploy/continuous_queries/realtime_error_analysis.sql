@@ -47,6 +47,8 @@
 --   location. In a region where the Gemini model isn't served directly
 --   (such as asia-south1), use the fully qualified global endpoint, e.g.
 --   'https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global/publishers/google/models/gemini-3.8-flash'.
+--   The global endpoint may process the error text outside the dataset's
+--   region, so check your data-residency requirements before using it.
 --
 --   CREATE TABLE IF NOT EXISTS `PROJECT.DATASET.error_analysis` (
 --     session_id STRING,
@@ -135,6 +137,8 @@ FROM
       }''' AS model_params
     )
   ) AS classified
--- A failed call returns an error in status and no result; skip it instead
--- of storing a row with NULL category, severity and action.
-WHERE classified.status = '';
+-- A failed call returns an error in status and no result, and a blocked
+-- or cut-off reply can succeed with no result; skip both instead of
+-- storing a row with NULL category, severity and action. Skipped errors
+-- stay in agent_events, which remains the system of record.
+WHERE classified.status = '' AND classified.result IS NOT NULL;

@@ -79,9 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did the same. The call now passes `model_params` with
   `response_mime_type: application/json`, a response schema with the
   category and severity values, and a larger output cap, and rows whose
-  `status` reports an error are skipped. The header and README also list the
-  `REGION` and `CONNECTION_ID` placeholders, the same-location requirement and
-  the global endpoint for regions such as `asia-south1`.
+  `status` reports an error or that have no result (a blocked or cut-off
+  reply) are skipped; those errors stay in `agent_events`. The header and
+  README also list the `REGION` and `CONNECTION_ID` placeholders, the
+  same-location requirement and the global endpoint for regions such as
+  `asia-south1`, with a data-residency note.
 
 - **Embedding index keeps response-only events' text (#845)** —
   `EmbeddingSearchClient.build_embeddings_index()` kept events whose content

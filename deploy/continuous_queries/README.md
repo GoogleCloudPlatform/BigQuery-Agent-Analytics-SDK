@@ -38,7 +38,13 @@ error detection, and alerting in real time.
    `realtime_error_analysis.sql` also needs `REMOTE_MODEL`, a remote model in
    that dataset, created over `CONNECTION_ID`, a Cloud resource connection in
    the same location (the file header shows the `CREATE MODEL`, and the global
-   endpoint to use in regions such as `asia-south1`).
+   endpoint to use in regions such as `asia-south1`; the global endpoint may
+   process the error text outside the dataset's region, so check your
+   data-residency requirements first). Events whose classification call
+   fails (for example quota errors or a blocked reply) are not written to
+   `error_analysis`; they stay in `agent_events`, which remains the system of
+   record, so an empty `error_analysis` window can also mean the classifier
+   was failing.
 3. Run with the continuous flag:
 
 ```bash

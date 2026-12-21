@@ -455,10 +455,11 @@ def _assert_realtime_error_analysis(sql):
   _assert_generate_text_options(args[2:])
   # A failed call leaves result empty and the error in status.
   assert re.match(
-      r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''\s*;",
+      r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
+      r"\s+AND\s+classified\.result\s+IS\s+NOT\s+NULL\s*;",
       code[close + 1 :],
       re.IGNORECASE,
-  ), "skip rows whose status reports a failed call"
+  ), "skip rows whose status reports a failed call or that have no result"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")
@@ -653,6 +654,25 @@ def test_continuous_query_error_message_normalization(relative_path):
   assert (
       udf_kernels._MISSING_ERROR_TEXT in literal_lists
   ), f"{relative_path} does not contain the normalized error-message predicate"
+
+
+# realtime_error_analysis.sql adds one outer WHERE on the classified rows;
+# every other template filters the APPENDS rows with a single WHERE, so an
+# extra wrapper filter can't slip past the kernel-parity check below.
+_EXPECTED_WHERE_COUNTS = {
+    Path("deploy/continuous_queries/pubsub_alerting.sql"): 1,
+    Path("deploy/continuous_queries/realtime_error_analysis.sql"): 2,
+    Path("examples/continuous_query_alerting.sql"): 1,
+}
+
+
+@pytest.mark.parametrize("relative_path", _WHERE_CLAUSE_FILES, ids=str)
+def test_where_clause_count(relative_path):
+  code = _without_full_line_comments(_read_required(_ROOT / relative_path))
+  count = len(re.findall(r"\bWHERE\b", code, re.IGNORECASE))
+  assert (
+      count == _EXPECTED_WHERE_COUNTS[relative_path]
+  ), f"{relative_path} has {count} WHERE clauses outside comments"
 
 
 @pytest.mark.parametrize("relative_path", _WHERE_CLAUSE_FILES, ids=str)
