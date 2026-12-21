@@ -145,6 +145,37 @@ def test_live_method_rejects_row_without_dumping_payload():
   assert excinfo.value.pytrace is False
 
 
+def _run_child_pytest(tmp_path, test_file):
+  repo_root = Path(__file__).parents[1]
+  pytest_ini = tmp_path / "pytest.ini"
+  pytest_ini.write_text("[pytest]\n", encoding="utf-8")
+  env = os.environ.copy()
+  env.pop("PYTEST_ADDOPTS", None)
+  env["PYTHONPATH"] = os.pathsep.join([str(repo_root), str(repo_root / "src")])
+  completed = subprocess.run(
+      [
+          sys.executable,
+          "-m",
+          "pytest",
+          "-q",
+          "-l",
+          "--full-trace",
+          "-p",
+          "no:cacheprovider",
+          "-c",
+          str(pytest_ini),
+          str(test_file),
+      ],
+      cwd=repo_root,
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+      timeout=120,
+  )
+  return completed.stdout + completed.stderr, completed.returncode
+
+
 def test_full_trace_with_locals_does_not_dump_row_payload(tmp_path):
   test_file = tmp_path / "test_judge_row_failure.py"
   test_file.write_text(
@@ -159,7 +190,7 @@ def test_judge_row_failure():
       [
           SimpleNamespace(
               session_id="bad-session",
-              gen_status="quota exceeded",
+              gen_status=None,
               score=None,
               trace_text="SENTINEL-" + "TRACE-TEXT",
               final_response="SENTINEL-" + "FINAL-RESPONSE",
@@ -169,32 +200,13 @@ def test_judge_row_failure():
 """,
       encoding="utf-8",
   )
-  repo_root = Path(__file__).parents[1]
-  env = os.environ.copy()
-  env.pop("PYTEST_ADDOPTS", None)
-  env["PYTHONPATH"] = str(repo_root / "src")
-  completed = subprocess.run(
-      [
-          sys.executable,
-          "-m",
-          "pytest",
-          "-q",
-          "-l",
-          "--full-trace",
-          "-p",
-          "no:cacheprovider",
-          str(test_file),
-      ],
-      cwd=repo_root,
-      env=env,
-      capture_output=True,
-      text=True,
-      check=False,
-  )
+  output, returncode = _run_child_pytest(tmp_path, test_file)
 
-  output = completed.stdout + completed.stderr
-  assert completed.returncode == 1, output
-  assert "AI.GENERATE failed for session_id='bad-session'" in output
+  assert returncode == 1, output
+  assert (
+      "AI.GENERATE returned a NULL score for session_id='bad-session'" in output
+  )
+  assert "failure_message = " in output
   assert "SENTINEL-TRACE-TEXT" not in output
   assert "SENTINEL-FINAL-RESPONSE" not in output
 
@@ -223,7 +235,11 @@ class FakeResult:
     ]
 
   def __iter__(self):
-    return iter(self._rows)
+    rows, self._rows = self._rows, []
+    return iter(rows)
+
+  def __repr__(self):
+    return f"FakeResult({self._rows!r})"
 
 
 def make_result():
@@ -238,8 +254,7 @@ def make_result():
 
 
 def test_judge_live_method_failure(monkeypatch):
-  result = make_result()
-  job = SimpleNamespace(result=lambda: result)
+  job = SimpleNamespace(result=make_result)
   client = SimpleNamespace(
       query=lambda sql, job_config=None: job,
   )
@@ -258,32 +273,11 @@ def test_judge_live_method_failure(monkeypatch):
 """,
       encoding="utf-8",
   )
-  repo_root = Path(__file__).parents[1]
-  env = os.environ.copy()
-  env.pop("PYTEST_ADDOPTS", None)
-  env["PYTHONPATH"] = str(repo_root / "src")
-  completed = subprocess.run(
-      [
-          sys.executable,
-          "-m",
-          "pytest",
-          "-q",
-          "-l",
-          "--full-trace",
-          "-p",
-          "no:cacheprovider",
-          str(test_file),
-      ],
-      cwd=repo_root,
-      env=env,
-      capture_output=True,
-      text=True,
-      check=False,
-  )
+  output, returncode = _run_child_pytest(tmp_path, test_file)
 
-  output = completed.stdout + completed.stderr
-  assert completed.returncode == 1, output
+  assert returncode == 1, output
   assert "AI.GENERATE failed for session_id='bad-session'" in output
+  assert "failure_message = " in output
   assert "SENTINEL-TRACE-TEXT" not in output
   assert "SENTINEL-FINAL-RESPONSE" not in output
 
