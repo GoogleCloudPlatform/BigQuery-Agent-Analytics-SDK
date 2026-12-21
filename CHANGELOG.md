@@ -93,6 +93,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and fall back to the `response`, the same value the row filter checks.
   Rebuild the index to refresh existing rows.
 
+- **Semantic drift survives a failed embedding (#845)** — a failed
+  embedding gives a NULL cosine distance. BigQuery sorted it first, so it
+  became every golden question's closest match, and the NULL comparison
+  then raised `TypeError`, which made `compute_drift` drop to keyword
+  overlap. The closest match now ignores NULL distances. A golden question
+  left with only NULL distances (its own embedding failed) counts as
+  uncovered, with no `closest_production`, a warning, and the count in
+  `details["null_distance_count"]`. Production questions whose embedding
+  failed are counted in the same query and reported in
+  `details["failed_production_embedding_count"]` with a warning, so a burst
+  of production failures no longer passes as real drift. When every
+  distance is NULL, `compute_drift` still falls back to keyword overlap
+  with a warning instead of reporting 0% coverage. The drift queries also
+  skip blank and duplicate golden questions and blank production text, the
+  Python loaders skip whitespace-only golden and production questions, and
+  neither query passes an empty or mismatched (failed) embedding to
+  `ML.DISTANCE`. Golden questions that differ only in case or surrounding
+  whitespace are matched, counted and reported once, keeping the closest
+  usable distance, so a mix of spellings and failed embeddings can't
+  report 100% coverage or list one question as both covered and
+  uncovered.
+
 - **Claude Code hook counts transcript token usage once per message** —
   Claude Code writes one transcript line per content block and repeats the
   message's `usage` on each, so `Stop` and `SubagentStop` rows could report
