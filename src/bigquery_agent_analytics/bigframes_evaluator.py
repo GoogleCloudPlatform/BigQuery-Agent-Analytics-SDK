@@ -44,7 +44,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ._defaults import DEFAULT_ENDPOINT
-from .categorical_evaluator import resolve_ai_generate_endpoint
+from ._defaults import resolve_ai_generate_endpoint
 
 _JUDGE_PROMPT = (
     "You are evaluating an AI agent session. "
@@ -79,6 +79,8 @@ def _resolve_endpoint_for_dataframe(
 
 class BigFramesEvaluator:
   """Evaluate agent sessions using BigFrames + AI.GENERATE.
+
+  In ``asia-south1``, short Gemini 3.x names use the global publisher URL.
 
   Wraps ``bigframes.pandas.read_gbq`` for data loading and
   ``bigframes.bigquery.ai.generate`` for LLM evaluation with
