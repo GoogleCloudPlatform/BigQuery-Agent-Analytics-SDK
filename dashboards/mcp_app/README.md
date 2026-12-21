@@ -73,15 +73,15 @@ The MCP endpoint is `http://localhost:3001/mcp` (override with `PORT`).
 | `BQAA_PROJECT` | — | GCP project (unset ⇒ mock mode) |
 | `BQAA_DATASET` | `agent_analytics` | Dataset containing agent_events |
 | `BQAA_TABLE` | `agent_events` | Event table |
-| `BQAA_MOCK` | — | `1` forces deterministic sample data |
+| `BQAA_MOCK` | — | `1` or `true` forces deterministic sample data |
 | `BQAA_MAX_BYTES_BILLED` | `2000000000` | Bytes-billed budget for **one dashboard refresh** (split across its queries). For Conversational Analytics (Ask), this caps **each generated query** individually rather than a whole question — bound aggregate spend with BigQuery quotas. Minimum = sections × 10 MiB (currently 11 × 10 MiB = 115,343,360 bytes) — BigQuery requires ≥10 MiB per query |
 | `BQAA_DEFAULT_HOURS` | `168` | Default lookback window in hours (1–2160); validated at startup |
 | `BQAA_QUERY_TIMEOUT_MS` | `90000` | Application deadline per BigQuery query; the job is cancelled and its slot released on expiry |
-| `BQAA_AUTH_TOKEN` | — | If set, `/mcp` and `/api/*` require `Authorization: Bearer <token>` (case-insensitive scheme, compared in constant time, per-IP rate-limited after failed guesses); browsers sign in via `POST /auth/login` (same per-IP throttle), which sets an HttpOnly cookie (tokens are never accepted in URLs) |
+| `BQAA_AUTH_TOKEN` | — | If set, `/mcp` and `/api/*` require `Authorization: Bearer <token>` (case-insensitive scheme, compared in constant time, per-IP rate-limited after failed guesses); browsers sign in via `POST /auth/login` (same per-IP throttle), which sets an HttpOnly cookie (tokens are never accepted in URLs). Note: per-IP throttling shares a bucket across clients behind the same corporate NAT/egress IP |
 | `BQAA_ALLOWED_ORIGINS` | — | Comma-separated Origin allowlist (or `*`). Trust is never derived from the Host header |
 | `BQAA_CANONICAL_ORIGIN` | — | The service's own public origin (e.g. `https://app.run.app`) — granted the same-origin exemption. Loopback origins are auto-allowed only when bound to a loopback address (`BQAA_HOST=127.0.0.1` / `localhost` / `::1`), not on public `0.0.0.0` binds |
-| `BQAA_TRUST_PROXY` | `1` | Reverse-proxy hop count (`0`–`10`) passed to Express `trust proxy` (`1` for single-hop Cloud Run/tunnels; `0` when exposed directly without a proxy) |
-| `BQAA_CA_DISABLED` | — | `1` disables the Ask path for strict BigQuery-only deployments (Conversational Analytics processes questions/results inside Google Cloud but beyond BigQuery) |
+| `BQAA_TRUST_PROXY` | `1` | Reverse-proxy hop count (`0`–`10`) passed to Express `trust proxy` (`1` for single-hop Cloud Run/tunnels; `2` behind an external LB/CDN + Cloud Run; `0` when exposed directly without a proxy). Setting this lower than your actual proxy hops collapses all users onto the proxy IP for auth throttling; setting it higher lets clients spoof `X-Forwarded-For` |
+| `BQAA_CA_DISABLED` | — | `1` or `true` disables the Ask path for strict BigQuery-only deployments (Conversational Analytics processes questions/results inside Google Cloud but beyond BigQuery) |
 | `BQAA_CA_STRICT_SCOPE` | — | `1` or `true` withholds Ask answer text, analysis steps, SQL, and rows whenever post-execution SQL verification cannot confirm the active time window and agent filter (default returns unverified output with a warning) |
 | `PORT` | `3001` | HTTP port |
 | `BQAA_HOST` | `127.0.0.1` (dev) / `0.0.0.0` (production builds) | Bind address — local live mode is loopback-only by default |

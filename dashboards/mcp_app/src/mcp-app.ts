@@ -60,8 +60,18 @@ async function loginWithToken(token: string): Promise<{ ok: boolean; error?: str
   const body: any = await res.json().catch(() => null);
   return {
     ok: false,
-    error: body?.error ?? (res.status === 429 ? "Too many failed attempts — retry shortly." : "Invalid token — try again."),
+    error: authFailureNote(res.status, body?.error, res.headers.get("retry-after")),
   };
+}
+
+class HttpError extends Error {
+  status: number;
+  retryAfter: string | null;
+  constructor(message: string, status: number, retryAfter: string | null = null) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
 }
 
 function isUnauthorized(message: string): boolean {
@@ -70,7 +80,8 @@ function isUnauthorized(message: string): boolean {
 
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
-  bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows, renderAskExchangeCard,
+  bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
+  authFailureNote, isAuthThrottleMessage, renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
@@ -373,9 +384,12 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
   const failures = tt ? tt.failures : rows.reduce((a, r) => a + r.failures, 0);
   const slowest = tt
     ? tt.slowest_p95_ms != null
-      ? { tool_name: tt.slowest_tool, p95_latency_ms: tt.slowest_p95_ms }
+      ? { tool_name: tt.slowest_tool, tool_origin: tt.slowest_tool_origin ?? null, p95_latency_ms: tt.slowest_p95_ms }
       : undefined
     : [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
+  const slowestLabel = slowest
+    ? `${slowest.tool_name ?? "?"}${slowest.tool_origin ? ` (${slowest.tool_origin})` : ""}`
+    : undefined;
   const toolsErr = sectionsFailed(d, "tools");
   main.appendChild(
     toolsErr
@@ -383,7 +397,7 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
       : tileRow(
           tile("Tool calls", fmtCompact(calls)),
           tile("Failures", fmtCompact(failures), calls ? `${((failures / calls) * 100).toFixed(2)}% of calls` : undefined),
-          tile("Slowest tool p95", fmtMs(slowest?.p95_latency_ms), slowest?.tool_name ?? undefined),
+          tile("Slowest tool p95", fmtMs(slowest?.p95_latency_ms), slowestLabel),
         ),
   );
 
@@ -1815,7 +1829,7 @@ async function fetchStandalone(
     } catch {
       throw new Error(`HTTP ${res.status}: response was not JSON`);
     }
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
     if (!body?.data?.overview) throw new Error("malformed dashboard payload");
     return body.data as DashboardData;
   }
@@ -1830,9 +1844,11 @@ async function fetchStandalone(
 // STATE (#17) — a resize/re-render rebuilds it instead of erasing it.
 let authRequired = false;
 let loginDraft = ""; // #15: a half-typed token survives resize re-renders
+let authPromptNote = "";
 
-function renderLoginPrompt(): void {
+function renderLoginPrompt(initialNote?: string): void {
   authRequired = true;
+  if (initialNote !== undefined) authPromptNote = initialNote;
   statusEl.textContent = "";
   statusEl.classList.remove("error");
   mainEl.classList.remove("loading");
@@ -1848,17 +1864,19 @@ function renderLoginPrompt(): void {
     loginDraft = input.value;
   });
   const btn = el("button", "run-btn", "Sign in");
-  const note = el("div", "sub", "");
+  const note = el("div", "sub", authPromptNote);
   const submit = async (): Promise<void> => {
     btn.disabled = true;
     const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
     if (res.ok) {
       authRequired = false;
       loginDraft = "";
+      authPromptNote = "";
       void refresh();
     } else {
       btn.disabled = false;
-      note.textContent = res.error ?? "Invalid token — try again.";
+      authPromptNote = res.error ?? "Invalid token — try again.";
+      note.textContent = authPromptNote;
     }
   };
   btn.addEventListener("click", () => void submit());
@@ -1934,9 +1952,15 @@ async function refresh(): Promise<void> {
   } catch (e) {
     if (seq !== refreshSeq || (e instanceof DOMException && e.name === "AbortError")) return;
     const detail = e instanceof Error ? e.message : String(e);
-    if (!embedded && isUnauthorized(detail)) {
-      renderLoginPrompt();
-      return;
+    if (!embedded) {
+      if (e instanceof HttpError && e.status === 429 && isAuthThrottleMessage(detail)) {
+        renderLoginPrompt(authFailureNote(429, detail, e.retryAfter));
+        return;
+      }
+      if ((e instanceof HttpError && e.status === 401) || isUnauthorized(detail)) {
+        renderLoginPrompt("");
+        return;
+      }
     }
     statusEl.textContent = data
       ? `Refresh failed: ${detail} — showing previously loaded data`

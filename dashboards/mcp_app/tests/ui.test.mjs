@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { withScope } from "../src/ca.js";
 import { mockDashboard } from "../src/mock.js";
 import {
+  authFailureNote,
   bucketLabel,
   chartCard,
   dataTable,
@@ -36,6 +37,7 @@ import {
   fmtPct,
   fmtUSD,
   hBars,
+  isAuthThrottleMessage,
   lineChart,
   niceMax,
   renderAskExchangeCard,
@@ -233,14 +235,32 @@ test("extractTraceListRows surfaces MCP isError and malformed results instead of
     /no trace list/,
     "a missing data array must throw instead of defaulting to []",
   );
-  // Partial rows missing trace_id or start_ts strings must fail validation
-  // before renderTraces calls .slice() / .replace().
+  // Partial rows missing trace_id/start_ts strings or finite numeric metrics
+  // must fail validation before renderTraces renders `NaN min` or crashes.
+  const validBase = {
+    trace_id: "t1",
+    start_ts: "2026-08-06T00:00:00Z",
+    last_ts: "2026-08-06T00:00:01Z",
+    duration_ms: 1000,
+    events: 2,
+    error_events: 1,
+    agents: "coder",
+  };
   for (const badRow of [
     null,
-    { trace_id: null, start_ts: "2026-08-06T00:00:00Z" },
-    { trace_id: "t1", start_ts: null },
+    { ...validBase, trace_id: null },
+    { ...validBase, start_ts: null },
     { trace_id: "t1" },
-    { trace_id: 123, start_ts: "2026-08-06T00:00:00Z" },
+    { ...validBase, trace_id: 123 },
+    { ...validBase, duration_ms: "bad" },
+    { ...validBase, duration_ms: Number.NaN },
+    { ...validBase, duration_ms: Number.POSITIVE_INFINITY },
+    { ...validBase, duration_ms: undefined },
+    { ...validBase, events: "2" },
+    { ...validBase, events: Number.NaN },
+    { ...validBase, error_events: null },
+    { ...validBase, error_events: Number.NaN },
+    { ...validBase, agents: 42 },
   ]) {
     assert.throws(
       () => extractTraceListRows({ structuredContent: { data: [badRow] } }),
@@ -251,12 +271,30 @@ test("extractTraceListRows surfaces MCP isError and malformed results instead of
   }
   const ok = extractTraceListRows({
     structuredContent: {
-      data: [{ trace_id: "t1", start_ts: "2026-08-06T00:00:00Z", last_ts: "2026-08-06T00:00:01Z", duration_ms: 1000, events: 2, error_events: 1, agents: "coder" }],
+      data: [validBase, { ...validBase, trace_id: "t2", duration_ms: 0, events: 1, error_events: 0, agents: null }],
     },
   });
-  assert.equal(ok.length, 1);
+  assert.equal(ok.length, 2);
   assert.equal(ok[0].trace_id, "t1");
+  assert.equal(ok[1].agents, null, "agents: null must remain valid on trace rows");
   assert.deepEqual(extractTraceListRows({ structuredContent: { data: [] } }), []);
+});
+
+test("authFailureNote surfaces Retry-After guidance on 429 and detects auth throttle messages (#636)", () => {
+  assert.equal(isAuthThrottleMessage("Too many failed authentication attempts — retry shortly."), true);
+  assert.equal(isAuthThrottleMessage("Too many failed login attempts — retry shortly."), true);
+  assert.equal(isAuthThrottleMessage("BigQuery rate limit exceeded"), false);
+  assert.equal(
+    authFailureNote(429, "Too many failed authentication attempts — retry shortly.", "47"),
+    "Too many failed authentication attempts — retry in 47s.",
+  );
+  assert.equal(
+    authFailureNote(429, "Too many failed authentication attempts", "12"),
+    "Too many failed authentication attempts — retry in 12s.",
+  );
+  assert.match(authFailureNote(429, null, null), /retry shortly/i);
+  assert.equal(authFailureNote(401, "Invalid token", null), "Invalid token");
+  assert.equal(authFailureNote(401, null, null), "Invalid token — try again.");
 });
 
 test("strict Ask rejection omits result-bearing step titles in both serialized payload and rendered card (#636)", () => {

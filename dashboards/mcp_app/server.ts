@@ -45,6 +45,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import { askConversational } from "./src/ca.js";
+import type { CaConfig } from "./src/ca.js";
 import { mockAsk, mockDashboard, mockErrorTraces, mockTrace, mockTracesList, mockWidget } from "./src/mock.js";
 import {
   BQ_MIN_BYTES_PER_QUERY,
@@ -100,6 +101,7 @@ function boolEnv(name: string): boolean {
 }
 
 const MAX_HOURS = 2160; // 90 days
+const MOCK_EXPLICIT = boolEnv("BQAA_MOCK");
 
 const CONFIG = {
   project: process.env.BQAA_PROJECT ?? "",
@@ -108,7 +110,7 @@ const CONFIG = {
   // Mock only when EXPLICITLY requested, or (dev convenience) when no project
   // is set outside production. In production the absence of a project is a
   // configuration error, not a silent switch to synthetic data.
-  mock: process.env.BQAA_MOCK === "1" || (!process.env.BQAA_PROJECT && process.env.NODE_ENV !== "production"),
+  mock: MOCK_EXPLICIT || (!process.env.BQAA_PROJECT && process.env.NODE_ENV !== "production"),
   // Budget for ONE dashboard refresh (split across its queries), in bytes.
   // Minimum = SECTIONS x BigQuery's 10 MiB floor for maximumBytesBilled —
   // anything smaller would make every panel query invalid.
@@ -128,9 +130,9 @@ const CONFIG = {
   // The service's own public origin (e.g. https://app.example.run.app) —
   // the only non-loopback origin granted the same-origin exemption.
   canonicalOrigin: (process.env.BQAA_CANONICAL_ORIGIN ?? "").replace(/\/+$/, ""),
-  // Set BQAA_CA_DISABLED=1 for strict BigQuery-only deployments: disables the
+  // Set BQAA_CA_DISABLED=1 (or true) for strict BigQuery-only deployments: disables the
   // Ask path (which sends questions + schema context to Gemini Data Analytics).
-  caDisabled: process.env.BQAA_CA_DISABLED === "1",
+  caDisabled: boolEnv("BQAA_CA_DISABLED"),
   // #636: Set BQAA_CA_STRICT_SCOPE=1 (or true) to withhold Ask answer text,
   // analysis steps, SQL, and rows whenever post-execution verification fails.
   caStrictScope: boolEnv("BQAA_CA_STRICT_SCOPE"),
@@ -161,6 +163,10 @@ if (process.env.BQAA_FAKE_BQ && process.env.NODE_ENV === "production") {
   console.error("BQAA_FAKE_BQ is test-only and cannot be enabled in production builds");
   process.exit(1);
 }
+if (process.env.BQAA_TEST_AUTH_MAX_IPS && process.env.NODE_ENV === "production") {
+  console.error("BQAA_TEST_AUTH_MAX_IPS is test-only and cannot be enabled in production builds");
+  process.exit(1);
+}
 
 const PROJECT_RE = /^[A-Za-z0-9_.:-]+$/;
 const ID_RE = /^[A-Za-z0-9_]+$/;
@@ -172,7 +178,7 @@ function tableRef(): string {
   if (!ID_RE.test(CONFIG.table)) throw new Error(`Invalid BQAA_TABLE: ${CONFIG.table}`);
   return "`" + `${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}` + "`";
 }
-if (process.env.NODE_ENV === "production" && !process.env.BQAA_PROJECT && process.env.BQAA_MOCK !== "1") {
+if (process.env.NODE_ENV === "production" && !process.env.BQAA_PROJECT && !MOCK_EXPLICIT) {
   console.error("BQAA_PROJECT is required in production (or set BQAA_MOCK=1 explicitly for a demo)");
   process.exit(1);
 }
@@ -492,7 +498,8 @@ async function bigQueryDashboard(
       bytes += r.value.bytes;
       return r.value.rows;
     }
-    sectionErrors[SECTIONS[i]] = r.reason instanceof Error ? r.reason.message : String(r.reason);
+    const rawMsg = r.reason instanceof Error ? r.reason.message : String(r.reason ?? "");
+    sectionErrors[SECTIONS[i]] = rawMsg.trim() || "query failed";
     return null;
   };
   const [
@@ -626,6 +633,19 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
   }
   inflightAsk++;
   try {
+    // Build CaConfig once so both the live path and the BQAA_FAKE_CA=unverified
+    // test seam exercise the exact same strictScope / budget / scope wiring.
+    const caCfg: CaConfig = {
+      project: CONFIG.project,
+      dataset: CONFIG.dataset,
+      table: CONFIG.table,
+      location: process.env.BQAA_CA_LOCATION,
+      // per-QUERY cap on CA-generated SQL (CA may run several queries per
+      // question); aggregate spend control belongs to project/user quotas
+      maxBilledBytes: CONFIG.refreshBytesBudget,
+      scope: normScope,
+      strictScope: CONFIG.caStrictScope,
+    };
     if (FAKE_CA) {
       // deferred deterministic answer — the slot is held for the duration
       await new Promise<void>((resolve, reject) => {
@@ -642,7 +662,7 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
       });
       if (FAKE_CA === "unverified") {
         // Route through the REAL askConversational() pipeline with stubbed
-        // auth/fetch so server integration tests pin cfg.strictScope wiring.
+        // auth/fetch so server integration tests pin caCfg.strictScope wiring.
         const unscopedSql = `SELECT COUNT(*) AS n FROM \`${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}\``;
         const fakeStream = [
           { systemMessage: { text: { parts: ["Counted 999999 rows in other_agent"], textType: "THOUGHT" } } },
@@ -660,46 +680,17 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
           { systemMessage: { text: { parts: ["Unscoped answer mentioning out-of-scope total 999999."], textType: "FINAL_RESPONSE" } } },
           { systemMessage: { text: { parts: ["Break down other_agent?"], textType: "FOLLOWUP_QUESTIONS" } } },
         ];
-        return await askConversational(
-          {
-            project: CONFIG.project,
-            dataset: CONFIG.dataset,
-            table: CONFIG.table,
-            location: process.env.BQAA_CA_LOCATION,
-            maxBilledBytes: CONFIG.refreshBytesBudget,
-            scope: normScope,
-            strictScope: CONFIG.caStrictScope,
-          },
-          question,
-          history,
-          signal,
-          {
-            getAccessToken: async () => "fake-ca-token",
-            fetchImpl: async () => new Response(JSON.stringify(fakeStream), { status: 200 }),
-          },
-        );
+        return await askConversational(caCfg, question, history, signal, {
+          getAccessToken: async () => "fake-ca-token",
+          fetchImpl: async () => new Response(JSON.stringify(fakeStream), { status: 200 }),
+        });
       }
       return {
         ...mockAsk(question, normScope),
         answer: "(FAKE_CA test seam) deterministic answer — no Google API was called.",
       };
     }
-    return await askConversational(
-      {
-        project: CONFIG.project,
-        dataset: CONFIG.dataset,
-        table: CONFIG.table,
-        location: process.env.BQAA_CA_LOCATION,
-        // per-QUERY cap on CA-generated SQL (CA may run several queries per
-        // question); aggregate spend control belongs to project/user quotas
-        maxBilledBytes: CONFIG.refreshBytesBudget,
-        scope: normScope,
-        strictScope: CONFIG.caStrictScope,
-      },
-      question,
-      history,
-      signal,
-    );
+    return await askConversational(caCfg, question, history, signal);
   } finally {
     inflightAsk--;
   }
@@ -888,39 +879,39 @@ async function loadTrace(traceId: string, timeRangeHours: number, signal?: Abort
 
 const n = (v: number | null | undefined): string => (v == null ? "n/a" : v.toLocaleString("en-US"));
 
-// #636: Collapse line breaks, C0/C1/DEL controls, bidi overrides, and
-// zero-width characters, and cap length before interpolating producer-controlled
-// telemetry strings into MCP text summaries so crafted values cannot forge lines
-// or disguise text.
+// #636: Collapse line/paragraph breaks and C0/C1/DEL controls, strip invisible
+// Unicode format characters (bidi overrides, zero-width/word joiners, tag
+// characters), and truncate on code-point boundaries before interpolating
+// producer-controlled telemetry strings into MCP text summaries.
 function sanitizeSummaryText(value: unknown, maxLen = 120): string {
   const collapsed = String(value ?? "")
-    .replace(/[\u200b-\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-    .replace(/[\r\n\u0085\u2028\u2029]+/g, " ")
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+    .replace(/[\r\n\u0085\p{Zl}\p{Zp}]+/gu, " ")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/\p{Cc}/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (collapsed.length <= maxLen) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxLen - 1))}…`;
+  const chars = Array.from(collapsed);
+  if (chars.length <= maxLen) return collapsed;
+  return `${chars.slice(0, Math.max(1, maxLen - 1)).join("")}…`;
 }
 
 function summarize(d: DashboardData, willRender: boolean): string {
   const o = d.overview;
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
   const topModel = d.modelComparison[0];
-  // #636: prefer pre-LIMIT window worst tool so a quiet failing tool outside
-  // top-30 by call volume is never hidden from the summary.
+  // #636: prefer pre-LIMIT window worst tool (reusing extractToolStats as
+  // fallback) so a quiet failing tool outside top-30 by call volume is never
+  // hidden from the summary.
+  const toolTotals = d.toolTotals ?? extractToolStats(d.toolStats).totals;
   const worstTool =
-    d.toolTotals && d.toolTotals.total_calls > 0 && d.toolTotals.worst_fail_rate_pct != null && d.toolTotals.worst_tool_calls != null
+    toolTotals.total_calls > 0 && toolTotals.worst_fail_rate_pct != null && toolTotals.worst_tool_calls != null
       ? {
-          tool_name: d.toolTotals.worst_tool ?? "(unknown)",
-          fail_rate_pct: d.toolTotals.worst_fail_rate_pct,
-          total_calls: d.toolTotals.worst_tool_calls,
+          tool_name: toolTotals.worst_tool ?? "(unknown)",
+          tool_origin: toolTotals.worst_tool_origin ?? null,
+          fail_rate_pct: toolTotals.worst_fail_rate_pct,
+          total_calls: toolTotals.worst_tool_calls,
         }
-      : [...d.toolStats].sort((a, b) => {
-          const rateA = a.total_calls > 0 ? a.failures / a.total_calls : a.fail_rate_pct / 100;
-          const rateB = b.total_calls > 0 ? b.failures / b.total_calls : b.fail_rate_pct / 100;
-          return rateB - rateA || b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls;
-        })[0];
+      : undefined;
   const lines = [
     `Agent analytics, last ${hours}h (source: ${d.meta.source}${d.meta.agent ? `, agent=${sanitizeSummaryText(d.meta.agent, 80)}` : ""}):`,
     `- ${n(o.total_events)} events, ${n(o.sessions)} sessions, ${n(o.users)} users, ${n(o.agents)} agents`,
@@ -932,8 +923,11 @@ function summarize(d: DashboardData, willRender: boolean): string {
     );
   }
   if (worstTool) {
+    const worstName = sanitizeSummaryText(worstTool.tool_name, 80);
+    const worstOrigin = worstTool.tool_origin ? sanitizeSummaryText(worstTool.tool_origin, 40) : "";
+    const worstLabel = worstOrigin ? `${worstName} (${worstOrigin})` : worstName;
     lines.push(
-      `- highest tool failure rate: ${sanitizeSummaryText(worstTool.tool_name ?? "(unknown)", 80)} at ${worstTool.fail_rate_pct}% of ${n(worstTool.total_calls)} calls`,
+      `- highest tool failure rate: ${worstLabel} at ${worstTool.fail_rate_pct}% of ${n(worstTool.total_calls)} calls`,
     );
   }
   const failed = Object.keys(d.meta.section_errors ?? {});
@@ -1363,7 +1357,8 @@ function tokenMatches(candidate: string, expected: string): boolean {
 // users from other IPs.
 const AUTH_WINDOW_MS = 60_000;
 const AUTH_MAX_FAILS_PER_IP = 5;
-const AUTH_MAX_TRACKED_IPS = 1000;
+const AUTH_MAX_TRACKED_IPS =
+  process.env.NODE_ENV !== "production" ? intEnv("BQAA_TEST_AUTH_MAX_IPS", 1000, 1, 100_000) : 1000;
 
 interface FailBucket {
   count: number;
@@ -1391,14 +1386,22 @@ function authThrottleRetryAfterSec(ip: string, now: number): number | null {
 function recordAuthFailure(ip: string, now: number): void {
   let b = authFailsByIp.get(ip);
   if (!b || b.resetAt <= now) {
-    // Keep the map strictly bounded: prune expired entries first, then oldest.
+    // Keep the map strictly bounded: prune expired entries first, then prefer
+    // evicting an older non-throttled bucket before evicting an active lockout.
     if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
       for (const [k, v] of authFailsByIp) {
         if (v.resetAt <= now) authFailsByIp.delete(k);
       }
       if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
-        const oldest = authFailsByIp.keys().next().value;
-        if (oldest !== undefined) authFailsByIp.delete(oldest);
+        let evictKey: string | undefined;
+        for (const [k, v] of authFailsByIp) {
+          if (v.count < AUTH_MAX_FAILS_PER_IP) {
+            evictKey = k;
+            break;
+          }
+        }
+        evictKey ??= authFailsByIp.keys().next().value;
+        if (evictKey !== undefined) authFailsByIp.delete(evictKey);
       }
     }
     b = { count: 0, resetAt: now + AUTH_WINDOW_MS };

@@ -134,8 +134,10 @@ export interface ToolTotals {
   failures: number;
   total_groups: number;
   slowest_tool: string | null;
+  slowest_tool_origin?: string | null;
   slowest_p95_ms: number | null;
   worst_tool: string | null;
+  worst_tool_origin?: string | null;
   worst_fail_rate_pct: number | null;
   worst_tool_calls: number | null;
 }

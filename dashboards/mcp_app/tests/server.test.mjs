@@ -429,6 +429,19 @@ test("auth throttling guards /auth/login and Bearer/cookie routes per IP without
     });
     assert.equal(throttledMcp.status, 429, "throttled IP must also be blocked on /mcp");
 
+    // 2b. Cookie-only brute-force guesses (no Authorization header) also hit 429
+    for (let i = 0; i < 5; i++) {
+      const badCookie = await fetch(`${base}/api/dashboard`, {
+        headers: { Cookie: `bqaa_token=wrong-cookie-${i}`, "X-Forwarded-For": "203.0.113.25" },
+      });
+      assert.equal(badCookie.status, 401);
+    }
+    const throttledCookie = await fetch(`${base}/api/dashboard`, {
+      headers: { Cookie: "bqaa_token=s3cret", "X-Forwarded-For": "203.0.113.25" },
+    });
+    assert.equal(throttledCookie.status, 429, "cookie-only brute-force IP must be throttled with 429");
+    assert.ok(Number(throttledCookie.headers.get("retry-after")) >= 1);
+
     // 3. Unrelated IPs failing many times must NEVER lock out a legitimate IP presenting the valid token
     for (let ipNum = 1; ipNum <= 7; ipNum++) {
       for (let i = 0; i < 5; i++) {
@@ -471,6 +484,110 @@ test("BQAA_TRUST_PROXY=0 ignores spoofed X-Forwarded-For for auth throttling (#6
     assert.equal(blocked.status, 429, "spoofed X-Forwarded-For cannot bypass throttle when BQAA_TRUST_PROXY=0");
   } finally {
     await stopServer(srv);
+  }
+});
+
+test("auth throttle bounded-map eviction prefers non-throttled buckets over active lockouts (#636)", async () => {
+  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret", BQAA_TEST_AUTH_MAX_IPS: "3" });
+  try {
+    const { base } = await waitForReady(srv);
+    const failFrom = async (ip, n) => {
+      for (let i = 0; i < n; i++) {
+        const r = await fetch(`${base}/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+          body: JSON.stringify({ token: `wrong-${i}` }),
+        });
+        assert.equal(r.status, 401);
+      }
+    };
+    const tryValidFrom = (ip) =>
+      fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+        body: JSON.stringify({ token: "s3cret" }),
+      });
+
+    // 1. Lock out IP A (active lockout), then add two single-failure IPs B and C (map full at 3).
+    await failFrom("203.0.113.1", 5);
+    await failFrom("203.0.113.2", 1);
+    await failFrom("203.0.113.3", 1);
+    // 2. A flood of single-failure probe IPs must evict non-throttled buckets, NEVER active lockout IP A.
+    for (let i = 4; i <= 10; i++) {
+      await failFrom(`203.0.113.${i}`, 1);
+    }
+    assert.equal((await tryValidFrom("203.0.113.1")).status, 429, "active lockout must survive non-throttled probe churn");
+
+    // 3. Only when >cap distinct IPs are ALL actively locked out does the oldest lockout get evicted to bound memory.
+    await failFrom("203.0.113.51", 5);
+    await failFrom("203.0.113.52", 5);
+    await failFrom("203.0.113.53", 5);
+    assert.equal((await tryValidFrom("203.0.113.1")).status, 204, "oldest lockout is evicted once cap is filled with active lockouts");
+  } finally {
+    await stopServer(srv);
+  }
+});
+
+test("BQAA_TEST_AUTH_MAX_IPS is refused in production builds (#636)", async () => {
+  const srv = startServer({
+    NODE_ENV: "production",
+    BQAA_MOCK: "true",
+    BQAA_TEST_AUTH_MAX_IPS: "5",
+  });
+  try {
+    const code = await srv.exitPromise;
+    assert.notEqual(code, 0, "production build must refuse BQAA_TEST_AUTH_MAX_IPS");
+    assert.match(srv.logs(), /BQAA_TEST_AUTH_MAX_IPS/);
+  } finally {
+    await stopServer(srv);
+  }
+});
+
+test("boolean env flags accept both '1' and 'true' consistently (#636)", async () => {
+  // 1. BQAA_MOCK=true allows production boot without BQAA_PROJECT, and BQAA_CA_DISABLED=true disables Ask
+  const srvProd = startServer({
+    NODE_ENV: "production",
+    BQAA_MOCK: "true",
+    BQAA_CA_DISABLED: "true",
+  });
+  try {
+    const { base } = await waitForReady(srvProd);
+    const health = await (await fetch(`${base}/healthz`)).json();
+    assert.equal(health.mock, true, "BQAA_MOCK=true must enable mock mode even under NODE_ENV=production");
+    const askRes = await fetch(`${base}/api/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: "Top errors?" }),
+    });
+    assert.equal(askRes.status, 500);
+    assert.match((await askRes.json()).error ?? "", /disabled/i, "BQAA_CA_DISABLED=true must disable Ask");
+  } finally {
+    await stopServer(srvProd);
+  }
+
+  // 2. Documented BQAA_CA_STRICT_SCOPE=1 spelling enforces strict scope through shared CaConfig
+  const srvStrict = startServer({
+    ...FAKE_ENV,
+    BQAA_FAKE_CA: "unverified",
+    BQAA_CA_STRICT_SCOPE: "1",
+    GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent/creds.json",
+  });
+  try {
+    const { base } = await waitForReady(srvStrict);
+    const res = await fetch(`${base}/api/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: "Total rows?", time_range_hours: 24, agent: "coder" }),
+    });
+    assert.equal(res.status, 200);
+    const { data } = await res.json();
+    assert.equal(data.scope?.verified, false);
+    assert.deepEqual(data.steps, []);
+    assert.equal(data.sql, null);
+    assert.deepEqual(data.rows, []);
+    assert.match(data.answer, /Scope enforcement blocked/);
+  } finally {
+    await stopServer(srvStrict);
   }
 });
 
@@ -985,6 +1102,20 @@ test("failed dashboard section omits optional totals instead of publishing zeros
   }
 });
 
+test("failed dashboard section with empty error message records a non-empty fallback (#636)", async () => {
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "fail_empty_err" });
+  try {
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
+    const { data } = await res.json();
+    assert.equal(data.meta.section_errors?.tools, "query failed");
+    assert.equal(data.toolTotals, undefined);
+  } finally {
+    await stopServer(srv);
+  }
+});
+
 test("dashboard and summary expose pre-LIMIT window totals (#636)", async () => {
   const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "truncated_totals" });
   try {
@@ -998,7 +1129,10 @@ test("dashboard and summary expose pre-LIMIT window totals (#636)", async () => 
     assert.equal(data.toolTotals.total_calls, 102);
     assert.equal(data.toolTotals.failures, 2, "pre-LIMIT total captures unseen failing tool");
     assert.equal(data.toolTotals.slowest_tool, "quiet_slow_failing_tool");
+    assert.equal(data.toolTotals.slowest_tool_origin, "mcp");
     assert.equal(data.toolTotals.slowest_p95_ms, 9500);
+    assert.equal(data.toolTotals.worst_tool, "quiet_slow_failing_tool");
+    assert.equal(data.toolTotals.worst_tool_origin, "mcp");
     assert.equal(data.toolTotals.total_groups, 31);
     assert.deepEqual(data.latencyTotals, { total_calls: 250, avg_total_ms: 320, avg_ttft_ms: 75, total_groups: 35 });
     assert.deepEqual(data.hitlTotals, { total_requests: 50, completed: 35, total_groups: 32 });
@@ -1006,7 +1140,7 @@ test("dashboard and summary expose pre-LIMIT window totals (#636)", async () => 
 
     const mcp = await rpc(base, "tools/call", { name: "show_agent_dashboard", arguments: { time_range_hours: 24 } });
     const summary = mcp.body.result.content[0].text;
-    assert.match(summary, /highest tool failure rate: quiet_slow_failing_tool at 100% of 2 calls/);
+    assert.match(summary, /highest tool failure rate: quiet_slow_failing_tool \(mcp\) at 100% of 2 calls/);
   } finally {
     await stopServer(srv);
   }
@@ -1022,8 +1156,10 @@ test("MCP text summaries sanitize newlines and cap producer-controlled strings (
     });
     const dashText = dash.body.result.content[0].text;
     assert.ok(!/\n- WARNING: forged line/.test(dashText), "model_id newline must not forge a summary line");
-    assert.ok(!/[\u0085\u200b\u202e]/.test(dashText), "C1, zero-width, and bidi override chars must be stripped");
+    assert.ok(!/[\u0085\u200b\u202e\u2060\u{E0041}]/u.test(dashText), "C1, zero-width, bidi, word-joiner, and tag chars must be stripped");
+    assert.ok(dashText.isWellFormed(), "code-point truncation must never split UTF-16 surrogate pairs");
     assert.ok(!/\n- FORGED: 0 errors/.test(dashText), "tool_name newline must not forge a summary line");
+    assert.ok(!/\n- FORGED_ORIGIN/.test(dashText), "tool_origin newline must not forge a summary line");
     assert.ok(!/\n- FORGED AGENT LINE/.test(dashText), "agent newline must not forge a summary line");
 
     const widget = await rpc(base, "tools/call", {

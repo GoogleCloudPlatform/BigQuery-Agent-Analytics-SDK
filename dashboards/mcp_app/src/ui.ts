@@ -118,7 +118,21 @@ export function toolResultError(result: any): string | null {
 export function validateTraceListRows(rows: unknown): TraceListRow[] {
   if (!Array.isArray(rows)) throw new Error("no trace list in tool result");
   for (const row of rows) {
-    if (!row || typeof row !== "object" || typeof (row as any).trace_id !== "string" || typeof (row as any).start_ts !== "string") {
+    if (!row || typeof row !== "object") {
+      throw new Error("malformed trace row in tool result");
+    }
+    const r = row as Record<string, unknown>;
+    if (
+      typeof r.trace_id !== "string" ||
+      typeof r.start_ts !== "string" ||
+      typeof r.duration_ms !== "number" ||
+      !Number.isFinite(r.duration_ms) ||
+      typeof r.events !== "number" ||
+      !Number.isFinite(r.events) ||
+      typeof r.error_events !== "number" ||
+      !Number.isFinite(r.error_events) ||
+      (r.agents != null && typeof r.agents !== "string")
+    ) {
       throw new Error("malformed trace row in tool result");
     }
   }
@@ -129,6 +143,24 @@ export function extractTraceListRows(result: any): TraceListRow[] {
   const err = toolResultError(result);
   if (err) throw new Error(err);
   return validateTraceListRows(result?.structuredContent?.data);
+}
+
+export function isAuthThrottleMessage(message: string): boolean {
+  return /too many failed (?:authentication|login) attempts/i.test(message);
+}
+
+export function authFailureNote(status: number, bodyError?: string | null, retryAfterHeader?: string | null): string {
+  if (status === 429) {
+    const parsed = retryAfterHeader != null ? Number(retryAfterHeader.trim()) : NaN;
+    const sec = Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : null;
+    const base = (bodyError ?? "").trim() || "Too many failed authentication attempts.";
+    if (sec != null) {
+      const stem = base.replace(/[\s.—-]*retry shortly[\s.—-]*$/i, "").replace(/[\s.—-]+$/, "");
+      return `${stem || "Too many failed authentication attempts"} — retry in ${sec}s.`;
+    }
+    return /retry/i.test(base) ? base : `${base} Retry shortly.`;
+  }
+  return (bodyError ?? "").trim() || "Invalid token — try again.";
 }
 
 // ---------------------------------------------------------------- DOM utils
