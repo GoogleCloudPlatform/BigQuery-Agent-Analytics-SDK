@@ -389,12 +389,23 @@ function compareCodePoints(a: string, b: string): number {
   return a.length - b.length;
 }
 
+// Compare nullable strings deterministically: non-null strings ordered by
+// Unicode code point (matching BigQuery UTF-8 ORDER BY), with NULL sorting
+// last so '' and NULL never collide on ties.
+function compareNullableCodePoints(a: string | null | undefined, b: string | null | undefined): number {
+  const aNull = a == null;
+  const bNull = b == null;
+  if (aNull !== bNull) return aNull ? 1 : -1;
+  if (aNull) return 0;
+  return compareCodePoints(a, b!);
+}
+
 export function compareSlowestTool(a: ToolStatRow, b: ToolStatRow): number {
   return (
     (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) ||
     b.total_calls - a.total_calls ||
-    compareCodePoints(a.tool_name ?? "", b.tool_name ?? "") ||
-    compareCodePoints(a.tool_origin ?? "", b.tool_origin ?? "")
+    compareNullableCodePoints(a.tool_name, b.tool_name) ||
+    compareNullableCodePoints(a.tool_origin, b.tool_origin)
   );
 }
 
@@ -406,8 +417,8 @@ export function compareWorstTool(a: ToolStatRow, b: ToolStatRow): number {
     b.fail_rate_pct - a.fail_rate_pct ||
     b.failures - a.failures ||
     b.total_calls - a.total_calls ||
-    compareCodePoints(a.tool_name ?? "", b.tool_name ?? "") ||
-    compareCodePoints(a.tool_origin ?? "", b.tool_origin ?? "")
+    compareNullableCodePoints(a.tool_name, b.tool_name) ||
+    compareNullableCodePoints(a.tool_origin, b.tool_origin)
   );
 }
 
@@ -665,13 +676,13 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
       SUM(total_calls) OVER () AS _window_total_calls,
       SUM(failures) OVER () AS _window_total_failures,
       COUNT(*) OVER () AS _window_total_groups,
-      FIRST_VALUE(tool_name) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, COALESCE(tool_name, '') ASC, COALESCE(tool_origin, '') ASC) AS _window_slowest_tool,
-      FIRST_VALUE(tool_origin) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, COALESCE(tool_name, '') ASC, COALESCE(tool_origin, '') ASC) AS _window_slowest_tool_origin,
+      FIRST_VALUE(tool_name) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_slowest_tool,
+      FIRST_VALUE(tool_origin) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_slowest_tool_origin,
       MAX(p95_latency_ms) OVER () AS _window_slowest_p95_ms,
-      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, COALESCE(tool_name, '') ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool,
-      FIRST_VALUE(tool_origin) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, COALESCE(tool_name, '') ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool_origin,
+      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool,
+      FIRST_VALUE(tool_origin) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool_origin,
       ROUND(MAX(fail_rate_ratio) OVER () * 100, 2) AS _window_worst_fail_rate_pct,
-      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, COALESCE(tool_name, '') ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool_calls
+      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool_calls
     FROM grouped
     ORDER BY total_calls DESC
     LIMIT 30`,

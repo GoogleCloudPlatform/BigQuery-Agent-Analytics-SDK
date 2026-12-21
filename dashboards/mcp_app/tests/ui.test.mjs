@@ -27,8 +27,10 @@ import {
   applyAuthoritativeDashboardData,
   applyStandaloneDashboardFailure,
   applyStandaloneDashboardSuccess,
+  applyStandaloneLoginSuccess,
   authFailureNote,
   bucketLabel,
+  canOpenLoginPromptForEpoch,
   chartCard,
   classifyStandaloneAuthFailure,
   dataTable,
@@ -46,6 +48,8 @@ import {
   lineChart,
   niceMax,
   renderAskExchangeCard,
+  resolveHashAgentUpdate,
+  shouldDeferStandaloneTracesFetch,
   sparkline,
   stackedColumns,
   table,
@@ -307,10 +311,10 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
 
   // 1. Initial load (no loaded data) with #agent=coder hits 429 -> prompts sign-in,
   //    preserves pendingAgent, and clears authRequired once a subsequent 200 arrives.
-  const state = { authRequired: false, authPromptNote: "", pendingAgent: "coder" };
+  const state = { authRequired: false, authPromptNote: "", pendingAgent: "coder", authEpoch: 0 };
   const pushed1 = state.pendingAgent;
   state.pendingAgent = undefined;
-  const o1 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "30", false, pushed1);
+  const o1 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "30", false, pushed1, 0);
   assert.equal(o1.action, "login");
   assert.equal(o1.note, "Too many failed authentication attempts — retry in 30s.");
   assert.equal(state.authRequired, true);
@@ -324,15 +328,16 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   applyStandaloneDashboardSuccess(state);
   assert.equal(state.authRequired, false, "200 dashboard response must clear authRequired instead of staying stuck on Sign in");
   assert.equal(state.authPromptNote, "");
+  assert.equal(state.authEpoch, 1, "clearing an active auth gate advances authEpoch");
 
   // 2. Shared-IP 429 during refresh with already-loaded data keeps dashboard visible (banner, not login card).
-  const o2 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "45", true, undefined);
+  const o2 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "45", true, undefined, state.authEpoch);
   assert.equal(o2.action, "banner");
   assert.equal(o2.note, "Too many failed authentication attempts — retry in 45s. Showing previously loaded data.");
   assert.equal(state.authRequired, false, "shared-IP 429 must not wipe an already-loaded dashboard");
 
   // 3. True 401 with loaded data still forces Sign in and preserves any pending agent push.
-  const o3 = applyStandaloneDashboardFailure(state, 401, "Unauthorized", null, true, "billing");
+  const o3 = applyStandaloneDashboardFailure(state, 401, "Unauthorized", null, true, "billing", state.authEpoch);
   assert.equal(o3.action, "login");
   assert.equal(o3.note, "");
   assert.equal(state.authRequired, true);
@@ -341,7 +346,7 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   // 4. Non-auth 500 error leaves authRequired untouched while preserving pending agent.
   applyStandaloneDashboardSuccess(state);
   state.pendingAgent = undefined;
-  const o4 = applyStandaloneDashboardFailure(state, 500, "BigQuery timeout", null, false, "analyst");
+  const o4 = applyStandaloneDashboardFailure(state, 500, "BigQuery timeout", null, false, "analyst", state.authEpoch);
   assert.equal(o4.action, "error");
   assert.equal(state.authRequired, false);
   assert.equal(state.pendingAgent, "analyst");
@@ -353,7 +358,7 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
 
 test("authoritative dashboard push clears stale pendingAgent (specific & all-agents) while preserving newer pendingAgent (#636)", () => {
   // 1. Failed widget refresh restores a specific agent; a newer authoritative host push clears it.
-  const specific = { authRequired: false, authPromptNote: "", pendingAgent: undefined };
+  const specific = { authRequired: false, authPromptNote: "", pendingAgent: undefined, authEpoch: 0 };
   applyStandaloneDashboardFailure(specific, 500, "tool error", null, true, "old_agent");
   assert.equal(specific.pendingAgent, "old_agent");
   applyAuthoritativeDashboardData(specific);
@@ -361,26 +366,77 @@ test("authoritative dashboard push clears stale pendingAgent (specific & all-age
   assert.equal(specific.authRequired, false);
 
   // 2. Failed widget refresh restores the empty all-agents sentinel (""); authoritative host push clears it too.
-  const allAgents = { authRequired: false, authPromptNote: "", pendingAgent: undefined };
+  const allAgents = { authRequired: false, authPromptNote: "", pendingAgent: undefined, authEpoch: 0 };
   applyStandaloneDashboardFailure(allAgents, 500, "tool error", null, true, "");
   assert.equal(allAgents.pendingAgent, "");
   applyAuthoritativeDashboardData(allAgents);
   assert.equal(allAgents.pendingAgent, undefined, "authoritative dashboard push must clear stale all-agents sentinel");
 
-  // 3. Standalone login success clears authRequired while preserving pendingAgent for post-login refresh().
-  const loginState = { authRequired: true, authPromptNote: "Sign in", pendingAgent: "coder" };
-  applyStandaloneDashboardSuccess(loginState);
+  // 3. Standalone login success clears authRequired, advances authEpoch, and preserves pendingAgent for post-login refresh().
+  const loginState = { authRequired: true, authPromptNote: "Sign in", pendingAgent: "coder", authEpoch: 0 };
+  applyStandaloneLoginSuccess(loginState);
   assert.equal(loginState.authRequired, false);
   assert.equal(loginState.authPromptNote, "");
+  assert.equal(loginState.authEpoch, 1);
   assert.equal(loginState.pendingAgent, "coder", "standalone login must preserve #agent=... for post-login refresh");
 
-  // 4. Restoring pushedAgent on an older failure must never overwrite a newer pendingAgent (including "").
-  const newerSpecific = { authRequired: false, authPromptNote: "", pendingAgent: "newer_agent" };
+  // 4. Delayed pre-login 401 (from authEpoch 0) must NEVER re-open Sign in after login advanced authEpoch to 1.
+  assert.equal(canOpenLoginPromptForEpoch(loginState, 0), false);
+  assert.equal(canOpenLoginPromptForEpoch(loginState, 1), true);
+  const late401 = applyStandaloneDashboardFailure(loginState, 401, "Unauthorized", null, true, undefined, 0);
+  assert.equal(late401.action, "error");
+  assert.equal(loginState.authRequired, false, "late pre-login 401 must not replace signed-in view with Sign in");
+
+  // 5. Restoring pushedAgent on an older failure must never overwrite a newer pendingAgent (including "").
+  const newerSpecific = { authRequired: false, authPromptNote: "", pendingAgent: "newer_agent", authEpoch: 0 };
   applyStandaloneDashboardFailure(newerSpecific, 500, "stale error", null, true, "old_agent");
   assert.equal(newerSpecific.pendingAgent, "newer_agent");
-  const newerAll = { authRequired: false, authPromptNote: "", pendingAgent: "" };
+  const newerAll = { authRequired: false, authPromptNote: "", pendingAgent: "", authEpoch: 0 };
   applyStandaloneDashboardFailure(newerAll, 500, "stale error", null, true, "old_agent");
   assert.equal(newerAll.pendingAgent, "");
+});
+
+test("initial standalone traces fetch defers until default range is known and hash navigation clears pendingAgent (#636)", () => {
+  // Standalone HTTP #view=traces with no explicit range and no loaded dashboard must defer /api/traces
+  // until /api/dashboard supplies the server's configured BQAA_DEFAULT_HOURS.
+  assert.equal(
+    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false }),
+    true,
+  );
+  assert.equal(
+    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: true, hasLoadedData: true, rangeTouched: false }),
+    false,
+  );
+  assert.equal(
+    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: true }),
+    false,
+  );
+  assert.equal(
+    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: false, hasLoadedData: false, rangeTouched: false }),
+    false,
+  );
+  assert.equal(
+    shouldDeferStandaloneTracesFetch({ embedded: true, isHttp: true, hasLoadedData: false, rangeTouched: false }),
+    false,
+  );
+
+  // Hash navigation while Sign-in is open: moving from #agent=coder to a fragment without agent clears pendingAgent.
+  assert.deepEqual(resolveHashAgentUpdate("", "coder", [""]), {
+    changed: true,
+    selectValue: "",
+    clearPending: true,
+  });
+  // Moving to a different not-yet-loaded agent updates pendingAgent.
+  assert.deepEqual(resolveHashAgentUpdate("analyst", "coder", [""]), {
+    changed: true,
+    pendingAgent: "analyst",
+    clearPending: false,
+  });
+  // Same active agent is a no-op.
+  assert.deepEqual(resolveHashAgentUpdate("coder", "coder", [""]), {
+    changed: false,
+    clearPending: false,
+  });
 });
 
 test("classifyStandaloneAuthFailure honors known non-401 HTTP statuses and word boundaries (#636)", () => {
@@ -402,12 +458,27 @@ test("classifyStandaloneAuthFailure honors known non-401 HTTP statuses and word 
   assert.equal(classifyStandaloneAuthFailure(null, "Query scanned 1401946112 bytes", null, true).action, "error");
 });
 
-test("mcp-app.ts wires post-login DOM teardown, authoritative push reset, traces recovery, and slowest-tool tiebreak (#636)", () => {
+test("mcp-app.ts wires post-login DOM teardown, in-flight reset, trace deferral, hash scope, and auth handlers (#636)", () => {
   const src = readFileSync(path.join(root, "src", "mcp-app.ts"), "utf-8");
   assert.match(
     src,
-    /if \(res\.ok\) \{\s*applyStandaloneDashboardSuccess\(authState\);\s*loginDraft = "";\s*input\.value = "";\s*renderView\(\);\s*void refresh\(\);/,
-    "successful login must clear input.value and re-render view before post-login refresh()",
+    /if \(res\.ok\) \{\s*applyStandaloneLoginSuccess\(authState\);\s*resetStandaloneInflightAfterLogin\(\);\s*loginDraft = "";\s*input\.value = "";\s*renderView\(\);\s*void refresh\(\);/,
+    "successful login must advance authEpoch, reset in-flight secondary fetches, clear input.value, and re-render view before post-login refresh()",
+  );
+  assert.match(
+    src,
+    /if \(!deferInitialTracesFetch\(\)\) void fetchTracesList\(\);/,
+    "renderTraces must defer initial standalone HTTP trace fetch until effective range is known",
+  );
+  assert.match(
+    src,
+    /if \(!force && deferInitialTracesFetch\(\)\) return;/,
+    "fetchTracesList must defer until effective range is known",
+  );
+  assert.match(
+    src,
+    /resolveHashAgentUpdate\(\s*state\.agent \?\? "",\s*currentAgent\(\),/,
+    "hashchange must compare against currentAgent() including pendingAgent",
   );
   assert.match(
     src,
@@ -423,6 +494,11 @@ test("mcp-app.ts wires post-login DOM teardown, authoritative push reset, traces
     src,
     /\.filter\(\(r\) => r\.p95_latency_ms != null\)\.sort\(compareSlowestTool\)\[0\]/,
     "legacy renderTools fallback must use compareSlowestTool",
+  );
+  const secondaryMatches = src.match(/handleStandaloneSecondaryAuthError\(/g) ?? [];
+  assert.ok(
+    secondaryMatches.length >= 5,
+    "widget (estimate + run), ask, traces list, and single trace must all route through handleStandaloneSecondaryAuthError",
   );
 });
 

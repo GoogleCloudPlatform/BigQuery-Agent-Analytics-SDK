@@ -77,8 +77,9 @@ class HttpError extends Error {
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
   bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
-  authFailureNote, classifyStandaloneAuthFailure, applyStandaloneDashboardSuccess,
-  applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
+  authFailureNote, classifyStandaloneAuthFailure, applyStandaloneLoginSuccess,
+  applyStandaloneDashboardSuccess, applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
+  canOpenLoginPromptForEpoch, shouldDeferStandaloneTracesFetch, resolveHashAgentUpdate,
   renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
@@ -883,7 +884,7 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     for (const [k, v] of Object.entries(args)) q.set(k, k === "dry_run" ? "1" : String(v));
     const res = await fetch(`api/widget?${q}`, { headers: authHeaders(), signal: abort.signal });
     const body: any = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
     return body.data as WidgetResult;
   }
   const end = new Date();
@@ -1019,6 +1020,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   const estimateBtn = el("button", "trace-close", "Estimate scan");
   estimateBtn.addEventListener("click", () => dispatchWidgetAction(async () => {
     const op = ++exploreOpSeq;
+    const reqEpoch = authState.authEpoch;
     explore.note = "Estimating…";
     renderView();
     try {
@@ -1027,14 +1029,20 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       explore.estimate = r.estimated_bytes ?? null;
       explore.note = "";
     } catch (e) {
-      if (op !== exploreOpSeq) return;
-      explore.note = `Estimate failed: ${e instanceof Error ? e.message : String(e)}`;
+      if (op !== exploreOpSeq || (e instanceof DOMException && e.name === "AbortError")) return;
+      const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.loginOpened) {
+        explore.note = "";
+        return;
+      }
+      explore.note = `Estimate failed: ${handled.message}`;
     }
     renderView();
   }));
   const runBtn = el("button", "run-btn", "Run query");
   runBtn.addEventListener("click", () => dispatchWidgetAction(async () => {
     const op = ++exploreOpSeq;
+    const reqEpoch = authState.authEpoch;
     explore.note = "Running…";
     renderView();
     try {
@@ -1043,8 +1051,13 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       explore.result = result;
       explore.note = "";
     } catch (e) {
-      if (op !== exploreOpSeq) return;
-      explore.note = `Query failed: ${e instanceof Error ? e.message : String(e)}`;
+      if (op !== exploreOpSeq || (e instanceof DOMException && e.name === "AbortError")) return;
+      const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.loginOpened) {
+        explore.note = "";
+        return;
+      }
+      explore.note = `Query failed: ${handled.message}`;
     }
     renderView();
   }));
@@ -1169,6 +1182,7 @@ async function submitQuestion(question: string): Promise<void> {
   // #5: the answer must match the filters on screen; stale completions are dropped
   const gen = askGen;
   const op = ++askOp;
+  const reqEpoch = authState.authEpoch;
   const abort = new AbortController();
   askAbort = abort;
   const activeAgent = currentAgent(); // #1(r24): pending share-link agent included
@@ -1212,7 +1226,7 @@ async function submitQuestion(question: string): Promise<void> {
         signal: abort.signal,
       });
       const body: any = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
       result = body.data as AskResult;
     } else {
       await new Promise((r) => setTimeout(r, 600));
@@ -1232,7 +1246,10 @@ async function submitQuestion(question: string): Promise<void> {
     }
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") return; // cancelled by a scope change
-    if (gen === askGen) askState.note = `Ask failed: ${e instanceof Error ? e.message : String(e)}`;
+    if (gen === askGen) {
+      const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      askState.note = handled.loginOpened ? "" : `Ask failed: ${handled.message}`;
+    }
   } finally {
     // #5(r6): only this operation may clear pending — a stale finally must
     // never clobber a newer question's state
@@ -1318,7 +1335,17 @@ function tracesKey(): string {
   return `${currentHours()}|${currentAgent()}|${tracesState.errorsOnly}`;
 }
 
+function deferInitialTracesFetch(): boolean {
+  return shouldDeferStandaloneTracesFetch({
+    embedded,
+    isHttp: location.protocol.startsWith("http"),
+    hasLoadedData: data != null,
+    rangeTouched,
+  });
+}
+
 async function fetchTracesList(force = false): Promise<void> {
+  if (!force && deferInitialTracesFetch()) return;
   const key = tracesKey();
   if (tracesState.loading || (tracesState.rows && tracesState.key === key)) return;
   // #1(r13): a failure for the CURRENT scope is terminal — no automatic
@@ -1327,6 +1354,7 @@ async function fetchTracesList(force = false): Promise<void> {
   if (!force && tracesState.error && tracesState.key === key) return;
   if (embedded && embeddedTracesBusy) return; // the settle path re-checks the key
   const gen = ++tracesGen;
+  const reqEpoch = authState.authEpoch;
   tracesState.loading = true;
   tracesState.error = null;
   // P2(r19): NO synchronous renderView here — this function is called from
@@ -1389,24 +1417,12 @@ async function fetchTracesList(force = false): Promise<void> {
     if (wasGated && !embedded && data == null) void refresh();
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
-    const detail = e instanceof Error ? e.message : String(e);
-    const status = e instanceof HttpError ? e.status : null;
-    const retryAfter = e instanceof HttpError ? e.retryAfter : null;
-    if (!embedded) {
-      const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, data != null);
-      if (outcome.action === "login") {
-        tracesState.error = null;
-        renderLoginPrompt(outcome.note);
-        return;
-      }
-      if (outcome.action === "banner") {
-        tracesState.error = authFailureNote(429, detail, retryAfter);
-        tracesState.rows = null;
-        tracesState.key = key;
-        return;
-      }
+    const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+    if (handled.loginOpened) {
+      tracesState.error = null;
+      return;
     }
-    tracesState.error = detail;
+    tracesState.error = handled.message;
     tracesState.rows = null;
     tracesState.key = key; // #1(r13): the error ANSWERS this key — it must not refetch itself
   } finally {
@@ -1456,7 +1472,7 @@ function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
     body.appendChild(errBox);
   } else if (!tracesState.rows || tracesState.key !== tracesKey()) {
     body.appendChild(el("div", "empty", "Loading traces…"));
-    void fetchTracesList();
+    if (!deferInitialTracesFetch()) void fetchTracesList();
   } else if (!tracesState.rows.length) {
     body.appendChild(el("div", "empty", tracesState.errorsOnly ? "No traces with errors in this window." : "No traces in this window."));
   } else {
@@ -1603,7 +1619,42 @@ const authState: StandaloneAuthState = {
   authRequired: false,
   authPromptNote: "",
   pendingAgent: HASH_STATE.agent || undefined,
+  authEpoch: 0,
 };
+
+function handleStandaloneSecondaryAuthError(e: unknown, reqEpoch: number): { loginOpened: boolean; message: string } {
+  const detail = e instanceof Error ? e.message : String(e);
+  if (embedded) return { loginOpened: false, message: detail };
+  const status = e instanceof HttpError ? e.status : null;
+  const retryAfter = e instanceof HttpError ? e.retryAfter : null;
+  const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, data != null);
+  if (outcome.action === "login") {
+    if (canOpenLoginPromptForEpoch(authState, reqEpoch)) {
+      renderLoginPrompt(outcome.note);
+      return { loginOpened: true, message: "" };
+    }
+    return { loginOpened: false, message: detail };
+  }
+  if (outcome.action === "banner") {
+    return { loginOpened: false, message: authFailureNote(429, detail, retryAfter) };
+  }
+  return { loginOpened: false, message: detail };
+}
+
+function resetStandaloneInflightAfterLogin(): void {
+  tracesGen++;
+  tracesAbort?.abort();
+  tracesState.loading = false;
+  tracesState.error = null;
+  tracesState.key = "";
+  exploreOpSeq++;
+  widgetAbort?.abort();
+  askGen++;
+  askAbort?.abort();
+  if (askState.pending) askState.pending = null;
+  traceGen++;
+  traceAbort?.abort();
+}
 
 let syncingHash = false;
 function syncHash(): void {
@@ -1636,21 +1687,23 @@ window.addEventListener("hashchange", () => {
     effectiveHours = null;
     scopeChanged = true;
   }
-  const agent = state.agent ?? "";
+  const agentUpd = resolveHashAgentUpdate(
+    state.agent ?? "",
+    currentAgent(),
+    [...agentEl.options].map((o) => o.value),
+  );
   let pendingHashAgent: string | undefined;
-  if (agent !== agentEl.value) {
-    if (agent === "" || [...agentEl.options].some((o) => o.value === agent)) {
-      agentEl.value = agent;
-      scopeChanged = true;
-    } else if (agent.length <= 200) {
-      // #1(r23): the agent may only exist in the TARGET range — the current
-      // range's option list cannot veto it. Carry it as the pending scope;
-      // the refresh queries with it and setData adopts meta.agent
-      // authoritatively (adding the option if needed) or shows the empty
-      // window that agent truly has.
-      pendingHashAgent = agent;
-      scopeChanged = true;
-    }
+  if (agentUpd.changed) {
+    if (agentUpd.selectValue !== undefined) agentEl.value = agentUpd.selectValue;
+    if (agentUpd.pendingAgent !== undefined) pendingHashAgent = agentUpd.pendingAgent;
+    scopeChanged = true;
+  }
+  if (authState.authRequired) {
+    if (agentUpd.clearPending) authState.pendingAgent = undefined;
+    else if (pendingHashAgent !== undefined) authState.pendingAgent = pendingHashAgent;
+    renderTabs();
+    renderView();
+    return;
   }
   renderTabs();
   renderView();
@@ -1890,7 +1943,8 @@ function renderLoginPrompt(initialNote?: string): void {
     btn.disabled = true;
     const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
     if (res.ok) {
-      applyStandaloneDashboardSuccess(authState);
+      applyStandaloneLoginSuccess(authState);
+      resetStandaloneInflightAfterLogin();
       loginDraft = "";
       input.value = "";
       renderView();
@@ -1932,6 +1986,7 @@ async function refresh(): Promise<void> {
     return;
   }
   const seq = ++refreshSeq;
+  const reqEpoch = authState.authEpoch;
   inflightAbort?.abort();
   const abort = new AbortController();
   inflightAbort = abort;
@@ -1978,7 +2033,7 @@ async function refresh(): Promise<void> {
     if (!embedded) {
       const status = e instanceof HttpError ? e.status : null;
       const retryAfter = e instanceof HttpError ? e.retryAfter : null;
-      const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, data != null, pushed);
+      const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, data != null, pushed, reqEpoch);
       if (outcome.action === "login") {
         renderLoginPrompt(outcome.note);
         return;
@@ -2020,7 +2075,7 @@ async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ even
     const q = new URLSearchParams({ trace_id: traceId, time_range_hours: String(hours) });
     const res = await fetch(`api/trace?${q}`, { headers: authHeaders(), signal });
     const body: any = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
     return { events: body?.data ?? [], truncated: !!body?.truncated };
   }
   return { events: mockTrace(traceId, currentHours()), truncated: false }; // r15 residual: preview honors the active window
@@ -2301,6 +2356,7 @@ async function showTrace(traceId: string): Promise<void> {
     return;
   }
   const gen = ++traceGen;
+  const reqEpoch = authState.authEpoch;
   traceAbort?.abort();
   const abort = new AbortController();
   traceAbort = abort;
@@ -2316,7 +2372,12 @@ async function showTrace(traceId: string): Promise<void> {
   } catch (err) {
     if (gen !== traceGen || traceCard?.traceId !== traceId) return;
     if (err instanceof DOMException && err.name === "AbortError") return;
-    traceCard = { ...traceCard, error: err instanceof Error ? err.message : String(err) };
+    const handled = handleStandaloneSecondaryAuthError(err, reqEpoch);
+    if (handled.loginOpened) {
+      traceCard = null;
+      return;
+    }
+    traceCard = { ...traceCard, error: handled.message };
   } finally {
     if (embedded) {
       if (embeddedTraceQueued) {
@@ -2337,7 +2398,7 @@ async function showTrace(traceId: string): Promise<void> {
   }
   const restoreFocus = snapshotFocusForTrace(); // #4(r23): decide BEFORE replacing the DOM
   renderView();
-  restoreFocus();
+  if (!authState.authRequired) restoreFocus();
 }
 
 // #4(r23): the loaded trace render must not STEAL focus — it may claim it

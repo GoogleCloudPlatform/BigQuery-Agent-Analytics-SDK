@@ -429,14 +429,16 @@ test("capped sections compute window totals before LIMIT 30 (#636)", () => {
   assert.match(sections.tools, /SUM\(total_calls\) OVER \(\) AS _window_total_calls/);
   assert.match(sections.tools, /SUM\(failures\) OVER \(\) AS _window_total_failures/);
   assert.match(sections.tools, /COUNT\(\*\) OVER \(\) AS _window_total_groups/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, COALESCE\(tool_name, ''\) ASC, COALESCE\(tool_origin, ''\) ASC\) AS _window_slowest_tool/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_origin\) OVER \(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, COALESCE\(tool_name, ''\) ASC, COALESCE\(tool_origin, ''\) ASC\) AS _window_slowest_tool_origin/);
+  const toolTieSql =
+    "CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE\\(tool_name, ''\\) ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE\\(tool_origin, ''\\) ASC";
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_name\\) OVER \\(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, ${toolTieSql}\\) AS _window_slowest_tool`));
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_origin\\) OVER \\(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, ${toolTieSql}\\) AS _window_slowest_tool_origin`));
   assert.match(sections.tools, /MAX\(p95_latency_ms\) OVER \(\) AS _window_slowest_p95_ms/);
   assert.match(sections.tools, /SAFE_DIVIDE\(COUNTIF\(failed\), COUNT\(\*\)\) AS fail_rate_ratio/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, COALESCE\(tool_name, ''\) ASC, COALESCE\(tool_origin, ''\) ASC\) AS _window_worst_tool/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_origin\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, COALESCE\(tool_name, ''\) ASC, COALESCE\(tool_origin, ''\) ASC\) AS _window_worst_tool_origin/);
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_name\\) OVER \\(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, ${toolTieSql}\\) AS _window_worst_tool`));
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_origin\\) OVER \\(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, ${toolTieSql}\\) AS _window_worst_tool_origin`));
   assert.match(sections.tools, /ROUND\(MAX\(fail_rate_ratio\) OVER \(\) \* 100, 2\) AS _window_worst_fail_rate_pct/);
-  assert.match(sections.tools, /FIRST_VALUE\(total_calls\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, COALESCE\(tool_name, ''\) ASC, COALESCE\(tool_origin, ''\) ASC\) AS _window_worst_tool_calls/);
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(total_calls\\) OVER \\(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, ${toolTieSql}\\) AS _window_worst_tool_calls`));
   assert.match(sections.latency, /SUM\(calls\) OVER \(\) AS _window_total_calls/);
   assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_total_ms\) OVER \(\), SUM\(latency_samples\) OVER \(\)\), 0\) AS _window_avg_total_ms/);
   assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_ttft_ms\) OVER \(\), SUM\(ttft_samples\) OVER \(\)\), 0\) AS _window_avg_ttft_ms/);
@@ -932,6 +934,29 @@ test("JS fallback tool tiebreaks match SQL UTF-8 code-point order on mixed-case 
   assert.equal(fallbackPrefix.totals.worst_tool, "search");
   assert.equal(fallbackPrefix.totals.slowest_tool, sqlPrefix.slowest_tool);
   assert.equal(fallbackPrefix.totals.worst_tool, sqlPrefix.worst_tool);
+
+  // NULL vs '' tool_origin tie must be deterministic ('' before NULL) regardless of input order.
+  for (const order of [
+    [null, ""],
+    ["", null],
+  ]) {
+    const tiedNullOrigin = order.map((tool_origin) => ({
+      tool_name: "search",
+      tool_origin,
+      total_calls: 10,
+      failures: 2,
+      fail_rate_pct: 20,
+      avg_latency_ms: 100,
+      p95_latency_ms: 250,
+    }));
+    const fbNull = extractToolStats(tiedNullOrigin);
+    const sqlNull = runSql(tiedNullOrigin);
+    assert.equal(fbNull.totals.slowest_tool_origin, "");
+    assert.equal(fbNull.totals.worst_tool_origin, "");
+    assert.equal(sqlNull.slowest_tool_origin, "");
+    assert.equal(sqlNull.worst_tool_origin, "");
+    assert.equal([...tiedNullOrigin].sort(compareSlowestTool)[0].tool_origin, "");
+  }
 
   // Shared compareSlowestTool used by legacy renderTools fallback matches SQL/extractToolStats tiebreaks.
   assert.equal([...tiedNames].sort(compareSlowestTool)[0].tool_name, "Search");

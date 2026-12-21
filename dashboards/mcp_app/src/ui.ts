@@ -172,6 +172,41 @@ export interface StandaloneAuthState {
   authRequired: boolean;
   authPromptNote: string;
   pendingAgent: string | undefined;
+  authEpoch: number;
+}
+
+// #636: Defer initial standalone HTTP /api/traces fetch until /api/dashboard
+// returns the server's configured BQAA_DEFAULT_HOURS whenever no explicit
+// range was chosen and no dashboard has loaded yet.
+export function shouldDeferStandaloneTracesFetch(opts: {
+  embedded: boolean;
+  isHttp: boolean;
+  hasLoadedData: boolean;
+  rangeTouched: boolean;
+}): boolean {
+  return !opts.embedded && opts.isHttp && !opts.hasLoadedData && !opts.rangeTouched;
+}
+
+// #636: Compare hash navigation against the active scope (including any
+// pending #agent=... captured before sign-in), so navigating to a hash without
+// `agent` clears a pending agent even while agentEl still displays "".
+export function resolveHashAgentUpdate(
+  hashAgent: string,
+  activeAgent: string,
+  knownOptions: readonly string[],
+): { changed: boolean; selectValue?: string; pendingAgent?: string; clearPending: boolean } {
+  if (hashAgent === activeAgent) return { changed: false, clearPending: false };
+  if (hashAgent === "" || knownOptions.includes(hashAgent)) {
+    return { changed: true, selectValue: hashAgent, clearPending: true };
+  }
+  if (hashAgent.length <= 200) {
+    return { changed: true, pendingAgent: hashAgent, clearPending: false };
+  }
+  return { changed: false, clearPending: false };
+}
+
+export function canOpenLoginPromptForEpoch(state: StandaloneAuthState, requestAuthEpoch: number): boolean {
+  return requestAuthEpoch === state.authEpoch;
 }
 
 // #636: Shared standalone auth/throttle decision logic so a shared-IP 429 does
@@ -195,9 +230,19 @@ export function classifyStandaloneAuthFailure(
   return { action: "error", note: detail };
 }
 
-// Clears the standalone login gate while preserving pendingAgent (used right
-// after POST /auth/login or a Traces 200 so a pending #agent=... retry stays intact).
+// Advances authEpoch on explicit POST /auth/login success so any delayed
+// pre-login 401/429 can never replace the signed-in session, while preserving
+// pendingAgent for the post-login dashboard refresh.
+export function applyStandaloneLoginSuccess(state: StandaloneAuthState): void {
+  state.authRequired = false;
+  state.authPromptNote = "";
+  state.authEpoch++;
+}
+
+// Clears the standalone login gate while preserving pendingAgent (used when a
+// non-dashboard 200 clears an active gate).
 export function applyStandaloneDashboardSuccess(state: StandaloneAuthState): void {
+  if (state.authRequired) state.authEpoch++;
   state.authRequired = false;
   state.authPromptNote = "";
 }
@@ -205,6 +250,7 @@ export function applyStandaloneDashboardSuccess(state: StandaloneAuthState): voi
 // Clears both the login gate and any superseded pendingAgent when an
 // authoritative dashboard payload (host push or completed refresh) is published.
 export function applyAuthoritativeDashboardData(state: StandaloneAuthState): void {
+  if (state.authRequired) state.authEpoch++;
   state.authRequired = false;
   state.authPromptNote = "";
   state.pendingAgent = undefined;
@@ -217,12 +263,16 @@ export function applyStandaloneDashboardFailure(
   retryAfter: string | null,
   hasLoadedData: boolean,
   pushedAgent: string | undefined,
+  requestAuthEpoch: number = state.authEpoch,
 ): StandaloneAuthOutcome {
   if (pushedAgent !== undefined && state.pendingAgent === undefined) {
     state.pendingAgent = pushedAgent;
   }
   const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
   if (outcome.action === "login") {
+    if (!canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
+      return { action: "error", note: detail };
+    }
     state.authRequired = true;
     state.authPromptNote = outcome.note;
   }

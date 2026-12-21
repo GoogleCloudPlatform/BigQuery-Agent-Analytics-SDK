@@ -179,7 +179,7 @@ function tableRef(): string {
   return "`" + `${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}` + "`";
 }
 if (process.env.NODE_ENV === "production" && !process.env.BQAA_PROJECT && !MOCK_EXPLICIT) {
-  console.error("BQAA_PROJECT is required in production (or set BQAA_MOCK=1 explicitly for a demo)");
+  console.error("BQAA_PROJECT is required in production (or set BQAA_MOCK=1 or true explicitly for a demo)");
   process.exit(1);
 }
 if (!CONFIG.mock) tableRef(); // fail fast on invalid identifiers
