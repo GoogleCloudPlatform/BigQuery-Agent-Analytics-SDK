@@ -30,15 +30,25 @@
 --      NOT as part of the continuous query)
 --
 -- Placeholders:
---   PROJECT      — GCP project ID
---   DATASET      — BigQuery dataset
---   REMOTE_MODEL — remote model name in that dataset
+--   PROJECT       — GCP project ID
+--   DATASET       — BigQuery dataset
+--   REGION        — the dataset's location (for example us or asia-south1)
+--   CONNECTION_ID — Cloud resource connection in REGION; its service
+--                   account needs roles/aiplatform.user
+--   REMOTE_MODEL  — remote model name in that dataset
 --
 -- One-time setup (run before starting the continuous query):
 --
 --   CREATE OR REPLACE MODEL `PROJECT.DATASET.REMOTE_MODEL`
---   REMOTE WITH CONNECTION `PROJECT.REGION.connection`
+--   REMOTE WITH CONNECTION `PROJECT.REGION.CONNECTION_ID`
 --   OPTIONS (endpoint = 'gemini-3.8-flash');
+--
+--   The connection, the model and the dataset must be in the same
+--   location. In a region where the Gemini model isn't served directly
+--   (such as asia-south1), use the fully qualified global endpoint, e.g.
+--   'https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global/publishers/google/models/gemini-3.8-flash'.
+--   The global endpoint may process the error text outside the dataset's
+--   region, so check your data-residency requirements before using it.
 --
 --   CREATE TABLE IF NOT EXISTS `PROJECT.DATASET.error_analysis` (
 --     session_id STRING,
@@ -99,5 +109,37 @@ FROM
         OR LOWER(TRIM(e.error_message)) NOT IN
            ('', '<na>', 'nan', 'nat', 'none', 'null')
         OR e.status = 'ERROR'
+    ),
+    -- Ask for JSON that matches the schema, with room for the model's
+    -- thinking tokens; the default 1024-token cap can cut the reply off.
+    STRUCT(
+      '''{
+        "generation_config": {
+          "response_mime_type": "application/json",
+          "response_schema": {
+            "type": "OBJECT",
+            "properties": {
+              "category": {
+                "type": "STRING",
+                "enum": ["configuration", "authentication", "rate_limit",
+                         "data_quality", "timeout", "internal", "unknown"]
+              },
+              "severity": {
+                "type": "STRING",
+                "enum": ["critical", "high", "medium", "low"]
+              },
+              "action": {"type": "STRING"}
+            },
+            "required": ["category", "severity", "action"]
+          },
+          "max_output_tokens": 8192
+        }
+      }''' AS model_params
     )
-  ) AS classified;
+  ) AS classified
+-- A failed call returns an error in status and no result, and a blocked
+-- or cut-off reply can succeed with a NULL or blank result; skip those
+-- instead of storing a row with NULL category, severity and action
+-- (TRIM of a NULL result is NULL, so this also drops NULL results).
+-- Skipped errors stay in agent_events, which remains the system of record.
+WHERE classified.status = '' AND TRIM(classified.result) <> '';
