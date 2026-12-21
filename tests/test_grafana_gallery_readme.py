@@ -69,6 +69,22 @@ def test_readme_carries_the_standard_disclaimer():
   assert disclaimer in (ROOT / "README.md").read_text(encoding="utf-8")
 
 
+LISTING_ID = "26278"
+
+
+def test_docs_point_at_the_grafana_com_listing():
+  # The published listing's ID never changes; #566 asked for it in the listing
+  # README's import step and in the three READMEs that introduce the dashboard.
+  assert f"enter `{LISTING_ID}`" in README_WORDS
+  url = f"https://grafana.com/grafana/dashboards/{LISTING_ID}/"
+  for path in (
+      "dashboards/grafana/README.md",
+      "dashboards/README.md",
+      "README.md",
+  ):
+    assert url in (ROOT / path).read_text(encoding="utf-8"), path
+
+
 def test_readme_constants_match_the_gallery_inputs():
   rows = dict(re.findall(r"^ *\| `(\w+)` \| `([^`]*)` \|", README_TEXT, re.M))
   inputs = {
