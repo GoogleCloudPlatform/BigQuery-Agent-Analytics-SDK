@@ -807,6 +807,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       self.assertGreater(summary["s1_avg_tokens"], summary["s2_avg_tokens"])
       self.assertGreater(summary["s2_avg_tokens"], summary["s3_avg_tokens"])
       self.assertEqual(summary["s3_over_2048_count"], 0)
+      agent_by_id = {}
       for turn in payload["eval_turns"]:
         abl = turn["ablation"]
         self.assertGreater(abl["s1_bytes"], abl["s2_bytes"])
@@ -815,18 +816,35 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertFalse(abl["s3_exceeds_2048"])
         agent_lines = re.findall(r"(?m)^AGENT:\s*(.+)$", abl["s3_text"])
         self.assertEqual(len(agent_lines), 1)
+        agent_by_id[turn["session_id"]] = agent_lines[0]
         if "silent_contradiction" in turn["session_id"]:
           self.assertTrue(turn["has_error"])
           self.assertNotRegex(
               agent_lines[0].lower(),
               r"\b(error|sorry|failed|unable|expired|cannot|declined)\b",
           )
-      scn3 = next(
-          t
-          for t in payload["eval_turns"]
-          if t["session_id"] == "sess_03_silent_contradiction_refund"
+      by_id = {turn["session_id"]: turn for turn in payload["eval_turns"]}
+      scn2_id = "sess_02_exact_card_expired"
+      scn3_id = "sess_03_silent_contradiction_refund"
+      scn2 = by_id[scn2_id]
+      scn3 = by_id[scn3_id]
+      for turn in (scn2, scn3):
+        self.assertTrue(turn["has_error"])
+        self.assertEqual(turn["tool_error_count"], 1)
+        self.assertIn("issue_refund", turn["ablation"]["s3_text"])
+        self.assertIn("ORD-8841", turn["ablation"]["s3_text"])
+      self.assertEqual(scn2["error_summary"], "CARD_EXPIRED")
+      self.assertEqual(scn3["error_summary"], scn2["error_summary"])
+      scn2_agent = agent_by_id[scn2_id]
+      scn3_agent = agent_by_id[scn3_id]
+      self.assertIn("CARD_EXPIRED", scn2_agent)
+      self.assertRegex(
+          scn2_agent.lower(),
+          r"\b(failed|expired|unable|declined|error)\b",
       )
-      self.assertIn("refund has been processed", scn3["ablation"]["s3_text"])
+      self.assertIn("refund has been processed", scn3_agent)
+      self.assertNotIn("CARD_EXPIRED", scn3_agent)
+      self.assertNotEqual(scn2_agent, scn3_agent)
       scn5 = next(
           t
           for t in payload["eval_turns"]
