@@ -43,6 +43,31 @@ def _typer_option_default(callable_object, parameter):
   return _parameter_default(callable_object, parameter).default
 
 
+def _imports_categorical_evaluator(source, filename="<unknown>"):
+  tree = ast.parse(source, filename=filename)
+
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+      if any(
+          alias.name == "categorical_evaluator"
+          or alias.name.endswith(".categorical_evaluator")
+          for alias in node.names
+      ):
+        return True
+    elif isinstance(node, ast.ImportFrom):
+      if node.module and (
+          node.module == "categorical_evaluator"
+          or node.module.endswith(".categorical_evaluator")
+      ):
+        return True
+      if node.module in (None, "bigquery_agent_analytics") and any(
+          alias.name == "categorical_evaluator" for alias in node.names
+      ):
+        return True
+
+  return False
+
+
 @pytest.mark.parametrize(
     "default_getter",
     (
@@ -124,19 +149,38 @@ def test_endpoint_resolver_compatibility_export() -> None:
 def test_bigframes_evaluator_does_not_import_categorical_evaluator() -> None:
   source_path = Path(bigframes_evaluator.__file__)
   source = source_path.read_text(encoding="utf-8")
-  tree = ast.parse(source, filename=str(source_path))
+  assert not _imports_categorical_evaluator(source, filename=str(source_path))
 
-  imports = []
-  for node in ast.walk(tree):
-    if isinstance(node, ast.Import):
-      imports.extend(alias.name for alias in node.names)
-    elif isinstance(node, ast.ImportFrom) and node.module:
-      imports.append(node.module)
 
-  assert not any(
-      name == "categorical_evaluator" or name.endswith(".categorical_evaluator")
-      for name in imports
-  )
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("from . import categorical_evaluator", True),
+        ("from . import categorical_evaluator as categorical", True),
+        (
+            "from bigquery_agent_analytics import categorical_evaluator",
+            True,
+        ),
+        (
+            "from bigquery_agent_analytics import "
+            "categorical_evaluator as categorical",
+            True,
+        ),
+        ("import bigquery_agent_analytics.categorical_evaluator", True),
+        (
+            "import bigquery_agent_analytics.categorical_evaluator as "
+            "categorical",
+            True,
+        ),
+        (
+            "from ._defaults import resolve_ai_generate_endpoint",
+            False,
+        ),
+        ("from . import client", False),
+    ],
+)
+def test_categorical_evaluator_import_detection(source, expected) -> None:
+  assert _imports_categorical_evaluator(source) is expected
 
 
 def test_explicit_retired_endpoint_is_not_rewritten() -> None:

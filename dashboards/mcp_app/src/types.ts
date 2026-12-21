@@ -129,12 +129,42 @@ export interface SessionTokenRow {
   trace_ids?: string[]; // sample trace ids for drill-down
 }
 
+export interface ToolTotals {
+  total_calls: number;
+  failures: number;
+  total_groups: number;
+  slowest_tool: string | null;
+  slowest_p95_ms: number | null;
+  worst_tool: string | null;
+  worst_fail_rate_pct: number | null;
+  worst_tool_calls: number | null;
+}
+
+export interface LatencyTotals {
+  total_calls: number;
+  avg_total_ms: number | null;
+  avg_ttft_ms: number | null;
+  total_groups: number;
+}
+
+export interface HitlTotals {
+  total_requests: number;
+  completed: number;
+  total_groups: number;
+}
+
+export interface DelegationTotals {
+  total_delegations: number;
+  total_pairs: number;
+}
+
 export interface DashboardData {
   meta: DashboardMeta;
   overview: OverviewStats;
   prevOverview?: OverviewStats | null; // same stats for the preceding window
   timeseries: TimeBucket[];
   latencyByAgent: AgentLatencyRow[];
+  latencyTotals?: LatencyTotals;
   costBuckets?: CostBucketRow[]; // billed tokens per (bucket, model) (#3-r19)
   // #1(r22): TRUE when the (bucket, model) cardinality exceeded the transport
   // bound — the cost series is incomplete and must not be presented as exact
@@ -143,10 +173,13 @@ export interface DashboardData {
   // model comparison and price-book pricing would be incomplete
   models_truncated?: boolean;
   toolStats: ToolStatRow[];
+  toolTotals?: ToolTotals;
   modelComparison: ModelComparisonRow[];
   topSessions: SessionTokenRow[];
   hitl?: HitlRow[];
+  hitlTotals?: HitlTotals;
   delegation?: DelegationRow[];
+  delegationTotals?: DelegationTotals;
   agentsList: string[];
 }
 

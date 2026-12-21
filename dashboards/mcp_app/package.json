@@ -6,6 +6,7 @@
   "description": "MCP App: interactive BigQuery Agent Analytics dashboard rendered inside MCP hosts",
   "scripts": {
     "build": "INPUT=mcp-app.html vite build",
+    "typecheck": "tsc --noEmit",
     "serve": "tsx server.ts",
     "start": "npm run build && npm run serve",
     "test": "node --import tsx --test tests/*.test.mjs",

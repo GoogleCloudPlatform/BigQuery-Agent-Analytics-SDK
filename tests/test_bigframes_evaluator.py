@@ -331,11 +331,14 @@ class TestBigFramesEvaluatorEvaluate:
           ("   ", "   ", False),
       ],
   )
+  @pytest.mark.parametrize(
+      "method_name", ["evaluate_sessions", "extract_facets"]
+  )
   def test_location_whitespace_and_missing_values(
-      self, dataframe_location, fallback_location, expanded
+      self, method_name, dataframe_location, fallback_location, expanded
   ):
     endpoint, _ = _generated_endpoint(
-        "evaluate_sessions",
+        method_name,
         dataframe_location=dataframe_location,
         fallback_location=fallback_location,
     )
