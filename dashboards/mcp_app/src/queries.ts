@@ -19,7 +19,7 @@
 // touching BigQuery, and so the metric contract can eventually be shared with
 // the Looker block (see upstream issue #396).
 
-import type { Granularity, WidgetSpec } from "./types.js";
+import type { Granularity, TraceEvent, WidgetSpec } from "./types.js";
 
 // The agent_events schema varies by producer. Canonical ADK plugins write
 // `model_version` / `*_token_count` and emit LLM_ERROR / TOOL_ERROR events;
@@ -51,21 +51,40 @@ export const SECTIONS = [
 export type Section = (typeof SECTIONS)[number];
 
 const LATENCY_EXPR = "CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64)";
-// #1(r17): the producer can emit LLM_RESPONSE rows with status='ERROR' or an
-// error_message — those are FAILED attempts, not successful responses.
+// Keep the missing-message sentinels and NULL handling in sync with
+// ERROR_SQL_PREDICATE in bigquery_agent_analytics/event_semantics.py.
+const MISSING_MESSAGES = new Set(["", "<na>", "nan", "nat", "none", "null"]);
+const HAS_ERROR_MESSAGE =
+  `LOWER(TRIM(error_message)) NOT IN (${[...MISSING_MESSAGES].map((m) => `'${m}'`).join(", ")})`;
+
+export function errorMessage(message: string | null): string | null {
+  if (message == null) return null;
+  // JS trim() strips BOM but misses NEL. Use Unicode whitespace at both edges.
+  const space = /\p{White_Space}/u;
+  let start = 0;
+  let end = message.length;
+  while (start < end && space.test(message[start])) start++;
+  while (end > start && space.test(message[end - 1])) end--;
+  return MISSING_MESSAGES.has(message.slice(start, end).toLowerCase()) ? null : message;
+}
+
+export function isErrorEvent(e: TraceEvent): boolean {
+  return e.status === "ERROR" || e.event_type?.endsWith("_ERROR") || errorMessage(e.error_message) != null;
+}
+
+export const ERROR_EXPR =
+  "(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)" +
+  ` OR COALESCE(${HAS_ERROR_MESSAGE}, FALSE)` +
+  " OR COALESCE(status = 'ERROR', FALSE))";
+
+// #1(r17): the producer can emit LLM_RESPONSE rows with status='ERROR' or a
+// populated error_message — those are FAILED attempts, not successful responses.
 // Success metrics (response counts, latency populations) use this null-safe
 // predicate; token SUMS deliberately stay over ALL response rows because
 // billed tokens are billed whether or not the response succeeded.
 export const SUCCESSFUL_LLM_RESPONSE_EXPR =
-  "(event_type = 'LLM_RESPONSE' AND COALESCE(status, 'OK') != 'ERROR' AND error_message IS NULL)";
+  `(event_type = 'LLM_RESPONSE' AND NOT ${ERROR_EXPR})`;
 const LLM_LATENCY_EXPR = `IF(${SUCCESSFUL_LLM_RESPONSE_EXPR}, ${LATENCY_EXPR}, NULL)`;
-
-// Canonical error predicate (SDK contract): an event is an error if its type
-// is *_ERROR, its status says so, or it carries an error message. Every
-// surface (overview, timeseries, tools, models, widgets, error traces) must
-// use this one definition so metrics cannot drift.
-export const ERROR_EXPR =
-  "(status = 'ERROR' OR ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL)";
 
 // BigQuery rejects maximumBytesBilled below 10 MiB, so a valid refresh budget
 // must give every query at least that much. The split is exact — no padding —
@@ -609,7 +628,7 @@ export function buildErrorTracesSql(table: string): string {
       STRING_AGG(DISTINCT agent LIMIT 5) AS agents,
       COUNTIF(${ERROR_EXPR}) AS error_events,
       STRING_AGG(DISTINCT IF(${ERROR_EXPR},
-        SUBSTR(COALESCE(error_message, event_type), 1, 160), NULL) LIMIT 3) AS sample_errors -- error rows only (#2-r17)
+        SUBSTR(IF(${HAS_ERROR_MESSAGE}, error_message, event_type), 1, 160), NULL) LIMIT 3) AS sample_errors -- error rows only (#2-r17)
     FROM ${table}
     WHERE timestamp BETWEEN @start AND @end
       AND trace_id IS NOT NULL

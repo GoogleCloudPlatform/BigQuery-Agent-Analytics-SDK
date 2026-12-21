@@ -49,6 +49,7 @@ import {
   BQ_MIN_BYTES_PER_QUERY,
   buildDashboardSql,
   buildErrorTracesSql,
+  isErrorEvent,
   buildTracesListSql,
   buildTraceSql,
   buildWidgetSql,
@@ -980,9 +981,7 @@ server.registerTool(
   },
   async (args, extra) => {
     const trace = await loadTrace(args.trace_id, args.time_range_hours ?? CONFIG.defaultHours, extra?.signal);
-    const errorCount = trace.events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errorCount = trace.events.filter(isErrorEvent).length;
     return {
       content: [
         {
@@ -1010,7 +1009,7 @@ server.registerTool(
     title: "Query a custom widget",
     description:
       "Run one custom analytics widget over agent_events: a measure grouped by a compatible dimension with optional filters. Set dry_run=true to estimate bytes scanned first. Used by the dashboard's Explore tab and for ad-hoc questions. " +
-      `Measure compatibility: ${WIDGET_MATRIX}. The status filter uses the canonical error contract (ERROR matches *_ERROR events, status='ERROR', or an error_message).`,
+      `Measure compatibility: ${WIDGET_MATRIX}. The status filter uses the canonical error contract (ERROR matches *_ERROR events, status='ERROR', or a nonblank, non-placeholder error_message).`,
     inputSchema: widgetArgs,
     outputSchema: { data: z.unknown() },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -1085,9 +1084,7 @@ registerAppTool(
   async (args, extra) => {
     const hours = args.time_range_hours ?? CONFIG.defaultHours;
     const trace = await loadTrace(args.trace_id, hours, extra?.signal);
-    const errorCount = trace.events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errorCount = trace.events.filter(isErrorEvent).length;
     return {
       content: [
         {

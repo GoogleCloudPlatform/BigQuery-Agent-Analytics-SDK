@@ -22,7 +22,7 @@
 import "./styles.css";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mockAsk, mockDashboard, mockTrace, mockTracesList, mockWidget } from "./mock.js";
-import { WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
+import { errorMessage, isErrorEvent, WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
 import { buildSpans } from "./spans.js";
 import type {
   AskResult,
@@ -1997,11 +1997,6 @@ let traceCard: TraceCardState | null = null;
 let traceGen = 0;
 let traceAbort: AbortController | null = null;
 
-// canonical error semantics on the client, matching the SQL predicate (#10)
-function isErrorEvent(e: TraceEvent): boolean {
-  return e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null;
-}
-
 // Waterfall: spans as duration bars on a shared time axis, indented by
 // parent-child depth — the classic tracing view (LLM=blue, tool=orange,
 // other=aqua; errors outlined and labeled, never color-alone).
@@ -2227,7 +2222,7 @@ function renderTraceCard(main: HTMLElement): void {
       row.appendChild(el("span", "trace-t", `+${((Date.parse(e.timestamp) - t0) / 1000).toFixed(1)}s`));
       row.appendChild(el("span", "trace-type", e.event_type));
       const detail =
-        e.error_message ??
+        errorMessage(e.error_message) ??
         (e.tool_name
           ? `${e.tool_name}${e.tool_origin ? ` (${e.tool_origin})` : ""}`
           : (e.llm_response ?? e.agent ?? ""));
