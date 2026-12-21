@@ -858,7 +858,7 @@ test("normal non-mock Ask POSTs are not falsely aborted after body parsing (#3-r
   }
 });
 
-test("BQAA_CA_STRICT_SCOPE=1 withholds unverified Ask rows and prose (#636)", async () => {
+test("BQAA_CA_STRICT_SCOPE=1 withholds unverified Ask steps, SQL, queries, rows, and prose (#636)", async () => {
   const srv = startServer({
     ...FAKE_ENV,
     BQAA_FAKE_CA: "unverified",
@@ -875,10 +875,48 @@ test("BQAA_CA_STRICT_SCOPE=1 withholds unverified Ask rows and prose (#636)", as
     assert.equal(res.status, 200);
     const { data } = await res.json();
     assert.equal(data.scope?.verified, false);
+    assert.deepEqual(data.steps, [], "strict mode must withhold unverified step summaries");
+    assert.equal(data.sql, null, "strict mode must withhold unverified SQL");
+    assert.deepEqual(data.queries, [], "strict mode must withhold unverified queries");
     assert.deepEqual(data.rows, [], "strict mode must withhold unverified rows");
     assert.deepEqual(data.schema, []);
+    assert.deepEqual(data.followups, []);
     assert.match(data.answer, /Scope enforcement blocked/);
-    assert.ok(!data.answer.includes("999999"), "unverified prose must not leak");
+    const httpSerialized = JSON.stringify(data);
+    assert.ok(!httpSerialized.includes("999999"), "unverified count must not leak in /api/ask");
+    assert.ok(!httpSerialized.includes("other_agent"), "unverified step title must not leak in /api/ask");
+
+    // Verify MCP ask_data tool withholds steps, SQL, and rows too
+    const mcp = await rpc(base, "tools/call", {
+      name: "ask_data",
+      arguments: { question: "Total rows?", time_range_hours: 24, agent: "coder" },
+    });
+    assert.equal(mcp.status, 200);
+    const mcpData = mcp.body.result.structuredContent?.data;
+    const mcpText = mcp.body.result.content[0].text;
+    assert.deepEqual(mcpData.steps, []);
+    assert.equal(mcpData.sql, null);
+    assert.deepEqual(mcpData.queries, []);
+    assert.deepEqual(mcpData.rows, []);
+    assert.ok(!mcpText.includes("Generated SQL"), "MCP text must not append withheld SQL");
+    assert.ok(!mcpText.includes("999999") && !JSON.stringify(mcpData).includes("other_agent"));
+  } finally {
+    await stopServer(srv);
+  }
+});
+
+test("failed dashboard section omits optional totals instead of publishing zeros (#636)", async () => {
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "fail_tools" });
+  try {
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
+    const { data } = await res.json();
+    assert.match(data.meta.section_errors?.tools ?? "", /synthetic tools-section failure/);
+    assert.equal(data.toolTotals, undefined, "failed tools section must omit toolTotals rather than publish zeros");
+    assert.ok(data.latencyTotals !== undefined, "healthy sections still publish totals");
+    assert.ok(data.hitlTotals !== undefined);
+    assert.ok(data.delegationTotals !== undefined);
   } finally {
     await stopServer(srv);
   }

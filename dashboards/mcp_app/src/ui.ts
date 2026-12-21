@@ -21,7 +21,7 @@
 // open-disclosure keys, both purely presentational.
 
 import { WIDGET_MEASURES } from "./queries.js";
-import type { DashboardData, TimeBucket, TraceListRow } from "./types.js";
+import type { AskResult, DashboardData, TimeBucket, TraceListRow } from "./types.js";
 
 // Disclosure keys default to a per-view namespace; the app tells us which
 // view is active without this module knowing view state.
@@ -115,12 +115,20 @@ export function toolResultError(result: any): string | null {
   return text || "Tool call failed";
 }
 
+export function validateTraceListRows(rows: unknown): TraceListRow[] {
+  if (!Array.isArray(rows)) throw new Error("no trace list in tool result");
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || typeof (row as any).trace_id !== "string" || typeof (row as any).start_ts !== "string") {
+      throw new Error("malformed trace row in tool result");
+    }
+  }
+  return rows as TraceListRow[];
+}
+
 export function extractTraceListRows(result: any): TraceListRow[] {
   const err = toolResultError(result);
   if (err) throw new Error(err);
-  const rows = result?.structuredContent?.data;
-  if (!Array.isArray(rows)) throw new Error("no trace list in tool result");
-  return rows as TraceListRow[];
+  return validateTraceListRows(result?.structuredContent?.data);
 }
 
 // ---------------------------------------------------------------- DOM utils
@@ -787,5 +795,81 @@ export function chartCard(
   const body = el("div");
   card.appendChild(body);
   return { card, body };
+}
+
+// ---------------------------------------------------------------- ask card
+
+// Minimal, injection-safe renderer for the API's markdown-ish answers:
+// headings, bullets, **bold**, `code` — everything else is plain text.
+export function renderAnswer(text: string): HTMLElement {
+  const wrap = el("div", "ans");
+  for (const rawLine of text.split("\n")) {
+    let line = rawLine.trimEnd();
+    if (!line.trim()) continue;
+    let cls = "ans-p";
+    if (/^#{2,4} /.test(line)) {
+      cls = "ans-h";
+      line = line.replace(/^#{2,4} /, "");
+    } else if (/^\s*[-*] /.test(line)) {
+      cls = "ans-li";
+      line = line.replace(/^\s*[-*] /, "");
+    }
+    const p = el("div", cls);
+    for (const tok of line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)) {
+      if (tok.startsWith("**") && tok.endsWith("**")) p.appendChild(el("strong", undefined, tok.slice(2, -2)));
+      else if (tok.startsWith("`") && tok.endsWith("`")) p.appendChild(el("code", undefined, tok.slice(1, -1)));
+      else if (tok) p.appendChild(document.createTextNode(tok));
+    }
+    wrap.appendChild(p);
+  }
+  return wrap;
+}
+
+export function fmtCell(v: unknown): string {
+  if (v == null) return "—";
+  if (typeof v === "number") {
+    if (Number.isInteger(v)) return v.toLocaleString("en-US");
+    return Math.abs(v) < 1 ? v.toFixed(4) : v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  }
+  return String(v);
+}
+
+export function renderAskExchangeCard(ex: AskResult, onFollowup: (question: string) => void): HTMLElement {
+  const card = el("div", "card span-full ask-exchange");
+  card.appendChild(el("div", "ask-q", ex.question));
+  if (ex.steps.length) card.appendChild(el("div", "sub", `${ex.steps.length} analysis steps · ${ex.steps.slice(0, 3).join(" · ")}`));
+  if (ex.scope && ex.scope.verified === false) {
+    card.appendChild(el("div", "empty error", "Scope not verified — the generated SQL may cover a different slice than the label."));
+  }
+  card.appendChild(renderAnswer(ex.answer));
+  if (ex.sql) {
+    const det = statefulDetails("data-table", "Generated SQL", `ask-sql:${ex.question}`);
+    const pre = el("pre", "ask-sql");
+    pre.textContent = ex.sql;
+    det.appendChild(pre);
+    card.appendChild(det);
+  }
+  if (ex.rows.length) {
+    const cols = ex.schema.length ? ex.schema : Object.keys(ex.rows[0]);
+    card.appendChild(
+      dataTable(
+        {
+          head: cols,
+          rows: ex.rows.slice(0, 30).map((r) => cols.map((c) => fmtCell((r as Record<string, unknown>)[c]))),
+        },
+        `ask-data:${ex.question}`, // #22(r5): per-exchange, not per-column-shape
+      ),
+    );
+  }
+  if (ex.followups.length) {
+    const chips = el("div", "ask-hints");
+    for (const f of ex.followups) {
+      const chip = el("button", "chip-btn", f);
+      chip.addEventListener("click", () => onFollowup(f));
+      chips.appendChild(chip);
+    }
+    card.appendChild(chips);
+  }
+  return card;
 }
 

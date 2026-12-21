@@ -505,10 +505,12 @@ async function bigQueryDashboard(
     throw new Error(`All dashboard queries failed: ${Object.values(sectionErrors)[0]}`);
   }
 
-  const latencyExtracted = extractLatencyStats(latencyByAgent ?? []);
-  const toolsExtracted = extractToolStats(toolStats ?? []);
-  const hitlExtracted = extractHitlStats(hitl ?? []);
-  const delegationExtracted = extractDelegationStats(delegation ?? []);
+  // Omit optional totals when a section query failed so consumers can
+  // distinguish unavailable counts from a genuinely empty window.
+  const latencyExtracted = latencyByAgent ? extractLatencyStats(latencyByAgent) : null;
+  const toolsExtracted = toolStats ? extractToolStats(toolStats) : null;
+  const hitlExtracted = hitl ? extractHitlStats(hitl) : null;
+  const delegationExtracted = delegation ? extractDelegationStats(delegation) : null;
 
   return {
     meta: {
@@ -523,19 +525,19 @@ async function bigQueryDashboard(
     overview: overviewRows?.[0] ?? EMPTY_OVERVIEW,
     prevOverview: prevOverviewRows?.[0] ?? null,
     timeseries: timeseries ?? [],
-    latencyByAgent: latencyExtracted.rows,
-    latencyTotals: latencyExtracted.totals,
-    toolStats: toolsExtracted.rows,
-    toolTotals: toolsExtracted.totals,
+    latencyByAgent: latencyExtracted?.rows ?? [],
+    ...(latencyExtracted ? { latencyTotals: latencyExtracted.totals } : {}),
+    toolStats: toolsExtracted?.rows ?? [],
+    ...(toolsExtracted ? { toolTotals: toolsExtracted.totals } : {}),
     ...(() => {
       const bounded = applyModelBound(modelComparison ?? []);
       return { modelComparison: bounded.rows, models_truncated: bounded.truncated };
     })(),
     topSessions: topSessions ?? [],
-    hitl: hitlExtracted.rows,
-    hitlTotals: hitlExtracted.totals,
-    delegation: delegationExtracted.rows,
-    delegationTotals: delegationExtracted.totals,
+    hitl: hitlExtracted?.rows ?? [],
+    ...(hitlExtracted ? { hitlTotals: hitlExtracted.totals } : {}),
+    delegation: delegationExtracted?.rows ?? [],
+    ...(delegationExtracted ? { delegationTotals: delegationExtracted.totals } : {}),
     agentsList: (agentRows ?? []).map((r: any) => r.agent),
     ...(() => {
       // #1(r22): truncation is measured server-side (cap+1 fetch) and
@@ -636,6 +638,7 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
           {
             ...mockAsk(question, normScope),
             answer: "Unscoped answer mentioning out-of-scope total 999999.",
+            steps: ["Counted 999999 rows in other_agent"],
             sql: unscopedSql,
             queries: [{ sql: unscopedSql, row_count: 3, data_bearing: true }],
           },

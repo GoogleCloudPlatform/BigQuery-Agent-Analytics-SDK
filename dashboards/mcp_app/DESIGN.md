@@ -185,7 +185,8 @@ POST https://geminidataanalytics.googleapis.com/v1beta/projects/{p}/locations/gl
   Scope is instructed in the prompt and structurally verified on every
   data-bearing generated SQL query (`verifyScope` / `withScope`); by default
   unverified answers are annotated with `scope.verified = false` and a warning,
-  while `BQAA_CA_STRICT_SCOPE=1` withholds unverified prose and rows outright.
+  while `BQAA_CA_STRICT_SCOPE=1` withholds unverified prose, analysis steps,
+  SQL, query provenance, follow-ups, and rows outright.
   `BQAA_CA_DISABLED=1` turns the Ask path off entirely.
 - **Three doors, one brain**: MCP tool `ask_data`, HTTP `POST /api/ask`
   (webapp Ask tab), and mock mode (`mockAsk`) for tests/preview.
@@ -247,7 +248,7 @@ single CSP-safe file and the chart set is small and bespoke.
     overflow verified at 320/375/768 px.
 - **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets).
 
-## 7. Testing strategy (`tests/`, `npm test` — 165 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 168 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,

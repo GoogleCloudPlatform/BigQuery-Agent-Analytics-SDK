@@ -497,15 +497,162 @@ test("extract*Stats preserves pre-LIMIT totals and strips internal _window_* col
   assert.ok(!Object.keys(delRes.rows[0]).some((k) => k.startsWith("_window_")));
 });
 
-test("HITL pairing enforces 1-to-1 chronological matching and excludes predating completions (#636)", () => {
+test("HITL pairing enforces 1-to-1 chronological matching and excludes predating/retried completions (#636)", () => {
   const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
-  assert.match(sections.hitl, /ROW_NUMBER\(\) OVER \(\s*PARTITION BY session_id, invocation_id, REGEXP_EXTRACT\(event_type, r'\^HITL_\(\[A-Z\]\+\)_'\)\s*ORDER BY timestamp ASC\s*\) AS seq/);
-  assert.match(sections.hitl, /first_requests AS \(/);
-  assert.match(sections.hitl, /c\.completion_time >= fr\.first_request_time/);
+  assert.match(sections.hitl, /WITH raw_hitl AS \(/);
+  assert.match(sections.hitl, /valid_completions AS \(/);
+  assert.match(sections.hitl, /prev_balance > CASE WHEN prev_min_raw < 0 THEN prev_min_raw ELSE 0 END/);
   assert.match(sections.hitl, /AND r\.seq = c\.seq/);
   assert.match(sections.hitl, /AND c\.completion_time >= r\.request_time/);
   // Every scan keeps the partition predicate
   const scans = sections.hitl.split("FROM `p.d.t`").length - 1;
   const bounds = sections.hitl.split("timestamp BETWEEN @start AND @end").length - 1;
-  assert.equal(bounds, scans, "both HITL table scans must carry the partition predicate");
+  assert.equal(scans, 1, "HITL pairing reads agent_events in a single partition-bounded scan");
+  assert.equal(bounds, scans, "every HITL table scan must carry the partition predicate");
+});
+
+import { DatabaseSync } from "node:sqlite";
+
+function runHitlSqlAgainstRows(events, start = "2026-08-06T00:00:00Z", end = "2026-08-07T00:00:00Z") {
+  const db = new DatabaseSync(":memory:");
+  db.function("REGEXP_EXTRACT", (str, pattern) => {
+    if (str == null || pattern == null) return null;
+    const m = new RegExp(String(pattern)).exec(String(str));
+    return m ? (m[1] ?? m[0]) : null;
+  });
+  db.function("TIMESTAMP_DIFF_SEC", (a, b) => {
+    if (a == null || b == null) return null;
+    return Math.trunc((Date.parse(String(a)) - Date.parse(String(b))) / 1000);
+  });
+  db.exec(`
+    CREATE TABLE agent_events (
+      session_id TEXT,
+      invocation_id TEXT,
+      agent TEXT,
+      event_type TEXT,
+      timestamp TEXT
+    );
+  `);
+  const ins = db.prepare(
+    "INSERT INTO agent_events (session_id, invocation_id, agent, event_type, timestamp) VALUES (?, ?, ?, ?, ?)",
+  );
+  for (const e of events) {
+    ins.run(e.session_id ?? null, e.invocation_id ?? null, e.agent ?? null, e.event_type, e.timestamp);
+  }
+  const rawSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).hitl;
+  // Translate only BigQuery-only syntax tokens while executing the actual CTEs and window logic.
+  const sqliteSql = rawSql
+    .replaceAll("`p.d.t`", "agent_events")
+    .replaceAll("r'^HITL_([A-Z]+)_'", "'^HITL_([A-Z]+)_'")
+    .replace(/COUNTIF\(([^)]+)\)/g, "SUM(CASE WHEN $1 THEN 1 ELSE 0 END)")
+    .replace(/TIMESTAMP_DIFF\(([^,]+),\s*([^,]+),\s*SECOND\)/g, "TIMESTAMP_DIFF_SEC($1, $2)")
+    .replaceAll("@start", ":start")
+    .replaceAll("@end", ":end");
+  try {
+    return db.prepare(sqliteSql).all({ start, end });
+  } finally {
+    db.close();
+  }
+}
+
+test("HITL SQL result-based pairing handles retries, duplicates, predating completions, NULL keys, and >30 groups (#636)", () => {
+  const ts = (sec) => new Date(Date.parse("2026-08-06T00:00:00Z") + sec * 1000).toISOString();
+
+  // 1. Retried duplicate completion at same timestamp (PR #948 review repro):
+  //    R@10s, C@12s, C@12s (retry), R@30s, C@35s -> 2 of 2 completed (avg 3.5s, max 5s)
+  const retrySame = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST_COMPLETED", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST_COMPLETED", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(30) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(35) },
+  ]);
+  assert.equal(retrySame.length, 1);
+  assert.equal(retrySame[0].total_requests, 2);
+  assert.equal(retrySame[0].completed, 2, "retried completion for req 1 must not consume req 2's ordinal");
+  assert.equal(retrySame[0].avg_wait_sec, 3.5);
+  assert.equal(retrySame[0].max_wait_sec, 5);
+
+  // 2. Retried completion at a later timestamp before req 2: R@10s, C@12s, C@15s, R@30s, C@35s -> 2 of 2
+  const retryLater = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(15) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_REQUEST", timestamp: ts(30) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(35) },
+  ]);
+  assert.equal(retryLater[0].total_requests, 2);
+  assert.equal(retryLater[0].completed, 2);
+  assert.equal(retryLater[0].avg_wait_sec, 3.5);
+
+  // 3. Two requests, one completion: R@10s, R@20s, C@25s -> 1 of 2 (never 2 of 2)
+  const twoReqOneComp = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(20) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+  ]);
+  assert.equal(twoReqOneComp[0].total_requests, 2);
+  assert.equal(twoReqOneComp[0].completed, 1);
+  assert.equal(twoReqOneComp[0].avg_wait_sec, 15);
+
+  // 4. Concurrent requests + surplus retry + later request:
+  //    R@10s, R@20s, C@25s x3, R@40s, C@45s -> 3 of 3
+  const concurrentSurplus = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(20) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(40) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(45) },
+  ]);
+  assert.equal(concurrentSurplus[0].total_requests, 3);
+  assert.equal(concurrentSurplus[0].completed, 3);
+
+  // 5. Predating completion before first request + unanswered request + NULL key isolation
+  const edgeCases = runHitlSqlAgainstRows([
+    // predating completion before R@10s + valid C@12s -> 1 of 1 (wait 2s)
+    { session_id: "s1", invocation_id: "inv-pre", agent: "a1", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(5) },
+    { session_id: "s1", invocation_id: "inv-pre", agent: "a1", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv-pre", agent: "a1", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(12) },
+    // only predating completion -> 0 of 1 (never negative wait)
+    { session_id: "s1", invocation_id: "inv-only-pre", agent: "a2", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(5) },
+    { session_id: "s1", invocation_id: "inv-only-pre", agent: "a2", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    // NULL invocation_id must never pair
+    { session_id: "s1", invocation_id: null, agent: "a3", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: null, agent: "a3", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(15) },
+  ]);
+  const byAgent = Object.fromEntries(edgeCases.map((r) => [r.agent, r]));
+  assert.equal(byAgent.a1.completed, 1);
+  assert.equal(byAgent.a1.avg_wait_sec, 2);
+  assert.equal(byAgent.a2.completed, 0);
+  assert.equal(byAgent.a2.avg_wait_sec, null);
+  assert.equal(byAgent.a3.total_requests, 1);
+  assert.equal(byAgent.a3.completed, 0);
+
+  // 6. >30 groups: LIMIT 30 caps rows while _window_* totals cover all 32 groups
+  const manyEvents = [];
+  for (let i = 0; i < 32; i++) {
+    manyEvents.push({
+      session_id: `s-${i}`,
+      invocation_id: `inv-${i}`,
+      agent: `agent-${String(i).padStart(2, "0")}`,
+      event_type: "HITL_CONFIRMATION_REQUEST",
+      timestamp: ts(10),
+    });
+    if (i < 20) {
+      manyEvents.push({
+        session_id: `s-${i}`,
+        invocation_id: `inv-${i}`,
+        agent: `agent-${String(i).padStart(2, "0")}`,
+        event_type: "HITL_CONFIRMATION_COMPLETED",
+        timestamp: ts(15),
+      });
+    }
+  }
+  const capped = runHitlSqlAgainstRows(manyEvents);
+  assert.equal(capped.length, 30);
+  assert.equal(capped[0]._window_total_requests, 32);
+  assert.equal(capped[0]._window_total_completed, 20);
+  assert.equal(capped[0]._window_total_groups, 32);
 });

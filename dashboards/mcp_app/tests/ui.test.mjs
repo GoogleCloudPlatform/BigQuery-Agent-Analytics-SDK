@@ -20,6 +20,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { withScope } from "../src/ca.js";
 import { mockDashboard } from "../src/mock.js";
 import {
   bucketLabel,
@@ -36,6 +37,7 @@ import {
   hBars,
   lineChart,
   niceMax,
+  renderAskExchangeCard,
   sparkline,
   stackedColumns,
   table,
@@ -43,6 +45,7 @@ import {
   tileRow,
   toCSV,
   toolResultError,
+  validateTraceListRows,
 } from "../src/ui.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -229,6 +232,22 @@ test("extractTraceListRows surfaces MCP isError and malformed results instead of
     /no trace list/,
     "a missing data array must throw instead of defaulting to []",
   );
+  // Partial rows missing trace_id or start_ts strings must fail validation
+  // before renderTraces calls .slice() / .replace().
+  for (const badRow of [
+    null,
+    { trace_id: null, start_ts: "2026-08-06T00:00:00Z" },
+    { trace_id: "t1", start_ts: null },
+    { trace_id: "t1" },
+    { trace_id: 123, start_ts: "2026-08-06T00:00:00Z" },
+  ]) {
+    assert.throws(
+      () => extractTraceListRows({ structuredContent: { data: [badRow] } }),
+      /malformed trace row/,
+      `partial trace row ${JSON.stringify(badRow)} must be rejected`,
+    );
+    assert.throws(() => validateTraceListRows([badRow]), /malformed trace row/);
+  }
   const ok = extractTraceListRows({
     structuredContent: {
       data: [{ trace_id: "t1", start_ts: "2026-08-06T00:00:00Z", last_ts: "2026-08-06T00:00:01Z", duration_ms: 1000, events: 2, error_events: 1, agents: "coder" }],
@@ -237,6 +256,50 @@ test("extractTraceListRows surfaces MCP isError and malformed results instead of
   assert.equal(ok.length, 1);
   assert.equal(ok[0].trace_id, "t1");
   assert.deepEqual(extractTraceListRows({ structuredContent: { data: [] } }), []);
+});
+
+test("strict Ask rejection omits result-bearing step titles in both serialized payload and rendered card (#636)", () => {
+  const scope = { startIso: "2026-08-06T00:00:00Z", endIso: "2026-08-07T00:00:00Z", agent: "billing" };
+  const unscoped = {
+    question: "How many rows?",
+    answer: "Found 999999 rows in other_agent.",
+    steps: ["Counted 999999 rows in other_agent", "Aggregated out-of-scope totals"],
+    sql: "SELECT COUNT(*) AS n FROM `proj.data.agent_events`",
+    schema: ["n"],
+    rows: [{ n: 999999 }],
+    followups: ["Show other_agent breakdown"],
+    queries: [{ sql: "SELECT COUNT(*) AS n FROM `proj.data.agent_events`", row_count: 1, data_bearing: true }],
+  };
+  const blocked = withScope(unscoped, scope, "proj.data.agent_events", { enforce: true });
+  const serialized = JSON.stringify(blocked);
+  assert.ok(!serialized.includes("999999"));
+  assert.ok(!serialized.includes("other_agent"));
+  assert.deepEqual(blocked.steps, []);
+  assert.equal(blocked.sql, null);
+  assert.deepEqual(blocked.queries, []);
+
+  withFakeDom(() => {
+    const blockedCard = renderAskExchangeCard(blocked, () => {});
+    assert.match(blockedCard.textContent, /Scope not verified/);
+    assert.match(blockedCard.textContent, /Scope enforcement blocked/);
+    assert.ok(!blockedCard.textContent.includes("999999"), "rendered blocked Ask card must not leak step counts");
+    assert.ok(!blockedCard.textContent.includes("other_agent"), "rendered blocked Ask card must not leak step titles");
+    assert.ok(!walk(blockedCard).some((n) => n.classList.contains("sub")), "rendered blocked Ask card must not mount a step-summary bar");
+    assert.ok(!blockedCard.textContent.includes("Generated SQL"), "rendered blocked Ask card must not render SQL");
+
+    // Verified exchange still renders steps, SQL disclosure, rows, and followups
+    const scopedSql = `SELECT COUNT(*) AS n FROM \`proj.data.agent_events\` WHERE timestamp BETWEEN '${scope.startIso}' AND '${scope.endIso}' AND agent = 'billing'`;
+    const verified = withScope(
+      { ...unscoped, sql: scopedSql, queries: [{ sql: scopedSql, row_count: 1, data_bearing: true }] },
+      scope,
+      "proj.data.agent_events",
+      { enforce: true },
+    );
+    const okCard = renderAskExchangeCard(verified, () => {});
+    assert.match(okCard.textContent, /2 analysis steps/);
+    assert.match(okCard.textContent, /Generated SQL/);
+    assert.match(okCard.textContent, /Show other_agent breakdown/);
+  });
 });
 
 // ---- DOM smoke tests (#636)

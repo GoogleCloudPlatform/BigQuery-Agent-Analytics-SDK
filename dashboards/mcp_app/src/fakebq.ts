@@ -22,6 +22,7 @@
 // Scenarios:
 //   ok           — every query succeeds with plausible rows
 //   fail_one     — the models-section query rejects; everything else succeeds
+//   fail_tools   — the tools-section query rejects; everything else succeeds
 //   stall        — the overview query's results never resolve (deadline test)
 //   stall_create — the overview query's job CREATION never resolves, proving
 //                  the deadline covers the whole lifecycle, not just polling
@@ -270,12 +271,16 @@ export function makeFakeBigQuery(scenario: string): { createQueryJob: (opts: Fak
       if (maxBytes < BQ_MIN_BYTES_PER_QUERY) {
         throw new Error(`maximumBytesBilled ${maxBytes} is below BigQuery's minimum of ${BQ_MIN_BYTES_PER_QUERY}`);
       }
-      const failThis = scenario === "fail_one" && opts.query.includes("llm_events");
+      const failThis =
+        (scenario === "fail_one" && opts.query.includes("llm_events")) ||
+        (scenario === "fail_tools" && opts.query.includes("_window_slowest_tool"));
       const stallThis = scenario === "stall" && opts.query.includes("AS total_events");
       const job = {
         async getQueryResults() {
           if (lateCreate) console.log("FAKE_BQ_LATE_POLL"); // must never appear (#1)
-          if (failThis) throw new Error("synthetic models-section failure");
+          if (failThis) {
+            throw new Error(scenario === "fail_tools" ? "synthetic tools-section failure" : "synthetic models-section failure");
+          }
           if (stallThis) await new Promise(() => {}); // never resolves
           return [rowsFor(opts.query, scenario)];
         },

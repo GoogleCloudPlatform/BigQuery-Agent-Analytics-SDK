@@ -70,7 +70,8 @@ function isUnauthorized(message: string): boolean {
 
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
-  bucketLabel, toolResultError, extractTraceListRows, el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
+  bucketLabel, toolResultError, validateTraceListRows, extractTraceListRows, renderAskExchangeCard,
+  el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
   setViewKeyProvider,
@@ -1132,32 +1133,6 @@ function invalidateAskScope(): void {
   }
 }
 
-// Minimal, injection-safe renderer for the API's markdown-ish answers:
-// headings, bullets, **bold**, `code` — everything else is plain text.
-function renderAnswer(text: string): HTMLElement {
-  const wrap = el("div", "ans");
-  for (const rawLine of text.split("\n")) {
-    let line = rawLine.trimEnd();
-    if (!line.trim()) continue;
-    let cls = "ans-p";
-    if (/^#{2,4} /.test(line)) {
-      cls = "ans-h";
-      line = line.replace(/^#{2,4} /, "");
-    } else if (/^\s*[-*] /.test(line)) {
-      cls = "ans-li";
-      line = line.replace(/^\s*[-*] /, "");
-    }
-    const p = el("div", cls);
-    for (const tok of line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)) {
-      if (tok.startsWith("**") && tok.endsWith("**")) p.appendChild(el("strong", undefined, tok.slice(2, -2)));
-      else if (tok.startsWith("`") && tok.endsWith("`")) p.appendChild(el("code", undefined, tok.slice(1, -1)));
-      else if (tok) p.appendChild(document.createTextNode(tok));
-    }
-    wrap.appendChild(p);
-  }
-  return wrap;
-}
-
 async function submitQuestion(question: string): Promise<void> {
   const q = question.trim();
   if (!q) return;
@@ -1246,15 +1221,6 @@ async function submitQuestion(question: string): Promise<void> {
   }
 }
 
-function fmtCell(v: unknown): string {
-  if (v == null) return "—";
-  if (typeof v === "number") {
-    if (Number.isInteger(v)) return v.toLocaleString("en-US");
-    return Math.abs(v) < 1 ? v.toFixed(4) : v.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  }
-  return String(v);
-}
-
 function renderAsk(d: DashboardData | null, main: HTMLElement): void {
   void d;
   const form = chartCard(
@@ -1307,42 +1273,7 @@ function renderAsk(d: DashboardData | null, main: HTMLElement): void {
   main.appendChild(form.card);
 
   for (const ex of [...askState.exchanges].reverse()) {
-    const card = el("div", "card span-full ask-exchange");
-    card.appendChild(el("div", "ask-q", ex.question));
-    if (ex.steps.length) card.appendChild(el("div", "sub", `${ex.steps.length} analysis steps · ${ex.steps.slice(0, 3).join(" · ")}`));
-    if (ex.scope && ex.scope.verified === false) {
-      card.appendChild(el("div", "empty error", "Scope not verified — the generated SQL may cover a different slice than the label."));
-    }
-    card.appendChild(renderAnswer(ex.answer));
-    if (ex.sql) {
-      const det = statefulDetails("data-table", "Generated SQL", `ask-sql:${ex.question}`);
-      const pre = el("pre", "ask-sql");
-      pre.textContent = ex.sql;
-      det.appendChild(pre);
-      card.appendChild(det);
-    }
-    if (ex.rows.length) {
-      const cols = ex.schema.length ? ex.schema : Object.keys(ex.rows[0]);
-      card.appendChild(
-        dataTable(
-          {
-            head: cols,
-            rows: ex.rows.slice(0, 30).map((r) => cols.map((c) => fmtCell((r as Record<string, unknown>)[c]))),
-          },
-          `ask-data:${ex.question}`, // #22(r5): per-exchange, not per-column-shape
-        ),
-      );
-    }
-    if (ex.followups.length) {
-      const chips = el("div", "ask-hints");
-      for (const f of ex.followups) {
-        const chip = el("button", "chip-btn", f);
-        chip.addEventListener("click", () => void submitQuestion(f));
-        chips.appendChild(chip);
-      }
-      card.appendChild(chips);
-    }
-    main.appendChild(card);
+    main.appendChild(renderAskExchangeCard(ex, (f) => void submitQuestion(f)));
   }
 }
 
@@ -1426,7 +1357,7 @@ async function fetchTracesList(force = false): Promise<void> {
       const res = await fetch(`api/traces?${q}`, { headers: authHeaders(), signal: abort.signal });
       const body: any = await res.json().catch(() => null);
       if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
-      rows = body.data as TraceListRow[];
+      rows = validateTraceListRows(body?.data);
     } else {
       rows = mockTracesList(currentHours(), tracesState.errorsOnly, agent);
     }
@@ -1492,15 +1423,20 @@ function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
     table(body, [
       {
         label: "Trace",
-        get: (r: TraceListRow) => r.trace_id,
+        get: (r: TraceListRow) => (typeof r.trace_id === "string" ? r.trace_id : ""),
         cell: (r: TraceListRow) => {
-          const b = el("button", "link-btn", r.trace_id.slice(0, 12) + (r.trace_id.length > 12 ? "…" : ""));
-          b.title = r.trace_id;
-          b.addEventListener("click", () => void showTrace(r.trace_id));
+          const id = typeof r.trace_id === "string" ? r.trace_id : "";
+          const b = el("button", "link-btn", id.slice(0, 12) + (id.length > 12 ? "…" : ""));
+          b.title = id;
+          b.addEventListener("click", () => void showTrace(id));
           return b;
         },
       },
-      { label: "Started (UTC)", get: (r: TraceListRow) => r.start_ts.replace("T", " ").replace(/\.\d+Z$|Z$/, "") },
+      {
+        label: "Started (UTC)",
+        get: (r: TraceListRow) =>
+          typeof r.start_ts === "string" ? r.start_ts.replace("T", " ").replace(/\.\d+Z$|Z$/, "") : "—",
+      },
       { label: "Duration", get: (r: TraceListRow) => fmtMs(r.duration_ms) },
       { label: "Events", get: (r: TraceListRow) => fmtInt(r.events) },
       {

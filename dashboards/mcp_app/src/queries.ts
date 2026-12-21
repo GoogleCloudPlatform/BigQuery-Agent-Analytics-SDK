@@ -724,51 +724,82 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
     // HITL pairing handles both event spellings: canonical
     // HITL_*_REQUEST → HITL_*_REQUEST_COMPLETED and the ADK v1 fixture's
     // HITL_*_REQUEST → HITL_*_COMPLETED.
-    // #636: Pair 1-to-1 chronologically per (session_id, invocation_id, request_type)
-    // after excluding completions that predate the first request in the partition,
-    // and enforce completion_time >= request_time so two requests of the same type
-    // cannot share one completion or match an earlier completion.
+    // #636: Chronological 1-to-1 greedy pairing via running request balance
+    // (Lindley recursion) per (session_id, invocation_id, request_type):
+    // completions arriving when no unmatched request is open (predating or
+    // retried/duplicate completions) are skipped as surplus instead of shifting
+    // ordinals and breaking later requests.
     hitl: `
-    WITH requests AS (
+    WITH raw_hitl AS (
       SELECT
-        session_id, invocation_id, agent,
+        session_id,
+        invocation_id,
+        agent,
         REGEXP_EXTRACT(event_type, r'^HITL_([A-Z]+)_') AS request_type,
-        timestamp AS request_time,
-        ROW_NUMBER() OVER (
-          PARTITION BY session_id, invocation_id, REGEXP_EXTRACT(event_type, r'^HITL_([A-Z]+)_')
-          ORDER BY timestamp ASC
-        ) AS seq
+        timestamp AS ts,
+        event_type LIKE 'HITL_%_REQUEST' AS is_request
       FROM ${T}
-      WHERE event_type LIKE 'HITL_%_REQUEST' AND ${W}
+      WHERE (event_type LIKE 'HITL_%_REQUEST' OR event_type LIKE 'HITL_%COMPLETED') AND ${W}
     ),
-    first_requests AS (
-      SELECT session_id, invocation_id, request_type, MIN(request_time) AS first_request_time
-      FROM requests
-      WHERE session_id IS NOT NULL AND invocation_id IS NOT NULL AND request_type IS NOT NULL
-      GROUP BY session_id, invocation_id, request_type
-    ),
-    completions AS (
+    ordered AS (
       SELECT
-        c.session_id, c.invocation_id,
-        c.request_type,
-        c.completion_time,
+        session_id, invocation_id, agent, request_type, ts, is_request,
+        CASE WHEN is_request THEN 1 ELSE -1 END AS delta,
         ROW_NUMBER() OVER (
-          PARTITION BY c.session_id, c.invocation_id, c.request_type
-          ORDER BY c.completion_time ASC
+          PARTITION BY session_id, invocation_id, request_type
+          ORDER BY ts ASC, CASE WHEN is_request THEN 0 ELSE 1 END ASC, COALESCE(agent, '') ASC
+        ) AS event_ord
+      FROM raw_hitl
+      WHERE session_id IS NOT NULL AND invocation_id IS NOT NULL AND request_type IS NOT NULL
+    ),
+    running AS (
+      SELECT
+        session_id, invocation_id, agent, request_type, ts, is_request, delta, event_ord,
+        SUM(delta) OVER (
+          PARTITION BY session_id, invocation_id, request_type
+          ORDER BY event_ord ASC
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS balance
+      FROM ordered
+    ),
+    balanced AS (
+      SELECT
+        session_id, invocation_id, agent, request_type, ts, is_request, event_ord,
+        balance - delta AS prev_balance,
+        COALESCE(
+          MIN(balance) OVER (
+            PARTITION BY session_id, invocation_id, request_type
+            ORDER BY event_ord ASC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ),
+          0
+        ) AS prev_min_raw
+      FROM running
+    ),
+    requests AS (
+      SELECT
+        session_id, invocation_id, agent, request_type, ts AS request_time,
+        CASE
+          WHEN session_id IS NOT NULL AND invocation_id IS NOT NULL AND request_type IS NOT NULL
+          THEN ROW_NUMBER() OVER (
+            PARTITION BY session_id, invocation_id, request_type
+            ORDER BY ts ASC, COALESCE(agent, '') ASC
+          )
+          ELSE NULL
+        END AS seq
+      FROM raw_hitl
+      WHERE is_request
+    ),
+    valid_completions AS (
+      SELECT
+        session_id, invocation_id, request_type, ts AS completion_time,
+        ROW_NUMBER() OVER (
+          PARTITION BY session_id, invocation_id, request_type
+          ORDER BY event_ord ASC
         ) AS seq
-      FROM (
-        SELECT
-          session_id, invocation_id,
-          REGEXP_EXTRACT(event_type, r'^HITL_([A-Z]+)_') AS request_type,
-          timestamp AS completion_time
-        FROM ${T}
-        WHERE event_type LIKE 'HITL_%COMPLETED' AND ${W}
-      ) c
-      INNER JOIN first_requests fr
-        ON c.session_id = fr.session_id
-        AND c.invocation_id = fr.invocation_id
-        AND c.request_type = fr.request_type
-        AND c.completion_time >= fr.first_request_time
+      FROM balanced
+      WHERE NOT is_request
+        AND prev_balance > CASE WHEN prev_min_raw < 0 THEN prev_min_raw ELSE 0 END
     ),
     grouped AS (
       SELECT
@@ -779,7 +810,7 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
         ROUND(AVG(TIMESTAMP_DIFF(c.completion_time, r.request_time, SECOND)), 1) AS avg_wait_sec,
         MAX(TIMESTAMP_DIFF(c.completion_time, r.request_time, SECOND)) AS max_wait_sec
       FROM requests r
-      LEFT JOIN completions c
+      LEFT JOIN valid_completions c
         ON r.session_id = c.session_id
         AND r.invocation_id = c.invocation_id
         AND r.request_type = c.request_type

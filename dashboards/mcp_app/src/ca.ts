@@ -531,13 +531,16 @@ export function withScope(
     : verifyScope(result.sql, scope, expectedTable);
   if (!verified && opts?.enforce) {
     return {
-      ...result,
+      question: result.question,
       answer:
         `Scope enforcement blocked this result: the generated SQL could not be confirmed to stay within the selected time window` +
-        `${scope.agent ? " and agent filter" : ""}. Unverified answer text and rows were withheld.`,
+        `${scope.agent ? " and agent filter" : ""}. Unverified answer text, analysis steps, SQL, and rows were withheld.`,
+      steps: [],
+      sql: null,
       schema: [],
       rows: [],
       followups: [],
+      queries: [],
       scope: { ...scope, verified: false },
     };
   }
