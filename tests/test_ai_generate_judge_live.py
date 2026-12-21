@@ -29,7 +29,7 @@ set:
     BQAA_RUN_LIVE_TESTS=1
     PROJECT_ID=...                    # GCP project with BQ + AI access
     DATASET_ID=...                    # dataset containing agent_events
-    BQAA_JUDGE_ENDPOINT=...           # optional, defaults to gemini-3.8-flash
+    BQAA_JUDGE_ENDPOINT=...           # optional; see DEFAULT_ENDPOINT
     BQAA_AI_GENERATE_CONNECTION_ID=...   # optional, e.g. 'us.bqaa_ai_gen'
 
 Both ``connection_id`` paths are exercised when the connection env
@@ -62,27 +62,36 @@ def _judge_endpoint():
   return os.environ.get("BQAA_JUDGE_ENDPOINT") or DEFAULT_ENDPOINT
 
 
+def _fail_judge_row(message):
+  """Fail from a frame that contains no AI.GENERATE row data."""
+  pytest.fail(message, pytrace=False)
+
+
 def _check_judge_rows(result):
   """Require every AI.GENERATE row to contain a successful score."""
   rows = list(result)
   if not rows:
     pytest.skip("No sessions matched the live test's 24-hour window.")
+  failure_message = None
   for row in rows:
     session_id = row.session_id
     gen_status = row.gen_status
     score = row.score
     if gen_status not in (None, ""):
-      pytest.fail(
+      failure_message = (
           "AI.GENERATE failed for "
-          f"session_id={session_id!r}: gen_status={gen_status!r}",
-          pytrace=False,
+          f"session_id={session_id!r}: gen_status={gen_status!r}"
       )
-    if score is None:
-      pytest.fail(
+    elif score is None:
+      failure_message = (
           "AI.GENERATE returned a NULL score for "
-          f"session_id={session_id!r}: gen_status={gen_status!r}",
-          pytrace=False,
+          f"session_id={session_id!r}: gen_status={gen_status!r}"
       )
+    if failure_message is not None:
+      break
+  if failure_message is not None:
+    del result, rows, row, session_id, gen_status, score
+    _fail_judge_row(failure_message)
 
 
 @pytest.fixture(scope="module")
@@ -175,7 +184,8 @@ class TestAIGenerateJudgeLiveBigQuery:
   ):
     """Run with a permissive WHERE to actually invoke AI.GENERATE; assert
     the result schema names ``score`` / ``justification`` / ``gen_status``,
-    matching what _ai_generate_judge() reads from each row."""
+    matching what _ai_generate_judge() reads from each row. An empty 24-hour
+    window skips; a non-empty status or NULL score fails."""
     sql = render_ai_generate_judge_query(
         project=live_config["project"],
         dataset=live_config["dataset"],
