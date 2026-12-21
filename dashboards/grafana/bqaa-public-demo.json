@@ -229,7 +229,7 @@
     },
     {
       "type": "stat",
-      "title": "Error rate",
+      "title": "Event error rate",
       "id": 4,
       "gridPos": {
         "h": 4,
@@ -237,7 +237,7 @@
         "x": 12,
         "y": 1
       },
-      "description": "Share of events counted as errors: event_type ending in _ERROR, or a non-NULL error_message, or UPPER(status) = 'ERROR'. See dashboards/grafana/queries/README.md.",
+      "description": "Error events divided by all event rows, not failed calls or failed sessions. An event counts as an error when its event_type ends in _ERROR, it has a non-NULL error_message, or UPPER(status) = 'ERROR'. The 1% (yellow) and 5% (red) thresholds are examples to tune for your traffic.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -462,12 +462,14 @@
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "line",
-            "lineWidth": 2,
-            "fillOpacity": 10,
+            "drawStyle": "bars",
+            "barAlignment": 1,
+            "axisSoftMin": 0,
+            "lineWidth": 1,
+            "fillOpacity": 80,
             "showPoints": "never",
             "spanNulls": false,
-            "gradientMode": "opacity",
+            "gradientMode": "none",
             "stacking": {
               "mode": "normal",
               "group": "A"
@@ -659,7 +661,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Token usage over time (LLM & FinOps row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  TIMESTAMP_TRUNC(timestamp, HOUR) AS time,\n  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,\n  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,\n  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY time\nORDER BY time\n",
+          "rawSql": "-- Panel: Token usage over time (LLM & FinOps row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  TIMESTAMP_TRUNC(timestamp, HOUR) AS time,\n  IFNULL(SUM(COALESCE(usage_prompt_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64))), 0) AS prompt_tokens,\n  IFNULL(SUM(COALESCE(usage_completion_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64))), 0) AS completion_tokens,\n  IFNULL(SUM(COALESCE(usage_total_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64))), 0) AS total_tokens\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY time\nORDER BY time\n",
           "format": 0,
           "location": ""
         }
@@ -775,7 +777,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tokens by model (LLM & FinOps row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  IFNULL(model_version, 'unknown') AS model,\n  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,\n  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,\n  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens,\n  COUNT(*) AS responses\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY model\nORDER BY total_tokens DESC\n",
+          "rawSql": "-- Panel: Tokens by model (LLM & FinOps row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  IFNULL(model_version, 'unknown') AS model,\n  IFNULL(SUM(COALESCE(usage_prompt_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64))), 0) AS prompt_tokens,\n  IFNULL(SUM(COALESCE(usage_completion_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64))), 0) AS completion_tokens,\n  IFNULL(SUM(COALESCE(usage_total_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64))), 0) AS total_tokens,\n  COUNT(*) AS responses\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY model\nORDER BY total_tokens DESC\n",
           "format": 1,
           "location": ""
         }
@@ -869,7 +871,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: \"Estimated Cost\" stat (LLM & FinOps row).\n-- Public-demo build; see README.md. The rates are the inlined USD-per-1M\n-- literals below, not dashboard variables — edit them to your models'.\nSELECT\n  IFNULL(SUM(usage_prompt_tokens), 0) / 1e6 * 1.25    -- $ / 1M input tokens\n    + IFNULL(SUM(usage_completion_tokens), 0) / 1e6 * 5.00  -- $ / 1M output tokens\n    AS estimated_cost_usd\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
+          "rawSql": "-- Panel: \"Estimated Cost\" stat (LLM & FinOps row).\n-- Public-demo build; see README.md. The rates are the inlined USD-per-1M\n-- literals below, not dashboard variables — edit them to your models'.\nSELECT\n  IFNULL(SUM(COALESCE(usage_prompt_tokens,\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.prompt_token_count') AS INT64))), 0)\n      / 1e6 * 1.25    -- $ / 1M input tokens\n    + IFNULL(SUM(COALESCE(usage_completion_tokens,\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64))), 0)\n      / 1e6 * 5.00  -- $ / 1M output tokens\n    AS estimated_cost_usd\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
           "format": 1,
           "location": ""
         }
@@ -933,7 +935,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Total tokens stat (LLM & FinOps row).\n-- Public-demo build; see README.md. Reports the provider's usage.total, so it\n-- can exceed prompt + completion when cached or reasoning tokens are billed.\nSELECT\n  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
+          "rawSql": "-- Panel: Total tokens stat (LLM & FinOps row).\n-- Public-demo build; see README.md. Reports the provider's usage.total, so it\n-- can exceed prompt + completion when cached or reasoning tokens are billed.\nSELECT\n  IFNULL(SUM(COALESCE(usage_total_tokens,\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),\n    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64))), 0) AS total_tokens\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_llm_responses`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
           "format": 1,
           "location": ""
         }
@@ -1058,7 +1060,7 @@
         "x": 0,
         "y": 43
       },
-      "description": "Invocations per tool from adk_tool_starts, so failed invocations are counted (adk_tool_completions would drop them).",
+      "description": "Invocations per tool from adk_tool_starts, so failed invocations are counted (adk_tool_completions would drop them). Invocations without a tool name group under \"unknown\".",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -1072,7 +1074,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool invocations by tool (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  tool_name,\n  COUNT(*) AS invocations\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_starts`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY tool_name\nORDER BY invocations DESC\n",
+          "rawSql": "-- Panel: Tool invocations by tool (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  IFNULL(tool_name, 'unknown') AS tool_name,\n  COUNT(*) AS invocations\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_starts`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY IFNULL(tool_name, 'unknown')\nORDER BY invocations DESC\n",
           "format": 1,
           "location": ""
         }
@@ -1119,7 +1121,7 @@
         "x": 8,
         "y": 43
       },
-      "description": "Per-tool latency; NULLs mean missing latency telemetry.",
+      "description": "Per-tool latency; NULLs mean missing latency telemetry. Completions without a tool name group under \"unknown\".",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -1133,7 +1135,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool latency by tool (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  tool_name,\n  COUNT(*) AS completions,\n  AVG(total_ms) AS avg_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(50)] AS p50_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_ms\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY tool_name\nORDER BY p95_ms DESC\n",
+          "rawSql": "-- Panel: Tool latency by tool (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  IFNULL(tool_name, 'unknown') AS tool_name,\n  COUNT(*) AS completions,\n  AVG(total_ms) AS avg_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(50)] AS p50_ms,\n  APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_ms\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nGROUP BY IFNULL(tool_name, 'unknown')\nORDER BY p95_ms DESC\n",
           "format": 1,
           "location": ""
         }
@@ -1296,7 +1298,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Recent sessions (Sessions row).\n-- Public-demo build; see README.md. Unlike the interactive build there are no\n-- HAVING LOGICAL_OR guards, so every rollup covers the session's whole window.\nSELECT\n  session_id,\n  STRING_AGG(DISTINCT user_id, ', ' ORDER BY user_id) AS session_users_in_window,\n  MIN(timestamp) AS started_in_window_at,\n  MAX(timestamp) AS last_event_in_window_at,\n  TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,\n  COUNT(DISTINCT agent) AS session_agents_in_window,\n  COUNT(*) AS session_events_in_window,\n  COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64), NULL)), 0)\n    AS session_input_tokens_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64), NULL)), 0)\n    AS session_output_tokens_in_window\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND session_id IS NOT NULL\nGROUP BY session_id\nORDER BY last_event_in_window_at DESC\nLIMIT 250\n",
+          "rawSql": "-- Panel: Recent sessions (Sessions row).\n-- Public-demo build; see README.md. Unlike the interactive build there are no\n-- HAVING LOGICAL_OR guards, so every rollup covers the session's whole window.\nSELECT\n  session_id,\n  STRING_AGG(DISTINCT user_id, ', ' ORDER BY user_id) AS session_users_in_window,\n  MIN(timestamp) AS started_in_window_at,\n  MAX(timestamp) AS last_event_in_window_at,\n  TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,\n  COUNT(DISTINCT agent) AS session_agents_in_window,\n  COUNT(*) AS session_events_in_window,\n  COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_input_tokens_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_output_tokens_in_window\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND session_id IS NOT NULL\nGROUP BY session_id\nORDER BY last_event_in_window_at DESC\nLIMIT 250\n",
           "format": 1,
           "location": ""
         }
@@ -1323,7 +1325,20 @@
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "duration_in_window_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "showHeader": true,
