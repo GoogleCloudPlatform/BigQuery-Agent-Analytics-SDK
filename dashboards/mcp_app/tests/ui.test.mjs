@@ -26,6 +26,7 @@ import {
   bucketLabel,
   chartCard,
   dataTable,
+  delegationSubtitle,
   deltaChip,
   emptyNote,
   extractTraceListRows,
@@ -375,11 +376,28 @@ test("DOM smoke test renders mock dashboard charts, tiles, tables, and safe text
     assert.equal(sparkline([1]), null);
 
     const card = chartCard("Card", "sub", [{ name: "A", cssVar: "--s1", kind: "line" }, { name: "B", cssVar: "--s2", kind: "line" }]);
-    card.card.appendChild(dataTable({ head: ["K", "V"], rows: [["x", "1"]] }, "test:key"));
+    card.card.appendChild(dataTable({ head: ["K", "V"], rows: [["x", "1"]] }, "test:key", "Show data (top 30 of 45 pairs)"));
     assert.ok(walk(card.card).some((n) => n.tagName === "details"));
+    assert.match(card.card.textContent, /Show data \(top 30 of 45 pairs\)/);
 
     const empty = document.createElement("div");
     emptyNote(empty);
     assert.match(empty.textContent, /No data in this window/);
   });
+});
+
+test("delegationSubtitle labels chart bar cap and table/CSV cap separately (#636)", () => {
+  assert.equal(delegationSubtitle(5, 5), "parent → child span relationships");
+  assert.equal(
+    delegationSubtitle(20, 20),
+    "parent → child span relationships (chart shows top 12 of 20 pairs; table & CSV include all 20)",
+  );
+  assert.equal(
+    delegationSubtitle(30, 45),
+    "parent → child span relationships (chart shows top 12; table & CSV show top 30 of 45 pairs)",
+  );
+  assert.equal(
+    delegationSubtitle(10, 45),
+    "parent → child span relationships (showing top 10 of 45 pairs)",
+  );
 });

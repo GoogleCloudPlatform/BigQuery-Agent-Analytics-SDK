@@ -70,7 +70,7 @@ function isUnauthorized(message: string): boolean {
 
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
-  bucketLabel, toolResultError, validateTraceListRows, extractTraceListRows, renderAskExchangeCard,
+  bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows, renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
@@ -664,12 +664,10 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
 
   // #8(r7): a header-only CSV from a failed query looks like a real no-data
   // result — the export exists only when the section succeeded
-  const delegTruncated = dt && dt.total_pairs > deleg.length;
+  const DELEG_CHART_LIMIT = 12;
   const bars = chartCard(
     "Delegation map",
-    delegTruncated
-      ? `parent → child span relationships (showing top ${deleg.length} of ${fmtInt(dt.total_pairs)} pairs)`
-      : "parent → child span relationships",
+    delegationSubtitle(deleg.length, delegPairs, DELEG_CHART_LIMIT),
     [],
     "full",
     delegErr
@@ -684,7 +682,7 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
   );
   hBars(
     bars.body,
-    deleg.slice(0, 12).map((r) => ({
+    deleg.slice(0, DELEG_CHART_LIMIT).map((r) => ({
       label: `${r.parent_agent} → ${r.child_agent}`,
       segs: [{ cssVar: "--s1", value: r.delegation_count }],
       display: fmtCompact(r.delegation_count),
@@ -697,11 +695,21 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
     d.meta.section_errors?.delegation,
   );
   if (deleg.length) {
+    const dtLabel =
+      delegPairs > deleg.length
+        ? `Show data (top ${deleg.length} of ${fmtInt(delegPairs)} pairs)`
+        : deleg.length > DELEG_CHART_LIMIT
+          ? `Show data (all ${fmtInt(deleg.length)} pairs)`
+          : "Show data";
     bars.card.appendChild(
-      dataTable({
-        head: ["Parent", "Child", "Delegations", "Unique traces"],
-        rows: deleg.map((r) => [r.parent_agent, r.child_agent, fmtInt(r.delegation_count), fmtInt(r.unique_traces)]),
-      }),
+      dataTable(
+        {
+          head: ["Parent", "Child", "Delegations", "Unique traces"],
+          rows: deleg.map((r) => [r.parent_agent, r.child_agent, fmtInt(r.delegation_count), fmtInt(r.unique_traces)]),
+        },
+        undefined,
+        dtLabel,
+      ),
     );
   }
   main.appendChild(bars.card);

@@ -742,8 +742,25 @@ export function statefulDetails(cls: string, summaryText: string, key: string): 
   return details;
 }
 
-export function dataTable(dt: ChartData, stateKey?: string): HTMLElement {
-  const details = statefulDetails("data-table", "Show data", stateKey ?? `${viewKey()}:${dt.head.join("|")}`);
+export function delegationSubtitle(returnedCount: number, totalPairs: number, chartLimit = 12): string {
+  const base = "parent → child span relationships";
+  const effectiveTotal = Math.max(totalPairs, returnedCount);
+  const chartTruncated = returnedCount > chartLimit;
+  const tableTruncated = effectiveTotal > returnedCount;
+  if (chartTruncated && tableTruncated) {
+    return `${base} (chart shows top ${chartLimit}; table & CSV show top ${returnedCount} of ${fmtInt(effectiveTotal)} pairs)`;
+  }
+  if (chartTruncated) {
+    return `${base} (chart shows top ${chartLimit} of ${fmtInt(effectiveTotal)} pairs; table & CSV include all ${fmtInt(returnedCount)})`;
+  }
+  if (tableTruncated) {
+    return `${base} (showing top ${returnedCount} of ${fmtInt(effectiveTotal)} pairs)`;
+  }
+  return base;
+}
+
+export function dataTable(dt: ChartData, stateKey?: string, summaryText = "Show data"): HTMLElement {
+  const details = statefulDetails("data-table", summaryText, stateKey ?? `${viewKey()}:${dt.head.join("|")}`);
   const scroll = el("div", "table-scroll");
   const t = el("table");
   const thead = el("thead");

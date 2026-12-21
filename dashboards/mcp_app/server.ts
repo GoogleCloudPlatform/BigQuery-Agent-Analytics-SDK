@@ -916,9 +916,11 @@ function summarize(d: DashboardData, willRender: boolean): string {
           fail_rate_pct: d.toolTotals.worst_fail_rate_pct,
           total_calls: d.toolTotals.worst_tool_calls,
         }
-      : [...d.toolStats].sort(
-          (a, b) => b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls,
-        )[0];
+      : [...d.toolStats].sort((a, b) => {
+          const rateA = a.total_calls > 0 ? a.failures / a.total_calls : a.fail_rate_pct / 100;
+          const rateB = b.total_calls > 0 ? b.failures / b.total_calls : b.fail_rate_pct / 100;
+          return rateB - rateA || b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls;
+        })[0];
   const lines = [
     `Agent analytics, last ${hours}h (source: ${d.meta.source}${d.meta.agent ? `, agent=${sanitizeSummaryText(d.meta.agent, 80)}` : ""}):`,
     `- ${n(o.total_events)} events, ${n(o.sessions)} sessions, ${n(o.users)} users, ${n(o.agents)} agents`,

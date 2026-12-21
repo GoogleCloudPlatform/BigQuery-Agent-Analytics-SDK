@@ -430,9 +430,10 @@ test("capped sections compute window totals before LIMIT 30 (#636)", () => {
   assert.match(sections.tools, /COUNT\(\*\) OVER \(\) AS _window_total_groups/);
   assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC\) AS _window_slowest_tool/);
   assert.match(sections.tools, /MAX\(p95_latency_ms\) OVER \(\) AS _window_slowest_p95_ms/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY fail_rate_pct DESC, failures DESC, total_calls DESC\) AS _window_worst_tool/);
-  assert.match(sections.tools, /MAX\(fail_rate_pct\) OVER \(\) AS _window_worst_fail_rate_pct/);
-  assert.match(sections.tools, /FIRST_VALUE\(total_calls\) OVER \(ORDER BY fail_rate_pct DESC, failures DESC, total_calls DESC\) AS _window_worst_tool_calls/);
+  assert.match(sections.tools, /SAFE_DIVIDE\(COUNTIF\(failed\), COUNT\(\*\)\) AS fail_rate_ratio/);
+  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC\) AS _window_worst_tool/);
+  assert.match(sections.tools, /ROUND\(MAX\(fail_rate_ratio\) OVER \(\) \* 100, 2\) AS _window_worst_fail_rate_pct/);
+  assert.match(sections.tools, /FIRST_VALUE\(total_calls\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC\) AS _window_worst_tool_calls/);
   assert.match(sections.latency, /SUM\(calls\) OVER \(\) AS _window_total_calls/);
   assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_total_ms\) OVER \(\), SUM\(latency_samples\) OVER \(\)\), 0\) AS _window_avg_total_ms/);
   assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_ttft_ms\) OVER \(\), SUM\(ttft_samples\) OVER \(\)\), 0\) AS _window_avg_ttft_ms/);
@@ -503,23 +504,35 @@ test("extract*Stats preserves pre-LIMIT totals and strips internal _window_* col
   assert.ok(!Object.keys(delRes.rows[0]).some((k) => k.startsWith("_window_")));
 });
 
-test("HITL pairing enforces 1-to-1 chronological matching and excludes predating/retried completions (#636)", () => {
+test("HITL pairing enforces 1-to-1 chronological matching and filters agent only after pairing (#636)", () => {
   const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
   assert.match(sections.hitl, /WITH raw_hitl AS \(/);
   assert.match(sections.hitl, /valid_completions AS \(/);
   assert.match(sections.hitl, /prev_balance > CASE WHEN prev_min_raw < 0 THEN prev_min_raw ELSE 0 END/);
   assert.match(sections.hitl, /AND r\.seq = c\.seq/);
   assert.match(sections.hitl, /AND c\.completion_time >= r\.request_time/);
+  assert.ok(!sections.hitl.includes("@agent"), "unfiltered HITL must not reference @agent");
   // Every scan keeps the partition predicate
   const scans = sections.hitl.split("FROM `p.d.t`").length - 1;
   const bounds = sections.hitl.split("timestamp BETWEEN @start AND @end").length - 1;
   assert.equal(scans, 1, "HITL pairing reads agent_events in a single partition-bounded scan");
   assert.equal(bounds, scans, "every HITL table scan must carry the partition predicate");
+
+  // Agent-filtered HITL must pair over the full window first, then filter r.agent = @agent before grouping.
+  const filtered = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: true }).hitl;
+  const rawHitlBody = filtered.slice(filtered.indexOf("WITH raw_hitl AS"), filtered.indexOf("ordered AS"));
+  assert.ok(!rawHitlBody.includes("@agent"), "raw_hitl must not filter by @agent before pairing");
+  const joinIdx = filtered.indexOf("LEFT JOIN valid_completions c");
+  const filterIdx = filtered.indexOf("WHERE r.agent = @agent");
+  const groupIdx = filtered.indexOf("GROUP BY r.agent, r.request_type");
+  assert.ok(joinIdx > 0 && filterIdx > joinIdx && groupIdx > filterIdx, "r.agent = @agent must run after LEFT JOIN and before GROUP BY");
 });
 
 import { DatabaseSync } from "node:sqlite";
 
-function runHitlSqlAgainstRows(events, start = "2026-08-06T00:00:00Z", end = "2026-08-07T00:00:00Z") {
+function runHitlSqlAgainstRows(events, opts = {}) {
+  const { start = "2026-08-06T00:00:00Z", end = "2026-08-07T00:00:00Z", agent = null } =
+    typeof opts === "string" ? { start: opts } : opts;
   const db = new DatabaseSync(":memory:");
   db.function("REGEXP_EXTRACT", (str, pattern) => {
     if (str == null || pattern == null) return null;
@@ -545,7 +558,8 @@ function runHitlSqlAgainstRows(events, start = "2026-08-06T00:00:00Z", end = "20
   for (const e of events) {
     ins.run(e.session_id ?? null, e.invocation_id ?? null, e.agent ?? null, e.event_type, e.timestamp);
   }
-  const rawSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).hitl;
+  const agentFilter = agent != null;
+  const rawSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter }).hitl;
   // Translate only BigQuery-only syntax tokens while executing the actual CTEs and window logic.
   const sqliteSql = rawSql
     .replaceAll("`p.d.t`", "agent_events")
@@ -553,9 +567,11 @@ function runHitlSqlAgainstRows(events, start = "2026-08-06T00:00:00Z", end = "20
     .replace(/COUNTIF\(([^)]+)\)/g, "SUM(CASE WHEN $1 THEN 1 ELSE 0 END)")
     .replace(/TIMESTAMP_DIFF\(([^,]+),\s*([^,]+),\s*SECOND\)/g, "TIMESTAMP_DIFF_SEC($1, $2)")
     .replaceAll("@start", ":start")
-    .replaceAll("@end", ":end");
+    .replaceAll("@end", ":end")
+    .replaceAll("@agent", ":agent");
   try {
-    return db.prepare(sqliteSql).all({ start, end });
+    const params = agentFilter ? { start, end, agent } : { start, end };
+    return db.prepare(sqliteSql).all(params);
   } finally {
     db.close();
   }
@@ -661,4 +677,120 @@ test("HITL SQL result-based pairing handles retries, duplicates, predating compl
   assert.equal(capped[0]._window_total_requests, 32);
   assert.equal(capped[0]._window_total_completed, 20);
   assert.equal(capped[0]._window_total_groups, 32);
+});
+
+test("HITL SQL keeps per-agent counts and wait times identical between All Agents and single-agent views (#636)", () => {
+  const ts = (sec) => new Date(Date.parse("2026-08-06T00:00:00Z") + sec * 1000).toISOString();
+
+  // Parallel agents sharing (session_id, invocation_id, request_type):
+  // - alpha requests at t=10s, beta requests at t=12s, one completion arrives at t=15s (logged on beta).
+  // - All Agents pairs the completion with alpha (seq=1, wait=5s) and leaves beta 0/1 (wait=null).
+  // - Selecting beta MUST keep beta at 0/1 (null wait) instead of stealing alpha's completion;
+  //   selecting alpha MUST keep alpha at 1/1 (5s wait) even though the completion event had agent='beta'.
+  const sharedInvocationEvents = [
+    { session_id: "s1", invocation_id: "inv-par", agent: "alpha", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv-par", agent: "beta", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv-par", agent: "beta", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(15) },
+    // Second shared invocation with retry + cross-agent completion
+    { session_id: "s2", invocation_id: "inv-par2", agent: "alpha", event_type: "HITL_INPUT_REQUEST", timestamp: ts(20) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "coordinator", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(24) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "coordinator", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(24) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "beta", event_type: "HITL_INPUT_REQUEST", timestamp: ts(30) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "coordinator", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(36) },
+  ];
+
+  const allRows = runHitlSqlAgainstRows(sharedInvocationEvents);
+  const byKey = (rows) =>
+    Object.fromEntries(
+      rows.map((r) => [
+        `${r.agent}:${r.request_type}`,
+        {
+          total_requests: r.total_requests,
+          completed: r.completed,
+          avg_wait_sec: r.avg_wait_sec,
+          max_wait_sec: r.max_wait_sec,
+        },
+      ]),
+    );
+  const allMap = byKey(allRows);
+  assert.deepEqual(allMap["alpha:CONFIRMATION"], { total_requests: 1, completed: 1, avg_wait_sec: 5, max_wait_sec: 5 });
+  assert.deepEqual(allMap["beta:CONFIRMATION"], { total_requests: 1, completed: 0, avg_wait_sec: null, max_wait_sec: null });
+  assert.deepEqual(allMap["alpha:INPUT"], { total_requests: 1, completed: 1, avg_wait_sec: 4, max_wait_sec: 4 });
+  assert.deepEqual(allMap["beta:INPUT"], { total_requests: 1, completed: 1, avg_wait_sec: 6, max_wait_sec: 6 });
+
+  for (const agent of ["alpha", "beta"]) {
+    const filteredRows = runHitlSqlAgainstRows(sharedInvocationEvents, { agent });
+    const filteredMap = byKey(filteredRows);
+    for (const [k, expected] of Object.entries(allMap)) {
+      if (k.startsWith(`${agent}:`)) {
+        assert.deepEqual(filteredMap[k], expected, `${k} must not change when filtered to agent=${agent}`);
+      } else {
+        assert.equal(filteredMap[k], undefined, `other agent ${k} must be excluded when filtered to ${agent}`);
+      }
+    }
+    // Window totals for the filtered view must reflect only that agent's groups.
+    const expectedReqs = filteredRows.reduce((a, r) => a + r.total_requests, 0);
+    const expectedDone = filteredRows.reduce((a, r) => a + r.completed, 0);
+    assert.equal(filteredRows[0]._window_total_requests, expectedReqs);
+    assert.equal(filteredRows[0]._window_total_completed, expectedDone);
+    assert.equal(filteredRows[0]._window_total_groups, filteredRows.length);
+  }
+});
+
+test("tool failure-rate ranking uses unrounded ratio so ties at 2 decimals never invert (#636)", () => {
+  // quiet_tool: 1/3000 = 0.0333...% (rounds to 0.03%)
+  // busy_tool:  3/10000 = 0.0300%   (rounds to 0.03%, more raw failures)
+  // Unrounded ranking MUST choose quiet_tool over busy_tool.
+  const fallback = extractToolStats([
+    {
+      tool_name: "busy_tool",
+      tool_origin: "builtin",
+      total_calls: 10000,
+      failures: 3,
+      fail_rate_pct: 0.03,
+      avg_latency_ms: 50,
+      p95_latency_ms: 100,
+    },
+    {
+      tool_name: "quiet_tool",
+      tool_origin: "builtin",
+      total_calls: 3000,
+      failures: 1,
+      fail_rate_pct: 0.03,
+      avg_latency_ms: 40,
+      p95_latency_ms: 90,
+    },
+  ]);
+  assert.equal(fallback.totals.worst_tool, "quiet_tool");
+  assert.equal(fallback.totals.worst_tool_calls, 3000);
+  assert.equal(fallback.totals.worst_fail_rate_pct, 0.03);
+
+  // Also verify the SQL window ranking directly in SQLite against the actual tools query logic.
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE grouped (
+        tool_name TEXT,
+        tool_origin TEXT,
+        total_calls INTEGER,
+        failures INTEGER,
+        fail_rate_ratio REAL,
+        fail_rate_pct REAL,
+        avg_latency_ms REAL,
+        p95_latency_ms REAL
+      );
+      INSERT INTO grouped VALUES
+        ('busy_tool', 'builtin', 10000, 3, 3.0 / 10000.0, ROUND((3.0 / 10000.0) * 100, 2), 50, 100),
+        ('quiet_tool', 'builtin', 3000, 1, 1.0 / 3000.0, ROUND((1.0 / 3000.0) * 100, 2), 40, 90);
+    `);
+    const toolsSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).tools;
+    const outerSelect = toolsSql.slice(toolsSql.lastIndexOf("\n    SELECT\n"));
+    const rows = db.prepare(outerSelect).all();
+    assert.equal(rows[0].tool_name, "busy_tool");
+    assert.equal(rows[0]._window_worst_tool, "quiet_tool");
+    assert.equal(rows[0]._window_worst_tool_calls, 3000);
+    assert.equal(rows[0]._window_worst_fail_rate_pct, 0.03);
+  } finally {
+    db.close();
+  }
 });

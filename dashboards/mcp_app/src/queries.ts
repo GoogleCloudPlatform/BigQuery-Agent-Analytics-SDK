@@ -403,8 +403,9 @@ export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals:
   const slowest = [...rows]
     .filter((r) => r.p95_latency_ms != null)
     .sort((a, b) => (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) || b.total_calls - a.total_calls)[0];
+  const rateOf = (r: ToolStatRow): number => (r.total_calls > 0 ? r.failures / r.total_calls : r.fail_rate_pct / 100);
   const worst = [...rows].sort(
-    (a, b) => b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls,
+    (a, b) => rateOf(b) - rateOf(a) || b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls,
   )[0];
   return {
     rows,
@@ -611,6 +612,7 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
         tool_name, tool_origin,
         COUNT(*) AS total_calls,
         COUNTIF(failed) AS failures,
+        SAFE_DIVIDE(COUNTIF(failed), COUNT(*)) AS fail_rate_ratio,
         ROUND(SAFE_DIVIDE(COUNTIF(failed), COUNT(*)) * 100, 2) AS fail_rate_pct,
         ROUND(AVG(tool_latency_ms), 0) AS avg_latency_ms,
         APPROX_QUANTILES(tool_latency_ms, 100)[OFFSET(95)] AS p95_latency_ms
@@ -620,14 +622,16 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
     SELECT
       tool_name, tool_origin, total_calls, failures, fail_rate_pct, avg_latency_ms, p95_latency_ms,
       -- #636: compute totals, slowest tool, and highest failure rate BEFORE LIMIT 30
+      -- Rank on the unrounded fail_rate_ratio so tools rounding to the same 2-decimal
+      -- percentage never invert via the failure-count tiebreaker.
       SUM(total_calls) OVER () AS _window_total_calls,
       SUM(failures) OVER () AS _window_total_failures,
       COUNT(*) OVER () AS _window_total_groups,
       FIRST_VALUE(tool_name) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC) AS _window_slowest_tool,
       MAX(p95_latency_ms) OVER () AS _window_slowest_p95_ms,
-      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_pct DESC, failures DESC, total_calls DESC) AS _window_worst_tool,
-      MAX(fail_rate_pct) OVER () AS _window_worst_fail_rate_pct,
-      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_pct DESC, failures DESC, total_calls DESC) AS _window_worst_tool_calls
+      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC) AS _window_worst_tool,
+      ROUND(MAX(fail_rate_ratio) OVER () * 100, 2) AS _window_worst_fail_rate_pct,
+      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC) AS _window_worst_tool_calls
     FROM grouped
     ORDER BY total_calls DESC
     LIMIT 30`,
@@ -728,7 +732,9 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
     // (Lindley recursion) per (session_id, invocation_id, request_type):
     // completions arriving when no unmatched request is open (predating or
     // retried/duplicate completions) are skipped as surplus instead of shifting
-    // ordinals and breaking later requests.
+    // ordinals and breaking later requests. Pairing runs over the full window
+    // first so parallel agents sharing an invocation keep identical counts and
+    // wait times when filtered to a single agent (`WHERE r.agent = @agent`).
     hitl: `
     WITH raw_hitl AS (
       SELECT
@@ -739,7 +745,8 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
         timestamp AS ts,
         event_type LIKE 'HITL_%_REQUEST' AS is_request
       FROM ${T}
-      WHERE (event_type LIKE 'HITL_%_REQUEST' OR event_type LIKE 'HITL_%COMPLETED') AND ${W}
+      WHERE (event_type LIKE 'HITL_%_REQUEST' OR event_type LIKE 'HITL_%COMPLETED')
+        AND timestamp BETWEEN @start AND @end
     ),
     ordered AS (
       SELECT
@@ -816,6 +823,7 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
         AND r.request_type = c.request_type
         AND r.seq = c.seq
         AND c.completion_time >= r.request_time
+      ${opts.agentFilter ? "WHERE r.agent = @agent" : ""}
       GROUP BY r.agent, r.request_type
     )
     SELECT
