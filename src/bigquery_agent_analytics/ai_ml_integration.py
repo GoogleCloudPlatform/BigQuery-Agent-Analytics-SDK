@@ -570,11 +570,17 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     e.session_id,
     e.invocation_id,
     e.event_type,
-    JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,
+    COALESCE(
+      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+      JSON_EXTRACT_SCALAR(e.content, '$.response')
+    ) as content,
     e.timestamp,
     e.user_id,
     AI.EMBED(
-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+      COALESCE(
+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+        JSON_EXTRACT_SCALAR(e.content, '$.response')
+      ),
       endpoint => '{endpoint}'
     ).result as embedding
   FROM `{project}.{dataset}.{source_table}` e
@@ -609,7 +615,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         e.session_id,
         e.invocation_id,
         e.event_type,
-        JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content,
+        COALESCE(
+          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          JSON_EXTRACT_SCALAR(e.content, '$.response')
+        ) as content,
         e.timestamp,
         e.user_id
       FROM `{project}.{dataset}.{source_table}` e
