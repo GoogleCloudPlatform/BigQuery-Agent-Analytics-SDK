@@ -125,10 +125,12 @@ print("BQ_PREFLIGHT_OK", ds.location)
 '
 ```
 If this raises `404 Not found: Dataset`, note that neither `bqaa seed-events`
-nor `views create-all` creates datasets. Hand dataset creation to the user
-(human boundary), or preview `bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>`
-(defaulting `<LOCATION>` to `US` if omitted) and obtain **explicit user
-approval** before running it.
+nor `views create-all` creates datasets. Confirm the target region, then hand
+dataset creation to the user (human boundary), or preview
+`bq --location=<LOCATION> mk --dataset <PROJECT_ID>:<DATASET_ID>` when an
+explicit region is specified (or omit `--location` to use the user's configured
+`bq` default region after confirming it) and obtain **explicit user approval**
+before running it.
 
 Next run `bq-agent-sdk doctor`:
 ```bash
@@ -147,25 +149,42 @@ Next run `bq-agent-sdk doctor`:
     `missing: ["content_parts"]` on **either** a `bqaa seed-events` ADK table
     **or** a documented 15-column BQCA table (neither Streamlit ADK views nor
     BQCA read `content_parts`).
-  - For **Streamlit ADK**, `content` is required by all 4 views, `latency_ms`
-    by 3/4, and `attributes` by 2/4 — only `content_parts` is safely missing.
-    If `content`, `attributes`, or `latency_ms` are absent, Streamlit's 4 ADK
-    views cannot all be created (and Grafana, Looker Studio, Power BI, Web via
-    `SELECT *`, MCP App, and BQCA also read those columns in SQL); recommend
-    restoring/granting access to those payload columns or querying only the
-    permitted columns of `agent_events` with custom SQL instead.
+  - For **Streamlit ADK**, all 4 default views read `content` and `attributes`
+    (via the optional OTel columns; 2/4 — `llm_responses` and
+    `tool_completions` — also read `attributes` for event-specific fields, so
+    `--denied-column attributes` drops OTel columns from
+    `tool_starts`/`tool_errors` but still skips those 2 views) and 3/4 read
+    `latency_ms` — only `content_parts` is safely missing. If `content`,
+    `attributes`, or `latency_ms` are absent, Streamlit's 4 ADK views cannot
+    all be created (and missing `attributes` without `--denied-column` fails
+    all 4). Grafana, Looker Studio, Power BI, MCP App, and BQCA also reference
+    those payload columns directly in SQL. The Web dashboard uses `SELECT *`
+    and degrades gracefully to reduced/zeroed payload metrics **only when
+    those payload columns are physically absent from the table schema** (if
+    they remain in the schema behind BigQuery column-level policy tags /
+    access control, `SELECT *` fails with `Access Denied`). Recommend
+    restoring physically absent columns (or using the Web dashboard if reduced
+    metrics suffice), or — when restricted by column-level access control —
+    granting read access or querying only the permitted columns of
+    `agent_events` with custom SQL instead.
   - `event_coverage` should show non-zero counts (if the table does not exist,
     `schema.status` is `"warning"` with all columns missing and
     `event_coverage` contains `"error": "...Not found: Table..."`).
   - **Partition-filtered tables:** `doctor` has no time-window flag and queries
-    `event_coverage` unbounded (`WHERE TRUE`), so on a table with
-    `require_partition_filter=True` `schema.status` succeeds while
+    `event_coverage` unbounded (`WHERE TRUE`), so on a `timestamp`-partitioned
+    table (`PARTITION BY DATE(timestamp)`) with
+    `require_partition_filter=True`, `schema.status` succeeds while
     `event_coverage` contains a `400` `"error"` like `Cannot query over table
     ... without a filter over column(s) 'timestamp'`. This is **expected and
-    non-blocking** when `schema.status` is `"ok"` (or only `content_parts` is
-    missing) — confirm queryability with Step 4b's bounded-`timestamp` dry-run
-    (0 bytes), and use the optional bounded `GROUP BY event_type` query in
-    Step 4a if the user wants actual event-type counts.
+    non-blocking** for `timestamp`-partitioned tables when `schema.status` is
+    `"ok"` (or only `content_parts` is missing) — confirm queryability with
+    Step 4b's bounded-`timestamp` dry-run (0 bytes), and use the optional
+    bounded `GROUP BY event_type` query in Step 4a if the user wants actual
+    event-type counts. *(Ingestion-time-partitioned tables with
+    `require_partition_filter=True` instead require filtering `_PARTITIONTIME`
+    / `_PARTITIONDATE`; because Step 4b and Streamlit filter on `timestamp`,
+    use a `timestamp`-partitioned table/copy, relax `require_partition_filter`,
+    or query with custom SQL filtering `_PARTITIONTIME` / `_PARTITIONDATE`.)*
   - **BQCA surface note:** `doctor` checks 9 ADK-oriented expected event types;
     5 of them (`AGENT_STARTING`, `AGENT_COMPLETED`, `LLM_REQUEST`,
     `TOOL_STARTING`, `TOOL_COMPLETED`) do not appear in BQCA logs. Missing-event
@@ -375,10 +394,19 @@ else:
      `<VIEW_PREFIX>tool_completions`, `<VIEW_PREFIX>tool_errors`) appears with
      `action == "CREATE OR REPLACE VIEW"`. If any of the 4 is `skip` or
      `error` (for instance because `--denied-column` excluded `content`,
-     `latency_ms`, or `attributes`), **STOP** instead of applying an incomplete
-     set — Grafana, Looker Studio, Power BI, Web via `SELECT *`, MCP App, and
-     BQCA also read those columns in SQL, so recommend restoring/granting access
-     to those payload columns or querying only the permitted columns of
+     `latency_ms`, or `attributes` — note `--denied-column attributes` drops
+     optional OTel columns from `tool_starts`/`tool_errors` but still skips
+     `llm_responses` and `tool_completions`, while missing `attributes` without
+     `--denied-column` fails all 4 views), **STOP** instead of applying an
+     incomplete set — Grafana, Looker Studio, Power BI, MCP App, and BQCA also
+     reference those payload columns directly in SQL. The Web dashboard uses
+     `SELECT *`, so it degrades gracefully to reduced/zeroed payload metrics
+     **only when those payload columns are physically absent from the table
+     schema** (if they remain in the schema behind BigQuery column-level
+     policy tags / access control, `SELECT *` fails with `Access Denied`).
+     Recommend restoring physically absent columns (or using the Web dashboard
+     if reduced metrics suffice), or — when restricted by column-level access
+     control — granting access or querying only the permitted columns of
      `agent_events` with custom SQL.
 
   Note that `--dry-run` performs zero BigQuery calls and applying runs
@@ -495,14 +523,18 @@ dataset is outside `US`):
 Confirm it reports `schema.status == "ok"` (or `"warning"` with only
 `missing: ["content_parts"]` on either a seeded ADK table or a BQCA 15-column
 table) with expected `event_coverage` (on BQCA, missing-event warnings for the
-5 ADK-only types are expected/non-blocking). On a
-`require_partition_filter=True` table, an `event_coverage` `400` error about a
-missing `timestamp` filter is **expected and non-blocking** when `schema.status`
-is OK (`doctor` queries coverage with `WHERE TRUE`); Step 4b's bounded
-dry-run confirms queryability. If the user wants actual event-type counts on
-such a table, preview this bounded query (prints estimated bytes while
-`dry = True`) and set `dry = False` only after **explicit user approval**
-(it is billed):
+5 ADK-only types are expected/non-blocking). On a `timestamp`-partitioned table
+(`PARTITION BY DATE(timestamp)`) with `require_partition_filter=True`, an
+`event_coverage` `400` error about a missing `timestamp` filter is **expected
+and non-blocking** when `schema.status` is OK (`doctor` queries coverage with
+`WHERE TRUE`); Step 4b's bounded dry-run confirms queryability.
+*(Ingestion-time-partitioned tables with `require_partition_filter=True`
+instead require filtering `_PARTITIONTIME` / `_PARTITIONDATE`; because Step 4b
+and Streamlit filter on `timestamp`, use a `timestamp`-partitioned table/copy,
+relax `require_partition_filter`, or query with custom SQL.)* If the user
+wants actual event-type counts on such a `timestamp`-partitioned table, preview
+this bounded query (prints estimated bytes while `dry = True`) and set
+`dry = False` only after **explicit user approval** (it is billed):
 ```bash
 # Prefix with GOOGLE_APPLICATION_CREDENTIALS="<KEY_PATH>" if using a SA/WIF key
 .venv/bin/python -c '
@@ -530,8 +562,12 @@ Matches the default `.env` + shell precedence (`app.py` also honors
 `?profile=` URL overrides, `BQAA_DASHBOARD_SKIP_DOTENV`, and a second
 `load_dotenv()`). Resolves relative `GOOGLE_APPLICATION_CREDENTIALS` paths the
 same way as `app.py`, then dry-runs every BigQuery view/table Streamlit
-queries with a bounded `timestamp` predicate (0 bytes billed; supports tables
-with `require_partition_filter=True` and non-`US` dataset locations). If the
+queries with a bounded `timestamp` predicate (0 bytes billed; supports
+`timestamp`-partitioned tables with `require_partition_filter=True` and
+non-`US` dataset locations — ingestion-time-partitioned tables instead require
+filtering `_PARTITIONTIME` / `_PARTITIONDATE`, which Step 4b and Streamlit do
+not emit, so use a `timestamp`-partitioned table/copy, relax the filter
+requirement, or query with custom SQL). If the
 user will open `?profile=bqca` while `.env` defaults to the ADK surface, prefix
 this command with `BQAA_PROFILE=bqca` so it checks the BQCA table
 (`load_dotenv` does not override variables already set in the shell):
