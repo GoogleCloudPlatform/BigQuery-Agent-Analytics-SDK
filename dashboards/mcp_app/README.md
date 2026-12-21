@@ -74,13 +74,14 @@ The MCP endpoint is `http://localhost:3001/mcp` (override with `PORT`).
 | `BQAA_DATASET` | `agent_analytics` | Dataset containing agent_events |
 | `BQAA_TABLE` | `agent_events` | Event table |
 | `BQAA_MOCK` | — | `1` forces deterministic sample data |
-| `BQAA_MAX_BYTES_BILLED` | `2000000000` | Bytes-billed budget for **one dashboard refresh** (split across its queries; also caps Conversational Analytics queries). Minimum = sections × 10 MiB (currently 11 × 10 MiB = 115,343,360 bytes) — BigQuery requires ≥10 MiB per query |
+| `BQAA_MAX_BYTES_BILLED` | `2000000000` | Bytes-billed budget for **one dashboard refresh** (split across its queries). For Conversational Analytics (Ask), this caps **each generated query** individually rather than a whole question — bound aggregate spend with BigQuery quotas. Minimum = sections × 10 MiB (currently 11 × 10 MiB = 115,343,360 bytes) — BigQuery requires ≥10 MiB per query |
 | `BQAA_DEFAULT_HOURS` | `168` | Default lookback window in hours (1–2160); validated at startup |
 | `BQAA_QUERY_TIMEOUT_MS` | `90000` | Application deadline per BigQuery query; the job is cancelled and its slot released on expiry |
-| `BQAA_AUTH_TOKEN` | — | If set, `/mcp` and `/api/*` require `Authorization: Bearer <token>`; browsers sign in via `POST /auth/login`, which sets an HttpOnly cookie (tokens are never accepted in URLs) |
+| `BQAA_AUTH_TOKEN` | — | If set, `/mcp` and `/api/*` require `Authorization: Bearer <token>` (compared in constant time); browsers sign in via `POST /auth/login` (rate-limited after failed attempts), which sets an HttpOnly cookie (tokens are never accepted in URLs) |
 | `BQAA_ALLOWED_ORIGINS` | — | Comma-separated Origin allowlist (or `*`). Trust is never derived from the Host header |
-| `BQAA_CANONICAL_ORIGIN` | — | The service's own public origin (e.g. `https://app.run.app`) — granted the same-origin exemption; loopback origins are always allowed for local dev |
+| `BQAA_CANONICAL_ORIGIN` | — | The service's own public origin (e.g. `https://app.run.app`) — granted the same-origin exemption. Loopback origins are auto-allowed only when bound to a loopback address (`BQAA_HOST=127.0.0.1` / `localhost` / `::1`), not on public `0.0.0.0` binds |
 | `BQAA_CA_DISABLED` | — | `1` disables the Ask path for strict BigQuery-only deployments (Conversational Analytics processes questions/results inside Google Cloud but beyond BigQuery) |
+| `BQAA_CA_STRICT_SCOPE` | — | `1` withholds Ask answer text and rows whenever post-execution SQL verification cannot confirm the active time window and agent filter (default returns unverified output with a warning) |
 | `PORT` | `3001` | HTTP port |
 | `BQAA_HOST` | `127.0.0.1` (dev) / `0.0.0.0` (production builds) | Bind address — local live mode is loopback-only by default |
 
@@ -98,12 +99,27 @@ is logged, never returned. Requests are logged as structured JSON.
 
 ### Connect to Claude
 
+> **Warning:** Never tunnel an unauthenticated live BigQuery server — without `BQAA_AUTH_TOKEN`, anyone with the tunnel URL can read aggregates/traces and run billed queries.
+
+For a **mock-data preview** (no GCP credentials):
+
 ```bash
+BQAA_MOCK=1 npm run serve
 npx cloudflared tunnel --url http://localhost:3001
 ```
 
-Add the generated URL as a custom connector (Settings → Connectors → Add custom
-connector), then ask Claude to show your agent dashboard.
+For **live BigQuery data**, set a strong `BQAA_AUTH_TOKEN` first (for example `openssl rand -hex 32`):
+
+```bash
+BQAA_PROJECT=my-project BQAA_DATASET=agent_analytics BQAA_TABLE=agent_events \
+  BQAA_AUTH_TOKEN=<random-token> npm run serve
+npx cloudflared tunnel --url http://localhost:3001
+```
+
+Add the full MCP endpoint URL `https://<tunnel-host>.trycloudflare.com/mcp` as a
+custom connector (Settings → Connectors → Add custom connector; configure the
+`Authorization: Bearer <random-token>` header when `BQAA_AUTH_TOKEN` is set),
+then ask Claude to show your agent dashboard.
 
 ### Deploy to Cloud Run
 
@@ -121,11 +137,13 @@ service through an identity-aware proxy / `gcloud run services proxy`, or grant
 `roles/run.invoker` to specific members.
 
 **After the first deploy**, set the canonical origin so browser POSTs from the
-deployed page itself are trusted (Origin checks never trust the Host header):
+deployed page itself are trusted (Origin checks never trust the Host header).
+Use `--update-env-vars` so the existing `BQAA_PROJECT`/`BQAA_DATASET`/`BQAA_TABLE`
+settings are preserved:
 
 ```bash
 gcloud run services update bqaa-dashboard --region us-central1 \
-  --set-env-vars "BQAA_CANONICAL_ORIGIN=https://<your-service>.run.app"
+  --update-env-vars "BQAA_CANONICAL_ORIGIN=https://<your-service>.run.app"
 ```
 
 For a **demo on a test dataset only**, you can expose it publicly — combine

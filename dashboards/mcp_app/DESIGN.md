@@ -120,19 +120,24 @@ shareable (eventually with the Looker block, per #396).
   in `_ERROR`, or its error message is meaningful. Ignore null, blank, and
   placeholder messages (`<na>`, `nan`, `nat`, `none`, `null`, trimmed and
   case-insensitive) without overriding an explicit error status or event.
-- **Dashboard sections.** One query per panel (`SECTIONS`, currently 10:
+- **Dashboard sections.** One query per panel (`SECTIONS`, currently 11:
   overview, prev_overview, timeseries, latency, tools, models, sessions, hitl,
-  delegation, agents). Notable semantics:
+  delegation, agents, cost_buckets). Notable semantics:
   - `models` counts *attempts* (`LLM_RESPONSE + LLM_ERROR`) with an explicit
     `(unknown)` bucket for error events lacking a model attribute, and returns
     **exact token sums** (cost must never be average × attempts).
+  - `tools`, `latency`, `hitl`, and `delegation` compute exact pre-`LIMIT 30`
+    window totals (`OVER ()`) so KPI tiles and summaries cover the full slice
+    even when more than 30 groups exist.
   - `delegation` deduplicates spans (`GROUP BY trace_id, span_id`) before the
     parent-child self-join — one delegation = one unique child span.
   - `sessions` aggregates whole sessions (model as a `STRING_AGG` label) and
     exposes `trace_ids` for drill-down.
   - `hitl` pairs both event spellings (`HITL_*_REQUEST` →
-    `HITL_*_REQUEST_COMPLETED` and ADK v1's `HITL_*_COMPLETED`).
-- **Widget contract** (versioned, `v: 1`): 15 whitelisted measures × 7
+    `HITL_*_REQUEST_COMPLETED` and ADK v1's `HITL_*_COMPLETED`) 1-to-1
+    chronologically per `(session_id, invocation_id, request_type)` with
+    `completion_time >= request_time`.
+- **Widget contract** (versioned, `v: 1`): 17 whitelisted measures × 7
   dimensions × 4 parameterized filters. Specs select SQL fragments **by key**;
   user/model input only ever binds as query parameters (`@f_agent`, …) — never
   interpolated. Categorical dimensions clamp `LIMIT` to 100. The Explore tab's
@@ -177,6 +182,10 @@ POST https://geminidataanalytics.googleapis.com/v1beta/projects/{p}/locations/gl
   request itself, a 3-concurrent admission cap, and `bigQueryMaxBilledBytes`
   as a **per-generated-query** cap (CA may write and retry several queries per
   question — aggregate spend control belongs to BigQuery project/user quotas).
+  Scope is instructed in the prompt and structurally verified on every
+  data-bearing generated SQL query (`verifyScope` / `withScope`); by default
+  unverified answers are annotated with `scope.verified = false` and a warning,
+  while `BQAA_CA_STRICT_SCOPE=1` withholds unverified prose and rows outright.
   `BQAA_CA_DISABLED=1` turns the Ask path off entirely.
 - **Three doors, one brain**: MCP tool `ask_data`, HTTP `POST /api/ask`
   (webapp Ask tab), and mock mode (`mockAsk`) for tests/preview.
@@ -195,9 +204,9 @@ per-tool failure-rate analysis with LAX_STRING extraction, self-written).
 | Runaway work | Global cap of 20 concurrent BigQuery jobs (fail-fast), 3 concurrent Ask requests; one absolute deadline (`BQAA_QUERY_TIMEOUT_MS`, default 90 s) covers the whole query lifecycle — client/ADC setup, job creation, polling, metadata — with **awaited, bounded job cancellation** before the slot is released. Dry runs go through the same admission and deadline. Client disconnects propagate as aborts that cancel per-request jobs. |
 | Caching | 60 s bounded LRU (50 entries) with promise coalescing; **degraded (partial-failure) results are evicted immediately** so recovery is fast; failures are never cached. |
 | Partial failure | Sections run under `Promise.allSettled`; healthy panels render, failed ones surface per-panel (`meta.section_errors`), in dependent KPIs as explicit "unavailable" states (never authoritative zeros), and in the model-facing summary. |
-| Injection | SQL identifiers validated by regex at startup; all values bind as parameters; widget measures/dimensions/filters are whitelist-keyed; CSV cells neutralize spreadsheet formulas; DOM writes use `textContent`. |
-| AuthN | Optional `BQAA_AUTH_TOKEN`: MCP clients send `Authorization: Bearer`; browsers exchange the token once at `POST /auth/login` for an HttpOnly `SameSite=Strict` cookie. Tokens are **never accepted in URLs** (MCP auth spec). |
-| Origin policy | Trust is never derived from the requester-controlled `Host` header. Allowed origins are: the `BQAA_ALLOWED_ORIGINS` allowlist, the operator-configured `BQAA_CANONICAL_ORIGIN` (the service's own URL), and loopback origins for local development. CORS reflects only those. |
+| Injection | SQL identifiers validated by regex at startup; all values bind as parameters; widget measures/dimensions/filters are whitelist-keyed; CSV cells neutralize spreadsheet formulas; DOM writes use `textContent`; MCP text summaries collapse line breaks/control characters and cap producer-controlled strings. |
+| AuthN | Optional `BQAA_AUTH_TOKEN` (verified with constant-time SHA-256 `crypto.timingSafeEqual`): MCP clients send `Authorization: Bearer`; browsers exchange the token once at `POST /auth/login` (throttled per IP and globally with `429` + `Retry-After`) for an HttpOnly `SameSite=Strict` cookie. Tokens are **never accepted in URLs** (MCP auth spec). |
+| Origin policy | Trust is never derived from the requester-controlled `Host` header, and Express trusts only one reverse-proxy hop (`trust proxy: 1`). Allowed origins are: the `BQAA_ALLOWED_ORIGINS` allowlist, the operator-configured `BQAA_CANONICAL_ORIGIN` (the service's own URL), and loopback origins **only when the server binds a loopback address** (local development). CORS reflects only those. |
 | Health | `/healthz` liveness; `/api/health` readiness proves BigQuery access via a cached zero-cost dry run (503 on failure). Readiness is deliberately unauthenticated (for load balancers) but **redacted** — backend detail is logged, never returned. |
 | Truthfulness | Live-data failures keep last-known data with an explicit error banner; sample data only ever backs `file://` preview or explicit mock mode. |
 
@@ -216,9 +225,10 @@ single CSP-safe file and the chart set is small and bespoke.
   bars, tables. Every chart has an accessible "Show data" disclosure and CSV
   export; legends whenever ≥2 series. Chart colors come from a
   CVD-validated palette; series identity is never color-alone.
-- **Views** (8): Overview, Ask, Latency, Tokens, Tools, Cost (client-side
+- **Views** (9): Overview, Ask, Latency, Tokens, Tools, Cost (client-side
   price book in `localStorage` × exact token sums), Agents (HITL +
-  delegation), Explore (widget builder with dry-run estimate). Trace
+  delegation), Traces (recent trace explorer + expandable span waterfall),
+  Explore (widget builder with dry-run estimate). Trace
   drill-down renders a **waterfall** (`src/spans.ts` reconstructs spans from
   start/complete event pairs with completion-only latency fallback and
   parent-chain depth; unit-tested) plus the flat event log.
@@ -237,28 +247,36 @@ single CSP-safe file and the chart set is small and bespoke.
     overflow verified at 320/375/768 px.
 - **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets).
 
-## 7. Testing strategy (`tests/`, `npm test` — 146 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 165 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,
-  canonical `ERROR_EXPR` on every surface, delegation dedup, session
-  aggregation, widget whitelisting + limit clamps, budget-split boundary at
-  BigQuery's 10 MiB floor.
-- **Integration tests** (`server.test.mjs`): spawn the real server —
-  HTTP + MCP JSON-RPC surfaces, invalid arguments, bearer/cookie auth,
-  URL-token rejection, Origin policy incl. same-origin POSTs, config
-  validation fail-fast, concurrent MCP calls (request-local server proof),
-  bundled-resource serving, ask history.
+  canonical `ERROR_EXPR` on every surface, pre-`LIMIT 30` window totals, HITL
+  1-to-1 chronological pairing, delegation dedup, session aggregation, widget
+  whitelisting + limit clamps, budget-split boundary at BigQuery's 10 MiB floor.
+- **CA & mock & span tests** (`ca.test.mjs`, `mock.test.mjs`, `spans.test.mjs`):
+  fail-closed SQL scope grammar, `withScope` strict enforcement, mock domain
+  round-tripping, and trace waterfall span reconstruction.
+- **UI & DOM smoke tests** (`ui.test.mjs`): UTC-invariant `bucketLabel` across
+  timezones, CSV formula neutralization, MCP `isError` trace-list error
+  propagation, and headless DOM smoke tests over `src/ui.ts` charts/tables/tiles.
+- **Integration tests** (`server.test.mjs`): spawn the real server on ephemeral
+  ports (`PORT=0`) with awaited teardown — HTTP + MCP JSON-RPC surfaces, invalid
+  arguments, constant-time bearer/cookie auth, `/auth/login` throttling,
+  URL-token rejection, Origin policy incl. same-origin POSTs, config validation
+  fail-fast, concurrent MCP calls (request-local server proof), bundled-resource
+  serving, summary sanitization, strict Ask scope enforcement, and ask history.
 - **Production-branch tests** via `BQAA_FAKE_BQ` (`src/fakebq.ts`), an
   injectable BigQuery fake (test-only: refused in production builds, and every
-  payload it produces is labeled as synthetic in `meta.source`) with scenarios `ok` / `fail_one` / `stall`:
+  payload it produces is labeled as synthetic in `meta.source`) with scenarios `ok` / `fail_one` / `stall` / `truncated_totals` / `hostile_names`:
   executes the real query pipeline — byte accounting + caching, partial-result
   eviction, deadline → job cancellation → slot release, and billed-byte
   validation at job creation.
 - `pretest` builds `dist/` so the resource test asserts the **bundled**
-  artifact, not the dev shell. Known gap (accepted follow-up): no automated
-  browser suite yet — narrow-width and race checks were verified with live
-  headless runs.
+  artifact, not the dev shell. CI (`.github/workflows/mcp-app-ci.yml`) also runs
+  `npm run typecheck` (`tsc --noEmit`) and `npm audit --omit=dev`. Known gap
+  (accepted follow-up): no full Playwright/host-iframe harness yet — narrow-width
+  and race checks were verified with live headless runs.
 
 ## 8. Build & deployment
 

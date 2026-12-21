@@ -29,6 +29,7 @@
 // BQAA_MAX_BYTES_BILLED (per refresh), BQAA_DEFAULT_HOURS, BQAA_AUTH_TOKEN,
 // BQAA_ALLOWED_ORIGINS, PORT. See README for details.
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -43,7 +44,7 @@ import {
   registerAppResource,
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
-import { askConversational } from "./src/ca.js";
+import { askConversational, withScope } from "./src/ca.js";
 import { mockAsk, mockDashboard, mockErrorTraces, mockTrace, mockTracesList, mockWidget } from "./src/mock.js";
 import {
   BQ_MIN_BYTES_PER_QUERY,
@@ -53,6 +54,10 @@ import {
   buildTracesListSql,
   buildTraceSql,
   buildWidgetSql,
+  extractDelegationStats,
+  extractHitlStats,
+  extractLatencyStats,
+  extractToolStats,
   SECTIONS,
   splitBudget,
   WIDGET_DIMENSIONS,
@@ -121,6 +126,9 @@ const CONFIG = {
   // Set BQAA_CA_DISABLED=1 for strict BigQuery-only deployments: disables the
   // Ask path (which sends questions + schema context to Gemini Data Analytics).
   caDisabled: process.env.BQAA_CA_DISABLED === "1",
+  // #636: Set BQAA_CA_STRICT_SCOPE=1 to withhold Ask answer text and rows
+  // whenever post-execution SQL verification cannot prove the active scope.
+  caStrictScope: process.env.BQAA_CA_STRICT_SCOPE === "1",
   // Comma-separated Origin allowlist, or "*". Unset ⇒ same-origin only:
   // no CORS headers, and cross-origin requests bearing an Origin are refused.
   allowedOrigins: (process.env.BQAA_ALLOWED_ORIGINS ?? "")
@@ -497,6 +505,11 @@ async function bigQueryDashboard(
     throw new Error(`All dashboard queries failed: ${Object.values(sectionErrors)[0]}`);
   }
 
+  const latencyExtracted = extractLatencyStats(latencyByAgent ?? []);
+  const toolsExtracted = extractToolStats(toolStats ?? []);
+  const hitlExtracted = extractHitlStats(hitl ?? []);
+  const delegationExtracted = extractDelegationStats(delegation ?? []);
+
   return {
     meta: {
       source: sourceLabel(),
@@ -510,15 +523,19 @@ async function bigQueryDashboard(
     overview: overviewRows?.[0] ?? EMPTY_OVERVIEW,
     prevOverview: prevOverviewRows?.[0] ?? null,
     timeseries: timeseries ?? [],
-    latencyByAgent: latencyByAgent ?? [],
-    toolStats: toolStats ?? [],
+    latencyByAgent: latencyExtracted.rows,
+    latencyTotals: latencyExtracted.totals,
+    toolStats: toolsExtracted.rows,
+    toolTotals: toolsExtracted.totals,
     ...(() => {
       const bounded = applyModelBound(modelComparison ?? []);
       return { modelComparison: bounded.rows, models_truncated: bounded.truncated };
     })(),
     topSessions: topSessions ?? [],
-    hitl: hitl ?? [],
-    delegation: delegation ?? [],
+    hitl: hitlExtracted.rows,
+    hitlTotals: hitlExtracted.totals,
+    delegation: delegationExtracted.rows,
+    delegationTotals: delegationExtracted.totals,
     agentsList: (agentRows ?? []).map((r: any) => r.agent),
     ...(() => {
       // #1(r22): truncation is measured server-side (cap+1 fetch) and
@@ -601,7 +618,32 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
   try {
     if (FAKE_CA) {
       // deferred deterministic answer — the slot is held for the duration
-      await new Promise((r) => setTimeout(r, FAKE_CA === "slow" ? 1500 : 50));
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          reject(new Error("Ask aborted"));
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, FAKE_CA === "slow" ? 1500 : 50);
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (FAKE_CA === "unverified") {
+        const unscopedSql = `SELECT COUNT(*) AS n FROM \`${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}\``;
+        return withScope(
+          {
+            ...mockAsk(question, normScope),
+            answer: "Unscoped answer mentioning out-of-scope total 999999.",
+            sql: unscopedSql,
+            queries: [{ sql: unscopedSql, row_count: 3, data_bearing: true }],
+          },
+          normScope,
+          `${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table}`,
+          { enforce: CONFIG.caStrictScope },
+        );
+      }
       return {
         ...mockAsk(question, normScope),
         answer: "(FAKE_CA test seam) deterministic answer — no Google API was called.",
@@ -617,6 +659,7 @@ async function ask(question: string, history: AskExchange[], scope: AskScope, si
         // question); aggregate spend control belongs to project/user quotas
         maxBilledBytes: CONFIG.refreshBytesBudget,
         scope: normScope,
+        strictScope: CONFIG.caStrictScope,
       },
       question,
       history,
@@ -810,18 +853,50 @@ async function loadTrace(traceId: string, timeRangeHours: number, signal?: Abort
 
 const n = (v: number | null | undefined): string => (v == null ? "n/a" : v.toLocaleString("en-US"));
 
+// #636: Collapse line breaks / control chars and cap length before interpolating
+// producer-controlled telemetry strings into MCP text summaries so crafted
+// values cannot forge extra summary lines.
+function sanitizeSummaryText(value: unknown, maxLen = 120): string {
+  const collapsed = String(value ?? "")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+
 function summarize(d: DashboardData, willRender: boolean): string {
   const o = d.overview;
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
   const topModel = d.modelComparison[0];
-  const worstTool = [...d.toolStats].sort((a, b) => b.fail_rate_pct - a.fail_rate_pct)[0];
+  // #636: prefer pre-LIMIT window worst tool so a quiet failing tool outside
+  // top-30 by call volume is never hidden from the summary.
+  const worstTool =
+    d.toolTotals && d.toolTotals.total_calls > 0 && d.toolTotals.worst_fail_rate_pct != null && d.toolTotals.worst_tool_calls != null
+      ? {
+          tool_name: d.toolTotals.worst_tool ?? "(unknown)",
+          fail_rate_pct: d.toolTotals.worst_fail_rate_pct,
+          total_calls: d.toolTotals.worst_tool_calls,
+        }
+      : [...d.toolStats].sort(
+          (a, b) => b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls,
+        )[0];
   const lines = [
-    `Agent analytics, last ${hours}h (source: ${d.meta.source}${d.meta.agent ? `, agent=${d.meta.agent}` : ""}):`,
+    `Agent analytics, last ${hours}h (source: ${d.meta.source}${d.meta.agent ? `, agent=${sanitizeSummaryText(d.meta.agent, 80)}` : ""}):`,
     `- ${n(o.total_events)} events, ${n(o.sessions)} sessions, ${n(o.users)} users, ${n(o.agents)} agents`,
     `- error rate ${o.error_rate_pct ?? "n/a"}%, p95 event latency ${o.p95_latency_ms ?? "n/a"} ms`,
   ];
-  if (topModel) lines.push(`- busiest model: ${topModel.model_id} (${n(topModel.calls)} calls, p95 ${topModel.p95_latency_ms ?? "n/a"} ms)`);
-  if (worstTool) lines.push(`- highest tool failure rate: ${worstTool.tool_name} at ${worstTool.fail_rate_pct}% of ${n(worstTool.total_calls)} calls`);
+  if (topModel) {
+    lines.push(
+      `- busiest model: ${sanitizeSummaryText(topModel.model_id ?? "(unknown)", 80)} (${n(topModel.calls)} calls, p95 ${topModel.p95_latency_ms ?? "n/a"} ms)`,
+    );
+  }
+  if (worstTool) {
+    lines.push(
+      `- highest tool failure rate: ${sanitizeSummaryText(worstTool.tool_name ?? "(unknown)", 80)} at ${worstTool.fail_rate_pct}% of ${n(worstTool.total_calls)} calls`,
+    );
+  }
   const failed = Object.keys(d.meta.section_errors ?? {});
   if (failed.length) lines.push(`- WARNING: ${failed.length} panel(s) failed to load: ${failed.join(", ")}`);
   if (d.models_truncated) {
@@ -910,7 +985,7 @@ function summarizeWidget(r: WidgetResult): string {
   }
   const top = r.rows
     .slice(0, 5)
-    .map((row) => `${row.dim ?? "(null)"}: ${row.value ?? "n/a"}`)
+    .map((row) => `${row.dim == null ? "(null)" : sanitizeSummaryText(row.dim, 80)}: ${row.value ?? "n/a"}`)
     .join("; ");
   return `${label} (${r.rows.length} rows): ${top}${r.rows.length > 5 ? "; …" : ""}`;
 }
@@ -1129,7 +1204,10 @@ server.registerTool(
     const text = rows.length
       ? `${SYNTHETIC() ? "(synthetic sample data) " : ""}${rows.length} recent trace(s):\n` +
         rows
-          .map((r) => `- ${r.trace_id} (${r.last_ts}, ${r.events} events, ${r.error_events} errors, agents: ${r.agents ?? "?"})`)
+          .map(
+            (r) =>
+              `- ${sanitizeSummaryText(r.trace_id, 64)} (${sanitizeSummaryText(r.last_ts, 40)}, ${r.events} events, ${r.error_events} errors, agents: ${r.agents ? sanitizeSummaryText(r.agents, 120) : "?"})`,
+          )
           .join("\n")
       : "No traces in this window.";
     return { content: [{ type: "text" as const, text }], structuredContent: { data: rows } as any };
@@ -1153,7 +1231,12 @@ server.registerTool(
     const rows = await loadErrorTraces(args.time_range_hours ?? CONFIG.defaultHours, args.limit ?? 10, extra?.signal);
     const text = rows.length
       ? `${SYNTHETIC() ? "(synthetic sample data) " : ""}${rows.length} recent trace(s) with errors:\n` +
-        rows.map((r) => `- ${r.trace_id} (${r.last_ts}, agents: ${r.agents ?? "?"}) — ${r.sample_errors ?? ""}`).join("\n")
+        rows
+          .map(
+            (r) =>
+              `- ${sanitizeSummaryText(r.trace_id, 64)} (${sanitizeSummaryText(r.last_ts, 40)}, agents: ${r.agents ? sanitizeSummaryText(r.agents, 120) : "?"}) — ${r.sample_errors ? sanitizeSummaryText(r.sample_errors, 160) : ""}`,
+          )
+          .join("\n")
       : "No traces with errors in this window.";
     return { content: [{ type: "text" as const, text }], structuredContent: { data: rows } as any };
   },
@@ -1170,7 +1253,9 @@ registerAppResource(server, resourceUri, resourceUri, { mimeType: RESOURCE_MIME_
 // ---------------------------------------------------------------- transport
 
 const app = express();
-app.set("trust proxy", true); // Cloud Run terminates TLS; honor X-Forwarded-Proto
+// #636: trust only the immediate reverse-proxy hop (Cloud Run GFE / local tunnel),
+// not an arbitrary X-Forwarded-For chain.
+app.set("trust proxy", 1);
 
 function originAllowed(origin: string): boolean {
   return CONFIG.allowedOrigins.includes("*") || CONFIG.allowedOrigins.includes(origin);
@@ -1223,10 +1308,73 @@ function cookieToken(req: express.Request): string {
   }
 }
 
+// #636: Constant-time token comparison over fixed-length SHA-256 digests so
+// neither token bytes nor token length leak through comparison timing.
+function tokenMatches(candidate: string, expected: string): boolean {
+  if (!candidate || !expected) return false;
+  const a = createHash("sha256").update(candidate).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+// #636: Bounded failed-login throttling on POST /auth/login (per-IP + global
+// ceiling so spoofed or rotating IPs still hit 429).
+const LOGIN_WINDOW_MS = 60_000;
+const LOGIN_MAX_FAILS_PER_IP = 5;
+const LOGIN_MAX_FAILS_GLOBAL = 30;
+const LOGIN_MAX_TRACKED_IPS = 1000;
+
+interface FailBucket {
+  count: number;
+  resetAt: number;
+}
+const loginFailsByIp = new Map<string, FailBucket>();
+let loginFailsGlobal: FailBucket = { count: 0, resetAt: 0 };
+
+function loginThrottleRetryAfterSec(ip: string, now: number): number | null {
+  if (loginFailsGlobal.resetAt <= now) loginFailsGlobal = { count: 0, resetAt: now + LOGIN_WINDOW_MS };
+  if (loginFailsGlobal.count >= LOGIN_MAX_FAILS_GLOBAL) {
+    return Math.max(1, Math.ceil((loginFailsGlobal.resetAt - now) / 1000));
+  }
+  const b = loginFailsByIp.get(ip);
+  if (!b) return null;
+  if (b.resetAt <= now) {
+    loginFailsByIp.delete(ip);
+    return null;
+  }
+  if (b.count >= LOGIN_MAX_FAILS_PER_IP) {
+    return Math.max(1, Math.ceil((b.resetAt - now) / 1000));
+  }
+  return null;
+}
+
+function recordLoginFailure(ip: string, now: number): void {
+  if (loginFailsGlobal.resetAt <= now) loginFailsGlobal = { count: 0, resetAt: now + LOGIN_WINDOW_MS };
+  loginFailsGlobal.count++;
+
+  let b = loginFailsByIp.get(ip);
+  if (!b || b.resetAt <= now) {
+    // Keep the map strictly bounded: prune expired entries first, then oldest.
+    if (loginFailsByIp.size >= LOGIN_MAX_TRACKED_IPS) {
+      for (const [k, v] of loginFailsByIp) {
+        if (v.resetAt <= now) loginFailsByIp.delete(k);
+      }
+      if (loginFailsByIp.size >= LOGIN_MAX_TRACKED_IPS) {
+        const oldest = loginFailsByIp.keys().next().value;
+        if (oldest !== undefined) loginFailsByIp.delete(oldest);
+      }
+    }
+    b = { count: 0, resetAt: now + LOGIN_WINDOW_MS };
+    loginFailsByIp.set(ip, b);
+  }
+  b.count++;
+}
+
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
   if (CONFIG.authToken) {
     const header = req.headers.authorization ?? "";
-    if (header !== `Bearer ${CONFIG.authToken}` && cookieToken(req) !== CONFIG.authToken) {
+    const bearer = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!tokenMatches(bearer, CONFIG.authToken) && !tokenMatches(cookieToken(req), CONFIG.authToken)) {
       res.status(401).json({ error: "Unauthorized. Send Authorization: Bearer <token>, or sign in at /auth/login." });
       return;
     }
@@ -1331,11 +1479,21 @@ app.post("/auth/login", checkOrigin, (req, res) => {
     res.status(204).end();
     return;
   }
+  const now = Date.now();
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const retryAfter = loginThrottleRetryAfterSec(ip, now);
+  if (retryAfter != null) {
+    res.setHeader("Retry-After", String(retryAfter));
+    res.status(429).json({ error: "Too many failed login attempts — retry shortly." });
+    return;
+  }
   const token = typeof req.body?.token === "string" ? req.body.token : "";
-  if (token !== CONFIG.authToken) {
+  if (!tokenMatches(token, CONFIG.authToken)) {
+    recordLoginFailure(ip, now);
     res.status(401).json({ error: "Invalid token" });
     return;
   }
+  loginFailsByIp.delete(ip);
   const secure = req.secure ? "; Secure" : "";
   res.setHeader(
     "Set-Cookie",
@@ -1513,13 +1671,15 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
   res.status(500).json({ error: "Internal server error" });
 });
 
-app.listen(CONFIG.port, CONFIG.host, () => {
+const httpServer = app.listen(CONFIG.port, CONFIG.host, () => {
+  const addr = httpServer.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : CONFIG.port;
   const authNote = CONFIG.authToken ? "auth: bearer token" : "auth: NONE (set BQAA_AUTH_TOKEN)";
   const originNote = CONFIG.allowedOrigins.length
     ? `origins: ${CONFIG.allowedOrigins.join(",")}`
     : "origins: same-origin only";
   console.log(
-    `BQAA dashboard MCP server on http://${CONFIG.host}:${CONFIG.port}/mcp ` +
+    `BQAA dashboard MCP server on http://${CONFIG.host}:${boundPort}/mcp ` +
       (CONFIG.mock
         ? "(mock data — set BQAA_PROJECT/BQAA_DATASET/BQAA_TABLE for BigQuery)"
         : `(BigQuery: ${CONFIG.project}.${CONFIG.dataset}.${CONFIG.table})`) +

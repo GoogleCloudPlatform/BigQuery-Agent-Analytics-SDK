@@ -402,7 +402,14 @@ test("cost truncation is measured, not inferred (#1-r22)", () => {
   assert.match(sections.cost_buckets, new RegExp(`LIMIT ${COST_BUCKETS_ROW_LIMIT + 1}`));
 });
 
-import { applyModelBound, MODELS_ROW_LIMIT } from "../src/queries.js";
+import {
+  applyModelBound,
+  MODELS_ROW_LIMIT,
+  extractToolStats,
+  extractLatencyStats,
+  extractHitlStats,
+  extractDelegationStats,
+} from "../src/queries.js";
 
 test("model breakdown is bounded with measured overflow (#4-r24)", () => {
   const rows = (n) => Array.from({ length: n }, (_, i) => ({ model_id: `m${i}` }));
@@ -412,4 +419,93 @@ test("model breakdown is bounded with measured overflow (#4-r24)", () => {
   assert.equal(over.rows.length, MODELS_ROW_LIMIT);
   const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
   assert.match(sections.models, new RegExp(`LIMIT ${MODELS_ROW_LIMIT + 1}`), "cap+1 makes overflow observable");
+});
+
+// ---- #636: pre-LIMIT totals and HITL 1-to-1 chronological pairing
+
+test("capped sections compute window totals before LIMIT 30 (#636)", () => {
+  const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
+  assert.match(sections.tools, /SUM\(total_calls\) OVER \(\) AS _window_total_calls/);
+  assert.match(sections.tools, /SUM\(failures\) OVER \(\) AS _window_total_failures/);
+  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY p95_latency_ms DESC NULLS LAST/);
+  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY fail_rate_pct DESC/);
+  assert.match(sections.latency, /SUM\(calls\) OVER \(\) AS _window_total_calls/);
+  assert.match(sections.latency, /SUM\(sum_total_ms\) OVER \(\)/);
+  assert.match(sections.latency, /SUM\(sum_ttft_ms\) OVER \(\)/);
+  assert.match(sections.hitl, /SUM\(total_requests\) OVER \(\) AS _window_total_requests/);
+  assert.match(sections.hitl, /SUM\(completed\) OVER \(\) AS _window_total_completed/);
+  assert.match(sections.delegation, /SUM\(delegation_count\) OVER \(\) AS _window_total_delegations/);
+  assert.match(sections.delegation, /COUNT\(\*\) OVER \(\) AS _window_total_pairs/);
+});
+
+test("extract*Stats preserves pre-LIMIT totals and strips internal _window_* columns (#636)", () => {
+  const toolRes = extractToolStats([
+    {
+      tool_name: "busy_tool",
+      tool_origin: "builtin",
+      total_calls: 100,
+      failures: 0,
+      fail_rate_pct: 0,
+      avg_latency_ms: 100,
+      p95_latency_ms: 200,
+      _window_total_calls: 103,
+      _window_total_failures: 3,
+      _window_total_groups: 31,
+      _window_slowest_tool: "tail_slow_tool",
+      _window_slowest_p95_ms: 8500,
+      _window_worst_tool: "tail_failing_tool",
+      _window_worst_fail_rate_pct: 100,
+      _window_worst_tool_calls: 3,
+    },
+  ]);
+  assert.equal(toolRes.totals.total_calls, 103);
+  assert.equal(toolRes.totals.failures, 3);
+  assert.equal(toolRes.totals.total_groups, 31);
+  assert.equal(toolRes.totals.slowest_tool, "tail_slow_tool");
+  assert.equal(toolRes.totals.slowest_p95_ms, 8500);
+  assert.equal(toolRes.totals.worst_tool, "tail_failing_tool");
+  assert.equal(toolRes.totals.worst_fail_rate_pct, 100);
+  assert.equal(toolRes.totals.worst_tool_calls, 3);
+  assert.ok(!Object.keys(toolRes.rows[0]).some((k) => k.startsWith("_window_")), "internal columns must be stripped");
+
+  const latRes = extractLatencyStats([
+    {
+      agent: "a", model_id: "m", calls: 10, latency_samples: 10, ttft_samples: 10,
+      avg_total_ms: 500, avg_ttft_ms: 100, p50_total_ms: 400, p95_total_ms: 900, p99_total_ms: 1200,
+      _window_total_calls: 400, _window_avg_total_ms: 280, _window_avg_ttft_ms: 65, _window_total_groups: 35,
+    },
+  ]);
+  assert.deepEqual(latRes.totals, { total_calls: 400, avg_total_ms: 280, avg_ttft_ms: 65, total_groups: 35 });
+  assert.ok(!Object.keys(latRes.rows[0]).some((k) => k.startsWith("_window_")));
+
+  const hitlRes = extractHitlStats([
+    {
+      agent: "a", request_type: "CONFIRMATION", total_requests: 5, completed: 4, avg_wait_sec: 10, max_wait_sec: 20,
+      _window_total_requests: 40, _window_total_completed: 25, _window_total_groups: 32,
+    },
+  ]);
+  assert.deepEqual(hitlRes.totals, { total_requests: 40, completed: 25, total_groups: 32 });
+  assert.ok(!Object.keys(hitlRes.rows[0]).some((k) => k.startsWith("_window_")));
+
+  const delRes = extractDelegationStats([
+    {
+      parent_agent: "p", child_agent: "c", delegation_count: 10, unique_traces: 5,
+      _window_total_delegations: 99, _window_total_pairs: 33,
+    },
+  ]);
+  assert.deepEqual(delRes.totals, { total_delegations: 99, total_pairs: 33 });
+  assert.ok(!Object.keys(delRes.rows[0]).some((k) => k.startsWith("_window_")));
+});
+
+test("HITL pairing enforces 1-to-1 chronological matching and excludes predating completions (#636)", () => {
+  const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
+  assert.match(sections.hitl, /ROW_NUMBER\(\) OVER \(\s*PARTITION BY session_id, invocation_id, REGEXP_EXTRACT\(event_type, r'\^HITL_\(\[A-Z\]\+\)_'\)\s*ORDER BY timestamp ASC\s*\) AS seq/);
+  assert.match(sections.hitl, /first_requests AS \(/);
+  assert.match(sections.hitl, /c\.completion_time >= fr\.first_request_time/);
+  assert.match(sections.hitl, /AND r\.seq = c\.seq/);
+  assert.match(sections.hitl, /AND c\.completion_time >= r\.request_time/);
+  // Every scan keeps the partition predicate
+  const scans = sections.hitl.split("FROM `p.d.t`").length - 1;
+  const bounds = sections.hitl.split("timestamp BETWEEN @start AND @end").length - 1;
+  assert.equal(bounds, scans, "both HITL table scans must carry the partition predicate");
 });

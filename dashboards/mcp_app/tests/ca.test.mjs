@@ -437,3 +437,35 @@ test("a self-shadowing CTE cannot hide an unscoped base scan (#1-r15)", () => {
     false,
   );
 });
+
+test("withScope strict enforcement withholds unverified rows and prose (#636)", () => {
+  const scope = { startIso: "2026-08-06T00:00:00Z", endIso: "2026-08-07T00:00:00Z", agent: "billing" };
+  const unscoped = {
+    question: "How many rows?",
+    answer: "There are 999999 rows across all agents.",
+    steps: ["Running query"],
+    sql: "SELECT COUNT(*) AS n FROM `proj.data.agent_events`",
+    schema: ["n"],
+    rows: [{ n: 999999 }],
+    followups: ["Break down by agent?"],
+    queries: [{ sql: "SELECT COUNT(*) AS n FROM `proj.data.agent_events`", row_count: 1, data_bearing: true }],
+  };
+  const blocked = withScope(unscoped, scope, "proj.data.agent_events", { enforce: true });
+  assert.equal(blocked.scope?.verified, false);
+  assert.deepEqual(blocked.rows, [], "strict mode must withhold unverified rows");
+  assert.deepEqual(blocked.schema, []);
+  assert.deepEqual(blocked.followups, []);
+  assert.match(blocked.answer, /Scope enforcement blocked/);
+  assert.ok(!blocked.answer.includes("999999"), "strict mode must not leak unverified prose");
+
+  const scopedSql = `SELECT COUNT(*) AS n FROM \`proj.data.agent_events\` WHERE timestamp BETWEEN '${scope.startIso}' AND '${scope.endIso}' AND agent = 'billing'`;
+  const verified = withScope(
+    { ...unscoped, sql: scopedSql, queries: [{ sql: scopedSql, row_count: 1, data_bearing: true }] },
+    scope,
+    "proj.data.agent_events",
+    { enforce: true },
+  );
+  assert.equal(verified.scope?.verified, true);
+  assert.deepEqual(verified.rows, [{ n: 999999 }]);
+  assert.equal(verified.answer, unscoped.answer);
+});

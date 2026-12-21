@@ -29,9 +29,11 @@ const MAX_ROWS = 100;
 import { sqlStringLiteral } from "./sqltext.js"; // shared with the mock layer (#9-r9)
 export { sqlStringLiteral };
 
-// #4: the requested scope is NON-OVERRIDABLE — the UI labels answers with
-// this scope, so the analysis must never silently escape it. Questions that
-// ask beyond the scope are answered within it, with the restriction stated.
+// #4 / #636: the prompt instructs CA to keep every generated query within the
+// active scope, and withScope() structurally verifies every data-bearing SQL
+// query after execution. In default mode, unverified answers are labeled with
+// scope.verified=false and a warning; when strictScope / enforce is enabled
+// (BQAA_CA_STRICT_SCOPE=1), unverified rows and prose are withheld.
 export function buildScopeInstruction(scope?: { startIso: string; endIso: string; agent?: string }): string {
   if (!scope) return "";
   return (
@@ -63,6 +65,9 @@ export interface CaConfig {
   // per-request budget — bound aggregate spend with project/user quotas.
   maxBilledBytes?: number;
   scope?: { startIso: string; endIso: string; agent?: string }; // active filters
+  // #636: when true, withScope() withholds unverified rows and prose instead
+  // of returning them with a warning.
+  strictScope?: boolean;
 }
 
 const SYSTEM_INSTRUCTION =
@@ -150,7 +155,9 @@ export async function askConversational(
     throw new Error("Conversational Analytics returned a non-JSON stream");
   }
   // #2(r11): certification is bound to the configured telemetry table
-  return withScope(parseMessages(question, parsed), cfg.scope, `${cfg.project}.${cfg.dataset}.${cfg.table}`);
+  return withScope(parseMessages(question, parsed), cfg.scope, `${cfg.project}.${cfg.dataset}.${cfg.table}`, {
+    enforce: cfg.strictScope,
+  });
 }
 
 export function parseMessages(question: string, parsed: any[]): AskResult {
@@ -512,6 +519,7 @@ export function withScope(
   result: AskResult,
   scope?: { startIso: string; endIso: string; agent?: string },
   expectedTable?: string,
+  opts?: { enforce?: boolean },
 ): AskResult {
   if (!scope) return result;
   // #1(r8): EVERY data-bearing query must pass — one unscoped result row set
@@ -521,6 +529,18 @@ export function withScope(
   const verified = dataPairs.length
     ? dataPairs.every((q) => q.sql != null && verifyScope(q.sql, scope, expectedTable))
     : verifyScope(result.sql, scope, expectedTable);
+  if (!verified && opts?.enforce) {
+    return {
+      ...result,
+      answer:
+        `Scope enforcement blocked this result: the generated SQL could not be confirmed to stay within the selected time window` +
+        `${scope.agent ? " and agent filter" : ""}. Unverified answer text and rows were withheld.`,
+      schema: [],
+      rows: [],
+      followups: [],
+      scope: { ...scope, verified: false },
+    };
+  }
   return {
     ...result,
     scope: { ...scope, verified },

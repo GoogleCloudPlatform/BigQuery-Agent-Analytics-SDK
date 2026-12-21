@@ -19,36 +19,94 @@
 import { isErrorEvent } from "../src/queries.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { after, before, test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function startServer(env, port) {
+// #636: Use OS-assigned ephemeral ports (PORT=0) and awaited process teardown
+// so tests never collide on reused offsets or leave orphan servers behind.
+function startServer(env = {}) {
   const child = spawn(process.execPath, ["--import", "tsx", "server.ts"], {
     cwd: root,
-    env: { ...process.env, BQAA_MOCK: "1", PORT: String(port), ...env },
+    env: { ...process.env, BQAA_MOCK: "1", PORT: "0", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = "";
+  let exited = false;
+  let exitCode = null;
+  const exitPromise = new Promise((resolve) => {
+    child.once("exit", (code) => {
+      exited = true;
+      exitCode = code;
+      resolve(code);
+    });
+  });
   child.stdout.on("data", (d) => (logs += d));
   child.stderr.on("data", (d) => (logs += d));
-  return { child, logs: () => logs };
+  return { child, logs: () => logs, exited: () => exited, exitCode: () => exitCode, exitPromise };
 }
 
-async function waitFor(url, ms = 15_000) {
+async function stopServer(srv) {
+  if (!srv || srv.exited()) return;
+  srv.child.kill("SIGTERM");
+  let timer;
+  try {
+    await Promise.race([
+      srv.exitPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          if (!srv.exited()) srv.child.kill("SIGKILL");
+          resolve();
+        }, 3000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+  await srv.exitPromise;
+}
+
+async function waitForReady(srv, ms = 15_000) {
   const deadline = Date.now() + ms;
+  let port = null;
   while (Date.now() < deadline) {
+    if (srv.exited()) {
+      throw new Error(`server exited early (code ${srv.exitCode()}): ${srv.logs()}`);
+    }
+    const m = /on http:\/\/[^:\s]+:(\d+)\/mcp/.exec(srv.logs());
+    if (m) {
+      port = Number(m[1]);
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!port) throw new Error(`server did not log a listening port: ${srv.logs()}`);
+  const base = `http://127.0.0.1:${port}`;
+  while (Date.now() < deadline) {
+    if (srv.exited()) {
+      throw new Error(`server exited before healthz (code ${srv.exitCode()}): ${srv.logs()}`);
+    }
     try {
-      const res = await fetch(url);
-      if (res.ok) return;
+      const res = await fetch(`${base}/healthz`);
+      if (res.ok) return { port, base };
     } catch {
       /* not up yet */
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`server did not come up at ${url}`);
+  throw new Error(`server did not come up at ${base}: ${srv.logs()}`);
+}
+
+async function waitForLog(srv, pattern, ms = 5_000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (pattern.test(srv.logs())) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.match(srv.logs(), pattern);
 }
 
 async function rpc(base, method, params, headers = {}) {
@@ -64,17 +122,16 @@ async function rpc(base, method, params, headers = {}) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-const PORT = 3800 + Math.floor(Math.random() * 100);
-const BASE = `http://localhost:${PORT}`;
+let BASE = "";
 let main;
 
 before(async () => {
-  main = startServer({}, PORT);
-  await waitFor(`${BASE}/healthz`);
+  main = startServer({});
+  ({ base: BASE } = await waitForReady(main));
 });
 
-after(() => {
-  main?.child.kill();
+after(async () => {
+  await stopServer(main);
 });
 
 test("healthz reports ok and mock mode", async () => {
@@ -149,56 +206,58 @@ test("MCP rejects invalid tool arguments", async () => {
 });
 
 test("bearer auth guards data endpoints when configured", async () => {
-  const port = PORT + 100;
-  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" }, port);
+  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const noAuth = await fetch(`http://localhost:${port}/api/dashboard`);
+    const { base } = await waitForReady(srv);
+    const noAuth = await fetch(`${base}/api/dashboard`);
     assert.equal(noAuth.status, 401);
-    const mcpNoAuth = await rpc(`http://localhost:${port}`, "tools/list", {});
+    const wrongLen = await fetch(`${base}/api/dashboard`, {
+      headers: { Authorization: "Bearer s3cret-longer-token" },
+    });
+    assert.equal(wrongLen.status, 401);
+    const mcpNoAuth = await rpc(base, "tools/list", {});
     assert.equal(mcpNoAuth.status, 401);
-    const withAuth = await fetch(`http://localhost:${port}/api/dashboard`, {
+    const withAuth = await fetch(`${base}/api/dashboard`, {
       headers: { Authorization: "Bearer s3cret" },
     });
     assert.equal(withAuth.status, 200);
     // page shell stays reachable without auth (it holds no data)
-    const page = await fetch(`http://localhost:${port}/`);
+    const page = await fetch(`${base}/`);
     assert.equal(page.status, 200);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("cross-origin requests require an allowlisted Origin", async () => {
-  const port = PORT + 101;
-  const srv = startServer({ BQAA_ALLOWED_ORIGINS: "https://ok.example" }, port);
+  const srv = startServer({ BQAA_ALLOWED_ORIGINS: "https://ok.example" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const evil = await fetch(`http://localhost:${port}/api/dashboard`, {
+    const { port, base } = await waitForReady(srv);
+    const evil = await fetch(`${base}/api/dashboard`, {
       headers: { Origin: "https://evil.example" },
     });
     assert.equal(evil.status, 403);
-    const ok = await fetch(`http://localhost:${port}/api/dashboard`, {
+    const ok = await fetch(`${base}/api/dashboard`, {
       headers: { Origin: "https://ok.example" },
     });
     assert.equal(ok.status, 200);
     assert.equal(ok.headers.get("access-control-allow-origin"), "https://ok.example");
     // no Origin header (server-to-server) passes
-    const plain = await fetch(`http://localhost:${port}/api/dashboard`);
+    const plain = await fetch(`${base}/api/dashboard`);
     assert.equal(plain.status, 200);
     // same-origin requests always pass (browsers send Origin on POSTs)
-    const sameOrigin = await fetch(`http://localhost:${port}/api/dashboard`, {
+    const sameOrigin = await fetch(`${base}/api/dashboard`, {
       headers: { Origin: `http://localhost:${port}` },
     });
     assert.equal(sameOrigin.status, 200);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("invalid BQAA_DEFAULT_HOURS fails fast at startup", async () => {
-  const srv = startServer({ BQAA_DEFAULT_HOURS: "abc" }, PORT + 102);
-  const code = await new Promise((resolve) => srv.child.on("exit", resolve));
+  const srv = startServer({ BQAA_DEFAULT_HOURS: "abc" });
+  const code = await srv.exitPromise;
   assert.notEqual(code, 0);
   assert.match(srv.logs(), /Invalid BQAA_DEFAULT_HOURS/);
 });
@@ -295,22 +354,21 @@ test("concurrent MCP calls all succeed with request-local servers (#5)", async (
 });
 
 test("URL tokens are rejected; cookie login works (#6)", async () => {
-  const port = PORT + 103;
-  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" }, port);
+  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     // token in the URL must NOT authenticate
-    const urlToken = await fetch(`http://localhost:${port}/api/dashboard?token=s3cret`);
+    const urlToken = await fetch(`${base}/api/dashboard?token=s3cret`);
     assert.equal(urlToken.status, 401);
     // wrong login rejected
-    const badLogin = await fetch(`http://localhost:${port}/auth/login`, {
+    const badLogin = await fetch(`${base}/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: "nope" }),
     });
     assert.equal(badLogin.status, 401);
     // correct login issues an HttpOnly cookie that authenticates
-    const login = await fetch(`http://localhost:${port}/auth/login`, {
+    const login = await fetch(`${base}/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: "s3cret" }),
@@ -318,12 +376,38 @@ test("URL tokens are rejected; cookie login works (#6)", async () => {
     assert.equal(login.status, 204);
     const cookie = login.headers.get("set-cookie") ?? "";
     assert.match(cookie, /HttpOnly/);
-    const withCookie = await fetch(`http://localhost:${port}/api/dashboard`, {
+    const withCookie = await fetch(`${base}/api/dashboard`, {
       headers: { Cookie: cookie.split(";")[0] },
     });
     assert.equal(withCookie.status, 200);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
+  }
+});
+
+test("POST /auth/login throttles repeated failed attempts with 429 + Retry-After (#636)", async () => {
+  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" });
+  try {
+    const { base } = await waitForReady(srv);
+    for (let i = 0; i < 5; i++) {
+      const bad = await fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: `wrong-${i}` }),
+      });
+      assert.equal(bad.status, 401, `attempt ${i + 1} should return 401`);
+    }
+    const throttled = await fetch(`${base}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "s3cret" }),
+    });
+    assert.equal(throttled.status, 429, "attempt 6 must be throttled with 429");
+    assert.ok(Number(throttled.headers.get("retry-after")) >= 1, "429 must include Retry-After");
+    const body = await throttled.json();
+    assert.match(body.error ?? "", /too many failed login attempts/i);
+  } finally {
+    await stopServer(srv);
   }
 });
 
@@ -355,64 +439,62 @@ test("resources/read serves the built bundle, not the raw Vite shell", async () 
 const FAKE_ENV = { BQAA_MOCK: "", BQAA_PROJECT: "fake-proj", BQAA_FAKE_BQ: "ok" };
 
 test("production path: real query pipeline succeeds, bills bytes, and caches (#8)", async () => {
-  const port = PORT + 104;
-  const srv = startServer(FAKE_ENV, port);
+  const srv = startServer(FAKE_ENV);
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
     assert.equal(res.status, 200);
     const { data } = await res.json();
     assert.equal(data.meta.section_errors, undefined);
     assert.ok(data.meta.bytes_processed > 0, "bytes accounting must run");
     assert.equal(data.overview.total_events, 1000);
     assert.match(data.meta.source, /FAKE_BQ/, "synthetic data must be labeled as such (#3)");
-    const again = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const again = await fetch(`${base}/api/dashboard?time_range_hours=24`);
     const second = await again.json();
     assert.equal(second.data.meta.cache_hit, true, "healthy results are cacheable");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("production path: partial failure reports the section and is NOT cached (#2)", async () => {
-  const port = PORT + 105;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "fail_one" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "fail_one" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
     const { data } = await res.json();
     assert.match(data.meta.section_errors?.models ?? "", /synthetic models-section failure/);
     assert.ok(data.overview.total_events > 0, "healthy sections still render");
     // degraded results must not be served from cache: the retry re-executes
-    const again = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const again = await fetch(`${base}/api/dashboard?time_range_hours=24`);
     const second = await again.json();
     assert.notEqual(second.data.meta.cache_hit, true, "partial results must be evicted from cache");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("production path: stalled job hits the deadline, is cancelled, and releases its slot (#9)", async () => {
-  const port = PORT + 106;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall", BQAA_QUERY_TIMEOUT_MS: "600" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall", BQAA_QUERY_TIMEOUT_MS: "600" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
     const { data } = await res.json();
     assert.match(data.meta.section_errors?.overview ?? "", /timed out/);
     // the stalled job was cancelled and its slot released — the server keeps serving
-    await new Promise((r) => setTimeout(r, 200));
-    assert.match(srv.logs(), /FAKE_BQ_JOB_CANCELLED/);
-    const widget = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    await waitForLog(srv, /FAKE_BQ_JOB_CANCELLED/);
+    const widget = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
     assert.equal(widget.status, 200);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("budget below BigQuery's 10-query minimum fails fast at startup (#4)", async () => {
-  const srv = startServer({ ...FAKE_ENV, BQAA_MAX_BYTES_BILLED: "10000000" }, PORT + 107);
-  const code = await new Promise((resolve) => srv.child.on("exit", resolve));
+  const srv = startServer({ ...FAKE_ENV, BQAA_MAX_BYTES_BILLED: "10000000" });
+  const code = await srv.exitPromise;
   assert.notEqual(code, 0);
   assert.match(srv.logs(), /Invalid BQAA_MAX_BYTES_BILLED/);
 });
@@ -430,8 +512,6 @@ test("ask_data accepts bounded history (#16)", async () => {
 
 // ---- fourth-review fixes
 
-import http from "node:http";
-
 function rawRequest(port, { origin, host, path: reqPath = "/api/dashboard" }) {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -445,32 +525,31 @@ function rawRequest(port, { origin, host, path: reqPath = "/api/dashboard" }) {
 }
 
 test("forged Host matching Origin no longer passes as same-origin (#10)", async () => {
-  const port = PORT + 108;
-  const srv = startServer({ BQAA_ALLOWED_ORIGINS: "https://ok.example" }, port);
+  const srv = startServer({ BQAA_ALLOWED_ORIGINS: "https://ok.example" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { port } = await waitForReady(srv);
     // attacker forges BOTH Origin and Host to the same value → must be refused
     const forged = await rawRequest(port, { origin: "https://attacker.test", host: "attacker.test" });
     assert.equal(forged, 403);
     // the operator-configured canonical origin IS trusted
-    const srv2 = startServer({ BQAA_CANONICAL_ORIGIN: "https://myapp.example" }, port + 100);
+    const srv2 = startServer({ BQAA_CANONICAL_ORIGIN: "https://myapp.example" });
     try {
-      await waitFor(`http://localhost:${port + 100}/healthz`);
-      const canonical = await fetch(`http://localhost:${port + 100}/api/dashboard`, {
+      const { base: base2 } = await waitForReady(srv2);
+      const canonical = await fetch(`${base2}/api/dashboard`, {
         headers: { Origin: "https://myapp.example" },
       });
       assert.equal(canonical.status, 200);
     } finally {
-      srv2.child.kill();
+      await stopServer(srv2);
     }
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("BQAA_FAKE_BQ is refused in production builds (#3)", async () => {
-  const srv = startServer({ ...FAKE_ENV, NODE_ENV: "production" }, PORT + 109);
-  const code = await new Promise((resolve) => srv.child.on("exit", resolve));
+  const srv = startServer({ ...FAKE_ENV, NODE_ENV: "production" });
+  const code = await srv.exitPromise;
   assert.notEqual(code, 0);
   assert.match(srv.logs(), /test-only/);
 });
@@ -489,82 +568,82 @@ test("HTTP widget arguments share MCP validation (#4)", async () => {
 });
 
 test("deadline covers job CREATION, not just polling (#1)", async () => {
-  const port = PORT + 110;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall_create", BQAA_QUERY_TIMEOUT_MS: "600" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall_create", BQAA_QUERY_TIMEOUT_MS: "600" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
     const { data } = await res.json();
     assert.match(data.meta.section_errors?.overview ?? "", /timed out/);
     // slot released: subsequent work still runs
-    const widget = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    const widget = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
     assert.equal(widget.status, 200);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("permanently hung creations hold their slots — the cap never lies (#5-r11)", async () => {
-  const port = PORT + 111;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall_create_all", BQAA_QUERY_TIMEOUT_MS: "600" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall_create_all", BQAA_QUERY_TIMEOUT_MS: "600" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     // r21: refreshes RESERVE atomically and queue, so saturate the pool with
     // twenty weight-1 widgets whose creations hang forever
     await Promise.all(
       Array.from({ length: 20 }, () =>
-        fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
+        fetch(`${base}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
       ),
     );
-    const probe = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    const probe = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
+    assert.equal(probe.status, 503);
     const body = await probe.json();
     assert.match(body.error ?? "", /busy/i, "request 21 must be refused");
     // and it STAYS refused — no timer may hand out slots the transport still holds
     await new Promise((r) => setTimeout(r, 1600));
-    const again = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    const again = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
+    assert.equal(again.status, 503);
     const againBody = await again.json();
     assert.match(againBody.error ?? "", /busy/i, "a timer valve must not defeat the cap");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("a malformed auth cookie is an absent credential, never a 500 (#3-r12)", async () => {
-  const port = PORT + 112;
-  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" }, port);
+  const srv = startServer({ BQAA_AUTH_TOKEN: "s3cret" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const api = await fetch(`http://localhost:${port}/api/dashboard`, { headers: { Cookie: "bqaa_token=%" } });
+    const { base } = await waitForReady(srv);
+    const api = await fetch(`${base}/api/dashboard`, { headers: { Cookie: "bqaa_token=%" } });
     assert.equal(api.status, 401, "API route: undecodable cookie → unauthorized");
-    const mcp = await rpc(`http://localhost:${port}`, "tools/list", {}, { Cookie: "bqaa_token=%" });
+    const mcp = await rpc(base, "tools/list", {}, { Cookie: "bqaa_token=%" });
     assert.equal(mcp.status, 401, "MCP route: undecodable cookie → unauthorized");
     // a VALID cookie still authenticates
-    const ok = await fetch(`http://localhost:${port}/api/dashboard`, { headers: { Cookie: "bqaa_token=s3cret" } });
+    const ok = await fetch(`${base}/api/dashboard`, { headers: { Cookie: "bqaa_token=s3cret" } });
     assert.equal(ok.status, 200);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
-test("two concurrent refreshes never trade panels for admission (#1-r20)", async () => {
-  const port = PORT + 113;
+test("two concurrent refreshes never trade panels for admission (#1-r20, #636)", async () => {
   // every creation is slow, so the two 11-job fan-outs genuinely overlap
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "8000" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "8000" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const [a, b] = await Promise.all([
-      fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`).then((r) => r.json()),
-      fetch(`http://localhost:${port}/api/dashboard?time_range_hours=48`).then((r) => r.json()),
+    const { base } = await waitForReady(srv);
+    const [resA, resB] = await Promise.all([
+      fetch(`${base}/api/dashboard?time_range_hours=24`),
+      fetch(`${base}/api/dashboard?time_range_hours=48`),
     ]);
-    for (const [name, resp] of [["first", a], ["second", b]]) {
+    for (const [name, res] of [["first", resA], ["second", resB]]) {
+      // #636: assert HTTP 200 and a populated payload FIRST so a 503 cannot slip past
+      assert.equal(res.status, 200, `${name} refresh must return HTTP 200`);
+      const resp = await res.json();
+      assert.equal(resp.data?.overview?.total_events, 1000, `${name} refresh must carry populated overview data`);
       const errs = Object.values(resp.data?.meta?.section_errors ?? {});
-      assert.ok(
-        !errs.some((e) => /busy/i.test(e)),
-        `${name} refresh must queue, not fail panels: ${errs.join("; ")}`,
-      );
+      assert.equal(errs.length, 0, `${name} refresh must queue, not fail panels: ${errs.join("; ")}`);
     }
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
@@ -576,38 +655,38 @@ test("dashboard payload publishes explicit cost-truncation state (#1-r22)", asyn
 });
 
 test("admission pressure answers 503 with Retry-After, never 500 (#2-r22)", async () => {
-  const port = PORT + 115;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall_create_all", BQAA_QUERY_TIMEOUT_MS: "600" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall_create_all", BQAA_QUERY_TIMEOUT_MS: "600" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     // saturate the pool with twenty hung weight-1 widgets
     await Promise.all(
       Array.from({ length: 20 }, () =>
-        fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
+        fetch(`${base}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
       ),
     );
-    const probe = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    const probe = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
     assert.equal(probe.status, 503, "overload is retryable, not an internal error");
     assert.ok(Number(probe.headers.get("retry-after")) >= 1, "Retry-After is present");
     const body = await probe.json();
     assert.match(body.error ?? "", /busy/i);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("Ask saturation answers 503 with Retry-After (#2-r23, hermetic via #3-r24)", async () => {
-  const port = PORT + 116;
   // #3(r24): BQAA_FAKE_CA=slow holds each Ask slot ~1.5s WITHOUT touching
   // ADC or googleapis — the test is deterministic with no credentials at all
-  const srv = startServer(
-    { ...FAKE_ENV, BQAA_FAKE_BQ: "ok", BQAA_FAKE_CA: "slow", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent/creds.json" },
-    port,
-  );
+  const srv = startServer({
+    ...FAKE_ENV,
+    BQAA_FAKE_BQ: "ok",
+    BQAA_FAKE_CA: "slow",
+    GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent/creds.json",
+  });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     const ask = () =>
-      fetch(`http://localhost:${port}/api/ask`, {
+      fetch(`${base}/api/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question: "Which tool fails most?" }),
@@ -621,7 +700,7 @@ test("Ask saturation answers 503 with Retry-After (#2-r23, hermetic via #3-r24)"
     assert.match(body.error ?? "", /busy/i);
     await Promise.all(three);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
@@ -636,23 +715,24 @@ test("only the app tool claims rendering; data-only metrics stay neutral (#3-r23
 });
 
 test("public binds do not trust loopback origins (#2-r24)", async () => {
-  const port = PORT + 117;
-  const srv = startServer(
-    { ...FAKE_ENV, BQAA_FAKE_BQ: "ok", BQAA_HOST: "0.0.0.0", BQAA_ALLOWED_ORIGINS: "https://ok.example" },
-    port,
-  );
+  const srv = startServer({
+    ...FAKE_ENV,
+    BQAA_FAKE_BQ: "ok",
+    BQAA_HOST: "0.0.0.0",
+    BQAA_ALLOWED_ORIGINS: "https://ok.example",
+  });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const loopback = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`, {
+    const { base } = await waitForReady(srv);
+    const loopback = await fetch(`${base}/api/dashboard?time_range_hours=24`, {
       headers: { Origin: "http://localhost:7777" },
     });
     assert.equal(loopback.status, 403, "a publicly bound server must not trust forged loopback origins");
-    const allowed = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`, {
+    const allowed = await fetch(`${base}/api/dashboard?time_range_hours=24`, {
       headers: { Origin: "https://ok.example" },
     });
     assert.equal(allowed.status, 200, "the allowlist still works");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
@@ -671,27 +751,34 @@ test("model breakdown truncation is measured and published (#4-r24)", async () =
   assert.equal(data.models_truncated, false, "the small fake model list is complete");
 });
 
-test("a refresh queues behind mixed widget traffic — no failed panels (#1-r21)", async () => {
-  const port = PORT + 114;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "8000" }, port);
+test("a refresh queues behind mixed widget traffic — no failed panels (#1-r21, #636)", async () => {
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "8000" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     // the exact round-21 repro: ten slow weight-1 widgets occupy half the
     // pool, then a dashboard needs 11 permits — it must WAIT and succeed,
     // never start a partial fan-out that fails arbitrary sections
     const widgets = Promise.all(
-      Array.from({ length: 10 }, () =>
-        fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
-      ),
+      Array.from({ length: 10 }, async () => {
+        const res = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
+        return { status: res.status, body: await res.json() };
+      }),
     );
     await new Promise((r) => setTimeout(r, 150)); // widgets hold their slots
-    const dash = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`).then((r) => r.json());
+    const dashRes = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    // #636: assert HTTP 200 and populated overview BEFORE checking section_errors
+    assert.equal(dashRes.status, 200, "queued dashboard refresh must return HTTP 200");
+    const dash = await dashRes.json();
+    assert.equal(dash.data?.overview?.total_events, 1000, "dashboard refresh must return populated data");
     const errs = Object.values(dash.data?.meta?.section_errors ?? {});
-    assert.ok(!errs.some((e) => /busy/i.test(e)), `refresh must queue, not fail panels: ${errs.join("; ")}`);
-    const widgetBodies = await widgets;
-    assert.ok(widgetBodies.every((w) => w.data), "every widget completes too");
+    assert.equal(errs.length, 0, `refresh must queue, not fail panels: ${errs.join("; ")}`);
+    const widgetResults = await widgets;
+    assert.ok(
+      widgetResults.every((w) => w.status === 200 && Array.isArray(w.body.data?.rows)),
+      "every widget completes too",
+    );
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
@@ -717,65 +804,153 @@ test("ask_data accepts scope arguments (#5)", async () => {
 // ---- fifth-review merge gate
 
 test("a job created after the deadline is cancelled and never polled (#1-r5)", async () => {
-  const port = PORT + 111;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create", BQAA_QUERY_TIMEOUT_MS: "600" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create", BQAA_QUERY_TIMEOUT_MS: "600" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
     const { data } = await res.json();
     assert.match(data.meta.section_errors?.overview ?? "", /timed out/);
-    await new Promise((r) => setTimeout(r, 1600)); // let the late creation land
-    assert.match(srv.logs(), /FAKE_BQ_JOB_CANCELLED/, "late job must be cancelled");
+    await waitForLog(srv, /FAKE_BQ_JOB_CANCELLED/, 4_000);
     assert.ok(!srv.logs().includes("FAKE_BQ_LATE_POLL"), "late job must never be polled");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("widget and trace results carry provenance; production without a project fails fast (#2-r5)", async () => {
-  const port = PORT + 112;
-  const srv = startServer(FAKE_ENV, port);
+  const srv = startServer(FAKE_ENV);
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const widget = await (await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`)).json();
+    const { base } = await waitForReady(srv);
+    const widget = await (await fetch(`${base}/api/widget?measure=events&dimension=agent`)).json();
     assert.match(widget.data.source ?? "", /FAKE_BQ/);
-    const trace = await (await fetch(`http://localhost:${port}/api/trace?trace_id=abcd1234abcd1234`)).json();
+    const trace = await (await fetch(`${base}/api/trace?trace_id=abcd1234abcd1234`)).json();
     assert.match(trace.source ?? "", /FAKE_BQ/);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
-  const bad = startServer({ BQAA_MOCK: "", BQAA_PROJECT: "", NODE_ENV: "production" }, PORT + 113);
-  const code = await new Promise((resolve) => bad.child.on("exit", resolve));
+  const bad = startServer({ BQAA_MOCK: "", BQAA_PROJECT: "", NODE_ENV: "production" });
+  const code = await bad.exitPromise;
   assert.notEqual(code, 0);
   assert.match(bad.logs(), /BQAA_PROJECT is required in production/);
 });
 
-test("normal non-mock Ask POSTs are not falsely aborted after body parsing (#3-r5)", async () => {
-  const port = PORT + 114;
-  const srv = startServer(FAKE_ENV, port);
+test("normal non-mock Ask POSTs are not falsely aborted after body parsing (#3-r5, #636)", async () => {
+  // #636: stay 100% offline via BQAA_FAKE_CA instead of touching ambient credentials
+  const srv = startServer({
+    ...FAKE_ENV,
+    BQAA_FAKE_CA: "fast",
+    GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent/creds.json",
+  });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/ask`, {
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/ask`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question: "Which tool fails most?" }),
     });
-    // the CA call itself may fail (fake project / missing credentials), but it
-    // must never fail with the false-abort signature from req 'close'
-    const body = await res.json().catch(() => ({}));
-    assert.ok(!/aborted while acquiring credentials/i.test(body.error ?? ""), `false abort: ${body.error}`);
+    assert.equal(res.status, 200, "non-mock Ask POST must complete without false abort after body parsing");
+    const body = await res.json();
+    assert.ok(body.data?.answer, "Ask must return an answer");
+    assert.ok(!/aborted/i.test(body.error ?? ""), `false abort: ${body.error}`);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
+  }
+});
+
+test("BQAA_CA_STRICT_SCOPE=1 withholds unverified Ask rows and prose (#636)", async () => {
+  const srv = startServer({
+    ...FAKE_ENV,
+    BQAA_FAKE_CA: "unverified",
+    BQAA_CA_STRICT_SCOPE: "1",
+    GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent/creds.json",
+  });
+  try {
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: "Total rows?", time_range_hours: 24, agent: "coder" }),
+    });
+    assert.equal(res.status, 200);
+    const { data } = await res.json();
+    assert.equal(data.scope?.verified, false);
+    assert.deepEqual(data.rows, [], "strict mode must withhold unverified rows");
+    assert.deepEqual(data.schema, []);
+    assert.match(data.answer, /Scope enforcement blocked/);
+    assert.ok(!data.answer.includes("999999"), "unverified prose must not leak");
+  } finally {
+    await stopServer(srv);
+  }
+});
+
+test("dashboard and summary expose pre-LIMIT window totals (#636)", async () => {
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "truncated_totals" });
+  try {
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/dashboard?time_range_hours=24`);
+    assert.equal(res.status, 200);
+    const { data } = await res.json();
+    assert.equal(data.toolStats.length, 1);
+    assert.equal(data.toolStats[0].failures, 0, "top-30 slice has 0 failures");
+    assert.ok(!Object.keys(data.toolStats[0]).some((k) => k.startsWith("_window_")));
+    assert.equal(data.toolTotals.total_calls, 102);
+    assert.equal(data.toolTotals.failures, 2, "pre-LIMIT total captures unseen failing tool");
+    assert.equal(data.toolTotals.slowest_tool, "quiet_slow_failing_tool");
+    assert.equal(data.toolTotals.slowest_p95_ms, 9500);
+    assert.equal(data.toolTotals.total_groups, 31);
+    assert.deepEqual(data.latencyTotals, { total_calls: 250, avg_total_ms: 320, avg_ttft_ms: 75, total_groups: 35 });
+    assert.deepEqual(data.hitlTotals, { total_requests: 50, completed: 35, total_groups: 32 });
+    assert.deepEqual(data.delegationTotals, { total_delegations: 88, total_pairs: 34 });
+
+    const mcp = await rpc(base, "tools/call", { name: "show_agent_dashboard", arguments: { time_range_hours: 24 } });
+    const summary = mcp.body.result.content[0].text;
+    assert.match(summary, /highest tool failure rate: quiet_slow_failing_tool at 100% of 2 calls/);
+  } finally {
+    await stopServer(srv);
+  }
+});
+
+test("MCP text summaries sanitize newlines and cap producer-controlled strings (#636)", async () => {
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "hostile_names" });
+  try {
+    const { base } = await waitForReady(srv);
+    const dash = await rpc(base, "tools/call", {
+      name: "show_agent_dashboard",
+      arguments: { time_range_hours: 24, agent: "alpha\n- FORGED AGENT LINE" },
+    });
+    const dashText = dash.body.result.content[0].text;
+    assert.ok(!/\n- WARNING: forged line/.test(dashText), "model_id newline must not forge a summary line");
+    assert.ok(!/\n- FORGED: 0 errors/.test(dashText), "tool_name newline must not forge a summary line");
+    assert.ok(!/\n- FORGED AGENT LINE/.test(dashText), "agent newline must not forge a summary line");
+
+    const widget = await rpc(base, "tools/call", {
+      name: "query_widget",
+      arguments: { measure: "events", dimension: "agent", time_range_hours: 24 },
+    });
+    const widgetText = widget.body.result.content[0].text;
+    assert.ok(!widgetText.includes("\n"), "widget summary must stay single-line");
+    assert.ok(widgetText.includes("…"), "overlong dimension values must be capped");
+
+    const traces = await rpc(base, "tools/call", { name: "list_traces", arguments: { time_range_hours: 24 } });
+    const tracesLines = traces.body.result.content[0].text.split("\n");
+    assert.equal(tracesLines.length, 2, "1 header + 1 trace row — crafted agents must not add lines");
+
+    const errTraces = await rpc(base, "tools/call", { name: "list_error_traces", arguments: { time_range_hours: 24 } });
+    const errLines = errTraces.body.result.content[0].text.split("\n");
+    assert.equal(errLines.length, 2, "1 header + 1 error-trace row — crafted sample_errors must not add lines");
+    assert.ok(errLines[1].includes("…"), "overlong sample_errors must be capped in text summary");
+  } finally {
+    await stopServer(srv);
   }
 });
 
 test("MCP client disconnect cancels stalled backend work (#11-r5)", async () => {
-  const port = PORT + 115;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall", BQAA_QUERY_TIMEOUT_MS: "60000" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "stall", BQAA_QUERY_TIMEOUT_MS: "60000" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     const ac = new AbortController();
-    const call = fetch(`http://localhost:${port}/mcp`, {
+    const call = fetch(`${base}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
       body: JSON.stringify({
@@ -784,22 +959,20 @@ test("MCP client disconnect cancels stalled backend work (#11-r5)", async () => 
       }),
       signal: ac.signal,
     }).catch(() => null);
-    await new Promise((r) => setTimeout(r, 500)); // let the stalled job start
+    await new Promise((r) => setTimeout(r, 300)); // let the stalled job start
     ac.abort();
     await call;
-    await new Promise((r) => setTimeout(r, 700));
-    assert.match(srv.logs(), /FAKE_BQ_JOB_CANCELLED/, "disconnect must cancel the stalled job");
+    await waitForLog(srv, /FAKE_BQ_JOB_CANCELLED/, 3_000);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("the Ask disable flag outranks mock mode (#12-r5)", async () => {
-  const port = PORT + 116;
-  const srv = startServer({ BQAA_CA_DISABLED: "1" }, port); // mock mode
+  const srv = startServer({ BQAA_CA_DISABLED: "1" }); // mock mode
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
-    const res = await fetch(`http://localhost:${port}/api/ask`, {
+    const { base } = await waitForReady(srv);
+    const res = await fetch(`${base}/api/ask`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question: "Which tool fails most?" }),
@@ -808,99 +981,94 @@ test("the Ask disable flag outranks mock mode (#12-r5)", async () => {
     const body = await res.json();
     assert.match(body.error, /disabled/);
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 // ---- sixth-review merge items
 
 test("disconnect during slow creation cancels the late job and never polls it (#6-r6)", async () => {
-  const port = PORT + 117;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create", BQAA_QUERY_TIMEOUT_MS: "60000" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create", BQAA_QUERY_TIMEOUT_MS: "60000" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     const ac = new AbortController();
-    const req = fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`, { signal: ac.signal }).catch(() => null);
+    const req = fetch(`${base}/api/dashboard?time_range_hours=24`, { signal: ac.signal }).catch(() => null);
     await new Promise((r) => setTimeout(r, 300)); // creations in flight
     ac.abort();
     await req;
-    await new Promise((r) => setTimeout(r, 1800)); // late creations land and self-cancel
-    assert.match(srv.logs(), /FAKE_BQ_JOB_CANCELLED/, "late job must be cancelled after disconnect");
+    await waitForLog(srv, /FAKE_BQ_JOB_CANCELLED/, 4_000);
     assert.ok(!srv.logs().includes("FAKE_BQ_LATE_POLL"), "a cancelled lifecycle must never poll");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("abandoned creations keep counting against admission (#2-r6)", async () => {
-  const port = PORT + 118;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "500" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "500" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     // r21: saturate with twenty weight-1 widgets — each times out at 500ms
     // leaving its slow creation pending in abandoned-creation accounting
     const saturating = Promise.all(
       Array.from({ length: 20 }, () =>
-        fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
+        fetch(`${base}/api/widget?measure=events&dimension=agent`).then((r) => r.json()),
       ),
     );
     await new Promise((r) => setTimeout(r, 700)); // deadlines fired, creations still pending
-    const widget = await fetch(`http://localhost:${port}/api/widget?measure=tool_calls&dimension=tool`);
+    const widget = await fetch(`${base}/api/widget?measure=tool_calls&dimension=tool`);
     const widgetBody = await widget.json();
     assert.match(widgetBody?.data ? "" : (widgetBody.error ?? ""), /busy/i, "abandoned creations must occupy the cap");
     await saturating;
     await new Promise((r) => setTimeout(r, 1600)); // abandoned creations settle
     // in this scenario every creation is slow, so the recovery probe itself
     // times out — recovery means it is ADMITTED (timeout), no longer refused (busy)
-    const after = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    const after = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
     const afterBody = await after.json();
     assert.ok(!/busy/i.test(afterBody.error ?? ""), "admission must recover once abandoned work settles");
     assert.match(afterBody.error ?? "", /timed out|abandoned/, "the recovered slot runs and hits its own deadline");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 test("an aborted dashboard pipeline is never reused by a retry (#3-r6)", async () => {
-  const port = PORT + 119;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "5000" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "5000" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     const ac = new AbortController();
-    const first = fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`, { signal: ac.signal }).catch(() => null);
+    const first = fetch(`${base}/api/dashboard?time_range_hours=24`, { signal: ac.signal }).catch(() => null);
     await new Promise((r) => setTimeout(r, 200));
     ac.abort(); // last subscriber gone → pipeline aborted and evicted
     await first;
-    const retry = await fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`);
+    const retry = await fetch(`${base}/api/dashboard?time_range_hours=24`);
     assert.equal(retry.status, 200);
     const { data } = await retry.json();
     assert.notEqual(data.meta.cache_hit, true, "retry must get a fresh pipeline, not the aborted one");
     assert.equal(data.overview.total_events, 1000, "fresh pipeline must produce real results");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
 // ---- seventh-review merge items
 
 test("timed-out dry runs stay inside admission accounting (#2-r7)", async () => {
-  const port = PORT + 120;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_dry", BQAA_QUERY_TIMEOUT_MS: "500" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_dry", BQAA_QUERY_TIMEOUT_MS: "500" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     // 20 slow dry runs: all time out at 500ms while creation stays pending
     const dryRuns = Array.from({ length: 20 }, () =>
-      fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent&dry_run=true`).then((r) => r.json()),
+      fetch(`${base}/api/widget?measure=events&dimension=agent&dry_run=true`).then((r) => r.json()),
     );
     await new Promise((r) => setTimeout(r, 700)); // deadlines fired, creations pending
-    const probe = await (await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`)).json();
+    const probe = await (await fetch(`${base}/api/widget?measure=events&dimension=agent`)).json();
     assert.match(probe.error ?? "", /busy/i, "request 21 must be refused while abandoned dry runs count");
     await Promise.all(dryRuns);
     await new Promise((r) => setTimeout(r, 1200)); // abandoned creations settle
-    const after = await fetch(`http://localhost:${port}/api/widget?measure=events&dimension=agent`);
+    const after = await fetch(`${base}/api/widget?measure=events&dimension=agent`);
     assert.equal(after.status, 200, "admission must recover after dry-run creations settle");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 
@@ -937,20 +1105,19 @@ test("mock Ask values are scope-derived — disjoint scopes differ (#6-r8)", asy
 });
 
 test("a disconnected coalesced caller releases while the survivor completes (#4-r8)", async () => {
-  const port = PORT + 121;
-  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "5000" }, port);
+  const srv = startServer({ ...FAKE_ENV, BQAA_FAKE_BQ: "slow_create_all", BQAA_QUERY_TIMEOUT_MS: "5000" });
   try {
-    await waitFor(`http://localhost:${port}/healthz`);
+    const { base } = await waitForReady(srv);
     const ac = new AbortController();
-    const doomed = fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`, { signal: ac.signal }).catch(() => "aborted");
-    const survivor = fetch(`http://localhost:${port}/api/dashboard?time_range_hours=24`).then((r) => r.json());
+    const doomed = fetch(`${base}/api/dashboard?time_range_hours=24`, { signal: ac.signal }).catch(() => "aborted");
+    const survivor = fetch(`${base}/api/dashboard?time_range_hours=24`).then((r) => r.json());
     await new Promise((r) => setTimeout(r, 300));
     ac.abort(); // NOT the last subscriber — shared work must survive
     assert.equal(await doomed, "aborted");
     const { data } = await survivor;
     assert.equal(data.overview.total_events, 1000, "the surviving subscriber must still get real results");
   } finally {
-    srv.child.kill();
+    await stopServer(srv);
   }
 });
 

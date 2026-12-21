@@ -50,13 +50,18 @@ function authHeaders(): Record<string, string> {
   return {}; // the HttpOnly cookie rides along automatically
 }
 
-async function loginWithToken(token: string): Promise<boolean> {
+async function loginWithToken(token: string): Promise<{ ok: boolean; error?: string }> {
   const res = await fetch("auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
-  return res.ok;
+  if (res.ok) return { ok: true };
+  const body: any = await res.json().catch(() => null);
+  return {
+    ok: false,
+    error: body?.error ?? (res.status === 429 ? "Too many failed attempts — retry shortly." : "Invalid token — try again."),
+  };
 }
 
 function isUnauthorized(message: string): boolean {
@@ -65,7 +70,7 @@ function isUnauthorized(message: string): boolean {
 
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
-  bucketLabel, el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
+  bucketLabel, toolResultError, extractTraceListRows, el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
   setViewKeyProvider,
@@ -165,7 +170,7 @@ function renderOverview(d: DashboardData, main: HTMLElement): void {
 
 function renderLatency(d: DashboardData, main: HTMLElement): void {
   const rows = d.latencyByAgent;
-  const calls = rows.reduce((a, r) => a + r.calls, 0);
+  const lt = d.latencyTotals;
   // #2(r19): each group average describes only its MEASURED rows — weighting
   // by r.calls lets groups with missing measurements dilute the global tile
   // (100ms x 1-sample group with 99 unmeasured rows outweighed a 1000ms group)
@@ -185,6 +190,10 @@ function renderLatency(d: DashboardData, main: HTMLElement): void {
     }
     return den ? num / den : null;
   };
+  // #636: prefer pre-LIMIT window totals so tiles cover all groups, not top 30
+  const calls = lt ? lt.total_calls : rows.reduce((a, r) => a + r.calls, 0);
+  const avgTotalMs = lt ? lt.avg_total_ms : wavg((r) => r.avg_total_ms, (r) => r.latency_samples ?? r.calls);
+  const avgTtftMs = lt ? lt.avg_ttft_ms : wavg((r) => r.avg_ttft_ms, (r) => r.ttft_samples ?? r.calls);
   const slowest = rows[0];
   const latErr = sectionsFailed(d, "latency");
   main.appendChild(
@@ -199,8 +208,8 @@ function renderLatency(d: DashboardData, main: HTMLElement): void {
           // #1(r16): this counts the latency section's population — responses
           // with measured latency — not attempts; the label must not claim more
           tile("Successful responses", fmtCompact(calls)),
-          tile("Avg latency", fmtMs(wavg((r) => r.avg_total_ms, (r) => r.latency_samples ?? r.calls))),
-          tile("Avg TTFT", fmtMs(wavg((r) => r.avg_ttft_ms, (r) => r.ttft_samples ?? r.calls))),
+          tile("Avg latency", fmtMs(avgTotalMs)),
+          tile("Avg TTFT", fmtMs(avgTtftMs)),
           tile(
             "Slowest p95",
             fmtMs(slowest?.p95_total_ms),
@@ -229,7 +238,12 @@ function renderLatency(d: DashboardData, main: HTMLElement): void {
   );
   main.appendChild(bars.card);
 
-  const tbl = chartCard("All agents", null, []);
+  const latTruncated = lt && lt.total_groups > rows.length;
+  const tbl = chartCard(
+    latTruncated ? "Top agents" : "All agents",
+    latTruncated ? `showing top ${rows.length} of ${fmtInt(lt.total_groups)} agent × model groups by p95 — tiles above reflect all groups` : null,
+    [],
+  );
   table(tbl.body, [
     { label: "Agent", get: (r) => `${r.agent} · ${r.model_id ?? "?"}` },
     { label: "Responses", get: (r) => fmtInt(r.calls) },
@@ -351,9 +365,16 @@ function renderTokens(d: DashboardData, main: HTMLElement): void {
 
 function renderTools(d: DashboardData, main: HTMLElement): void {
   const rows = d.toolStats;
-  const calls = rows.reduce((a, r) => a + r.total_calls, 0);
-  const failures = rows.reduce((a, r) => a + r.failures, 0);
-  const slowest = [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
+  const tt = d.toolTotals;
+  // #636: prefer pre-LIMIT window totals so quiet failing/slow tools outside
+  // the top-30 call volume slice are still reflected in KPI tiles.
+  const calls = tt ? tt.total_calls : rows.reduce((a, r) => a + r.total_calls, 0);
+  const failures = tt ? tt.failures : rows.reduce((a, r) => a + r.failures, 0);
+  const slowest = tt
+    ? tt.slowest_p95_ms != null
+      ? { tool_name: tt.slowest_tool, p95_latency_ms: tt.slowest_p95_ms }
+      : undefined
+    : [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
   const toolsErr = sectionsFailed(d, "tools");
   main.appendChild(
     toolsErr
@@ -391,7 +412,12 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
   );
   main.appendChild(bars.card);
 
-  const tbl = chartCard("All tools", null, []);
+  const toolsTruncated = tt && tt.total_groups > rows.length;
+  const tbl = chartCard(
+    toolsTruncated ? "Top tools" : "All tools",
+    toolsTruncated ? `showing top ${rows.length} of ${fmtInt(tt.total_groups)} tool groups by calls — tiles above reflect all tools` : null,
+    [],
+  );
   table(tbl.body, [
     { label: "Tool", get: (r) => r.tool_name ?? "?" },
     { label: "Origin", get: (r) => r.tool_origin ?? "—" },
@@ -613,9 +639,13 @@ function renderCostRest(
 function renderAgents(d: DashboardData, main: HTMLElement): void {
   const deleg = d.delegation ?? [];
   const hitl = d.hitl ?? [];
-  const delegTotal = deleg.reduce((a, r) => a + r.delegation_count, 0);
-  const hitlTotal = hitl.reduce((a, r) => a + r.total_requests, 0);
-  const hitlDone = hitl.reduce((a, r) => a + r.completed, 0);
+  const dt = d.delegationTotals;
+  const ht = d.hitlTotals;
+  // #636: prefer pre-LIMIT window totals over the top-30 slice
+  const delegTotal = dt ? dt.total_delegations : deleg.reduce((a, r) => a + r.delegation_count, 0);
+  const delegPairs = dt ? dt.total_pairs : deleg.length;
+  const hitlTotal = ht ? ht.total_requests : hitl.reduce((a, r) => a + r.total_requests, 0);
+  const hitlDone = ht ? ht.completed : hitl.reduce((a, r) => a + r.completed, 0);
   const delegErr = sectionsFailed(d, "delegation");
   const hitlErr = sectionsFailed(d, "hitl");
   main.appendChild(
@@ -623,7 +653,7 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
       tile("Agents", fmtCompact(d.overview.agents)),
       delegErr
         ? unavailableTile("Delegations")
-        : tile("Delegations", fmtCompact(delegTotal), `${deleg.length} parent→child pairs`),
+        : tile("Delegations", fmtCompact(delegTotal), `${fmtInt(delegPairs)} parent→child pairs`),
       hitlErr ? unavailableTile("HITL requests") : tile("HITL requests", fmtCompact(hitlTotal)),
       hitlErr
         ? unavailableTile("HITL completion")
@@ -633,9 +663,12 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
 
   // #8(r7): a header-only CSV from a failed query looks like a real no-data
   // result — the export exists only when the section succeeded
+  const delegTruncated = dt && dt.total_pairs > deleg.length;
   const bars = chartCard(
     "Delegation map",
-    "parent → child span relationships",
+    delegTruncated
+      ? `parent → child span relationships (showing top ${deleg.length} of ${fmtInt(dt.total_pairs)} pairs)`
+      : "parent → child span relationships",
     [],
     "full",
     delegErr
@@ -672,9 +705,12 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
   }
   main.appendChild(bars.card);
 
+  const hitlTruncated = ht && ht.total_groups > hitl.length;
   const tbl = chartCard(
     "Human-in-the-loop",
-    "requests vs completions by type",
+    hitlTruncated
+      ? `requests vs completions by type (showing top ${hitl.length} of ${fmtInt(ht.total_groups)} groups)`
+      : "requests vs completions by type",
     [],
     "full",
     hitlErr
@@ -796,6 +832,8 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     embeddedWidgetBusy = true;
     try {
       const result: any = await appBridge.callServerTool({ name: "query_widget", arguments: args });
+      const err = toolResultError(result);
+      if (err) throw new Error(err);
       const data = result?.structuredContent?.data;
       if (!data?.spec) throw new Error("no widget data in tool result");
       return data as WidgetResult;
@@ -1148,6 +1186,8 @@ async function submitQuestion(question: string): Promise<void> {
       embeddedAskBusy = true;
       try {
         const r: any = await appBridge.callServerTool({ name: "ask_data", arguments: { question: q, history, ...scope } });
+        const err = toolResultError(r);
+        if (err) throw new Error(err);
         const d = r?.structuredContent?.data;
         if (!d?.answer) throw new Error("no answer in tool result");
         result = d as AskResult;
@@ -1356,7 +1396,9 @@ async function fetchTracesList(force = false): Promise<void> {
             ...(agent ? { agent } : {}),
           },
         });
-        rows = (r?.structuredContent?.data as TraceListRow[]) ?? [];
+        // #636: surface MCP tool errors and malformed payloads via the Retry
+        // banner instead of defaulting to [] ("No traces in this window").
+        rows = extractTraceListRows(r);
       } finally {
         embeddedTracesBusy = false;
         // #2(r14): this settle is the ONLY wake-up there is — if the scope
@@ -1458,7 +1500,7 @@ function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
           return b;
         },
       },
-      { label: "Started", get: (r: TraceListRow) => r.start_ts.replace("T", " ").replace(/\.\d+Z$|Z$/, "") },
+      { label: "Started (UTC)", get: (r: TraceListRow) => r.start_ts.replace("T", " ").replace(/\.\d+Z$|Z$/, "") },
       { label: "Duration", get: (r: TraceListRow) => fmtMs(r.duration_ms) },
       { label: "Events", get: (r: TraceListRow) => fmtInt(r.events) },
       {
@@ -1865,14 +1907,14 @@ function renderLoginPrompt(): void {
   const note = el("div", "sub", "");
   const submit = async (): Promise<void> => {
     btn.disabled = true;
-    const ok = await loginWithToken(input.value).catch(() => false);
-    if (ok) {
+    const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
+    if (res.ok) {
       authRequired = false;
       loginDraft = "";
       void refresh();
     } else {
       btn.disabled = false;
-      note.textContent = "Invalid token — try again.";
+      note.textContent = res.error ?? "Invalid token — try again.";
     }
   };
   btn.addEventListener("click", () => void submit());
@@ -1929,6 +1971,8 @@ async function refresh(): Promise<void> {
           name: "query_agent_metrics",
           arguments: { time_range_hours: hours, ...(agent ? { agent } : {}) },
         });
+        const err = toolResultError(result);
+        if (err) throw new Error(err);
         d = extractData(result);
       } finally {
         embeddedRefreshBusy = false;
@@ -1968,6 +2012,8 @@ async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ even
       name: "get_trace",
       arguments: { trace_id: traceId, time_range_hours: hours },
     });
+    const err = toolResultError(result);
+    if (err) throw new Error(err);
     const d = result?.structuredContent?.data;
     if (Array.isArray(d?.events)) return { events: d.events, truncated: !!d.truncated };
     if (Array.isArray(d)) return { events: d, truncated: false }; // older servers

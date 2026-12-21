@@ -21,7 +21,7 @@
 // open-disclosure keys, both purely presentational.
 
 import { WIDGET_MEASURES } from "./queries.js";
-import type { DashboardData, TimeBucket } from "./types.js";
+import type { DashboardData, TimeBucket, TraceListRow } from "./types.js";
 
 // Disclosure keys default to a per-view namespace; the app tells us which
 // view is active without this module knowing view state.
@@ -93,11 +93,34 @@ export function csvButton(filename: string, get: () => { head: string[]; rows: s
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+// #636: Buckets are truncated in UTC on the server — label them in UTC so
+// dates never shift for negative-offset viewers and half-hour offsets never
+// display fabricated :00 local hours.
 export function bucketLabel(iso: string, granularity: "hour" | "day"): string {
   const d = new Date(iso);
-  const md = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
-  if (granularity === "day") return md;
-  return `${md}, ${String(d.getHours()).padStart(2, "0")}:00`;
+  if (Number.isNaN(d.getTime())) return iso;
+  const md = `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+  if (granularity === "day") return `${md} UTC`;
+  return `${md}, ${String(d.getUTCHours()).padStart(2, "0")}:00 UTC`;
+}
+
+// #636: Shared MCP tool-result error extraction so embedded views surface
+// quota/admission errors instead of silently treating failures as empty data.
+export function toolResultError(result: any): string | null {
+  if (!result?.isError) return null;
+  const text = (result.content ?? [])
+    .filter((c: any) => c?.type === "text" && typeof c.text === "string" && c.text.trim())
+    .map((c: any) => c.text.trim())
+    .join(" ");
+  return text || "Tool call failed";
+}
+
+export function extractTraceListRows(result: any): TraceListRow[] {
+  const err = toolResultError(result);
+  if (err) throw new Error(err);
+  const rows = result?.structuredContent?.data;
+  if (!Array.isArray(rows)) throw new Error("no trace list in tool result");
+  return rows as TraceListRow[];
 }
 
 // ---------------------------------------------------------------- DOM utils
@@ -125,7 +148,13 @@ export function svgEl<K extends keyof SVGElementTagNameMap>(
 
 // ---------------------------------------------------------------- tooltip
 
-const tooltipEl = document.getElementById("tooltip") as HTMLDivElement;
+let tooltipEl: HTMLDivElement | null = null;
+function getTooltipEl(): HTMLDivElement | null {
+  if (!tooltipEl && typeof document !== "undefined") {
+    tooltipEl = document.getElementById("tooltip") as HTMLDivElement | null;
+  }
+  return tooltipEl;
+}
 
 export interface TooltipRow {
   name: string;
@@ -134,8 +163,10 @@ export interface TooltipRow {
 }
 
 export function showTooltip(title: string, rows: TooltipRow[], clientX: number, clientY: number): void {
-  tooltipEl.replaceChildren();
-  tooltipEl.appendChild(el("div", "tt-title", title));
+  const tip = getTooltipEl();
+  if (!tip) return;
+  tip.replaceChildren();
+  tip.appendChild(el("div", "tt-title", title));
   for (const r of rows) {
     const row = el("div", "tt-row");
     const key = el("span", "tt-key");
@@ -143,20 +174,21 @@ export function showTooltip(title: string, rows: TooltipRow[], clientX: number, 
     row.appendChild(key);
     row.appendChild(el("span", "tt-val", r.value));
     row.appendChild(el("span", "tt-name", r.name));
-    tooltipEl.appendChild(row);
+    tip.appendChild(row);
   }
-  tooltipEl.hidden = false;
-  const rect = tooltipEl.getBoundingClientRect();
+  tip.hidden = false;
+  const rect = tip.getBoundingClientRect();
   let x = clientX + 14;
   let y = clientY + 14;
   if (x + rect.width > window.innerWidth - 8) x = clientX - rect.width - 14;
   if (y + rect.height > window.innerHeight - 8) y = clientY - rect.height - 14;
-  tooltipEl.style.left = `${Math.max(4, x)}px`;
-  tooltipEl.style.top = `${Math.max(4, y)}px`;
+  tip.style.left = `${Math.max(4, x)}px`;
+  tip.style.top = `${Math.max(4, y)}px`;
 }
 
 export function hideTooltip(): void {
-  tooltipEl.hidden = true;
+  const tip = getTooltipEl();
+  if (tip) tip.hidden = true;
 }
 
 // ---------------------------------------------------------------- scales
@@ -231,8 +263,9 @@ export function lineChart(
   base.setAttribute("class", "baseline");
   svg.appendChild(base);
 
-  // x ticks — at most 6
-  const step = Math.max(1, Math.ceil(n / 6));
+  // x ticks — width-aware density, at most 6, so UTC labels never collide
+  const maxXTicks = Math.min(6, Math.max(2, Math.floor(pw / (opts.granularity === "hour" ? 96 : 68))));
+  const step = Math.max(1, Math.ceil(n / maxXTicks));
   for (let i = 0; i < n; i += step) {
     const label = svgEl("text", { x: x(i), y: H - 6, "text-anchor": "middle" });
     label.textContent = bucketLabel(buckets[i].ts, opts.granularity);
@@ -425,7 +458,8 @@ export function stackedColumns(
   base.setAttribute("class", "baseline");
   svg.appendChild(base);
 
-  const tickStep = Math.max(1, Math.ceil(n / 6));
+  const maxXTicks = Math.min(6, Math.max(2, Math.floor(pw / (opts.granularity === "hour" ? 96 : 68))));
+  const tickStep = Math.max(1, Math.ceil(n / maxXTicks));
   for (let i = 0; i < n; i += tickStep) {
     const label = svgEl("text", { x: m.left + band * i + band / 2, y: H - 6, "text-anchor": "middle" });
     label.textContent = bucketLabel(buckets[i].ts, opts.granularity);
