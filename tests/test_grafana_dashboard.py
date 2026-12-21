@@ -1148,3 +1148,34 @@ def test_dashboard_is_the_main_build():
   # name, and the slug in its URL, from this title.
   assert DASHBOARD["uid"] == "bqaa-dashboard"
   assert DASHBOARD["title"] == "BigQuery Agent Analytics"
+
+
+@pytest.mark.parametrize(
+    "panel_id,event_type,count_column",
+    [
+        (14, "TOOL_STARTING", "invocations"),
+        (15, "TOOL_COMPLETED", "completions"),
+    ],
+)
+def test_tool_panels_group_unnamed_tools_under_unknown(
+    panel_id, event_type, count_column
+):
+  # An event without content.tool shares one row with a tool actually named
+  # "unknown", in SQLite as in BigQuery, instead of drawing a blank bar.
+  events = [
+      _event(event_type, content={"args": {}}, latency_ms={"total_ms": 100}),
+      _event(
+          event_type, content={"tool": "unknown"}, latency_ms={"total_ms": 200}
+      ),
+      _event(
+          event_type,
+          content={"tool": "lookup_order"},
+          latency_ms={"total_ms": 300},
+      ),
+  ]
+  columns, rows = _run(_sql(panel_id), events)
+  assert columns[:2] == ["tool_name", count_column]
+  assert sorted(row[:2] for row in rows) == [
+      ("lookup_order", 1),
+      ("unknown", 2),
+  ]
