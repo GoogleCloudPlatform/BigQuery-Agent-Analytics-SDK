@@ -17,10 +17,11 @@
 // UI primitive unit tests and minimal DOM smoke tests (#636).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import { buildSync as esbuildSync } from "esbuild";
 import { withScope } from "../src/ca.js";
 import { mockDashboard } from "../src/mock.js";
 import {
@@ -49,6 +50,7 @@ import {
   niceMax,
   renderAskExchangeCard,
   resolveHashAgentUpdate,
+  resolveStandaloneTracesHours,
   shouldDeferStandaloneTracesFetch,
   sparkline,
   stackedColumns,
@@ -90,7 +92,24 @@ class FakeNode {
     this.listeners = new Map();
     this.clientWidth = 560;
     this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.title = "";
+    this.type = "";
+    this.placeholder = "";
+    this.dataset = {};
+    this.parentElement = null;
     this._text = text;
+  }
+  get id() {
+    return this.attributes.get("id") ?? "";
+  }
+  set id(v) {
+    this.attributes.set("id", String(v));
+  }
+  get options() {
+    return this.children.filter((c) => c.tagName === "option");
   }
   get className() {
     return this.classList.toString();
@@ -108,12 +127,29 @@ class FakeNode {
     this._text = String(v ?? "");
   }
   appendChild(child) {
+    child.parentElement = this;
     this.children.push(child);
     return child;
   }
   replaceChildren(...nodes) {
+    for (const n of nodes) n.parentElement = this;
     this.children = [...nodes];
     this._text = "";
+  }
+  remove() {
+    if (this.parentElement) {
+      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      this.parentElement = null;
+    }
+  }
+  replaceWith(...nodes) {
+    if (!this.parentElement) return;
+    const p = this.parentElement;
+    const idx = p.children.indexOf(this);
+    if (idx < 0) return;
+    for (const n of nodes) n.parentElement = p;
+    p.children.splice(idx, 1, ...nodes);
+    this.parentElement = null;
   }
   setAttribute(k, v) {
     this.attributes.set(k, String(v));
@@ -125,6 +161,38 @@ class FakeNode {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
     this.listeners.set(type, list);
+  }
+  dispatchEvent(ev) {
+    const type = typeof ev === "string" ? ev : ev.type;
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+  click() {
+    this.dispatchEvent({ type: "click" });
+  }
+  focus() {}
+  scrollIntoView() {}
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
+      if (sel.startsWith(".") && cur.classList.contains(sel.slice(1))) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] ?? null;
+  }
+  querySelectorAll(sel) {
+    const nodes = walk(this).slice(1);
+    if (sel.startsWith("#")) return nodes.filter((n) => n.id === sel.slice(1));
+    if (sel.startsWith(".")) return nodes.filter((n) => n.classList.contains(sel.slice(1)));
+    const attrM = sel.match(/^([a-z]+)?\[([a-z0-9-]+)="([^"]*)"\]$/i);
+    if (attrM) {
+      const [, tag, attr, val] = attrM;
+      return nodes.filter((n) => (!tag || n.tagName === tag.toLowerCase()) && n.getAttribute(attr) === val);
+    }
+    return nodes.filter((n) => n.tagName === sel.toLowerCase());
   }
   getBoundingClientRect() {
     return { left: 0, top: 0, width: 560, height: 220, bottom: 220, right: 560 };
@@ -311,7 +379,13 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
 
   // 1. Initial load (no loaded data) with #agent=coder hits 429 -> prompts sign-in,
   //    preserves pendingAgent, and clears authRequired once a subsequent 200 arrives.
-  const state = { authRequired: false, authPromptNote: "", pendingAgent: "coder", authEpoch: 0 };
+  const state = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: "coder",
+    authEpoch: 0,
+    dashboardLoadStatus: "pending",
+  };
   const pushed1 = state.pendingAgent;
   state.pendingAgent = undefined;
   const o1 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "30", false, pushed1, 0);
@@ -320,6 +394,7 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   assert.equal(state.authRequired, true);
   assert.equal(state.authPromptNote, o1.note);
   assert.equal(state.pendingAgent, "coder", "initial #agent must survive a 429 on first load");
+  assert.equal(state.dashboardLoadStatus, "pending", "auth gate keeps initial dashboard load pending until sign-in");
 
   // Wait past Retry-After, then an authenticated GET /api/dashboard returns 200:
   const pushed2 = state.pendingAgent;
@@ -343,22 +418,30 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   assert.equal(state.authRequired, true);
   assert.equal(state.pendingAgent, "billing", "pending agent must survive a 401 before sign-in");
 
-  // 4. Non-auth 500 error leaves authRequired untouched while preserving pending agent.
+  // 4. Non-auth 500 error leaves authRequired untouched, marks dashboardLoadStatus failed, and preserves pending agent.
   applyStandaloneDashboardSuccess(state);
   state.pendingAgent = undefined;
+  state.dashboardLoadStatus = "pending";
   const o4 = applyStandaloneDashboardFailure(state, 500, "BigQuery timeout", null, false, "analyst", state.authEpoch);
   assert.equal(o4.action, "error");
   assert.equal(state.authRequired, false);
   assert.equal(state.pendingAgent, "analyst");
+  assert.equal(state.dashboardLoadStatus, "failed");
 
   // 5. /api/traces 429 classification mirrors dashboard behavior (login when no data, banner when loaded).
   assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", false).action, "login");
   assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", true).action, "banner");
 });
 
-test("authoritative dashboard push clears stale pendingAgent (specific & all-agents) while preserving newer pendingAgent (#636)", () => {
+test("authoritative dashboard push clears stale pendingAgent and authEpoch suppresses delayed pre-login 401/429 (#636)", () => {
   // 1. Failed widget refresh restores a specific agent; a newer authoritative host push clears it.
-  const specific = { authRequired: false, authPromptNote: "", pendingAgent: undefined, authEpoch: 0 };
+  const specific = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: undefined,
+    authEpoch: 0,
+    dashboardLoadStatus: "loaded",
+  };
   applyStandaloneDashboardFailure(specific, 500, "tool error", null, true, "old_agent");
   assert.equal(specific.pendingAgent, "old_agent");
   applyAuthoritativeDashboardData(specific);
@@ -366,76 +449,128 @@ test("authoritative dashboard push clears stale pendingAgent (specific & all-age
   assert.equal(specific.authRequired, false);
 
   // 2. Failed widget refresh restores the empty all-agents sentinel (""); authoritative host push clears it too.
-  const allAgents = { authRequired: false, authPromptNote: "", pendingAgent: undefined, authEpoch: 0 };
+  const allAgents = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: undefined,
+    authEpoch: 0,
+    dashboardLoadStatus: "loaded",
+  };
   applyStandaloneDashboardFailure(allAgents, 500, "tool error", null, true, "");
   assert.equal(allAgents.pendingAgent, "");
   applyAuthoritativeDashboardData(allAgents);
   assert.equal(allAgents.pendingAgent, undefined, "authoritative dashboard push must clear stale all-agents sentinel");
 
   // 3. Standalone login success clears authRequired, advances authEpoch, and preserves pendingAgent for post-login refresh().
-  const loginState = { authRequired: true, authPromptNote: "Sign in", pendingAgent: "coder", authEpoch: 0 };
-  applyStandaloneLoginSuccess(loginState);
+  const loginState = {
+    authRequired: true,
+    authPromptNote: "Sign in",
+    pendingAgent: "coder",
+    authEpoch: 0,
+    dashboardLoadStatus: "pending",
+  };
+  applyStandaloneLoginSuccess(loginState, false);
   assert.equal(loginState.authRequired, false);
   assert.equal(loginState.authPromptNote, "");
   assert.equal(loginState.authEpoch, 1);
+  assert.equal(loginState.dashboardLoadStatus, "pending");
   assert.equal(loginState.pendingAgent, "coder", "standalone login must preserve #agent=... for post-login refresh");
 
-  // 4. Delayed pre-login 401 (from authEpoch 0) must NEVER re-open Sign in after login advanced authEpoch to 1.
+  // 4. Delayed pre-login 401 AND shared-IP 429 (from authEpoch 0) must both be treated as stale after login (authEpoch 1).
   assert.equal(canOpenLoginPromptForEpoch(loginState, 0), false);
   assert.equal(canOpenLoginPromptForEpoch(loginState, 1), true);
   const late401 = applyStandaloneDashboardFailure(loginState, 401, "Unauthorized", null, true, undefined, 0);
-  assert.equal(late401.action, "error");
+  assert.equal(late401.action, "stale");
   assert.equal(loginState.authRequired, false, "late pre-login 401 must not replace signed-in view with Sign in");
+  const late429 = applyStandaloneDashboardFailure(
+    loginState,
+    429,
+    "Too many failed authentication attempts — retry shortly.",
+    "45",
+    true,
+    undefined,
+    0,
+  );
+  assert.equal(late429.action, "stale", "late pre-login shared-IP 429 must not paint a stale Retry-After banner after login");
 
   // 5. Restoring pushedAgent on an older failure must never overwrite a newer pendingAgent (including "").
-  const newerSpecific = { authRequired: false, authPromptNote: "", pendingAgent: "newer_agent", authEpoch: 0 };
+  const newerSpecific = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: "newer_agent",
+    authEpoch: 0,
+    dashboardLoadStatus: "loaded",
+  };
   applyStandaloneDashboardFailure(newerSpecific, 500, "stale error", null, true, "old_agent");
   assert.equal(newerSpecific.pendingAgent, "newer_agent");
-  const newerAll = { authRequired: false, authPromptNote: "", pendingAgent: "", authEpoch: 0 };
+  const newerAll = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: "",
+    authEpoch: 0,
+    dashboardLoadStatus: "loaded",
+  };
   applyStandaloneDashboardFailure(newerAll, 500, "stale error", null, true, "old_agent");
   assert.equal(newerAll.pendingAgent, "");
 });
 
-test("initial standalone traces fetch defers until default range is known and hash navigation clears pendingAgent (#636)", () => {
-  // Standalone HTTP #view=traces with no explicit range and no loaded dashboard must defer /api/traces
-  // until /api/dashboard supplies the server's configured BQAA_DEFAULT_HOURS.
+test("traces deferral, default hours omission, and hash agent resolution handle pending & failed initial loads (#636)", () => {
+  // Defer ONLY while initial standalone HTTP /api/dashboard is still pending with no explicit range.
   assert.equal(
-    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false }),
+    shouldDeferStandaloneTracesFetch({
+      embedded: false,
+      isHttp: true,
+      hasLoadedData: false,
+      rangeTouched: false,
+      dashboardLoadStatus: "pending",
+    }),
     true,
   );
   assert.equal(
-    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: true, hasLoadedData: true, rangeTouched: false }),
+    shouldDeferStandaloneTracesFetch({
+      embedded: false,
+      isHttp: true,
+      hasLoadedData: false,
+      rangeTouched: false,
+      dashboardLoadStatus: "failed",
+    }),
     false,
+    "once initial dashboard load fails with a non-auth error, /api/traces must stop deferring",
   );
   assert.equal(
-    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: true }),
-    false,
+    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false, currentHours: 168 }),
+    null,
+    "omits time_range_hours so server applies BQAA_DEFAULT_HOURS instead of guessing 168h",
   );
   assert.equal(
-    shouldDeferStandaloneTracesFetch({ embedded: false, isHttp: false, hasLoadedData: false, rangeTouched: false }),
-    false,
+    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: true, currentHours: 24 }),
+    24,
   );
   assert.equal(
-    shouldDeferStandaloneTracesFetch({ embedded: true, isHttp: true, hasLoadedData: false, rangeTouched: false }),
-    false,
+    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: true, rangeTouched: false, currentHours: 6 }),
+    6,
   );
 
   // Hash navigation while Sign-in is open: moving from #agent=coder to a fragment without agent clears pendingAgent.
   assert.deepEqual(resolveHashAgentUpdate("", "coder", [""]), {
     changed: true,
     selectValue: "",
-    clearPending: true,
+    pendingAgent: undefined,
   });
   // Moving to a different not-yet-loaded agent updates pendingAgent.
   assert.deepEqual(resolveHashAgentUpdate("analyst", "coder", [""]), {
     changed: true,
     pendingAgent: "analyst",
-    clearPending: false,
   });
-  // Same active agent is a no-op.
+  // Changing range while #agent=coder is unchanged & not yet in <select> MUST preserve pendingAgent="coder".
   assert.deepEqual(resolveHashAgentUpdate("coder", "coder", [""]), {
     changed: false,
-    clearPending: false,
+    pendingAgent: "coder",
+  });
+  // Once <select> already contains "coder", no pendingAgent override is needed.
+  assert.deepEqual(resolveHashAgentUpdate("coder", "coder", ["", "coder"]), {
+    changed: false,
+    pendingAgent: undefined,
   });
 });
 
@@ -458,48 +593,486 @@ test("classifyStandaloneAuthFailure honors known non-401 HTTP statuses and word 
   assert.equal(classifyStandaloneAuthFailure(null, "Query scanned 1401946112 bytes", null, true).action, "error");
 });
 
-test("mcp-app.ts wires post-login DOM teardown, in-flight reset, trace deferral, hash scope, and auth handlers (#636)", () => {
-  const src = readFileSync(path.join(root, "src", "mcp-app.ts"), "utf-8");
-  assert.match(
-    src,
-    /if \(res\.ok\) \{\s*applyStandaloneLoginSuccess\(authState\);\s*resetStandaloneInflightAfterLogin\(\);\s*loginDraft = "";\s*input\.value = "";\s*renderView\(\);\s*void refresh\(\);/,
-    "successful login must advance authEpoch, reset in-flight secondary fetches, clear input.value, and re-render view before post-login refresh()",
-  );
-  assert.match(
-    src,
-    /if \(!deferInitialTracesFetch\(\)\) void fetchTracesList\(\);/,
-    "renderTraces must defer initial standalone HTTP trace fetch until effective range is known",
-  );
-  assert.match(
-    src,
-    /if \(!force && deferInitialTracesFetch\(\)\) return;/,
-    "fetchTracesList must defer until effective range is known",
-  );
-  assert.match(
-    src,
-    /resolveHashAgentUpdate\(\s*state\.agent \?\? "",\s*currentAgent\(\),/,
-    "hashchange must compare against currentAgent() including pendingAgent",
-  );
-  assert.match(
-    src,
-    /function setData\(d: DashboardData\): void \{\s*applyAuthoritativeDashboardData\(authState\);/,
-    "setData must clear both authRequired and any superseded pendingAgent",
-  );
-  assert.match(
-    src,
-    /const wasGated = authState\.authRequired;\s*applyStandaloneDashboardSuccess\(authState\);[\s\S]{0,120}if \(wasGated && !embedded && data == null\) void refresh\(\);/,
-    "traces 200 clearing an initial auth gate with data == null must trigger dashboard refresh()",
-  );
-  assert.match(
-    src,
-    /\.filter\(\(r\) => r\.p95_latency_ms != null\)\.sort\(compareSlowestTool\)\[0\]/,
-    "legacy renderTools fallback must use compareSlowestTool",
-  );
-  const secondaryMatches = src.match(/handleStandaloneSecondaryAuthError\(/g) ?? [];
-  assert.ok(
-    secondaryMatches.length >= 5,
-    "widget (estimate + run), ask, traces list, and single trace must all route through handleStandaloneSecondaryAuthError",
-  );
+// ---- Behavioral standalone mcp-app.ts harness (executes real src/mcp-app.ts in an isolated VM)
+
+let cachedAppBundle = null;
+function getAppBundle() {
+  if (!cachedAppBundle) {
+    const res = esbuildSync({
+      entryPoints: [path.join(root, "src", "mcp-app.ts")],
+      bundle: true,
+      write: false,
+      format: "iife",
+      platform: "browser",
+      loader: { ".css": "empty" },
+    });
+    cachedAppBundle = res.outputFiles[0].text;
+  }
+  return cachedAppBundle;
+}
+
+function makeResponse(status, body, headers = {}) {
+  const hdrs = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => hdrs.get(String(k).toLowerCase()) ?? null },
+    async json() {
+      if (body === undefined) throw new Error("empty body");
+      return body;
+    },
+  };
+}
+
+function makeDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function bootStandaloneApp({ hash = "", fetchImpl }) {
+  const bodyEl = new FakeNode("body");
+  const byId = new Map();
+  const reg = (id, tag) => {
+    const n = new FakeNode(tag);
+    n.id = id;
+    byId.set(id, n);
+    bodyEl.appendChild(n);
+    return n;
+  };
+  const rangeEl = reg("f-range", "select");
+  for (const val of ["24", "72", "168", "720", "2160"]) {
+    const o = new FakeNode("option", val);
+    o.value = val;
+    rangeEl.appendChild(o);
+  }
+  rangeEl.value = "168";
+  const agentEl = reg("f-agent", "select");
+  const allOpt = new FakeNode("option", "All agents");
+  allOpt.value = "";
+  agentEl.appendChild(allOpt);
+  agentEl.value = "";
+
+  const scopeEl = reg("scope-note", "div");
+  const statusEl = reg("status-note", "span");
+  const pulseWrapEl = reg("pulse-wrap", "div");
+  const pulseEl = reg("pulse", "div");
+  const tabsEl = reg("tabs", "nav");
+  const viewEl = reg("view", "main");
+  const footEl = reg("foot-note", "span");
+  const tooltipEl = reg("tooltip", "div");
+
+  const doc = {
+    body: bodyEl,
+    activeElement: bodyEl,
+    createElement: (tag) => new FakeNode(tag.toLowerCase()),
+    createElementNS: (_ns, tag) => new FakeNode(tag.toLowerCase()),
+    createTextNode: (text) => new FakeNode("#text", String(text)),
+    getElementById: (id) => byId.get(id) ?? walk(bodyEl).find((n) => n.id === id) ?? null,
+    querySelector: (sel) => bodyEl.querySelector(sel),
+    querySelectorAll: (sel) => bodyEl.querySelectorAll(sel),
+  };
+
+  const winListeners = new Map();
+  const location = { protocol: "http:", hash };
+  const history = {
+    replaceState(_state, _title, url) {
+      location.hash = String(url);
+    },
+  };
+  const win = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    addEventListener(type, fn) {
+      const list = winListeners.get(type) ?? [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+    dispatch(type) {
+      for (const fn of winListeners.get(type) ?? []) fn({ type });
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+  win.parent = win;
+  win.window = win;
+
+  const timers = new Set();
+  const ctx = vm.createContext({
+    window: win,
+    self: win,
+    document: doc,
+    location,
+    history,
+    navigator: { clipboard: { writeText: async () => {} } },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    CSS: { escape: (s) => String(s).replace(/[^\w-]/g, "\\$&") },
+    URLSearchParams,
+    AbortController,
+    DOMException,
+    fetch: fetchImpl,
+    setTimeout: (fn, ms) => {
+      const t = setTimeout(() => {
+        timers.delete(t);
+        fn();
+      }, ms);
+      timers.add(t);
+      return t;
+    },
+    clearTimeout: (t) => {
+      timers.delete(t);
+      clearTimeout(t);
+    },
+    requestAnimationFrame: (fn) => fn(0),
+    console,
+  });
+
+  vm.runInContext(getAppBundle(), ctx);
+
+  return {
+    viewEl,
+    statusEl,
+    scopeEl,
+    rangeEl,
+    agentEl,
+    tabsEl,
+    pulseWrapEl,
+    pulseEl,
+    footEl,
+    tooltipEl,
+    location,
+    navigateHash(nextHash) {
+      location.hash = nextHash;
+      win.dispatch("hashchange");
+    },
+    cleanup() {
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+    },
+  };
+}
+
+const flushMicrotasks = () => new Promise((r) => setTimeout(r, 15));
+
+test("behavioral: failed initial /api/dashboard (503) unblocks Traces tab omitting time_range_hours (#636)", async () => {
+  const calls = [];
+  const dashDeferred = makeDeferred();
+  const traceRow = {
+    trace_id: "trace-503-ok",
+    start_ts: "2026-12-21T10:00:00Z",
+    last_ts: "2026-12-21T10:00:02Z",
+    duration_ms: 2000,
+    events: 4,
+    error_events: 0,
+    agents: "coder",
+  };
+  const app = bootStandaloneApp({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return dashDeferred.promise;
+      if (String(url).startsWith("api/traces")) return makeResponse(200, { data: [traceRow] });
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    // While initial /api/dashboard is still pending, /api/traces MUST be deferred.
+    assert.deepEqual(calls, ["api/dashboard?"]);
+    assert.match(app.viewEl.textContent, /Loading traces/);
+
+    // Initial /api/dashboard fails with a non-auth 503:
+    dashDeferred.resolve(makeResponse(503, { error: "Server busy" }));
+    await flushMicrotasks();
+
+    // Traces tab immediately runs /api/traces WITHOUT time_range_hours (server uses BQAA_DEFAULT_HOURS) and renders rows.
+    const traceCalls = calls.filter((u) => u.startsWith("api/traces"));
+    assert.equal(traceCalls.length, 1);
+    assert.ok(!traceCalls[0].includes("time_range_hours="), `expected omitted time_range_hours, got ${traceCalls[0]}`);
+    assert.match(app.viewEl.textContent, /trace-503-ok/);
+    assert.match(app.statusEl.textContent, /Load failed: Server busy/);
+
+    // Toggling "errors only" refetches /api/traces?errors_only=1 (still omitting time_range_hours).
+    const cb = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "checkbox");
+    assert.ok(cb, "errors-only checkbox must be rendered");
+    cb.checked = true;
+    cb.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(calls.at(-1), "api/traces?errors_only=1");
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: signing in on #view=traces with BQAA_DEFAULT_HOURS=6 defers traces until default range arrives (#636)", async () => {
+  const calls = [];
+  const postLoginDash = makeDeferred();
+  let dashCount = 0;
+  const end = new Date("2026-12-21T12:00:00Z");
+  const start6h = new Date(end.getTime() - 6 * 3_600_000);
+  const dash6h = mockDashboard(start6h, end, "hour", null);
+
+  const app = bootStandaloneApp({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith("api/dashboard")) {
+        dashCount++;
+        if (dashCount === 1) return makeResponse(401, { error: "Unauthorized" });
+        return postLoginDash.promise;
+      }
+      if (u === "auth/login") return makeResponse(204, undefined);
+      if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.deepEqual(calls, ["api/dashboard?"]);
+    assert.match(app.viewEl.textContent, /Sign in/);
+
+    // Enter token and submit login:
+    const input = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+    const btn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+    assert.ok(input && btn);
+    input.value = "s3cret";
+    input.dispatchEvent({ type: "input" });
+    btn.click();
+    await flushMicrotasks();
+
+    // Sign-in form is torn down & input wiped immediately, while /api/traces stays deferred until dashboard returns 6h.
+    assert.equal(input.value, "", "plaintext token input must be cleared immediately on login");
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+    assert.equal(
+      calls.filter((u) => u.startsWith("api/traces")).length,
+      0,
+      "must not fire 168h /api/traces before dashboard supplies BQAA_DEFAULT_HOURS",
+    );
+
+    // Dashboard returns 6h window -> single /api/traces?time_range_hours=6 request fires.
+    postLoginDash.resolve(makeResponse(200, { data: dash6h }));
+    await flushMicrotasks();
+    const traceCalls = calls.filter((u) => u.startsWith("api/traces"));
+    assert.deepEqual(traceCalls, ["api/traces?time_range_hours=6"]);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: hash range change while first #agent=coder load is pending or failed (503) preserves agent=coder (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const start72h = new Date(end.getTime() - 72 * 3_600_000);
+  const dash72hCoder = mockDashboard(start72h, end, "hour", "coder");
+
+  // Case A: range change while the first load is still in flight
+  {
+    const calls = [];
+    const firstDash = makeDeferred();
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=24&agent=coder",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (calls.length === 1) return firstDash.promise;
+        return makeResponse(200, { data: dash72hCoder });
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.deepEqual(calls, ["api/dashboard?time_range_hours=24&agent=coder"]);
+      app.navigateHash("#view=overview&range=72&agent=coder");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(calls.length, 2);
+      assert.equal(
+        calls[1],
+        "api/dashboard?time_range_hours=72&agent=coder",
+        "changing hash range while first load is pending must preserve agent=coder",
+      );
+      assert.match(app.location.hash, /agent=coder/);
+      assert.equal(app.agentEl.value, "coder");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Case B: range change after the first load failed with 503
+  {
+    const calls = [];
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=24&agent=coder",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (calls.length === 1) return makeResponse(503, { error: "Server busy" });
+        return makeResponse(200, { data: dash72hCoder });
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.deepEqual(calls, ["api/dashboard?time_range_hours=24&agent=coder"]);
+      assert.match(app.statusEl.textContent, /Load failed: Server busy/);
+      app.navigateHash("#view=overview&range=72&agent=coder");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(calls.length, 2);
+      assert.equal(
+        calls[1],
+        "api/dashboard?time_range_hours=72&agent=coder",
+        "changing hash range after first load failed with 503 must preserve agent=coder",
+      );
+      assert.match(app.location.hash, /agent=coder/);
+    } finally {
+      app.cleanup();
+    }
+  }
+});
+
+test("behavioral: late pre-login trace 401/429 cannot overwrite signed-in view and hash clears pendingAgent & traceCard (#636)", async () => {
+  // Part A: delayed pre-login /api/traces 401 cannot overwrite signed-in Overview, and hash clears pendingAgent while gated.
+  {
+    const calls = [];
+    const lateTrace = makeDeferred();
+    let dashCount = 0;
+    const end = new Date("2026-12-21T12:00:00Z");
+    const start24h = new Date(end.getTime() - 24 * 3_600_000);
+    const dash24hAll = mockDashboard(start24h, end, "hour", null);
+
+    const app = bootStandaloneApp({
+      hash: "#view=traces&range=24&agent=coder",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u.startsWith("api/traces")) return lateTrace.promise;
+        if (u.startsWith("api/dashboard")) {
+          dashCount++;
+          if (dashCount === 1) return makeResponse(401, { error: "Unauthorized" });
+          return makeResponse(200, { data: dash24hAll });
+        }
+        if (u === "auth/login") return makeResponse(204, undefined);
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+      assert.ok(calls.some((u) => u === "api/traces?time_range_hours=24&agent=coder"));
+
+      const callsBeforeHash = calls.length;
+      app.navigateHash("#view=overview&range=24");
+      await flushMicrotasks();
+      assert.equal(calls.length, callsBeforeHash, "hashchange while gated must not fire an unauthenticated refresh");
+
+      const input = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const btn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      input.value = "s3cret";
+      input.dispatchEvent({ type: "input" });
+      btn.click();
+      await flushMicrotasks();
+      assert.equal(calls.at(-1), "api/dashboard?time_range_hours=24");
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+      lateTrace.resolve(makeResponse(401, { error: "Unauthorized" }));
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+      assert.equal(app.statusEl.textContent, "");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Part B: opening a trace waterfall, hitting 401 on Ask (leaving traceCard open behind Sign-in),
+  // changing scope via hash while Sign-in is open, and signing in must clear the stale trace waterfall.
+  {
+    const end = new Date("2026-12-21T12:00:00Z");
+    const start24h = new Date(end.getTime() - 24 * 3_600_000);
+    const dash24h = mockDashboard(start24h, end, "hour", null);
+    const traceRow = {
+      trace_id: "trace-old-scope",
+      start_ts: "2026-12-21T10:00:00Z",
+      last_ts: "2026-12-21T10:00:02Z",
+      duration_ms: 2000,
+      events: 2,
+      error_events: 0,
+      agents: "coder",
+    };
+    const traceEvents = [
+      {
+        timestamp: "2026-12-21T10:00:00Z",
+        event_type: "AGENT_STARTING",
+        agent: "coder",
+        span_id: "sp1",
+        parent_span_id: null,
+        latency_ms: null,
+      },
+      {
+        timestamp: "2026-12-21T10:00:02Z",
+        event_type: "AGENT_COMPLETED",
+        agent: "coder",
+        span_id: "sp1",
+        parent_span_id: null,
+        latency_ms: 2000,
+      },
+    ];
+    const app = bootStandaloneApp({
+      hash: "#view=traces&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith("api/dashboard")) return makeResponse(200, { data: dash24h });
+        if (u.startsWith("api/traces")) return makeResponse(200, { data: [traceRow] });
+        if (u.startsWith("api/trace?")) return makeResponse(200, { data: traceEvents, truncated: false });
+        if (u === "api/ask") return makeResponse(401, { error: "Unauthorized" });
+        if (u === "auth/login") return makeResponse(204, undefined);
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      // 1. Open trace waterfall on Traces tab:
+      const traceBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.title === "trace-old-scope");
+      assert.ok(traceBtn, "trace button must render");
+      traceBtn.click();
+      await flushMicrotasks();
+      assert.ok(walk(app.viewEl).some((n) => n.id === "trace-card"), "trace waterfall card must open");
+
+      // 2. Switch to Ask tab (traceCard remains in state scoped to view="traces") and submit a question
+      //    that hits 401 -> opens Sign-in WITHOUT clearing traceCard.
+      const askTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      assert.ok(askTab);
+      askTab.click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      const askBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      assert.ok(askInput && askBtn);
+      askInput.value = "top errors?";
+      askInput.dispatchEvent({ type: "input" });
+      askBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+
+      // 3. While Sign-in is open, navigate hash to a different Traces scope (#view=traces&range=72)
+      //    -> MUST invalidate the stale traceCard so it does not reappear on Traces after sign-in.
+      app.navigateHash("#view=traces&range=72");
+      await flushMicrotasks();
+
+      // 4. Sign in -> signed-in Traces view must NOT resurrect the stale trace-old-scope waterfall.
+      const input = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const btn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      input.value = "s3cret";
+      input.dispatchEvent({ type: "input" });
+      btn.click();
+      await flushMicrotasks();
+      assert.ok(!walk(app.viewEl).some((n) => n.id === "trace-card"), "stale trace waterfall must be invalidated on scope change during Sign-in");
+      assert.equal(app.statusEl.textContent, "");
+    } finally {
+      app.cleanup();
+    }
+  }
 });
 
 test("strict Ask rejection omits result-bearing step titles in both serialized payload and rendered card (#636)", () => {

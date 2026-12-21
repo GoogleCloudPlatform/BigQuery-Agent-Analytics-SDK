@@ -164,45 +164,84 @@ export function authFailureNote(status: number, bodyError?: string | null, retry
 }
 
 export interface StandaloneAuthOutcome {
-  action: "login" | "banner" | "error";
+  action: "login" | "banner" | "error" | "stale";
   note: string;
 }
+
+export type DashboardLoadStatus = "pending" | "loaded" | "failed";
 
 export interface StandaloneAuthState {
   authRequired: boolean;
   authPromptNote: string;
   pendingAgent: string | undefined;
   authEpoch: number;
+  dashboardLoadStatus: DashboardLoadStatus;
 }
 
-// #636: Defer initial standalone HTTP /api/traces fetch until /api/dashboard
-// returns the server's configured BQAA_DEFAULT_HOURS whenever no explicit
-// range was chosen and no dashboard has loaded yet.
+// #636: Defer initial standalone HTTP /api/traces fetch ONLY while the initial
+// /api/dashboard request is still pending and no explicit range was chosen.
+// Once the first dashboard request fails with a non-auth error (e.g. 503/500),
+// stop deferring so /api/traces can run using the server's configured default
+// window (omitting time_range_hours) instead of staying stuck on "Loading…".
 export function shouldDeferStandaloneTracesFetch(opts: {
   embedded: boolean;
   isHttp: boolean;
   hasLoadedData: boolean;
   rangeTouched: boolean;
+  dashboardLoadStatus: DashboardLoadStatus;
 }): boolean {
-  return !opts.embedded && opts.isHttp && !opts.hasLoadedData && !opts.rangeTouched;
+  return (
+    !opts.embedded &&
+    opts.isHttp &&
+    !opts.hasLoadedData &&
+    !opts.rangeTouched &&
+    opts.dashboardLoadStatus === "pending"
+  );
+}
+
+// Omit time_range_hours on standalone HTTP /api/traces when no explicit range
+// was picked and no dashboard has loaded yet, so the server applies its
+// configured BQAA_DEFAULT_HOURS instead of guessing the HTML preset (168h).
+export function resolveStandaloneTracesHours(opts: {
+  embedded: boolean;
+  isHttp: boolean;
+  hasLoadedData: boolean;
+  rangeTouched: boolean;
+  currentHours: number;
+}): number | null {
+  if (!opts.embedded && opts.isHttp && !opts.hasLoadedData && !opts.rangeTouched) {
+    return null;
+  }
+  return opts.currentHours;
+}
+
+export interface HashAgentResolution {
+  changed: boolean;
+  selectValue?: string;
+  /** Validated destination hash agent to keep after scheduleRefresh() until <select> adopts it. */
+  pendingAgent: string | undefined;
 }
 
 // #636: Compare hash navigation against the active scope (including any
-// pending #agent=... captured before sign-in), so navigating to a hash without
-// `agent` clears a pending agent even while agentEl still displays "".
+// pending/in-flight #agent=...), AND preserve a validated unknown destination
+// hash agent even when unchanged so changing another filter (e.g. range)
+// before the first dashboard load finishes never drops `#agent=...`.
 export function resolveHashAgentUpdate(
   hashAgent: string,
   activeAgent: string,
   knownOptions: readonly string[],
-): { changed: boolean; selectValue?: string; pendingAgent?: string; clearPending: boolean } {
-  if (hashAgent === activeAgent) return { changed: false, clearPending: false };
+): HashAgentResolution {
+  const validUnknown = hashAgent !== "" && !knownOptions.includes(hashAgent) && hashAgent.length <= 200;
+  if (hashAgent === activeAgent) {
+    return { changed: false, pendingAgent: validUnknown ? hashAgent : undefined };
+  }
   if (hashAgent === "" || knownOptions.includes(hashAgent)) {
-    return { changed: true, selectValue: hashAgent, clearPending: true };
+    return { changed: true, selectValue: hashAgent, pendingAgent: undefined };
   }
-  if (hashAgent.length <= 200) {
-    return { changed: true, pendingAgent: hashAgent, clearPending: false };
+  if (validUnknown) {
+    return { changed: true, pendingAgent: hashAgent };
   }
-  return { changed: false, clearPending: false };
+  return { changed: false, pendingAgent: undefined };
 }
 
 export function canOpenLoginPromptForEpoch(state: StandaloneAuthState, requestAuthEpoch: number): boolean {
@@ -231,12 +270,13 @@ export function classifyStandaloneAuthFailure(
 }
 
 // Advances authEpoch on explicit POST /auth/login success so any delayed
-// pre-login 401/429 can never replace the signed-in session, while preserving
-// pendingAgent for the post-login dashboard refresh.
-export function applyStandaloneLoginSuccess(state: StandaloneAuthState): void {
+// pre-login 401/429 can never replace the signed-in session or paint a stale
+// Retry-After banner, while preserving pendingAgent for the post-login refresh.
+export function applyStandaloneLoginSuccess(state: StandaloneAuthState, hasLoadedData = false): void {
   state.authRequired = false;
   state.authPromptNote = "";
   state.authEpoch++;
+  if (!hasLoadedData) state.dashboardLoadStatus = "pending";
 }
 
 // Clears the standalone login gate while preserving pendingAgent (used when a
@@ -254,6 +294,7 @@ export function applyAuthoritativeDashboardData(state: StandaloneAuthState): voi
   state.authRequired = false;
   state.authPromptNote = "";
   state.pendingAgent = undefined;
+  state.dashboardLoadStatus = "loaded";
 }
 
 export function applyStandaloneDashboardFailure(
@@ -265,16 +306,18 @@ export function applyStandaloneDashboardFailure(
   pushedAgent: string | undefined,
   requestAuthEpoch: number = state.authEpoch,
 ): StandaloneAuthOutcome {
+  const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
+  if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
+    return { action: "stale", note: "" };
+  }
   if (pushedAgent !== undefined && state.pendingAgent === undefined) {
     state.pendingAgent = pushedAgent;
   }
-  const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
   if (outcome.action === "login") {
-    if (!canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
-      return { action: "error", note: detail };
-    }
     state.authRequired = true;
     state.authPromptNote = outcome.note;
+  } else if (!hasLoadedData) {
+    state.dashboardLoadStatus = "failed";
   }
   return outcome;
 }

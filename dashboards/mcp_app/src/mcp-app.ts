@@ -79,7 +79,8 @@ import {
   bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
   authFailureNote, classifyStandaloneAuthFailure, applyStandaloneLoginSuccess,
   applyStandaloneDashboardSuccess, applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
-  canOpenLoginPromptForEpoch, shouldDeferStandaloneTracesFetch, resolveHashAgentUpdate,
+  canOpenLoginPromptForEpoch, shouldDeferStandaloneTracesFetch, resolveStandaloneTracesHours,
+  resolveHashAgentUpdate,
   renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
@@ -1031,6 +1032,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
     } catch (e) {
       if (op !== exploreOpSeq || (e instanceof DOMException && e.name === "AbortError")) return;
       const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.stale) return;
       if (handled.loginOpened) {
         explore.note = "";
         return;
@@ -1053,6 +1055,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
     } catch (e) {
       if (op !== exploreOpSeq || (e instanceof DOMException && e.name === "AbortError")) return;
       const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.stale) return;
       if (handled.loginOpened) {
         explore.note = "";
         return;
@@ -1248,6 +1251,7 @@ async function submitQuestion(question: string): Promise<void> {
     if (e instanceof DOMException && e.name === "AbortError") return; // cancelled by a scope change
     if (gen === askGen) {
       const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.stale) return;
       askState.note = handled.loginOpened ? "" : `Ask failed: ${handled.message}`;
     }
   } finally {
@@ -1331,8 +1335,18 @@ let tracesGen = 0;
 let tracesAbort: AbortController | null = null;
 let embeddedTracesBusy = false;
 
+function tracesQueryHours(): number | null {
+  return resolveStandaloneTracesHours({
+    embedded,
+    isHttp: location.protocol.startsWith("http"),
+    hasLoadedData: data != null,
+    rangeTouched,
+    currentHours: currentHours(),
+  });
+}
+
 function tracesKey(): string {
-  return `${currentHours()}|${currentAgent()}|${tracesState.errorsOnly}`;
+  return `${tracesQueryHours() ?? "default"}|${currentAgent()}|${tracesState.errorsOnly}`;
 }
 
 function deferInitialTracesFetch(): boolean {
@@ -1341,6 +1355,7 @@ function deferInitialTracesFetch(): boolean {
     isHttp: location.protocol.startsWith("http"),
     hasLoadedData: data != null,
     rangeTouched,
+    dashboardLoadStatus: authState.dashboardLoadStatus,
   });
 }
 
@@ -1397,8 +1412,9 @@ async function fetchTracesList(force = false): Promise<void> {
       tracesAbort?.abort();
       const abort = new AbortController();
       tracesAbort = abort;
+      const hours = tracesQueryHours();
       const q = new URLSearchParams({
-        time_range_hours: String(currentHours()),
+        ...(hours != null ? { time_range_hours: String(hours) } : {}),
         ...(tracesState.errorsOnly ? { errors_only: "1" } : {}),
         ...(agent ? { agent } : {}),
       });
@@ -1418,6 +1434,7 @@ async function fetchTracesList(force = false): Promise<void> {
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
     const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+    if (handled.stale) return;
     if (handled.loginOpened) {
       tracesState.error = null;
       return;
@@ -1620,25 +1637,29 @@ const authState: StandaloneAuthState = {
   authPromptNote: "",
   pendingAgent: HASH_STATE.agent || undefined,
   authEpoch: 0,
+  dashboardLoadStatus: !embedded && location.protocol.startsWith("http") ? "pending" : "loaded",
 };
 
-function handleStandaloneSecondaryAuthError(e: unknown, reqEpoch: number): { loginOpened: boolean; message: string } {
+function handleStandaloneSecondaryAuthError(
+  e: unknown,
+  reqEpoch: number,
+): { loginOpened: boolean; stale: boolean; message: string } {
   const detail = e instanceof Error ? e.message : String(e);
-  if (embedded) return { loginOpened: false, message: detail };
+  if (embedded) return { loginOpened: false, stale: false, message: detail };
   const status = e instanceof HttpError ? e.status : null;
   const retryAfter = e instanceof HttpError ? e.retryAfter : null;
   const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, data != null);
+  if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(authState, reqEpoch)) {
+    return { loginOpened: false, stale: true, message: "" };
+  }
   if (outcome.action === "login") {
-    if (canOpenLoginPromptForEpoch(authState, reqEpoch)) {
-      renderLoginPrompt(outcome.note);
-      return { loginOpened: true, message: "" };
-    }
-    return { loginOpened: false, message: detail };
+    renderLoginPrompt(outcome.note);
+    return { loginOpened: true, stale: false, message: "" };
   }
   if (outcome.action === "banner") {
-    return { loginOpened: false, message: authFailureNote(429, detail, retryAfter) };
+    return { loginOpened: false, stale: false, message: authFailureNote(429, detail, retryAfter) };
   }
-  return { loginOpened: false, message: detail };
+  return { loginOpened: false, stale: false, message: detail };
 }
 
 function resetStandaloneInflightAfterLogin(): void {
@@ -1692,15 +1713,13 @@ window.addEventListener("hashchange", () => {
     currentAgent(),
     [...agentEl.options].map((o) => o.value),
   );
-  let pendingHashAgent: string | undefined;
   if (agentUpd.changed) {
     if (agentUpd.selectValue !== undefined) agentEl.value = agentUpd.selectValue;
-    if (agentUpd.pendingAgent !== undefined) pendingHashAgent = agentUpd.pendingAgent;
     scopeChanged = true;
   }
   if (authState.authRequired) {
-    if (agentUpd.clearPending) authState.pendingAgent = undefined;
-    else if (pendingHashAgent !== undefined) authState.pendingAgent = pendingHashAgent;
+    if (scopeChanged) invalidateTrace();
+    if (agentUpd.changed || agentUpd.pendingAgent !== undefined) authState.pendingAgent = agentUpd.pendingAgent;
     renderTabs();
     renderView();
     return;
@@ -1711,8 +1730,9 @@ window.addEventListener("hashchange", () => {
     invalidateTrace();
     scheduleRefresh();
     // AFTER scheduleRefresh: it clears pendingAgent (local-beats-host-push),
-    // but a hash navigation IS the newest local intent
-    if (pendingHashAgent !== undefined) authState.pendingAgent = pendingHashAgent;
+    // but a hash navigation IS the newest local intent (including preserving
+    // an unchanged unknown #agent=... across a range change before load).
+    if (agentUpd.pendingAgent !== undefined) authState.pendingAgent = agentUpd.pendingAgent;
   }
 });
 
@@ -1943,7 +1963,7 @@ function renderLoginPrompt(initialNote?: string): void {
     btn.disabled = true;
     const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
     if (res.ok) {
-      applyStandaloneLoginSuccess(authState);
+      applyStandaloneLoginSuccess(authState, data != null);
       resetStandaloneInflightAfterLogin();
       loginDraft = "";
       input.value = "";
@@ -1987,6 +2007,7 @@ async function refresh(): Promise<void> {
   }
   const seq = ++refreshSeq;
   const reqEpoch = authState.authEpoch;
+  if (!embedded && data == null) authState.dashboardLoadStatus = "pending";
   inflightAbort?.abort();
   const abort = new AbortController();
   inflightAbort = abort;
@@ -2034,6 +2055,7 @@ async function refresh(): Promise<void> {
       const status = e instanceof HttpError ? e.status : null;
       const retryAfter = e instanceof HttpError ? e.retryAfter : null;
       const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, data != null, pushed, reqEpoch);
+      if (outcome.action === "stale") return;
       if (outcome.action === "login") {
         renderLoginPrompt(outcome.note);
         return;
@@ -2043,6 +2065,7 @@ async function refresh(): Promise<void> {
         statusEl.classList.add("error");
         return;
       }
+      if (data == null && currentView === "traces") renderView();
     } else if (pushed !== undefined && authState.pendingAgent === undefined) {
       authState.pendingAgent = pushed;
     }
@@ -2373,6 +2396,7 @@ async function showTrace(traceId: string): Promise<void> {
     if (gen !== traceGen || traceCard?.traceId !== traceId) return;
     if (err instanceof DOMException && err.name === "AbortError") return;
     const handled = handleStandaloneSecondaryAuthError(err, reqEpoch);
+    if (handled.stale) return;
     if (handled.loginOpened) {
       traceCard = null;
       return;
