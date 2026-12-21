@@ -2,7 +2,8 @@
 
 A community dashboard for the agent events that the open-source
 [BigQuery Agent Analytics SDK](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK)
-(Apache-2.0) writes to BigQuery.
+(Apache-2.0) writes to BigQuery. This is not an officially supported Google
+product.
 
 It shows:
 
