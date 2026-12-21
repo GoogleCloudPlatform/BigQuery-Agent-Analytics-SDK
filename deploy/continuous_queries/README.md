@@ -36,7 +36,9 @@ error detection, and alerting in real time.
    and `BT_APP_PROFILE`. The app profile must use single-cluster routing and low
    request priority, and target a cluster in the dataset's region.
    `realtime_error_analysis.sql` also needs `REMOTE_MODEL`, a remote model in
-   that dataset (the file header shows the `CREATE MODEL`).
+   that dataset, created over `CONNECTION_ID`, a Cloud resource connection in
+   the same location (the file header shows the `CREATE MODEL`, and the global
+   endpoint to use in regions such as `asia-south1`).
 3. Run with the continuous flag:
 
 ```bash

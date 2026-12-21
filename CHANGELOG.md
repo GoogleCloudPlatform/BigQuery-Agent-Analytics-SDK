@@ -71,6 +71,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Real-time error analysis asks for JSON and skips failed calls (#856)** —
+  `deploy/continuous_queries/realtime_error_analysis.sql` called
+  `AI.GENERATE_TEXT` with no options, so an empty, truncated (default
+  1024-token cap, which thinking tokens also use) or prose-wrapped reply
+  stored a row with NULL category, severity and action, and a failed call
+  did the same. The call now passes `model_params` with
+  `response_mime_type: application/json`, a response schema with the
+  category and severity values, and a larger output cap, and rows whose
+  `status` reports an error are skipped. The header and README also list the
+  `REGION` and `CONNECTION_ID` placeholders, the same-location requirement and
+  the global endpoint for regions such as `asia-south1`.
+
 - **Embedding index keeps response-only events' text (#845)** —
   `EmbeddingSearchClient.build_embeddings_index()` kept events whose content
   has only a `response` (no `text_summary`), but stored and embedded their
