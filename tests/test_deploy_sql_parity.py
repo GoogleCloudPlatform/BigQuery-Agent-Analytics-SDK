@@ -456,10 +456,10 @@ def _assert_realtime_error_analysis(sql):
   # A failed call leaves result empty and the error in status.
   assert re.match(
       r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
-      r"\s+AND\s+classified\.result\s+IS\s+NOT\s+NULL\s*;",
+      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''\s*;",
       code[close + 1 :],
       re.IGNORECASE,
-  ), "skip rows whose status reports a failed call or that have no result"
+  ), "skip rows whose status reports a failed call or whose result is blank"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")

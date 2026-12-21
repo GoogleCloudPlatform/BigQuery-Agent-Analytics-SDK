@@ -34,7 +34,7 @@
 --   DATASET       — BigQuery dataset
 --   REGION        — the dataset's location (for example us or asia-south1)
 --   CONNECTION_ID — Cloud resource connection in REGION; its service
---                   account needs the Vertex AI User role
+--                   account needs roles/aiplatform.user
 --   REMOTE_MODEL  — remote model name in that dataset
 --
 -- One-time setup (run before starting the continuous query):
@@ -138,7 +138,8 @@ FROM
     )
   ) AS classified
 -- A failed call returns an error in status and no result, and a blocked
--- or cut-off reply can succeed with no result; skip both instead of
--- storing a row with NULL category, severity and action. Skipped errors
--- stay in agent_events, which remains the system of record.
-WHERE classified.status = '' AND classified.result IS NOT NULL;
+-- or cut-off reply can succeed with a NULL or blank result; skip those
+-- instead of storing a row with NULL category, severity and action
+-- (TRIM of a NULL result is NULL, so this also drops NULL results).
+-- Skipped errors stay in agent_events, which remains the system of record.
+WHERE classified.status = '' AND TRIM(classified.result) <> '';
