@@ -23,9 +23,12 @@ import { fileURLToPath } from "node:url";
 import { withScope } from "../src/ca.js";
 import { mockDashboard } from "../src/mock.js";
 import {
+  applyStandaloneDashboardFailure,
+  applyStandaloneDashboardSuccess,
   authFailureNote,
   bucketLabel,
   chartCard,
+  classifyStandaloneAuthFailure,
   dataTable,
   delegationSubtitle,
   deltaChip,
@@ -295,6 +298,55 @@ test("authFailureNote surfaces Retry-After guidance on 429 and detects auth thro
   assert.match(authFailureNote(429, null, null), /retry shortly/i);
   assert.equal(authFailureNote(401, "Invalid token", null), "Invalid token");
   assert.equal(authFailureNote(401, null, null), "Invalid token — try again.");
+});
+
+test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 429, and preserves pendingAgent (#636)", () => {
+  const throttleMsg = "Too many failed authentication attempts — retry shortly.";
+
+  // 1. Initial load (no loaded data) with #agent=coder hits 429 -> prompts sign-in,
+  //    preserves pendingAgent, and clears authRequired once a subsequent 200 arrives.
+  const state = { authRequired: false, authPromptNote: "", pendingAgent: "coder" };
+  const pushed1 = state.pendingAgent;
+  state.pendingAgent = undefined;
+  const o1 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "30", false, pushed1);
+  assert.equal(o1.action, "login");
+  assert.equal(o1.note, "Too many failed authentication attempts — retry in 30s.");
+  assert.equal(state.authRequired, true);
+  assert.equal(state.authPromptNote, o1.note);
+  assert.equal(state.pendingAgent, "coder", "initial #agent must survive a 429 on first load");
+
+  // Wait past Retry-After, then an authenticated GET /api/dashboard returns 200:
+  const pushed2 = state.pendingAgent;
+  state.pendingAgent = undefined;
+  assert.equal(pushed2, "coder");
+  applyStandaloneDashboardSuccess(state);
+  assert.equal(state.authRequired, false, "200 dashboard response must clear authRequired instead of staying stuck on Sign in");
+  assert.equal(state.authPromptNote, "");
+
+  // 2. Shared-IP 429 during refresh with already-loaded data keeps dashboard visible (banner, not login card).
+  const o2 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "45", true, undefined);
+  assert.equal(o2.action, "banner");
+  assert.equal(o2.note, "Too many failed authentication attempts — retry in 45s. Showing previously loaded data.");
+  assert.equal(state.authRequired, false, "shared-IP 429 must not wipe an already-loaded dashboard");
+
+  // 3. True 401 with loaded data still forces Sign in and preserves any pending agent push.
+  const o3 = applyStandaloneDashboardFailure(state, 401, "Unauthorized", null, true, "billing");
+  assert.equal(o3.action, "login");
+  assert.equal(o3.note, "");
+  assert.equal(state.authRequired, true);
+  assert.equal(state.pendingAgent, "billing", "pending agent must survive a 401 before sign-in");
+
+  // 4. Non-auth 500 error leaves authRequired untouched while preserving pending agent.
+  applyStandaloneDashboardSuccess(state);
+  state.pendingAgent = undefined;
+  const o4 = applyStandaloneDashboardFailure(state, 500, "BigQuery timeout", null, false, "analyst");
+  assert.equal(o4.action, "error");
+  assert.equal(state.authRequired, false);
+  assert.equal(state.pendingAgent, "analyst");
+
+  // 5. /api/traces 429 classification mirrors dashboard behavior (login when no data, banner when loaded).
+  assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", false).action, "login");
+  assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", true).action, "banner");
 });
 
 test("strict Ask rejection omits result-bearing step titles in both serialized payload and rendered card (#636)", () => {

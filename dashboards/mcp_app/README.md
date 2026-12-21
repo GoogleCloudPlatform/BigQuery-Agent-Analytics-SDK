@@ -59,7 +59,7 @@ Light and dark themes are both first-class.
 npm install
 npm run build            # bundles the UI into dist/mcp-app.html (single file)
 
-# Mock mode — no GCP needed (also the default when BQAA_PROJECT is unset):
+# Mock mode — no GCP needed (also the default outside production when BQAA_PROJECT is unset):
 BQAA_MOCK=1 npm run serve
 
 # Against BigQuery (uses Application Default Credentials):
@@ -70,7 +70,7 @@ The MCP endpoint is `http://localhost:3001/mcp` (override with `PORT`).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `BQAA_PROJECT` | — | GCP project (unset ⇒ mock mode) |
+| `BQAA_PROJECT` | — | GCP project (unset ⇒ mock mode outside production; exits fast when `NODE_ENV=production` unless `BQAA_MOCK=1`/`true`) |
 | `BQAA_DATASET` | `agent_analytics` | Dataset containing agent_events |
 | `BQAA_TABLE` | `agent_events` | Event table |
 | `BQAA_MOCK` | — | `1` or `true` forces deterministic sample data |

@@ -374,6 +374,21 @@ function stripWindowCols<T extends Record<string, any>>(row: T): T {
   return out as T;
 }
 
+// Code-point string comparison matching BigQuery's UTF-8 ORDER BY (unlike
+// localeCompare, whose ICU collation can invert mixed-case/underscore ties).
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
 export function compareWorstTool(a: ToolStatRow, b: ToolStatRow): number {
   const rateA = a.total_calls > 0 ? a.failures / a.total_calls : a.fail_rate_pct / 100;
   const rateB = b.total_calls > 0 ? b.failures / b.total_calls : b.fail_rate_pct / 100;
@@ -382,8 +397,8 @@ export function compareWorstTool(a: ToolStatRow, b: ToolStatRow): number {
     b.fail_rate_pct - a.fail_rate_pct ||
     b.failures - a.failures ||
     b.total_calls - a.total_calls ||
-    (a.tool_name ?? "").localeCompare(b.tool_name ?? "") ||
-    (a.tool_origin ?? "").localeCompare(b.tool_origin ?? "")
+    compareCodePoints(a.tool_name ?? "", b.tool_name ?? "") ||
+    compareCodePoints(a.tool_origin ?? "", b.tool_origin ?? "")
   );
 }
 
@@ -421,8 +436,8 @@ export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals:
       (a, b) =>
         (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) ||
         b.total_calls - a.total_calls ||
-        (a.tool_name ?? "").localeCompare(b.tool_name ?? "") ||
-        (a.tool_origin ?? "").localeCompare(b.tool_origin ?? ""),
+        compareCodePoints(a.tool_name ?? "", b.tool_name ?? "") ||
+        compareCodePoints(a.tool_origin ?? "", b.tool_origin ?? ""),
     )[0];
   const worst = [...rows].sort(compareWorstTool)[0];
   return {

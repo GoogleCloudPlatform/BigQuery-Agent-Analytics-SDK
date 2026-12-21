@@ -614,7 +614,7 @@ interface AskScope {
 
 async function ask(question: string, history: AskExchange[], scope: AskScope, signal?: AbortSignal): Promise<AskResult> {
   if (CONFIG.caDisabled) {
-    throw new Error("Conversational analytics is disabled on this deployment (BQAA_CA_DISABLED=1)");
+    throw new Error("Conversational analytics is disabled on this deployment (BQAA_CA_DISABLED)");
   }
   // #7(r7): normalize the scope BEFORE the mock/live branch so sample answers
   // are scope-consistent instead of fixed-30-day data under the user's label

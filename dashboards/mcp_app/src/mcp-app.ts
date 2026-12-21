@@ -74,20 +74,17 @@ class HttpError extends Error {
   }
 }
 
-function isUnauthorized(message: string): boolean {
-  return /unauthorized|401/i.test(message);
-}
-
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
   bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
-  authFailureNote, isAuthThrottleMessage, renderAskExchangeCard,
+  authFailureNote, classifyStandaloneAuthFailure, applyStandaloneDashboardSuccess, applyStandaloneDashboardFailure,
+  renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
   setViewKeyProvider,
 } from "./ui.js";
-import type { HBarRow, Col, ChartData } from "./ui.js";
+import type { HBarRow, Col, ChartData, StandaloneAuthState } from "./ui.js";
 // ---------------------------------------------------------------- views (primitives live in ui.ts)
 
 // ---------------------------------------------------------------- views
@@ -807,7 +804,7 @@ function currentHours(): number {
 let inflightAgent: string | undefined;
 
 function currentAgent(): string {
-  if (pendingAgent !== undefined) return pendingAgent; // queued, newest intent
+  if (authState.pendingAgent !== undefined) return authState.pendingAgent; // queued, newest intent
   if (inflightAgent !== undefined) return inflightAgent; // running refresh's scope
   return agentEl.value; // published, authoritative
 }
@@ -1378,17 +1375,35 @@ async function fetchTracesList(force = false): Promise<void> {
       });
       const res = await fetch(`api/traces?${q}`, { headers: authHeaders(), signal: abort.signal });
       const body: any = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
       rows = validateTraceListRows(body?.data);
     } else {
       rows = mockTracesList(currentHours(), tracesState.errorsOnly, agent);
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
+    applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = key;
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
-    tracesState.error = e instanceof Error ? e.message : String(e);
+    const detail = e instanceof Error ? e.message : String(e);
+    const status = e instanceof HttpError ? e.status : null;
+    const retryAfter = e instanceof HttpError ? e.retryAfter : null;
+    if (!embedded) {
+      const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, data != null);
+      if (outcome.action === "login") {
+        tracesState.error = null;
+        renderLoginPrompt(outcome.note);
+        return;
+      }
+      if (outcome.action === "banner") {
+        tracesState.error = authFailureNote(429, detail, retryAfter);
+        tracesState.rows = null;
+        tracesState.key = key;
+        return;
+      }
+    }
+    tracesState.error = detail;
     tracesState.rows = null;
     tracesState.key = key; // #1(r13): the error ANSWERS this key — it must not refetch itself
   } finally {
@@ -1580,8 +1595,12 @@ let data: DashboardData | null = null;
 const initialView = VIEWS.find((v) => v.id === HASH_STATE.view)?.id;
 let currentView: (typeof VIEWS)[number]["id"] = initialView ?? "overview";
 const embedded = window.parent !== window;
-// agent filter arriving via a share link, applied on the first fetch
-let pendingAgent: string | undefined = HASH_STATE.agent || undefined;
+// Token sign-in & pending share-link/host agent state (#17, #636).
+const authState: StandaloneAuthState = {
+  authRequired: false,
+  authPromptNote: "",
+  pendingAgent: HASH_STATE.agent || undefined,
+};
 
 let syncingHash = false;
 function syncHash(): void {
@@ -1637,7 +1656,7 @@ window.addEventListener("hashchange", () => {
     scheduleRefresh();
     // AFTER scheduleRefresh: it clears pendingAgent (local-beats-host-push),
     // but a hash navigation IS the newest local intent
-    if (pendingHashAgent !== undefined) pendingAgent = pendingHashAgent;
+    if (pendingHashAgent !== undefined) authState.pendingAgent = pendingHashAgent;
   }
 });
 
@@ -1687,7 +1706,7 @@ function renderView(): void {
   hideTooltip();
   updateScopeNotice();
   mainEl.replaceChildren();
-  if (authRequired) {
+  if (authState.authRequired) {
     renderLoginPrompt(); // #17: survives resize-triggered re-renders
     return;
   }
@@ -1712,6 +1731,7 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
+  applyStandaloneDashboardSuccess(authState); // #636: clear auth gate once a 200 dashboard succeeds
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
@@ -1842,13 +1862,11 @@ async function fetchStandalone(
 // Token sign-in for protected servers: the token is exchanged for an HttpOnly
 // cookie via POST /auth/login and never appears in a URL. The prompt is app
 // STATE (#17) — a resize/re-render rebuilds it instead of erasing it.
-let authRequired = false;
 let loginDraft = ""; // #15: a half-typed token survives resize re-renders
-let authPromptNote = "";
 
 function renderLoginPrompt(initialNote?: string): void {
-  authRequired = true;
-  if (initialNote !== undefined) authPromptNote = initialNote;
+  authState.authRequired = true;
+  if (initialNote !== undefined) authState.authPromptNote = initialNote;
   statusEl.textContent = "";
   statusEl.classList.remove("error");
   mainEl.classList.remove("loading");
@@ -1864,19 +1882,18 @@ function renderLoginPrompt(initialNote?: string): void {
     loginDraft = input.value;
   });
   const btn = el("button", "run-btn", "Sign in");
-  const note = el("div", "sub", authPromptNote);
+  const note = el("div", "sub", authState.authPromptNote);
   const submit = async (): Promise<void> => {
     btn.disabled = true;
     const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
     if (res.ok) {
-      authRequired = false;
+      applyStandaloneDashboardSuccess(authState);
       loginDraft = "";
-      authPromptNote = "";
       void refresh();
     } else {
       btn.disabled = false;
-      authPromptNote = res.error ?? "Invalid token — try again.";
-      note.textContent = authPromptNote;
+      authState.authPromptNote = res.error ?? "Invalid token — try again.";
+      note.textContent = authState.authPromptNote;
     }
   };
   btn.addEventListener("click", () => void submit());
@@ -1917,8 +1934,8 @@ async function refresh(): Promise<void> {
   const hours = currentHours(); // #18: honor a non-preset effective window
   // #6(r5): a pushed scope is authoritative — "" is the explicit all-agents
   // sentinel and must CLEAR a previously selected agent, not defer to it
-  const pushed = pendingAgent;
-  pendingAgent = undefined;
+  const pushed = authState.pendingAgent;
+  authState.pendingAgent = undefined;
   const agent = pushed !== undefined ? pushed || undefined : agentEl.value || undefined;
   inflightAgent = agent ?? ""; // #1(r24): the consumed scope stays visible to currentAgent()
   mainEl.classList.add("loading");
@@ -1951,16 +1968,23 @@ async function refresh(): Promise<void> {
     setData(d);
   } catch (e) {
     if (seq !== refreshSeq || (e instanceof DOMException && e.name === "AbortError")) return;
+    inflightAgent = undefined;
     const detail = e instanceof Error ? e.message : String(e);
     if (!embedded) {
-      if (e instanceof HttpError && e.status === 429 && isAuthThrottleMessage(detail)) {
-        renderLoginPrompt(authFailureNote(429, detail, e.retryAfter));
+      const status = e instanceof HttpError ? e.status : null;
+      const retryAfter = e instanceof HttpError ? e.retryAfter : null;
+      const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, data != null, pushed);
+      if (outcome.action === "login") {
+        renderLoginPrompt(outcome.note);
         return;
       }
-      if ((e instanceof HttpError && e.status === 401) || isUnauthorized(detail)) {
-        renderLoginPrompt("");
+      if (outcome.action === "banner") {
+        statusEl.textContent = outcome.note;
+        statusEl.classList.add("error");
         return;
       }
+    } else if (pushed !== undefined && authState.pendingAgent === undefined) {
+      authState.pendingAgent = pushed;
     }
     statusEl.textContent = data
       ? `Refresh failed: ${detail} — showing previously loaded data`
@@ -2368,7 +2392,7 @@ let refreshDebounce: ReturnType<typeof setTimeout> | undefined;
 function scheduleRefresh(): void {
   refreshSeq++; // stale publication is dead from this instant
   inflightAbort?.abort(); // standalone work stops before the debounce, too
-  pendingAgent = undefined; // #3(r8): a LOCAL choice outranks any queued host push
+  authState.pendingAgent = undefined; // #3(r8): a LOCAL choice outranks any queued host push
   inflightAgent = undefined; // #1(r24): and outranks the superseded refresh's scope
   exploreSpecChanged(); // #15(r9): Explore results computed under the old scope are stale
   tracesGen++; // the trace-explorer list belongs to the old scope too
@@ -2451,7 +2475,7 @@ if (embedded) {
       }
       // promote the pushed scope so curated tabs match the widget; an absent
       // agent filter means ALL agents and must clear any previous selection
-      pendingAgent = payload.spec.filters?.agent ?? "";
+      authState.pendingAgent = payload.spec.filters?.agent ?? "";
       currentView = "explore";
       renderTabs();
       renderView();

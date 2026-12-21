@@ -523,6 +523,9 @@ test("auth throttle bounded-map eviction prefers non-throttled buckets over acti
     await failFrom("203.0.113.52", 5);
     await failFrom("203.0.113.53", 5);
     assert.equal((await tryValidFrom("203.0.113.1")).status, 204, "oldest lockout is evicted once cap is filled with active lockouts");
+    for (const ip of ["203.0.113.51", "203.0.113.52", "203.0.113.53"]) {
+      assert.equal((await tryValidFrom(ip)).status, 429, `eviction must retain newer active lockout for ${ip}`);
+    }
   } finally {
     await stopServer(srv);
   }
@@ -531,6 +534,7 @@ test("auth throttle bounded-map eviction prefers non-throttled buckets over acti
 test("BQAA_TEST_AUTH_MAX_IPS is refused in production builds (#636)", async () => {
   const srv = startServer({
     NODE_ENV: "production",
+    BQAA_HOST: "127.0.0.1",
     BQAA_MOCK: "true",
     BQAA_TEST_AUTH_MAX_IPS: "5",
   });
@@ -547,6 +551,7 @@ test("boolean env flags accept both '1' and 'true' consistently (#636)", async (
   // 1. BQAA_MOCK=true allows production boot without BQAA_PROJECT, and BQAA_CA_DISABLED=true disables Ask
   const srvProd = startServer({
     NODE_ENV: "production",
+    BQAA_HOST: "127.0.0.1",
     BQAA_MOCK: "true",
     BQAA_CA_DISABLED: "true",
   });

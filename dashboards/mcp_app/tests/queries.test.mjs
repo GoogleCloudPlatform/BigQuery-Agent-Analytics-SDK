@@ -857,6 +857,57 @@ test("tool window totals disambiguate identical tool names across origins (#636)
   }
 });
 
+test("JS fallback tool tiebreaks match SQL UTF-8 code-point order on mixed-case and underscore ties (#636)", () => {
+  // Under ICU/en-US localeCompare(), "search" sorts before "Search"; BigQuery
+  // UTF-8 ORDER BY (and SQLite BINARY) orders ASCII code points: 'S' (83) < '_' (95) < 's' (115).
+  const tiedNames = [
+    { tool_name: "search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "_search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "Search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackNames = extractToolStats(tiedNames);
+
+  const tiedOrigins = [
+    { tool_name: "fetch", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "fetch", tool_origin: "_mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "fetch", tool_origin: "MCP", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackOrigins = extractToolStats(tiedOrigins);
+
+  const toolsSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).tools;
+  const outerSelect = toolsSql.slice(toolsSql.lastIndexOf("\n    SELECT\n"));
+  const runSql = (rows) => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE grouped (
+          tool_name TEXT, tool_origin TEXT, total_calls INTEGER, failures INTEGER,
+          fail_rate_ratio REAL, fail_rate_pct REAL, avg_latency_ms REAL, p95_latency_ms REAL
+        );
+      `);
+      const ins = db.prepare("INSERT INTO grouped VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      for (const r of rows) {
+        ins.run(r.tool_name, r.tool_origin, r.total_calls, r.failures, r.failures / r.total_calls, r.fail_rate_pct, r.avg_latency_ms, r.p95_latency_ms);
+      }
+      return extractToolStats(db.prepare(outerSelect).all()).totals;
+    } finally {
+      db.close();
+    }
+  };
+
+  const sqlNames = runSql(tiedNames);
+  assert.equal(fallbackNames.totals.slowest_tool, "Search");
+  assert.equal(fallbackNames.totals.worst_tool, "Search");
+  assert.equal(fallbackNames.totals.slowest_tool, sqlNames.slowest_tool);
+  assert.equal(fallbackNames.totals.worst_tool, sqlNames.worst_tool);
+
+  const sqlOrigins = runSql(tiedOrigins);
+  assert.equal(fallbackOrigins.totals.slowest_tool_origin, "MCP");
+  assert.equal(fallbackOrigins.totals.worst_tool_origin, "MCP");
+  assert.equal(fallbackOrigins.totals.slowest_tool_origin, sqlOrigins.slowest_tool_origin);
+  assert.equal(fallbackOrigins.totals.worst_tool_origin, sqlOrigins.worst_tool_origin);
+});
+
 test("HITL SQL handles NULL-agent requests, same-timestamp pairs, and cross-invocation isolation (#636)", () => {
   const ts = (sec) => new Date(Date.parse("2026-08-06T00:00:00Z") + sec * 1000).toISOString();
 

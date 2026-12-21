@@ -163,6 +163,62 @@ export function authFailureNote(status: number, bodyError?: string | null, retry
   return (bodyError ?? "").trim() || "Invalid token — try again.";
 }
 
+export interface StandaloneAuthOutcome {
+  action: "login" | "banner" | "error";
+  note: string;
+}
+
+export interface StandaloneAuthState {
+  authRequired: boolean;
+  authPromptNote: string;
+  pendingAgent: string | undefined;
+}
+
+// #636: Shared standalone auth/throttle decision logic so a shared-IP 429 does
+// not wipe an already-loaded dashboard, while initial/stale-cookie 429s prompt
+// with Retry-After guidance and clear cleanly once a subsequent 200 succeeds.
+export function classifyStandaloneAuthFailure(
+  status: number | null,
+  detail: string,
+  retryAfter: string | null,
+  hasLoadedData: boolean,
+): StandaloneAuthOutcome {
+  if (status === 429 && isAuthThrottleMessage(detail)) {
+    const note = authFailureNote(429, detail, retryAfter);
+    return hasLoadedData
+      ? { action: "banner", note: `${note} Showing previously loaded data.` }
+      : { action: "login", note };
+  }
+  if (status === 401 || /unauthorized|401/i.test(detail)) {
+    return { action: "login", note: "" };
+  }
+  return { action: "error", note: detail };
+}
+
+export function applyStandaloneDashboardSuccess(state: StandaloneAuthState): void {
+  state.authRequired = false;
+  state.authPromptNote = "";
+}
+
+export function applyStandaloneDashboardFailure(
+  state: StandaloneAuthState,
+  status: number | null,
+  detail: string,
+  retryAfter: string | null,
+  hasLoadedData: boolean,
+  pushedAgent: string | undefined,
+): StandaloneAuthOutcome {
+  if (pushedAgent !== undefined && state.pendingAgent === undefined) {
+    state.pendingAgent = pushedAgent;
+  }
+  const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
+  if (outcome.action === "login") {
+    state.authRequired = true;
+    state.authPromptNote = outcome.note;
+  }
+  return outcome;
+}
+
 // ---------------------------------------------------------------- DOM utils
 
 export function el<K extends keyof HTMLElementTagNameMap>(
