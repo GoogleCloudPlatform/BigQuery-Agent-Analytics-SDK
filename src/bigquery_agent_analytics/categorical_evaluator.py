@@ -74,7 +74,7 @@ from pydantic import Field
 from pydantic import model_validator
 
 from bigquery_agent_analytics._defaults import DEFAULT_ENDPOINT
-from bigquery_agent_analytics._defaults import resolve_ai_generate_endpoint
+from bigquery_agent_analytics._defaults import resolve_ai_generate_endpoint  # noqa: F401 – re-export
 from bigquery_agent_analytics.evaluators import _escape_sql_quoted
 from bigquery_agent_analytics.evaluators import _finite_float
 from bigquery_agent_analytics.evaluators import _whole_int

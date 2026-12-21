@@ -80,7 +80,8 @@ def _resolve_endpoint_for_dataframe(
 class BigFramesEvaluator:
   """Evaluate agent sessions using BigFrames + AI.GENERATE.
 
-  In ``asia-south1``, short Gemini 3.x names use the global publisher URL.
+  In ``asia-south1``, short Gemini 3 and later names use the global
+  publisher URL.
 
   Wraps ``bigframes.pandas.read_gbq`` for data loading and
   ``bigframes.bigquery.ai.generate`` for LLM evaluation with
