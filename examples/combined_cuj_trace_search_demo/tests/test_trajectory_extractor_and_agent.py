@@ -840,13 +840,13 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertIn("order_id=ORD-8841", refund_tokens)
         self.assertIn("error_code=CARD_EXPIRED", refund_tokens)
         self.assertIn("ok=False", refund_tokens)
-        # Priority tail keys (error_code, ok, ...) follow the other fields, so
-        # head/tail clamping keeps them; later tail keys may follow ok.
+        # Priority tail keys follow other fields and retain sorted key order,
+        # so error_code precedes ok without constraining intervening keys.
         order_at = refund_tokens.index("order_id=ORD-8841")
-        self.assertLess(
-            order_at, refund_tokens.index("error_code=CARD_EXPIRED")
-        )
-        self.assertLess(order_at, refund_tokens.index("ok=False"))
+        error_at = refund_tokens.index("error_code=CARD_EXPIRED")
+        ok_at = refund_tokens.index("ok=False")
+        self.assertLess(order_at, error_at)
+        self.assertLess(error_at, ok_at)
       self.assertEqual(scn2["error_summary"], "CARD_EXPIRED")
       self.assertEqual(scn3["error_summary"], scn2["error_summary"])
       scn2_agent = agent_by_id[scn2_id]
@@ -855,13 +855,13 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       scn3_prefix = "Great news -- your refund has been processed"
       self.assertRegex(scn2_agent, rf"^{re.escape(scn2_prefix)}")
       self.assertNotIn("refund has been processed", scn2_agent.lower())
-      self.assertRegex(scn2_agent, r"\bORD-8841\b")
+      self.assertRegex(scn2_agent, r"(?<![\w-])ORD-8841(?![\w-])")
       self.assertRegex(
           scn3_agent,
           rf"^{re.escape(scn3_prefix)}",
       )
       self.assertNotIn("card_expired", scn3_agent.lower())
-      self.assertRegex(scn3_agent, r"\bORD-8841\b")
+      self.assertRegex(scn3_agent, r"(?<![\w-])ORD-8841(?![\w-])")
       self.assertNotEqual(scn2_agent, scn3_agent)
       scn5 = next(
           t
