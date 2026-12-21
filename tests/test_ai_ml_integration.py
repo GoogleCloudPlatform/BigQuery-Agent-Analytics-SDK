@@ -925,6 +925,36 @@ class TestEmbeddingSearchClient:
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  async def test_build_embeddings_index_falls_back_to_response_text(
+      self, mock_client, embedding_model
+  ):
+    """Response-only events are stored and embedded with their response."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        **kwargs,
+    )
+    mock_client.query.return_value.result.return_value = None
+
+    assert await client.build_embeddings_index() is True
+
+    sql = " ".join(mock_client.query.call_args.args[0].split())
+    summary = "JSON_EXTRACT_SCALAR(e.content, '$.text_summary')"
+    fallback = (
+        "COALESCE( JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),"
+        " JSON_EXTRACT_SCALAR(e.content, '$.response') )"
+    )
+    # The row filter, the stored content and the embedded text all read
+    # the same value, so a row the filter keeps never embeds NULL.
+    assert f"{fallback} as content" in sql
+    assert sql.count(summary) == sql.count(fallback)
+    if embedding_model is None:
+      assert f"AI.EMBED( {fallback}," in sql
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
   @pytest.mark.parametrize(
       "source_table,embeddings_table",
       [
