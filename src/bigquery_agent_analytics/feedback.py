@@ -848,7 +848,7 @@ async def _semantic_drift(
     )
   if failed_production_count:
     logger.warning(
-        "Skipped %d production question(s) whose embedding failed in"
+        "Skipped %d production row(s) whose embedding failed in"
         " semantic drift; coverage may be lower than it really is.",
         failed_production_count,
     )
