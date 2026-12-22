@@ -794,7 +794,7 @@ function exploreSpecChanged(): void {
 let effectiveHours: number | null = null;
 
 function currentHours(): number {
-  return effectiveHours ?? Number(rangeEl.value);
+  return effectiveHours ?? (Number(rangeEl.value) || 168);
 }
 
 // #1(r24): the ACTIVE agent scope — a pending share-link/host agent outranks
@@ -1442,7 +1442,7 @@ async function fetchTracesList(force = false, staleRetried = false): Promise<voi
     applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = key;
-    if (wasGated && !embedded && data == null) void refresh();
+    if (wasGated && !embedded && inflightAgent === undefined) void refresh();
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
     const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
@@ -1706,12 +1706,37 @@ function resetStandaloneInflightAfterLogin(): void {
   if (traceCard && !traceCard.events && !traceCard.error) traceCard = null;
 }
 
+const DEFAULT_RANGE_VALUE = "";
+function isPresetRange(val: string): boolean {
+  return val !== DEFAULT_RANGE_VALUE && [...rangeEl.options].some((o) => o.value === val);
+}
+function ensureServerDefaultOption(label = "Server default"): void {
+  let opt = [...rangeEl.options].find((o) => o.value === DEFAULT_RANGE_VALUE);
+  if (!opt) {
+    opt = el("option", undefined, label) as HTMLOptionElement;
+    opt.value = DEFAULT_RANGE_VALUE;
+    if (rangeEl.firstChild && typeof rangeEl.insertBefore === "function") {
+      rangeEl.insertBefore(opt, rangeEl.firstChild);
+    } else {
+      rangeEl.appendChild(opt);
+    }
+  } else {
+    opt.textContent = label;
+  }
+  rangeEl.value = DEFAULT_RANGE_VALUE;
+}
+function clearServerDefaultOption(): void {
+  const opt = [...rangeEl.options].find((o) => o.value === DEFAULT_RANGE_VALUE);
+  opt?.remove();
+}
+
 let syncingHash = false;
 function syncHash(): void {
   if (embedded) return; // hash state is for shareable browser URLs
   const q = new URLSearchParams();
   q.set("view", currentView);
-  q.set("range", rangeEl.value);
+  const shareRange = standaloneQueryHours() != null && isPresetRange(rangeEl.value) ? rangeEl.value : "";
+  if (shareRange) q.set("range", shareRange);
   const activeAgent = currentAgent();
   if (activeAgent) q.set("agent", activeAgent);
   syncingHash = true;
@@ -1732,7 +1757,8 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range && state.range !== rangeEl.value && [...rangeEl.options].some((o) => o.value === state.range)) {
+  if (state.range && state.range !== rangeEl.value && isPresetRange(state.range)) {
+    clearServerDefaultOption();
     rangeEl.value = state.range;
     rangeTouched = true;
     effectiveHours = null;
@@ -1849,11 +1875,15 @@ function setData(d: DashboardData): void {
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
   // reflect the data's actual window in the range control when it matches a
   // preset; otherwise remember it so widget/trace/ask queries stay in sync
-  if ([...rangeEl.options].some((o) => o.value === String(hours))) {
+  if (isPresetRange(String(hours))) {
+    clearServerDefaultOption();
     rangeEl.value = String(hours);
     effectiveHours = null;
   } else {
     effectiveHours = hours;
+    if (!embedded && location.protocol.startsWith("http")) {
+      ensureServerDefaultOption(`Server default (${hours} h)`);
+    }
   }
   scopeEl.replaceChildren();
   scopeEl.appendChild(el("span", "pill", d.meta.source === "mock" ? "sample data" : d.meta.source));
@@ -1965,7 +1995,7 @@ async function fetchStandalone(
     if (!body?.data?.overview) throw new Error("malformed dashboard payload");
     return body.data as DashboardData;
   }
-  const h = hours ?? Number(rangeEl.value);
+  const h = hours ?? (Number(rangeEl.value) || 168);
   const end = new Date();
   const start = new Date(end.getTime() - h * 3_600_000);
   return mockDashboard(start, end, h <= 72 ? "hour" : "day", agent ?? null);
@@ -1975,6 +2005,7 @@ async function fetchStandalone(
 // cookie via POST /auth/login and never appears in a URL. The prompt is app
 // STATE (#17) — a resize/re-render rebuilds it instead of erasing it.
 let loginDraft = ""; // #15: a half-typed token survives resize re-renders
+let loginInflight = false;
 
 function renderLoginPrompt(initialNote?: string): void {
   authState.authRequired = true;
@@ -1994,21 +2025,28 @@ function renderLoginPrompt(initialNote?: string): void {
     loginDraft = input.value;
   });
   const btn = el("button", "run-btn", "Sign in");
+  btn.disabled = loginInflight;
   const note = el("div", "sub", authState.authPromptNote);
   const submit = async (): Promise<void> => {
+    if (loginInflight || btn.disabled) return;
+    loginInflight = true;
     btn.disabled = true;
-    const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
-    if (res.ok) {
-      applyStandaloneLoginSuccess(authState, data != null);
-      resetStandaloneInflightAfterLogin();
-      loginDraft = "";
-      input.value = "";
-      renderView();
-      void refresh();
-    } else {
-      btn.disabled = false;
-      authState.authPromptNote = res.error ?? "Invalid token — try again.";
-      note.textContent = authState.authPromptNote;
+    try {
+      const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
+      if (res.ok) {
+        applyStandaloneLoginSuccess(authState, data != null);
+        resetStandaloneInflightAfterLogin();
+        loginDraft = "";
+        input.value = "";
+        renderView();
+        void refresh();
+      } else {
+        btn.disabled = false;
+        authState.authPromptNote = res.error ?? "Invalid token — try again.";
+        note.textContent = authState.authPromptNote;
+      }
+    } finally {
+      loginInflight = false;
     }
   };
   btn.addEventListener("click", () => void submit());
@@ -2050,8 +2088,16 @@ async function refresh(staleRetried = false): Promise<void> {
 
   const hours = currentHours(); // #18: honor a non-preset effective window
   // #6(r5): a pushed scope is authoritative — "" is the explicit all-agents
-  // sentinel and must CLEAR a previously selected agent, not defer to it
-  const pushed = authState.pendingAgent;
+  // sentinel and must CLEAR a previously selected agent, not defer to it.
+  // If a replacement refresh aborts an earlier in-flight refresh (e.g., signing
+  // in while the initial #agent=... load is still pending), carry inflightAgent
+  // forward so the filter is not silently dropped when agentEl is still empty.
+  const pushed =
+    authState.pendingAgent !== undefined
+      ? authState.pendingAgent
+      : inflightAgent !== undefined && inflightAgent !== agentEl.value
+        ? inflightAgent
+        : undefined;
   authState.pendingAgent = undefined;
   const agent = pushed !== undefined ? pushed || undefined : agentEl.value || undefined;
   inflightAgent = agent ?? ""; // #1(r24): the consumed scope stays visible to currentAgent()
@@ -2120,7 +2166,10 @@ async function refresh(staleRetried = false): Promise<void> {
       : `Load failed: ${detail}`;
     statusEl.classList.add("error");
   } finally {
-    if (seq === refreshSeq) mainEl.classList.remove("loading");
+    if (seq === refreshSeq) {
+      mainEl.classList.remove("loading");
+      inflightAgent = undefined;
+    }
   }
 }
 
@@ -2559,7 +2608,14 @@ rangeEl.addEventListener("change", () => {
         [...agentEl.options].map((o) => o.value),
       ).pendingAgent
     : undefined;
-  rangeTouched = true;
+  const picked = rangeEl.value;
+  if (isPresetRange(picked)) {
+    clearServerDefaultOption();
+    rangeEl.value = picked;
+    rangeTouched = true;
+  } else {
+    rangeTouched = false;
+  }
   effectiveHours = null; // user picked a preset — it wins
   invalidateTrace();
   scheduleRefresh();
@@ -2590,9 +2646,13 @@ new ResizeObserver(() => {
 }).observe(mainEl);
 
 // share-link state: restore the time range before the first fetch
-if (HASH_STATE.range && [...rangeEl.options].some((o) => o.value === HASH_STATE.range)) {
+if (HASH_STATE.range && isPresetRange(HASH_STATE.range)) {
   rangeEl.value = HASH_STATE.range;
   rangeTouched = true;
+} else if (!embedded && location.protocol.startsWith("http")) {
+  // Until the user picks a preset or the server supplies BQAA_DEFAULT_HOURS,
+  // show "Server default" instead of misreporting the 168h HTML preset.
+  ensureServerDefaultOption();
 }
 
 renderTabs();
