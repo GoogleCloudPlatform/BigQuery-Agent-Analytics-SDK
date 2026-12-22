@@ -577,6 +577,12 @@ def test_resume_docs_target_only_appends_start_timestamp():
   session_header = _sql_comment_text(
       _read_required(directory / "session_scoring.sql")
   )
+  realtime_code = _without_full_line_comments(
+      _read_required(directory / "realtime_error_analysis.sql")
+  )
+  session_code = _without_full_line_comments(
+      _read_required(directory / "session_scoring.sql")
+  )
 
   for documentation in (readme, realtime_header, session_header):
     assert "APPENDS(..., CURRENT_TIMESTAMP())" in documentation
@@ -592,6 +598,8 @@ def test_resume_docs_target_only_appends_start_timestamp():
   assert "CURRENT_TIMESTAMP() AS ingested_at" in readme
   assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_header
   assert "CURRENT_TIMESTAMP() AS ingested_at" in session_header
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_code
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in session_code
   assert "MAX(analyzed_at)" in readme
 
 

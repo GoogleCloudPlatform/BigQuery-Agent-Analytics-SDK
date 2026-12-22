@@ -45,10 +45,10 @@ error detection, and alerting in real time.
    (the SQL header shows the full `CREATE MODEL` statement). The global
    endpoint may process the error text outside the dataset's region, so check
    your data-residency requirements first. Events whose classification call
-   fails (for example quota errors or a blocked reply) are not written to
-   `error_analysis`; they stay in `agent_events`, which remains the system of
-   record, so an empty `error_analysis` window can also mean the classifier
-   was failing.
+   fails or returns a NULL, blank, or invalid/non-JSON result (for example a
+   quota error or blocked reply) are not written to `error_analysis`; they stay
+   in `agent_events`, which remains the system of record, so an empty
+   `error_analysis` window can also mean the classifier was failing.
 3. Run with the continuous flag:
 
 ```bash
@@ -71,6 +71,15 @@ accurate checkpoint for all four templates. Do not infer the checkpoint from
 inside the source table's time travel window. Starting earlier avoids gaps but
 can reprocess rows; use an idempotent sink or deduplicate the sink when
 replaying an overlapping interval.
+
+```sql
+SELECT continuous_query_info.output_watermark
+FROM `PROJECT.region-REGION.INFORMATION_SCHEMA.JOBS`
+WHERE job_id = 'JOB_ID';
+```
+
+For `pubsub_alerting.sql`, subscribers should deduplicate replayed alerts on
+`session_id`, `timestamp`, and `event_type`.
 
 ## Files
 

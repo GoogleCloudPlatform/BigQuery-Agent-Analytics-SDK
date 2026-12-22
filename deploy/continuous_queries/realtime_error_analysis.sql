@@ -150,8 +150,8 @@ FROM
     )
   ) AS classified
 -- A failed call returns an error in status and no result, and a blocked
--- or cut-off reply can succeed with a NULL or blank result; skip those
--- instead of storing a row with NULL category, severity and action
+-- or cut-off reply can succeed with a NULL, blank, or invalid/non-JSON result;
+-- skip those instead of storing a row with NULL category, severity and action
 -- (TRIM of a NULL result is NULL, so this also drops NULL results).
 -- Skipped errors stay in agent_events, which remains the system of record.
 WHERE
