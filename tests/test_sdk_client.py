@@ -1651,7 +1651,11 @@ class TestEvaluateCategoricalEndpoint:
 
   @pytest.mark.parametrize(
       "client_endpoint",
-      ["proj.ds.my_model", "gemini-2.5-pro", _VERTEX_ENDPOINT_URL],
+      [
+          "proj.ds.my_model",
+          "gemini-2.5-pro",
+          _VERTEX_ENDPOINT_URL.rsplit("/", 1)[0] + "/gemini-3.8-pro",
+      ],
   )
   def test_explicit_default_overrides_client(self, client_endpoint):
     """An explicit endpoint wins even when it equals the config default."""
@@ -1664,11 +1668,12 @@ class TestEvaluateCategoricalEndpoint:
         bq_client=mock_bq,
         endpoint=client_endpoint,
     )
-    config = _make_categorical_config(endpoint="gemini-3.8-flash")
+    default_endpoint = _make_categorical_config().endpoint
+    config = _make_categorical_config(endpoint=default_endpoint)
     client.evaluate_categorical(config=config)
 
     sql = mock_bq.query.call_args[0][0]
-    assert "gemini-3.8-flash" in sql
+    assert default_endpoint in sql
     assert client_endpoint not in sql
 
 

@@ -3041,7 +3041,10 @@ class Client:
 
     Args:
         config: Categorical evaluation configuration with metric
-            definitions and allowed categories.
+            definitions and allowed categories. An explicit ``endpoint``
+            overrides the client's endpoint, even when set to the default.
+            If omitted, it inherits the client's endpoint unless that is a
+            legacy BQML model reference, in which case the default is used.
         filters: Optional trace filters.
         dataset: Optional events table override: one table name in this
             client's dataset, or a wildcard read such as
