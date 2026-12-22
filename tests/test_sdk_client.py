@@ -1614,7 +1614,7 @@ class TestEvaluateCategoricalEndpoint:
     assert "gemini-2.0-flash" in sql
 
   def test_config_default_uses_client_endpoint(self):
-    """When config.endpoint is the default, client.endpoint should be
+    """When config.endpoint is omitted, client.endpoint should be
     used (if it is not a legacy ref)."""
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = iter([])
@@ -1649,9 +1649,16 @@ class TestEvaluateCategoricalEndpoint:
     sql = mock_bq.query.call_args[0][0]
     assert _VERTEX_ENDPOINT_URL in sql
 
-  def test_explicit_default_overrides_legacy_client(self):
-    """Explicitly setting config.endpoint='gemini-3.8-flash' should
-    override even a legacy client endpoint."""
+  @pytest.mark.parametrize(
+      "client_endpoint",
+      [
+          "proj.ds.my_model",
+          "gemini-2.5-pro",
+          _VERTEX_ENDPOINT_URL.rsplit("/", 1)[0] + "/gemini-3.8-pro",
+      ],
+  )
+  def test_explicit_default_overrides_client(self, client_endpoint):
+    """An explicit endpoint wins even when it equals the config default."""
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = iter([])
     client = Client(
@@ -1659,17 +1666,15 @@ class TestEvaluateCategoricalEndpoint:
         dataset_id="ds",
         verify_schema=False,
         bq_client=mock_bq,
-        endpoint="proj.ds.my_model",
+        endpoint=client_endpoint,
     )
-    # Explicitly set — but same as default value.
-    # The precedence logic treats this as "not explicitly set" so
-    # it falls back to the legacy guard, which returns the default.
-    config = _make_categorical_config(endpoint="gemini-3.8-flash")
-    report = client.evaluate_categorical(config=config)
+    default_endpoint = _make_categorical_config().endpoint
+    config = _make_categorical_config(endpoint=default_endpoint)
+    client.evaluate_categorical(config=config)
 
     sql = mock_bq.query.call_args[0][0]
-    assert "gemini-3.8-flash" in sql
-    assert "proj.ds.my_model" not in sql
+    assert default_endpoint in sql
+    assert client_endpoint not in sql
 
 
 class TestEvaluateCategoricalDataset:
@@ -2444,7 +2449,9 @@ class TestEvaluateCategoricalPersistence:
 
     mock_bq.query.side_effect = query_side_effect
 
+    client.endpoint = "gemini-2.5-pro"
     config = _make_categorical_config(
+        endpoint=_make_categorical_config().endpoint,
         persist_results=True,
         results_table="my_results",
     )
@@ -2469,6 +2476,7 @@ class TestEvaluateCategoricalPersistence:
     assert rows[0]["session_id"] == "s1"
     assert rows[0]["metric_name"] == "tone"
     assert rows[0]["category"] == "positive"
+    assert rows[0]["endpoint"] == config.endpoint
 
     assert report.details["persisted"] is True
     assert report.details["persisted_rows"] == 1
