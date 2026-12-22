@@ -157,6 +157,7 @@ def test_bigframes_evaluator_does_not_import_categorical_evaluator() -> None:
     [
         ("from . import categorical_evaluator", True),
         ("from . import categorical_evaluator as categorical", True),
+        ("from .categorical_evaluator import DEFAULT_ENDPOINT", True),
         (
             "from bigquery_agent_analytics import categorical_evaluator",
             True,
