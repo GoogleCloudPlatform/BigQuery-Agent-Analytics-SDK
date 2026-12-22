@@ -159,11 +159,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   distances before applying `top_k`, and rejects invalid query embeddings,
   non-positive recency windows, and invalid numeric arguments before querying
   BigQuery.
-- **`BigQueryAIClient` uses its `connection_id` (#898)** — the client's
+- **AI/ML clients use their `connection_id` (#898)** — `BigQueryAIClient`'s
   connection (or the per-call `generate_text(connection_id=...)` override) is
-  now passed to `AI.GENERATE`, and the client's connection to `AI.EMBED`;
-  before, both were accepted and silently ignored. A non-string connection is
-  rejected and a blank one is treated as unset.
+  now passed to `AI.GENERATE`, and its connection to `AI.EMBED`.
+  `EmbeddingSearchClient` also accepts an optional connection for the
+  `AI.EMBED` index build. A non-string connection is rejected and a blank one
+  is treated as unset.
 - **Response-text extraction skips missing candidates (#631)** —
   `extract_response_text_from_dict()` and the `bqaa_extract_response_text`
   UDF now fall through from a NaN or `pd.NA` candidate to the next key instead
