@@ -360,7 +360,11 @@ class CategoricalEvaluationConfig(BaseModel):
   )
   endpoint: str = Field(
       default=DEFAULT_ENDPOINT,
-      description="Model endpoint for classification.",
+      description=(
+          "Model endpoint for classification. If omitted, evaluate_categorical "
+          "uses the client's endpoint unless it is a legacy BQML model "
+          "reference, in which case it uses the default endpoint."
+      ),
   )
   temperature: float = Field(
       default=0.0,

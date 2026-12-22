@@ -243,9 +243,14 @@ against the configured allowlist.
 
 ### Endpoint precedence
 
-When `config.endpoint` is set, it overrides `Client.endpoint`. This
-matches the existing SDK pattern where evaluator-level config takes
-precedence over client defaults.
+An explicit `config.endpoint` overrides `Client.endpoint`, even when
+you explicitly select the default model. If you omit `config.endpoint`,
+the evaluator inherits `Client.endpoint` unless it is a legacy BQML
+model reference. In that case, the evaluator uses the default model.
+
+When saving a config for later use, call `config.model_dump(exclude_unset=True)`.
+A full `model_dump()` includes default values, so reloading it makes an
+omitted endpoint look explicitly set.
 
 ## Prompting and Validation
 

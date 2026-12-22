@@ -71,6 +71,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`evaluate_categorical` honors an explicitly selected default model
+  (#981)** — When `config.endpoint` is explicitly set to the default
+  model, the evaluation uses and records that model even if the client
+  specifies a different model or a Vertex AI endpoint URL.
+  Use `model_dump(exclude_unset=True)` when saving a config to preserve
+  the distinction between omitted and explicitly set endpoints.
+
 - **Hardened `PerformanceEvaluator` batch, threshold, and JSON handling
   (#983)** — `PerformanceEvaluator.evaluate_batch()` now rejects invalid
   `concurrency` values (booleans, non-integers, and values below `1`, such as
