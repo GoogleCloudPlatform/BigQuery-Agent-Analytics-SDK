@@ -953,11 +953,23 @@ df["prompt"] = prompt_prefix + df["trace_text"]
 result = bbq.ai.generate(
     df["prompt"],
     endpoint=endpoint,
+    connection_id=connection_id,
+    model_params=model_params,
     output_schema={"score": "INT64", "justification": "STRING"}
 )
+df["generated"] = result
+cached = df[["session_id", "generated"]].cache()
+result = cached["generated"].struct.explode()
 ```
 
-Returns `bigframes.DataFrame` that can be displayed directly in Jupyter notebooks.
+`AI.GENERATE` returns a struct `Series`, not a `DataFrame`. The evaluator caches
+that Series with `session_id` before exploding it, which avoids repeating model
+inference for each projected field. Returned frames retain `status` so callers
+can distinguish valid empty values from per-row inference failures. Constructor
+identifiers and integer limits are validated before SQL construction; session ID
+literals are GoogleSQL-escaped. Optional `days`, `location`, and `model_params`
+settings control the input window, query location, endpoint resolution, and model
+request. The result can be displayed directly in Jupyter notebooks.
 
 ### 4.14 `context_graph.py` — Property Graph & World-Change Detection
 
@@ -1744,7 +1756,11 @@ class TestTraceEvaluator:
 
 ### 13.4 BigFrames SQL Construction Note
 
-`bigframes_evaluator.py` constructs SQL with inline f-string interpolation for session IDs rather than parameterized queries. This is a known limitation — the values come from the SDK's own query results, not user input, but it deviates from the parameterized query pattern used elsewhere.
+`bigframes_evaluator.py` constructs SQL with inline interpolation because
+BigFrames `read_gbq` does not expose query parameters on this path. Project,
+dataset, and table identifiers use the SDK's identifier validators; integer
+limits are checked as positive whole numbers; and session IDs are escaped with
+the shared GoogleSQL string-literal escaper before interpolation.
 
 ---
 

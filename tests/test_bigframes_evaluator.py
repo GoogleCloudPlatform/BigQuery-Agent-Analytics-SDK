@@ -71,6 +71,31 @@ class TestBigFramesEvaluatorInit:
     )
     assert ev.table_id == "custom_events"
 
+  def test_generation_options(self):
+    model_params = {"generationConfig": {"temperature": 0}}
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        model_params=model_params,
+        location=" asia-south1 ",
+    )
+    assert ev.model_params is model_params
+    assert ev.location == "asia-south1"
+
+  @pytest.mark.parametrize(
+      ("argument", "value"),
+      [
+          ("project_id", "proj`x"),
+          ("dataset_id", "ds.name"),
+          ("table_id", "events` WHERE TRUE"),
+      ],
+  )
+  def test_rejects_unsafe_identifiers(self, argument, value):
+    kwargs = {"project_id": "proj", "dataset_id": "ds"}
+    kwargs[argument] = value
+    with pytest.raises(ValueError, match=argument):
+      BigFramesEvaluator(**kwargs)
+
 
 def _install_mock_bigframes():
   """Creates mock bigframes modules in sys.modules.
@@ -103,6 +128,7 @@ def _generated_endpoint(
     endpoint=DEFAULT_ENDPOINT,
     dataframe_location=None,
     fallback_location=None,
+    explicit_location=None,
 ):
   """Runs one evaluator method and returns its generated endpoint."""
   modules, mock_bpd, mock_bbq = _install_mock_bigframes()
@@ -133,13 +159,17 @@ def _generated_endpoint(
               "primary_success": [True],
               "key_topics": [["test"]],
               "summary": ["done"],
+              "status": [""],
           }
       )
   )
 
   with patch.dict(sys.modules, modules):
     evaluator = BigFramesEvaluator(
-        project_id="proj", dataset_id="ds", endpoint=endpoint
+        project_id="proj",
+        dataset_id="ds",
+        endpoint=endpoint,
+        location=explicit_location,
     )
     getattr(evaluator, method_name)()
 
@@ -157,7 +187,7 @@ class _FakeTextSeries:
 
 
 class _FakeDataFrame:
-  """Minimal DataFrame stub supporting column assignment, selection, and cache."""
+  """Minimal frame stub supporting assignment, selection, and caching."""
 
   def __init__(
       self,
@@ -357,8 +387,17 @@ class TestBigFramesEvaluatorEvaluate:
 
     assert endpoint == DEFAULT_ENDPOINT
 
+  def test_explicit_location_precedes_dataframe_location(self):
+    endpoint, _ = _generated_endpoint(
+        "evaluate_sessions",
+        explicit_location="asia-south1",
+        dataframe_location="US",
+    )
+
+    assert endpoint.endswith("/models/gemini-3.8-flash")
+
   def test_evaluate_sessions(self):
-    """Test evaluate_sessions unpacks struct Series and forwards connection_id."""
+    """It unpacks the struct Series and forwards connection_id."""
     modules, mock_bpd, mock_bbq = _install_mock_bigframes()
 
     mock_df = _FakeDataFrame(
@@ -395,6 +434,7 @@ class TestBigFramesEvaluatorEvaluate:
       assert gen_args[0] is mock_df["prompt"]
       assert gen_kwargs["endpoint"] == "gemini-2.5-pro"
       assert gen_kwargs["connection_id"] == "us.my-conn"
+      assert gen_kwargs["model_params"] is None
       assert "output_schema" in gen_kwargs
       schema = gen_kwargs["output_schema"]
       assert "score" in schema
@@ -408,9 +448,94 @@ class TestBigFramesEvaluatorEvaluate:
       assert mock_result.cache_called
       assert mock_result.struct.explode_called
       assert mock_result.call_order == ["cache", "explode"]
-      assert out.columns == ["session_id", "score", "justification"]
+      assert out.columns == [
+          "session_id",
+          "score",
+          "justification",
+          "status",
+      ]
       assert out["session_id"] == ["s1", "s2"]
       assert out["score"] == [8, 9]
+      assert out["status"] == ["", ""]
+
+  def test_evaluate_query_filters_days_and_uses_content_fallbacks(self):
+    modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1"],
+            "trace_text": _FakeTextSeries(["trace"]),
+        }
+    )
+    mock_bpd.read_gbq.return_value = mock_df
+    mock_bbq.ai.generate.return_value = _FakeStructSeries(
+        {
+            "score": [8],
+            "justification": ["good"],
+            "status": [""],
+        }
+    )
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      ev.evaluate_sessions(max_sessions=12, days=3)
+
+    query = mock_bpd.read_gbq.call_args.args[0]
+    assert "INTERVAL 3 DAY" in query
+    assert "ORDER BY MAX(timestamp) DESC" in query
+    assert "LIMIT 12" in query
+    assert "$.text_summary" in query
+    assert "$.response" in query
+    assert "$.tool" in query
+
+  @pytest.mark.parametrize(
+      ("argument", "value"),
+      [
+          ("max_sessions", True),
+          ("max_sessions", 1.5),
+          ("max_sessions", 0),
+          ("days", False),
+          ("days", 2.5),
+          ("days", -1),
+      ],
+  )
+  def test_evaluate_rejects_invalid_limits(self, argument, value):
+    modules, _, _ = _install_mock_bigframes()
+    kwargs = {argument: value}
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      with pytest.raises(ValueError, match=argument):
+        ev.evaluate_sessions(**kwargs)
+
+  def test_forwards_model_params_and_read_location(self):
+    modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1"],
+            "trace_text": _FakeTextSeries(["trace"]),
+        }
+    )
+    mock_bpd.read_gbq.return_value = mock_df
+    mock_bbq.ai.generate.return_value = _FakeStructSeries(
+        {
+            "score": [8],
+            "justification": ["good"],
+            "status": [""],
+        }
+    )
+    model_params = {"generationConfig": {"temperature": 0}}
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(
+          project_id="proj",
+          dataset_id="ds",
+          model_params=model_params,
+          location="US",
+      )
+      ev.evaluate_sessions()
+
+    assert mock_bpd.read_gbq.call_args.kwargs == {}
+    assert mock_bpd.options.bigquery.location == "US"
+    assert mock_bbq.ai.generate.call_args.kwargs["model_params"] is model_params
 
   def test_evaluate_sessions_default_connection_id_none(self):
     """Test evaluate_sessions passes connection_id=None when unset."""
@@ -490,6 +615,7 @@ class TestBigFramesEvaluatorFacets:
       assert gen_args[0] is mock_df["prompt"]
       assert gen_kwargs["endpoint"] == "gemini-2.5-pro"
       assert gen_kwargs["connection_id"] == "us.facet-conn"
+      assert gen_kwargs["model_params"] is None
       assert "output_schema" in gen_kwargs
       schema = gen_kwargs["output_schema"]
       assert "goal_categories" in schema
@@ -515,9 +641,10 @@ class TestBigFramesEvaluatorFacets:
           "primary_success",
           "key_topics",
           "summary",
+          "status",
       ]
       assert "full_response" not in out.columns
-      assert "status" not in out.columns
+      assert out["status"] == ["", ""]
       assert out["session_id"] == ["s1", "s2"]
 
   def test_extract_facets_no_session_ids(self):
@@ -571,6 +698,68 @@ class TestBigFramesEvaluatorFacets:
       assert mock_result.struct.explode_called
       assert mock_result.call_order == ["cache", "explode"]
       assert out["session_id"] == ["s1"]
+
+  def test_extract_facets_orders_and_does_not_limit_explicit_ids(self):
+    modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["customer/order 1's"],
+            "transcript": _FakeTextSeries(["trace"]),
+        }
+    )
+    mock_bpd.read_gbq.return_value = mock_df
+    mock_bbq.ai.generate.return_value = _FakeStructSeries(
+        {
+            "goal_categories": [[]],
+            "outcome": ["success"],
+            "satisfaction": ["high"],
+            "friction_types": [[]],
+            "session_type": ["qa"],
+            "agent_effectiveness": [9],
+            "primary_success": [True],
+            "key_topics": [[]],
+            "summary": ["done"],
+            "status": [""],
+        }
+    )
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      ev.extract_facets(
+          session_ids=["customer/order 1's"],
+          max_sessions=1,
+          days=7,
+      )
+
+    query = mock_bpd.read_gbq.call_args.args[0]
+    assert "customer/order 1\\'s" in query
+    assert "INTERVAL 7 DAY" in query
+    assert "ORDER BY MAX(timestamp) DESC" in query
+    assert "LIMIT" not in query
+
+  @pytest.mark.parametrize(
+      ("argument", "value"),
+      [
+          ("max_sessions", "10"),
+          ("max_sessions", -1),
+          ("days", True),
+          ("days", 0),
+      ],
+  )
+  def test_extract_facets_rejects_invalid_limits(self, argument, value):
+    modules, _, _ = _install_mock_bigframes()
+    kwargs = {argument: value}
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      with pytest.raises(ValueError, match=argument):
+        ev.extract_facets(**kwargs)
+
+  def test_extract_facets_rejects_non_string_session_id(self):
+    modules, _, _ = _install_mock_bigframes()
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      with pytest.raises(ValueError, match="session_ids"):
+        ev.extract_facets(session_ids=[123])
 
   @pytest.mark.parametrize("session_ids", [[], ()])
   def test_extract_facets_empty_session_ids_selects_nothing(self, session_ids):
