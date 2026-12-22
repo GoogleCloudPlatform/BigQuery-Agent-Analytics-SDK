@@ -71,6 +71,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Real-time error analysis asks for JSON and skips failed calls (#856)** —
+  `deploy/continuous_queries/realtime_error_analysis.sql` called
+  `AI.GENERATE_TEXT` with no options, so an empty, truncated (default
+  1024-token cap, which thinking tokens also use) or prose-wrapped reply
+  stored a row with NULL category, severity and action, and a failed call
+  did the same. The call now passes `model_params` with
+  `response_mime_type: application/json`, a response schema with the
+  category and severity values, and a larger output cap, and rows whose
+  `status` reports an error or whose result is NULL or blank (a blocked or
+  cut-off reply) are skipped; those errors stay in `agent_events`. The header and
+  README also list the `REGION` and `CONNECTION_ID` placeholders, the
+  same-location requirement and the global endpoint for regions such as
+  `asia-south1`, with a data-residency note.
+
 - **Embedding index keeps response-only events' text (#845)** —
   `EmbeddingSearchClient.build_embeddings_index()` kept events whose content
   has only a `response` (no `text_summary`), but stored and embedded their
@@ -78,6 +92,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   legacy `ML.GENERATE_EMBEDDING` paths now store and embed the `text_summary`
   and fall back to the `response`, the same value the row filter checks.
   Rebuild the index to refresh existing rows.
+
+- **Semantic drift survives a failed embedding (#845)** — a failed
+  embedding gives a NULL cosine distance. BigQuery sorted it first, so it
+  became every golden question's closest match, and the NULL comparison
+  then raised `TypeError`, which made `compute_drift` drop to keyword
+  overlap. The closest match now ignores NULL distances. A golden question
+  left with only NULL distances (its own embedding failed) counts as
+  uncovered, with no `closest_production`, a warning, and the count in
+  `details["null_distance_count"]`. Production rows whose embedding failed
+  are counted in the same query (before deduplication) and reported in
+  `details["failed_production_embedding_count"]` with a warning, so a burst
+  of production failures no longer passes as real drift. When every
+  distance is NULL, `compute_drift` still falls back to keyword overlap
+  with a warning instead of reporting 0% coverage. The drift queries also
+  skip blank and duplicate golden questions and blank production text, the
+  Python loaders skip whitespace-only golden and production questions, and
+  neither query passes an empty or mismatched (failed) embedding to
+  `ML.DISTANCE`. Golden questions that differ only in case or surrounding
+  whitespace are matched, counted and reported once, keeping the closest
+  usable distance, so a mix of spellings and failed embeddings can't
+  report 100% coverage or list one question as both covered and
+  uncovered.
 
 - **Claude Code hook counts transcript token usage once per message** —
   Claude Code writes one transcript line per content block and repeats the

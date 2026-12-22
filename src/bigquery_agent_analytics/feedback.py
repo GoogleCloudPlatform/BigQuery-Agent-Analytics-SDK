@@ -101,6 +101,7 @@ SELECT
 FROM `{project}.{dataset}.{table}`
 WHERE event_type = 'USER_MESSAGE_RECEIVED'
   AND JSON_EXTRACT_SCALAR(content, '$.text_summary') IS NOT NULL
+  AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
   AND {where}
 LIMIT @trace_limit
 """
@@ -120,7 +121,11 @@ WITH golden AS (
       question,
       endpoint => '{endpoint}'
     ).result AS embedding
-  FROM `{project}.{dataset}.{golden_table}`
+  FROM (
+    SELECT DISTINCT question
+    FROM `{project}.{dataset}.{golden_table}`
+    WHERE question IS NOT NULL AND TRIM(question) != ''
+  )
 ),
 production AS (
   SELECT
@@ -135,21 +140,31 @@ production AS (
     AND JSON_EXTRACT_SCALAR(
       content, '$.text_summary'
     ) IS NOT NULL
+    AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
     AND {where}
   LIMIT @trace_limit
 )
 SELECT
   g.question AS golden_question,
   p.question AS closest_production,
-  ML.DISTANCE(
-    g.embedding, p.embedding, 'COSINE'
-  ) AS distance
+  -- A failed AI.EMBED call gives a NULL embedding; guard empty or
+  -- mismatched vectors too so the pair gets a NULL distance instead
+  -- of failing ML.DISTANCE.
+  IF(
+    ARRAY_LENGTH(g.embedding) > 0
+      AND ARRAY_LENGTH(g.embedding) = ARRAY_LENGTH(p.embedding),
+    ML.DISTANCE(g.embedding, p.embedding, 'COSINE'),
+    NULL
+  ) AS distance,
+  COUNTIF(
+    p.embedding IS NULL OR ARRAY_LENGTH(p.embedding) = 0
+  ) OVER (PARTITION BY g.question) AS failed_production_embeddings
 FROM golden g
 CROSS JOIN production p
 QUALIFY ROW_NUMBER() OVER (
-  PARTITION BY g.question ORDER BY distance ASC
+  PARTITION BY g.question ORDER BY distance ASC NULLS LAST
 ) = 1
-ORDER BY distance ASC
+ORDER BY distance ASC NULLS LAST
 """
 
 # Legacy SQL: semantic drift using ML.GENERATE_EMBEDDING
@@ -162,8 +177,9 @@ WITH golden AS (
   FROM ML.GENERATE_EMBEDDING(
     MODEL `{model}`,
     (
-      SELECT question, question AS content
+      SELECT DISTINCT question, question AS content
       FROM `{project}.{dataset}.{golden_table}`
+      WHERE question IS NOT NULL AND TRIM(question) != ''
     )
   )
 ),
@@ -184,6 +200,7 @@ production AS (
         AND JSON_EXTRACT_SCALAR(
           content, '$.text_summary'
         ) IS NOT NULL
+        AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
         AND {where}
       LIMIT @trace_limit
     )
@@ -192,15 +209,23 @@ production AS (
 SELECT
   g.question AS golden_question,
   p.question AS closest_production,
-  ML.DISTANCE(
-    g.embedding, p.embedding, 'COSINE'
-  ) AS distance
+  -- A failed ML.GENERATE_EMBEDDING row has an empty embedding, which
+  -- ML.DISTANCE rejects; give that pair a NULL distance instead.
+  IF(
+    ARRAY_LENGTH(g.embedding) > 0
+      AND ARRAY_LENGTH(g.embedding) = ARRAY_LENGTH(p.embedding),
+    ML.DISTANCE(g.embedding, p.embedding, 'COSINE'),
+    NULL
+  ) AS distance,
+  COUNTIF(
+    p.embedding IS NULL OR ARRAY_LENGTH(p.embedding) = 0
+  ) OVER (PARTITION BY g.question) AS failed_production_embeddings
 FROM golden g
 CROSS JOIN production p
 QUALIFY ROW_NUMBER() OVER (
-  PARTITION BY g.question ORDER BY distance ASC
+  PARTITION BY g.question ORDER BY distance ASC NULLS LAST
 ) = 1
-ORDER BY distance ASC
+ORDER BY distance ASC NULLS LAST
 """
 
 # Keep backward-compatible alias.
@@ -600,7 +625,9 @@ async def compute_drift(
       lambda: list(golden_job.result()),
   )
   golden_questions = [
-      r.get("question", "") for r in golden_rows if r.get("question")
+      r.get("question")
+      for r in golden_rows
+      if (r.get("question") or "").strip()
   ]
 
   # Load production questions
@@ -623,7 +650,7 @@ async def compute_drift(
       lambda: list(prod_job.result()),
   )
   prod_questions = [
-      r.get("question", "") for r in prod_rows if r.get("question")
+      r.get("question") for r in prod_rows if (r.get("question") or "").strip()
   ]
 
   # Use semantic drift if embedding model is provided
@@ -762,47 +789,105 @@ async def _semantic_drift(
       lambda: list(job.result()),
   )
 
-  covered: list[str] = []
-  uncovered: list[str] = []
   details: dict[str, Any] = {"semantic_matches": []}
 
-  seen_golden = set()
+  # Golden questions are compared by a stripped, lowercased key, the
+  # same key used for totals and for new production questions, so
+  # case or whitespace variants of one question count once. Keep the
+  # first spelling from the golden table for display.
+  golden_by_key: dict[str, str] = {}
+  for gq in golden_questions:
+    golden_by_key.setdefault(gq.lower().strip(), gq)
+
+  # Every row carries the same count of production questions whose
+  # embedding failed. Those are skipped by the closest-match pick, so
+  # without this a burst of failures would look like real drift.
+  failed_production_count = max(
+      (row.get("failed_production_embeddings") or 0 for row in rows),
+      default=0,
+  )
+
+  # Best usable match per key: a real distance beats a NULL one (a
+  # failed embedding), and a smaller distance beats a larger one.
+  best_by_key: dict[str, dict[str, Any]] = {}
   for row in rows:
-    g_q = row.get("golden_question", "")
-    p_q = row.get("closest_production", "")
-    distance = row.get("distance", 1.0)
+    g_q = row.get("golden_question") or ""
+    key = g_q.lower().strip()
+    distance = row.get("distance")
+    best = best_by_key.get(key)
+    if best is None or (
+        distance is not None
+        and (best["distance"] is None or distance < best["distance"])
+    ):
+      best_by_key[key] = {
+          "golden": golden_by_key.get(key, g_q),
+          # With NULLS LAST, a NULL distance means no production
+          # question had a usable distance, so there is no match.
+          "closest_production": (
+              row.get("closest_production") if distance is not None else None
+          ),
+          "distance": distance,
+      }
 
-    seen_golden.add(g_q)
-    match_info = {
-        "golden": g_q,
-        "closest_production": p_q,
-        "cosine_distance": distance,
-    }
-    details["semantic_matches"].append(match_info)
+  null_distance_count = sum(
+      1 for m in best_by_key.values() if m["distance"] is None
+  )
+  if best_by_key and null_distance_count == len(best_by_key):
+    # Every embedding comparison failed (quota, endpoint or permission
+    # errors leave NULL embeddings). That says nothing about coverage,
+    # so let compute_drift fall back to keyword overlap and warn.
+    raise RuntimeError(
+        "All %d semantic drift distances are NULL; the embeddings failed."
+        % len(best_by_key)
+    )
+  if null_distance_count:
+    logger.warning(
+        "Counted %d golden question(s) with a NULL cosine distance (failed"
+        " embedding) as uncovered in semantic drift.",
+        null_distance_count,
+    )
+  if failed_production_count:
+    logger.warning(
+        "Skipped %d production row(s) whose embedding failed in"
+        " semantic drift; coverage may be lower than it really is.",
+        failed_production_count,
+    )
 
-    if distance <= similarity_threshold:
-      covered.append(g_q)
+  covered: list[str] = []
+  uncovered: list[str] = []
+  for key, match in best_by_key.items():
+    distance = match["distance"]
+    details["semantic_matches"].append(
+        {
+            "golden": match["golden"],
+            "closest_production": match["closest_production"],
+            "cosine_distance": distance,
+        }
+    )
+    if distance is not None and distance <= similarity_threshold:
+      covered.append(match["golden"])
     else:
-      uncovered.append(g_q)
+      uncovered.append(match["golden"])
 
   # Any golden questions not in the result set are uncovered
-  for gq in golden_questions:
-    if gq not in seen_golden:
+  for key, gq in golden_by_key.items():
+    if key not in best_by_key:
       uncovered.append(gq)
 
   # Identify new production questions (no close golden match) —
   # compare lowercased but return original-cased questions.
-  golden_by_key = {q.lower().strip(): q for q in golden_questions}
   prod_by_key = {q.lower().strip(): q for q in prod_questions}
   new_keys = set(prod_by_key) - set(golden_by_key)
   new_in_prod = sorted([prod_by_key[k] for k in new_keys])[:100]
 
-  # Use deduped golden count so coverage % aligns with total_golden.
-  unique_golden = len(golden_by_key)
+  # Coverage and total_golden count each normalized question once.
+  unique_golden = len(set(golden_by_key) | set(best_by_key))
   coverage = (len(covered) / unique_golden * 100) if unique_golden else 0.0
 
   details["similarity_threshold"] = similarity_threshold
   details["method"] = "semantic_embedding"
+  details["null_distance_count"] = null_distance_count
+  details["failed_production_embedding_count"] = failed_production_count
   details["raw_golden_count"] = len(golden_questions)
   details["raw_production_count"] = len(prod_questions)
   details["unique_golden_count"] = unique_golden
