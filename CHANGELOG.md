@@ -71,6 +71,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Hardened `PerformanceEvaluator` batch, threshold, and JSON handling
+  (#983)** — `PerformanceEvaluator.evaluate_batch()` now rejects invalid
+  `concurrency` values (booleans, non-integers, and values below `1`, such as
+  `0`, which previously deadlocked `asyncio.Semaphore(0)`) with `ValueError`,
+  even for empty datasets, and forwards `custom_metrics` and `trace` from each
+  dataset item to `evaluate_session()` (matching
+  `MultiTrialPerformanceEvaluator.run_trials_batch()`). `add_rubric()` now
+  rejects non-finite, boolean, non-real, overflowing, or out-of-range
+  (`not 0 <= threshold <= 1`) thresholds, and `evaluate_session()` validates
+  `thresholds` as a mapping of finite non-boolean real numbers before trace or
+  judge calls (so `NaN` thresholds no longer pass failing scores) while
+  rejecting boolean, non-real, and overflowing `custom_metrics` returns as
+  per-metric errors. `TraceEvent.from_bigquery_row()` now returns `None`
+  instead of raising `AttributeError` or `RecursionError` when a JSON-string
+  `latency_ms` decodes to a non-object or overflows recursion, and
+  `llm_judge_evaluate()` passes `default=str` when serializing actual and
+  expected trajectories.
+
 - **`Client` no longer treats a Vertex AI endpoint URL as a BQML model
   (#769)** — `Client._is_legacy_model_ref` counted the dots in an
   `https://` endpoint URL, so a client built with a full Vertex AI URL
