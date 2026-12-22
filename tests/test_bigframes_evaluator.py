@@ -665,6 +665,34 @@ class TestBigFramesEvaluatorEvaluate:
     )
     assert modules["bigframes"].Session.call_count == 2
 
+  def test_rebuilds_session_when_client_endpoints_override_mutates(self):
+    modules, mock_bpd, _ = _install_mock_bigframes()
+    caller_override = {"bqclient": "https://one.example"}
+    mock_bpd.options.bigquery.client_endpoints_override = caller_override
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds", location="US")
+      ev._read_gbq("SELECT 1", modules["bigframes"], mock_bpd)
+      caller_override["bqclient"] = "https://two.example"
+      ev._read_gbq("SELECT 2", modules["bigframes"], mock_bpd)
+
+    assert modules["bigframes"].BigQueryOptions.call_count == 2
+    first_override = (
+        modules["bigframes"]
+        .BigQueryOptions.call_args_list[0]
+        .kwargs["client_endpoints_override"]
+    )
+    second_override = (
+        modules["bigframes"]
+        .BigQueryOptions.call_args_list[1]
+        .kwargs["client_endpoints_override"]
+    )
+    assert first_override == {"bqclient": "https://one.example"}
+    assert second_override == {"bqclient": "https://two.example"}
+    assert first_override is not caller_override
+    assert second_override is not caller_override
+    assert modules["bigframes"].Session.call_count == 2
+
   def test_explicit_location_does_not_mutate_locked_default_options(self):
     """An active default session must not block an explicit location."""
 
@@ -1094,56 +1122,58 @@ class TestBigFramesEvaluatorSqlPlan:
 
   def test_dedicated_session_rebuilds_when_caller_options_change(self):
     """Changing forwarded BigQuery options at the same location rebuilds session."""
-    bigframes = pytest.importorskip("bigframes")
-    bpd = pytest.importorskip("bigframes.pandas")
+    modules, mock_bpd, _ = _install_mock_bigframes()
+    mock_bpd.options.bigquery.project = "billing-proj-a"
 
     ev = BigFramesEvaluator(
         project_id="proj",
         dataset_id="ds",
         location="asia-south1",
     )
-    created_contexts = []
+    sessions = [MagicMock(), MagicMock()]
+    modules["bigframes"].Session.side_effect = sessions
 
-    def _fake_session(context=None):
-      created_contexts.append(context)
-      s = MagicMock()
-      s.read_gbq.return_value = f"df-{len(created_contexts)}"
-      return s
+    with patch.dict(sys.modules, modules):
+      ev._read_gbq("SELECT 1", modules["bigframes"], mock_bpd)
+      mock_bpd.options.bigquery.project = "billing-proj-b"
+      ev._read_gbq("SELECT 2", modules["bigframes"], mock_bpd)
+      ev._read_gbq("SELECT 3", modules["bigframes"], mock_bpd)
 
-    with patch.object(bigframes, "Session", side_effect=_fake_session):
-      with bigframes.option_context("bigquery.project", "billing-proj-a"):
-        res1 = ev._read_gbq("SELECT 1", bigframes, bpd)
-      with bigframes.option_context("bigquery.project", "billing-proj-b"):
-        res2 = ev._read_gbq("SELECT 2", bigframes, bpd)
-        res3 = ev._read_gbq("SELECT 3", bigframes, bpd)
-
-    assert res1 == "df-1"
-    assert res2 == "df-2"
-    assert res3 == "df-2"
-    assert [ctx.project for ctx in created_contexts] == [
+    assert [
+        call.kwargs["project"]
+        for call in modules["bigframes"].BigQueryOptions.call_args_list
+    ] == [
         "billing-proj-a",
         "billing-proj-b",
     ]
-    assert all(ctx.location == "asia-south1" for ctx in created_contexts)
+    assert all(
+        call.kwargs["location"] == "asia-south1"
+        for call in modules["bigframes"].BigQueryOptions.call_args_list
+    )
+    assert sessions[0].read_gbq.call_args_list == [(("SELECT 1",), {})]
+    assert sessions[1].read_gbq.call_args_list == [
+        (("SELECT 2",), {}),
+        (("SELECT 3",), {}),
+    ]
 
   def test_extract_facets_explicit_session_ids_allows_none_max_sessions(self):
     """Explicit session_ids does not validate max_sessions."""
-    bpd = pytest.importorskip("bigframes.pandas")
-    bigquery = pytest.importorskip("google.cloud.bigquery")
-
-    schema = [
-        bigquery.SchemaField("session_id", "STRING"),
-        bigquery.SchemaField("transcript", "STRING"),
-    ]
-    session, _ = self._make_mock_session(schema)
-    df = session.read_gbq("test_project.test_dataset.test_table")
-    ev = BigFramesEvaluator(
-        project_id="proj",
-        dataset_id="ds",
-        connection_id="us.my-conn",
+    modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1"],
+            "transcript": _FakeTextSeries(["trace"]),
+        }
     )
+    mock_bpd.read_gbq.return_value = mock_df
+    mock_bbq.ai.generate.return_value = _FakeStructSeries(_generated_fields())
 
-    with patch.object(bpd, "read_gbq", return_value=df):
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(
+          project_id="proj",
+          dataset_id="ds",
+          connection_id="us.my-conn",
+      )
       out = ev.extract_facets(session_ids=["s1"], max_sessions=None)
 
     assert "session_id" in out.columns

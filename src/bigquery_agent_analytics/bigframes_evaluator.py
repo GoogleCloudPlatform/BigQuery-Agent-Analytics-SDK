@@ -65,6 +65,17 @@ _FACET_PROMPT = (
 )
 
 
+def _snapshot_option(value: Any) -> Any:
+  """Returns a comparison snapshot for a potentially mutable option."""
+  if isinstance(value, Mapping):
+    return dict(value)
+  if isinstance(value, (list, tuple)):
+    return tuple(
+        tuple(item) if isinstance(item, list) else item for item in value
+    )
+  return value
+
+
 def _resolve_endpoint_for_dataframe(
     project_id: str,
     endpoint: str,
@@ -110,6 +121,9 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           ``bpd.options.bigquery`` settings.  Frames read through that
           dedicated session cannot be combined or merged with frames from the
           default BigFrames session, even when both use the same location.
+          Changing ``location`` or a forwarded option replaces the dedicated
+          session, so frames created before and after a rebuild also cannot be
+          combined or merged.
   """
 
   def __init__(
@@ -172,18 +186,38 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           caller_options.allow_large_results
       )
 
+    forwarded_snapshot = dict(forwarded_options)
+    for name in (
+        "client_endpoints_override",
+        "requests_transport_adapters",
+    ):
+      forwarded_snapshot[name] = _snapshot_option(forwarded_options[name])
+
     if (
         self._session is None
         or self._session_location != self.location
-        or self._session_forwarded_options != forwarded_options
+        or self._session_forwarded_options != forwarded_snapshot
     ):
+      options_values = dict(forwarded_options)
+      client_endpoints_override = options_values["client_endpoints_override"]
+      if isinstance(client_endpoints_override, Mapping):
+        options_values["client_endpoints_override"] = dict(
+            client_endpoints_override
+        )
+      requests_transport_adapters = options_values[
+          "requests_transport_adapters"
+      ]
+      if isinstance(requests_transport_adapters, list):
+        options_values["requests_transport_adapters"] = tuple(
+            requests_transport_adapters
+        )
       options = bigframes.BigQueryOptions(
-          **forwarded_options,
+          **options_values,
           location=self.location,
       )
       self._session = bigframes.Session(context=options)
       self._session_location = self.location
-      self._session_forwarded_options = dict(forwarded_options)
+      self._session_forwarded_options = forwarded_snapshot
     return self._session.read_gbq(query)
 
   def evaluate_sessions(

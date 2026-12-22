@@ -1628,7 +1628,9 @@ recent window are included. `location` must be a string or `None`, and
 dedicated session while preserving the other
 `bpd.options.bigquery` settings (frames read through that dedicated session
 cannot be combined or merged with frames from the default BigFrames session,
-even when both use the same location).
+even when both use the same location). Changing `location` or any forwarded
+BigFrames option replaces the dedicated session; frames created before and
+after that rebuild also cannot be combined or merged.
 
 ---
 
