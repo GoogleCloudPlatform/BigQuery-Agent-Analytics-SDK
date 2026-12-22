@@ -100,6 +100,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   API fallback get the model name at the end of the URL's path, the
   same way the insights API calls already did.
 
+- **Memory service LLM helpers report empty or cut-off replies (#761)** —
+  `ContextManager.summarize_old_context` and the `UserProfileBuilder`
+  pattern extraction now log a warning with the finish reason when
+  `gemini-3.8-flash` returns no text (instead of failing on
+  `None.strip()` behind a generic error), the block reason when the
+  prompt was blocked, and a warning when a reply hits
+  `max_output_tokens`. Both calls now ask for a low thinking level, so
+  thinking leaves room under the 2048-token cap (left out on
+  google-genai releases before 1.51.0, which have no `ThinkingLevel`),
+  and no longer send `temperature=0.3`, which Gemini 3.x ignores.
+
 - **Real-time error analysis asks for JSON and skips failed calls (#856)** —
   `deploy/continuous_queries/realtime_error_analysis.sql` called
   `AI.GENERATE_TEXT` with no options, so an empty, truncated (default
