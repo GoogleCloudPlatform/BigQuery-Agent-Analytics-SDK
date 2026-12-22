@@ -122,17 +122,26 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   ) -> None:
     if model_params is not None and not isinstance(model_params, Mapping):
       raise TypeError("model_params must be a mapping or None")
-    if location is not None and not isinstance(location, str):
-      raise TypeError("location must be a string or None")
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
     self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = (connection_id or "").strip() or None
-    self.model_params = model_params
-    self.location = (location or "").strip() or None
+    self.model_params = dict(model_params) if model_params is not None else None
     self._session = None
     self._session_location = None
+    self.location = location
+
+  @property
+  def location(self) -> Optional[str]:
+    """The normalized BigQuery processing location."""
+    return self._location
+
+  @location.setter
+  def location(self, value: Optional[str]) -> None:
+    if value is not None and not isinstance(value, str):
+      raise TypeError("location must be a string or None")
+    self._location = (value or "").strip() or None
 
   def _read_gbq(self, query: str, bigframes: Any, bpd: Any):
     """Reads a query without changing the caller's global BigFrames options."""
@@ -141,22 +150,28 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
     if self._session is None or self._session_location != self.location:
       caller_options = bpd.options.bigquery
-      options = bigframes.BigQueryOptions(
+      forwarded_options = dict(
           credentials=caller_options.credentials,
           project=caller_options.project,
-          location=self.location,
           bq_connection=caller_options.bq_connection,
           use_regional_endpoints=caller_options.use_regional_endpoints,
           application_name=caller_options.application_name,
           kms_key_name=caller_options.kms_key_name,
           skip_bq_connection_check=caller_options.skip_bq_connection_check,
-          allow_large_results=caller_options.allow_large_results,
           ordering_mode=caller_options.ordering_mode,
           client_endpoints_override=caller_options.client_endpoints_override,
           requests_transport_adapters=(
               caller_options.requests_transport_adapters
           ),
           enable_polars_execution=caller_options.enable_polars_execution,
+      )
+      if hasattr(caller_options, "allow_large_results"):
+        forwarded_options["allow_large_results"] = (
+            caller_options.allow_large_results
+        )
+      options = bigframes.BigQueryOptions(
+          **forwarded_options,
+          location=self.location,
       )
       self._session = bigframes.Session(context=options)
       self._session_location = self.location
@@ -183,8 +198,8 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         max_sessions: Maximum sessions to evaluate.
         judge_prompt: Custom judge prompt prefix.  Defaults to
             a built-in quality evaluation prompt.
-        days: Optional positive integer lookback in days.  Only sessions with
-            events in that recent window are included.
+        days: Optional positive integer lookback in days.  Only events in that
+            recent window are included.
 
     Returns:
         A ``bigframes.dataframe.DataFrame`` with columns

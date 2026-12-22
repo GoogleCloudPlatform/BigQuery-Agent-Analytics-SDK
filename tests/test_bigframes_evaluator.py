@@ -16,6 +16,7 @@
 
 import itertools
 import sys
+from types import MappingProxyType
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -79,8 +80,21 @@ class TestBigFramesEvaluatorInit:
         model_params=model_params,
         location=" asia-south1 ",
     )
-    assert ev.model_params is model_params
+    assert ev.model_params == model_params
+    assert ev.model_params is not model_params
     assert ev.location == "asia-south1"
+
+  def test_accepts_non_dict_model_params_mapping(self):
+    model_params = MappingProxyType({"generationConfig": {"temperature": 0}})
+
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        model_params=model_params,
+    )
+
+    assert ev.model_params == dict(model_params)
+    assert isinstance(ev.model_params, dict)
 
   @pytest.mark.parametrize(
       ("argument", "value"),
@@ -583,7 +597,7 @@ class TestBigFramesEvaluatorEvaluate:
     mock_session.read_gbq.assert_called_once()
     mock_bpd.read_gbq.assert_not_called()
     assert ev._session is mock_session
-    assert mock_bbq.ai.generate.call_args.kwargs["model_params"] is model_params
+    assert mock_bbq.ai.generate.call_args.kwargs["model_params"] == model_params
     for name, value in original_options.items():
       assert getattr(mock_bpd.options.bigquery, name) is value
 
@@ -602,6 +616,54 @@ class TestBigFramesEvaluatorEvaluate:
         (("SELECT 1",), {}),
         (("SELECT 2",), {}),
     ]
+
+  def test_forwards_every_caller_bigquery_option(self):
+    modules, mock_bpd, _ = _install_mock_bigframes()
+    option_names = (
+        "credentials",
+        "project",
+        "bq_connection",
+        "use_regional_endpoints",
+        "application_name",
+        "kms_key_name",
+        "skip_bq_connection_check",
+        "allow_large_results",
+        "ordering_mode",
+        "client_endpoints_override",
+        "requests_transport_adapters",
+        "enable_polars_execution",
+    )
+    sentinels = {name: object() for name in option_names}
+    caller_options = mock_bpd.options.bigquery
+    for name, value in sentinels.items():
+      setattr(caller_options, name, value)
+    caller_options.location = "caller-location"
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds", location="US")
+      ev._read_gbq("SELECT 1", modules["bigframes"], mock_bpd)
+
+    modules["bigframes"].BigQueryOptions.assert_called_once_with(
+        **sentinels, location="US"
+    )
+    assert caller_options.location == "caller-location"
+
+  def test_rebuilds_session_when_location_changes(self):
+    modules, mock_bpd, _ = _install_mock_bigframes()
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds", location="US")
+      ev._read_gbq("SELECT 1", modules["bigframes"], mock_bpd)
+      ev.location = " EU "
+      ev._read_gbq("SELECT 2", modules["bigframes"], mock_bpd)
+
+    assert ev.location == "EU"
+    assert modules["bigframes"].BigQueryOptions.call_count == 2
+    assert (
+        modules["bigframes"].BigQueryOptions.call_args.kwargs["location"]
+        == "EU"
+    )
+    assert modules["bigframes"].Session.call_count == 2
 
   def test_explicit_location_does_not_mutate_locked_default_options(self):
     """An active default session must not block an explicit location."""

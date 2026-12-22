@@ -1620,11 +1620,12 @@ print(facets_df.columns.tolist())
 #  'primary_success', 'key_topics', 'summary', 'status']
 ```
 
-`session_ids` accepts any iterable of strings. When IDs are supplied,
+`session_ids` accepts any non-string iterable of strings. When IDs are supplied,
 `max_sessions` is ignored; when omitted, it limits the most recent sessions.
-`days` is an optional positive-integer lookback window. `location` must be a
-string or `None`, and `model_params` must be a mapping or `None`. An explicit
-location creates a dedicated session while preserving the other
+`days` is an optional positive-integer lookback window; only events in that
+recent window are included. `location` must be a string or `None`, and
+`model_params` must be a mapping or `None`. An explicit location creates a
+dedicated session while preserving the other
 `bpd.options.bigquery` settings.
 
 ---
