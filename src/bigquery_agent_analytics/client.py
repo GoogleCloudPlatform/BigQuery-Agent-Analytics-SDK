@@ -3127,15 +3127,12 @@ class Client:
           " per-trace prompt input, which AI.CLASSIFY cannot accept."
       )
 
-    # Endpoint precedence: config.endpoint wins when explicitly set.
-    # When config uses the default, fall back to client.endpoint —
-    # but guard against legacy BQML model refs which are incompatible
-    # with AI.GENERATE.
-    _default_ep = CategoricalEvaluationConfig.model_fields["endpoint"].default
-    if config.endpoint != _default_ep:
+    # An explicit choice wins even when it equals the field default.
+    # Legacy BQML model refs cannot be used with AI.GENERATE.
+    if "endpoint" in config.model_fields_set or self._is_legacy_model_ref(
+        self.endpoint
+    ):
       endpoint = config.endpoint
-    elif self._is_legacy_model_ref(self.endpoint):
-      endpoint = _default_ep
     else:
       endpoint = self.endpoint
 

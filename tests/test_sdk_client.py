@@ -1614,7 +1614,7 @@ class TestEvaluateCategoricalEndpoint:
     assert "gemini-2.0-flash" in sql
 
   def test_config_default_uses_client_endpoint(self):
-    """When config.endpoint is the default, client.endpoint should be
+    """When config.endpoint is omitted, client.endpoint should be
     used (if it is not a legacy ref)."""
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = iter([])
