@@ -400,6 +400,40 @@ class TestClientEvaluate:
       client.evaluate(evaluator="not_an_evaluator")
 
   @patch("google.genai.Client")
+  def test_llm_judge_tries_ai_generate_with_vertex_endpoint_url(
+      self, mock_genai
+  ):
+    mock_bq = _mock_bq_client()
+    event_rows = [_make_mock_row(r) for r in _make_event_rows(3, "sess-1")]
+    mock_job = MagicMock()
+    mock_job.result.return_value = event_rows
+    mock_bq.query.side_effect = [
+        RuntimeError("AI.GENERATE unavailable"),
+        RuntimeError("BQML unavailable"),
+        mock_job,
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+        endpoint=_VERTEX_ENDPOINT_URL,
+    )
+    mock_response = MagicMock()
+    mock_response.text = '{"correctness": 8, "justification": "Good"}'
+    mock_genai.return_value.aio.models.generate_content = AsyncMock(
+        return_value=mock_response
+    )
+
+    from bigquery_agent_analytics.evaluators import LLMAsJudge
+
+    client.evaluate(evaluator=LLMAsJudge.correctness(threshold=0.7))
+
+    first_sql = mock_bq.query.call_args_list[0][0][0]
+    assert "AI.GENERATE" in first_sql
+    assert _VERTEX_ENDPOINT_URL in first_sql
+
+  @patch("google.genai.Client")
   def test_evaluate_legacy_llm_judge(self, mock_genai):
     mock_bq = _mock_bq_client()
 
@@ -514,6 +548,12 @@ class TestClientEndpointInit:
     assert client._is_legacy_model_ref(client.endpoint)
 
 
+_VERTEX_ENDPOINT_URL = (
+    "https://aiplatform.googleapis.com/v1/projects/proj/locations/global"
+    "/publishers/google/models/gemini-3.8-flash"
+)
+
+
 class TestIsLegacyModelRef:
   """Tests for Client._is_legacy_model_ref()."""
 
@@ -528,6 +568,11 @@ class TestIsLegacyModelRef:
 
   def test_legacy_model_three_dots(self):
     assert Client._is_legacy_model_ref("a.b.c.d")
+
+  def test_vertex_endpoint_url_is_not_legacy(self):
+    # Same rule as feedback._is_legacy_model_ref: the URL's host has
+    # dots, but it is an AI.GENERATE endpoint, not a BQML model.
+    assert not Client._is_legacy_model_ref(_VERTEX_ENDPOINT_URL)
 
 
 class TestAIGenerateJudge:
@@ -1320,6 +1365,21 @@ class TestDoctor:
     assert isinstance(report["warnings"], list)
     assert "ai_generate" in report
 
+  def test_doctor_does_not_flag_vertex_endpoint_url_as_legacy(self):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = []
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+        endpoint=_VERTEX_ENDPOINT_URL,
+    )
+    report = client.doctor()
+
+    assert report["ai_generate"]["is_legacy"] is False
+    assert not any("ML.GENERATE_TEXT" in w for w in report["warnings"])
+
 
 class TestHitlMetrics:
   """Tests for Client.hitl_metrics() (Feature #4)."""
@@ -1571,6 +1631,24 @@ class TestEvaluateCategoricalEndpoint:
     sql = mock_bq.query.call_args[0][0]
     assert "gemini-2.5-pro" in sql
 
+  def test_vertex_endpoint_url_on_client_is_kept(self):
+    """A full Vertex AI endpoint URL is not a BQML model ref, so it is
+    sent to AI.GENERATE instead of being swapped for the default."""
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = iter([])
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+        endpoint=_VERTEX_ENDPOINT_URL,
+    )
+    config = _make_categorical_config()  # default endpoint
+    client.evaluate_categorical(config=config)
+
+    sql = mock_bq.query.call_args[0][0]
+    assert _VERTEX_ENDPOINT_URL in sql
+
   def test_explicit_default_overrides_legacy_client(self):
     """Explicitly setting config.endpoint='gemini-3.8-flash' should
     override even a legacy client endpoint."""
@@ -1713,6 +1791,49 @@ class TestEvaluateCategoricalFallback:
     assert report.details["execution_mode"] == "api_fallback"
     assert "AI.GENERATE not available" in report.details["fallback_reason"]
     assert report.total_sessions == 1
+
+  def test_api_fallback_gets_model_name_for_vertex_endpoint_url(self):
+    """The Gemini API takes a model name, so a client built with a full
+    Vertex AI endpoint URL sends the URL's model, not the URL."""
+    url = _VERTEX_ENDPOINT_URL.replace("gemini-3.8-flash", "gemini-3.8-pro")
+    mock_bq = _mock_bq_client()
+    calls = [0]
+
+    def query_side_effect(*args, **kwargs):
+      calls[0] += 1
+      result = MagicMock()
+      if calls[0] == 1:
+        result.result.side_effect = Exception("AI.GENERATE not available")
+      else:
+        result.result.return_value = iter(
+            [{"session_id": "s1", "transcript": "USER: Hello"}]
+        )
+      return result
+
+    mock_bq.query.side_effect = query_side_effect
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+        endpoint=url,
+    )
+    config = _make_categorical_config()
+    seen = []
+
+    async def fake_api(transcripts, config, endpoint):
+      seen.append(endpoint)
+      return []
+
+    with patch(
+        "bigquery_agent_analytics.client.classify_sessions_via_api",
+        side_effect=fake_api,
+    ):
+      report = client.evaluate_categorical(config=config)
+
+    assert report.details["execution_mode"] == "api_fallback"
+    assert url in mock_bq.query.call_args_list[0][0][0]
+    assert seen == ["gemini-3.8-pro"]
 
   def test_fallback_reason_absent_on_success(self):
     """On AI.GENERATE success, there should be no fallback_reason."""

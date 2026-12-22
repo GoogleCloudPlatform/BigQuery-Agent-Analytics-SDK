@@ -2570,6 +2570,28 @@ class TestRetryFailedSessions:
     assert retry_meta["failed_count"] == 1
     assert retry_meta["retry_attempted"] is True
 
+  def test_ai_generate_retry_gets_model_name_for_vertex_endpoint_url(self):
+    """NULL-row retries call the Gemini API, which takes a model name, so
+    a full Vertex AI endpoint URL is reduced to the model it names."""
+    client = self._make_client()
+    config = _make_config()
+    url = (
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global"
+        "/publishers/google/models/gemini-3.8-pro"
+    )
+    client.bq_client.query.return_value.result.return_value = [
+        {"session_id": "s2", "transcript": "text2", "classifications": None},
+    ]
+
+    with patch.object(
+        client, "_retry_failed_sessions", return_value=[]
+    ) as mock_retry:
+      client._categorical_ai_generate(config, "t", "1=1", [], url)
+
+    assert url in client.bq_client.query.call_args[0][0]
+    mock_retry.assert_called_once()
+    assert mock_retry.call_args[0][2] == "gemini-3.8-pro"
+
   def test_ai_generate_retry_uses_selector_keys_for_reused_session(self):
     client = self._make_client()
     config = _make_config()
