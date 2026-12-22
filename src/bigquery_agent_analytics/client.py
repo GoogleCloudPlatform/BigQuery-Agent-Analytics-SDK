@@ -55,6 +55,7 @@ import logging
 import re
 import time
 from typing import Any, Optional
+import urllib.parse
 
 from google.api_core import exceptions as gcp_exceptions
 from google.cloud import bigquery
@@ -657,8 +658,10 @@ class Client:
       verify_schema: Whether to verify the table schema on init.
       endpoint: AI.GENERATE endpoint (default gemini-3.8-flash): a
           model name or a full Vertex AI ``https://`` endpoint URL.
-          Direct Gemini API calls use the model name at the end of
-          the URL's path. Pass a fully-qualified BQ ML model reference
+          The direct Gemini API calls of categorical evaluation and
+          insights use the model name at the end of the URL's path
+          (the LLM judge's API fallback uses the evaluator's own
+          model). Pass a fully-qualified BQ ML model reference
           (``project.dataset.model``) to use legacy
           ``ML.GENERATE_TEXT`` instead.
       connection_id: Optional BigQuery connection resource ID
@@ -3991,7 +3994,6 @@ class Client:
           f" {type(self.endpoint).__name__}."
       )
     model = text_model or self.endpoint
-    api_model = self._insights_api_model(text_model)
 
     where, params = filt.to_sql_conditions()
 
@@ -4006,6 +4008,8 @@ class Client:
     if not metadata_list:
       return InsightsReport(config=cfg)
 
+    # After the early return, so an empty run logs no model warning.
+    api_model = self._insights_api_model(text_model)
     session_ids = [m.session_id for m in metadata_list]
 
     # Step 2: Extract facets
@@ -4068,8 +4072,12 @@ class Client:
     the Gemini API takes only a name. A full URL names the model at the
     end of its path; its query and fragment name nothing. A BigQuery ML
     model reference names no Gemini API model, so it is skipped, and
-    ``DEFAULT_ENDPOINT`` is used only when no value names one.
+    ``DEFAULT_ENDPOINT`` is used only when no value names one. When a URL
+    had no ``/models/`` path and a later value or ``DEFAULT_ENDPOINT`` is
+    used instead, a warning is logged with the URL's scheme, host, port
+    and path only.
     """
+    unnamed_url = None
     for value in values:
       if not isinstance(value, str) or not value:
         continue
@@ -4080,10 +4088,53 @@ class Client:
         _, found, rest = path.rpartition("/models/")
         name = re.split(r"[:/]", rest, maxsplit=1)[0] if found else ""
         if name:
-          return name
+          return cls._warn_unnamed_url(unnamed_url, name)
+        unnamed_url = unnamed_url or value
       elif not cls._is_legacy_model_ref(value):
-        return value
-    return DEFAULT_ENDPOINT
+        return cls._warn_unnamed_url(unnamed_url, value)
+    return cls._warn_unnamed_url(unnamed_url, DEFAULT_ENDPOINT)
+
+  @staticmethod
+  def _warn_unnamed_url(unnamed_url: Optional[str], model: str) -> str:
+    """Logs that ``unnamed_url`` named no model and returns ``model``.
+
+    The URL can carry an API key in its query or credentials before its
+    host, so only its scheme, host, port and path are logged.
+    """
+    if unnamed_url is not None:
+      logger.warning(
+          "Endpoint URL %s names no model in its path; direct Gemini"
+          " API calls use %s instead.",
+          escape_log_text(Client._loggable_url(unnamed_url)),
+          escape_log_text(model),
+      )
+    return model
+
+  @staticmethod
+  def _loggable_url(url: str) -> str:
+    """The scheme, host, port and path of ``url``, safe to log.
+
+    Credentials before the host, the query and the fragment are left
+    out. A URL that doesn't parse, or one with an "@" after its host
+    (an unencoded "/", "?" or "#" in credentials ends the host early,
+    so credentials could be read as the path), is logged as a fixed
+    placeholder so no part of it can leak.
+    """
+    placeholder = "(URL omitted)"
+    try:
+      parts = urllib.parse.urlsplit(url)
+    except ValueError:
+      return placeholder
+    if not parts.hostname or "@" in (parts.path + parts.query + parts.fragment):
+      return placeholder
+    host = parts.hostname
+    if ":" in host:
+      host = f"[{host}]"
+    try:
+      port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+      port = ""
+    return f"{parts.scheme}://{host}{port}{parts.path}"
 
   async def _fetch_session_metadata(
       self,
