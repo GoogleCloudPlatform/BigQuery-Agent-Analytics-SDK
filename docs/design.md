@@ -960,6 +960,8 @@ result = bbq.ai.generate(
 df["generated"] = result
 cached = df[["session_id", "generated"]].cache()
 result = cached["generated"].struct.explode()
+result["session_id"] = cached["session_id"]
+result = result[["session_id", "score", "justification", "status"]]
 ```
 
 `AI.GENERATE` returns a struct `Series`, not a `DataFrame`. The evaluator caches
@@ -1756,11 +1758,13 @@ class TestTraceEvaluator:
 
 ### 13.4 BigFrames SQL Construction Note
 
-`bigframes_evaluator.py` constructs SQL with inline interpolation because
-BigFrames `read_gbq` does not expose query parameters on this path. Project,
-dataset, and table identifiers use the SDK's identifier validators; integer
-limits are checked as positive whole numbers; and session IDs are escaped with
-the shared GoogleSQL string-literal escaper before interpolation.
+`bigframes_evaluator.py` constructs self-contained SQL with inline interpolation
+so the same aggregate query can run through either the caller's default
+BigFrames session or an evaluator-owned session for an explicit location.
+Project, dataset, and table identifiers use the SDK's identifier validators;
+integer limits are checked as positive whole numbers when they apply; and
+session IDs are escaped with the shared GoogleSQL string-literal escaper before
+interpolation.
 
 ---
 

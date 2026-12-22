@@ -1591,16 +1591,16 @@ bf_eval = BigFramesEvaluator(
     endpoint="gemini-3.8-flash",
 )
 
-# Returns a BigFrames DataFrame with score + justification columns
+# Returns a BigFrames DataFrame with score, justification, and status columns
 df = bf_eval.evaluate_sessions(
     max_sessions=50,
     judge_prompt="Rate this agent session 1-10 for helpfulness.",
 )
 
 print(df.head())
-# session_id  | score | justification
-# sess-001    | 8     | Accurate and helpful response...
-# sess-002    | 3     | Agent misunderstood the query...
+# session_id  | score | justification                         | status
+# sess-001    | 8     | Accurate and helpful response...      |
+# sess-002    | 3     | Agent misunderstood the query...      |
 ```
 
 ### Extract Session Facets as a DataFrame
@@ -1614,7 +1614,7 @@ facets_df = bf_eval.extract_facets(
 print(facets_df.columns.tolist())
 # ['session_id', 'goal_categories', 'outcome', 'satisfaction',
 #  'friction_types', 'session_type', 'agent_effectiveness',
-#  'primary_success', 'key_topics', 'summary']
+#  'primary_success', 'key_topics', 'summary', 'status']
 ```
 
 ---

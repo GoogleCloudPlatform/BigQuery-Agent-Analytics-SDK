@@ -124,6 +124,17 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self.connection_id = (connection_id or "").strip() or None
     self.model_params = model_params
     self.location = (location or "").strip() or None
+    self._session = None
+
+  def _read_gbq(self, query: str, bigframes: Any, bpd: Any):
+    """Reads a query without changing the caller's global BigFrames options."""
+    if self.location is None:
+      return bpd.read_gbq(query)
+
+    if self._session is None:
+      options = bigframes.BigQueryOptions(location=self.location)
+      self._session = bigframes.Session(context=options)
+    return self._session.read_gbq(query)
 
   def evaluate_sessions(
       self,
@@ -152,6 +163,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         A ``bigframes.dataframe.DataFrame`` with columns
         ``session_id``, ``score``, ``justification``, and ``status``.
     """
+    import bigframes
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
@@ -189,9 +201,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         f"LIMIT {max_sessions}"
     )
 
-    if self.location:
-      bpd.options.bigquery.location = self.location
-    df = bpd.read_gbq(query)
+    df = self._read_gbq(query, bigframes, bpd)
     endpoint = _resolve_endpoint_for_dataframe(
         self.project_id, self.endpoint, df, bpd, self.location
     )
@@ -243,11 +253,12 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         ``agent_effectiveness``, ``primary_success``,
         ``key_topics``, ``summary``, and ``status``.
     """
+    import bigframes
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
     max_sessions = _whole_int(max_sessions, "max_sessions")
-    if max_sessions < 1:
+    if session_ids is None and max_sessions < 1:
       raise ValueError("max_sessions must be a positive integer")
     if days is not None:
       days = _whole_int(days, "days")
@@ -256,6 +267,8 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
     conditions = []
     if session_ids is not None:
+      if isinstance(session_ids, (str, bytes)):
+        raise ValueError("session_ids must be a sequence of strings")
       if not session_ids:
         conditions.append("FALSE")
       else:
@@ -291,9 +304,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     if session_ids is None:
       query += f"LIMIT {max_sessions}"
 
-    if self.location:
-      bpd.options.bigquery.location = self.location
-    df = bpd.read_gbq(query)
+    df = self._read_gbq(query, bigframes, bpd)
     endpoint = _resolve_endpoint_for_dataframe(
         self.project_id, self.endpoint, df, bpd, self.location
     )
