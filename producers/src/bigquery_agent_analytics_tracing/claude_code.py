@@ -101,6 +101,7 @@ def _read_transcript_since(
   if not transcript.exists():
     return "", model, usage, False
 
+  usage_by_message: dict[str | int, dict[str, Any]] = {}
   with transcript.open("r", encoding="utf-8", errors="replace") as handle:
     for line_no, line in enumerate(handle, start=1):
       if line_no <= start_line or not line.strip():
@@ -129,15 +130,18 @@ def _read_transcript_since(
             bytes_collected += len(encoded)
         else:
           output_parts.append(text)
-      raw_usage = message.get("usage") or {}
-      usage["prompt_tokens"] += int(raw_usage.get("input_tokens") or 0)
-      usage["prompt_tokens"] += int(
-          raw_usage.get("cache_read_input_tokens") or 0
+      # Claude Code writes one line per content block, and each line repeats
+      # the message's usage, so keep one entry per message id.
+      usage_by_message[message.get("id") or line_no] = (
+          message.get("usage") or {}
       )
-      usage["prompt_tokens"] += int(
-          raw_usage.get("cache_creation_input_tokens") or 0
-      )
-      usage["completion_tokens"] += int(raw_usage.get("output_tokens") or 0)
+  for raw_usage in usage_by_message.values():
+    usage["prompt_tokens"] += int(raw_usage.get("input_tokens") or 0)
+    usage["prompt_tokens"] += int(raw_usage.get("cache_read_input_tokens") or 0)
+    usage["prompt_tokens"] += int(
+        raw_usage.get("cache_creation_input_tokens") or 0
+    )
+    usage["completion_tokens"] += int(raw_usage.get("output_tokens") or 0)
   usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
   return "\n".join(output_parts), model, usage, was_truncated
 

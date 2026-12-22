@@ -1491,7 +1491,9 @@ class NativeAgentEventsRun(EvalBenchRun):
       source_table: Fully-qualified ``project.dataset.table`` reference of
         the production ADK ``agent_events`` table to read.
       job_id: The native snapshot's job identifier (the pin's first half).
-      session_ids: Optional session ids to restrict the read to.
+      session_ids: Optional session ids to restrict the read to. When
+        ``None``, all sessions are read; an empty sequence selects no
+        sessions and returns an empty run without querying BigQuery.
       location: Optional BigQuery location.
       snapshot_at: Optional timezone-aware timestamp; when set, the read
         uses ``FOR SYSTEM_TIME AS OF`` so a live table cannot mix versions.
@@ -1505,6 +1507,18 @@ class NativeAgentEventsRun(EvalBenchRun):
     ):
       raise ValueError("snapshot_at must be a timezone-aware datetime")
 
+    session_id_list: Optional[list[str]] = None
+    if session_ids is not None:
+      session_id_list = [str(value) for value in session_ids]
+      if not session_id_list:
+        return cls.from_agent_events(
+            (),
+            source_table=source_table,
+            job_id=job_id,
+            location=location,
+            snapshot_at=snapshot_at,
+        )
+
     client = bq_client or make_bq_client(project, location=location)
     parameters: list[bigquery.ScalarQueryParameter] = []
     snapshot_clause = ""
@@ -1514,12 +1528,10 @@ class NativeAgentEventsRun(EvalBenchRun):
           bigquery.ScalarQueryParameter("snapshot_at", "TIMESTAMP", snapshot_at)
       )
     where_clause = ""
-    if session_ids:
+    if session_id_list is not None:
       where_clause = "\nWHERE session_id IN UNNEST(@session_ids)"
       parameters.append(
-          bigquery.ArrayQueryParameter(
-              "session_ids", "STRING", [str(value) for value in session_ids]
-          )
+          bigquery.ArrayQueryParameter("session_ids", "STRING", session_id_list)
       )
     job_config = bigquery.QueryJobConfig(query_parameters=parameters)
     job_config = with_sdk_labels(job_config, feature=_NATIVE_FEATURE)

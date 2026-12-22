@@ -1,10 +1,17 @@
 -- Panel: Trace detail for the selected session (Sessions & Traces row).
 -- Queries the raw table so every event type appears in one timeline.
--- - The session_id variable is interpolated with the sqlstring formatter below,
---   so Grafana SQL-escapes the value (injection-safe).
+-- - Filter variables are interpolated with the json formatter below: each value
+--   becomes a double-quoted JSON string, which is also a valid BigQuery string
+--   literal, so quotes and backslashes in a value stay data.
 -- - session_id is selected explicitly: when the session filter is left on All,
 --   or several sessions are picked, the timeline interleaves events from
 --   different sessions and the column is the only way to tell them apart.
+-- - trace_id, and otel_trace_id when the producer writes attributes.otel,
+--   lead from a session to a specific trace.
+-- - Columns run from what a reader scans first (event, agent, status, model,
+--   tool, latency, error) to the identifiers, which are long and often empty
+--   (otel_trace_id), so the readable ones stay in view when the table is
+--   wider than the panel.
 -- - COALESCE(model, model_version): `model` exists on LLM_REQUEST attributes,
 --   `model_version` on LLM_RESPONSE attributes — one column covers both.
 -- - ORDER BY ... DESC decides *which* 500 rows survive the LIMIT, and that is
@@ -19,9 +26,6 @@ SELECT
   session_id,
   event_type,
   agent,
-  invocation_id,
-  span_id,
-  parent_span_id,
   status,
   COALESCE(
     JSON_VALUE(attributes, '$.model'),
@@ -29,12 +33,17 @@ SELECT
   ) AS model,
   JSON_VALUE(content, '$.tool') AS tool_name,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,
-  error_message
+  error_message,
+  trace_id,
+  span_id,
+  parent_span_id,
+  invocation_id,
+  JSON_VALUE(attributes, '$.otel.trace_id') AS otel_trace_id
 FROM `${project}.${dataset}.${table}`
 WHERE $__timeFilter(timestamp)
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]) OR event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]))
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))
 ORDER BY timestamp DESC
 LIMIT 500

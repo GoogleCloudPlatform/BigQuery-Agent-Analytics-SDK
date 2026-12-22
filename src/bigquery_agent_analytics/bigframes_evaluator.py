@@ -41,9 +41,10 @@ Requires the optional ``bigframes`` dependency::
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
-_DEFAULT_ENDPOINT = "gemini-2.5-flash"
+from ._defaults import DEFAULT_ENDPOINT
+from ._defaults import resolve_ai_generate_endpoint
 
 _JUDGE_PROMPT = (
     "You are evaluating an AI agent session. "
@@ -59,8 +60,28 @@ _FACET_PROMPT = (
 )
 
 
+def _resolve_endpoint_for_dataframe(
+    project_id: str, endpoint: str, dataframe: Any, bpd: Any
+) -> str:
+  """Resolves an endpoint using the DataFrame's effective BQ location."""
+  bqclient = getattr(dataframe, "bqclient", None)
+  location = getattr(bqclient, "location", None)
+  if not isinstance(location, str) or not location.strip():
+    options = getattr(bpd, "options", None)
+    bigquery_options = getattr(options, "bigquery", None)
+    location = getattr(bigquery_options, "location", None)
+  if not isinstance(location, str) or not location.strip():
+    location = None
+  else:
+    location = location.strip()
+  return resolve_ai_generate_endpoint(project_id, endpoint, location)
+
+
 class BigFramesEvaluator:
   """Evaluate agent sessions using BigFrames + AI.GENERATE.
+
+  In ``asia-south1``, short Gemini 3 and later names use the global
+  publisher URL.
 
   Wraps ``bigframes.pandas.read_gbq`` for data loading and
   ``bigframes.bigquery.ai.generate`` for LLM evaluation with
@@ -71,7 +92,7 @@ class BigFramesEvaluator:
       dataset_id: BigQuery dataset ID.
       table_id: Events table name.
       endpoint: AI.GENERATE endpoint (default
-          ``gemini-2.5-flash``).
+          ``gemini-3.8-flash``).
       connection_id: Optional BigQuery connection resource ID.
   """
 
@@ -86,8 +107,8 @@ class BigFramesEvaluator:
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
-    self.endpoint = endpoint or _DEFAULT_ENDPOINT
-    self.connection_id = connection_id
+    self.endpoint = endpoint or DEFAULT_ENDPOINT
+    self.connection_id = (connection_id or "").strip() or None
 
   def evaluate_sessions(
       self,
@@ -99,7 +120,17 @@ class BigFramesEvaluator:
     Reads traces via ``bigframes.pandas.read_gbq``, constructs
     prompts, and calls ``bigframes.bigquery.ai.generate`` with
     ``output_schema`` for typed ``score`` and ``justification``
-    columns.
+    columns.  A two-column frame holding ``session_id`` and the
+    generated struct is materialized via ``.cache()`` (creating a
+    temporary BigQuery table) before ``.struct.explode()`` so
+    ``AI.GENERATE`` runs once per session rather than once per
+    projected column.
+
+    Note:
+        The ``full_response`` and ``status`` struct fields from
+        ``AI.GENERATE`` are omitted from the returned DataFrame,
+        so per-row inference errors surface as ``NULL`` values in
+        ``score`` and ``justification``.
 
     Args:
         max_sessions: Maximum sessions to evaluate.
@@ -129,19 +160,25 @@ class BigFramesEvaluator:
     )
 
     df = bpd.read_gbq(query)
+    endpoint = _resolve_endpoint_for_dataframe(
+        self.project_id, self.endpoint, df, bpd
+    )
     df["prompt"] = prompt_prefix + df["trace_text"]
 
-    result = bbq.ai.generate(
+    df["_gen"] = bbq.ai.generate(
         df["prompt"],
-        endpoint=self.endpoint,
+        endpoint=endpoint,
+        connection_id=self.connection_id,
         output_schema={
             "score": "INT64",
             "justification": "STRING",
         },
     )
 
-    result["session_id"] = df["session_id"]
-    return result[["session_id", "score", "justification"]]
+    cached = df[["session_id", "_gen"]].cache()
+    exploded = cached["_gen"].struct.explode()
+    exploded["session_id"] = cached["session_id"]
+    return exploded[["session_id", "score", "justification"]]
 
   def extract_facets(
       self,
@@ -151,22 +188,44 @@ class BigFramesEvaluator:
     """Extracts structured facets for sessions.
 
     Uses ``output_schema`` with AI.GENERATE to produce typed
-    facet columns directly in the returned DataFrame.
+    facet columns directly in the returned DataFrame.  A
+    two-column frame holding ``session_id`` and the generated
+    struct is materialized via ``.cache()`` (creating a temporary
+    BigQuery table) before ``.struct.explode()`` so ``AI.GENERATE``
+    runs once per session rather than once per facet column.
+
+    Note:
+        The ``full_response`` and ``status`` struct fields from
+        ``AI.GENERATE`` are omitted from the returned DataFrame.
+        Per-row inference errors surface as ``NULL`` for scalar
+        facet columns, while the three ``ARRAY`` facet columns
+        (``goal_categories``, ``friction_types``, ``key_topics``)
+        surface as empty arrays (``[]``) in BigQuery, which
+        without ``status`` are indistinguishable from valid empty
+        lists.
 
     Args:
         session_ids: Optional list of session IDs.  If ``None``,
-            the most recent *max_sessions* are used.
+            the most recent *max_sessions* are used.  An empty list
+            selects no sessions.
         max_sessions: Maximum sessions when *session_ids* is
             ``None``.
 
     Returns:
-        A ``bigframes.dataframe.DataFrame`` with typed facet
-        columns.
+        A ``bigframes.dataframe.DataFrame`` with columns
+        ``session_id``, ``goal_categories``, ``outcome``,
+        ``satisfaction``, ``friction_types``, ``session_type``,
+        ``agent_effectiveness``, ``primary_success``,
+        ``key_topics``, and ``summary``.
     """
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
-    if session_ids:
+    if session_ids is None:
+      where = "TRUE"
+    elif not session_ids:
+      where = "FALSE"
+    else:
       import re
 
       _SESSION_ID_RE = re.compile(r"^[\w\-\.]+$")
@@ -179,8 +238,6 @@ class BigFramesEvaluator:
           )
       ids_str = ", ".join(f"'{s}'" for s in session_ids)
       where = f"session_id IN ({ids_str})"
-    else:
-      where = "TRUE"
 
     query = (
         "SELECT session_id, STRING_AGG("
@@ -200,23 +257,30 @@ class BigFramesEvaluator:
     )
 
     df = bpd.read_gbq(query)
+    endpoint = _resolve_endpoint_for_dataframe(
+        self.project_id, self.endpoint, df, bpd
+    )
     df["prompt"] = _FACET_PROMPT + df["transcript"]
 
-    result = bbq.ai.generate(
+    facet_schema = {
+        "goal_categories": "ARRAY<STRING>",
+        "outcome": "STRING",
+        "satisfaction": "STRING",
+        "friction_types": "ARRAY<STRING>",
+        "session_type": "STRING",
+        "agent_effectiveness": "INT64",
+        "primary_success": "BOOL",
+        "key_topics": "ARRAY<STRING>",
+        "summary": "STRING",
+    }
+    df["_gen"] = bbq.ai.generate(
         df["prompt"],
-        endpoint=self.endpoint,
-        output_schema={
-            "goal_categories": "ARRAY<STRING>",
-            "outcome": "STRING",
-            "satisfaction": "STRING",
-            "friction_types": "ARRAY<STRING>",
-            "session_type": "STRING",
-            "agent_effectiveness": "INT64",
-            "primary_success": "BOOL",
-            "key_topics": "ARRAY<STRING>",
-            "summary": "STRING",
-        },
+        endpoint=endpoint,
+        connection_id=self.connection_id,
+        output_schema=facet_schema,
     )
 
-    result["session_id"] = df["session_id"]
-    return result
+    cached = df[["session_id", "_gen"]].cache()
+    exploded = cached["_gen"].struct.explode()
+    exploded["session_id"] = cached["session_id"]
+    return exploded[["session_id", *facet_schema]]

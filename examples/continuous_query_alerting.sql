@@ -23,10 +23,13 @@
 -- Prerequisites:
 --   1. Enterprise reservation (see deploy/continuous_queries/setup_reservation.md)
 --   2. Pub/Sub topic: projects/PROJECT/topics/agent-errors
+--      For the export URI, see Step 2 below.
 --   3. Pub/Sub subscription connected to your alerting system
 --      (e.g. Cloud Functions → Slack, PagerDuty, etc.)
 --
--- Replace PROJECT, DATASET, and TOPIC with your values.
+-- Replace PROJECT, DATASET, and REGION with your values. For another topic,
+-- change agent-errors in `gcloud pubsub topics create`, `--topic=` in
+-- `gcloud pubsub subscriptions create`, and the export URI in Step 2 below.
 
 
 -- ------------------------------------------------------------------ --
@@ -47,7 +50,7 @@
 EXPORT DATA
 OPTIONS (
   format = 'CLOUD_PUBSUB',
-  uri = 'projects/PROJECT/topics/agent-errors'
+  uri = 'https://pubsub.googleapis.com/projects/PROJECT/topics/agent-errors'
 )
 AS
 SELECT

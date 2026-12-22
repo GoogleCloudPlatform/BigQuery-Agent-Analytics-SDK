@@ -47,6 +47,408 @@ REPO_ROOT = POWER_BI_ROOT.parents[1]
 LOOKER_ROOT = REPO_ROOT / "dashboards" / "looker_studio"
 MODEL_DIR = POWER_BI_ROOT / "BQAA_Agent_Analytics.SemanticModel"
 REPORT_DIR = POWER_BI_ROOT / "BQAA_Agent_Analytics.Report"
+BQCA_MODEL_DIR = POWER_BI_ROOT / "BQAA_BQCA_Analytics.SemanticModel"
+BQCA_REPORT_DIR = POWER_BI_ROOT / "BQAA_BQCA_Analytics.Report"
+BQCA_PBIP_BUNDLE_FILE_COUNT = 114
+
+BQCA_EVENTS_COLUMN_TYPES = {
+    "timestamp": "dateTime",
+    "event_date": "dateTime",
+    "event_hour": "dateTime",
+    "event_type": "string",
+    "agent": "string",
+    "session_id": "string",
+    "invocation_id": "string",
+    "user_id": "string",
+    "trace_id": "string",
+    "span_id": "string",
+    "parent_span_id": "string",
+    "data_agent_id": "string",
+    "conversation_id": "string",
+    "persona": "string",
+    "fast_path": "boolean",
+    "status": "string",
+    "error_message": "string",
+    "is_error": "boolean",
+    "is_truncated": "boolean",
+    "is_turn_start": "boolean",
+    "is_turn_complete": "boolean",
+    "completed_turn_id": "string",
+    "total_latency_ms": "double",
+    "ttft_ms": "double",
+    "turn_latency_ms": "double",
+    "llm_latency_ms": "double",
+    "model_name": "string",
+    "model_version": "string",
+    "input_tokens": "int64",
+    "output_tokens": "int64",
+    "thoughts_tokens": "int64",
+    "cached_tokens": "int64",
+    "total_tokens": "int64",
+    "user_prompt_text": "string",
+    "agent_response_text": "string",
+    "similar_queries_count": "int64",
+    "embedding_suggestion_reason": "string",
+    "fast_path_label": "string",
+    "is_embedding_hit": "boolean",
+    "extracted_sql": "string",
+    "summary_text": "string",
+}
+BQCA_EVENTS_COLUMNS = list(BQCA_EVENTS_COLUMN_TYPES)
+
+BQCA_PAGES = [
+    ("token-consumption", "p_539b9240"),
+    ("data-agents-and-turns", "p_a89cfece"),
+    ("llm-interactions", "p_97efe693"),
+    ("user-and-persona-analytics", "p_edf06c14"),
+    ("latency-and-fast-path", "p_08774fec"),
+    ("errors", "p_88bcf5f8"),
+    ("prompt-response-sql-inspector", "p_b87a335e"),
+]
+BQCA_DRILLTHROUGH_PAGE = "prompt-details"
+BQCA_DRILLTHROUGH_DISPLAY_NAME = "Prompt Details"
+BQCA_DRILLTHROUGH_FIELDS = [
+    ("bqca_events_v1", "data_agent_id"),
+    ("bqca_events_v1", "persona"),
+    ("bqca_events_v1", "fast_path_label"),
+    ("Date", "Date"),
+]
+BQCA_SYNC_GROUPS = [
+    "bqca-date",
+    "bqca-data-agent",
+    "bqca-persona",
+    "bqca-fast-path",
+    "bqca-event-type",
+]
+BQCA_SEARCHABLE_SLICERS = frozenset(
+    {
+        "slicer-data-agent",
+        "slicer-persona",
+        "slicer-fast-path",
+        "slicer-event-type",
+    }
+)
+BQCA_REPORT_FILTER_TARGETS = {
+    "bqaa-report-window": ("Date", "Window"),
+    "bqaa-report-conversation-id": ("bqca_events_v1", "conversation_id"),
+    "bqaa-report-user-id": ("bqca_events_v1", "user_id"),
+}
+BQCA_VISIBLE_PAGE_FILTER_TARGETS = [
+    ("bqca_events_v1", "model_version"),
+]
+BQCA_DRILLTHROUGH_NO_FILTER = (
+    "slicer-event-type",
+    "prompt-inspector-table",
+)
+BQCA_INSPECTOR_COLUMNS = [
+    "timestamp",
+    "event_date",
+    "session_id",
+    "data_agent_id",
+    "persona",
+    "event_type",
+    "fast_path_label",
+    "user_prompt_text",
+    "extracted_sql",
+    "summary_text",
+    "error_message",
+    "total_latency_ms",
+    "total_tokens",
+]
+BQCA_KPI_SCORECARDS = {
+    "kpi_total_tokens": "KPI Total Tokens",
+    "kpi_total_sessions": "KPI Total Turns",
+    "kpi_llm_calls": "KPI LLM Responses",
+    "kpi_distinct_personas": "KPI Distinct Personas",
+    "kpi_turn_latency_avg": "KPI Avg Turn Latency (ms)",
+    "kpi_total_errors": "KPI Error Events",
+}
+BQCA_CARD_MEASURES = {
+    "kpi_total_tokens": ["KPI Total Tokens", "KPI Total Tokens Change %"],
+    "kpi_input_tokens": ["Input Tokens"],
+    "kpi_output_tokens": ["Output Tokens"],
+    "kpi_thoughts_tokens": ["Thinking Tokens"],
+    "kpi_cached_tokens": ["Cached Tokens"],
+    "kpi_distinct_agents": ["Active Data Agents"],
+    "kpi_total_sessions": ["KPI Total Turns", "KPI Total Turns Change %"],
+    "kpi_turn_completes": ["Completed Turns"],
+    "kpi_extracted_sql_count": ["Generated SQL Queries"],
+    "kpi_llm_calls": ["KPI LLM Responses", "KPI LLM Responses Change %"],
+    "kpi_llm_latency_avg": ["Avg LLM Latency (ms)"],
+    "kpi_ttft_avg": ["Avg Time to First Token (ms)"],
+    "kpi_similar_queries": ["Suggested Columns Proposed"],
+    "kpi_distinct_personas": [
+        "KPI Distinct Personas",
+        "KPI Distinct Personas Change %",
+    ],
+    "kpi_distinct_users": ["Distinct User IDs"],
+    "kpi_distinct_conversations": ["Distinct Conversations"],
+    "kpi_turn_latency_avg": [
+        "KPI Avg Turn Latency (ms)",
+        "KPI Avg Turn Latency (ms) Change %",
+    ],
+    "kpi_llm_latency_p5": ["Avg LLM Latency (ms)"],
+    "kpi_total_latency_avg": ["Avg Event Latency (ms)"],
+    "kpi_total_errors": ["KPI Error Events", "KPI Error Events Change %"],
+    "kpi_distinct_errors": ["Distinct Error Signatures"],
+}
+BQCA_CHART_MEASURES = {
+    "chart_tokens_by_agent": ["Top 15 Data Agents by Tokens"],
+    "chart_tokens_over_time": [
+        "Input Tokens",
+        "Output Tokens",
+        "Thinking Tokens",
+    ],
+    "chart_turns_by_agent": ["Top 15 Data Agents by Turns"],
+    "chart_events_by_agent": [
+        "Total Turns",
+        "Avg Turn Latency (ms)",
+        "Total Tokens",
+        "Error Events (3-Condition)",
+    ],
+    "chart_tokens_by_model": ["Top 15 Models by Tokens"],
+    "chart_embedding_reasons": ["Top 15 Suggestion Reasons"],
+    "chart_turns_by_persona": ["Top 15 Personas by Turns"],
+    "chart_persona_breakdown": [
+        "Total Turns",
+        "Total Tokens",
+        "Avg Turn Latency (ms)",
+    ],
+    "chart_fast_path_pie": ["Total Turns"],
+    "chart_latency_by_fast_path": ["Avg Turn Latency (ms)"],
+    "chart_errors_by_event_type": ["Error Events by Event Type"],
+    "chart_errors_by_agent": ["Top 15 Data Agents by Errors"],
+}
+BQCA_CHART_CATEGORIES = {
+    "chart_tokens_by_agent": [("bqca_events_v1", "data_agent_id")],
+    "chart_tokens_over_time": [("Date", "Date")],
+    "chart_turns_by_agent": [("bqca_events_v1", "data_agent_id")],
+    "chart_events_by_agent": [("bqca_events_v1", "data_agent_id")],
+    "chart_tokens_by_model": [("bqca_events_v1", "model_version")],
+    "chart_embedding_reasons": [
+        ("bqca_events_v1", "embedding_suggestion_reason")
+    ],
+    "chart_turns_by_persona": [("bqca_events_v1", "persona")],
+    "chart_persona_breakdown": [
+        ("bqca_events_v1", "persona"),
+        ("bqca_events_v1", "data_agent_id"),
+    ],
+    "chart_fast_path_pie": [("bqca_events_v1", "fast_path_label")],
+    "chart_latency_by_fast_path": [("bqca_events_v1", "fast_path_label")],
+    "chart_errors_by_event_type": [("bqca_events_v1", "event_type")],
+    "chart_errors_by_agent": [("bqca_events_v1", "data_agent_id")],
+}
+BQCA_COUNT_CARD_MEASURES = {
+    "Active Data Agents": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[data_agent_id]), 0)"
+    ),
+    "Completed Turns": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[completed_turn_id]), 0)"
+    ),
+    "Generated SQL Queries": (
+        "COALESCE(COUNTA('bqca_events_v1'[extracted_sql]), 0)"
+    ),
+    "Distinct User IDs": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[user_id]), 0)"
+    ),
+    "Distinct Conversations": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[conversation_id]), 0)"
+    ),
+    "Distinct Error Signatures": (
+        "COALESCE(DISTINCTCOUNTNOBLANK('bqca_events_v1'[error_message]), 0)"
+    ),
+}
+BQCA_BASE_MEASURES = {
+    "Total Tokens": "SUM('bqca_events_v1'[total_tokens])",
+    "Input Tokens": "SUM('bqca_events_v1'[input_tokens])",
+    "Output Tokens": "SUM('bqca_events_v1'[output_tokens])",
+    "Thinking Tokens": "SUM('bqca_events_v1'[thoughts_tokens])",
+    "Cached Tokens": "SUM('bqca_events_v1'[cached_tokens])",
+    **BQCA_COUNT_CARD_MEASURES,
+    "Total Turns": "DISTINCTCOUNTNOBLANK('bqca_events_v1'[invocation_id])",
+    "LLM Responses": "COUNT('bqca_events_v1'[llm_latency_ms])",
+    "Avg LLM Latency (ms)": "AVERAGE('bqca_events_v1'[llm_latency_ms])",
+    "Avg Time to First Token (ms)": "AVERAGE('bqca_events_v1'[ttft_ms])",
+    "Suggested Columns Proposed": (
+        "SUM('bqca_events_v1'[similar_queries_count])"
+    ),
+    "Distinct Personas": "DISTINCTCOUNTNOBLANK('bqca_events_v1'[persona])",
+    "Avg Turn Latency (ms)": "AVERAGE('bqca_events_v1'[turn_latency_ms])",
+    "Avg Event Latency (ms)": "AVERAGE('bqca_events_v1'[total_latency_ms])",
+    "Error Events (3-Condition)": "COUNTA('bqca_events_v1'[error_message])",
+}
+BQCA_KPI_WRAPPER_MEASURES = {
+    "KPI Total Tokens": "[Total Tokens]",
+    "KPI Total Turns": "COALESCE([Total Turns], 0)",
+    "KPI LLM Responses": "COALESCE([LLM Responses], 0)",
+    "KPI Distinct Personas": "COALESCE([Distinct Personas], 0)",
+    "KPI Avg Turn Latency (ms)": "[Avg Turn Latency (ms)]",
+    "KPI Error Events": "COALESCE([Error Events (3-Condition)], 0)",
+}
+_BQCA_CONTRACT_AGG_TO_DAX = {
+    "SUM": frozenset({"SUM"}),
+    "AVG": frozenset({"AVERAGE"}),
+    "COUNT_DISTINCT": frozenset({"DISTINCTCOUNTNOBLANK"}),
+    "COUNT": frozenset({"COUNT", "COUNTA"}),
+}
+_BQCA_BASE_AGG_RE = re.compile(
+    r"^(?:COALESCE\()?"
+    r"(SUM|AVERAGE|COUNT|COUNTA|DISTINCTCOUNTNOBLANK)"
+    r"\('bqca_events_v1'\[([^\]]+)\]\)(?:,\s*0\))?$"
+)
+_BQCA_WRAPPER_REF_RE = re.compile(
+    r"^(?:COALESCE\()?\[([^\[\]]+)\](?:,\s*0\))?$"
+)
+_PROFILE_STEMS = {
+    "adk": "BQAA_Agent_Analytics",
+    "bqca": "BQAA_BQCA_Analytics",
+}
+BQCA_MEASURE_NAMES = [
+    "Total Tokens",
+    "Input Tokens",
+    "Output Tokens",
+    "Thinking Tokens",
+    "Cached Tokens",
+    "Active Data Agents",
+    "Total Turns",
+    "Completed Turns",
+    "Generated SQL Queries",
+    "LLM Responses",
+    "Avg LLM Latency (ms)",
+    "Avg Time to First Token (ms)",
+    "Suggested Columns Proposed",
+    "Distinct Personas",
+    "Distinct User IDs",
+    "Distinct Conversations",
+    "Avg Turn Latency (ms)",
+    "Avg Event Latency (ms)",
+    "Error Events (3-Condition)",
+    "Distinct Error Signatures",
+    "KPI Total Tokens",
+    "KPI Total Tokens Prior",
+    "KPI Total Tokens Change %",
+    "KPI Total Turns",
+    "KPI Total Turns Prior",
+    "KPI Total Turns Change %",
+    "KPI LLM Responses",
+    "KPI LLM Responses Prior",
+    "KPI LLM Responses Change %",
+    "KPI Distinct Personas",
+    "KPI Distinct Personas Prior",
+    "KPI Distinct Personas Change %",
+    "KPI Avg Turn Latency (ms)",
+    "KPI Avg Turn Latency (ms) Prior",
+    "KPI Avg Turn Latency (ms) Change %",
+    "KPI Error Events",
+    "KPI Error Events Prior",
+    "KPI Error Events Change %",
+    "Top 15 Data Agents by Tokens",
+    "Top 15 Data Agents by Turns",
+    "Top 15 Models by Tokens",
+    "Top 15 Suggestion Reasons",
+    "Top 15 Personas by Turns",
+    "Error Events by Event Type",
+    "Top 15 Data Agents by Errors",
+]
+BQCA_FLOAT_MEASURES = frozenset(
+    {
+        "Avg LLM Latency (ms)",
+        "Avg Time to First Token (ms)",
+        "Avg Turn Latency (ms)",
+        "Avg Event Latency (ms)",
+        "KPI Avg Turn Latency (ms)",
+        "KPI Avg Turn Latency (ms) Prior",
+        "KPI Total Tokens Change %",
+        "KPI Total Turns Change %",
+        "KPI LLM Responses Change %",
+        "KPI Distinct Personas Change %",
+        "KPI Avg Turn Latency (ms) Change %",
+        "KPI Error Events Change %",
+    }
+)
+BQCA_KPI_PRIOR_SPAN_EXPR = (
+    "VAR _start = MIN('Date'[Date]) VAR _end = MAX('Date'[Date])"
+    " VAR _days = INT(_end - _start) + 1"
+)
+BQCA_KPI_PRIOR_SPAN_RE = re.compile(
+    r"\bVAR\s+_start\s*=\s*MIN\('Date'\[Date\]\)\s+"
+    r"VAR\s+_end\s*=\s*MAX\('Date'\[Date\]\)\s+"
+    r"VAR\s+_days\s*=\s*INT\(_end\s*-\s*_start\)\s*\+\s*1"
+    r"(?=\s+(?:VAR|RETURN)\b)"
+)
+BQCA_KPI_PRIOR_WINDOW_PREDICATE = (
+    "'Date'[Date] >= _start - _days && 'Date'[Date] <= _start - 1"
+)
+BQCA_KPI_PRIOR_WINDOW_RE = re.compile(
+    r"'Date'\[Date\] >= _start - _days && 'Date'\[Date\] <= _start - 1"
+    r"(?=\s*[),]|$)"
+)
+BQCA_KPI_PRIOR_DAX = {
+    "KPI Total Tokens Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE([Total Tokens],"
+        f" REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Total Turns Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([Total Turns],"
+        f" 0), REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI LLM Responses Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([LLM Responses],"
+        f" 0), REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Distinct Personas Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([Distinct"
+        " Personas], 0), REMOVEFILTERS('Date'),"
+        f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Avg Turn Latency (ms) Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE([Avg Turn Latency (ms)],"
+        f" REMOVEFILTERS('Date'), {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+    "KPI Error Events Prior": (
+        f"{BQCA_KPI_PRIOR_SPAN_EXPR} RETURN CALCULATE(COALESCE([Error Events"
+        " (3-Condition)], 0), REMOVEFILTERS('Date'),"
+        f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE})"
+    ),
+}
+BQCA_KPI_PRIOR_MEASURES = frozenset(BQCA_KPI_PRIOR_DAX)
+BQCA_KPI_CHANGE_DAX = {
+    "KPI Total Tokens Change %": (
+        "VAR _cur = [Total Tokens] VAR _prev = [KPI Total Tokens Prior]"
+        " RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(),"
+        " DIVIDE(_cur - _prev, _prev))"
+    ),
+    "KPI Total Turns Change %": (
+        "VAR _cur = [KPI Total Turns] VAR _prev = [KPI Total Turns Prior]"
+        " RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+    "KPI LLM Responses Change %": (
+        "VAR _cur = [KPI LLM Responses] VAR _prev = [KPI LLM Responses Prior]"
+        " RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+    "KPI Distinct Personas Change %": (
+        "VAR _cur = [KPI Distinct Personas] VAR _prev = [KPI Distinct Personas"
+        " Prior] RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+    "KPI Avg Turn Latency (ms) Change %": (
+        "VAR _cur = [Avg Turn Latency (ms)] VAR _prev = [KPI Avg Turn Latency"
+        " (ms) Prior] RETURN IF(ISBLANK(_cur) || ISBLANK(_prev), BLANK(),"
+        " DIVIDE(_cur - _prev, _prev))"
+    ),
+    "KPI Error Events Change %": (
+        "VAR _cur = [KPI Error Events] VAR _prev = [KPI Error Events Prior]"
+        " RETURN DIVIDE(_cur - _prev, _prev)"
+    ),
+}
+BQCA_TOP_N_CHART_MEASURES = {
+    "Top 15 Data Agents by Tokens": 15,
+    "Top 15 Data Agents by Turns": 15,
+    "Top 15 Models by Tokens": 15,
+    "Top 15 Suggestion Reasons": 15,
+    "Top 15 Personas by Turns": 15,
+    "Error Events by Event Type": 15,
+    "Top 15 Data Agents by Errors": 15,
+}
 
 # Schema URL prefix used inside generated JSON files.
 SCHEMA_URL_PREFIX = "https://developer.microsoft.com/json-schemas/"
@@ -395,23 +797,37 @@ def _read_json(path):
     return json.load(f)
 
 
+def _iter_json_paths(directory):
+  """Yield (relative_path, full_path) for JSON/PBIR/PBISM/.platform files."""
+  for root, dirs, files in os.walk(directory):
+    dirs[:] = [d for d in dirs if d != "__MACOSX"]
+    for fn in files:
+      if fn.endswith((".json", ".pbir", ".pbism")) or fn == ".platform":
+        full = Path(root) / fn
+        yield full.relative_to(directory), full
+
+
+def _read_json_dict(path, label, errors):
+  """Read a JSON object from *path*, appending an error on failure."""
+  try:
+    obj = _read_json(path)
+  except (OSError, ValueError) as exc:
+    errors.append(f"{label}: invalid JSON ({exc})")
+    return None
+  if not isinstance(obj, dict):
+    errors.append(f"{label}: expected JSON object, got {type(obj).__name__}")
+    return None
+  return obj
+
+
 def _iter_json_files(directory):
   """Yield (relative_path, parsed_json) for all JSON files under directory.
 
   Includes .platform files (JSON without .json extension) and
   definition.pbir / definition.pbism (also JSON without .json extension).
   """
-  json_extensions = (".json", ".pbir", ".pbism", ".platform")
-  for root, _dirs, files in os.walk(directory):
-    for fn in files:
-      if fn.endswith(".json") or fn in (".platform",):
-        full = Path(root) / fn
-        rel = full.relative_to(directory)
-        yield rel, _read_json(full)
-      elif fn.endswith((".pbir", ".pbism")):
-        full = Path(root) / fn
-        rel = full.relative_to(directory)
-        yield rel, _read_json(full)
+  for rel, full in _iter_json_paths(directory):
+    yield rel, _read_json(full)
 
 
 def _iter_tmdl_files(directory):
@@ -477,6 +893,8 @@ def _build_registry(schemas_dir):
   registry_data = {}
   for entry in lock["files"]:
     local_file = schemas_path / entry["path"]
+    if not local_file.is_file():
+      continue
     schema = _read_json(local_file)
     # Register under the schema's own $id.
     schema_id = schema.get("$id", "")
@@ -510,11 +928,490 @@ def _validate_file_against_schema(instance, schema, registry):
   return errors
 
 
-def validate_schemas(schemas_dir, power_bi_root=None):
-  """Validate every generated JSON file against its declared $schema."""
-  pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
-  model_dir = pbi_root / "BQAA_Agent_Analytics.SemanticModel"
-  report_dir = pbi_root / "BQAA_Agent_Analytics.Report"
+def _resolve_profiles(profile):
+  """Return a tuple of canonical profile names, or None if invalid."""
+  if not isinstance(profile, str):
+    return None
+  if profile == "all":
+    return ("adk", "bqca")
+  if profile in _PROFILE_STEMS:
+    return (profile,)
+  return None
+
+
+def _stem_markers_present(base_dir, stem):
+  """Return True if any PBIP item for *stem* exists directly under base_dir."""
+  return any(
+      (base_dir / name).exists()
+      for name in (
+          f"{stem}.pbip",
+          f"{stem}.SemanticModel",
+          f"{stem}.Report",
+      )
+  )
+
+
+def _resolve_project_root(pbi_root, stem):
+  """Locate *stem* directly under pbi_root or one level down (ZIP extract)."""
+  if _stem_markers_present(pbi_root, stem):
+    return pbi_root
+  nested = pbi_root / stem
+  if nested.is_dir() and _stem_markers_present(nested, stem):
+    return nested
+  return pbi_root
+
+
+def _detect_profiles_under_root(pbi_root):
+  """Detect 'adk', 'bqca', or 'all' under pbi_root (including ZIP extracts)."""
+  found = [
+      prof
+      for prof, stem in _PROFILE_STEMS.items()
+      if _stem_markers_present(_resolve_project_root(pbi_root, stem), stem)
+  ]
+  if len(found) == len(_PROFILE_STEMS):
+    return "all"
+  if len(found) == 1:
+    return found[0]
+  return None
+
+
+_SUBTREE_DIR_NAMES = frozenset(
+    {
+        "definition",
+        "pages",
+        "visuals",
+        "StaticResources",
+        "RegisteredResources",
+    }
+)
+_SUBTREE_DIR_NAMES_LOWER = frozenset(n.lower() for n in _SUBTREE_DIR_NAMES)
+_SUBTREE_MARKER_FILES = (
+    "definition.pbir",
+    "definition.pbism",
+    ".platform",
+    "report.json",
+    "pages.json",
+    "page.json",
+    "visual.json",
+    "version.json",
+    "BQAA.json",
+)
+
+
+def _safe_resolve(path):
+  """Resolve *path*, returning None on OS/value errors or symlink loops."""
+  try:
+    return path.resolve()
+  except (OSError, ValueError, RuntimeError):
+    return None
+
+
+def _safe_is_file(path, label_prefix=None, rel_name=None, errors=None):
+  """Return whether *path* is a file, recording an error on OSError."""
+  try:
+    return path.is_file()
+  except OSError as exc:
+    if errors is not None:
+      errors.append(f"{label_prefix}: invalid marker path {rel_name} ({exc})")
+    return False
+
+
+def _registered_resources_root(path):
+  """Return the lexical RegisteredResources ancestor for *path*, if any."""
+  for parent in path.parents:
+    if (
+        parent.name == "RegisteredResources"
+        and parent.parent.name == "StaticResources"
+    ):
+      return parent
+  return None
+
+
+def _resource_path_is_contained(path):
+  """Return whether a registered resource resolves inside its resource root."""
+  resource_root = _registered_resources_root(path)
+  if resource_root is None:
+    return True
+  report_root = resource_root.parent.parent
+  resolved_report_root = _safe_resolve(report_root)
+  resolved_path = _safe_resolve(path)
+  return (
+      resolved_report_root is not None
+      and resolved_path is not None
+      and resolved_path.is_relative_to(
+          resolved_report_root / "StaticResources" / "RegisteredResources"
+      )
+  )
+
+
+def _path_names_lower(abs_path):
+  """Return lowercased basenames of *abs_path* and its resolved target."""
+  names = [abs_path.name.lower()]
+  resolved = _safe_resolve(abs_path)
+  if resolved is not None and resolved != abs_path:
+    names.append(resolved.name.lower())
+  return names
+
+
+def _profile_from_ancestors(start):
+  """Return 'adk' or 'bqca' from the nearest .Report/.SemanticModel ancestor."""
+  for candidate in (start, *start.parents):
+    low = candidate.name.lower()
+    if low.endswith((".report", ".semanticmodel")):
+      for prof, stem in _PROFILE_STEMS.items():
+        if low in (f"{stem}.report".lower(), f"{stem}.semanticmodel".lower()):
+          return prof
+      return None
+  return None
+
+
+def _detect_item_profiles(path):
+  """Return set of profiles ('adk'/'bqca') from lexical and resolved paths."""
+  abs_path = Path(os.path.abspath(path))
+  starts = [abs_path]
+  resolved = _safe_resolve(abs_path)
+  if resolved is not None and resolved != abs_path:
+    starts.append(resolved)
+  found = set()
+  for start in starts:
+    prof = _profile_from_ancestors(start)
+    if prof is not None:
+      found.add(prof)
+  return found
+
+
+def _is_item_or_subtree_dir(path):
+  """Return True when *path* is a PBIP item folder or subtree inside one."""
+  abs_path = Path(os.path.abspath(path))
+  if not abs_path.is_dir():
+    return False
+  names = _path_names_lower(abs_path)
+  if any(n.endswith((".report", ".semanticmodel")) for n in names):
+    return True
+  if any(n in _SUBTREE_DIR_NAMES_LOWER for n in names):
+    return True
+  if any(_safe_is_file(abs_path / fn) for fn in _SUBTREE_MARKER_FILES):
+    return True
+  if _safe_is_file(abs_path / "definition" / "report.json"):
+    return True
+  return _safe_is_file(
+      abs_path / "StaticResources" / "RegisteredResources" / "BQAA.json"
+  )
+
+
+def _safe_rel_segments(rel_path):
+  """Return tuple of safe relative path segments, or None if invalid."""
+  if not isinstance(rel_path, str) or not rel_path:
+    return None
+  if (
+      "\x00" in rel_path
+      or "\\" in rel_path
+      or ":" in rel_path
+      or rel_path.startswith("/")
+  ):
+    return None
+  parts = rel_path.split("/")
+  if any(p in ("", ".", "..") for p in parts):
+    return None
+  return tuple(parts)
+
+
+def _resolve_schema_target(pbi_root, profile):
+  """Classify *pbi_root* as ('project', stems), ('subtree', None), or error."""
+  abs_root = Path(os.path.abspath(pbi_root))
+  detected = _detect_profiles_under_root(abs_root)
+  if profile is not None:
+    profiles = _resolve_profiles(profile)
+    if profiles is None:
+      return ("error", f"Unsupported profile: {profile!r}")
+    if detected is None and _is_item_or_subtree_dir(abs_root):
+      if profile == "all":
+        msg = (
+            f"{pbi_root}: profile 'all' requires a project root containing"
+            " both ADK and BQCA profiles, not a single item or subtree"
+        )
+        return ("error", msg)
+      item_profiles = _detect_item_profiles(abs_root)
+      if len(item_profiles) > 1:
+        msg = f"{pbi_root}: conflicting item profiles {sorted(item_profiles)}"
+        return ("error", msg)
+      if len(item_profiles) == 1:
+        item_profile = next(iter(item_profiles))
+        if item_profile != profile:
+          msg = (
+              f"{pbi_root}: item/subtree belongs to profile {item_profile!r},"
+              f" expected {profile!r}"
+          )
+          return ("error", msg)
+      return ("subtree", None)
+    return ("project", tuple(_PROFILE_STEMS[p] for p in profiles))
+
+  if detected is not None:
+    profiles = _resolve_profiles(detected)
+    return ("project", tuple(_PROFILE_STEMS[p] for p in profiles))
+  if _is_item_or_subtree_dir(abs_root):
+    item_profiles = _detect_item_profiles(abs_root)
+    if len(item_profiles) > 1:
+      msg = f"{pbi_root}: conflicting item profiles {sorted(item_profiles)}"
+      return ("error", msg)
+    return ("subtree", None)
+  msg = (
+      f"{pbi_root}: no Power BI project or report subtree found"
+      " (SemanticModel and Report directories missing)"
+  )
+  return ("error", msg)
+
+
+def _validate_report_entrypoints(report_dir, label_prefix, errors):
+  """Verify PBIR report entry points, resources, and listed pages.
+
+  Returns a dict mapping resolved file paths of validated declared CustomTheme
+  resources to their relative paths under *report_dir*.
+  """
+  declared_theme_files = {}
+  if not _safe_is_file(
+      report_dir / "definition.pbir",
+      label_prefix,
+      "definition.pbir",
+      errors,
+  ):
+    errors.append(f"{label_prefix}: missing definition.pbir")
+  if not _safe_is_file(
+      report_dir / "definition" / "version.json",
+      label_prefix,
+      "definition/version.json",
+      errors,
+  ):
+    errors.append(f"{label_prefix}: missing definition/version.json")
+  report_json = report_dir / "definition" / "report.json"
+  if not _safe_is_file(
+      report_json, label_prefix, "definition/report.json", errors
+  ):
+    errors.append(f"{label_prefix}: missing definition/report.json")
+  else:
+    try:
+      report_obj = _read_json(report_json)
+    except (OSError, ValueError):
+      report_obj = None
+    if isinstance(report_obj, dict):
+      declared_res = []
+      registered_themes = {}
+      registered_theme_paths = []
+      raw_pkgs = report_obj.get("resourcePackages")
+      if isinstance(raw_pkgs, list):
+        for pkg in raw_pkgs:
+          if (
+              isinstance(pkg, dict)
+              and pkg.get("type") == "RegisteredResources"
+              and isinstance(pkg.get("items"), list)
+          ):
+            for item in pkg["items"]:
+              if not isinstance(item, dict):
+                continue
+              if "path" in item:
+                declared_res.append(item.get("path"))
+              if item.get("type") == "CustomTheme":
+                if "path" not in item:
+                  errors.append(
+                      f"{label_prefix}: definition/report.json CustomTheme"
+                      f" {item.get('name')!r} is missing path"
+                  )
+                else:
+                  registered_theme_paths.append(item.get("path"))
+              if (
+                  item.get("type") == "CustomTheme"
+                  and isinstance(item.get("name"), str)
+                  and item.get("name")
+              ):
+                tname = item["name"]
+                if tname in registered_themes:
+                  errors.append(
+                      f"{label_prefix}: definition/report.json has duplicate"
+                      f" CustomTheme name {tname!r}"
+                  )
+                else:
+                  registered_themes[tname] = []
+                if "path" in item:
+                  registered_themes[tname].append(item.get("path"))
+      report_resolved = _safe_resolve(report_dir)
+      reg_root = (
+          report_resolved / "StaticResources" / "RegisteredResources"
+          if report_resolved is not None
+          else None
+      )
+      valid_res_by_parts = {}
+      seen_res = set()
+      for rel_res in declared_res:
+        parts = _safe_rel_segments(rel_res)
+        if parts is None:
+          errors.append(
+              f"{label_prefix}: definition/report.json has invalid resource"
+              f" path {rel_res!r}"
+          )
+          continue
+        if parts in seen_res:
+          continue
+        seen_res.add(parts)
+        res_file = report_dir.joinpath(
+            "StaticResources", "RegisteredResources", *parts
+        )
+        try:
+          res_exists = res_file.is_file()
+          res_resolved = res_file.resolve() if res_exists else None
+          in_bounds = (
+              res_resolved is not None
+              and reg_root is not None
+              and res_resolved.is_relative_to(reg_root)
+          )
+        except (OSError, ValueError, RuntimeError) as exc:
+          errors.append(
+              f"{label_prefix}: invalid resource path"
+              f" StaticResources/RegisteredResources/{rel_res} ({exc})"
+          )
+          continue
+        if not res_exists:
+          errors.append(
+              f"{label_prefix}: missing declared resource"
+              f" StaticResources/RegisteredResources/{rel_res}"
+          )
+        elif not in_bounds:
+          errors.append(
+              f"{label_prefix}: declared resource escapes"
+              f" StaticResources/RegisteredResources: {rel_res!r}"
+          )
+        else:
+          valid_res_by_parts[parts] = (
+              res_resolved,
+              f"StaticResources/RegisteredResources/{rel_res}",
+          )
+      for theme_rel in registered_theme_paths:
+        theme_parts = _safe_rel_segments(theme_rel)
+        if theme_parts is not None and theme_parts in valid_res_by_parts:
+          resolved_path, rel_label = valid_res_by_parts[theme_parts]
+          declared_theme_files[resolved_path] = rel_label
+
+      theme_coll = report_obj.get("themeCollection")
+      custom_theme = (
+          theme_coll.get("customTheme")
+          if isinstance(theme_coll, dict)
+          else None
+      )
+      if (
+          isinstance(custom_theme, dict)
+          and custom_theme.get("type") == "RegisteredResources"
+      ):
+        theme_name = custom_theme.get("name")
+        if (
+            not isinstance(theme_name, str)
+            or not theme_name
+            or theme_name not in registered_themes
+        ):
+          errors.append(
+              f"{label_prefix}: definition/report.json customTheme name"
+              f" {theme_name!r} is not a registered CustomTheme resource"
+          )
+
+  pages_json = report_dir / "definition" / "pages" / "pages.json"
+  if not _safe_is_file(
+      pages_json,
+      label_prefix,
+      "definition/pages/pages.json",
+      errors,
+  ):
+    errors.append(f"{label_prefix}: missing definition/pages/pages.json")
+    return declared_theme_files
+  try:
+    pages_obj = _read_json(pages_json)
+  except (OSError, ValueError):
+    return declared_theme_files
+  if not isinstance(pages_obj, dict):
+    return declared_theme_files
+  page_order = pages_obj.get("pageOrder")
+  if not isinstance(page_order, list) or not page_order:
+    errors.append(
+        f"{label_prefix}: definition/pages/pages.json missing non-empty"
+        " pageOrder"
+    )
+    return declared_theme_files
+  for pid in page_order:
+    if (
+        not isinstance(pid, str)
+        or not pid
+        or "\x00" in pid
+        or "/" in pid
+        or "\\" in pid
+        or ":" in pid
+        or pid in (".", "..")
+    ):
+      errors.append(
+          f"{label_prefix}: definition/pages/pages.json has invalid page id"
+          f" {pid!r}"
+      )
+      continue
+    page_file = report_dir / "definition" / "pages" / pid / "page.json"
+    try:
+      page_exists = page_file.is_file()
+    except OSError as exc:
+      errors.append(
+          f"{label_prefix}: invalid page path"
+          f" definition/pages/{pid}/page.json ({exc})"
+      )
+      continue
+    if not page_exists:
+      errors.append(
+          f"{label_prefix}: missing listed page"
+          f" definition/pages/{pid}/page.json"
+      )
+  return declared_theme_files
+
+
+def _validate_theme_file(
+    theme_path, label, hex_re, required_theme_keys, errors
+):
+  """Validate a custom theme JSON file structurally."""
+  theme = _read_json_dict(theme_path, label, errors)
+  if theme is None:
+    return
+  for key in required_theme_keys:
+    if key not in theme:
+      errors.append(f"{label}: Theme missing key: {key}")
+  if "dataColors" in theme:
+    colors = theme["dataColors"]
+    if not isinstance(colors, list):
+      errors.append(f"{label}: Theme dataColors must be a list")
+    else:
+      for c in colors:
+        if not isinstance(c, str) or not hex_re.match(c):
+          errors.append(f"{label}: Theme dataColors: invalid hex {c!r}")
+
+
+def _validate_schema_obj(obj, label, rel_name, schema_by_url, registry, errors):
+  """Validate a parsed JSON object against its pinned $schema."""
+  schema_url = obj.get("$schema", "")
+  if not isinstance(schema_url, str):
+    errors.append(
+        f"{label}: $schema must be a string, got {type(schema_url).__name__}"
+    )
+    return
+  if not schema_url and rel_name == "version.json":
+    schema_url = SCHEMA_URL_PREFIX + (
+        "fabric/item/report/definition/versionMetadata/1.0.0"
+    )
+  if schema_url not in schema_by_url:
+    errors.append(f"{label}: $schema '{schema_url}' not in pinned lock")
+    return
+  _lock_path, schema = schema_by_url[schema_url]
+  file_errors = _validate_file_against_schema(obj, schema, registry)
+  for e in file_errors:
+    errors.append(f"{label}: {e.message}")
+
+
+def _validate_schemas_resolved(schemas_dir, pbi_root, mode, target):
+  """Run schema validation for a resolved ('project' | 'subtree') target."""
+  if mode == "error":
+    return [target]
+
+  abs_root = Path(os.path.abspath(pbi_root))
   lock = _load_lock()
   schemas_path = Path(schemas_dir)
   errors = []
@@ -526,7 +1423,7 @@ def validate_schemas(schemas_dir, power_bi_root=None):
   schema_by_url = {}
   for entry in lock["files"]:
     local_file = schemas_path / entry["path"]
-    if not local_file.exists():
+    if not local_file.is_file():
       errors.append(f"Schema file missing: {entry['path']}")
       continue
     schema = _read_json(local_file)
@@ -543,84 +1440,252 @@ def validate_schemas(schemas_dir, power_bi_root=None):
     ).replace("/schema-embedded.json", "")
     schema_by_url[canonical] = (entry["path"], schema)
 
+  if errors:
+    return errors
   registry = _build_registry(schemas_dir)
+  hex_re = re.compile(r"^#[0-9A-Fa-f]{6}$")
+  required_theme_keys = [
+      "name",
+      "dataColors",
+      "foreground",
+      "background",
+      "tableAccent",
+  ]
 
-  # Validate .pbip file at the project root.
-  pbip_path = pbi_root / "BQAA_Agent_Analytics.pbip"
-  if pbip_path.exists():
-    obj = _read_json(pbip_path)
-    schema_url = obj.get("$schema", "")
-    if schema_url and schema_url in schema_by_url:
-      _lock_path, schema = schema_by_url[schema_url]
-      file_errors = _validate_file_against_schema(obj, schema, registry)
-      for e in file_errors:
-        errors.append(f"BQAA_Agent_Analytics.pbip: {e.message}")
-    elif schema_url:
+  if mode == "subtree":
+    if not abs_root.is_dir():
+      errors.append(f"{pbi_root}: directory missing")
+      return errors
+    names_low = _path_names_lower(abs_root)
+    has_report_suffix = any(n.endswith(".report") for n in names_low)
+    has_model_suffix = any(n.endswith(".semanticmodel") for n in names_low)
+    has_pbir = _safe_is_file(
+        abs_root / "definition.pbir", abs_root.name, "definition.pbir", errors
+    )
+    has_pbism = _safe_is_file(
+        abs_root / "definition.pbism", abs_root.name, "definition.pbism", errors
+    )
+    is_report_item = has_report_suffix or has_pbir
+    is_model_item = has_model_suffix or has_pbism
+    declared_themes = {}
+    if is_report_item and is_model_item:
       errors.append(
-          f"BQAA_Agent_Analytics.pbip: $schema "
-          f"'{schema_url}' not in pinned lock"
+          f"{abs_root.name}: conflicting PBIP item markers"
+          " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
       )
-
-  # Validate all JSON files under both item folders (includes
-  # .platform, definition.pbir, definition.pbism, report.json,
-  # version.json, pages.json, page.json, visual.json).
-  item_dirs = [d for d in (model_dir, report_dir) if d.exists()]
-  if not item_dirs and pbi_root.exists():
-    item_dirs = [pbi_root]
-  for item_dir in item_dirs:
-    for rel, obj in _iter_json_files(item_dir):
-      # Skip the theme file (structural checks only, handled below).
-      if str(rel).endswith("BQAA.json") or str(rel).endswith(
-          "pbir_schemas.lock.json"
+    elif is_report_item:
+      declared_themes = _validate_report_entrypoints(
+          abs_root, abs_root.name, errors
+      )
+    elif is_model_item:
+      if not has_pbism:
+        errors.append(f"{abs_root.name}: missing definition.pbism")
+    checked = 0
+    validated_themes = set()
+    for rel, full in _iter_json_paths(abs_root):
+      if rel.name == "pbir_schemas.lock.json":
+        continue
+      full_resolved = _safe_resolve(full)
+      if not _resource_path_is_contained(full):
+        errors.append(
+            f"{rel}: resource escapes StaticResources/RegisteredResources"
+        )
+        continue
+      is_resource = _registered_resources_root(full) is not None
+      if (rel.name == "BQAA.json" and is_resource) or (
+          is_resource
+          and full_resolved is not None
+          and full_resolved in declared_themes
       ):
+        checked += 1
+        if full_resolved is not None:
+          validated_themes.add(full_resolved)
+        _validate_theme_file(
+            full, f"{abs_root.name}/{rel}", hex_re, required_theme_keys, errors
+        )
         continue
-      schema_url = obj.get("$schema", "")
-      if not schema_url:
-        # version.json has no $schema; use versionMetadata.
-        if rel.name == "version.json":
-          schema_url = SCHEMA_URL_PREFIX + (
-              "fabric/item/report/definition/versionMetadata/1.0.0"
-          )
-      if schema_url not in schema_by_url:
-        errors.append(f"{rel}: $schema '{schema_url}' not in pinned lock")
+      checked += 1
+      obj = _read_json_dict(full, str(rel), errors)
+      if obj is None:
         continue
-      _lock_path, schema = schema_by_url[schema_url]
-      file_errors = _validate_file_against_schema(obj, schema, registry)
-      for e in file_errors:
-        errors.append(f"{rel}: {e.message}")
+      _validate_schema_obj(
+          obj, str(rel), rel.name, schema_by_url, registry, errors
+      )
+    for theme_path, theme_rel in sorted(declared_themes.items()):
+      if theme_path not in validated_themes:
+        checked += 1
+        _validate_theme_file(
+            theme_path,
+            f"{abs_root.name}/{theme_rel}",
+            hex_re,
+            required_theme_keys,
+            errors,
+        )
+    if checked == 0:
+      errors.append(
+          f"{pbi_root}: no Power BI JSON or theme files found to validate"
+      )
+    return errors
 
-  # Theme JSON gets structural checks only.
-  theme_path = (
-      report_dir / "StaticResources" / "RegisteredResources" / "BQAA.json"
-  )
-  if theme_path.exists():
-    theme = _read_json(theme_path)
-    hex_re = re.compile(r"^#[0-9A-Fa-f]{6}$")
-    required_keys = [
-        "name",
-        "dataColors",
-        "foreground",
-        "background",
-        "tableAccent",
-    ]
-    for key in required_keys:
-      if key not in theme:
-        errors.append(f"Theme missing key: {key}")
-    if "dataColors" in theme:
-      for c in theme["dataColors"]:
-        if not hex_re.match(c):
-          errors.append(f"Theme dataColors: invalid hex '{c}'")
+  for stem in target:
+    stem_root = _resolve_project_root(abs_root, stem)
+    model_dir = stem_root / f"{stem}.SemanticModel"
+    report_dir = stem_root / f"{stem}.Report"
+
+    # Validate .pbip file at the project root.
+    pbip_name = f"{stem}.pbip"
+    pbip_path = stem_root / pbip_name
+    if not _safe_is_file(pbip_path, pbip_name, pbip_name, errors):
+      errors.append(f"{pbip_name}: file missing under {stem_root}")
+    else:
+      obj = _read_json_dict(pbip_path, pbip_name, errors)
+      if obj is not None:
+        schema_url = obj.get("$schema", "")
+        if not isinstance(schema_url, str):
+          errors.append(
+              f"{pbip_name}: $schema must be a string, got"
+              f" {type(schema_url).__name__}"
+          )
+        elif not schema_url:
+          errors.append(f"{pbip_name}: missing $schema")
+        else:
+          _validate_schema_obj(
+              obj, pbip_name, pbip_name, schema_by_url, registry, errors
+          )
+
+    # Validate all JSON files under both item folders (includes
+    # .platform, definition.pbir, definition.pbism, report.json,
+    # version.json, pages.json, page.json, visual.json).
+    declared_themes = {}
+    expected_profile = next(
+        profile
+        for profile, profile_stem in _PROFILE_STEMS.items()
+        if profile_stem == stem
+    )
+    for folder, is_report in ((model_dir, False), (report_dir, True)):
+      if not folder.is_dir():
+        errors.append(f"{folder.name}: directory missing under {stem_root}")
+        continue
+      item_profiles = _detect_item_profiles(folder)
+      if len(item_profiles) > 1:
+        errors.append(
+            f"{folder.name}: conflicting item profiles"
+            f" {sorted(item_profiles)}"
+        )
+      elif item_profiles and expected_profile not in item_profiles:
+        errors.append(
+            f"{folder.name}: item belongs to profile"
+            f" {next(iter(item_profiles))!r}, expected {expected_profile!r}"
+        )
+      if is_report:
+        if _safe_is_file(
+            folder / "definition.pbism", folder.name, "definition.pbism", errors
+        ):
+          errors.append(
+              f"{folder.name}: conflicting PBIP item markers"
+              " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
+          )
+        declared_themes = _validate_report_entrypoints(
+            folder, folder.name, errors
+        )
+      else:
+        if _safe_is_file(
+            folder / "definition.pbir", folder.name, "definition.pbir", errors
+        ):
+          errors.append(
+              f"{folder.name}: conflicting PBIP item markers"
+              " (.Report/definition.pbir and .SemanticModel/definition.pbism)"
+          )
+        if not _safe_is_file(
+            folder / "definition.pbism", folder.name, "definition.pbism", errors
+        ):
+          errors.append(f"{folder.name}: missing definition.pbism")
+      folder_checked = 0
+      for rel, full in _iter_json_paths(folder):
+        full_resolved = _safe_resolve(full)
+        if not _resource_path_is_contained(full):
+          errors.append(
+              f"{folder.name}/{rel}: resource escapes"
+              " StaticResources/RegisteredResources"
+          )
+          continue
+        is_resource = _registered_resources_root(full) is not None
+        if (
+            rel.name == "pbir_schemas.lock.json"
+            or (rel.name == "BQAA.json" and is_resource)
+            or (
+                is_resource
+                and full_resolved is not None
+                and full_resolved in declared_themes
+            )
+        ):
+          continue
+        folder_checked += 1
+        label = f"{folder.name}/{rel}"
+        obj = _read_json_dict(full, label, errors)
+        if obj is None:
+          continue
+        _validate_schema_obj(
+            obj, label, rel.name, schema_by_url, registry, errors
+        )
+      if folder_checked == 0:
+        errors.append(f"{folder.name}: no JSON files found under {folder}")
+
+    # Theme JSON gets structural checks only.
+    theme_entries = sorted(declared_themes.items())
+    default_theme = (
+        report_dir / "StaticResources" / "RegisteredResources" / "BQAA.json"
+    )
+    default_rel = "StaticResources/RegisteredResources/BQAA.json"
+    try:
+      default_exists = default_theme.is_file()
+    except OSError as exc:
+      errors.append(
+          f"{report_dir.name}: invalid theme path {default_rel} ({exc})"
+      )
+      default_exists = False
+    if default_exists:
+      default_resolved = _safe_resolve(default_theme)
+      if not _resource_path_is_contained(default_theme):
+        errors.append(
+            f"{report_dir.name}/{default_rel}: resource escapes"
+            " StaticResources/RegisteredResources"
+        )
+      elif default_resolved is None or default_resolved not in declared_themes:
+        theme_entries.append((default_theme, default_rel))
+    for theme_path, theme_rel in theme_entries:
+      _validate_theme_file(
+          theme_path,
+          f"{report_dir.name}/{theme_rel}",
+          hex_re,
+          required_theme_keys,
+          errors,
+      )
 
   return errors
 
 
-def validate_json_schemas(power_bi_root_or_schemas_dir, schemas_dir=None):
+def validate_schemas(schemas_dir, power_bi_root=None, *, profile="adk"):
+  """Validate every generated JSON file against its declared $schema."""
+  if profile is None:
+    return ["Unsupported profile: None"]
+  pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
+  mode, target = _resolve_schema_target(pbi_root, profile)
+  return _validate_schemas_resolved(schemas_dir, pbi_root, mode, target)
+
+
+def validate_json_schemas(
+    power_bi_root_or_schemas_dir, schemas_dir=None, *, profile=None
+):
   """Validate JSON schemas under a root directory (or with schemas_dir only)."""
   if schemas_dir is None:
-    return validate_schemas(power_bi_root_or_schemas_dir)
-  return validate_schemas(
-      schemas_dir, power_bi_root=power_bi_root_or_schemas_dir
-  )
+    return validate_schemas(
+        power_bi_root_or_schemas_dir,
+        profile="adk" if profile is None else profile,
+    )
+  root = Path(power_bi_root_or_schemas_dir)
+  mode, target = _resolve_schema_target(root, profile)
+  return _validate_schemas_resolved(schemas_dir, root, mode, target)
 
 
 # ---------------------------------------------------------------------------
@@ -635,6 +1700,8 @@ _TMDL_MEASURE_DECL_RE = re.compile(
 )
 _TMDL_ANNOTATION_RE = re.compile(r"^\t\tannotation\s+(\S+)\s*=\s*(.*?)\s*$")
 _TMDL_FORMAT_STRING_RE = re.compile(r"^\t\tformatString:\s*(.*?)\s*$")
+_TMDL_REL_DECL_RE = re.compile(r"^relationship\s+(\S+)\s*$")
+_TMDL_REL_PROP_RE = re.compile(r"^\t([^\s:]+)\s*:\s*(.*?)\s*$")
 # A line indented by exactly one tab starts the next table-level object.
 _TMDL_OBJECT_LINE_RE = re.compile(r"^\t\S")
 # An M text literal: double quotes, with "" as the escaped quote.
@@ -1808,9 +2875,9 @@ def validate_parity(power_bi_root=None, looker_root=None):
     # Check window filter is hidden and locked.
     for f in filters:
       if f.get("name") == "bqaa-report-window":
-        if not f.get("isHiddenInViewMode"):
+        if f.get("isHiddenInViewMode") is not True:
           errors.append("Report window filter not hidden")
-        if not f.get("isLockedInViewMode"):
+        if f.get("isLockedInViewMode") is not True:
           errors.append("Report window filter not locked")
   else:
     errors.append(
@@ -2229,15 +3296,20 @@ def validate_parity(power_bi_root=None, looker_root=None):
 # ---------------------------------------------------------------------------
 
 
-def validate_drift():
+def validate_drift(profile="adk"):
   """Run generate_pbip.py --check to detect drift."""
+  if _resolve_profiles(profile) is None:
+    return [f"Unsupported profile: {profile!r}"]
   gen_path = POWER_BI_ROOT / "tools" / "generate_pbip.py"
   if not gen_path.exists():
     return ["generate_pbip.py not found — cannot check drift"]
   import subprocess
 
+  cmd = [sys.executable, str(gen_path), "--check"]
+  if profile != "adk":
+    cmd.extend(["--profile", profile])
   result = subprocess.run(
-      [sys.executable, str(gen_path), "--check"],
+      cmd,
       cwd=str(REPO_ROOT),
       capture_output=True,
       text=True,
@@ -2251,23 +3323,1090 @@ def validate_drift():
 
 
 # ---------------------------------------------------------------------------
+# BQCA profile validation
+# ---------------------------------------------------------------------------
+
+
+def _check_bqca_events_sql(expr_text):
+  """Verify BQCA SQL lists and M expressions contain no ';' or unescaped '#('."""
+  errors = []
+  sources = []
+  for list_name in ("EventsPrefixLines", "EventsSuffixLines"):
+    match = re.search(rf"\b{list_name}\s*=\s*\{{", expr_text)
+    if match is None:
+      errors.append(f"BQCA expressions.tmdl: {list_name} list not found")
+      continue
+    literals, problem = _m_string_list(expr_text, match.end())
+    if problem:
+      errors.append(
+          f"BQCA expressions.tmdl: {list_name} is not a plain list of"
+          f" string literals ({problem})"
+      )
+    for index, literal in enumerate(literals, 1):
+      sources.append((f"{list_name} literal {index}", literal))
+  for expr_name in ("EventsSql", "AnchorSql", "FallbackAnchor"):
+    sql_expr = re.search(
+        rf"(?m)^[ \t]*{re.escape(expr_name)}\s*=\s*(.*)$", expr_text
+    )
+    if sql_expr is None:
+      errors.append(f"BQCA expressions.tmdl: {expr_name} expression not found")
+    else:
+      for index, match in enumerate(
+          _M_STRING_LITERAL_RE.finditer(sql_expr.group(1)), 1
+      ):
+        literal = match.group(1).replace('""', '"')
+        if literal != "#(lf)":
+          sources.append((f"{expr_name} literal {index}", literal))
+  for label, literal in sources:
+    if ";" in literal:
+      errors.append(f"BQCA expressions.tmdl: {label} contains ';'")
+    if "#(" in literal.replace("#(#)(", ""):
+      errors.append(f"BQCA expressions.tmdl: {label} contains unescaped '#('")
+  return errors
+
+
+def _parse_tmdl_relationships(text):
+  """Parse TMDL relationship blocks into a list of dicts."""
+  rels = []
+  current = None
+  stray_errors = []
+  for line in text.splitlines():
+    if not line.strip() or line.lstrip().startswith("//"):
+      continue
+    m = _TMDL_REL_DECL_RE.match(line)
+    if m:
+      current = {
+          "name": m.group(1),
+          "isActive": True,
+          "seen_keys": set(),
+          "errors": stray_errors,
+      }
+      stray_errors = []
+      rels.append(current)
+      continue
+    if current is None:
+      stray_errors.append(f"unexpected relationship line {line.strip()!r}")
+      continue
+    if line.startswith("\t"):
+      pm = _TMDL_REL_PROP_RE.match(line)
+      if not pm:
+        current["errors"].append(
+            f"malformed relationship property {line.strip()!r}"
+        )
+        continue
+      raw_key, val = pm.group(1), pm.group(2).strip()
+      key_low = raw_key.lower()
+      if key_low in current["seen_keys"]:
+        current["errors"].append(f"duplicate property {raw_key!r}")
+        continue
+      current["seen_keys"].add(key_low)
+      if key_low == "fromcolumn":
+        current["fromColumn"] = val
+      elif key_low == "tocolumn":
+        current["toColumn"] = val
+      elif key_low == "isactive":
+        if val == "true":
+          current["isActive"] = True
+        elif val == "false":
+          current["isActive"] = False
+        else:
+          current["isActive"] = None
+          current["errors"].append(f"invalid isActive value {val!r}")
+      else:
+        current["errors"].append(f"unexpected property {raw_key!r}")
+    else:
+      current["errors"].append(f"unexpected relationship line {line.strip()!r}")
+  if stray_errors:
+    stray_entry = {
+        "name": None,
+        "isActive": None,
+        "seen_keys": set(),
+        "errors": stray_errors,
+    }
+    rels.append(stray_entry)
+  return rels
+
+
+def validate_bqca_tmdl(power_bi_root=None):
+  """Run TMDL lint checks on the 7-page BQCA semantic model."""
+  errors = []
+  if power_bi_root is None:
+    model_dir = BQCA_MODEL_DIR / "definition"
+  else:
+    p = Path(power_bi_root)
+    if (p / "BQAA_BQCA_Analytics.SemanticModel" / "definition").exists():
+      model_dir = p / "BQAA_BQCA_Analytics.SemanticModel" / "definition"
+    elif (p / "definition").exists():
+      model_dir = p / "definition"
+    else:
+      model_dir = p
+  if not model_dir.exists():
+    return [f"BQCA model definition directory missing: {model_dir}"]
+
+  tmdl_files = {str(rel): text for rel, text in _iter_tmdl_files(model_dir)}
+  for required in (
+      "database.tmdl",
+      "model.tmdl",
+      "expressions.tmdl",
+      "relationships.tmdl",
+  ):
+    if required not in tmdl_files:
+      errors.append(f"BQCA model missing {required}")
+
+  rel_text = tmdl_files.get("relationships.tmdl")
+  if rel_text is not None:
+    parsed_rels = _parse_tmdl_relationships(rel_text)
+    for rel in parsed_rels:
+      for rel_err in rel.get("errors", []):
+        errors.append(f"BQCA relationships.tmdl: {rel_err}")
+    expected_rel = ("bqca_events_v1.event_date", "Date.Date", True)
+    actual_rels = [
+        (r.get("fromColumn"), r.get("toColumn"), r.get("isActive"))
+        for r in parsed_rels
+        if r.get("name") is not None
+    ]
+    if actual_rels != [expected_rel]:
+      errors.append(
+          "BQCA relationships.tmdl: expected active relationship"
+          f" bqca_events_v1.event_date -> Date.Date, found {actual_rels}"
+      )
+
+  for rel, text in tmdl_files.items():
+    for i, line in enumerate(text.splitlines(), 1):
+      if line.startswith(" "):
+        errors.append(f"BQCA {rel}:{i}: space indentation (tabs only)")
+      if "\t" in line:
+        stripped = line.lstrip("\t")
+        leading = line[: len(line) - len(stripped)]
+        if " " in leading:
+          errors.append(f"BQCA {rel}:{i}: mixed tabs and spaces in indentation")
+
+  model_text = tmdl_files.get("model.tmdl", "")
+  ref_tables = set(re.findall(r"ref table (\S+)", model_text))
+  tables_dir = model_dir / "tables"
+  table_files = (
+      {f.stem for f in tables_dir.glob("*.tmdl")}
+      if tables_dir.exists()
+      else set()
+  )
+  if ref_tables != table_files or ref_tables != {"bqca_events_v1", "Date"}:
+    errors.append(
+        f"BQCA model tables mismatch: refs={sorted(ref_tables)},"
+        f" files={sorted(table_files)}"
+    )
+
+  events_path = tables_dir / "bqca_events_v1.tmdl"
+  if not events_path.exists():
+    errors.append("BQCA model missing tables/bqca_events_v1.tmdl")
+  else:
+    events_text = _read_text(events_path)
+    columns, col_errors = _parse_tmdl_columns(
+        events_text, "bqca_events_v1.tmdl"
+    )
+    errors.extend(col_errors)
+    seen_cols = set()
+    for col in columns:
+      cname = col["name"]
+      if cname in seen_cols:
+        errors.append(
+            f"bqca_events_v1.tmdl:{col['line']}: duplicate column {cname!r}"
+        )
+      seen_cols.add(cname)
+      expected_type = BQCA_EVENTS_COLUMN_TYPES.get(cname)
+      if expected_type is None:
+        errors.append(
+            f"bqca_events_v1.tmdl:{col['line']}: unexpected column '{cname}'"
+        )
+      else:
+        if col.get("sourceColumn") != cname:
+          errors.append(
+              f"bqca_events_v1.tmdl:{col['line']}: column '{cname}' has"
+              f" sourceColumn {col.get('sourceColumn')!r}"
+          )
+        if col.get("dataType") != expected_type:
+          errors.append(
+              f"bqca_events_v1.tmdl:{col['line']}: column '{cname}' has"
+              f" dataType {col.get('dataType')!r}, expected '{expected_type}'"
+          )
+    for cname in BQCA_EVENTS_COLUMNS:
+      if cname not in seen_cols:
+        errors.append(f"bqca_events_v1.tmdl: missing column '{cname}'")
+
+    if "DISTINCTCOUNT(" in events_text:
+      errors.append(
+          "bqca_events_v1.tmdl: found DISTINCTCOUNT( — use DISTINCTCOUNTNOBLANK"
+      )
+
+    parsed_measures = _parse_tmdl_measures(events_text)
+    declared_names = [m["name"] for m in parsed_measures]
+    if sorted(declared_names) != sorted(BQCA_MEASURE_NAMES) or len(
+        declared_names
+    ) != len(BQCA_MEASURE_NAMES):
+      missing = sorted(set(BQCA_MEASURE_NAMES) - set(declared_names))
+      extra = sorted(set(declared_names) - set(BQCA_MEASURE_NAMES))
+      errors.append(
+          f"bqca_events_v1.tmdl: measure mismatch (missing={missing},"
+          f" extra={extra})"
+      )
+    for measure in parsed_measures:
+      mname = measure["name"]
+      if "tool" in mname.lower():
+        errors.append(
+            f"bqca_events_v1.tmdl: tool measure '{mname}' forbidden in BQCA"
+        )
+      formats = measure.get("format_strings", [])
+      if len(formats) != 1:
+        errors.append(
+            f"bqca_events_v1.tmdl: measure '{mname}' must declare one"
+            f" formatString, found {formats}"
+        )
+      elif mname in BQCA_FLOAT_MEASURES:
+        if formats[0] not in FLOAT_MEASURE_FORMATS:
+          errors.append(
+              f"bqca_events_v1.tmdl: float measure '{mname}' has invalid"
+              f" formatString {formats[0]!r}"
+          )
+      elif formats[0] != INT_MEASURE_FORMAT:
+        errors.append(
+            f"bqca_events_v1.tmdl: int measure '{mname}' must use"
+            f" {INT_MEASURE_FORMAT!r}, found {formats[0]!r}"
+        )
+      dax = measure.get("dax", "")
+      if mname in BQCA_KPI_PRIOR_MEASURES:
+        if (
+            "REMOVEFILTERS('Date')" not in dax
+            or not BQCA_KPI_PRIOR_SPAN_RE.search(dax)
+            or not BQCA_KPI_PRIOR_WINDOW_RE.search(dax)
+        ):
+          errors.append(
+              f"bqca_events_v1.tmdl: prior measure '{mname}' must compute"
+              f" {BQCA_KPI_PRIOR_SPAN_EXPR} and filter"
+              f" {BQCA_KPI_PRIOR_WINDOW_PREDICATE}"
+          )
+        expected_prior = BQCA_KPI_PRIOR_DAX[mname]
+        if dax != expected_prior:
+          errors.append(
+              f"bqca_events_v1.tmdl: prior measure '{mname}' DAX"
+              f" {dax!r} != {expected_prior!r}"
+          )
+      if mname in BQCA_KPI_CHANGE_DAX:
+        expected_chg = BQCA_KPI_CHANGE_DAX[mname]
+        if dax != expected_chg:
+          errors.append(
+              f"bqca_events_v1.tmdl: KPI change measure '{mname}' DAX"
+              f" {dax!r} != {expected_chg!r}"
+          )
+      if mname in BQCA_TOP_N_CHART_MEASURES:
+        top_n = BQCA_TOP_N_CHART_MEASURES[mname]
+        if f"TOPN({top_n}," not in dax or "KEEPFILTERS(_top)" not in dax:
+          errors.append(
+              f"bqca_events_v1.tmdl: Top-N measure '{mname}' must use"
+              f" TOPN({top_n}, ...) with KEEPFILTERS(_top)"
+          )
+      if mname in BQCA_COUNT_CARD_MEASURES:
+        expected_dax = BQCA_COUNT_CARD_MEASURES[mname]
+        if dax != expected_dax:
+          errors.append(
+              f"bqca_events_v1.tmdl: count card measure '{mname}' DAX"
+              f" {dax!r} != {expected_dax!r}"
+          )
+      elif mname in BQCA_BASE_MEASURES:
+        expected_dax = BQCA_BASE_MEASURES[mname]
+        if dax != expected_dax:
+          errors.append(
+              f"bqca_events_v1.tmdl: base measure '{mname}' DAX"
+              f" {dax!r} != {expected_dax!r}"
+          )
+      elif mname in BQCA_KPI_WRAPPER_MEASURES:
+        expected_dax = BQCA_KPI_WRAPPER_MEASURES[mname]
+        if dax != expected_dax:
+          errors.append(
+              f"bqca_events_v1.tmdl: KPI wrapper measure '{mname}' DAX"
+              f" {dax!r} != {expected_dax!r}"
+          )
+
+  expr_text = tmdl_files.get("expressions.tmdl", "")
+  if expr_text:
+    errors.extend(_check_bqca_events_sql(expr_text))
+    raw_params = [
+        "BQAA_ProjectId",
+        "BQAA_DatasetId",
+        "BQAA_TableId",
+        "BQAA_BillingProjectId",
+        "BQAA_WindowEndDate",
+        "BQAA_LookbackDays",
+        "BQAA_UseStorageApi",
+    ]
+    for param in raw_params:
+      for m in re.finditer(re.escape(param), expr_text):
+        line_start = expr_text.rfind("\n", 0, m.start()) + 1
+        line_end = expr_text.find("\n", m.end())
+        if line_end == -1:
+          line_end = len(expr_text)
+        line = expr_text[line_start:line_end]
+        if not re.search(r"(Is[A-Z]|Reject|IsParameterQuery|meta\s*\[)", line):
+          errors.append(
+              f"BQCA expressions.tmdl: raw parameter '{param}' used"
+              f" outside validator line: {line.strip()}"
+          )
+
+  uuid_re = re.compile(
+      r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      re.IGNORECASE,
+  )
+  uuids = set()
+  for rel, text in tmdl_files.items():
+    for m in uuid_re.finditer(text):
+      uid = m.group(0).lower()
+      if uid in uuids:
+        errors.append(f"BQCA {rel}: duplicate lineage tag {uid}")
+      uuids.add(uid)
+
+  return errors
+
+
+def _field_entity_prop(field_obj, kind):
+  """Return (entity, property) for a PBIR Measure or Column field dict."""
+  if not isinstance(field_obj, dict):
+    return None, None
+  node = field_obj.get(kind)
+  if not isinstance(node, dict):
+    return None, None
+  expr = node.get("Expression")
+  if not isinstance(expr, dict):
+    return None, node.get("Property")
+  src_ref = expr.get("SourceRef")
+  if not isinstance(src_ref, dict):
+    return None, node.get("Property")
+  return src_ref.get("Entity"), node.get("Property")
+
+
+def _record_filter_names(filters, location, seen_names, errors):
+  """Track filter container names across the whole report for uniqueness."""
+  for flt in filters:
+    if not isinstance(flt, dict):
+      continue
+    fname = flt.get("name")
+    if not isinstance(fname, str) or not fname.strip():
+      errors.append(f"BQCA {location}: filter missing non-empty name")
+      continue
+    if fname in seen_names:
+      errors.append(
+          f"BQCA duplicate filter container name '{fname}' in"
+          f" {seen_names[fname]} and {location}"
+      )
+    else:
+      seen_names[fname] = location
+
+
+def validate_bqca_parity(power_bi_root=None, looker_root=None):
+  """Validate the 7-page BQCA PBIP report against the BQCA contract."""
+  errors = []
+  pbi_root = Path(power_bi_root) if power_bi_root is not None else POWER_BI_ROOT
+  lkr_root = Path(looker_root) if looker_root is not None else LOOKER_ROOT
+  common = _pbip_common()
+  contracts = common.load_bqca_contracts(looker_root=lkr_root)
+
+  if power_bi_root is None:
+    report_dir = BQCA_REPORT_DIR
+    model_dir = BQCA_MODEL_DIR
+  elif (pbi_root / "definition" / "pages").exists():
+    report_dir = pbi_root
+    model_dir = pbi_root.parent / BQCA_MODEL_DIR.name
+  else:
+    report_dir = pbi_root / BQCA_REPORT_DIR.name
+    model_dir = pbi_root / BQCA_MODEL_DIR.name
+  pages_dir = report_dir / "definition" / "pages"
+  if not pages_dir.exists():
+    return [f"BQCA report pages directory missing: {pages_dir}"]
+
+  expected_pages = [name for name, _ in BQCA_PAGES] + [BQCA_DRILLTHROUGH_PAGE]
+  actual_pages = sorted(p.name for p in pages_dir.iterdir() if p.is_dir())
+  if actual_pages != sorted(expected_pages):
+    errors.append(f"BQCA pages {actual_pages} != {sorted(expected_pages)}")
+  if "tool-usage" in actual_pages:
+    errors.append("BQCA report must not include a tool-usage page")
+
+  pages_json_path = pages_dir / "pages.json"
+  if not pages_json_path.exists():
+    errors.append("BQCA report missing definition/pages/pages.json")
+  else:
+    page_order = _read_json(pages_json_path).get("pageOrder")
+    if page_order != expected_pages:
+      errors.append(
+          f"BQCA pages.json: pageOrder {page_order} != {expected_pages}"
+      )
+
+  manifest_comps = {
+      c["id"]: c for c in contracts.manifest.get("components", [])
+  }
+  rv_path = (
+      pbi_root / "spec" / "bqca_report_visuals.yaml"
+      if (pbi_root / "spec" / "bqca_report_visuals.yaml").exists()
+      else POWER_BI_ROOT / "spec" / "bqca_report_visuals.yaml"
+  )
+  spec_visuals = {}
+  if rv_path.exists():
+    import yaml
+
+    rv_data = yaml.safe_load(_read_text(rv_path)) or {}
+    for v_entry in rv_data.get("parity_visuals") or []:
+      if isinstance(v_entry, dict) and v_entry.get("id"):
+        spec_visuals[v_entry["id"]] = v_entry
+
+  standard_visuals = set(HEADER_BUTTON_IDS) | {
+      "page-heading",
+      "slicer-date",
+      "slicer-data-agent",
+      "slicer-persona",
+      "slicer-fast-path",
+      "slicer-event-type",
+      "prompt-inspector-table",
+  }
+  visual_names = set()
+  seen_filter_names = {}
+  for page_dir in sorted(p for p in pages_dir.iterdir() if p.is_dir()):
+    page = page_dir.name
+    page_obj = _read_json(page_dir / "page.json")
+    hidden = page_obj.get("visibility") == "HiddenInViewMode"
+    binding = page_obj.get("pageBinding")
+    page_filter_cfg = page_obj.get("filterConfig")
+    raw_page_filters = (
+        page_filter_cfg.get("filters")
+        if isinstance(page_filter_cfg, dict)
+        else None
+    )
+    page_filters = [
+        f
+        for f in (
+            raw_page_filters if isinstance(raw_page_filters, list) else []
+        )
+        if isinstance(f, dict)
+    ]
+    _record_filter_names(
+        page_filters, f"pages/{page}/page.json", seen_filter_names, errors
+    )
+    if page == BQCA_DRILLTHROUGH_PAGE:
+      if not hidden:
+        errors.append(
+            f"BQCA page '{page}' must have visibility 'HiddenInViewMode'"
+        )
+      if page_obj.get("displayName") != BQCA_DRILLTHROUGH_DISPLAY_NAME:
+        errors.append(
+            f"BQCA page '{page}' displayName {page_obj.get('displayName')!r}"
+            f" != {BQCA_DRILLTHROUGH_DISPLAY_NAME!r}"
+        )
+      if not isinstance(binding, dict) or binding.get("type") != "Drillthrough":
+        errors.append(f"BQCA page '{page}' missing Drillthrough pageBinding")
+      else:
+        filters_by_name = {f.get("name"): f for f in page_filters}
+        params = [
+            p for p in binding.get("parameters", []) if isinstance(p, dict)
+        ]
+        param_names = [p.get("name") for p in params]
+        dup_params = sorted(
+            {str(n) for n in param_names if param_names.count(n) > 1}
+        )
+        if dup_params:
+          errors.append(
+              f"BQCA page '{page}' duplicate drillthrough parameters"
+              f" {dup_params}"
+          )
+        unbound = [f.get("name") for f in page_filters]
+        for p in params:
+          bf = p.get("boundFilter")
+          if bf in unbound:
+            unbound.remove(bf)
+        for fname in unbound:
+          errors.append(
+              f"BQCA page '{page}' filter '{fname}' is bound to no"
+              " drillthrough parameter"
+          )
+        dt_fields = []
+        for p in params:
+          bf = p.get("boundFilter")
+          flt = filters_by_name.get(bf)
+          if flt is None:
+            errors.append(
+                f"BQCA page '{page}' drillthrough parameter '{p.get('name')}'"
+                f" boundFilter '{bf}' missing from filterConfig"
+            )
+            continue
+          if flt.get("howCreated") != "Drillthrough":
+            errors.append(
+                f"BQCA page '{page}' filter '{bf}' must have"
+                " howCreated='Drillthrough'"
+            )
+          if flt.get("field") != p.get("fieldExpr"):
+            errors.append(
+                f"BQCA page '{page}' filter '{bf}' field disagrees with"
+                f" parameter '{p.get('name')}' fieldExpr"
+            )
+          dt_fields.append(_field_entity_prop(flt.get("field"), "Column"))
+        if dt_fields != BQCA_DRILLTHROUGH_FIELDS:
+          errors.append(
+              f"BQCA drillthrough fields {dt_fields} !="
+              f" {BQCA_DRILLTHROUGH_FIELDS}"
+          )
+        if binding.get("acceptsFilterContext") != "None":
+          errors.append(
+              f"BQCA page '{page}' pageBinding.acceptsFilterContext must be"
+              f" 'None', got {binding.get('acceptsFilterContext')!r}"
+          )
+      interactions = [
+          (i.get("source"), i.get("target"), i.get("type"))
+          for i in page_obj.get("visualInteractions", [])
+          if isinstance(i, dict)
+      ]
+      expected_nf = (
+          BQCA_DRILLTHROUGH_NO_FILTER[0],
+          BQCA_DRILLTHROUGH_NO_FILTER[1],
+          "NoFilter",
+      )
+      if expected_nf not in interactions:
+        errors.append(
+            f"BQCA page '{page}' missing NoFilter interaction {expected_nf}"
+        )
+      page_filter_props = [
+          _field_entity_prop(f.get("field"), "Column")[1] for f in page_filters
+      ]
+      if "model_version" in page_filter_props:
+        errors.append(
+            f"BQCA page '{page}' must not include a model_version filter"
+        )
+    else:
+      if hidden or binding is not None:
+        errors.append(
+            f"BQCA report page '{page}' must be visible and non-drillthrough"
+        )
+      page_targets = [
+          _field_entity_prop(f.get("field"), "Column") for f in page_filters
+      ]
+      for target in BQCA_VISIBLE_PAGE_FILTER_TARGETS:
+        count = page_targets.count(target)
+        if count != 1:
+          errors.append(
+              f"BQCA visible page '{page}' must have exactly 1 page filter"
+              f" targeting {target!r}, found {count}"
+          )
+
+    found_sync = set()
+    rects = []
+    visuals_dir = page_dir / "visuals"
+    for vdir in sorted(visuals_dir.iterdir()) if visuals_dir.exists() else []:
+      if not vdir.is_dir():
+        continue
+      vobj = _read_json(vdir / "visual.json")
+      vname = vobj.get("name", vdir.name)
+      visual_names.add(vname)
+      v_filter_cfg = vobj.get("filterConfig")
+      raw_v_filters = (
+          v_filter_cfg.get("filters")
+          if isinstance(v_filter_cfg, dict)
+          else None
+      )
+      v_filters = raw_v_filters if isinstance(raw_v_filters, list) else []
+      if v_filters:
+        _record_filter_names(
+            v_filters,
+            f"pages/{page}/visuals/{vname}/visual.json",
+            seen_filter_names,
+            errors,
+        )
+      if len(vname) > 50:
+        errors.append(f"BQCA visual name > 50 chars: '{vname}'")
+      pos = vobj.get("position", {})
+      x, y, w, h = (
+          pos.get("x"),
+          pos.get("y"),
+          pos.get("width"),
+          pos.get("height"),
+      )
+      if all(v is not None for v in (x, y, w, h)):
+        rects.append((x, y, w, h, vname))
+      visual = vobj.get("visual", {})
+      sync = visual.get("syncGroup", {})
+      if sync.get("groupName"):
+        found_sync.add(sync["groupName"])
+      if vname in BQCA_SEARCHABLE_SLICERS:
+        search = _first_literal(
+            visual.get("objects", {}).get("general"), "selfFilterEnabled"
+        )
+        if search != "true":
+          errors.append(
+              f"BQCA slicer '{page}/{vname}' missing selfFilterEnabled='true'"
+          )
+      if vname in manifest_comps:
+        spec = spec_visuals.get(vname)
+        if spec is None:
+          errors.append(f"BQCA visual '{vname}' missing from spec")
+        elif visual.get("visualType") != spec.get("visual_type"):
+          errors.append(
+              f"BQCA visual '{vname}' visualType {visual.get('visualType')!r}"
+              f" != {spec.get('visual_type')!r}"
+          )
+        expected_title = manifest_comps[vname].get("title", "")
+        titles = visual.get("visualContainerObjects", {}).get("title", [])
+        if not titles:
+          errors.append(f"BQCA visual '{vname}' missing title")
+        else:
+          actual_lit = _literal_value(
+              titles[0].get("properties", {}).get("text")
+          )
+          escaped = expected_title.replace("'", "''")
+          if expected_title and actual_lit != f"'{escaped}'":
+            errors.append(
+                f"BQCA visual '{vname}' title {actual_lit!r} != '{escaped}'"
+            )
+        if visual.get("visualType") == "cardVisual":
+          projs = (
+              visual.get("query", {})
+              .get("queryState", {})
+              .get("Data", {})
+              .get("projections", [])
+          )
+          if not projs or projs[0].get("displayName") != expected_title:
+            errors.append(
+                f"BQCA card '{vname}' displayName mismatch:"
+                f" {projs[0].get('displayName') if projs else None!r} !="
+                f" {expected_title!r}"
+            )
+          bound_refs = [
+              _field_entity_prop(p.get("field"), "Measure")
+              for p in projs
+              if isinstance(p, dict)
+          ]
+          expected_bound = BQCA_CARD_MEASURES.get(vname)
+          if expected_bound is None:
+            errors.append(
+                f"BQCA card '{vname}' missing from BQCA_CARD_MEASURES"
+            )
+          else:
+            expected_refs = [("bqca_events_v1", m) for m in expected_bound]
+            if bound_refs != expected_refs:
+              errors.append(
+                  f"BQCA card '{vname}' binds {bound_refs}, expected"
+                  f" {expected_refs}"
+              )
+          if spec is not None and spec.get("measures") != expected_bound:
+            errors.append(
+                f"BQCA card '{vname}' spec measures {spec.get('measures')!r}"
+                f" != {expected_bound!r}"
+            )
+        elif vname != "tbl_prompt_response_sql":
+          expected_bound = BQCA_CHART_MEASURES.get(vname)
+          expected_cats = BQCA_CHART_CATEGORIES.get(vname)
+          if expected_bound is None or expected_cats is None:
+            errors.append(
+                f"BQCA chart '{vname}' missing from"
+                " BQCA_CHART_MEASURES/BQCA_CHART_CATEGORIES"
+            )
+          else:
+            qstate = visual.get("query", {}).get("queryState", {})
+            if visual.get("visualType") == "tableEx":
+              projs = qstate.get("Values", {}).get("projections", [])
+              bound_refs = [
+                  _field_entity_prop(p.get("field"), "Measure")
+                  for p in projs
+                  if isinstance(p, dict)
+                  and isinstance((p.get("field") or {}).get("Measure"), dict)
+              ]
+              cat_projs = [
+                  p
+                  for p in projs
+                  if isinstance(p, dict)
+                  and isinstance((p.get("field") or {}).get("Column"), dict)
+              ]
+            else:
+              projs = qstate.get("Y", {}).get("projections", [])
+              bound_refs = [
+                  _field_entity_prop(p.get("field"), "Measure")
+                  for p in projs
+                  if isinstance(p, dict)
+              ]
+              cat_projs = qstate.get("Category", {}).get("projections", [])
+            bound_cats = [
+                _field_entity_prop(p.get("field"), "Column")
+                for p in cat_projs
+                if isinstance(p, dict)
+            ]
+            expected_refs = [("bqca_events_v1", m) for m in expected_bound]
+            if bound_refs != expected_refs:
+              errors.append(
+                  f"BQCA chart '{vname}' binds {bound_refs}, expected"
+                  f" {expected_refs}"
+              )
+            if bound_cats != expected_cats:
+              errors.append(
+                  f"BQCA chart '{vname}' categories {bound_cats}, expected"
+                  f" {expected_cats}"
+              )
+            if spec is not None and spec.get("measures") != expected_bound:
+              errors.append(
+                  f"BQCA chart '{vname}' spec measures"
+                  f" {spec.get('measures')!r} != {expected_bound!r}"
+              )
+
+    for sg in BQCA_SYNC_GROUPS:
+      if sg not in found_sync:
+        errors.append(f"BQCA page '{page}': missing sync group '{sg}'")
+    for i in range(len(rects)):
+      for j in range(i + 1, len(rects)):
+        x1, y1, w1, h1, n1 = rects[i]
+        x2, y2, w2, h2, n2 = rects[j]
+        if x1 < x2 + w2 and x1 + w1 > x2 and y1 < y2 + h2 and y1 + h1 > y2:
+          errors.append(f"BQCA overlap on page '{page}': {n1} and {n2}")
+
+  expected_comp_ids = set(manifest_comps)
+  actual_comp_ids = visual_names - standard_visuals
+  if actual_comp_ids != expected_comp_ids:
+    missing = sorted(expected_comp_ids - actual_comp_ids)
+    extra = sorted(actual_comp_ids - expected_comp_ids)
+    errors.append(
+        f"BQCA parity visuals mismatch (missing={missing}, extra={extra})"
+    )
+
+  for page_name, tbl_name in (
+      ("prompt-response-sql-inspector", "tbl_prompt_response_sql"),
+      (BQCA_DRILLTHROUGH_PAGE, "prompt-inspector-table"),
+  ):
+    tpath = pages_dir / page_name / "visuals" / tbl_name / "visual.json"
+    if not tpath.exists():
+      errors.append(f"BQCA page '{page_name}' missing '{tbl_name}'")
+    else:
+      vobj = _read_json(tpath)
+      projs = (
+          vobj.get("visual", {})
+          .get("query", {})
+          .get("queryState", {})
+          .get("Values", {})
+          .get("projections", [])
+      )
+      col_refs = [
+          _field_entity_prop(p.get("field"), "Column")
+          for p in projs
+          if isinstance(p, dict)
+      ]
+      expected_col_refs = [
+          ("bqca_events_v1", col) for col in BQCA_INSPECTOR_COLUMNS
+      ]
+      if col_refs != expected_col_refs:
+        errors.append(
+            f"BQCA '{page_name}/{tbl_name}' columns {col_refs} !="
+            f" {expected_col_refs}"
+        )
+
+  report_json_path = report_dir / "definition" / "report.json"
+  if not report_json_path.exists():
+    errors.append("BQCA report missing definition/report.json")
+  else:
+    report_obj = _read_json(report_json_path)
+    report_filter_cfg = report_obj.get("filterConfig")
+    raw_report_filters = (
+        report_filter_cfg.get("filters")
+        if isinstance(report_filter_cfg, dict)
+        else None
+    )
+    filters = [
+        f
+        for f in (
+            raw_report_filters if isinstance(raw_report_filters, list) else []
+        )
+        if isinstance(f, dict)
+    ]
+    _record_filter_names(filters, "report.json", seen_filter_names, errors)
+    filters_by_name = {f.get("name", ""): f for f in filters}
+    for rf, expected_target in BQCA_REPORT_FILTER_TARGETS.items():
+      if rf not in filters_by_name:
+        errors.append(f"BQCA missing report filter: {rf}")
+      else:
+        actual_target = _field_entity_prop(
+            filters_by_name[rf].get("field"), "Column"
+        )
+        if actual_target != expected_target:
+          errors.append(
+              f"BQCA report filter '{rf}' targets {actual_target!r}, expected"
+              f" {expected_target!r}"
+          )
+    for f in filters:
+      f_entity, f_prop = _field_entity_prop(f.get("field"), "Column")
+      if f_prop == "model_version":
+        errors.append(
+            "BQCA report.json must not include report-level model_version"
+            " filter (scope to visible pages so Prompt Details stays intact)"
+        )
+      if f.get("name") == "bqaa-report-window":
+        if (
+            f.get("isHiddenInViewMode") is not True
+            or f.get("isLockedInViewMode") is not True
+        ):
+          errors.append("BQCA report window filter must be hidden and locked")
+        flt_def = f.get("filter")
+        alias_map = {}
+        pred_targets = []
+        vals = []
+        expr_ok = False
+        vals_ok = False
+        from_ok = True
+        if isinstance(flt_def, dict) and set(flt_def).issubset(
+            {"Version", "From", "Where"}
+        ):
+          raw_from = flt_def.get("From")
+          if isinstance(raw_from, list) and raw_from:
+            for src in raw_from:
+              if (
+                  isinstance(src, dict)
+                  and isinstance(src.get("Name"), str)
+                  and isinstance(src.get("Entity"), str)
+                  and src["Name"] not in alias_map
+              ):
+                alias_map[src["Name"]] = src["Entity"]
+              else:
+                from_ok = False
+          else:
+            from_ok = False
+          raw_where = flt_def.get("Where")
+          if isinstance(raw_where, list) and len(raw_where) == 1:
+            clause = raw_where[0]
+            cond = (
+                clause.get("Condition")
+                if isinstance(clause, dict) and set(clause) == {"Condition"}
+                else None
+            )
+            in_cond = (
+                cond.get("In")
+                if isinstance(cond, dict) and set(cond) == {"In"}
+                else None
+            )
+            if isinstance(in_cond, dict) and set(in_cond) == {
+                "Expressions",
+                "Values",
+            }:
+              raw_exprs = in_cond.get("Expressions")
+              if isinstance(raw_exprs, list) and len(raw_exprs) == 1:
+                expr = raw_exprs[0]
+                col = (
+                    expr.get("Column")
+                    if isinstance(expr, dict) and set(expr) == {"Column"}
+                    else None
+                )
+                col_expr = (
+                    col.get("Expression")
+                    if isinstance(col, dict)
+                    and set(col) == {"Expression", "Property"}
+                    else None
+                )
+                src_ref = (
+                    col_expr.get("SourceRef")
+                    if isinstance(col_expr, dict)
+                    and set(col_expr) == {"SourceRef"}
+                    else None
+                )
+                src_alias = (
+                    src_ref.get("Source")
+                    if isinstance(src_ref, dict) and set(src_ref) == {"Source"}
+                    else None
+                )
+                if isinstance(src_alias, str):
+                  pred_targets.append(
+                      (alias_map.get(src_alias), col.get("Property"))
+                  )
+                  expr_ok = True
+              raw_vals = in_cond.get("Values")
+              if (
+                  isinstance(raw_vals, list)
+                  and len(raw_vals) == 1
+                  and isinstance(raw_vals[0], list)
+                  and len(raw_vals[0]) == 1
+              ):
+                item = raw_vals[0][0]
+                lit = (
+                    item.get("Literal")
+                    if isinstance(item, dict) and set(item) == {"Literal"}
+                    else None
+                )
+                if isinstance(lit, dict) and set(lit) == {"Value"}:
+                  vals.append(lit.get("Value"))
+                  vals_ok = True
+        if not from_ok:
+          errors.append(
+              "BQCA report window filter has invalid or duplicate From entries"
+          )
+        if not expr_ok or pred_targets != [("Date", "Window")]:
+          errors.append(
+              f"BQCA report window predicate targets {pred_targets!r},"
+              " expected [('Date', 'Window')]"
+          )
+        if not vals_ok or vals != ["'Current'"]:
+          errors.append(
+              f"BQCA report window filter values {vals!r} != [\"'Current'\"]"
+          )
+
+  events_tmdl_path = model_dir / "definition" / "tables" / "bqca_events_v1.tmdl"
+  if not events_tmdl_path.exists():
+    errors.append(
+        "BQCA model missing tables/bqca_events_v1.tmdl — cannot verify"
+        " scorecard parity"
+    )
+  else:
+    parsed_measures = {
+        m["name"]: m.get("dax", "")
+        for m in _parse_tmdl_measures(_read_text(events_tmdl_path))
+    }
+    raw_pages = (
+        contracts.product.get("pages")
+        if isinstance(contracts.product, dict)
+        else None
+    )
+    if not isinstance(raw_pages, list):
+      errors.append("BQCA product contract missing list 'pages'")
+      raw_pages = []
+    seen_sc_ids = set()
+    for page_entry in raw_pages:
+      if not isinstance(page_entry, dict):
+        errors.append("BQCA product contract page entry must be a dict")
+        continue
+      raw_scs = page_entry.get("scorecards", [])
+      if not isinstance(raw_scs, list):
+        errors.append("BQCA product contract page scorecards must be a list")
+        continue
+      for sc in raw_scs:
+        if not isinstance(sc, dict):
+          errors.append("BQCA product contract scorecard entry must be a dict")
+          continue
+        sc_id = sc.get("id")
+        expected_field = sc.get("field")
+        expected_agg = sc.get("aggregation")
+        if (
+            not isinstance(sc_id, str)
+            or not isinstance(expected_field, str)
+            or not isinstance(expected_agg, str)
+        ):
+          errors.append(
+              f"BQCA product contract scorecard has invalid fields: {sc!r}"
+          )
+          continue
+        if sc_id in seen_sc_ids:
+          errors.append(f"BQCA product contract duplicate scorecard '{sc_id}'")
+          continue
+        seen_sc_ids.add(sc_id)
+        allowed_funcs = _BQCA_CONTRACT_AGG_TO_DAX.get(expected_agg)
+        bound = BQCA_CARD_MEASURES.get(sc_id)
+        if not bound or allowed_funcs is None:
+          errors.append(
+              f"BQCA contract scorecard '{sc_id}' unmapped"
+              f" (agg={expected_agg!r})"
+          )
+          continue
+        primary_name = bound[0]
+        dax = parsed_measures.get(primary_name, "")
+        wrap_match = _BQCA_WRAPPER_REF_RE.match(dax)
+        if wrap_match:
+          dax = parsed_measures.get(wrap_match.group(1), "")
+        agg_match = _BQCA_BASE_AGG_RE.match(dax)
+        if not agg_match:
+          errors.append(
+              f"BQCA scorecard '{sc_id}' measure '{primary_name}' DAX {dax!r}"
+              " does not match expected bqca_events_v1 aggregation"
+          )
+          continue
+        actual_func, actual_field = agg_match.group(1), agg_match.group(2)
+        if actual_func not in allowed_funcs or actual_field != expected_field:
+          errors.append(
+              f"BQCA scorecard '{sc_id}' measure '{primary_name}' aggregates"
+              f" {actual_func}({actual_field}), contract requires"
+              f" {expected_agg}({expected_field})"
+          )
+    expected_sc_ids = set(BQCA_CARD_MEASURES)
+    if seen_sc_ids != expected_sc_ids:
+      missing_scs = sorted(expected_sc_ids - seen_sc_ids)
+      extra_scs = sorted(seen_sc_ids - expected_sc_ids)
+      errors.append(
+          f"BQCA contract scorecards mismatch (missing={missing_scs},"
+          f" extra={extra_scs})"
+      )
+
+  errors.extend(_check_action_buttons(report_dir))
+  errors.extend(_check_card_selectors(report_dir))
+
+  bundle_path = pbi_root / "docs" / "bqca-pbip-bundle.js"
+  if bundle_path.exists():
+    bundle_text = _read_text(bundle_path)
+    prefix = "window.BQAA_BQCA_PBIP_BUNDLE = Object.freeze("
+    suffix = ");\n"
+    if "Apache License, Version 2.0" not in bundle_text:
+      errors.append("docs/bqca-pbip-bundle.js: missing Apache-2.0 header")
+    if prefix not in bundle_text or not bundle_text.endswith(suffix):
+      errors.append(
+          "docs/bqca-pbip-bundle.js: malformed BQAA_BQCA_PBIP_BUNDLE wrapper"
+      )
+    else:
+      json_body = bundle_text.split(prefix, 1)[1][: -len(suffix)]
+      try:
+        bundle_map = json.loads(json_body)
+      except ValueError as exc:
+        errors.append(f"docs/bqca-pbip-bundle.js: invalid JSON payload: {exc}")
+      else:
+        if (
+            not isinstance(bundle_map, dict)
+            or len(bundle_map) != BQCA_PBIP_BUNDLE_FILE_COUNT
+        ):
+          errors.append(
+              "docs/bqca-pbip-bundle.js: expected "
+              f"{BQCA_PBIP_BUNDLE_FILE_COUNT} PBIP files in bundle"
+          )
+        else:
+          for key, content in sorted(bundle_map.items()):
+            folder, _, rest = key.partition("/")
+            if rest and folder == BQCA_REPORT_DIR.name:
+              path = report_dir / rest
+            elif rest and folder == BQCA_MODEL_DIR.name:
+              path = model_dir / rest
+            else:
+              path = pbi_root / key
+            if not path.is_file():
+              errors.append(
+                  f"docs/bqca-pbip-bundle.js: bundled '{key}' missing on disk"
+              )
+              continue
+            disk_text = _read_text(path).replace("\r\n", "\n")
+            if not isinstance(content, str) or (
+                content.replace("\r\n", "\n") != disk_text
+            ):
+              errors.append(
+                  f"docs/bqca-pbip-bundle.js: bundled '{key}' differs from disk"
+              )
+
+  return errors
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 
-def run_validation(schemas_dir=None, skip_schemas=False):
+def run_validation(schemas_dir=None, skip_schemas=False, profile="adk"):
   """Run all validation checks and return a list of errors."""
+  profiles = _resolve_profiles(profile)
+  if profiles is None:
+    return [f"Unsupported profile: {profile!r}"]
+
   all_errors = []
+  if not skip_schemas and not schemas_dir:
+    all_errors.append("Schema validation skipped (no --schemas-dir provided)")
 
-  if not skip_schemas:
-    if schemas_dir:
-      all_errors.extend(validate_schemas(schemas_dir))
-    else:
-      all_errors.append("Schema validation skipped (no --schemas-dir provided)")
+  for prof in profiles:
+    if not skip_schemas and schemas_dir:
+      all_errors.extend(validate_schemas(schemas_dir, profile=prof))
 
-  all_errors.extend(validate_tmdl())
-  all_errors.extend(validate_parity())
-  all_errors.extend(validate_drift())
+    if prof == "adk":
+      all_errors.extend(validate_tmdl())
+      all_errors.extend(validate_parity())
+      all_errors.extend(validate_drift(profile="adk"))
+    elif prof == "bqca":
+      all_errors.extend(validate_bqca_tmdl())
+      all_errors.extend(validate_bqca_parity())
+      all_errors.extend(validate_drift(profile="bqca"))
 
   return all_errors
 
@@ -2292,6 +4431,12 @@ def main(argv=None):
       action="store_true",
       help="Skip JSON schema validation.",
   )
+  parser.add_argument(
+      "--profile",
+      choices=("adk", "bqca", "all"),
+      default="adk",
+      help="Which Power BI template profile to validate (default: adk).",
+  )
   args = parser.parse_args(argv)
 
   if args.fetch_schemas:
@@ -2311,6 +4456,7 @@ def main(argv=None):
   errors = run_validation(
       schemas_dir=args.schemas_dir,
       skip_schemas=args.no_schemas,
+      profile=args.profile,
   )
 
   if errors:

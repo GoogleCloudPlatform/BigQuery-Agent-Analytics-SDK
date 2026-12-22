@@ -19,7 +19,14 @@
 // Browser-safe: no Node APIs.
 
 import { sqlStringLiteral } from "./sqltext.js";
-import { widgetSpecError } from "./queries.js";
+import {
+  extractDelegationStats,
+  extractHitlStats,
+  extractLatencyStats,
+  extractToolStats,
+  isErrorEvent,
+  widgetSpecError,
+} from "./queries.js";
 import type {
   AgentLatencyRow,
   AskResult,
@@ -77,8 +84,11 @@ export function mockDashboard(
         agents: 0, users: 0, p95_latency_ms: null, last_event_ts: null,
       },
       prevOverview: null,
-      timeseries: [], latencyByAgent: [], toolStats: [],
-      modelComparison: [], topSessions: [], hitl: [], delegation: [],
+      timeseries: [], latencyByAgent: [], latencyTotals: extractLatencyStats([]).totals,
+      toolStats: [], toolTotals: extractToolStats([]).totals,
+      modelComparison: [], topSessions: [],
+      hitl: [], hitlTotals: extractHitlStats([]).totals,
+      delegation: [], delegationTotals: extractDelegationStats([]).totals,
       agentsList: AGENTS,
       costBuckets: [],
       cost_buckets_truncated: false,
@@ -280,11 +290,15 @@ export function mockDashboard(
     },
     timeseries,
     latencyByAgent,
+    latencyTotals: extractLatencyStats(latencyByAgent).totals,
     toolStats,
+    toolTotals: extractToolStats(toolStats).totals,
     modelComparison,
     topSessions,
     hitl,
+    hitlTotals: extractHitlStats(hitl).totals,
     delegation,
+    delegationTotals: extractDelegationStats(delegation).totals,
     agentsList: AGENTS,
     costBuckets,
     cost_buckets_truncated: false, // the mock series is always complete
@@ -379,9 +393,7 @@ export function mockErrorTraces(timeRangeHours = 720): ErrorTraceRow[] {
   // #4(r13): summarize the WINDOWED events, exactly what a drill-down returns
   return ERROR_TRACE_FIXTURE.flatMap((f) => {
     const events = mockTrace(f.trace_id, timeRangeHours);
-    const errors = events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errors = events.filter(isErrorEvent).length;
     if (!errors) return []; // the windowed slice has no errors — not an error trace
     return [{
       trace_id: f.trace_id,
@@ -514,9 +526,7 @@ export function mockTracesList(timeRangeHours = 720, errorsOnly = false, agentFi
     const lastTs = Math.max(...times);
     if (MOCK_EPOCH - lastTs > cutoffMs) continue;
     if (agentFilter && !events.some((e) => e.agent === agentFilter)) continue;
-    const errors = events.filter(
-      (e) => e.status === "ERROR" || e.event_type.endsWith("_ERROR") || e.error_message != null,
-    ).length;
+    const errors = events.filter(isErrorEvent).length;
     rows.push({
       trace_id: id,
       start_ts: new Date(Math.min(...times)).toISOString(),

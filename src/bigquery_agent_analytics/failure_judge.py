@@ -51,8 +51,8 @@ import json
 import re
 from typing import Any, Optional, Protocol, Union
 
+from ._defaults import resolve_ai_generate_endpoint
 from ._failure_judge_rubric import DEFAULT_RUBRIC
-from .categorical_evaluator import resolve_ai_generate_endpoint
 from .evaluators import _escape_sql_quoted
 from .evaluators import _finite_float
 from .evaluators import _whole_int

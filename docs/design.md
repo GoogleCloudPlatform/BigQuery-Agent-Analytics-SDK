@@ -626,29 +626,33 @@ persisted evaluation schemas.
 
 Agents are non-deterministic. A single evaluation run is not statistically meaningful. `MultiTrialPerformanceEvaluator` addresses this.
 
-**`MultiTrialPerformanceEvaluator(evaluator, num_trials, concurrency)`:**
+**`MultiTrialPerformanceEvaluator(evaluator, num_trials, concurrency, k=None)`:**
 
 Runs N trials of the same evaluation task with bounded concurrency via `asyncio.Semaphore`.
 
 **Key metrics:**
 
 ```python
-def compute_pass_at_k(n: int, c: int) -> float:
+def compute_pass_at_k(n: int, c: int, k: Optional[int] = None) -> float:
     """Probability at least 1 of k trials passes.
 
     Formula: 1 - C(n-c, k) / C(n, k)
-    where n=total trials, c=passed trials, k=n
+    where n=total trials, c=passed trials, k defaults to n.
     """
-    if c == n: return 1.0
-    if c == 0: return 0.0
-    return 1.0 - math.comb(n - c, n) / math.comb(n, n)
+    k = n if k is None else k
+    if n <= 0 or c <= 0: return 0.0
+    if c >= n or n - c < k: return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
-def compute_pass_pow_k(n: int, c: int) -> float:
+def compute_pass_pow_k(n: int, c: int, k: Optional[int] = None) -> float:
     """Probability all k trials pass.
 
-    Formula: (c/n)^n
+    Formula: (min(c, n) / n) ** k (k defaults to n).
     """
-    return (c / n) ** n if n > 0 else 0.0
+    k = n if k is None else k
+    if n <= 0 or c <= 0: return 0.0
+    if c >= n: return 1.0
+    return (c / n) ** k
 ```
 
 **`MultiTrialReport`:**
@@ -1168,8 +1172,8 @@ The SDK may create additional tables for derived data:
 | `trace_embeddings` | `EmbeddingSearchClient.build_embeddings_index()` | Vector embeddings for semantic search |
 | `session_features` | `AnomalyDetector.train_behavior_model()` | Aggregated session features for autoencoder |
 | `session_evaluations` | `BatchEvaluator.store_evaluation_results()` | Persisted evaluation scores |
-| `latency_arima_model` | `AnomalyDetector.train_latency_model()` | ARIMA time-series model |
-| `behavior_autoencoder_model` | `AnomalyDetector.train_behavior_model()` | Autoencoder anomaly detection model |
+| `latency_anomaly_model` | `AnomalyDetector.train_latency_model()` | ARIMA time-series model |
+| `behavior_anomaly_model` | `AnomalyDetector.train_behavior_model()` | Autoencoder anomaly detection model |
 | `context_graph_biz_nodes` | `ContextGraphManager.extract_biz_nodes()` | Business entities extracted from traces via AI.GENERATE |
 | `context_graph_cross_links` | `ContextGraphManager.create_cross_links()` | Cross-link edges connecting BizNodes to TechNodes |
 | `agent_context_graph` | `ContextGraphManager.create_property_graph()` | BigQuery Property Graph (DDL) with TechNode, BizNode, Caused, Evaluated |
@@ -1302,8 +1306,8 @@ results = client.query(formatted, job_config=job_config)
 | `memory_service.py` | `_USER_MESSAGES_QUERY` | Recent user messages for profiling |
 | `ai_ml_integration.py` | `_AI_GENERATE_QUERY` | Direct text generation |
 | `ai_ml_integration.py` | `_VECTOR_SEARCH_QUERY` | Embedding vector search |
-| `ai_ml_integration.py` | `_CREATE_EMBEDDINGS_TABLE_QUERY` | Create embeddings table DDL |
-| `ai_ml_integration.py` | `_INDEX_EMBEDDINGS_QUERY` | Build/refresh embeddings index |
+| `ai_ml_integration.py` | `_AI_EMBED_INDEX_QUERY` | Build/refresh embeddings index via AI.EMBED |
+| `ai_ml_integration.py` | `_LEGACY_INDEX_EMBEDDINGS_QUERY` | Legacy build/refresh embeddings index |
 | `ai_ml_integration.py` | `_CREATE_LATENCY_MODEL_QUERY` | ARIMA model training DDL |
 | `ai_ml_integration.py` | `_DETECT_LATENCY_ANOMALIES_QUERY` | ARIMA anomaly detection |
 | `ai_ml_integration.py` | `_CREATE_BEHAVIOR_MODEL_QUERY` | Autoencoder model training DDL |

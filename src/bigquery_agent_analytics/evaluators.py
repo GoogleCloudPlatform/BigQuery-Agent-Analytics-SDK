@@ -26,6 +26,7 @@ from typing import Any, Optional
 import warnings
 
 from ._ci_log import escape_log_text
+from ._defaults import DEFAULT_ENDPOINT
 from .performance_evaluator import BigQueryTraceEvaluator
 from .performance_evaluator import PerformanceEvaluator
 from .system_evaluator import CodeEvaluator
@@ -36,9 +37,6 @@ from .system_evaluator import SystemEvaluator
 from .trace import _final_response_sql
 from .utils import _parse_json_from_text
 from .utils import strip_markdown_fences
-
-# gemini-2.5-flash was retired on Vertex AI on 2026-10-20.
-DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
 __all__ = [
     "SystemEvaluator",
@@ -121,6 +119,27 @@ class _JudgeCriterion:
   prompt_template: str
   score_key: str
   threshold: float = 0.5
+
+
+def _empty_reply_reason(response) -> str:
+  """Why a Gemini API reply has no text: block or finish reason.
+
+  With no candidates at all, the prompt itself was usually blocked;
+  otherwise the finish reason says why the reply stopped (for example
+  ``MAX_TOKENS`` when thinking used up the output cap).
+  """
+  candidates = getattr(response, "candidates", None)
+  if not candidates:
+    block_reason = getattr(
+        getattr(response, "prompt_feedback", None), "block_reason", None
+    )
+    if block_reason is not None:
+      return f"block_reason={block_reason}"
+  try:
+    finish_reason = candidates[0].finish_reason
+  except (AttributeError, IndexError, TypeError):
+    finish_reason = None
+  return f"finish_reason={finish_reason}"
 
 
 class LLMAsJudge:
@@ -245,7 +264,14 @@ class LLMAsJudge:
           ),
       )
 
-      text = response.text.strip()
+      text = (response.text or "").strip()
+      if not text:
+        reason = _empty_reply_reason(response)
+        logger.warning(
+            "LLM judge: the model returned no text (%s).",
+            escape_log_text(reason),
+        )
+        return 0.0, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
       if result and criterion.score_key in result:
@@ -584,9 +610,14 @@ SELECT
   session_id,
   trace_text,
   final_response,
-  ML.GENERATE_TEXT(
-    MODEL `{model}`,
-    STRUCT(
+  ml_generate_text_llm_result AS evaluation
+FROM ML.GENERATE_TEXT(
+  MODEL `{model}`,
+  (
+    SELECT
+      session_id,
+      trace_text,
+      final_response,
       -- Same prefix/middle/suffix substitution as the AI.GENERATE
       -- path; preserves the full Python prompt_template.
       CONCAT(
@@ -594,10 +625,14 @@ SELECT
         @judge_prompt_middle, COALESCE(final_response, 'N/A'),
         @judge_prompt_suffix
       ) AS prompt
-    ),
-    STRUCT(0.1 AS temperature, 500 AS max_output_tokens)
-  ).ml_generate_text_result AS evaluation
-FROM session_traces
+    FROM session_traces
+  ),
+  STRUCT(
+    0.1 AS temperature,
+    500 AS max_output_tokens,
+    TRUE AS flatten_json_output
+  )
+)
 """
 )
 

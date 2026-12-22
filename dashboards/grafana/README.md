@@ -12,15 +12,14 @@ AI Agent app ──SDK──▶ BigQuery agent_events ──ViewManager──▶
                               └──────────▶ Grafana ◀───────────────┘
 ```
 
-| File                                                   | Purpose                                                                                    |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| `bqaa-dashboard.json`                                  | The dashboard. Import this into Grafana.                                                   |
-| `bqaa-public-demo.json`                                | Stripped build for public sharing (see [Sharing publicly](#sharing-publicly)).             |
-| `bqaa-dashboard-efficiency-trial.json`                 | Experimental copy with its own embedded SQL (see [Efficiency trial](#efficiency-trial)).   |
-| `gallery/bqaa-dashboard-efficiency-trial.gallery.json` | The trial as exported for the grafana.com gallery (see [Gallery export](#gallery-export)). |
-| `gallery/GALLERY_README.md`                            | The grafana.com listing text for the gallery export.                                       |
-| `queries/*.sql`                                        | Panel SQL, the **source of truth** (see [`queries/README.md`](queries/README.md)).         |
-| `datasource.example.yaml`                              | Provisioning example for self-managed Grafana.                                             |
+| File                                  | Purpose                                                                                        |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `bqaa-dashboard.json`                 | The dashboard. Import this into Grafana.                                                       |
+| `bqaa-public-demo.json`               | Stripped build for public sharing (see [Sharing publicly](#sharing-publicly)).                 |
+| `gallery/bqaa-dashboard.gallery.json` | The dashboard as exported for the grafana.com gallery (see [Gallery export](#gallery-export)). |
+| `gallery/GALLERY_README.md`           | The grafana.com listing text for the gallery export.                                           |
+| `queries/*.sql`                       | Panel SQL, the **source of truth** (see [`queries/README.md`](queries/README.md)).             |
+| `datasource.example.yaml`             | Provisioning example for self-managed Grafana.                                                 |
 
 ## Setup
 
@@ -198,19 +197,56 @@ uncapped — the SDK emits a small fixed set). All three accept custom values, s
 anything truncated is still reachable: type or paste it in, or narrow the time
 range.
 
+Filter values reach the SQL as JSON arrays (`ARRAY<STRING>${agent:json}`, with
+the custom **All** value `["___ALL___"]`). A JSON string is also a valid
+BigQuery string literal, so a value such as `O'Brien`, or one containing
+backslashes, stays data. The dropdowns leave out blank values: an import with
+no saved selection would otherwise open filtered to a blank value whenever the
+data held one, instead of **All**. Events with blank values still count under
+**All**.
+
 ### Reading the panels
 
 - **"No data" is ambiguous.** Check the Overview stats: real numbers mean a
   genuinely clean window, **No matching data** means your filters contradict.
 - **Recent sessions** lists 250 sessions; its `*_in_window` columns cover the
   whole session, so they can exceed the Overview stats when a filter is active.
-  Click a `session_id` to pin it into **Session** and drive **Trace detail**.
+  Click a `session_id` to open **Trace detail** for the whole session in a new
+  tab. The link clears the Agent, User ID and Event Type filters, which only
+  choose the sessions listed, and keeps the organization and the time window
+  on screen as absolute bounds, so a relative range such as *Last 24 hours* is
+  not re-evaluated in the new tab.
 - **Top error messages** only counts errors that carry a message — a subset of
   **Errors over time**.
 - **Events by agent** honors **Event Type**; events with no `agent` group under
   `unknown`.
 - **Trace detail** is the heaviest query. Pin a session before widening the
-  default **Last 24 hours** range.
+  default **Last 24 hours** range. It shows `trace_id` and, when the producer
+  writes it, `otel_trace_id`.
+- **Event error rate** divides error events by all events, not failed calls or
+  failed sessions. Its 1% and 5% thresholds are examples to tune.
+- **Errors over time** draws stacked bars on an axis that starts at zero, so
+  error buckets hours or days apart are not joined into one plateau.
+- **LLM calls**, **Estimated cost** and **Total tokens** cost one BigQuery
+  job: the LLM calls query also returns `estimated_cost_usd` and
+  `total_tokens`, and the other two stats read its result through the
+  `-- Dashboard --` data source.
+- **Token sums read every usage shape.** They read `content.usage` and fall
+  back to `attributes.usage_metadata`: first its `prompt_tokens`,
+  `completion_tokens` and `total_tokens`, which the direct logger
+  (`BigQueryAgentAnalyticsLogger.log_llm_response`) writes, then the Gemini
+  API's `prompt_token_count`, `candidates_token_count` and
+  `total_token_count`. `COALESCE` takes the first value present per field, so
+  a row that carries more than one shape is counted once. The logger's rows
+  still group under `unknown` in **Tokens by model**, because the view does
+  not expose the `attributes.model` they carry.
+- **Top error messages**, **Tool latency**, **Tool errors**, **Recent
+  sessions** and **Trace detail** let columns shrink to 80 px instead of
+  Grafana's 150 px default. **Tool errors** and **Trace detail** list their
+  readable columns before the identifiers, so those stay in view on a narrow
+  screen, and **Recent sessions** shows `duration_in_window_s` in seconds.
+- The auto-refresh picker offers 5m, 15m, 30m and 1h only: every refresh
+  reruns all 14 panel queries and the 4 dropdown queries.
 
 Every panel filters on `timestamp`, and `agent_events` is partitioned on it
 (`bqaa seed-events` sets this up — partition your own table the same way), so
@@ -232,10 +268,11 @@ from token counts. Two hidden constants supply the rates, both in **USD per
 | `price_per_1m_output_tokens` | Output price (USD per 1M tokens) | `5.00`  | `usage_completion_tokens` |
 
 Both defaults are **placeholders**. Change them in **Dashboard Settings →
-Variables**, not in [`estimated_cost.sql`](queries/estimated_cost.sql). They are
-a single blended rate per direction, so a dashboard spanning several models with
-different prices reports an approximation — token counts remain the exact
-signal.
+Variables**, not in [`llm_calls_total.sql`](queries/llm_calls_total.sql), which
+computes the estimate. They are a single blended rate per direction, so a
+dashboard spanning several models with different prices reports an
+approximation — token counts remain the exact signal. **Estimated cost** shows
+four decimals, so small test spend is visible.
 
 Keep them as `constant` variables with `skipUrlSync`. They are interpolated raw
 into arithmetic (numbers, not string literals), so only someone who can already
@@ -356,90 +393,26 @@ its query. That makes [`queries/*.sql`](queries/README.md) the source of truth:
    demo SQL under `queries/public-demo/` and register the ID in
    `PUBLIC_DEMO_PANEL_QUERIES`. Both maps are exact in both directions: an
    unregistered panel, or an unregistered `.sql` file, fails CI.
-3. **Changing what a filter applies to?** Update the [Variables](#variables)
+3. **Regenerate the [gallery export](#gallery-export)** in the same change.
+   [`tests/test_grafana_gallery_export.py`](../../tests/test_grafana_gallery_export.py)
+   fails when it drifts from `bqaa-dashboard.json`, and
+   [`tests/test_grafana_dashboard.py`](../../tests/test_grafana_dashboard.py)
+   runs every panel and variable query in SQLite against the SDK's own view
+   definitions.
+4. **Changing what a filter applies to?** Update the [Variables](#variables)
    table above. It is the canonical statement, and everything else points at it.
-4. **Conventions** — the `'___ALL___'` sentinel, the shared error predicate, the
+5. **Conventions** — the `'___ALL___'` sentinel, the shared error predicate, the
    `HAVING COUNT(*) > 0` no-data contract — are documented in
    [`queries/README.md`](queries/README.md). Follow them so new panels behave
    like the existing ones.
 
-## Efficiency trial
+## Gallery export
 
-[`bqaa-dashboard-efficiency-trial.json`](bqaa-dashboard-efficiency-trial.json)
-is an experimental copy of `bqaa-dashboard.json` with its own `uid`, so it can
-sit next to the main dashboard. The local quick start provisions only the main
-dashboard. To open the trial, use **Dashboards → New → Import**, select this
-file, choose your BigQuery data source, and set the same six constants as in
-[step 5](#5-import-the-dashboard). Compare the two dashboards over the same
-fixed time range and filters.
-
-It differs from the main dashboard in three ways:
-
-- **One query for three stats.** The **LLM calls** query also returns
-  `estimated_cost_usd` and `total_tokens`. **Estimated cost** and **Total
-  tokens** read that result through the `-- Dashboard --` data source, so the
-  three stats cost one BigQuery job instead of two.
-- **JSON-array filters.** Every Agent, User ID, Event Type and Session filter
-  is interpolated as `ARRAY<STRING>${agent:json}`, with the custom All value
-  `["___ALL___"]`. A JSON string is also a valid BigQuery string literal, so a
-  value such as `O'Brien`, or one containing backslashes, stays data.
-  The four dropdowns leave out blank values. An import of the gallery export
-  has no saved selection, and Grafana would otherwise open it filtered to a
-  blank value whenever the data held one, instead of All. Events with blank
-  values still count under All.
-- **Every usage shape.** Token sums read `content.usage` and fall back to
-  `attributes.usage_metadata`: first its `prompt_tokens`, `completion_tokens`
-  and `total_tokens`, which the direct logger
-  (`BigQueryAgentAnalyticsLogger.log_llm_response`) writes, then the Gemini
-  API's `prompt_token_count`, `candidates_token_count` and
-  `total_token_count`. `COALESCE` takes the first value present per field, so
-  a row that carries more than one shape is counted once. The logger's rows
-  still group under `unknown` in **Tokens by model**, because the view does
-  not expose the `attributes.model` they carry.
-
-It also limits the auto-refresh picker to 5m, 15m, 30m and 1h, and makes a few
-panels easier to read:
-
-- **Event error rate** (renamed from **Error rate**) says it divides error
-  events by all events, and that its 1% and 5% thresholds are examples to tune.
-- The latency chart says its percentiles are approximate and pins the legend
-  names and colours of LLM p50, LLM p95 and TTFT p50.
-- **Estimated cost** shows four decimals, so small test spend is visible.
-- Clicking a `session_id` in **Recent sessions** opens **Trace detail** for the
-  whole session in a new tab: the link clears the Agent, User ID and Event
-  Type filters, which only choose the sessions listed. It keeps the
-  organization and the time window on screen as absolute bounds, so a
-  relative range such as *Last 24 hours* is not re-evaluated in the new tab.
-  **Trace detail** also shows `trace_id` and, when the producer writes it,
-  `otel_trace_id`.
-- **Errors over time** draws stacked bars rather than lines, on an axis that
-  starts at zero, so error buckets hours or days apart are not joined into
-  one plateau.
-- **Top error messages**, **Tool latency**, **Tool errors**, **Recent
-  sessions** and **Trace detail** let columns shrink to 80 px instead of
-  Grafana's 150 px default. **Tool errors** and **Trace detail** list their
-  readable columns before the identifiers, so those stay in view on a narrow
-  screen, and **Recent sessions** shows `duration_in_window_s` in seconds.
-
-`scripts/check_grafana_queries_sync.py` does not cover this file, so its
-embedded SQL is the source of truth.
-[`tests/test_grafana_efficiency_trial.py`](../../tests/test_grafana_efficiency_trial.py)
-checks the filter encoding and the panel wiring. It also runs every embedded
-query in SQLite against the SDK's own view definitions, and checks the call
-count, estimated cost and total tokens that the **LLM calls** query returns
-for sample rows. Adopting
-the trial in `bqaa-dashboard.json` means updating `queries/*.sql` (which
-`scripts/check_streamlit_queries_sync.py` also compares against the Streamlit
-dashboard), retiring `queries/estimated_cost.sql`, and updating the panel maps
-in the sync script.
-
-### Gallery export
-
-[`gallery/bqaa-dashboard-efficiency-trial.gallery.json`](gallery/bqaa-dashboard-efficiency-trial.gallery.json)
-is the trial as Grafana's **Export for sharing externally** writes it, for the
-grafana.com dashboard gallery. Its `__inputs` make the import screen ask for
-the data source and the six constants. Regenerate it in the same change as any
-edit to the trial file;
+[`gallery/bqaa-dashboard.gallery.json`](gallery/bqaa-dashboard.gallery.json) is
+`bqaa-dashboard.json` as Grafana's **Export for sharing externally** writes it,
+for the grafana.com dashboard gallery. Its `__inputs` make the import screen
+ask for the data source and the six constants. Regenerate it in the same change
+as any edit to `bqaa-dashboard.json`;
 [`tests/test_grafana_gallery_export.py`](../../tests/test_grafana_gallery_export.py)
 fails when the two drift apart.
 
@@ -450,6 +423,10 @@ revision upload instead of editing the listing on the website.
 keeps its constants, tested versions and query counts in step with the export,
 and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
 `&lt;` and `&gt;`.
+
+A new grafana.com listing takes its name, and the slug in its URL, from the
+dashboard title at the first upload. Renaming the listing later does not change
+the slug.
 
 1. Use Grafana 12.3.4 or later. The quick start pins 12.3.0, whose export
    fails on this dashboard with `Datasource ${DS_BIGQUERY} was not found`
@@ -462,8 +439,8 @@ and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
    *BigQuery*, but `DS_BQAA_BIGQUERY` for the *BQAA BigQuery* that
    `datasource.example.yaml` provisions. The tests expect the pinned version
    and `DS_BIGQUERY`.
-3. Import the trial file. If you set the six constants to real values, reset
-   them to the placeholders first (`my-project`, `agent_analytics`,
+3. Import `bqaa-dashboard.json`. If you set the six constants to real values,
+   reset them to the placeholders first (`my-project`, `agent_analytics`,
    `agent_events`, `adk_`, `1.25`, `5.00`): the export copies whatever they
    hold.
 4. **Export → Export as code**, model **Classic**, turn on **Export for
@@ -479,7 +456,7 @@ and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
    jq 'del(.id) | del(.__requires[] | select(.version == ""))' \
      "$gallery/exported.json" > "$gallery/converted.json" \
      && mv "$gallery/converted.json" \
-       "$gallery/bqaa-dashboard-efficiency-trial.gallery.json" \
+       "$gallery/bqaa-dashboard.gallery.json" \
      && rm "$gallery/exported.json"
    ```
 
@@ -489,4 +466,4 @@ and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
    `*.gallery.json`, so neither it nor `converted.json` can be staged by
    accident.
 6. Run `pytest tests/test_grafana_gallery_export.py
-   tests/test_grafana_gallery_readme.py tests/test_grafana_efficiency_trial.py`.
+   tests/test_grafana_gallery_readme.py tests/test_grafana_dashboard.py`.

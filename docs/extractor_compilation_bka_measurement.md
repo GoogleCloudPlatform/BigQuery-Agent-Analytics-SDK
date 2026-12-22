@@ -109,7 +109,7 @@ These run on every PR. No API key required.
 Plus runtime config:
 
 - `PROJECT_ID` / `DATASET_ID` — BigQuery project + dataset containing `agent_events`
-- `BQAA_LLM_COMPILE_MODEL` — defaults to `gemini-2.5-flash`
+- `BQAA_LLM_COMPILE_MODEL` — defaults to `gemini-3.8-flash`
 
 When all gates pass, the live test:
 

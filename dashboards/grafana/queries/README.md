@@ -22,24 +22,29 @@ diffs SQL text, so keep the restatements few.
 - **Templating placeholders.** The files use Grafana template-variable syntax:
   - `${project}`, `${dataset}`, `${table}`: BigQuery location.
   - `${view_prefix}`: prefix applied by `ViewManager`.
-  - `${agent:sqlstring}`, `${session_id:sqlstring}`: variables safely escaped by
-    Grafana to prevent SQL injection.
+  - `${agent:json}`, `${user_id:json}`, `${event_type:json}`,
+    `${session_id:json}`: the selected values as a JSON array. A JSON string is
+    also a valid BigQuery string literal, so quotes and backslashes in a value
+    stay data.
   - `${price_per_1m_input_tokens}`, `${price_per_1m_output_tokens}`: per-1M-token
-    USD rates for `estimated_cost.sql`. Interpolated raw, without `:sqlstring`,
-    because they are numbers in arithmetic rather than string literals. They are
-    `constant` variables with `skipUrlSync`, like `${project}` and `${dataset}`,
-    so only someone who can already edit the dashboard can change them. A URL
-    cannot. Operator-facing docs:
-    [Cost variables](../README.md#cost-variables).
+    USD rates for the `estimated_cost_usd` column of `llm_calls_total.sql`.
+    Interpolated raw, without a formatter, because they are numbers in
+    arithmetic rather than string literals. They are `constant` variables with
+    `skipUrlSync`, like `${project}` and `${dataset}`, so only someone who can
+    already edit the dashboard can change them. A URL cannot. Operator-facing
+    docs: [Cost variables](../README.md#cost-variables).
   - `$__timeFilter(...)`: Grafana time range macros.
 
 - **The `All` sentinel.** The `agent`, `user_id`, `event_type` and `session_id`
-  variables all use the custom "All" value `'___ALL___'`. Because of how Grafana
-  handles multi-select interpolation, queries pair every such filter with this
-  sentinel using BigQuery array syntax to prevent injection and empty-array
-  crashes:
-  `('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))`,
-  and likewise for `user_id`, `event_type` and `session_id`.
+  variables all use the custom "All" value `["___ALL___"]`, a JSON array
+  holding the sentinel. Because of how Grafana handles multi-select
+  interpolation, queries pair every such filter with this sentinel using
+  BigQuery array syntax to prevent injection and empty-array crashes:
+  `('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))`,
+  and likewise for `user_id`, `event_type` and `session_id`. The dropdown
+  queries leave out blank values, so an import with no saved selection opens
+  on All rather than on a blank value; events with blank values still count
+  under All.
 
 - **Error predicate.** An event counts as an error if any of these hold (used
   across overview and session queries):
@@ -57,7 +62,7 @@ diffs SQL text, so keep the restatements few.
   instead of parsing JSON from the raw `agent_events` table whenever possible.
 
 - **Event Type scoping.** Two rules govern which queries carry an
-  `${event_type:sqlstring}` clause; the per-panel outcome lives in the
+  `${event_type:json}` clause; the per-panel outcome lives in the
   [Variables table](../README.md#variables), and each exempt file states its own
   reason in its header comment.
   1. A view-backed query is already scoped (each typed view holds exactly one
@@ -81,6 +86,14 @@ diffs SQL text, so keep the restatements few.
   rather than through `${view_prefix}llm_responses`: it groups the raw
   `${table}` and cannot join the view without paying for a second scan.
 
+- **Token usage shapes.** Token sums read `content.usage` (the views'
+  `usage_*_tokens`) and fall back to `attributes.usage_metadata`: first the
+  direct logger's `prompt_tokens`, `completion_tokens` and `total_tokens`,
+  then the Gemini API's `prompt_token_count`, `candidates_token_count` and
+  `total_token_count`. `COALESCE` takes the first value present per field, so
+  a row that carries more than one shape is counted once. `recent_sessions.sql`
+  applies the same fallback to the raw `attributes` column.
+
 - **Missing telemetry.** Token sums degrade to `0` (`IFNULL(..., 0)`); latency
   aggregates stay `NULL` so charts show gaps instead of fake zeros.
 
@@ -96,8 +109,7 @@ diffs SQL text, so keep the restatements few.
 | `llm_tokens_over_time.sql`    | Token usage over time (LLM & FinOps)                              |
 | `llm_latency_percentiles.sql` | LLM latency (p50 / p95 / TTFT) (LLM & FinOps)                      |
 | `tokens_by_model.sql`         | Tokens by model (LLM & FinOps)                                    |
-| `estimated_cost.sql`          | Estimated cost (placeholder rates) + Total tokens (LLM & FinOps)  |
-| `llm_calls_total.sql`         | LLM calls (LLM & FinOps)                                          |
+| `llm_calls_total.sql`         | LLM calls + Estimated cost + Total tokens (LLM & FinOps)          |
 | `tool_usage.sql`              | Tool invocations by tool (Tools & Execution)                      |
 | `tool_latency.sql`            | Tool latency (Tools & Execution)                                  |
 | `tool_errors.sql`             | Tool errors (Tools & Execution)                                   |
@@ -122,9 +134,10 @@ dataset are the literal `YOUR_PROJECT_ID` / `YOUR_DATASET_ID` the documented
 becomes a hardcoded half-open 72-hour window, the cost rates are inlined
 literals, and the panels that read another panel's result through the
 `-- Dashboard --` datasource each carry their own query instead — which is why
-the four Overview stats and `Total tokens` have one file each rather than sharing
-`overview_totals.sql` and `estimated_cost.sql`. There is no `trace_detail.sql`:
-the public build deliberately exposes no per-session event timeline.
+the four Overview stats, `Estimated cost` and `Total tokens` have one file each
+rather than sharing `overview_totals.sql` and `llm_calls_total.sql`. There is no
+`trace_detail.sql`: the public build deliberately exposes no per-session event
+timeline.
 
 Those conventions are written down once in
 [`public-demo/README.md`](public-demo/README.md), which is why the demo's `.sql`
@@ -162,7 +175,9 @@ Panels that reuse another panel's result set (the `-- Dashboard --`
 datasource) are not query-backed, so they live in a separate
 `DASHBOARD_DATA_PANEL_SOURCES` mapping instead of `PANEL_QUERIES`. That
 mapping records `{panel_id: source_panel_id}` and the script verifies each
-such panel points at its source rather than at a `.sql` file.
+such panel points at its source rather than at a `.sql` file: the Overview
+stats 3-5 read panel 2, and **Estimated cost** (12) and **Total tokens** (20)
+read **LLM calls** (23).
 
 When adding a panel:
 

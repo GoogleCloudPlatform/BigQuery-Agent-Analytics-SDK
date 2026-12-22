@@ -60,6 +60,7 @@ from google.api_core import exceptions as gcp_exceptions
 from google.cloud import bigquery
 
 from ._ci_log import escape_log_text
+from ._defaults import resolve_ai_generate_endpoint
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -84,7 +85,6 @@ from .categorical_evaluator import DEFAULT_RESULTS_TABLE
 from .categorical_evaluator import flatten_results_to_rows
 from .categorical_evaluator import parse_categorical_row
 from .categorical_evaluator import parse_classify_row
-from .categorical_evaluator import resolve_ai_generate_endpoint
 from .evaluators import _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE as AI_GENERATE_JUDGE_BATCH_QUERY
 from .evaluators import _escape_sql_quoted
 from .evaluators import _LEGACY_LLM_JUDGE_BATCH_QUERY as LLM_JUDGE_BATCH_QUERY
@@ -646,13 +646,19 @@ class Client:
           *dataset_id*, or a wildcard read over sharded tables such as
           ``agent_events_*``. Pass ``"auto"`` to auto-detect (tries
           ``agent_events`` first, then ``agent_events_v2``).
-      location: BigQuery dataset location. When *None* (default),
-          the BigQuery client uses its own default (typically ``US``).
+      location: BigQuery location for the client the SDK creates when
+          *bq_client* is not given. When *None* (default), that client
+          uses its own default (typically ``US``). An injected
+          *bq_client* is used as is, so set the location on it: this
+          value is not applied to its jobs, though it is still read when
+          choosing the AI endpoint form if that client has no location.
       gcs_bucket_name: Optional GCS bucket name (reserved for future
           GCS-offloaded payload resolution; not yet implemented).
       verify_schema: Whether to verify the table schema on init.
-      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash).
-          Pass a fully-qualified BQ ML model reference
+      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash): a
+          model name or a full Vertex AI ``https://`` endpoint URL.
+          Direct Gemini API calls use the model name at the end of
+          the URL's path. Pass a fully-qualified BQ ML model reference
           (``project.dataset.model``) to use legacy
           ``ML.GENERATE_TEXT`` instead.
       connection_id: Optional BigQuery connection resource ID
@@ -2547,9 +2553,10 @@ class Client:
     """Returns True when *ref* looks like a BQ ML model reference.
 
     Legacy model references have the form
-    ``project.dataset.model_name`` (two or more dots).
+    ``project.dataset.model_name`` (two or more dots). A Vertex AI
+    ``https://`` endpoint URL has dots too and is not one.
     """
-    return ref.count(".") >= 2
+    return not ref.startswith("https://") and ref.count(".") >= 2
 
   def _evaluate_llm_judge(
       self,
@@ -2684,12 +2691,30 @@ class Client:
   def _ai_endpoint_location(self, endpoint: str) -> Optional[str]:
     """The query location that decides how *endpoint* is written in SQL.
 
-    Without a ``location``, BigQuery runs the query where the dataset is,
-    so the dataset is looked up, but only for a model name whose form
-    depends on the answer.
+    Queries go through ``bq_client`` with no per-job location, so BigQuery
+    runs them in that client's own ``location`` when it has one, even when
+    an injected client disagrees with ``location``. That is read first,
+    from ``_bq_client`` so the lazy client is not built just to ask, then
+    ``location``. Blank and non-string values count as unset. With neither,
+    the dataset location is used as a fallback hint: the cached value, else
+    a dataset lookup, which runs only for a model name whose form depends
+    on the answer.
+
+    The dataset location decides where the job runs only when the query
+    references that dataset. A query with no dataset reference, such as the
+    failure judge's ``UNNEST(@judge_inputs)``, can run in BigQuery's default
+    location instead. When the endpoint form must match where such a job
+    runs, set ``location`` on the BigQuery client that submits the job
+    (``bq_client``); if the SDK creates that client lazily, pass
+    ``Client(location=...)``.
     """
-    if self.location or self._dataset_location:
-      return self.location or self._dataset_location
+    for known in (
+        getattr(getattr(self, "_bq_client", None), "location", None),
+        self.location,
+        getattr(self, "_dataset_location", None),
+    ):
+      if isinstance(known, str) and known.strip():
+        return known.strip()
     if (
         resolve_ai_generate_endpoint(self.project_id, endpoint, "asia-south1")
         == endpoint
@@ -2702,9 +2727,10 @@ class Client:
     except Exception as e:
       logger.debug("Could not read the dataset location: %s", e)
       return None
-    if isinstance(dataset.location, str):
-      self._dataset_location = dataset.location
-    return self._dataset_location
+    if isinstance(dataset.location, str) and dataset.location.strip():
+      self._dataset_location = dataset.location.strip()
+      return self._dataset_location
+    return None
 
   def _resolve_ai_endpoint(self, endpoint: str) -> str:
     """*endpoint* as this client's AI.GENERATE SQL has to name it."""
@@ -3015,7 +3041,12 @@ class Client:
 
     Args:
         config: Categorical evaluation configuration with metric
-            definitions and allowed categories.
+            definitions and allowed categories. An explicit ``endpoint``
+            overrides the client's endpoint, even when set to the default.
+            If omitted, it inherits the client's endpoint unless that is a
+            legacy BQML model reference, in which case the default is used.
+            Use ``config.model_dump(exclude_unset=True)`` when serializing
+            to keep an omitted endpoint unset on reload.
         filters: Optional trace filters.
         dataset: Optional events table override: one table name in this
             client's dataset, or a wildcard read such as
@@ -3101,15 +3132,12 @@ class Client:
           " per-trace prompt input, which AI.CLASSIFY cannot accept."
       )
 
-    # Endpoint precedence: config.endpoint wins when explicitly set.
-    # When config uses the default, fall back to client.endpoint —
-    # but guard against legacy BQML model refs which are incompatible
-    # with AI.GENERATE.
-    _default_ep = CategoricalEvaluationConfig.model_fields["endpoint"].default
-    if config.endpoint != _default_ep:
+    # An explicit choice wins even when it equals the field default.
+    # Legacy BQML model refs cannot be used with AI.GENERATE.
+    if "endpoint" in config.model_fields_set or self._is_legacy_model_ref(
+        self.endpoint
+    ):
       endpoint = config.endpoint
-    elif self._is_legacy_model_ref(self.endpoint):
-      endpoint = _default_ep
     else:
       endpoint = self.endpoint
 
@@ -3213,7 +3241,7 @@ class Client:
           table,
           where,
           params,
-          endpoint,
+          self._gemini_api_model(endpoint),
           evaluation_inputs=identity_bound_inputs,
       )
       for result in session_results:
@@ -3415,7 +3443,7 @@ class Client:
       retried = self._retry_failed_sessions(
           failed_sessions,
           config,
-          endpoint,
+          self._gemini_api_model(endpoint),
           max_retries=3,
           **retry_kwargs,
       )
@@ -4028,12 +4056,21 @@ class Client:
     The facet fallback, the analysis prompts and the executive summary
     call the Gemini API, which takes a model name. The run's
     *text_model* wins over the client's ``endpoint``, as it does in
-    BigQuery. A full Vertex AI endpoint URL names the model at the end
-    of its path; its query and fragment name nothing. A BigQuery ML
-    model reference names no Gemini API model, so it is skipped, and
-    ``DEFAULT_ENDPOINT`` is used only when neither value names one.
+    BigQuery.
     """
-    for value in (text_model, self.endpoint):
+    return self._gemini_api_model(text_model, self.endpoint)
+
+  @classmethod
+  def _gemini_api_model(cls, *values: Optional[str]) -> str:
+    """The Gemini API model name for the first value that names one.
+
+    BigQuery takes a model name or a full Vertex AI endpoint URL, but
+    the Gemini API takes only a name. A full URL names the model at the
+    end of its path; its query and fragment name nothing. A BigQuery ML
+    model reference names no Gemini API model, so it is skipped, and
+    ``DEFAULT_ENDPOINT`` is used only when no value names one.
+    """
+    for value in values:
       if not isinstance(value, str) or not value:
         continue
       if value.startswith("https://"):
@@ -4044,7 +4081,7 @@ class Client:
         name = re.split(r"[:/]", rest, maxsplit=1)[0] if found else ""
         if name:
           return name
-      elif not self._is_legacy_model_ref(value):
+      elif not cls._is_legacy_model_ref(value):
         return value
     return DEFAULT_ENDPOINT
 

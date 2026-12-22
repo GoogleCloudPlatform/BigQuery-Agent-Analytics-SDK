@@ -22,6 +22,7 @@ from datetime import timezone
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from unittest.mock import MagicMock
@@ -29,6 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from bigquery_agent_analytics._deploy_runtime import resolve_client_options
+from bigquery_agent_analytics._streaming_evaluation import _is_missing
 from bigquery_agent_analytics._streaming_evaluation import build_streaming_observability_evaluator
 from bigquery_agent_analytics._streaming_evaluation import build_trigger_dedupe_key
 from bigquery_agent_analytics._streaming_evaluation import classify_trigger_kind
@@ -42,6 +44,112 @@ from bigquery_agent_analytics.evaluators import SessionScore
 
 _ROOT = Path(__file__).resolve().parents[1]
 _NOW = datetime(2026, 3, 28, 18, 30, 0, tzinfo=timezone.utc)
+
+
+class _NumpyExtBool:
+  __module__ = "numpy_ext"
+  ndim = 0
+
+  def item(self):
+    return True
+
+
+class _NumpyExtUnequal:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyExtBool()
+
+
+class _NumpySubmoduleBool(_NumpyExtBool):
+  __module__ = "numpy.ma.core"
+
+
+class _NumpySubmoduleUnequal:
+
+  def __ne__(self, other):
+    del other
+    return _NumpySubmoduleBool()
+
+
+class _ForeignBoolWithRaisingItem:
+  ndim = 0
+
+  @property
+  def item(self):
+    raise RuntimeError("item must not be read")
+
+
+class _ForeignUnequalWithRaisingItem:
+
+  def __ne__(self, other):
+    del other
+    return _ForeignBoolWithRaisingItem()
+
+
+class _NumpyBoolWithoutItem:
+  __module__ = "numpy"
+  ndim = 0
+  item = None
+
+
+class _NumpyUnequalWithoutItem:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyBoolWithoutItem()
+
+
+class _NumpyBoolMissingItemAttr:
+  __module__ = "numpy"
+  ndim = 0
+
+
+class _NumpyUnequalMissingItemAttr:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyBoolMissingItemAttr()
+
+
+class _NonStringModuleBool:
+  __module__ = None
+  ndim = 0
+
+
+class _NonStringModuleUnequal:
+
+  def __ne__(self, other):
+    del other
+    return _NonStringModuleBool()
+
+
+class _NumpyTruthyNonBool:
+  __module__ = "numpy"
+  ndim = 0
+
+  def item(self):
+    return 1
+
+
+class _NumpyUnequalTruthyNonBool:
+
+  def __ne__(self, other):
+    del other
+    return _NumpyTruthyNonBool()
+
+
+def _trigger_payload(**overrides):
+  payload = {
+      "session_id": "sess-1",
+      "trace_id": "trace-1",
+      "span_id": "span-1",
+      "event_type": "AGENT_COMPLETED",
+      "trigger_kind": "session_terminal",
+      "trigger_timestamp": "2026-03-28T18:30:00Z",
+  }
+  payload.update(overrides)
+  return payload
 
 
 def _import_module(name: str, relative_path: str):
@@ -62,6 +170,21 @@ def _normalize_sql(sql_text: str) -> str:
       if line.strip() and not line.strip().startswith("--")
   ]
   return " ".join(lines).rstrip(";")
+
+
+def _extract_trigger_where_clause(sql_text: str) -> str:
+  normalized = _normalize_sql(sql_text)
+  assert normalized.count(" WHERE ") == 1
+  _, where_marker, after_where = normalized.partition(" WHERE ")
+  where_clause, order_marker, _ = after_where.partition(" ORDER BY ")
+  assert where_marker, "Could not find the trigger query WHERE clause"
+  assert order_marker, "Could not find the trigger query ORDER BY clause"
+  return (
+      where_clause.replace("@scan_start", "0")
+      .replace("@scan_end", "2")
+      .replace("SCAN_START", "0")
+      .replace("SCAN_END", "2")
+  )
 
 
 def _report() -> EvaluationReport:
@@ -213,6 +336,33 @@ class TestSharedRuntime:
 
 class TestHelpers:
 
+  def test_is_missing_ignores_non_numpy_namespace(self):
+    assert _is_missing(_NumpyExtUnequal()) is False
+
+  def test_is_missing_accepts_numpy_submodule_result(self):
+    assert _is_missing(_NumpySubmoduleUnequal()) is True
+
+  def test_is_missing_skips_item_on_non_numpy_result(self):
+    assert _is_missing(_ForeignUnequalWithRaisingItem()) is False
+
+  def test_is_missing_ignores_numpy_result_without_callable_item(self):
+    assert _is_missing(_NumpyUnequalWithoutItem()) is False
+
+  def test_is_missing_ignores_numpy_result_missing_item_attribute(self):
+    assert _is_missing(_NumpyUnequalMissingItemAttr()) is False
+
+  def test_is_missing_ignores_non_string_result_module(self):
+    assert _is_missing(_NonStringModuleUnequal()) is False
+
+  def test_is_missing_rejects_truthy_non_bool_item_result(self):
+    assert _is_missing(_NumpyUnequalTruthyNonBool()) is False
+
+  def test_is_missing_recognizes_numpy_zero_dimensional_missing_values(self):
+    np = pytest.importorskip("numpy")
+
+    for missing_value in (np.array(float("nan")), np.datetime64("NaT", "ns")):
+      assert _is_missing(missing_value) is True
+
   def test_streaming_profile_contains_fixed_metrics(self):
     evaluator = build_streaming_observability_evaluator()
     metric_names = [metric.name for metric in evaluator._metrics]
@@ -238,9 +388,219 @@ class TestHelpers:
 
     assert first == second
 
+  @pytest.mark.parametrize("missing_value", [None, float("nan")])
+  def test_parse_trigger_payload_normalizes_missing_optional_values(
+      self, missing_value
+  ):
+    trigger = parse_trigger_payload(
+        _trigger_payload(
+            trace_id=missing_value,
+            span_id=missing_value,
+            dedupe_key=missing_value,
+        )
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+  def test_parse_trigger_payload_preserves_empty_optional_ids(self):
+    trigger = parse_trigger_payload(_trigger_payload(trace_id="", span_id=""))
+    none_key = build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+    assert trigger.trace_id == ""
+    assert trigger.span_id == ""
+    assert trigger.dedupe_key == none_key
+
+  def test_parse_trigger_payload_normalizes_numpy_floating_values(self):
+    np = pytest.importorskip("numpy")
+
+    trigger = parse_trigger_payload(
+        _trigger_payload(
+            trace_id=np.float32("nan"),
+            span_id=np.float64("nan"),
+            dedupe_key=np.float32("nan"),
+        )
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+  def test_parse_trigger_payload_preserves_numpy_array_truth_error(self):
+    np = pytest.importorskip("numpy")
+
+    with pytest.raises(ValueError, match="truth value of an array.*ambiguous"):
+      parse_trigger_payload(_trigger_payload(trace_id=np.array([1, 2])))
+
+  def test_parse_trigger_payload_normalizes_pandas_optional_values(self):
+    pd = pytest.importorskip("pandas")
+
+    trigger = parse_trigger_payload(
+        _trigger_payload(trace_id=pd.NA, span_id=pd.NaT, dedupe_key=pd.NA)
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        session_id="sess-1",
+        trace_id=None,
+        span_id=None,
+        event_type="AGENT_COMPLETED",
+        trigger_timestamp=_NOW,
+    )
+
+  def test_build_trigger_dedupe_key_treats_pandas_ids_as_none(self):
+    pd = pytest.importorskip("pandas")
+
+    pandas_key = build_trigger_dedupe_key(
+        "sess-1", pd.NA, pd.NA, "AGENT_COMPLETED", _NOW
+    )
+    none_key = build_trigger_dedupe_key(
+        "sess-1", None, None, "AGENT_COMPLETED", _NOW
+    )
+
+    assert pandas_key == none_key
+
+  @pytest.mark.parametrize("missing_value", [None, "", float("nan")])
+  def test_parse_trigger_payload_reports_missing_required_field(
+      self, missing_value
+  ):
+    with pytest.raises(
+        ValueError, match="Missing required trigger fields: session_id"
+    ):
+      parse_trigger_payload(_trigger_payload(session_id=missing_value))
+
+  def test_parse_trigger_payload_reports_pandas_required_field_as_missing(
+      self,
+  ):
+    pd = pytest.importorskip("pandas")
+
+    with pytest.raises(
+        ValueError, match="Missing required trigger fields: event_type"
+    ):
+      parse_trigger_payload(_trigger_payload(event_type=pd.NA))
+
+  def test_parse_trigger_payload_reports_numpy_falsey_required_fields(self):
+    np = pytest.importorskip("numpy")
+
+    for missing_value in (np.int64(0), np.bool_(False)):
+      with pytest.raises(
+          ValueError, match="Missing required trigger fields: session_id"
+      ):
+        parse_trigger_payload(_trigger_payload(session_id=missing_value))
+
+  def test_parse_trigger_payload_reports_bytes_required_field_as_missing(self):
+    with pytest.raises(
+        ValueError, match="Missing required trigger fields: session_id"
+    ):
+      parse_trigger_payload(_trigger_payload(session_id=b""))
+
+  # The empty-ID check above and the message-only, None-message, and NumPy
+  # ignore cases below are behavior checks that pass on base. Blank/placeholder
+  # strings and pandas status are the regression cases from #794.
+
+  def test_classify_trigger_kind_ignores_message_without_error_status(self):
+    assert (
+        classify_trigger_kind(
+            "AGENT_STEP",
+            status=None,
+            error_message="boom",
+        )
+        is None
+    )
+
+  def test_classify_trigger_kind_ignores_pandas_status(self):
+    pd = pytest.importorskip("pandas")
+
+    assert classify_trigger_kind("AGENT_STEP", pd.NA, "boom") is None
+
+  def test_classify_trigger_kind_ignores_numpy_status(self):
+    np = pytest.importorskip("numpy")
+
+    assert classify_trigger_kind("AGENT_STEP", np.nan, "boom") is None
+
+  @pytest.mark.parametrize(
+      "error_message",
+      [
+          "",
+          "   ",
+          "\t\n",
+          "<NA>",
+          "NaT",
+          "None",
+          "null",
+      ],
+  )
+  def test_classify_trigger_kind_accepts_every_string_error_message(
+      self, error_message
+  ):
+    assert (
+        classify_trigger_kind("AGENT_STEP", "ERROR", error_message)
+        == "error_event"
+    )
+
+  @pytest.mark.parametrize("error_message", [None, 0, False])
+  def test_classify_trigger_kind_requires_string_error_message(
+      self, error_message
+  ):
+    assert classify_trigger_kind("AGENT_STEP", "ERROR", error_message) is None
+
+  def test_classify_trigger_kind_ignores_pandas_message(self):
+    pd = pytest.importorskip("pandas")
+
+    for error_message in (pd.NA, pd.NaT):
+      assert classify_trigger_kind("AGENT_STEP", "ERROR", error_message) is None
+
+  def test_classify_trigger_kind_ignores_numpy_message(self):
+    np = pytest.importorskip("numpy")
+
+    assert classify_trigger_kind("AGENT_STEP", "ERROR", np.nan) is None
+
+  def test_classify_trigger_kind_ignores_pandas_event_type(self):
+    pd = pytest.importorskip("pandas")
+
+    assert classify_trigger_kind(pd.NA, None, "boom") is None
+    assert classify_trigger_kind(pd.NA, "ERROR", "boom") == "error_event"
+
+  def test_classify_trigger_kind_ignores_numpy_event_type(self):
+    np = pytest.importorskip("numpy")
+
+    assert classify_trigger_kind(np.nan, None, "boom") is None
+    assert classify_trigger_kind(np.nan, "ERROR", "boom") == "error_event"
+
   def test_classify_trigger_kind_prefers_terminal_then_error(self):
     assert classify_trigger_kind("AGENT_COMPLETED") == "session_terminal"
     assert classify_trigger_kind("TOOL_ERROR") == "error_event"
+
+  def test_classify_trigger_kind_prefers_event_type_with_pandas_values(self):
+    pd = pytest.importorskip("pandas")
+
+    assert (
+        classify_trigger_kind("AGENT_COMPLETED", pd.NA, pd.NA)
+        == "session_terminal"
+    )
+    assert classify_trigger_kind("TOOL_ERROR", pd.NA) == "error_event"
+
+  def test_classify_trigger_kind_uses_status_and_message(self):
     assert (
         classify_trigger_kind(
             "AGENT_STEP",
@@ -249,6 +609,7 @@ class TestHelpers:
         )
         == "error_event"
     )
+    assert classify_trigger_kind("AGENT_ERROR", status="ERROR") is None
     assert classify_trigger_kind("AGENT_STEP", status="ERROR") is None
     assert classify_trigger_kind("AGENT_STEP", error_message="boom") is None
     assert classify_trigger_kind("AGENT_STEP") is None
@@ -268,6 +629,47 @@ class TestHelpers:
 
     assert trigger.trigger_kind == "error_event"
     assert trigger.is_final is False
+
+  @pytest.mark.parametrize("missing_value", [None, float("nan")])
+  def test_parse_trigger_row_falls_back_for_missing_trigger_fields(
+      self, missing_value
+  ):
+    trigger = parse_trigger_row(
+        {
+            "session_id": "sess-1",
+            "event_type": "TOOL_ERROR",
+            "trigger_kind": missing_value,
+            "trigger_timestamp": missing_value,
+            "timestamp": "2026-03-28T18:30:00Z",
+        }
+    )
+
+    assert trigger.trigger_kind == "error_event"
+    assert trigger.trigger_timestamp == _NOW
+
+  def test_parse_trigger_row_handles_pandas_missing_values(self):
+    pd = pytest.importorskip("pandas")
+
+    trigger = parse_trigger_row(
+        {
+            "session_id": "sess-1",
+            "trace_id": pd.NA,
+            "span_id": pd.NA,
+            "dedupe_key": pd.NA,
+            "event_type": "TOOL_ERROR",
+            "trigger_kind": pd.NA,
+            "trigger_timestamp": pd.NaT,
+            "timestamp": "2026-03-28T18:30:00Z",
+        }
+    )
+
+    assert trigger.trace_id is None
+    assert trigger.span_id is None
+    assert trigger.trigger_kind == "error_event"
+    assert trigger.trigger_timestamp == _NOW
+    assert trigger.dedupe_key == build_trigger_dedupe_key(
+        "sess-1", None, None, "TOOL_ERROR", _NOW
+    )
 
   def test_compute_scan_start_uses_checkpoint_overlap(self):
     scan_start = compute_scan_start(
@@ -775,14 +1177,56 @@ class TestWorker:
 
 class TestDeployAssets:
 
-  def test_trigger_query_contains_exact_launch_filters(self):
-    sql = (_ROOT / "deploy/streaming_evaluation/trigger_query.sql").read_text()
+  def test_trigger_query_where_clauses_match_trigger_classifier(
+      self,
+      streaming_worker,
+  ):
+    file_sql = (
+        _ROOT / "deploy/streaming_evaluation/trigger_query.sql"
+    ).read_text()
+    rows = (
+        (1, "ERROR", "", "AGENT_STEP"),
+        (2, "ERROR", "boom", "AGENT_STEP"),
+        (3, "ERROR", None, "AGENT_STEP"),
+        (4, "OK", "boom", "AGENT_STEP"),
+        (5, None, "boom", "AGENT_STEP"),
+        (6, "ERROR", "   ", "AGENT_STEP"),
+        (7, "ERROR", "null", None),
+        (8, None, None, "TOOL_ERROR"),
+        (9, None, None, "AGENT_COMPLETED"),
+    )
+    expected = {
+        row_id
+        for row_id, status, error_message, event_type in rows
+        if classify_trigger_kind(event_type, status, error_message) is not None
+    }
+    assert expected == {1, 2, 6, 7, 8, 9}
 
-    assert "event_type = 'AGENT_COMPLETED'" in sql
-    assert "event_type = 'TOOL_ERROR'" in sql
-    assert "status = 'ERROR'" in sql
-    assert "error_message IS NOT NULL" in sql
-    assert "OR status = 'ERROR'" not in sql
+    for sql in (file_sql, streaming_worker._TRIGGER_SCAN_QUERY):
+      connection = sqlite3.connect(":memory:")
+      connection.execute(
+          """CREATE TABLE trigger_rows (
+            row_id INTEGER PRIMARY KEY,
+            status TEXT,
+            error_message TEXT,
+            event_type TEXT,
+            timestamp INTEGER,
+            session_id TEXT
+          )"""
+      )
+      connection.executemany(
+          "INSERT INTO trigger_rows VALUES (?, ?, ?, ?, 1, 'session')",
+          rows,
+      )
+      where_clause = _extract_trigger_where_clause(sql)
+      selected = {
+          row[0]
+          for row in connection.execute(
+              f"SELECT row_id FROM trigger_rows WHERE {where_clause}"
+          )
+      }
+
+      assert selected == expected
 
   def test_trigger_query_matches_worker_scan_query(self, streaming_worker):
     sql = (_ROOT / "deploy/streaming_evaluation/trigger_query.sql").read_text()

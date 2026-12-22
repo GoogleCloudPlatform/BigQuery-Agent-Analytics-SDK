@@ -21,10 +21,19 @@ Two reasons, both about keeping things simple:
 > **CI scope.** The lint checks three things: drift between a `.sql` file and
 > the dashboard JSON, SQL that would run unbounded or uninterpolated for an
 > anonymous viewer, and real project identifiers shipping in place of the
-> placeholders. It compares strings, so it catches honest mistakes, not
-> deliberate ones — `WHERE <bound> OR TRUE` still reads as bounded. That is a
-> known gap: such a query must still fail review. Formatting, style, and edge
-> cases are review's job, not CI's.
+> placeholders. For the time window it also rejects an `OR` in a `WHERE`,
+> `JOIN ... ON`, `HAVING`, or `QUALIFY` clause at the same or an enclosing
+> parenthesis level as a required 72-hour bound, such as `WHERE <bound> OR TRUE`.
+> A sibling filter may use `OR` inside parentheses, an array, or `CASE ... END`.
+> Review each table's window in nested queries. The lint can conservatively
+> flag a qualified inner bound under an outer disjunction. It does not resolve
+> aliases or prove partition pruning. A bypass without `OR`, such as
+> `NOT (<bound>)` or `IF(TRUE, TRUE, <bound>)`, still passes, and
+> `((<bound>) OR TRUE) AND FALSE` is rejected although it is safe. As a known
+> limitation, an `OR` inside a nested `FROM` expression (for example,
+> `WHERE EXISTS (SELECT 1 FROM UNNEST([<bounds> OR TRUE]) AS v WHERE v)`) is
+> also not caught. Bypasses that pass lint must still fail review.
+> Formatting, style, and edge cases are review's job, not CI's.
 
 ## Conventions for every file in this directory
 

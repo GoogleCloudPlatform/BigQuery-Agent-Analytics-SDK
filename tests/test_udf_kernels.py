@@ -33,6 +33,7 @@ import pytest
 
 from bigquery_agent_analytics.evaluators import SystemEvaluator
 from bigquery_agent_analytics.udf_kernels import extract_response_text
+from bigquery_agent_analytics.udf_kernels import extract_response_text_from_dict
 from bigquery_agent_analytics.udf_kernels import is_error_event
 from bigquery_agent_analytics.udf_kernels import score_cost
 from bigquery_agent_analytics.udf_kernels import score_error_rate
@@ -150,6 +151,54 @@ class TestExtractResponseText:
 
   def test_array_json(self):
     assert extract_response_text("[1,2,3]") == "[1, 2, 3]"
+
+  def test_nan_response_falls_through(self):
+    content = {"response": float("nan"), "text": "fallback"}
+
+    assert extract_response_text_from_dict(content) == "fallback"
+    assert extract_response_text('{"response": NaN, "text": "fallback"}') == (
+        "fallback"
+    )
+
+  def test_all_response_keys_missing(self):
+    content = {
+        "response": None,
+        "text_summary": float("nan"),
+        "text": None,
+        "raw": float("nan"),
+    }
+
+    assert extract_response_text_from_dict(content) is None
+
+  @pytest.mark.parametrize("value", [0, "", False])
+  def test_falsy_response_behavior_is_unchanged(self, value):
+    content = {"response": value, "text": "fallback"}
+
+    assert extract_response_text_from_dict(content) == "fallback"
+
+  def test_top_level_nan_is_missing(self):
+    assert extract_response_text_from_dict(float("nan")) is None
+
+  @pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity"])
+  def test_bare_json_constant_stays_text(self, text):
+    # Same as the trace loaders: a bare constant is text, not a number.
+    assert extract_response_text(text) == text
+
+  def test_ambiguous_truth_value_still_raises(self):
+    np = pytest.importorskip("numpy")
+    content = {"response": np.array(["a", "b"]), "text": "fallback"}
+
+    with pytest.raises(ValueError):
+      extract_response_text_from_dict(content)
+
+  def test_pandas_and_numpy_missing_values(self):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+
+    for missing in (pd.NA, pd.NaT, np.float64("nan")):
+      content = {"response": missing, "text": "fallback"}
+      assert extract_response_text_from_dict(content) == "fallback"
+    assert extract_response_text_from_dict(pd.NA) is None
 
 
 # ------------------------------------------------------------------ #
@@ -510,6 +559,14 @@ class TestNormalizeEventLabel:
 
     assert normalize_event_label(event_type) == expected
 
+  def test_all_event_label_map_entries(self):
+    from bigquery_agent_analytics.udf_kernels import _EVENT_LABEL_MAP
+    from bigquery_agent_analytics.udf_kernels import normalize_event_label
+
+    for event_type, expected in _EVENT_LABEL_MAP.items():
+      assert normalize_event_label(event_type) == expected
+    assert normalize_event_label(None) == "other"
+
 
 # ------------------------------------------------------------------ #
 # eval_summary_json                                                    #
@@ -681,3 +738,144 @@ class TestEvalSummaryJson:
     )
     assert result["latency"] == 0.0
     assert result["passed"] is False
+
+  def test_none_and_non_finite_inputs_produce_valid_json(self):
+    import json
+    import math
+
+    from bigquery_agent_analytics.udf_kernels import eval_summary_json
+    from bigquery_agent_analytics.udf_kernels import is_error_event
+    from bigquery_agent_analytics.udf_kernels import score_cost
+    from bigquery_agent_analytics.udf_kernels import score_error_rate
+    from bigquery_agent_analytics.udf_kernels import score_latency
+    from bigquery_agent_analytics.udf_kernels import score_token_efficiency
+    from bigquery_agent_analytics.udf_kernels import score_ttft
+    from bigquery_agent_analytics.udf_kernels import score_turn_count
+
+    assert is_error_event(None, None, None) is False
+    assert score_error_rate(5, 0, 0.0) == 1.0
+    assert score_error_rate(5, -1, 0.1) == 1.0
+    assert score_error_rate(5, -1, 0.0) == 1.0
+
+    # None numeric inputs coalesce cleanly without TypeError
+    assert score_latency(None, 5000.0) == 1.0
+    assert score_error_rate(None, None, 0.1) == 1.0
+    assert score_turn_count(None, 10) == 1.0
+    assert score_token_efficiency(None, 50000) == 1.0
+    assert score_ttft(None, 1000.0) == 1.0
+    assert score_cost(None, None, 2.0) == 1.0
+
+    # NaN / ±Inf inputs fail closed (0.0) and never produce NaN or non-finite scores
+    assert score_latency(float("nan"), 5000.0) == 0.0
+    assert score_latency(float("inf"), 5000.0) == 0.0
+    assert score_latency(float("-inf"), 5000.0) == 0.0
+    assert score_error_rate(float("inf"), 5, 0.1) == 0.0
+    assert score_error_rate(float("-inf"), 5, 0.1) == 0.0
+    assert score_error_rate(10, float("-inf"), 0.1) == 0.0
+    assert score_turn_count(float("-inf"), 10) == 0.0
+    assert score_token_efficiency(float("-inf"), 50000) == 0.0
+    assert score_ttft(float("-inf"), 1000.0) == 0.0
+    assert score_cost(float("inf"), 0, 1.0, 0.0, 0.0) == 0.0
+    assert score_cost(float("nan"), 0, 1.0) == 0.0
+    assert score_cost(10**18, 0, 1.0, -1e300, 0.0) == 0.0
+
+    # NULL per-1k price fails closed when corresponding tokens > 0, passes when 0
+    assert score_cost(10_000_000, 10_000_000, 0.01, None, None) == 0.0
+    assert score_cost(1000, 0, 1.0, None, 0.00125) == 0.0
+    assert score_cost(0, 1000, 1.0, 0.00025, None) == 0.0
+    assert score_cost(0, 0, 0.01, None, None) == 1.0
+    assert score_cost(0, 1000, 0.01, None, 0.001) == pytest.approx(0.9)
+
+    # +inf thresholds/budgets fail closed (0.0) across all score functions
+    assert score_latency(1e9, float("inf")) == 0.0
+    assert score_error_rate(10, 9, float("inf")) == 0.0
+    assert score_turn_count(5, float("inf")) == 0.0
+    assert score_token_efficiency(1000, float("inf")) == 0.0
+    assert score_ttft(500.0, float("inf")) == 0.0
+    assert score_cost(10**15, 10**15, float("inf"), 0.00025, 0.00125) == 0.0
+
+    parsed_inf_budget = json.loads(
+        eval_summary_json(
+            1e9,
+            10,
+            9,
+            5,
+            1000,
+            500.0,
+            10**15,
+            10**15,
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            0.00025,
+            0.00125,
+        )
+    )
+    for key in (
+        "latency",
+        "error_rate",
+        "turn_count",
+        "token_efficiency",
+        "ttft",
+        "cost",
+    ):
+      assert parsed_inf_budget[key] == 0.0
+    assert parsed_inf_budget["passed"] is False
+
+    raw_none = eval_summary_json(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        5000.0,
+        0.0,
+        10,
+        50000,
+        1000.0,
+        2.0,
+    )
+    parsed_none = json.loads(raw_none)
+    assert parsed_none["passed"] is True
+
+    raw_nan = eval_summary_json(
+        float("nan"),
+        5,
+        0,
+        2,
+        1000,
+        float("inf"),
+        float("inf"),
+        0,
+        5000.0,
+        0.0,
+        10,
+        50000,
+        1000.0,
+        2.0,
+        0.0,
+        0.0,
+    )
+    assert "NaN" not in raw_nan
+    assert "Infinity" not in raw_nan
+    parsed_nan = json.loads(raw_nan)
+    assert parsed_nan["latency"] == 0.0
+    assert parsed_nan["error_rate"] == 1.0
+    assert parsed_nan["ttft"] == 0.0
+    assert parsed_nan["cost"] == 0.0
+    assert parsed_nan["passed"] is False
+    for key in (
+        "latency",
+        "error_rate",
+        "turn_count",
+        "token_efficiency",
+        "ttft",
+        "cost",
+    ):
+      assert math.isfinite(parsed_nan[key])

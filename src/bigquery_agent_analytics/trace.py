@@ -271,6 +271,12 @@ def _parse_model_turn(value: str) -> Optional[_ModelTurn]:
   return _TurnParser(text).parse()
 
 
+def _event_type_of(event: Any) -> str:
+  """Returns an event's type text, or the loader's unknown-type default."""
+  event_type = getattr(event, "event_type", None)
+  return event_type if isinstance(event_type, str) else "UNKNOWN"
+
+
 def _writes_verbatim(event: Any) -> bool:
   """Is this row's answer stored as written, not in the plugin's encoding?
 
@@ -285,7 +291,7 @@ def _writes_verbatim(event: Any) -> bool:
     attributes = {}
   if isinstance(attributes.get("writer"), collections.abc.Mapping):
     return True
-  return getattr(event, "event_type", None) == "AGENT_COMPLETED" and (
+  return _event_type_of(event) == "AGENT_COMPLETED" and (
       not isinstance(attributes.get("adk"), collections.abc.Mapping)
   )
 
@@ -299,44 +305,195 @@ def _answer_text(value: Any) -> str:
   return str(value)
 
 
-def _from_numpy(value: Any) -> Any:
+def _from_numpy(value: Any, _seen: Optional[dict[int, Any]] = None) -> Any:
   """Recursively converts NumPy values, preserving unchanged containers.
 
   Arrays become lists, scalars use ``item()``, NumPy floating NaNs become
   ``None``, and NumPy dates and durations become text (or ``None`` for NaT).
-  Nested dict, list, and tuple values follow the same rules without copying an
-  all-Python container.
+  Nested dict keys and values, list values, and tuple values follow the same
+  rules without copying an all-Python container. Converted key collisions use
+  last-wins semantics. Masked values and recursive edges become ``None``.
   """
   numpy = sys.modules.get("numpy")
-  if numpy is None:
-    return value
-  if isinstance(value, numpy.ndarray):
-    if value.ndim == 0:
-      return _from_numpy(value[()])
-    return [_from_numpy(item) for item in value]
-  if isinstance(value, numpy.generic):
-    if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
-      return None if numpy.isnat(value) else str(value)
-    if isinstance(value, numpy.floating) and numpy.isnan(value):
+  ndarray = getattr(numpy, "ndarray", ()) if numpy is not None else ()
+  generic = getattr(numpy, "generic", ()) if numpy is not None else ()
+  matrix = getattr(numpy, "matrix", ()) if numpy is not None else ()
+  ma = getattr(numpy, "ma", None) if numpy is not None else None
+  masked_array = getattr(ma, "MaskedArray", ())
+  recursive = isinstance(value, (ndarray, dict, list, tuple))
+  if recursive:
+    if _seen is None:
+      _seen = {}
+    identity = id(value)
+    if identity in _seen:
       return None
-    return value.item()
-  if isinstance(value, dict):
-    converted = {key: _from_numpy(item) for key, item in value.items()}
-    if any(converted[key] is not item for key, item in value.items()):
-      return converted
-  elif isinstance(value, list):
-    converted = [_from_numpy(item) for item in value]
-    if any(new is not old for new, old in zip(converted, value)):
-      return converted
-  elif isinstance(value, tuple):
-    converted = tuple(_from_numpy(item) for item in value)
-    if any(new is not old for new, old in zip(converted, value)):
-      return converted
-  return value
+    _seen[identity] = value
+  try:
+    if isinstance(value, ndarray):
+      names = getattr(getattr(value, "dtype", None), "names", None)
+      if names and value.ndim == 0:
+        record = value
+        if isinstance(value, masked_array):
+          try:
+            record = ma.masked_array(
+                numpy.asarray(value),
+                mask=numpy.asarray(ma.getmaskarray(value)),
+                copy=False,
+            )
+          except Exception:
+            return None
+        return tuple(_from_numpy(record[name], _seen) for name in names)
+      if value.ndim == 0:
+        if isinstance(value, masked_array):
+          try:
+            if bool(ma.getmaskarray(value)[()]):
+              return None
+          except Exception:
+            return None
+        try:
+          scalar = value[()]
+        except Exception:  # NumPy subclasses can define arbitrary indexing.
+          return None
+        if scalar is value:
+          return None
+        return _from_numpy(scalar, _seen)
+      if isinstance(value, matrix):
+        try:
+          base = numpy.asarray(value)
+          if isinstance(base, matrix):
+            return None
+          return [_from_numpy(item, _seen) for item in base]
+        except Exception:  # NumPy subclasses can define arbitrary conversion.
+          return None
+      try:
+        items = list(value)
+      except Exception:  # NumPy subclasses can define arbitrary iteration.
+        return None
+      if isinstance(value, masked_array) and any(
+          isinstance(item, ndarray) and item.ndim >= value.ndim
+          for item in items
+      ):
+        try:
+          base = numpy.asarray(value)
+          if isinstance(base, matrix):
+            return None
+          value = ma.array(
+              base, mask=ma.getmaskarray(value), copy=False, subok=False
+          )
+          items = list(value)
+        except Exception:
+          return None
+      if isinstance(value, masked_array) and not names:
+        try:
+          masks = list(ma.getmaskarray(value))
+        except Exception:
+          return None
+        converted = []
+        for item, item_mask in zip(items, masks):
+          if getattr(item_mask, "ndim", 0) == 0:
+            try:
+              if bool(item_mask):
+                converted.append(None)
+                continue
+            except Exception:
+              return None
+          converted.append(_from_numpy(item, _seen))
+        return converted
+      return [_from_numpy(item, _seen) for item in items]
+    if isinstance(value, generic):
+      names = getattr(getattr(value, "dtype", None), "names", None)
+      void = getattr(numpy, "void", ())
+      if names and isinstance(value, void):
+        return tuple(_from_numpy(value[name], _seen) for name in names)
+      if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
+        return None if numpy.isnat(value) else str(value)
+      if isinstance(value, numpy.floating) and numpy.isnan(value):
+        return None
+      try:
+        scalar = value.item()
+      except Exception:
+        return None
+      return None if scalar is value else scalar
+    if isinstance(value, dict):
+      converted = [
+          (_from_numpy(key, _seen), _from_numpy(item, _seen))
+          for key, item in value.items()
+      ]
+      if any(
+          new_key is not key or new_item is not item
+          for (key, item), (new_key, new_item) in zip(value.items(), converted)
+      ):
+        return dict(converted)
+    elif isinstance(value, list):
+      converted = [_from_numpy(item, _seen) for item in value]
+      if any(new is not old for new, old in zip(converted, value)):
+        return converted
+    elif isinstance(value, tuple):
+      converted = tuple(_from_numpy(item, _seen) for item in value)
+      if any(new is not old for new, old in zip(converted, value)):
+        return converted
+    return value
+  finally:
+    if recursive:
+      _seen.pop(identity)
+
+
+def _decode_row_attributes(raw: Any) -> dict[str, Any]:
+  """Returns a row's shallowly decoded attribute object or an empty dict."""
+  if isinstance(raw, dict):
+    return raw
+  if isinstance(raw, str):
+    try:
+      decoded = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+      return {}
+    return decoded if isinstance(decoded, dict) else {}
+  if not _is_zero_dimensional_numpy_array(raw):
+    return {}
+  try:
+    scalar = raw[()]
+  except Exception:  # NumPy subclasses can define arbitrary indexing.
+    return {}
+  if scalar is raw or not isinstance(scalar, str):
+    return {}
+  try:
+    decoded = json.loads(scalar)
+  except (ValueError, TypeError, RecursionError):
+    return {}
+  return decoded if isinstance(decoded, dict) else {}
+
+
+def _loads_row_content(text: str) -> Any:
+  """Decodes JSON unless its top-level value is a non-finite number."""
+  decoded = json.loads(text)
+  if isinstance(decoded, float) and not math.isfinite(decoded):
+    raise ValueError("Top-level JSON number is not finite")
+  return decoded
+
+
+def _is_zero_dimensional_numpy_array(value: Any) -> bool:
+  """Returns whether value is a zero-dimensional NumPy array."""
+  numpy = sys.modules.get("numpy")
+  ndarray = getattr(numpy, "ndarray", ()) if numpy is not None else ()
+  return isinstance(value, ndarray) and value.ndim == 0
+
+
+def _is_json_text(value: Any, converted: Any) -> bool:
+  """Returns whether converted row input should use JSON text decoding."""
+  if not isinstance(converted, str):
+    return False
+  if isinstance(value, str):
+    return True
+  return _is_zero_dimensional_numpy_array(value) and isinstance(value[()], str)
 
 
 def _is_missing(value: Any) -> bool:
-  """Returns whether a scalar is a missing value from a loaded row."""
+  """Returns whether a loaded row scalar is missing.
+
+  Unlike ``_streaming_evaluation._is_missing``, this keeps ``""`` present and
+  recognizes only ``None``, float NaN, ``pd.NA``, and ``pd.NaT``. Loaded trace
+  rows do not use the trigger parser's broader absent-value rules.
+  """
   if value is None:
     return True
   if isinstance(value, float):
@@ -365,7 +522,7 @@ def _turn_answer(event: Any) -> tuple[str, Optional[str]]:
     summary = summary if isinstance(summary, str) and summary.strip() else None
   else:
     value = content
-  if summary and getattr(event, "event_type", None) == "AGENT_RESPONSE":
+  if summary and _event_type_of(event) == "AGENT_RESPONSE":
     # The plugin's response_text_key fills it with the answer's text, and
     # its own eval views read it first.
     return "answer", summary
@@ -451,9 +608,7 @@ def _current_invocation(events: Sequence[Any]) -> list[Any]:
             for event, r in zip(reversed(events), reversed(roots))
             if r
             and (
-                adk
-                or counts[r] >= 2
-                or getattr(event, "event_type", None) in _RESPONSE_ROWS
+                adk or counts[r] >= 2 or _event_type_of(event) in _RESPONSE_ROWS
             )
         ),
         None,
@@ -467,7 +622,7 @@ def _current_invocation(events: Sequence[Any]) -> list[Any]:
     ]
   start = 0
   for index, event in enumerate(events):
-    if getattr(event, "event_type", None) == "USER_MESSAGE_RECEIVED":
+    if _event_type_of(event) == "USER_MESSAGE_RECEIVED":
       start = index + 1
   return list(events[start:])
 
@@ -506,7 +661,7 @@ def _final_answer_row(
       or _parent_invocation(event) not in present
   ]
   for event in reversed(rows):
-    if getattr(event, "event_type", None) not in _ANSWER_TURNS:
+    if _event_type_of(event) not in _ANSWER_TURNS:
       continue
     kind, text = _turn_answer(event)
     if kind == "answer":
@@ -514,7 +669,7 @@ def _final_answer_row(
     if kind == "call":
       break
   for event in reversed(rows):
-    if getattr(event, "event_type", None) == "AGENT_COMPLETED":
+    if _event_type_of(event) == "AGENT_COMPLETED":
       kind, text = _turn_answer(event)
       if kind == "answer":
         return event, text
@@ -1003,22 +1158,15 @@ class Span:
     """
     row_content = row.get("content")
     content = _from_numpy(row_content)
-    if isinstance(row_content, str):  # a NumPy str_ is a str too
+    if _is_json_text(row_content, content):
       try:
-        content = json.loads(content)
-      except (json.JSONDecodeError, TypeError):
+        content = _loads_row_content(content)
+      except (ValueError, TypeError, RecursionError):
         content = {"raw": content}
     if _is_missing(content):
       content = {}
 
-    attributes = row.get("attributes")
-    if isinstance(attributes, str):
-      try:
-        attributes = json.loads(attributes)
-      except (json.JSONDecodeError, TypeError):
-        attributes = {}
-    elif not isinstance(attributes, dict):
-      attributes = {}
+    attributes = _decode_row_attributes(row.get("attributes"))
 
     # Correlation IDs (#312). A column projected by a per-event view wins
     # over the raw ``attributes`` JSON written by the producer.
@@ -1137,6 +1285,11 @@ class Span:
     ) or has_error_signal(self.status, self.error_message)
 
   @property
+  def _event_type_text(self) -> str:
+    """Returns the event type text, or the loader's unknown-type default."""
+    return _event_type_of(self)
+
+  @property
   def is_error(self) -> bool:
     """Returns True if this span represents an error.
 
@@ -1162,7 +1315,7 @@ class Span:
     """
     if not self.is_error:
       return None
-    parts = [self.event_type]
+    parts = [self._event_type_text]
     if self.tool_name:
       parts.append(f"tool={self.tool_name}")
     if self.error_message:
@@ -1180,11 +1333,12 @@ class Span:
     carry a ``"tool"`` key — callers rely on this attribute
     meaning "this span invoked a tool."
     """
-    if self.event_type not in (
+    event_type = self._event_type_text
+    if event_type not in (
         "TOOL_STARTING",
         "TOOL_COMPLETED",
         "TOOL_ERROR",
-    ) and not self.event_type.startswith("HITL_"):
+    ) and not event_type.startswith("HITL_"):
       return None
     content = (
         self.content
@@ -1197,7 +1351,8 @@ class Span:
   @property
   def label(self) -> str:
     """Returns a human-readable label for this span."""
-    parts = [self.event_type]
+    event_type = self._event_type_text
+    parts = [event_type]
     content = (
         self.content
         if isinstance(self.content, collections.abc.Mapping)
@@ -1207,19 +1362,19 @@ class Span:
       parts.append(f"[{self.agent}]")
 
     # Add contextual detail
-    if self.event_type in ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR"):
+    if event_type in ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_ERROR"):
       tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
-    elif self.event_type == "LLM_REQUEST":
+    elif event_type == "LLM_REQUEST":
       model = self.attributes.get("model", "")
       if model:
         parts.append(f"({model})")
-    elif self.event_type.startswith("HITL_"):
+    elif event_type.startswith("HITL_"):
       tool = content.get("tool", "")
       if tool:
         parts.append(f"({tool})")
-    elif self.event_type == "STATE_DELTA":
+    elif event_type == "STATE_DELTA":
       pass  # No extra detail needed in label
 
     if self.is_error:
@@ -1237,11 +1392,12 @@ class Span:
     )
     if self.error_message:
       return self.error_message[:120]
+    event_type = self._event_type_text
 
     # HITL events: show tool name and args/result
-    if self.event_type.startswith("HITL_"):
+    if event_type.startswith("HITL_"):
       tool = content.get("tool", "")
-      if self.event_type.endswith("_COMPLETED"):
+      if event_type.endswith("_COMPLETED"):
         result = content.get("result", "")
         text = f"{tool}: {result}" if tool else str(result)
       else:
@@ -1254,7 +1410,7 @@ class Span:
     # STATE_DELTA: show keys changed
     # Plugin stores state delta in attributes.state_delta; fall back to
     # content.delta and then content itself for older formats.
-    if self.event_type == "STATE_DELTA":
+    if event_type == "STATE_DELTA":
       delta = self.attributes.get("state_delta")
       if not delta:
         delta = content.get("delta")
@@ -3745,10 +3901,11 @@ class Trace(_WeakrefableSlotted):
           if isinstance(span.content, collections.abc.Mapping)
           else {}
       )
-      if span.event_type == "TOOL_STARTING":
+      event_type = span._event_type_text
+      if event_type == "TOOL_STARTING":
         key = span.span_id or content.get("tool", "")
         starts[key] = span
-      elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+      elif event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
         key = span.span_id or content.get("tool", "")
         start = starts.pop(key, None)
         start_content = (
@@ -3814,7 +3971,7 @@ class Trace(_WeakrefableSlotted):
     for span in self.spans:
       if span.is_error:
         entry: dict[str, Any] = {
-            "event_type": span.event_type,
+            "event_type": span._event_type_text,
             "agent": span.agent,
             "span_id": span.span_id,
             "error_message": span.error_message,

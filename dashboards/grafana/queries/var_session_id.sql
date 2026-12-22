@@ -20,10 +20,13 @@
 -- variable renderable. Truncated older sessions are still reachable: narrow the
 -- dashboard's time range so the window they fall in holds fewer than 1000
 -- sessions, and they move back into the list.
+-- session_id != '' keeps a blank session ID out of the list, for the reason
+-- given in the agent variable's query.
 SELECT session_id
 FROM `${project}.${dataset}.${table}`
 WHERE $__timeFilter(timestamp)
   AND session_id IS NOT NULL
+  AND session_id != ''
 GROUP BY session_id
 ORDER BY MAX(timestamp) DESC
 LIMIT 1000

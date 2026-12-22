@@ -51,13 +51,148 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import argparse
+import cmath
 from collections import Counter
+from collections.abc import Mapping, Sized
 from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
 import json
 import logging
+import math
+from numbers import Complex
+from numbers import Integral
+from numbers import Number
+from numbers import Real
 import os
 import sys
 import time
+from typing import NamedTuple
+from urllib.parse import urlsplit
+
+
+def _is_empty_text_value(value):
+  """Return whether a value matches the readers' old falsy fall-through."""
+  numpy = sys.modules.get("numpy")
+  numpy_array = getattr(numpy, "ndarray", None)
+  if numpy_array is not None and isinstance(value, numpy_array):
+    if value.size == 0:
+      return True
+    if value.ndim != 0:
+      return False
+    try:
+      if numpy.ma.is_masked(value):
+        return True
+      value = value.item()
+    except Exception:
+      return False
+
+  numpy_masked = getattr(getattr(numpy, "ma", None), "masked", None)
+  if numpy_masked is not None and value is numpy_masked:
+    return True
+  numpy_generic = getattr(numpy, "generic", None)
+  if numpy_generic is not None and isinstance(value, numpy_generic):
+    try:
+      value = value.item()
+    except Exception:
+      return False
+
+  if value is None:
+    return True
+  pandas = sys.modules.get("pandas")
+  if pandas is not None and (
+      value is getattr(pandas, "NA", None)
+      or value is getattr(pandas, "NaT", None)
+  ):
+    return True
+
+  if isinstance(value, Decimal):
+    return value.is_nan() or value == 0
+  if isinstance(value, timedelta):
+    return value == timedelta(0)
+
+  if numpy_generic is not None and isinstance(value, numpy_generic):
+    try:
+      missing = numpy.isnan(value)
+      if missing.item() is True:
+        return True
+      zero = value == 0
+      return zero.item() is True
+    except Exception:
+      return False
+  module_root = type(value).__module__.partition(".")[0]
+  if module_root == "pandas":
+    return False
+
+  if isinstance(value, Real) and not isinstance(value, Integral):
+    try:
+      if math.isnan(value):
+        return True
+    except Exception:
+      pass
+  if isinstance(value, Complex) and not isinstance(value, Real):
+    try:
+      if cmath.isnan(value):
+        return True
+    except Exception:
+      pass
+  if isinstance(value, Number):
+    try:
+      return bool(value == 0)
+    except Exception:
+      return False
+  if isinstance(value, Sized):
+    try:
+      return len(value) == 0
+    except Exception:
+      return False
+  return False
+
+
+def _user_text(content):
+  """Read user text; ambiguous non-mappings are stringified untested."""
+  if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+    except Exception:
+      return ""
+    if content is None:
+      return ""
+    for key in ("text_summary", "text"):
+      value = content.get(key)
+      if not _is_empty_text_value(value):
+        return str(value)
+    return ""
+  return "" if _is_empty_text_value(content) else str(content)
+
+
+def _response_text(content):
+  """Read response text; ambiguous non-mappings are stringified untested."""
+  if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+      if content is None:
+        return ""
+      value = content.get("response")
+      if _is_empty_text_value(value):
+        return ""
+      if isinstance(value, Mapping):
+        value = _as_get_mapping(value)
+        if value is None:
+          return ""
+        keys = list(value)
+        if not all(isinstance(key, str) for key in keys):
+          return ""
+        return json.dumps(
+            dict(value),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+      return str(value)
+    except Exception:
+      return ""
+  return "" if _is_empty_text_value(content) else str(content)
 
 
 def _positive_int(value):
@@ -353,6 +488,805 @@ from bigquery_agent_analytics.golden_matching import embed_texts as _embed_texts
 from bigquery_agent_analytics.golden_matching import EMBEDDING_MODEL  # noqa: E402,F401
 from bigquery_agent_analytics.golden_matching import match_golden_qa  # noqa: E402
 
+try:
+  from bigquery_agent_analytics.trace import _as_get_mapping  # noqa: E402
+except ImportError:
+
+  def _as_get_mapping(value):
+    """Return a mapping that supports ``get`` for older SDK releases."""
+    if callable(getattr(value, "get", None)):
+      return value
+    try:
+      if callable(getattr(value, "keys", None)):
+        return dict(value)
+      return {key: value[key] for key in value}
+    except (TypeError, ValueError, LookupError):
+      return None
+
+
+try:
+  from bigquery_agent_analytics.trace import _parse_model_turn  # noqa: E402
+except ImportError:
+  _parse_model_turn = None
+
+try:
+  from bigquery_agent_analytics.trace import _turn_answer  # noqa: E402
+except ImportError:
+  _turn_answer = None
+
+try:
+  from bigquery_agent_analytics.trace import _current_invocation  # noqa: E402
+except ImportError:
+  _current_invocation = None
+
+
+def _model_turn_has_call(text):
+  """Return whether an ADK model turn contains a pending tool call."""
+  if _parse_model_turn is not None:
+    try:
+      turn = _parse_model_turn(text)
+      return turn is not None and bool(turn.has_call)
+    except Exception:
+      return False
+
+  # Older SDKs lack the parser. Recognize only the plugin's simple part
+  # encoding, where a call is either the first part or follows `` | ``.
+  return any(part.startswith("call:") for part in text.split(" | "))
+
+
+def _model_turn_answer(text):
+  """Return the answer text of an ADK model turn, as final_response does."""
+  if _parse_model_turn is not None:
+    try:
+      turn = _parse_model_turn(text)
+      if turn is not None and turn.texts:
+        return "\n".join(turn.texts)
+    except Exception:
+      pass
+
+  parts = text.rstrip().split(" | ")
+  texts = []
+  for part in parts:
+    if part.startswith("text: '") and part.endswith("'"):
+      texts.append(part[len("text: '") : -1])
+    elif (
+        part == "None"
+        or part == "other"
+        or part.startswith("resp:")
+        or part.startswith("call:")
+        or part.startswith("Executable code (")
+        or part.startswith("Code execution result (")
+    ):
+      continue
+    else:
+      return text
+  if texts:
+    return "\n".join(texts)
+  return text
+
+
+def _model_turn_kind(text):
+  """Classify an ADK model turn as an answer, call, or empty row."""
+  if _parse_model_turn is not None:
+    try:
+      turn = _parse_model_turn(text)
+      if turn is None:
+        return "answer" if text.strip() else "empty"
+      if turn.has_call:
+        return "call"
+      return "answer" if any(part.strip() for part in turn.texts) else "empty"
+    except Exception:
+      pass
+
+  if _model_turn_has_call(text):
+    return "call"
+  parts = text.rstrip().split(" | ")
+  has_answer = False
+  for part in parts:
+    if part.startswith("text: '") and part.endswith("'"):
+      has_answer = has_answer or bool(part[len("text: '") : -1].strip())
+    elif part == "None" or part == "other" or part.startswith("resp:"):
+      continue
+    elif part.startswith("Executable code (") or part.startswith(
+        "Code execution result ("
+    ):
+      continue
+    else:
+      return "answer" if text.strip() else "empty"
+  return "answer" if has_answer else "empty"
+
+
+def _span_invocation(span):
+  """Return a span's usable invocation id."""
+  invocation = getattr(span, "invocation_id", None)
+  return invocation if isinstance(invocation, str) and invocation else None
+
+
+def _span_parent_invocation(span):
+  """Return the ADK parent invocation id for a span."""
+  adk = _span_adk_attributes(span)
+  if adk is None:
+    return None
+  parent = adk.get("parent_invocation_id")
+  return parent if isinstance(parent, str) and parent else None
+
+
+def _invocation_parents(spans):
+  """Return the child-to-parent invocation links in a trace."""
+  parents = {}
+  for span in spans:
+    invocation = _span_invocation(span)
+    parent = _span_parent_invocation(span)
+    if invocation and parent and parent != invocation:
+      parents[invocation] = parent
+  return parents
+
+
+def _root_invocation(invocation, parents):
+  """Resolve an invocation through its AgentTool parent chain."""
+  if invocation is None:
+    return None
+  path = []
+  positions = {}
+  while invocation in parents:
+    if invocation in positions:
+      # Malformed parent links can contain a cycle. Choose one stable root for
+      # every entry point into that cycle instead of returning the predecessor
+      # from which the cycle happened to be entered.
+      return min(path[positions[invocation] :])
+    positions[invocation] = len(path)
+    path.append(invocation)
+    invocation = parents[invocation]
+  return invocation
+
+
+def _grouping_invocation_ids(spans):
+  """Return invocation ids that identify a run rather than one row."""
+  parents = _invocation_parents(spans)
+  counts = Counter(
+      _root_invocation(invocation, parents)
+      for span in spans
+      if (invocation := _span_invocation(span)) is not None
+  )
+  return {
+      root
+      for span in spans
+      if (invocation := _span_invocation(span)) is not None
+      if (root := _root_invocation(invocation, parents)) is not None
+      if counts[root] > 1 or _span_adk_attributes(span) is not None
+  }
+
+
+def _latest_prompt_invocation(trace, indices):
+  """Return the latest grouped or preceded visible prompt id."""
+  grouping_ids = _grouping_invocation_ids(trace.spans)
+  for index in reversed(range(len(trace.spans))):
+    if index not in indices:
+      continue
+    span = trace.spans[index]
+    if span.event_type != "USER_MESSAGE_RECEIVED" or not _span_user_text(span):
+      continue
+    invocation = _span_invocation(span)
+    if invocation in grouping_ids:
+      return invocation
+    if any(
+        earlier in indices
+        and trace.spans[earlier].event_type == "USER_MESSAGE_RECEIVED"
+        and _span_user_text(trace.spans[earlier])
+        for earlier in range(index)
+    ):
+      return invocation
+    return None
+  return None
+
+
+def _matches_prompt_invocation(span, prompt_invocation, grouping_ids, parents):
+  """Return whether a row may answer the latest visible prompt."""
+  invocation = _root_invocation(_span_invocation(span), parents)
+  prompt_invocation = _root_invocation(prompt_invocation, parents)
+  return not (
+      invocation is not None
+      and invocation != prompt_invocation
+      and prompt_invocation is not None
+      and invocation in grouping_ids
+  )
+
+
+class _AnswerInvocationScope(NamedTuple):
+  indices: frozenset
+  answer_indices: frozenset
+  current_indices: frozenset
+  current_answer_indices: frozenset
+  use_current: bool
+
+
+def _answer_invocation_scope(trace):
+  """Return the latest run and its outer answer rows.
+
+  The SDK chooses ``Trace.final_response`` only after selecting the current
+  invocation. Apply that same selection before row precedence so overlapping
+  or resumed invocations cannot contribute questions or answers to each
+  other. Unlike ``Trace.final_response``, ``current_owns_latest_prompt`` keeps
+  the full session when the SDK-selected run belongs to an older prompt, so
+  the report's latest question cannot inherit that run's answer.
+  """
+  spans = trace.spans
+  try:
+    run = (
+        _current_invocation(spans) if _current_invocation is not None else spans
+    )
+  except Exception:
+    run = spans
+  # Preserve the SDK's selected slice even when the producer has no
+  # invocation ids. In that case _current_invocation uses the last user
+  # boundary, which is exactly what prevents an empty resume from reviving
+  # progress text from an earlier run.
+  remaining = Counter(id(span) for span in run)
+  current_indices = set()
+  for index, span in enumerate(spans):
+    span_id = id(span)
+    if remaining[span_id]:
+      current_indices.add(index)
+      remaining[span_id] -= 1
+
+  # With no invocation ids the SDK slice starts *after* the last user row.
+  # Retain that boundary so an empty resume is distinguishable from the
+  # preceding invocation, including when the resume has no response rows.
+  if not any(
+      spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      for index in current_indices
+  ):
+    boundary = next(
+        (
+            index
+            for index in range(len(spans) - 1, -1, -1)
+            if spans[index].event_type == "USER_MESSAGE_RECEIVED"
+        ),
+        None,
+    )
+    if (
+        boundary is not None
+        and _span_invocation(spans[boundary]) is None
+        and all(
+            _span_invocation(spans[index]) is None for index in current_indices
+        )
+    ):
+      current_indices.add(boundary)
+
+  def outer_indices(indices):
+    present = {_span_invocation(spans[index]) for index in indices}
+    kept = set()
+    for index in indices:
+      span = spans[index]
+      parent = _span_parent_invocation(span)
+      if parent in (None, _span_invocation(span)) or parent not in present:
+        kept.add(index)
+    return kept
+
+  indices = set(range(len(spans)))
+  all_answers = outer_indices(indices)
+  current_answers = outer_indices(current_indices)
+  first_current = min(current_indices, default=len(spans))
+  last_current = max(current_indices, default=-1)
+  overlaps_later_invocation = any(
+      first_current < index < last_current
+      and index not in current_answers
+      and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      for index in all_answers
+  )
+  current_has_prompt = any(
+      spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      and _span_user_text(spans[index])
+      for index in current_answers
+  )
+  current_has_user_boundary = any(
+      spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      for index in current_answers
+  )
+  current_has_producer_scope = any(
+      _span_invocation(spans[index]) is not None
+      or _span_adk_attributes(spans[index]) is not None
+      for index in current_answers
+  )
+  resumes_earlier_invocation = (
+      not current_has_prompt
+      and (current_has_user_boundary or current_has_producer_scope)
+      and any(
+          index not in current_answers
+          and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+          and _span_user_text(spans[index])
+          for index in all_answers
+      )
+  )
+  latest_prompt = next(
+      (
+          index
+          for index in range(len(spans) - 1, -1, -1)
+          if index in all_answers
+          and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+          and _span_user_text(spans[index])
+      ),
+      None,
+  )
+  current_owns_latest_prompt = (
+      latest_prompt is None
+      or latest_prompt in current_answers
+      or (
+          current_has_user_boundary
+          and not current_has_prompt
+          and any(
+              index > latest_prompt
+              and spans[index].event_type == "USER_MESSAGE_RECEIVED"
+              for index in current_answers
+          )
+      )
+      # A producer may resume an invocation without emitting another user
+      # row. In that case the selected current run continues the latest
+      # prompt even when multiple resume rows make its id a grouping id.
+      or (
+          not current_has_user_boundary
+          and resumes_earlier_invocation
+          and first_current > latest_prompt
+      )
+  )
+  # A normal ADK session uses one completed invocation per user turn. Keep
+  # all of those turns; narrow only a response that arrived across another
+  # invocation, or a resume/retry invocation without its own visible prompt.
+  use_current = (
+      current_indices != indices
+      and current_owns_latest_prompt
+      and (overlaps_later_invocation or resumes_earlier_invocation)
+  )
+  return _AnswerInvocationScope(
+      frozenset(indices),
+      frozenset(all_answers),
+      frozenset(current_indices),
+      frozenset(current_answers),
+      use_current,
+  )
+
+
+def _answer_invocation_spans(trace, scope=None, current=False):
+  """Return outer rows from the trace or its selected current run."""
+  scope = scope or _answer_invocation_scope(trace)
+  kept = scope.current_answer_indices if current else scope.answer_indices
+  return [span for index, span in enumerate(trace.spans) if index in kept]
+
+
+def _span_answer_text(span):
+  """Read the visible answer text from an SDK answer row."""
+  content = span.content
+  if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+    except Exception:
+      content = None
+    if content is not None:
+      try:
+        summary = content.get("text_summary")
+        if (
+            span.event_type == "AGENT_RESPONSE"
+            and isinstance(summary, str)
+            and summary.strip()
+        ):
+          return summary
+        content_keys = set(content)
+        if not all(isinstance(key, str) for key in content_keys):
+          return ""
+        if content_keys == {"raw"}:
+          content = content.get("raw")
+        elif "response" in content_keys:
+          response = content.get("response")
+          if (
+              (
+                  _is_empty_text_value(response)
+                  or (isinstance(response, str) and not response.strip())
+              )
+              and isinstance(summary, str)
+              and summary.strip()
+          ):
+            return summary
+          # Keep the wrapper for _response_text: it extracts exactly one
+          # response layer, including a structured response value.
+          return _response_text(content)
+        else:
+          return summary if isinstance(summary, str) and summary.strip() else ""
+      except Exception:
+        return ""
+  return _response_text(content)
+
+
+def _span_turn_answer(span):
+  """Classify one response row with the SDK's final-response rules."""
+  # Preserve quality-report normalization for missing/scalar values before
+  # asking the SDK parser to classify the row. In particular, NaN, pandas
+  # missing values, false/zero, and empty mappings are not visible answers.
+  visible = _span_answer_text(span)
+  if not isinstance(visible, str) or not visible.strip():
+    return "empty", None
+  use_local_parser = False
+  try:
+    content = span.content
+    if isinstance(content, Mapping):
+      content = _as_get_mapping(content)
+      if content is not None and "response" in content:
+        response = content.get("response")
+        summary = content.get("text_summary")
+        if (
+            (
+                _is_empty_text_value(response)
+                or (isinstance(response, str) and not response.strip())
+            )
+            and isinstance(summary, str)
+            and summary.strip()
+        ):
+          if span.event_type == "AGENT_COMPLETED":
+            return "answer", summary
+          use_local_parser = (
+              span.event_type == "LLM_RESPONSE"
+              and not _span_has_mapping_writer(span)
+          )
+  except Exception:
+    pass
+  if _turn_answer is not None and not use_local_parser:
+    try:
+      kind, text = _turn_answer(span)
+    except Exception:
+      pass
+    else:
+      return kind, text
+
+  text = visible
+  kind = _model_turn_kind(text)
+  if kind != "answer":
+    return kind, None
+  answer = _model_turn_answer(text)
+  if isinstance(answer, str) and answer.strip():
+    return "answer", answer
+  return "empty", None
+
+
+def _is_visible_answer_text(text):
+  """Return whether parsed answer text contains visible answer content."""
+  if not isinstance(text, str) or not text.strip():
+    return False
+  if _model_turn_kind(text) != "answer":
+    return False
+  answer = _model_turn_answer(text)
+  return isinstance(answer, str) and bool(answer.strip())
+
+
+def _visible_answer_text(span):
+  """Return answer-row text only when it contains visible answer content."""
+  text = _span_answer_text(span)
+  return text if _is_visible_answer_text(text) else ""
+
+
+def _span_adk_attributes(span):
+  """Return a span's ADK attributes through the SDK mapping adapter."""
+  attributes = getattr(span, "attributes", None)
+  if not isinstance(attributes, Mapping):
+    return None
+  try:
+    attributes = _as_get_mapping(attributes)
+    adk = attributes.get("adk") if attributes is not None else None
+    if not isinstance(adk, Mapping):
+      return None
+    return _as_get_mapping(adk)
+  except Exception:
+    return None
+
+
+_HITL_REQUEST_KINDS = {
+    "HITL_CONFIRMATION_REQUEST": "hitl_confirmation",
+    "HITL_CREDENTIAL_REQUEST": "hitl_credential",
+    "HITL_INPUT_REQUEST": "hitl_input",
+}
+_HITL_COMPLETION_KINDS = {
+    f"{event_type}_COMPLETED": pause_kind
+    for event_type, pause_kind in _HITL_REQUEST_KINDS.items()
+}
+
+
+def _long_running_tool_id(span):
+  """Return the ADK id that pairs a paused tool with its completion."""
+  if span.event_type not in (
+      "TOOL_PAUSED",
+      "TOOL_COMPLETED",
+      "TOOL_ERROR",
+  ) + tuple(_HITL_REQUEST_KINDS) + tuple(_HITL_COMPLETION_KINDS):
+    return None
+  adk = _span_adk_attributes(span)
+  if adk is None:
+    return None
+  function_call_id = adk.get("function_call_id")
+  if isinstance(function_call_id, str) and function_call_id:
+    return function_call_id
+  return None
+
+
+def _long_running_pause_kind(span):
+  """Return the pause kind used by tool pause and resume rows."""
+  if span.event_type not in ("TOOL_PAUSED", "TOOL_COMPLETED", "TOOL_ERROR"):
+    return None
+  adk = _span_adk_attributes(span)
+  if adk is None:
+    return None
+  pause_kind = adk.get("pause_kind")
+  return pause_kind if isinstance(pause_kind, str) else None
+
+
+def _long_running_tool_name(span):
+  """Return the tool name used to disambiguate pause pairs."""
+  content = getattr(span, "content", None)
+  if isinstance(content, Mapping):
+    try:
+      content = _as_get_mapping(content)
+      tool_name = content.get("tool") if content is not None else None
+      if isinstance(tool_name, str) and tool_name:
+        return tool_name
+    except Exception:
+      pass
+  for attribute in ("tool_name", "name"):
+    try:
+      tool_name = getattr(span, attribute, None)
+    except Exception:
+      continue
+    if isinstance(tool_name, str) and tool_name:
+      return tool_name
+  return None
+
+
+def _source_event_id(span):
+  """Return the producer event id shared by rows from one ADK event."""
+  source_event_id = getattr(span, "source_event_id", None)
+  if isinstance(source_event_id, str) and source_event_id:
+    return source_event_id
+  adk = _span_adk_attributes(span)
+  if adk is not None:
+    source_event_id = adk.get("source_event_id")
+    if isinstance(source_event_id, str) and source_event_id:
+      return source_event_id
+  return None
+
+
+def _has_matching_tool_pause(
+    spans,
+    start,
+    end,
+    active_indices,
+    request,
+    request_index=None,
+    kept_indices=None,
+):
+  """Return whether a HITL request is duplicated by its TOOL_PAUSED row."""
+  if request_index is None:
+    request_index = next(
+        index for index, span in enumerate(spans) if span is request
+    )
+  if kept_indices is None:
+    kept_indices = active_indices
+  request_source = _source_event_id(request)
+  request_tool = _long_running_tool_name(request)
+  request_kind = _HITL_REQUEST_KINDS[request.event_type]
+  replayed_pauses = []
+  tool_pause_rows = {}
+  started_tools = {}
+
+  def append_tool_pause(index):
+    replay = spans[index]
+    pause_kind = _long_running_pause_kind(replay)
+    if pause_kind not in (
+        None,
+        "tool",
+        "hitl_confirmation",
+        "hitl_credential",
+        "hitl_input",
+        "human_approval",
+        "confirmation",
+    ):
+      return
+    function_call_id = _long_running_tool_id(replay)
+    if function_call_id is not None and any(
+        entry[0] == function_call_id for entry in replayed_pauses
+    ):
+      return
+    open_pause = (
+        function_call_id,
+        _long_running_tool_name(replay),
+        replay.agent
+        if isinstance(replay.agent, str) and replay.agent
+        else None,
+        index not in kept_indices,
+        pause_kind,
+    )
+    replayed_pauses.append(open_pause)
+    tool_pause_rows[id(open_pause)] = replay
+
+  for index in range(start, request_index):
+    if index not in active_indices:
+      continue
+    replay = spans[index]
+    if replay.event_type == "TOOL_PAUSED":
+      append_tool_pause(index)
+    else:
+      _apply_pause_completion_row(
+          replayed_pauses,
+          replay,
+          index,
+          kept_indices,
+          started_tools,
+      )
+
+  # Some producers emit the request before its equivalent TOOL_PAUSED row.
+  # Include those later pause rows without applying events that occur after
+  # the request, matching the main loop's state at this boundary.
+  for index in range(request_index + 1, end):
+    if index in active_indices and spans[index].event_type == "TOOL_PAUSED":
+      append_tool_pause(index)
+
+  for open_pause in replayed_pauses:
+    candidate = tool_pause_rows.get(id(open_pause))
+    if candidate is None:
+      continue
+    pause_tool = open_pause[1]
+    pause_kind = open_pause[4]
+    pause_source = _source_event_id(candidate)
+    if request_source and pause_source:
+      if request_source == pause_source:
+        return True
+      continue
+    if (
+        request_tool
+        and request_tool == pause_tool
+        and _pause_kind_matches(request_kind, pause_kind)
+    ):
+      return True
+  return False
+
+
+def _normalized_pause_kind(pause_kind):
+  """Return the canonical name for a pause-kind alias."""
+  if pause_kind in ("human_approval", "confirmation"):
+    return "hitl_confirmation"
+  return pause_kind
+
+
+def _pause_kind_matches(open_kind, completed_kind):
+  """Return whether a completion kind can resume an open pause kind."""
+  open_kind = _normalized_pause_kind(open_kind)
+  completed_kind = _normalized_pause_kind(completed_kind)
+  if completed_kind == "tool":
+    return open_kind in (None, "tool")
+  return open_kind == completed_kind
+
+
+def _pop_compatible_pause(
+    paused_tools,
+    function_call_id,
+    tool_name,
+    pause_kind,
+    child_only=False,
+    parent_origin=False,
+):
+  """Remove one unambiguously compatible open pause."""
+  if function_call_id is not None:
+    exact = [
+        index
+        for index, entry in enumerate(paused_tools)
+        if entry[0] == function_call_id
+    ]
+    if exact:
+      paused_tools.pop(exact[0])
+      return
+    # An id-bearing completion with no exact match never falls back to name
+    # matching, regardless of whether the completion came from a parent.
+    return
+
+  # Parent completions without an exact ID may close a delegated pause only
+  # when their tool name positively identifies the child agent. A nameless
+  # parent timeout/result must leave the child's pause open. This applies to
+  # metadata-bearing resume rows too; only an exact ID bypasses this fallback.
+  if child_only and not tool_name:
+    return
+
+  compatible = []
+  for index, (
+      call_id,
+      open_tool,
+      child_agent,
+      is_child,
+      open_kind,
+  ) in enumerate(paused_tools):
+    if child_only and not is_child:
+      continue
+    if parent_origin and is_child:
+      delegated_tool = child_agent or open_tool
+      if not tool_name or delegated_tool is None or tool_name != delegated_tool:
+        continue
+    if tool_name:
+      if is_child and (child_only or parent_origin):
+        if tool_name != (child_agent or open_tool):
+          continue
+      elif open_tool and tool_name != open_tool:
+        continue
+    if pause_kind is not None and not _pause_kind_matches(
+        open_kind, pause_kind
+    ):
+      continue
+    compatible.append(index)
+
+  if len(compatible) == 1 or (
+      compatible and all(paused_tools[index][0] is None for index in compatible)
+  ):
+    paused_tools.pop(compatible[0])
+
+
+def _apply_pause_completion_row(
+    paused_tools, span, index, kept_indices, started_tools
+):
+  """Apply the main loop's pause-closing rules for one trace row."""
+  if span.event_type == "TOOL_STARTING":
+    span_id = getattr(span, "span_id", None)
+    tool_name = _long_running_tool_name(span)
+    if isinstance(span_id, str) and span_id and tool_name:
+      started_tools[span_id] = tool_name
+    return
+
+  if span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+    function_call_id = _long_running_tool_id(span)
+    pause_kind = _long_running_pause_kind(span)
+    tool_name = _long_running_tool_name(span)
+    span_id = getattr(span, "span_id", None)
+    if not tool_name and isinstance(span_id, str) and span_id:
+      tool_name = started_tools.pop(span_id, None)
+    elif isinstance(span_id, str) and span_id:
+      started_tools.pop(span_id, None)
+    if function_call_id is not None or pause_kind is not None:
+      _pop_compatible_pause(
+          paused_tools,
+          function_call_id,
+          tool_name,
+          pause_kind,
+          parent_origin=index in kept_indices,
+      )
+    elif index in kept_indices:
+      _pop_compatible_pause(
+          paused_tools,
+          None,
+          tool_name,
+          None,
+          child_only=True,
+      )
+    return
+
+  if span.event_type in _HITL_COMPLETION_KINDS:
+    _pop_compatible_pause(
+        paused_tools,
+        _long_running_tool_id(span),
+        _long_running_tool_name(span),
+        _HITL_COMPLETION_KINDS[span.event_type],
+        parent_origin=index in kept_indices,
+    )
+
+
+def _span_response_agent(span):
+  """Prefer the source event author over a forwarding row's agent."""
+  attributes = getattr(span, "attributes", None)
+  if isinstance(attributes, Mapping):
+    try:
+      attributes = _as_get_mapping(attributes)
+      source_author = (
+          attributes.get("source_event_author")
+          if attributes is not None
+          else None
+      )
+    except Exception:
+      source_author = None
+    if isinstance(source_author, str) and source_author.strip():
+      return source_author
+  return _agent_name(span.agent)
+
 
 def _inject_golden_summary(report, golden_metadata):
   """Enrich a quality-report dict with golden-match data.
@@ -572,7 +1506,7 @@ def get_eval_metrics(eval_spec=None, eval_config=None):
 # ---------------------------------------------------------------------------
 
 
-def get_user_input(trace) -> str:
+def get_user_input(trace, scope=None) -> str:
   """Return the last user message in the trace.
 
   Multi-turn sessions have multiple USER_MESSAGE_RECEIVED events.  We want
@@ -580,36 +1514,143 @@ def get_user_input(trace) -> str:
   resolution helpers (get_a2a_response, get_responding_agent) already search
   in reverse and return the most recent answer.
   """
+  scope = scope or _answer_invocation_scope(trace)
   result = ""
-  for span in trace.spans:
+  spans = _answer_invocation_spans(
+      trace, scope=scope, current=scope.use_current
+  )
+  for span in spans:
     if span.event_type == "USER_MESSAGE_RECEIVED":
-      c = span.content
-      if isinstance(c, dict):
-        text = c.get("text_summary") or c.get("text") or ""
-      elif c:
-        text = str(c)
-      else:
-        text = ""
+      text = _span_user_text(span)
       if text:
         result = text
+  if not result and scope.use_current:
+    for span in _answer_invocation_spans(trace, scope=scope):
+      if span.event_type == "USER_MESSAGE_RECEIVED":
+        text = _span_user_text(span)
+        if text:
+          result = text
   return result
 
 
-def get_responding_agent(trace) -> str:
-  for span in reversed(trace.spans):
-    if span.event_type == "LLM_RESPONSE":
-      c = span.content
-      if isinstance(c, dict):
-        resp = c.get("response", "")
-        if resp and not resp.startswith("call:"):
-          return span.agent or "unknown"
+def _agent_name(agent) -> str:
+  """Return a usable agent name without truth-testing nullable scalars."""
+  return agent if isinstance(agent, str) and agent else "unknown"
+
+
+class _SelectedAnswer(NamedTuple):
+  text: str
+  agent: str
+
+
+def _last_turn_answer(trace, mapping_only=False, scope=None):
+  """Select latest-turn answer text and author with SDK row precedence."""
+  scope = scope or _answer_invocation_scope(trace)
+  answer_indices = (
+      scope.current_answer_indices
+      if scope.use_current
+      else scope.answer_indices
+  )
+  prompt_invocation = _latest_prompt_invocation(trace, answer_indices)
+  grouping_ids = _grouping_invocation_ids(trace.spans)
+  parents = _invocation_parents(trace.spans)
+  prompted_invocations = {
+      invocation
+      for index, span in enumerate(trace.spans)
+      if index in answer_indices
+      and span.event_type == "USER_MESSAGE_RECEIVED"
+      and (invocation := _span_invocation(span)) is not None
+  }
+  prompted_roots = {
+      _root_invocation(invocation, parents)
+      for invocation in prompted_invocations
+  }
+  first_invocation_indices = {}
+  for index, span in enumerate(trace.spans):
+    invocation = _span_invocation(span)
+    if invocation is not None:
+      first_invocation_indices.setdefault(invocation, index)
+  latest_prompt_index = next(
+      (
+          index
+          for index in range(len(trace.spans) - 1, -1, -1)
+          if index in answer_indices
+          and trace.spans[index].event_type == "USER_MESSAGE_RECEIVED"
+          and _span_user_text(trace.spans[index])
+      ),
+      None,
+  )
+  turn_span = (
+      trace.spans[latest_prompt_index]
+      if latest_prompt_index is not None
+      else None
+  )
+  spans = [
+      span
+      for index, span in enumerate(trace.spans)
+      if index in answer_indices
+      and _matches_prompt_invocation(
+          span, prompt_invocation, grouping_ids, parents
+      )
+      and (
+          turn_span is None
+          or _row_belongs_to_turn(
+              span,
+              turn_span,
+              prompted_invocations,
+              parents,
+              prompted_roots,
+              first_invocation_indices,
+              latest_prompt_index,
+          )
+      )
+  ]
+  last_user = -1
+  for index, span in enumerate(spans):
+    if span.event_type == "USER_MESSAGE_RECEIVED" and _span_user_text(span):
+      last_user = index
+  rows = spans[last_user + 1 :]
+  call_barrier = -1
+  for index in range(len(rows) - 1, -1, -1):
+    span = rows[index]
+    if span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
+      if mapping_only and not isinstance(span.content, Mapping):
+        continue
+      kind, text = _span_turn_answer(span)
+      if kind == "answer":
+        return _SelectedAnswer(text, _span_response_agent(span))
+      if kind == "call":
+        call_barrier = index
+        break
+  for span in reversed(rows[call_barrier + 1 :]):
+    if span.event_type != "AGENT_COMPLETED":
+      continue
+    if mapping_only and not isinstance(span.content, Mapping):
+      continue
+    kind, text = _span_turn_answer(span)
+    if kind == "answer":
+      return _SelectedAnswer(text, _span_response_agent(span))
+  return None
+
+
+def _last_turn_responding_agent(trace, mapping_only=False) -> str:
+  """Return the author of a visible answer after the latest user turn."""
+  selected = _last_turn_answer(trace, mapping_only=mapping_only)
+  if selected is not None:
+    return selected.agent
   return "no_response"
+
+
+def get_responding_agent(trace) -> str:
+  return _last_turn_responding_agent(trace, mapping_only=True)
 
 
 def _is_single_word_routing(response: str) -> bool:
   if not response:
     return True
   stripped = response.strip()
+  if stripped.startswith(("{", "[")):
+    return False
   return len(stripped.split()) <= 1 and len(stripped) < 20
 
 
@@ -636,7 +1677,7 @@ def _extract_a2a_text(payload) -> tuple:
   return text, agent_name
 
 
-def get_a2a_response(trace) -> tuple:
+def get_a2a_response(trace, scope=None) -> tuple:
   """Return the last A2A response in the trace.
 
   For multi-turn sessions we must return the *last* A2A interaction to stay
@@ -646,7 +1687,36 @@ def get_a2a_response(trace) -> tuple:
   through to an earlier turn's response — that would create a misleading
   question/response mismatch in the quality report.
   """
-  for span in reversed(trace.spans):
+  scope = scope or _answer_invocation_scope(trace)
+  answer_indices = (
+      scope.current_answer_indices
+      if scope.use_current
+      else scope.answer_indices
+  )
+  selected_indices = (
+      scope.current_indices if scope.use_current else scope.indices
+  )
+  prompt_invocation = _latest_prompt_invocation(trace, answer_indices)
+  grouping_ids = _grouping_invocation_ids(trace.spans)
+  parents = _invocation_parents(trace.spans)
+  last_user = -1
+  for index, span in enumerate(trace.spans):
+    if (
+        index in answer_indices
+        and span.event_type == "USER_MESSAGE_RECEIVED"
+        and _span_user_text(span)
+    ):
+      last_user = index
+
+  for index in range(len(trace.spans) - 1, last_user, -1):
+    if index not in selected_indices or not _matches_prompt_invocation(
+        trace.spans[index],
+        prompt_invocation,
+        grouping_ids,
+        parents,
+    ):
+      continue
+    span = trace.spans[index]
     if span.event_type == "A2A_INTERACTION":
       c = span.content
       if isinstance(c, dict):
@@ -676,44 +1746,257 @@ def get_a2a_response(trace) -> tuple:
 # ---------------------------------------------------------------------------
 
 
-def _count_trace_metrics(trace):
+def _count_trace_metrics(trace, scope=None):
   """Extract multi-turn efficiency metrics from a trace."""
   user_turns = 0
   tool_calls = 0
-  for span in trace.spans:
-    if span.event_type == "USER_MESSAGE_RECEIVED":
+  scope = scope or _answer_invocation_scope(trace)
+  kept = scope.answer_indices
+  active = scope.indices
+  for index, span in enumerate(trace.spans):
+    if span.event_type == "USER_MESSAGE_RECEIVED" and index in kept:
       user_turns += 1
-    elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+    elif index in active and span.event_type in (
+        "TOOL_COMPLETED",
+        "TOOL_ERROR",
+    ):
       tool_calls += 1
   return user_turns, tool_calls
 
 
-def _extract_conversation(trace):
+class _ConversationExtraction(NamedTuple):
+  turns: list
+  final_agent_text: str | None
+  final_agent: str | None
+  dropped_trailing: bool
+
+
+def _content_parts_user_text(span):
+  """Render safe attachment parts as a placeholder for an empty user turn."""
+  try:
+    parts = getattr(span, "content_parts", ())
+    part_count = len(parts)
+  except Exception:
+    return ""
+  if part_count == 0:
+    return ""
+
+  try:
+    iterator = iter(parts)
+  except Exception:
+    return ""
+
+  attachment_text = ""
+  try:
+    for part in iterator:
+      try:
+        text = part.text
+        uri = part.uri
+        mime_type = part.mime_type
+        object_ref = part.object_ref
+        if not _is_empty_text_value(text):
+          return str(text)
+        if _is_empty_text_value(uri) and object_ref is not None:
+          uri = object_ref.uri
+        if not _is_empty_text_value(uri):
+          mime = "file" if _is_empty_text_value(mime_type) else str(mime_type)
+          uri = str(uri)
+          parsed = urlsplit(uri)
+          if (
+              parsed.scheme == "gs"
+              and parsed.netloc
+              and parsed.username is None
+              and parsed.password is None
+              and "?" not in uri
+              and "#" not in uri
+          ):
+            attachment_text = attachment_text or f"[{mime}] {uri}"
+          else:
+            attachment_text = attachment_text or f"[{mime} attachment]"
+        if not _is_empty_text_value(mime_type) and not str(
+            mime_type
+        ).startswith("text/"):
+          attachment_text = attachment_text or "[attachment]"
+      except Exception:
+        continue
+  except Exception:
+    pass
+  return attachment_text
+
+
+def _span_user_text(span):
+  """Read a user row consistently from content or content parts."""
+  return _user_text(span.content) or _content_parts_user_text(span)
+
+
+def _turn_invocation_mismatch(
+    span,
+    turn_span,
+    prompted_invocations,
+    parents=None,
+    prompted_roots=None,
+):
+  """Return whether a row is known to belong to another prompted turn."""
+  invocation = _span_invocation(span)
+  turn_invocation = _span_invocation(turn_span)
+  if (
+      invocation is None
+      or turn_invocation is None
+      or invocation == turn_invocation
+  ):
+    return False
+  if parents is not None:
+    invocation_root = _root_invocation(invocation, parents)
+    turn_root = _root_invocation(turn_invocation, parents)
+    if invocation_root is not None and turn_root is not None:
+      if prompted_roots is None:
+        prompted_roots = {
+            _root_invocation(prompted, parents)
+            for prompted in prompted_invocations
+        }
+      return invocation_root != turn_root and invocation_root in prompted_roots
+  if invocation in prompted_invocations:
+    return True
+  return False
+
+
+def _row_belongs_to_turn(
+    span,
+    turn_span,
+    prompted_invocations,
+    parents,
+    prompted_roots,
+    first_invocation_indices,
+    latest_prompt_index,
+):
+  """Return whether a row belongs to this prompted turn."""
+  if _turn_invocation_mismatch(
+      span,
+      turn_span,
+      prompted_invocations,
+      parents,
+      prompted_roots,
+  ):
+    return False
+  turn_invocation = _span_invocation(turn_span)
+  invocation = _span_invocation(span)
+  if (
+      turn_invocation is None
+      or invocation is None
+      or latest_prompt_index is None
+  ):
+    return True
+  turn_root = _root_invocation(turn_invocation, parents)
+  invocation_root = _root_invocation(invocation, parents)
+  return not (
+      invocation_root != turn_root
+      and first_invocation_indices.get(invocation, latest_prompt_index)
+      < latest_prompt_index
+  )
+
+
+def _span_has_mapping_writer(span):
+  """Return whether a row names the SDK's verbatim tracing writer."""
+  attributes = getattr(span, "attributes", None)
+  if not isinstance(attributes, Mapping):
+    return False
+  try:
+    attributes = _as_get_mapping(attributes)
+    return attributes is not None and isinstance(
+        attributes.get("writer"), Mapping
+    )
+  except Exception:
+    return False
+
+
+def _conversation_model_turn(span):
+  """Classify a model row while preserving SDK-literal summary rows."""
+  text = _span_answer_text(span)
+  if not isinstance(text, str) or not text.strip():
+    return "empty", None, ""
+  if span.event_type == "AGENT_RESPONSE" or _span_has_mapping_writer(span):
+    kind, answer = _span_turn_answer(span)
+    return kind, answer, text
+  kind = _model_turn_kind(text)
+  answer = _model_turn_answer(text) if _is_visible_answer_text(text) else ""
+  return kind, answer, text
+
+
+def _extract_conversation(trace, with_details=False, scope=None):
   """Reconstruct the multi-turn conversation from trace spans.
 
   Returns a list of ``{"role": "user"|"agent", "text": str}`` dicts
-  representing the full conversation in chronological order.
+  representing the full conversation in chronological order. Internal callers
+  can request details about a discarded reply after an empty final prompt.
   """
-  # Collect user messages with their span indices.
+  # Conversation history is session-wide even though the summary response is
+  # selected from the latest invocation. Each answer below is constrained to
+  # the invocation of its own user boundary.
+  scope = scope or _answer_invocation_scope(trace)
+  active_indices = scope.indices
+  kept = scope.answer_indices
+
+  # Collect every outer-run user boundary before filtering empty text.
   user_msgs = []
   for i, span in enumerate(trace.spans):
-    if span.event_type == "USER_MESSAGE_RECEIVED":
-      c = span.content
-      if isinstance(c, dict):
-        text = c.get("text_summary") or c.get("text") or ""
-      elif c:
-        text = str(c)
-      else:
-        text = ""
-      if text:
-        user_msgs.append((i, text))
+    if span.event_type == "USER_MESSAGE_RECEIVED" and i in kept:
+      user_text = _span_user_text(span)
+      user_msgs.append((i, user_text))
 
   if not user_msgs:
-    return []
+    result = _ConversationExtraction([], None, None, False)
+    return result if with_details else result.turns
 
   turns = []
+  final_agent_text = None
+  final_agent = None
+  final_agent_pending = False
+  dropped_trailing = False
+  parents = _invocation_parents(trace.spans)
+  paused_tools_by_root = {}
+  started_tools_by_root = {}
+  turn_invocations = {
+      invocation
+      for index in kept
+      if trace.spans[index].event_type == "USER_MESSAGE_RECEIVED"
+      if (invocation := _span_invocation(trace.spans[index])) is not None
+  }
+  prompted_roots = {
+      _root_invocation(invocation, parents) for invocation in turn_invocations
+  }
+  first_invocation_indices = {}
+  for index, span in enumerate(trace.spans):
+    invocation = _span_invocation(span)
+    if invocation is not None:
+      first_invocation_indices.setdefault(invocation, index)
+  previous_visible_invocation = None
+  latest_visible_prompt_index = None
+  visible_prompt_turns = {}
+  visible_prompt_pending = {}
   for msg_idx, (span_idx, user_text) in enumerate(user_msgs):
-    turns.append({"role": "user", "text": user_text})
+    turn_span = trace.spans[span_idx]
+    turn_invocation = _span_invocation(turn_span)
+    turn_root = _root_invocation(turn_invocation, parents)
+    if user_text:
+      paused_tools_by_root[turn_root] = []
+      started_tools_by_root[turn_root] = {}
+    paused_tools = paused_tools_by_root.setdefault(turn_root, [])
+    started_tools = started_tools_by_root.setdefault(turn_root, {})
+    is_new_resume_invocation = bool(
+        not user_text
+        and turn_invocation is not None
+        and previous_visible_invocation is not None
+        and turn_invocation != previous_visible_invocation
+        and turn_invocation not in visible_prompt_turns
+    )
+    resumes_older_visible_prompt = bool(
+        not user_text
+        and turn_invocation in visible_prompt_turns
+        and turn_invocation != previous_visible_invocation
+    )
+    if user_text:
+      previous_visible_invocation = turn_invocation
+      latest_visible_prompt_index = span_idx
 
     # Boundary: next user message or end of spans.
     end_idx = (
@@ -722,25 +2005,366 @@ def _extract_conversation(trace):
         else len(trace.spans)
     )
 
-    # Walk backwards to find the last substantive LLM_RESPONSE for this turn.
-    for span in reversed(trace.spans[span_idx:end_idx]):
-      if span.event_type == "LLM_RESPONSE":
-        c = span.content
-        if isinstance(c, dict):
-          text = c.get("response", "")
-        elif c:
-          text = str(c)
-        else:
-          text = ""
+    response_text = ""
+    response_agent = None
+    response_pending = False
+    response_completed = False
+    has_model_answer = False
+    completed_answer = None
+    turn_active_indices = frozenset(
+        index
+        for index in range(span_idx, end_idx)
+        if index in active_indices
+        and _row_belongs_to_turn(
+            trace.spans[index],
+            turn_span,
+            turn_invocations,
+            parents,
+            prompted_roots,
+            first_invocation_indices,
+            latest_visible_prompt_index,
+        )
+    )
+    for index in range(span_idx, end_idx):
+      if index not in active_indices:
+        continue
+      span = trace.spans[index]
+      if not _row_belongs_to_turn(
+          span,
+          turn_span,
+          turn_invocations,
+          parents,
+          prompted_roots,
+          first_invocation_indices,
+          latest_visible_prompt_index,
+      ):
+        continue
+      if index in kept and span.event_type in (
+          "LLM_RESPONSE",
+          "AGENT_RESPONSE",
+      ):
+        row_kind, visible_text, text = _conversation_model_turn(span)
+        if not text:
+          continue
+        if row_kind != "answer":
+          response_pending = True
+          if row_kind == "call":
+            completed_answer = None
+            response_completed = False
+            has_model_answer = False
+          if (
+              row_kind == "call"
+              and not response_text
+              and not text.startswith("call:")
+          ):
+            # Keep visible progress text from a pending call when it is the
+            # only model row, but never display a parsed-empty retry or let a
+            # non-answer replace an answer.
+            progress_text = _model_turn_answer(text)
+            if (
+                progress_text
+                and _model_turn_kind(progress_text) == "answer"
+                and not _is_single_word_routing(progress_text)
+            ):
+              response_text = progress_text
+              response_agent = _span_response_agent(span)
+          continue
+        if visible_text and not _is_single_word_routing(visible_text):
+          response_text = visible_text
+          response_agent = _span_response_agent(span)
+          response_pending = bool(paused_tools)
+          has_model_answer = True
+          invocation = _span_invocation(span)
+          invocation_root = _root_invocation(invocation, parents)
+          if is_new_resume_invocation or (
+              not user_text
+              and invocation is not None
+              and invocation_root != turn_root
+              and latest_visible_prompt_index is not None
+              and first_invocation_indices.get(invocation, span_idx)
+              > latest_visible_prompt_index
+          ):
+            response_completed = True
+      elif index in kept and span.event_type == "AGENT_COMPLETED":
+        kind, text = _span_turn_answer(span)
         if (
-            text
-            and not text.startswith("call:")
+            kind == "answer"
+            and isinstance(text, str)
             and not _is_single_word_routing(text)
         ):
-          turns.append({"role": "agent", "text": text})
-          break
+          response_completed = True
+          completed_answer = (text, _span_response_agent(span))
+        elif has_model_answer and _span_adk_attributes(span) is not None:
+          # ADK emits an empty completion after a resumed model answer. Trust
+          # that producer marker, but do not let an unscoped empty completion
+          # confirm arbitrary trailing text over an existing finished answer.
+          response_completed = True
+      elif span.event_type == "TOOL_STARTING":
+        if _turn_invocation_mismatch(
+            span,
+            turn_span,
+            turn_invocations,
+            parents,
+            prompted_roots,
+        ):
+          continue
+        _apply_pause_completion_row(
+            paused_tools, span, index, kept, started_tools
+        )
+      elif span.event_type == "TOOL_PAUSED" or (
+          span.event_type in _HITL_REQUEST_KINDS
+      ):
+        if _turn_invocation_mismatch(
+            span,
+            turn_span,
+            turn_invocations,
+            parents,
+            prompted_roots,
+        ):
+          continue
+        pause_kind = _HITL_REQUEST_KINDS.get(
+            span.event_type, _long_running_pause_kind(span)
+        )
+        if pause_kind in (
+            None,
+            "tool",
+            "hitl_confirmation",
+            "hitl_credential",
+            "hitl_input",
+            "human_approval",
+            "confirmation",
+        ):
+          if (
+              span.event_type in _HITL_REQUEST_KINDS
+              and _has_matching_tool_pause(
+                  trace.spans,
+                  span_idx,
+                  end_idx,
+                  turn_active_indices,
+                  span,
+                  request_index=index,
+                  kept_indices=kept,
+              )
+          ):
+            continue
+          function_call_id = _long_running_tool_id(span)
+          if function_call_id is None or not any(
+              entry[0] == function_call_id for entry in paused_tools
+          ):
+            paused_tools.append(
+                (
+                    function_call_id,
+                    _long_running_tool_name(span),
+                    (
+                        span.agent
+                        if isinstance(span.agent, str) and span.agent
+                        else None
+                    ),
+                    index not in kept,
+                    pause_kind,
+                )
+            )
+          if response_text:
+            response_pending = True
+      elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+        if _turn_invocation_mismatch(
+            span,
+            turn_span,
+            turn_invocations,
+            parents,
+            prompted_roots,
+        ):
+          continue
+        _apply_pause_completion_row(
+            paused_tools, span, index, kept, started_tools
+        )
+      elif span.event_type in _HITL_COMPLETION_KINDS:
+        if _turn_invocation_mismatch(
+            span,
+            turn_span,
+            turn_invocations,
+            parents,
+            prompted_roots,
+        ):
+          continue
+        _apply_pause_completion_row(
+            paused_tools, span, index, kept, started_tools
+        )
 
-  return turns
+    # Concurrent invocations can finish after a later invocation has already
+    # started. Recover only this turn's own late answer; never borrow the
+    # later turn's response.
+    if turn_invocation is not None:
+      late_end = len(trace.spans)
+      for index in range(end_idx, late_end):
+        span = trace.spans[index]
+        if index not in kept or span.event_type != "USER_MESSAGE_RECEIVED":
+          continue
+        invocation = _span_invocation(span)
+        if (_span_user_text(span) and invocation is None) or _root_invocation(
+            invocation, parents
+        ) == turn_root:
+          late_end = index
+          break
+      late_active_indices = frozenset(
+          index
+          for index in range(span_idx, late_end)
+          if index in active_indices
+          and _root_invocation(_span_invocation(trace.spans[index]), parents)
+          == turn_root
+      )
+      for index in range(end_idx, late_end):
+        span = trace.spans[index]
+        if index not in late_active_indices:
+          continue
+        if span.event_type == "TOOL_STARTING" or span.event_type in (
+            "TOOL_COMPLETED",
+            "TOOL_ERROR",
+        ) + tuple(_HITL_COMPLETION_KINDS):
+          _apply_pause_completion_row(
+              paused_tools, span, index, kept, started_tools
+          )
+        elif span.event_type == "TOOL_PAUSED" or (
+            span.event_type in _HITL_REQUEST_KINDS
+        ):
+          pause_kind = _HITL_REQUEST_KINDS.get(
+              span.event_type, _long_running_pause_kind(span)
+          )
+          if pause_kind in (
+              None,
+              "tool",
+              "hitl_confirmation",
+              "hitl_credential",
+              "hitl_input",
+              "human_approval",
+              "confirmation",
+          ):
+            if (
+                span.event_type in _HITL_REQUEST_KINDS
+                and _has_matching_tool_pause(
+                    trace.spans,
+                    span_idx,
+                    late_end,
+                    late_active_indices,
+                    span,
+                    request_index=index,
+                    kept_indices=kept,
+                )
+            ):
+              continue
+            function_call_id = _long_running_tool_id(span)
+            if function_call_id is None or not any(
+                entry[0] == function_call_id for entry in paused_tools
+            ):
+              paused_tools.append(
+                  (
+                      function_call_id,
+                      _long_running_tool_name(span),
+                      (
+                          span.agent
+                          if isinstance(span.agent, str) and span.agent
+                          else None
+                      ),
+                      index not in kept,
+                      pause_kind,
+                  )
+              )
+            if response_text:
+              response_pending = True
+        elif index not in kept:
+          continue
+        elif span.event_type in ("LLM_RESPONSE", "AGENT_RESPONSE"):
+          row_kind, visible_text, raw_text = _conversation_model_turn(span)
+          if not raw_text:
+            continue
+          if visible_text and not _is_single_word_routing(visible_text):
+            response_text = visible_text
+            response_agent = _span_response_agent(span)
+            response_pending = bool(paused_tools)
+            has_model_answer = True
+            if is_new_resume_invocation:
+              response_completed = True
+          elif row_kind == "call":
+            response_pending = True
+            response_completed = False
+            has_model_answer = False
+            completed_answer = None
+        elif span.event_type == "AGENT_COMPLETED":
+          kind, text = _span_turn_answer(span)
+          if (
+              kind == "answer"
+              and isinstance(text, str)
+              and not _is_single_word_routing(text)
+          ):
+            response_completed = True
+            completed_answer = (text, _span_response_agent(span))
+          elif has_model_answer and _span_adk_attributes(span) is not None:
+            response_completed = True
+
+    if not has_model_answer and completed_answer is not None:
+      response_text, response_agent = completed_answer
+      response_pending = bool(paused_tools)
+      response_completed = True
+
+    if user_text:
+      user_turn = {"role": "user", "text": user_text}
+      turns.append(user_turn)
+      agent_turn = None
+      if response_text:
+        agent_turn = {"role": "agent", "text": response_text}
+        turns.append(agent_turn)
+        final_agent_text = response_text
+        final_agent = response_agent
+        final_agent_pending = response_pending
+      if turn_invocation is not None:
+        visible_prompt_turns[turn_invocation] = (user_turn, agent_turn)
+        visible_prompt_pending[turn_invocation] = response_pending or bool(
+            paused_tools
+        )
+    elif resumes_older_visible_prompt:
+      if response_text and (
+          visible_prompt_pending.get(turn_invocation, False)
+          or response_completed
+      ):
+        user_turn, agent_turn = visible_prompt_turns[turn_invocation]
+        if agent_turn is None:
+          user_index = next(
+              index for index, turn in enumerate(turns) if turn is user_turn
+          )
+          agent_turn = {"role": "agent", "text": response_text}
+          turns.insert(user_index + 1, agent_turn)
+          visible_prompt_turns[turn_invocation] = (user_turn, agent_turn)
+        else:
+          agent_turn["text"] = response_text
+        visible_prompt_pending[turn_invocation] = response_pending
+    elif response_text and turns and turns[-1]["role"] == "user":
+      turns.append({"role": "agent", "text": response_text})
+      final_agent_text = response_text
+      final_agent = response_agent
+      final_agent_pending = response_pending
+    elif (
+        response_text
+        and turns
+        and turns[-1]["role"] == "agent"
+        and (final_agent_pending or response_completed)
+    ):
+      turns[-1]["text"] = response_text
+      if turn_invocation in visible_prompt_turns:
+        visible_prompt_pending[turn_invocation] = response_pending
+      final_agent_text = response_text
+      final_agent = response_agent
+      final_agent_pending = response_pending
+    elif response_text and msg_idx == len(user_msgs) - 1:
+      # A trailing reply after a confirmed answer was discarded.
+      dropped_trailing = True
+
+  result = _ConversationExtraction(
+      turns,
+      final_agent_text,
+      final_agent,
+      dropped_trailing,
+  )
+  return result if with_details else result.turns
 
 
 def _infer_corrections(conversation, model):
@@ -914,20 +2538,25 @@ def resolve_trace_responses(traces):
   remote_lookups = 0
 
   for trace in traces:
-    question = get_user_input(trace)
+    scope = _answer_invocation_scope(trace)
+    question = get_user_input(trace, scope=scope)
     if not question:
       continue
 
-    response = trace.final_response
+    selected = _last_turn_answer(trace, scope=scope)
+    # Select the display text and its author together over the latest user
+    # boundary. Trace.final_response may retain an earlier turn's answer.
+    response = selected.text if selected is not None else None
+    answered_by = selected.agent if selected is not None else "no_response"
     if response:
       stripped = response.strip()
       if stripped.startswith("call:") or _is_single_word_routing(stripped):
         response = None
-    answered_by = get_responding_agent(trace)
+        answered_by = "no_response"
     is_a2a = False
 
     if not response:
-      a2a_resp, a2a_agent = get_a2a_response(trace)
+      a2a_resp, a2a_agent = get_a2a_response(trace, scope=scope)
       if a2a_resp:
         response = a2a_resp
         answered_by = a2a_agent
@@ -940,8 +2569,23 @@ def resolve_trace_responses(traces):
     if trace.total_latency_ms is not None:
       latency_s = round(trace.total_latency_ms / 1000, 1)
 
-    user_turns, tool_calls = _count_trace_metrics(trace)
-    conversation = _extract_conversation(trace) if user_turns > 1 else []
+    user_turns, tool_calls = _count_trace_metrics(trace, scope=scope)
+    if user_turns > 1 or scope.use_current:
+      extraction = _extract_conversation(trace, with_details=True, scope=scope)
+      conversation = extraction.turns
+    else:
+      extraction = None
+      conversation = []
+    if (
+        not is_a2a
+        and extraction is not None
+        and extraction.dropped_trailing
+        and extraction.final_agent_text
+    ):
+      restored = _model_turn_answer(extraction.final_agent_text)
+      if not _is_single_word_routing(restored):
+        response = restored
+        answered_by = extraction.final_agent
 
     # The conversation opener anchors the session's topic. `question` is the
     # *last* user message (aligned with the final response); golden matching
@@ -949,14 +2593,9 @@ def resolve_trace_responses(traces):
     # pushback text ("I thought it was 10, right?") and never finds its
     # golden pair -- the conversations-file path already matches on turns[0].
     first_question = question
-    for span in trace.spans:
+    for span in _answer_invocation_spans(trace, scope=scope):
       if span.event_type == "USER_MESSAGE_RECEIVED":
-        c = span.content
-        text = (
-            (c.get("text_summary") or c.get("text") or "")
-            if isinstance(c, dict)
-            else (str(c) if c else "")
-        )
+        text = _span_user_text(span)
         if text:
           first_question = text
           break
@@ -2820,8 +4459,13 @@ def _segment_trace_by_turns(trace, conversation, sub_trajectories):
     return []
 
   user_msg_spans = sorted(
-      [s for s in trace.spans if s.event_type == "USER_MESSAGE_RECEIVED"],
-      key=lambda s: s.timestamp,
+      [
+          span
+          for span in _answer_invocation_spans(trace)
+          if span.event_type == "USER_MESSAGE_RECEIVED"
+          and _span_user_text(span)
+      ],
+      key=lambda span: span.timestamp,
   )
   if not user_msg_spans:
     return []

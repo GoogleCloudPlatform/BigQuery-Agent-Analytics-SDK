@@ -56,10 +56,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Build UI bundle and server
         run: |
           npm run build
           npm run build:server
 
       - name: Run unit tests (no GCP credentials)
-        run: npm test
+        run: node --import tsx --test tests/*.test.mjs

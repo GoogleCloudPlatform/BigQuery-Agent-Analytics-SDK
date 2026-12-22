@@ -25,9 +25,14 @@
 -- there to show when a session is not the single-user thing it was assumed to
 -- be, so it lists every user rather than picking one.
 -- The token columns read $.usage.prompt / $.usage.completion straight off the
--- raw content payload: this panel groups the raw table, so it cannot use the
--- typed ${view_prefix}llm_responses view that exposes the same two extractions
--- to the LLM & FinOps panels as usage_prompt_tokens / usage_completion_tokens.
+-- raw content payload and fall back to attributes.usage_metadata: first its
+-- prompt_tokens / completion_tokens (the direct logger's names), then its
+-- prompt_token_count / candidates_token_count (the Gemini API's). COALESCE
+-- takes the first value present, so a row that carries more than one shape
+-- counts once.
+-- This panel groups the raw table, so it cannot use the typed
+-- ${view_prefix}llm_responses view; the LLM & FinOps panels apply the same
+-- fallback to that view's usage_prompt_tokens / usage_completion_tokens.
 -- They are named input/output to match the price_per_1m_input_tokens /
 -- price_per_1m_output_tokens variables that price them. Only LLM_RESPONSE
 -- carries a usage block, and the IF() says so explicitly rather than leaning on
@@ -45,18 +50,24 @@ SELECT
   COUNT(*) AS session_events_in_window,
   COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,
   IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',
-    SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64), NULL)), 0)
+    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64)),
+    NULL)), 0)
     AS session_input_tokens_in_window,
   IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',
-    SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64), NULL)), 0)
+    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64)),
+    NULL)), 0)
     AS session_output_tokens_in_window
 FROM `${project}.${dataset}.${table}`
 WHERE $__timeFilter(timestamp)
   AND session_id IS NOT NULL
-  AND ('___ALL___' IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]) OR session_id IN UNNEST(ARRAY<STRING>[${session_id:sqlstring}]))
+  AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))
 GROUP BY session_id
-HAVING LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]) OR agent IN UNNEST(ARRAY<STRING>[${agent:sqlstring}]))
-  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]) OR user_id IN UNNEST(ARRAY<STRING>[${user_id:sqlstring}]))
-  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]) OR event_type IN UNNEST(ARRAY<STRING>[${event_type:sqlstring}]))
+HAVING LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))
+  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))
+  AND LOGICAL_OR('___ALL___' IN UNNEST(ARRAY<STRING>${event_type:json}) OR event_type IN UNNEST(ARRAY<STRING>${event_type:json}))
 ORDER BY last_event_in_window_at DESC
 LIMIT 250

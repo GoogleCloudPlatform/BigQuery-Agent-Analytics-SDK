@@ -60,6 +60,21 @@ def test_baseline_check():
   assert expected_msg in cli_res.stdout
 
 
+TOKEN_SUMS = {
+    kind: (
+        f"IFNULL(SUM(COALESCE(usage_{kind}_tokens,\n"
+        f"    SAFE_CAST(JSON_VALUE(usage_metadata, '$.{logger_key}') AS INT64),\n"
+        f"    SAFE_CAST(JSON_VALUE(usage_metadata, '$.{gemini_key}') AS INT64)))"
+        f", 0) AS {kind}_tokens"
+    )
+    for kind, logger_key, gemini_key in (
+        ("prompt", "prompt_tokens", "prompt_token_count"),
+        ("completion", "completion_tokens", "candidates_token_count"),
+        ("total", "total_tokens", "total_token_count"),
+    )
+}
+
+
 @pytest.mark.parametrize(
     ("filename", "old", "new", "expected_token"),
     [
@@ -102,9 +117,47 @@ def test_baseline_check():
         ),
         (
             "llm_calls_total.sql",
-            "IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,",
+            TOKEN_SUMS["prompt"] + ",",
             "",
             "missing required token column usage_prompt_tokens",
+        ),
+        (
+            "llm_calls_total.sql",
+            "'$.total_token_count'",
+            "'$.total_tokens'",
+            "missing required token column usage_total_tokens",
+        ),
+        (
+            "llm_tokens_over_time.sql",
+            "'$.prompt_token_count'",
+            "'$.prompt_tokens'",
+            "prompt_token_count",
+        ),
+        (
+            "tokens_by_model.sql",
+            "'$.candidates_token_count'",
+            "'$.completion_tokens'",
+            "candidates_token_count",
+        ),
+        (
+            "recent_sessions.sql",
+            "'$.usage_metadata.prompt_token_count'",
+            "'$.usage_metadata.prompt_tokens'",
+            "prompt_token_count",
+        ),
+        (
+            "tool_errors.sql",
+            "  tool_name,\n  error_message,\n  agent,\n  session_id\n"
+            "FROM `project.dataset.adk_tool_errors`",
+            "  agent,\n  session_id,\n  tool_name,\n  error_message\n"
+            "FROM `project.dataset.adk_tool_errors`",
+            "tool_name",
+        ),
+        (
+            "trace_detail.sql",
+            "  invocation_id,\n",
+            "",
+            "invocation_id",
         ),
     ],
 )
@@ -130,7 +183,7 @@ def test_unmapped_and_missing_query_guards(tmp_path):
       == 1
   )
   (tmp_path / "overview_totals.sql").write_text("SELECT 1")
-  (tmp_path / "estimated_cost.sql").write_text("SELECT 1")
+  (tmp_path / "var_agent.sql").write_text("SELECT 1")
   assert (
       check_streamlit_queries_sync.check_unmapped_canonical_queries(
           tmp_path, {"overview_totals.sql"}
@@ -402,21 +455,13 @@ def test_framework_adaptations_and_required_columns():
       "llm_calls_total.sql"
   )
   for col, alias, snippet in [
-      (
-          "usage_prompt_tokens",
-          "prompt_tokens",
-          "IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,",
-      ),
+      ("usage_prompt_tokens", "prompt_tokens", TOKEN_SUMS["prompt"] + ","),
       (
           "usage_completion_tokens",
           "completion_tokens",
-          "IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,",
+          TOKEN_SUMS["completion"] + ",",
       ),
-      (
-          "usage_total_tokens",
-          "total_tokens",
-          "IFNULL(SUM(usage_total_tokens), 0) AS total_tokens",
-      ),
+      ("usage_total_tokens", "total_tokens", TOKEN_SUMS["total"]),
   ]:
     bad_sql = original_llm.replace(snippet, "")
     with pytest.raises(
@@ -433,10 +478,22 @@ def test_framework_adaptations_and_required_columns():
       "SELECT\n"
       "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
       "    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls ,\n"
-      "  IFNULL (  SUM (  usage_prompt_tokens  )  ,  0  )   AS   prompt_tokens"
-      "  ,\n"
-      "  IFNULL( SUM( usage_completion_tokens ) , 0 ) AS completion_tokens ,\n"
-      "  IFNULL  (  SUM  (  usage_total_tokens  )  ,  0  )  AS  total_tokens\n"
+      "  IFNULL (  SUM (  COALESCE ( usage_prompt_tokens ,\n"
+      "    SAFE_CAST( JSON_VALUE( usage_metadata , '$.prompt_tokens' ) AS INT64 ) ,\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata,'$.prompt_token_count') AS  INT64)\n"
+      "  ) ) , 0 )   AS   prompt_tokens  ,\n"
+      "  IFNULL( SUM( COALESCE( usage_completion_tokens,\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.completion_tokens') AS INT64),\n"
+      "    SAFE_CAST(JSON_VALUE(usage_metadata, '$.candidates_token_count') AS INT64)"
+      " ) ) , 0 ) AS completion_tokens ,\n"
+      # The total is compared, not stripped, so only spacing that the
+      # normalizer folds away may differ: after "(" and before ")", and runs.
+      "  IFNULL(  SUM(  COALESCE(  usage_total_tokens,\n"
+      "      SAFE_CAST(  JSON_VALUE(  usage_metadata,   '$.total_tokens'  )"
+      "   AS   INT64  ),\n"
+      "   SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64)"
+      "  )  ), 0  )\n"
+      "    AS    total_tokens\n"
       "FROM `project.dataset.adk_llm_responses`\n"
       'WHERE timestamp >= TIMESTAMP "2024-12-31 12:00:00+00:00"\n'
       '  AND timestamp < TIMESTAMP "2025-01-01 12:00:00+00:00"\n'

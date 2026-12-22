@@ -65,23 +65,52 @@ QUERY_LIMITS = {
     "trace_detail.sql": models.TRACE_DETAIL_LIMIT,
 }
 
+
+def _token_sum_pattern(kind: str, logger_key: str, gemini_key: str) -> str:
+  """Matches one fallback token sum aliased <kind>_tokens, in any spacing."""
+  cast = (
+      r"SAFE_CAST\s*\(\s*JSON_VALUE\s*\(\s*usage_metadata\s*,\s*"
+      r"'\$\.{key}'\s*\)\s*AS\s+INT64\s*\)"
+  )
+  return (
+      rf"IFNULL\s*\(\s*SUM\s*\(\s*COALESCE\s*\(\s*usage_{kind}_tokens\s*,\s*"
+      + cast.format(key=logger_key)
+      + r"\s*,\s*"
+      + cast.format(key=gemini_key)
+      + rf"\s*\)\s*\)\s*,\s*0\s*\)\s+AS\s+{kind}_tokens\b"
+  )
+
+
+# Every token sum falls back from content.usage to attributes.usage_metadata,
+# first under the direct logger's key and then under the Gemini API's.
 LLM_CALLS_TOKEN_COLUMNS = {
     "usage_prompt_tokens": (
         "prompt_tokens",
-        r"IFNULL\s*\(\s*SUM\s*\(\s*usage_prompt_tokens\s*\)\s*,\s*0\s*\)\s+AS\s+prompt_tokens\b",
+        _token_sum_pattern("prompt", "prompt_tokens", "prompt_token_count"),
     ),
     "usage_completion_tokens": (
         "completion_tokens",
-        r"IFNULL\s*\(\s*SUM\s*\(\s*usage_completion_tokens\s*\)\s*,\s*0\s*\)\s+AS\s+completion_tokens\b",
+        _token_sum_pattern(
+            "completion", "completion_tokens", "candidates_token_count"
+        ),
     ),
     "usage_total_tokens": (
         "total_tokens",
-        r"IFNULL\s*\(\s*SUM\s*\(\s*usage_total_tokens\s*\)\s*,\s*0\s*\)\s+AS\s+total_tokens\b",
+        _token_sum_pattern("total", "total_tokens", "total_token_count"),
     ),
 }
 
+# Streamlit prices LLM calls in Python from prompt_tokens and completion_tokens;
+# the dashboard's LLM calls query prices them in SQL as estimated_cost_usd from
+# the same two sums. Both return total_tokens, so the comparison drops only the
+# columns one side has: the two pricing inputs and the SQL-priced cost.
+LLM_CALLS_PRICING_COLUMNS = ("usage_prompt_tokens", "usage_completion_tokens")
+ESTIMATED_COST_COLUMN = (
+    r"IFNULL\s*\(\s*SUM\s*\(\s*COALESCE\s*\(\s*usage_prompt_tokens\b.*?"
+    r"\$\{price_per_1m_output_tokens\}\s+AS\s+estimated_cost_usd\b"
+)
+
 EXEMPT_CANONICAL_QUERIES = {
-    "estimated_cost.sql": "Priced in Python UI",
     "var_agent.sql": "Filter options handled by build_filter_options_sql",
     "var_user_id.sql": "Filter options",
     "var_event_type.sql": "Filter options",
@@ -305,6 +334,10 @@ def normalize_time_groups(sql: str) -> str:
 
 
 def normalize_params_and_refs(sql: str) -> str:
+  sql = sql.replace("ARRAY<STRING>${agent:json}", "@agents")
+  sql = sql.replace("ARRAY<STRING>${user_id:json}", "@user_ids")
+  sql = sql.replace("ARRAY<STRING>${event_type:json}", "@event_types")
+  sql = sql.replace("ARRAY<STRING>${session_id:json}", "@session_ids")
   sql = sql.replace("ARRAY<STRING>[${agent:sqlstring}]", "@agents")
   sql = sql.replace("ARRAY<STRING>[${user_id:sqlstring}]", "@user_ids")
   sql = sql.replace("ARRAY<STRING>[${event_type:sqlstring}]", "@event_types")
@@ -338,7 +371,9 @@ def framework_adaptations(sql: str, filename: str) -> str:
     )
 
   if filename == "llm_calls_total.sql":
-    for _, (_, pattern) in LLM_CALLS_TOKEN_COLUMNS.items():
+    sql = re.sub(rf"\s*,\s*{ESTIMATED_COST_COLUMN}", "", sql, flags=re.DOTALL)
+    for column in LLM_CALLS_PRICING_COLUMNS:
+      _, pattern = LLM_CALLS_TOKEN_COLUMNS[column]
       sql = re.sub(rf"\s*,\s*{pattern}", "", sql)
 
   return sql

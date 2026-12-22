@@ -48,6 +48,7 @@ import typer
 from ._ci_log import escape_encoded_log_text
 from ._ci_log import escape_log_text
 from ._ci_log import escaped_log_pieces
+from ._defaults import DEFAULT_ENDPOINT
 from .evaluators import EvaluationReport
 from .evaluators import LLMAsJudge
 from .evaluators import SystemEvaluator
@@ -1509,7 +1510,7 @@ def ontology_build(
         "agent_events", help="Source telemetry table name."
     ),
     endpoint: str = typer.Option(
-        "gemini-2.5-flash", help="AI.GENERATE model endpoint."
+        DEFAULT_ENDPOINT, help="AI.GENERATE model endpoint."
     ),
     no_ai_generate: bool = typer.Option(
         False, help="Skip AI.GENERATE; fetch raw payloads instead."
@@ -2254,13 +2255,13 @@ def materialize_window(
         ),
     ),
     endpoint: str = typer.Option(
-        "gemini-2.5-flash",
+        DEFAULT_ENDPOINT,
         "--endpoint",
         help=(
             "Vertex AI model for the AI.GENERATE extraction "
             "fallback (used in 'ai-fallback' mode). Short names "
             "resolve to a locations/global publisher URL, so "
-            "Gemini 3.x models such as 'gemini-3.5-flash' work "
+            "Gemini 3.x models such as 'gemini-3.8-flash' work "
             "here. Ignored under --extraction-mode=compiled-only "
             "(no AI call is made)."
         ),
@@ -2730,7 +2731,7 @@ def evalbench_native_import(
     run = NativeAgentEventsRun.from_bigquery(
         source_table=source_table,
         job_id=job_id,
-        session_ids=session_id,
+        session_ids=session_id or None,
         location=location,
         snapshot_at=parsed_snapshot,
     )

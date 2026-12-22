@@ -50,6 +50,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from ._defaults import DEFAULT_ENDPOINT
 from .resolved_spec import ResolvedGraph
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
@@ -297,7 +298,7 @@ def build_ontology_graph(
     env: Optional[str] = None,
     graph_name: Optional[str] = None,
     table_id: str = "agent_events",
-    endpoint: str = "gemini-2.5-flash",
+    endpoint: str = DEFAULT_ENDPOINT,
     use_ai_generate: bool = True,
     location: Optional[str] = None,
     skip_property_graph: bool = False,

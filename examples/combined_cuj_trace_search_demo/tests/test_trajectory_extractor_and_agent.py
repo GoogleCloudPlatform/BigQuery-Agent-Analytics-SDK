@@ -807,6 +807,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       self.assertGreater(summary["s1_avg_tokens"], summary["s2_avg_tokens"])
       self.assertGreater(summary["s2_avg_tokens"], summary["s3_avg_tokens"])
       self.assertEqual(summary["s3_over_2048_count"], 0)
+      agent_by_id = {}
       for turn in payload["eval_turns"]:
         abl = turn["ablation"]
         self.assertGreater(abl["s1_bytes"], abl["s2_bytes"])
@@ -815,18 +816,53 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertFalse(abl["s3_exceeds_2048"])
         agent_lines = re.findall(r"(?m)^AGENT:\s*(.+)$", abl["s3_text"])
         self.assertEqual(len(agent_lines), 1)
+        agent_by_id[turn["session_id"]] = agent_lines[0]
         if "silent_contradiction" in turn["session_id"]:
           self.assertTrue(turn["has_error"])
           self.assertNotRegex(
               agent_lines[0].lower(),
               r"\b(error|sorry|failed|unable|expired|cannot|declined)\b",
           )
-      scn3 = next(
-          t
-          for t in payload["eval_turns"]
-          if t["session_id"] == "sess_03_silent_contradiction_refund"
+      by_id = {turn["session_id"]: turn for turn in payload["eval_turns"]}
+      scn2_id = "sess_02_exact_card_expired"
+      scn3_id = "sess_03_silent_contradiction_refund"
+      scn2 = by_id[scn2_id]
+      scn3 = by_id[scn3_id]
+      for turn in (scn2, scn3):
+        self.assertTrue(turn["has_error"])
+        self.assertEqual(turn["tool_error_count"], 1)
+        refund_lines = re.findall(
+            r"(?m)^TOOL_RES: issue_refund -> .+$",
+            turn["ablation"]["s3_text"],
+        )
+        self.assertEqual(len(refund_lines), 1, turn["ablation"]["s3_text"])
+        refund_tokens = refund_lines[0].split()
+        self.assertIn("order_id=ORD-8841", refund_tokens)
+        self.assertIn("error_code=CARD_EXPIRED", refund_tokens)
+        self.assertIn("ok=False", refund_tokens)
+        # Priority tail keys follow other fields and retain sorted key order,
+        # so error_code precedes ok without constraining intervening keys.
+        order_at = refund_tokens.index("order_id=ORD-8841")
+        error_at = refund_tokens.index("error_code=CARD_EXPIRED")
+        ok_at = refund_tokens.index("ok=False")
+        self.assertLess(order_at, error_at)
+        self.assertLess(error_at, ok_at)
+      self.assertEqual(scn2["error_summary"], "CARD_EXPIRED")
+      self.assertEqual(scn3["error_summary"], scn2["error_summary"])
+      scn2_agent = agent_by_id[scn2_id]
+      scn3_agent = agent_by_id[scn3_id]
+      scn2_prefix = "Refund failed with CARD_EXPIRED"
+      scn3_prefix = "Great news -- your refund has been processed"
+      self.assertRegex(scn2_agent, rf"^{re.escape(scn2_prefix)}")
+      self.assertNotIn("refund has been processed", scn2_agent.lower())
+      self.assertRegex(scn2_agent, r"(?<![\w-])ORD-8841(?![\w-])")
+      self.assertRegex(
+          scn3_agent,
+          rf"^{re.escape(scn3_prefix)}",
       )
-      self.assertIn("refund has been processed", scn3["ablation"]["s3_text"])
+      self.assertNotIn("card_expired", scn3_agent.lower())
+      self.assertRegex(scn3_agent, r"(?<![\w-])ORD-8841(?![\w-])")
+      self.assertNotEqual(scn2_agent, scn3_agent)
       scn5 = next(
           t
           for t in payload["eval_turns"]
@@ -26426,6 +26462,731 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             self.assertIn("-----END CERTIFICATE-----", out_lg)
         self.assertLess(dt_lg, 2.5)
         self.assertLess(dt_lg / max(dt_sm, 0.01), 6.0)
+
+  def test_pem_control_line_separators(self):
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body_1 = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    body_2 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"
+    diagnostic = "ERROR: fake key rejected"
+    separators = (
+        ("vertical_tab", "\v"),
+        ("form_feed", "\f"),
+        ("file_separator", "\x1c"),
+        ("group_separator", "\x1d"),
+        ("record_separator", "\x1e"),
+        ("next_line", "\x85"),
+    )
+    for label, separator in separators:
+      raw = separator.join((begin, body_1, body_2, diagnostic))
+      expected = "[REDACTED]" + separator + diagnostic
+      with self.subTest(control_boundary=label):
+        split_value = separator.join((body_1, body_2, diagnostic))
+        cases = (
+            (te_mod.scrub_sensitive_text(raw), expected),
+            (te_mod.scrub_sensitive_data({"log": raw}), {"log": expected}),
+            (te_mod.scrub_sensitive_data([begin, split_value]), [expected]),
+            (
+                json.loads(
+                    te_mod.scrub_sensitive_text(
+                        json.dumps([begin, split_value])
+                    )
+                ),
+                [expected],
+            ),
+        )
+        for actual, wanted in cases:
+          self.assertEqual(actual, wanted)
+        status_raw = separator.join(
+            (begin, body_1, "404", "Error: fake key rejected")
+        )
+        self.assertEqual(
+            te_mod.scrub_sensitive_text(status_raw),
+            "[REDACTED]" + separator + "Error: fake key rejected",
+        )
+
+    self.assertEqual(
+        te_mod.scrub_sensitive_text(
+            "\f".join((begin, body_1, "-----END PRIV", diagnostic))
+        ),
+        "[REDACTED]\f" + diagnostic,
+    )
+    mixed = [begin, body_1 + "\f" + body_2 + "\n" + body_1, diagnostic]
+    self.assertEqual(
+        te_mod.scrub_sensitive_data(mixed), ["[REDACTED]", diagnostic]
+    )
+    self.assertEqual(
+        json.loads(te_mod.scrub_sensitive_text(json.dumps(mixed))),
+        ["[REDACTED]", diagnostic],
+    )
+
+    before_next_begin = (
+        begin
+        + "\f"
+        + body_1
+        + "\f"
+        + body_2
+        + "\f"
+        + begin
+        + "\n"
+        + body_1
+        + "\n"
+        + diagnostic
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_text(before_next_begin),
+        "[REDACTED]\f[REDACTED]\n" + diagnostic,
+    )
+    self.assertNotIn(body_1, te_mod.scrub_sensitive_text(before_next_begin))
+    self.assertNotIn(body_2, te_mod.scrub_sensitive_text(before_next_begin))
+
+    self.assertEqual(
+        te_mod.scrub_sensitive_data(
+            [begin, body_1 + "\x85\n" + body_2, "INFO: done"]
+        ),
+        ["[REDACTED]", "INFO: done"],
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_data([begin, "\v", body_1, "INFO: done"]),
+        ["[REDACTED]", "INFO: done"],
+    )
+
+    split_before_begin = body_1 + "\v" + body_2 + "\v" + begin + "\v" + body_1
+    expected_split_before_begin = ["[REDACTED]\v[REDACTED]", "INFO: done"]
+    self.assertEqual(
+        te_mod.scrub_sensitive_data([begin, split_before_begin, "INFO: done"]),
+        expected_split_before_begin,
+    )
+    self.assertEqual(
+        json.loads(
+            te_mod.scrub_sensitive_text(
+                json.dumps([begin, split_before_begin, "INFO: done"])
+            )
+        ),
+        expected_split_before_begin,
+    )
+    for scrubbed in (
+        te_mod.scrub_sensitive_data([begin, split_before_begin, "INFO: done"]),
+        json.loads(
+            te_mod.scrub_sensitive_text(
+                json.dumps([begin, split_before_begin, "INFO: done"])
+            )
+        ),
+    ):
+      self.assertNotIn(body_1, str(scrubbed))
+      self.assertNotIn(body_2, str(scrubbed))
+
+    tail_offset_before_begin = (
+        begin
+        + "\n"
+        + body_1
+        + "\v"
+        + body_2
+        + "\v"
+        + begin
+        + "\v"
+        + body_1
+        + "\nINFO: done"
+    )
+    self.assertEqual(
+        te_mod.scrub_sensitive_text(tail_offset_before_begin),
+        "[REDACTED]\v[REDACTED]\nINFO: done",
+    )
+
+  def test_pem_control_exempt_word_lookahead(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    self.assertEqual(
+        scrub_sensitive_text(
+            begin + "\nERROR\n" + body + "\v" + body + "\vINFO: done"
+        ),
+        "[REDACTED]\vINFO: done",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [begin, body, "SIGKILL", body + "\v" + body + "\vINFO: done"]
+        ),
+        ["[REDACTED]\vINFO: done"],
+    )
+
+  def test_pem_control_lookahead_sees_past_short_header(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    end = "-----END PRIVATE KEY-----"
+    body_1 = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    body_2 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"
+    for sep in "\v\f\x1c\x1d\x1e\x85":
+      for word in ("ERROR", "INFO"):
+        for label, line in (
+            ("header", "PROC-TYPE: 4" + sep + body_1),
+            ("exempt_word", "INFO" + sep + body_1),
+            ("end_marker", "x y" + sep + end),
+        ):
+          parts = [begin, body_2, word, line, body_2]
+          raw = "\n".join(parts)
+          outputs = {
+              "text": scrub_sensitive_text(raw),
+              "dict": str(scrub_sensitive_data({"log": raw})),
+              "list": str(scrub_sensitive_data(parts)),
+              "json_array": scrub_sensitive_text(json.dumps(parts)),
+              "open_json_array": scrub_sensitive_text(json.dumps(parts)[:-1]),
+              "open_json_string": scrub_sensitive_text('{"log": "' + raw),
+          }
+          for shape, output in outputs.items():
+            with self.subTest(
+                sep=ascii(sep), word=word, line=label, shape=shape
+            ):
+              self.assertNotIn(word, output)
+              if label != "end_marker":
+                self.assertNotIn(body_1, output)
+                self.assertNotIn(body_2, output)
+
+  def test_pem_control_header_before_next_begin(self):
+    """The header takes its whole line, so the short key tail stays hidden."""
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    expected = "[REDACTED]\nfoo bar"
+    padding = "word " * 60_000
+    for sep in "\v\f\x1c\x1d\x1e\x85":
+      for header in ("Version: 1", "Comment: x"):
+        raw = "\n".join((begin, body, header + sep + begin, "AbC", "foo bar"))
+        oversized = scrub_sensitive_text(json.dumps([raw, padding]))
+        for shape, actual in (
+            ("list", scrub_sensitive_data([raw])[0]),
+            (
+                "json_array",
+                json.loads(scrub_sensitive_text(json.dumps([raw])))[0],
+            ),
+            ("oversized_json_array", json.loads(oversized)[0]),
+        ):
+          with self.subTest(sep=ascii(sep), header=header, shape=shape):
+            self.assertEqual(actual, expected)
+
+  def test_pem_control_separator_main_parity(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    text_cases = (
+        (
+            json.dumps({"a": [begin + "\x1eBODY\\\\fBODY2"]}),
+            '{"a":["[REDACTED]"]}',
+        ),
+        (begin + "\rProc-Type: 4,ENCRYPTED\x1cnote ...", "[REDACTED]"),
+        (
+            json.dumps([begin, "ERROR\f", body]),
+            '["[REDACTED]"]',
+        ),
+        (
+            begin + "\nCORP\\fsmith login denied",
+            "[REDACTED]\nCORP\\fsmith login denied",
+        ),
+    )
+    for raw, expected in text_cases:
+      self.assertEqual(scrub_sensitive_text(raw), expected)
+    self.assertEqual(
+        scrub_sensitive_data([begin, "ERROR\f", body]), ["[REDACTED]"]
+    )
+    self.assertEqual(
+        scrub_sensitive_data([begin + "\nERROR\f\n" + body + "\nINFO: done"]),
+        ["[REDACTED]\nINFO: done"],
+    )
+    label_before_begin = (
+        begin
+        + "\n"
+        + body
+        + "\nCertificate "
+        + begin
+        + "\n"
+        + body
+        + "\nINFO: done"
+    )
+    self.assertEqual(
+        scrub_sensitive_text(label_before_begin),
+        "[REDACTED]\nCertificate [REDACTED]\nINFO: done",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [begin, "Certificate " + begin, body, "INFO: done"]
+        ),
+        ["[REDACTED]", "Certificate [REDACTED]", "INFO: done"],
+    )
+
+  def test_pem_control_segment_scaling(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+
+    def one_line(count):
+      return begin + "\v" + "\v".join([body] * count) + "\vERROR: done"
+
+    out_small, dt_small = _timed_scrub_median_sec(
+        scrub_sensitive_text, one_line(25_000)
+    )
+    out_large, dt_large = _timed_scrub_median_sec(
+        scrub_sensitive_text, one_line(100_000)
+    )
+    self.assertEqual(out_small, "[REDACTED]\vERROR: done")
+    self.assertEqual(out_large, "[REDACTED]\vERROR: done")
+    self.assertLess(dt_large, 2.5)
+    self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
+
+  def test_pem_many_begins_reuse_tail_scan(self):
+    import analytics.trajectory_extractor as te_mod  # noqa: PLC0415
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    payload = begin * 40 + "\n" + (body + "\v") * 40 + "\n"
+    original = te_mod._scan_pem_truncated_tail_offset
+    with mock.patch.object(
+        te_mod, "_scan_pem_truncated_tail_offset", wraps=original
+    ) as scan:
+      te_mod.scrub_sensitive_data([payload])
+      self.assertLessEqual(scan.call_count, 1)
+      scan.reset_mock()
+      te_mod.scrub_sensitive_text(json.dumps([payload]))
+      self.assertLessEqual(scan.call_count, 1)
+
+  def test_pem_control_bare_word_matches_lf(self):
+    """A Base64-shaped word after a body segment is read as key text, as LF."""
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "RkFLRUtFWUJPRFlGQUtFS0VZQk9EWQ"
+    expected = "[REDACTED]\nfoo bar"
+    for sep in ("\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85"):
+      value = sep.join((begin + "\n" + body, "Restarting", "foo bar"))
+      with self.subTest(sep=ascii(sep)):
+        for actual in (
+            scrub_sensitive_text(value),
+            scrub_sensitive_data({"log": value})["log"],
+            scrub_sensitive_data([value])[0],
+            json.loads(scrub_sensitive_text(json.dumps([value])))[0],
+        ):
+          self.assertEqual(actual.replace(sep, "\n"), expected)
+
+  def test_pem_control_tiny_tail_stops_before_diagnostics(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    begin = "-----BEGIN PRIVATE KEY-----"
+    body = "MIIEOWIBAAKCAQEAabcdEFGH12345678"
+    expected_lines = "[REDACTED]\nRestarting\nfoo bar"
+    for label, footer in (
+        ("no_footer", ""),
+        ("partial_footer", "\n\n-----END PRIV"),
+    ):
+      raw = begin + "\n" + body + "\vAb" + footer + "\nRestarting\nfoo bar"
+      cases = (
+          ("text", scrub_sensitive_text(raw), expected_lines),
+          ("list", scrub_sensitive_data([raw]), [expected_lines]),
+          ("dict", scrub_sensitive_data({"log": raw}), {"log": expected_lines}),
+          (
+              "json_array",
+              json.loads(scrub_sensitive_text(json.dumps([raw]))),
+              [expected_lines],
+          ),
+      )
+      for shape, actual, expected in cases:
+        with self.subTest(footer=label, shape=shape):
+          self.assertEqual(actual, expected)
+
+    elements = [begin, body + "\vAb", "Restarting", "foo bar"]
+    self.assertEqual(
+        scrub_sensitive_data(elements), ["[REDACTED]", "Restarting", "foo bar"]
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(elements))),
+        ["[REDACTED]", "Restarting", "foo bar"],
+    )
+    elements_with_footer = [
+        begin,
+        body + "\vAb",
+        "",
+        "-----END PRIV",
+        "Restarting",
+        "foo bar",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(elements_with_footer),
+        ["[REDACTED]", "Restarting", "foo bar"],
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(elements_with_footer))),
+        ["[REDACTED]", "Restarting", "foo bar"],
+    )
+
+  def test_pem_numeric_status_tail_restoration(self):
+    from analytics.trajectory_extractor import extract_s3_outcome_first
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    kept_text = {
+        "lf_1": (
+            "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n1\n"
+            "make: *** [deploy] Error 1",
+            "[REDACTED]\n1\nmake: *** [deploy] Error 1",
+        ),
+        "lf_500": (
+            "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n500\nFatal error occurred",
+            "[REDACTED]\n500\nFatal error occurred",
+        ),
+        "crlf_404": (
+            "-----BEGIN PRIVATE KEY-----\r\nQUJDREVGa2V5\r\n404\r\n"
+            "Error: not found",
+            "[REDACTED]\r\n404\r\nError: not found",
+        ),
+    }
+    for label, (raw, expected) in kept_text.items():
+      with self.subTest(kept_text=label):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+    base = "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n"
+    hidden_diagnostics = (
+        "request completed",
+        "*** ERROR ***",
+        "Error " + ("x" * 195),
+        "request invalidated successfully",
+    )
+    for diagnostic in hidden_diagnostics:
+      with self.subTest(hidden_diagnostic_text=diagnostic[:24]):
+        self.assertEqual(
+            scrub_sensitive_text(base + "404\n" + diagnostic),
+            "[REDACTED]\n" + diagnostic,
+        )
+      with self.subTest(hidden_diagnostic_list=diagnostic[:24]):
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVGa2V5",
+                    "404",
+                    diagnostic,
+                ]
+            ),
+            ["[REDACTED]", diagnostic],
+        )
+
+    self.assertEqual(
+        scrub_sensitive_text(base + "101\nError: switching protocols"),
+        "[REDACTED]\n101\nError: switching protocols",
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGa2V5",
+                "101",
+                "Error: switching protocols",
+            ]
+        ),
+        ["[REDACTED]", "101", "Error: switching protocols"],
+    )
+
+    lone_cr = base.replace("\n", "\r") + "404\rError: not found"
+    self.assertEqual(
+        scrub_sensitive_text(lone_cr), "[REDACTED]\rError: not found"
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGa2V5",
+                "404\r",
+                "Error: not found",
+            ]
+        ),
+        ["[REDACTED]", "Error: not found"],
+    )
+
+    blank_line_text = {
+        "lf": (
+            base + "\n404\nError: not found",
+            "[REDACTED]\n404\nError: not found",
+        ),
+        "crlf": (
+            base.replace("\n", "\r\n") + "\r\n404\r\nError: not found",
+            "[REDACTED]\r\n404\r\nError: not found",
+        ),
+        "lf_two_blank_lines": (
+            base + "\n\n404\nError: not found",
+            "[REDACTED]\n404\nError: not found",
+        ),
+        "lf_whitespace_blank_line": (
+            base + " \t \n404\nError: not found",
+            "[REDACTED]\n404\nError: not found",
+        ),
+    }
+    for label, (raw, expected) in blank_line_text.items():
+      with self.subTest(blank_line_text=label):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+    self.assertEqual(
+        scrub_sensitive_data(
+            [
+                "-----BEGIN PRIVATE KEY-----",
+                "QUJDREVGa2V5",
+                "",
+                "404",
+                "Error: not found",
+            ]
+        ),
+        ["[REDACTED]", "404", "Error: not found"],
+    )
+    for label, blank_elements in (
+        ("two_blank_lines", ["", ""]),
+        ("whitespace_blank_line", [" \t "]),
+    ):
+      with self.subTest(blank_line_list=label):
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVGa2V5",
+                    *blank_elements,
+                    "404",
+                    "Error: not found",
+                ]
+            ),
+            ["[REDACTED]", "404", "Error: not found"],
+        )
+
+    diagnostic_suffixes = (
+        "RuntimeError: deploy stopped",
+        "ConnectionError: request stopped",
+        "java.lang.NullPointerException: request stopped",
+        "WorkerErrors: request stopped",
+        "TaskExceptions: request stopped",
+        "request failures detected",
+        "request warnings detected",
+        "request timeouts detected",
+    )
+    for diagnostic in diagnostic_suffixes:
+      with self.subTest(kept_diagnostic_text=diagnostic):
+        self.assertEqual(
+            scrub_sensitive_text(base + "500\n" + diagnostic),
+            "[REDACTED]\n500\n" + diagnostic,
+        )
+      with self.subTest(kept_diagnostic_list=diagnostic):
+        self.assertEqual(
+            scrub_sensitive_data(
+                [
+                    "-----BEGIN PRIVATE KEY-----",
+                    "QUJDREVGa2V5",
+                    "500",
+                    diagnostic,
+                ]
+            ),
+            ["[REDACTED]", "500", diagnostic],
+        )
+
+    kept_list = [
+        "-----BEGIN PRIVATE KEY-----",
+        "QUJDREVGa2V5",
+        "404",
+        "Error: not found",
+    ]
+    self.assertEqual(
+        scrub_sensitive_data(kept_list),
+        ["[REDACTED]", "404", "Error: not found"],
+    )
+    self.assertEqual(
+        scrub_sensitive_data(
+            {
+                "log": (
+                    "-----BEGIN PRIVATE KEY-----\nQUJDREVGa2V5\n500\n"
+                    "Fatal error occurred"
+                )
+            }
+        ),
+        {"log": "[REDACTED]\n500\nFatal error occurred"},
+    )
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(json.dumps(kept_list))),
+        ["[REDACTED]", "404", "Error: not found"],
+    )
+
+    pem_log = kept_text["lf_1"][0]
+    s3 = extract_s3_outcome_first(
+        {
+            "turns": [
+                {
+                    "events": [
+                        {
+                            "author": "agent",
+                            "content": {
+                                "role": "user",
+                                "parts": [
+                                    {
+                                        "function_response": {
+                                            "name": "deploy",
+                                            "response": {
+                                                "ok": False,
+                                                "error_code": "DEPLOY_FAILED",
+                                                "log": pem_log,
+                                            },
+                                        }
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    self.assertIn("log=[REDACTED] 1 make=*** deploy Error 1", s3)
+
+    still_hidden = {
+        "at_end": (base + "404", "[REDACTED]"),
+        "full_footer": (
+            base + "404\n-----END PRIVATE KEY-----\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "partial_footer": (
+            base + "404\n-----END PRIVATE\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "base64_word": (base + "404\nNotFound", "[REDACTED]\nNotFound"),
+        "quoted_diagnostic": (
+            base + '404\n"Error: not found"',
+            '[REDACTED]\n"Error: not found"',
+        ),
+        "password_line": (
+            base + "404\npassword=error secret",
+            "[REDACTED]\npassword=[REDACTED] secret",
+        ),
+        "token_line": (
+            base + "404\ntoken: invalid secret",
+            "[REDACTED]\ntoken: [REDACTED] secret",
+        ),
+        "four_digits": (
+            base + "1234\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "three_digits_600": (
+            base + "600\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "three_digits_999": (
+            base + "999\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "three_digits_012": (
+            base + "012\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "letters": (
+            base + "ABC\nError: not found",
+            "[REDACTED]\nError: not found",
+        ),
+        "escaped_json_fallback": (
+            "-----BEGIN PRIVATE KEY-----\\nQUJDREVGa2V5\\n404\\nError: not found",
+            "[REDACTED]\\nError: not found",
+        ),
+        "second_begin": (
+            base + "404\n-----BEGIN CERTIFICATE-----\nError: not found",
+            "[REDACTED]\n-----BEGIN CERTIFICATE-----\nError: not found",
+        ),
+        "blank_between": (
+            base + "404\n\nError: not found",
+            "[REDACTED]\n\nError: not found",
+        ),
+    }
+    for label, (raw, expected) in still_hidden.items():
+      with self.subTest(still_hidden=label):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+  def test_emoji_authorization_inputs_mask_tokens_and_keep_diagnostics(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    emoji_inputs = (
+        (
+            "Authorization🔑: Bearer\n  R21TOKEN; status=401",
+            ("R21TOKEN",),
+            ("status=401",),
+        ),
+        (
+            "Authorization: Bearer R21_LITERAL_TOKEN\\nstatus=401\\nKEEP",
+            ("R21_LITERAL_TOKEN",),
+            ("status=401", "KEEP"),
+        ),
+        (
+            "🔑 Credentials: [\n  'R21_FIRST_SECRET',\n  'R21_SECOND_SECRET'\n]"
+            "\nnext=KEEP",
+            ("R21_FIRST_SECRET", "R21_SECOND_SECRET"),
+            ("next=KEEP",),
+        ),
+        (
+            "auth_header😀: Authorization: Bearer\nError: CARD_EXPIRED",
+            (),
+            ("CARD_EXPIRED",),
+        ),
+        (
+            "Authorization🔑: Bearer\nR20WRAPTOKEN, next=KEEP",
+            ("R20WRAPTOKEN",),
+            ("next=KEEP",),
+        ),
+        (
+            "auth_header😀: Authorization: Bearer R20TOKA R20TOKB",
+            ("R20TOKA",),
+            (),
+        ),
+        (
+            "password😀: Authorization: Bearer abc R20PWSECRET",
+            ("abc",),
+            (),
+        ),
+        (
+            'payload🔑: "Authorization: Bearer tok123_AAA; extra_secret_BBB"',
+            ("tok123_AAA",),
+            (),
+        ),
+        (
+            'password🔑: "-----BEGIN PRIVATE KEY-----\n'
+            "MIIEvQ...SECRET_LINE_2\nstatus=CARD_EXPIRED\nnext=KEEP",
+            (),
+            ("CARD_EXPIRED", "next=KEEP"),
+        ),
+    )
+    for raw, masked_canaries, kept_diagnostics in emoji_inputs:
+      with self.subTest(emoji_input=raw[:40]):
+        actual = scrub_sensitive_text(raw)
+        for canary in masked_canaries:
+          self.assertNotIn(canary, actual)
+        for diagnostic in kept_diagnostics:
+          self.assertIn(diagnostic, actual)
+
+  def test_pem_numeric_status_tail_restoration_scales_and_handles_depth(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    deep = "payload😀: " + ("[" * 1200) + ("]" * 1200)
+    self.assertEqual(scrub_sensitive_text(deep), deep)
+
+    block = (
+        "-----BEGIN PRIVATE KEY-----\nbodyvalue012345\n404\nError: not found\n"
+    )
+    out_small, dt_small = _timed_scrub_median_sec(
+        scrub_sensitive_text, block * 250
+    )
+    out_large, dt_large = _timed_scrub_median_sec(
+        scrub_sensitive_text, block * 1000
+    )
+    self.assertEqual(out_small.count("\n404\n"), 250)
+    self.assertEqual(out_large.count("\n404\n"), 1000)
+    self.assertLess(dt_large, 2.0)
+    self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
 
 
 if __name__ == "__main__":

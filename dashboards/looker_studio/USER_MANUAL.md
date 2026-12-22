@@ -53,7 +53,7 @@ full ID.
 Open the configurator:
 **<https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/>**
 
-There is one field: the **fully qualified BQAA table ID**. Type it as
+There is one field: the **BigQuery event table ID**. Type it as
 `project.dataset.table`, or let one paste do it — paste **any of these**
 and the field fills itself:
 
@@ -135,10 +135,10 @@ If your BigQuery Conversational Analytics (BQCA) data agents log their turns
 with Prompt & Response Logging, create the dashboard over that logging table
 the same way:
 
-1. Open the configurator's BQCA page:
+1. Open the configurator's BigQuery Conversational Analytics page:
    **<https://googlecloudplatform.github.io/BigQuery-Agent-Analytics-SDK/bqca/>**
-   — or open the main configurator and choose **BQCA Prompt & Response
-   Logging** at the top of the page.
+   — or open the main configurator and choose **BigQuery Conversational
+   Analytics** at the top of the page.
 2. Enter the fully qualified ID of your logging table, for example
    `my-project.my_dataset.bqca_prompt_response_logs`.
 3. Continue with Step 2 and Step 3 above, including the Viewer's credentials
@@ -149,7 +149,7 @@ dataset.table**. On the BQCA page, **Copy setup link** produces a link that
 ends in `&profile=bqca`, so teammates who open it land on the BQCA page too.
 
 **What you get on BQCA.** The 1-click button opens your logging table in the
-**dedicated 7-page tool-free BQCA Looker Studio template**
+**dedicated 7-page BigQuery Conversational Analytics Looker Studio template**
 (`42e79a1f-a979-4de8-911f-80d5a99543d5`, data source alias `ds0`) built over
 `sql/bqca_events_v1.template.sql`. The report owner turned on public link
 sharing (anyone with the link) for this template on 2026-10-09, but the copy

@@ -25,7 +25,7 @@ image_uri         = "us-central1-docker.pkg.dev/your-project/bqaa/periodic-mater
 #                                         #        not compatible with extraction_mode = "compiled-only"
 # extraction_mode       = "ai-fallback"   # or "compiled-only"
 # endpoint              = ""               # AI.GENERATE model (BQAA_ENDPOINT); e.g. "gemini-3.5-flash";
-#                                         #        "" → runtime default gemini-2.5-flash
+#                                         #        "" → installed SDK default
 # max_retries           = 2
 # max_session_age_hours = 24              # null → orphan watchdog disabled
 # single_sa             = false           # true → combined bqaa-periodic-sa identity

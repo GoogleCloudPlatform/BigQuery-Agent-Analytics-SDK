@@ -41,6 +41,17 @@ _ERROR_PREDICATE = (
     " OR UPPER({p}status) = 'ERROR'"
 )
 
+# Token counts come from content.usage, which the typed views expose as
+# usage_*_tokens. A row without it falls back to attributes.usage_metadata:
+# first the direct logger's key, then the Gemini API's. COALESCE takes the
+# first value present, so a row that carries more than one shape counts once.
+# The Grafana dashboard's token sums use the same fallback.
+_USAGE_METADATA_KEYS = {
+    "prompt": ("prompt_tokens", "prompt_token_count"),
+    "completion": ("completion_tokens", "candidates_token_count"),
+    "total": ("total_tokens", "total_token_count"),
+}
+
 
 # ------------------------------------------------------------------ #
 # SQL builders (pure)                                                  #
@@ -113,6 +124,46 @@ def _scope(alias: str = "", *, event_type: bool = False) -> str:
       f" OR {p}session_id IN UNNEST(@session_ids))"
   )
   return "\n".join(clauses)
+
+
+def _view_token_sum(kind: str) -> str:
+  """Renders the summed token count of one kind over a typed LLM view.
+
+  Args:
+    kind: ``prompt``, ``completion`` or ``total``.
+
+  Returns:
+    An unaliased ``IFNULL(SUM(COALESCE(...)), 0)`` SQL expression.
+  """
+  logger_key, gemini_key = _USAGE_METADATA_KEYS[kind]
+  return (
+      f"IFNULL(SUM(COALESCE(usage_{kind}_tokens,\n"
+      f"    SAFE_CAST(JSON_VALUE(usage_metadata, '$.{logger_key}') AS INT64),\n"
+      f"    SAFE_CAST(JSON_VALUE(usage_metadata, '$.{gemini_key}') AS INT64)))"
+      ", 0)"
+  )
+
+
+def _raw_token_count(kind: str) -> str:
+  """Renders one event's token count of one kind from the raw events table.
+
+  The raw table has no typed usage columns, so this reads content.usage
+  directly and falls back to attributes.usage_metadata the same way.
+
+  Args:
+    kind: ``prompt`` or ``completion``.
+
+  Returns:
+    An unaliased ``COALESCE(...)`` SQL expression.
+  """
+  logger_key, gemini_key = _USAGE_METADATA_KEYS[kind]
+  return (
+      f"COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.{kind}') AS INT64),\n"
+      "      SAFE_CAST(JSON_VALUE(attributes,"
+      f" '$.usage_metadata.{logger_key}') AS INT64),\n"
+      "      SAFE_CAST(JSON_VALUE(attributes,"
+      f" '$.usage_metadata.{gemini_key}') AS INT64))"
+  )
 
 
 def build_filter_options_sql(refs: TableRefs, window: Window) -> str:
@@ -301,7 +352,8 @@ LIMIT {int(limit)}
 def build_llm_tokens_over_time_sql(refs: TableRefs, window: Window) -> str:
   """Builds the SQL query for prompt and completion tokens per bucket.
 
-  Missing usage telemetry degrades to 0 rather than dropping the bucket.
+  Missing usage telemetry degrades to 0 rather than dropping the bucket, and
+  a row without content.usage falls back to attributes.usage_metadata.
 
   Args:
     refs: Validated BigQuery table references.
@@ -313,9 +365,9 @@ def build_llm_tokens_over_time_sql(refs: TableRefs, window: Window) -> str:
   return f"""
 SELECT
   TIMESTAMP_TRUNC(timestamp, {window.bucket}) AS bucket,
-  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,
-  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,
-  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens
+  {_view_token_sum("prompt")} AS prompt_tokens,
+  {_view_token_sum("completion")} AS completion_tokens,
+  {_view_token_sum("total")} AS total_tokens
 FROM {refs.view("llm_responses")}
 WHERE {time_bounds(window)}
 {_scope()}
@@ -354,7 +406,8 @@ ORDER BY bucket
 def build_tokens_by_model_sql(refs: TableRefs, window: Window) -> str:
   """Builds the SQL query for token totals per model.
 
-  Rows without a model group under "unknown".
+  Rows without a model group under "unknown". A row without content.usage
+  falls back to attributes.usage_metadata for its token counts.
 
   Args:
     refs: Validated BigQuery table references.
@@ -366,9 +419,9 @@ def build_tokens_by_model_sql(refs: TableRefs, window: Window) -> str:
   return f"""
 SELECT
   IFNULL(model_version, 'unknown') AS model,
-  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,
-  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,
-  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens,
+  {_view_token_sum("prompt")} AS prompt_tokens,
+  {_view_token_sum("completion")} AS completion_tokens,
+  {_view_token_sum("total")} AS total_tokens,
   COUNT(*) AS responses
 FROM {refs.view("llm_responses")}
 WHERE {time_bounds(window)}
@@ -384,7 +437,9 @@ def build_llm_calls_total_sql(refs: TableRefs, window: Window) -> str:
   Calls are counted per span, not per row: a streaming installation
   records one LLM_RESPONSE per chunk, so COUNT(*) would report chunks as
   calls. ``trace_id``/``span_id`` are nullable and CONCAT of a NULL is
-  NULL, so rows carrying no span key are added back one per row.
+  NULL, so rows carrying no span key are added back one per row. A row
+  without content.usage falls back to attributes.usage_metadata for its
+  token counts.
 
   Args:
     refs: Validated BigQuery table references.
@@ -397,9 +452,9 @@ def build_llm_calls_total_sql(refs: TableRefs, window: Window) -> str:
 SELECT
   COUNT(DISTINCT CONCAT(trace_id, '|', span_id))
     + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls,
-  IFNULL(SUM(usage_prompt_tokens), 0) AS prompt_tokens,
-  IFNULL(SUM(usage_completion_tokens), 0) AS completion_tokens,
-  IFNULL(SUM(usage_total_tokens), 0) AS total_tokens
+  {_view_token_sum("prompt")} AS prompt_tokens,
+  {_view_token_sum("completion")} AS completion_tokens,
+  {_view_token_sum("total")} AS total_tokens
 FROM {refs.view("llm_responses")}
 WHERE {time_bounds(window)}
 {_scope()}
@@ -465,7 +520,8 @@ def build_tool_errors_sql(refs: TableRefs, window: Window, limit: int) -> str:
 
   UNION ALL rather than DISTINCT: when one logical failure emits both a
   TOOL_ERROR and an error-status TOOL_COMPLETED, both telemetry records
-  are real and both are kept.
+  are real and both are kept. tool_name and error_message follow the
+  timestamp so a narrow table shows them before agent and session_id.
 
   Args:
     refs: Validated BigQuery table references.
@@ -478,10 +534,10 @@ def build_tool_errors_sql(refs: TableRefs, window: Window, limit: int) -> str:
   return f"""
 SELECT
   timestamp,
-  agent,
-  session_id,
   tool_name,
-  error_message
+  error_message,
+  agent,
+  session_id
 FROM {refs.view("tool_errors")}
 WHERE {time_bounds(window)}
 {_scope()}
@@ -490,10 +546,10 @@ UNION ALL
 
 SELECT
   timestamp,
-  agent,
-  session_id,
   tool_name,
-  error_message
+  error_message,
+  agent,
+  session_id
 FROM {refs.view("tool_completions")}
 WHERE {time_bounds(window)}
 {_scope()}
@@ -517,7 +573,8 @@ def build_recent_sessions_sql(
 
   The consequence is that these columns cover every event the session has
   in the window, including events the filters excluded, so they will not
-  sum to the Overview stats.
+  sum to the Overview stats. Token counts read content.usage and fall back
+  to attributes.usage_metadata, as the typed views' token sums do.
 
   Args:
     refs: Validated BigQuery table references.
@@ -541,10 +598,12 @@ SELECT
   COUNT(*) AS session_events_in_window,
   COUNTIF({err}) AS session_errors_in_window,
   IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',
-    SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64), NULL)), 0)
+    {_raw_token_count("prompt")},
+    NULL)), 0)
     AS session_input_tokens_in_window,
   IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',
-    SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64), NULL)), 0)
+    {_raw_token_count("completion")},
+    NULL)), 0)
     AS session_output_tokens_in_window
 FROM {refs.events}
 WHERE {time_bounds(window)}
@@ -573,7 +632,10 @@ def build_trace_detail_sql(refs: TableRefs, window: Window, limit: int) -> str:
   chronologically.
 
   COALESCE(model, model_version): ``model`` is on LLM_REQUEST attributes,
-  ``model_version`` on LLM_RESPONSE — one column covers both.
+  ``model_version`` on LLM_RESPONSE — one column covers both. The readable
+  columns come first and the identifiers last (trace_id, and otel_trace_id
+  when the producer writes attributes.otel), so a narrow table keeps the
+  readable ones in view.
 
   Args:
     refs: Validated BigQuery table references.
@@ -589,9 +651,6 @@ SELECT
   session_id,
   event_type,
   agent,
-  invocation_id,
-  span_id,
-  parent_span_id,
   status,
   COALESCE(
     JSON_VALUE(attributes, '$.model'),
@@ -599,7 +658,12 @@ SELECT
   ) AS model,
   JSON_VALUE(content, '$.tool') AS tool_name,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,
-  error_message
+  error_message,
+  trace_id,
+  span_id,
+  parent_span_id,
+  invocation_id,
+  JSON_VALUE(attributes, '$.otel.trace_id') AS otel_trace_id
 FROM {refs.events}
 WHERE {time_bounds(window)}
 {_scope(event_type=True)}

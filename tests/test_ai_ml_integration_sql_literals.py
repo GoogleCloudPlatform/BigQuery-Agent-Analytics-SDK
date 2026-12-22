@@ -34,12 +34,13 @@ import pytest
 from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
 from bigquery_agent_analytics.ai_ml_integration import BigQueryAIClient
 from bigquery_agent_analytics.ai_ml_integration import EmbeddingSearchClient
+from tests.test_judge_sql_literals import _CONNECTION_PAYLOADS
 from tests.test_judge_sql_literals import _ENDPOINT_PAYLOADS
 from tests.test_judge_sql_literals import _LEGACY_MODEL_PAYLOADS
 from tests.test_judge_sql_literals import _token_after
 
 # What follows the endpoint literal in both AI.GENERATE queries.
-_THEN_MODEL_PARAMS = ",\n    model_params => JSON '"
+_THEN_MODEL_PARAMS = ",\n        model_params => JSON '"
 
 
 def _batch_evaluator(bq, **options):
@@ -76,8 +77,21 @@ def _generate_with_call_endpoint(bq, value):
   asyncio.run(_ai_client(bq).generate_text("hello", endpoint=value))
 
 
+def _generate_with_client_connection(bq, value):
+  asyncio.run(_ai_client(bq, connection_id=value).generate_text("hello"))
+
+
+def _generate_with_call_connection(bq, value):
+  asyncio.run(_ai_client(bq).generate_text("hello", connection_id=value))
+
+
 def _embed_with_endpoint(bq, value):
   ai = _ai_client(bq, embedding_endpoint=value)
+  asyncio.run(ai.generate_embeddings(["hello"]))
+
+
+def _embed_with_connection(bq, value):
+  ai = _ai_client(bq, connection_id=value)
   asyncio.run(ai.generate_embeddings(["hello"]))
 
 
@@ -88,6 +102,11 @@ def _embed_with_model(bq, value):
 
 def _index_with_endpoint(bq, value):
   search = _search_client(bq, embedding_endpoint=value)
+  asyncio.run(search.build_embeddings_index())
+
+
+def _index_with_connection(bq, value):
+  search = _search_client(bq, connection_id=value)
   asyncio.run(search.build_embeddings_index())
 
 
@@ -141,13 +160,37 @@ _ENDPOINT_SINKS = {
 _MODEL_SINKS = {
     "generate_embeddings-embedding_model": (
         _embed_with_model,
-        ",\n      STRUCT(content AS content)\n",
+        ",\n    (SELECT content FROM UNNEST(@texts) as content)\n",
         "my-project.my_dataset.text_embedding",
     ),
     "build_embeddings_index-embedding_model": (
         _index_with_model,
-        ",\n      STRUCT(JSON_EXTRACT_SCALAR(e.content, ",
+        ",\n    (\n      SELECT\n        e.session_id,\n",
         "example.com:my-project.my_dataset.text_embedding",
+    ),
+}
+
+# Each way a connection reaches an AI function's single-quoted literal.
+_CONNECTION_SINKS = {
+    "generate_text-client_connection": (
+        _generate_with_client_connection,
+        ",\n        model_params => JSON '",
+        "my-project.us.connection",
+    ),
+    "generate_text-call_connection": (
+        _generate_with_call_connection,
+        ",\n        model_params => JSON '",
+        "my-project.us.connection",
+    ),
+    "generate_embeddings-connection": (
+        _embed_with_connection,
+        "\n    ).result AS embedding\n",
+        "my-project.us.connection",
+    ),
+    "build_embeddings_index-connection": (
+        _index_with_connection,
+        "\n    ).result as embedding\n",
+        "my-project.us.connection",
     ),
 }
 
@@ -207,11 +250,37 @@ class TestModelReferences:
     assert f"MODEL `{valid}`{then}" in sql
 
 
+@pytest.mark.parametrize(
+    "send,then,valid",
+    list(_CONNECTION_SINKS.values()),
+    ids=list(_CONNECTION_SINKS),
+)
+class TestConnectionLiterals:
+  """``connection_id => '...'`` stays one string literal."""
+
+  @pytest.mark.parametrize(
+      "connection_id",
+      list(_CONNECTION_PAYLOADS.values()),
+      ids=list(_CONNECTION_PAYLOADS),
+  )
+  def test_connection_stays_one_string_literal(
+      self, send, then, valid, connection_id
+  ):
+    sql = _sent_sql(send, connection_id)
+    value, end = _token_after(sql, "connection_id => ")
+    assert value == connection_id.strip()
+    assert sql[end:].startswith(then)
+
+  def test_valid_connection_renders_unchanged(self, send, then, valid):
+    sql = _sent_sql(send, valid)
+    assert f"connection_id => '{valid}'{then}" in sql
+
+
 def test_batch_evaluator_audit_payload_renders_escaped():
   sql = _sent_sql(
       _evaluate_with_endpoint, _ENDPOINT_PAYLOADS["quote_adds_argument"]
   )
   assert (
-      "\n    endpoint => 'gemini-2.5-flash\\', request_type => \\'SHARED',"
-      "\n    model_params => JSON '"
+      "\n        endpoint => 'gemini-2.5-flash\\', request_type => \\'SHARED',"
+      "\n        model_params => JSON '"
   ) in sql

@@ -72,7 +72,7 @@ test("tool stats include separate TOOL_ERROR failure events", () => {
 
 test("model comparison includes canonical LLM_ERROR events and exact sums", () => {
   assert.match(sql.models, /'LLM_RESPONSE', 'LLM_ERROR'/);
-  assert.ok(sql.models.includes(ERROR_EXPR), "models must use the canonical error predicate");
+  assert.ok(sql.models.includes(`${ERROR_EXPR} AS failed,`), "models must use the canonical error predicate");
   // latency/token averages must come from successful responses only
   assert.match(sql.models, /IF\(event_type = 'LLM_RESPONSE'/);
   // cost needs exact sums, never average × attempts
@@ -160,15 +160,34 @@ test("error-traces query is parameterized and errors-only", () => {
 
 // ---- fresh-review fixes: canonical errors, budget, delegation, sessions
 
-import { ERROR_EXPR, splitBudget } from "../src/queries.js";
+import { ERROR_EXPR, isErrorEvent, splitBudget } from "../src/queries.js";
+
+test("trace errors match the SQL message, status and event signals (#636)", () => {
+  for (const message of [null, "", "  ", " <NA> ", "NaN", "nat", " NONE ", "Null",
+    "\u0085None\u0085", "\uFEFFNone\uFEFF", "none!", "null pointer", "0"]) {
+    const meaningful = ["\uFEFFNone\uFEFF", "none!", "null pointer", "0"].includes(message);
+    for (const [event_type, status, expected] of [
+      ["TOOL_COMPLETED", "OK", meaningful],
+      ["LLM_RESPONSE", null, meaningful],
+      ["TOOL_ERROR", "OK", true],
+      ["LLM_RESPONSE", "ERROR", true],
+    ]) {
+      assert.equal(isErrorEvent({ event_type, status, error_message: message }), expected, JSON.stringify({ event_type, status, message }));
+    }
+  }
+});
 
 test("one canonical error predicate is used on every surface (#10)", () => {
-  assert.match(ERROR_EXPR, /status = 'ERROR'/);
-  assert.match(ERROR_EXPR, /ENDS_WITH\(event_type, '_ERROR'\)/);
-  assert.match(ERROR_EXPR, /error_message IS NOT NULL/);
-  for (const section of ["overview", "timeseries", "tools", "models"]) {
-    assert.ok(sql[section].includes(ERROR_EXPR), `${section} must use ERROR_EXPR`);
+  // Match the SDK's null-safe ERROR_SQL_PREDICATE, including blank and placeholder messages (#636).
+  assert.equal(
+    ERROR_EXPR,
+    "(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE))",
+  );
+  for (const section of ["overview", "timeseries"]) {
+    assert.ok(sql[section].includes(`COUNTIF(${ERROR_EXPR}) AS errors,`), `${section} must count errors`);
   }
+  assert.ok(sql.tools.includes(`${ERROR_EXPR} AS failed`));
+  assert.ok(sql.models.includes(`${ERROR_EXPR} AS failed,`));
   assert.ok(buildErrorTracesSql("`p.d.t`").includes(ERROR_EXPR));
   assert.ok(WIDGET_MEASURES.errors.sql.includes(ERROR_EXPR));
   assert.ok(WIDGET_MEASURES.tool_failures.sql.includes(ERROR_EXPR));
@@ -248,24 +267,20 @@ test("token denominators use responses, never attempts (#2-r16)", () => {
 import { SUCCESSFUL_LLM_RESPONSE_EXPR } from "../src/queries.js";
 
 test("success metrics exclude errored LLM_RESPONSE rows (#1-r17)", () => {
-  // null-safe: OK, NULL-status-without-error pass; ERROR status or an
-  // error_message fail — the predicate is the single source of truth
-  assert.match(SUCCESSFUL_LLM_RESPONSE_EXPR, /COALESCE\(status, 'OK'\) != 'ERROR'/);
-  assert.match(SUCCESSFUL_LLM_RESPONSE_EXPR, /error_message IS NULL/);
+  assert.equal(SUCCESSFUL_LLM_RESPONSE_EXPR, `(event_type = 'LLM_RESPONSE' AND NOT ${ERROR_EXPR})`);
   const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
   // the response count, latency quantiles, and latency population all use it
-  assert.match(sections.timeseries, /COUNTIF\(\(event_type = 'LLM_RESPONSE' AND COALESCE\(status, 'OK'\) != 'ERROR' AND error_message IS NULL\)\) AS llm_responses/);
+  assert.ok(sections.timeseries.includes(`COUNTIF(${SUCCESSFUL_LLM_RESPONSE_EXPR}) AS llm_responses`));
   assert.ok(!/WHERE event_type = 'LLM_RESPONSE' AND/.test(sections.latency), "latency population is successful-only");
-  assert.match(sections.latency, /COALESCE\(status, 'OK'\) != 'ERROR'/);
+  assert.ok(sections.latency.includes(SUCCESSFUL_LLM_RESPONSE_EXPR));
   // token SUMS deliberately remain billed (all response rows) — cost truth
   assert.match(sections.timeseries, /IF\(event_type = 'LLM_RESPONSE',\n\s+COALESCE\(CAST/);
 });
 
 test("error samples aggregate only error rows (#2-r17)", () => {
   const sql = buildErrorTracesSql("`p.d.t`");
-  const sampleAgg = sql.slice(sql.indexOf("sample_errors") - 400, sql.indexOf("sample_errors"));
-  assert.match(sampleAgg, /STRING_AGG\(DISTINCT IF\(/, "the aggregate is gated per-row");
-  assert.match(sampleAgg, /status = 'ERROR'/, "gated on the canonical error predicate");
+  assert.ok(sql.includes(`STRING_AGG(DISTINCT IF(${ERROR_EXPR},`));
+  assert.ok(sql.includes("SUBSTR(IF(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), error_message, event_type)"));
   // agents/counts still aggregate over the WHOLE trace (membership subquery intact)
   assert.match(sql, /STRING_AGG\(DISTINCT agent LIMIT 5\)/);
 });
@@ -278,8 +293,8 @@ test("token averages use successful numerators; sums stay billed (#1-r18)", () =
   // 1,100 by 1 response, not 2,050 by 1
   assert.match(sections.timeseries, /AS ok_prompt_tokens/);
   assert.match(sections.timeseries, /AS ok_completion_tokens/);
-  const okAgg = sections.timeseries.slice(sections.timeseries.indexOf("ok_prompt_tokens") - 300, sections.timeseries.indexOf("ok_prompt_tokens"));
-  assert.match(okAgg, /COALESCE\(status, 'OK'\) != 'ERROR'/, "ok sums are gated on the success predicate");
+  const okPrompt = `SUM(IF(${SUCCESSFUL_LLM_RESPONSE_EXPR}, COALESCE(CAST(${PROMPT_TOK_EXPR} AS INT64), 0), 0)), 0) AS ok_prompt_tokens`;
+  assert.ok(sections.timeseries.replace(/\s+/g, " ").includes(okPrompt), "ok sums are gated on the success predicate");
   // model token AVERAGES read the ok columns; the billed SUMS remain
   assert.match(sections.models, /AVG\(ok_total_tokens\)/);
   assert.match(sections.models, /AVG\(ok_prompt_tokens\)/);
@@ -335,7 +350,7 @@ test("status=ERROR matches canonical errors; status=OK excludes them (#3-r20)", 
   // a TOOL_ERROR row with a NULL status column MUST match: the predicate
   // covers event type, status, and error_message — not the raw column
   assert.match(err.sql, /ENDS_WITH\(event_type, '_ERROR'\)/);
-  assert.match(err.sql, /error_message IS NOT NULL/);
+  assert.ok(err.sql.includes(ERROR_EXPR));
   const ok = buildWidgetSql("`p.d.t`", { measure: "tool_calls", dimension: "tool", filters: { status: "OK" } });
   // #2(r21): NOT(NULL) is NULL in GoogleSQL — OK must be the NULL-SAFE
   // complement so OK + ERROR covers the whole population
@@ -387,7 +402,14 @@ test("cost truncation is measured, not inferred (#1-r22)", () => {
   assert.match(sections.cost_buckets, new RegExp(`LIMIT ${COST_BUCKETS_ROW_LIMIT + 1}`));
 });
 
-import { applyModelBound, MODELS_ROW_LIMIT } from "../src/queries.js";
+import {
+  applyModelBound,
+  MODELS_ROW_LIMIT,
+  extractToolStats,
+  extractLatencyStats,
+  extractHitlStats,
+  extractDelegationStats,
+} from "../src/queries.js";
 
 test("model breakdown is bounded with measured overflow (#4-r24)", () => {
   const rows = (n) => Array.from({ length: n }, (_, i) => ({ model_id: `m${i}` }));
@@ -397,4 +419,378 @@ test("model breakdown is bounded with measured overflow (#4-r24)", () => {
   assert.equal(over.rows.length, MODELS_ROW_LIMIT);
   const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
   assert.match(sections.models, new RegExp(`LIMIT ${MODELS_ROW_LIMIT + 1}`), "cap+1 makes overflow observable");
+});
+
+// ---- #636: pre-LIMIT totals and HITL 1-to-1 chronological pairing
+
+test("capped sections compute window totals before LIMIT 30 (#636)", () => {
+  const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
+  assert.match(sections.tools, /SUM\(total_calls\) OVER \(\) AS _window_total_calls/);
+  assert.match(sections.tools, /SUM\(failures\) OVER \(\) AS _window_total_failures/);
+  assert.match(sections.tools, /COUNT\(\*\) OVER \(\) AS _window_total_groups/);
+  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC\) AS _window_slowest_tool/);
+  assert.match(sections.tools, /MAX\(p95_latency_ms\) OVER \(\) AS _window_slowest_p95_ms/);
+  assert.match(sections.tools, /SAFE_DIVIDE\(COUNTIF\(failed\), COUNT\(\*\)\) AS fail_rate_ratio/);
+  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC\) AS _window_worst_tool/);
+  assert.match(sections.tools, /ROUND\(MAX\(fail_rate_ratio\) OVER \(\) \* 100, 2\) AS _window_worst_fail_rate_pct/);
+  assert.match(sections.tools, /FIRST_VALUE\(total_calls\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC\) AS _window_worst_tool_calls/);
+  assert.match(sections.latency, /SUM\(calls\) OVER \(\) AS _window_total_calls/);
+  assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_total_ms\) OVER \(\), SUM\(latency_samples\) OVER \(\)\), 0\) AS _window_avg_total_ms/);
+  assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_ttft_ms\) OVER \(\), SUM\(ttft_samples\) OVER \(\)\), 0\) AS _window_avg_ttft_ms/);
+  assert.match(sections.latency, /COUNT\(\*\) OVER \(\) AS _window_total_groups/);
+  assert.match(sections.hitl, /SUM\(total_requests\) OVER \(\) AS _window_total_requests/);
+  assert.match(sections.hitl, /SUM\(completed\) OVER \(\) AS _window_total_completed/);
+  assert.match(sections.hitl, /COUNT\(\*\) OVER \(\) AS _window_total_groups/);
+  assert.match(sections.delegation, /SUM\(delegation_count\) OVER \(\) AS _window_total_delegations/);
+  assert.match(sections.delegation, /COUNT\(\*\) OVER \(\) AS _window_total_pairs/);
+});
+
+test("extract*Stats preserves pre-LIMIT totals and strips internal _window_* columns (#636)", () => {
+  const toolRes = extractToolStats([
+    {
+      tool_name: "busy_tool",
+      tool_origin: "builtin",
+      total_calls: 100,
+      failures: 0,
+      fail_rate_pct: 0,
+      avg_latency_ms: 100,
+      p95_latency_ms: 200,
+      _window_total_calls: 103,
+      _window_total_failures: 3,
+      _window_total_groups: 31,
+      _window_slowest_tool: "tail_slow_tool",
+      _window_slowest_p95_ms: 8500,
+      _window_worst_tool: "tail_failing_tool",
+      _window_worst_fail_rate_pct: 100,
+      _window_worst_tool_calls: 3,
+    },
+  ]);
+  assert.equal(toolRes.totals.total_calls, 103);
+  assert.equal(toolRes.totals.failures, 3);
+  assert.equal(toolRes.totals.total_groups, 31);
+  assert.equal(toolRes.totals.slowest_tool, "tail_slow_tool");
+  assert.equal(toolRes.totals.slowest_p95_ms, 8500);
+  assert.equal(toolRes.totals.worst_tool, "tail_failing_tool");
+  assert.equal(toolRes.totals.worst_fail_rate_pct, 100);
+  assert.equal(toolRes.totals.worst_tool_calls, 3);
+  assert.ok(!Object.keys(toolRes.rows[0]).some((k) => k.startsWith("_window_")), "internal columns must be stripped");
+
+  const latRes = extractLatencyStats([
+    {
+      agent: "a", model_id: "m", calls: 10, latency_samples: 10, ttft_samples: 10,
+      avg_total_ms: 500, avg_ttft_ms: 100, p50_total_ms: 400, p95_total_ms: 900, p99_total_ms: 1200,
+      _window_total_calls: 400, _window_avg_total_ms: 280, _window_avg_ttft_ms: 65, _window_total_groups: 35,
+    },
+  ]);
+  assert.deepEqual(latRes.totals, { total_calls: 400, avg_total_ms: 280, avg_ttft_ms: 65, total_groups: 35 });
+  assert.ok(!Object.keys(latRes.rows[0]).some((k) => k.startsWith("_window_")));
+
+  const hitlRes = extractHitlStats([
+    {
+      agent: "a", request_type: "CONFIRMATION", total_requests: 5, completed: 4, avg_wait_sec: 10, max_wait_sec: 20,
+      _window_total_requests: 40, _window_total_completed: 25, _window_total_groups: 32,
+    },
+  ]);
+  assert.deepEqual(hitlRes.totals, { total_requests: 40, completed: 25, total_groups: 32 });
+  assert.ok(!Object.keys(hitlRes.rows[0]).some((k) => k.startsWith("_window_")));
+
+  const delRes = extractDelegationStats([
+    {
+      parent_agent: "p", child_agent: "c", delegation_count: 10, unique_traces: 5,
+      _window_total_delegations: 99, _window_total_pairs: 33,
+    },
+  ]);
+  assert.deepEqual(delRes.totals, { total_delegations: 99, total_pairs: 33 });
+  assert.ok(!Object.keys(delRes.rows[0]).some((k) => k.startsWith("_window_")));
+});
+
+test("HITL pairing enforces 1-to-1 chronological matching and filters agent only after pairing (#636)", () => {
+  const sections = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false });
+  assert.match(sections.hitl, /WITH raw_hitl AS \(/);
+  assert.match(sections.hitl, /valid_completions AS \(/);
+  assert.match(sections.hitl, /prev_balance > CASE WHEN prev_min_raw < 0 THEN prev_min_raw ELSE 0 END/);
+  assert.match(sections.hitl, /AND r\.seq = c\.seq/);
+  assert.match(sections.hitl, /AND c\.completion_time >= r\.request_time/);
+  assert.ok(!sections.hitl.includes("@agent"), "unfiltered HITL must not reference @agent");
+  // Every scan keeps the partition predicate
+  const scans = sections.hitl.split("FROM `p.d.t`").length - 1;
+  const bounds = sections.hitl.split("timestamp BETWEEN @start AND @end").length - 1;
+  assert.equal(scans, 1, "HITL pairing reads agent_events in a single partition-bounded scan");
+  assert.equal(bounds, scans, "every HITL table scan must carry the partition predicate");
+
+  // Agent-filtered HITL must pair over the full window first, then filter r.agent = @agent before grouping.
+  const filtered = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: true }).hitl;
+  const rawHitlBody = filtered.slice(filtered.indexOf("WITH raw_hitl AS"), filtered.indexOf("ordered AS"));
+  assert.ok(!rawHitlBody.includes("@agent"), "raw_hitl must not filter by @agent before pairing");
+  const joinIdx = filtered.indexOf("LEFT JOIN valid_completions c");
+  const filterIdx = filtered.indexOf("WHERE r.agent = @agent");
+  const groupIdx = filtered.indexOf("GROUP BY r.agent, r.request_type");
+  assert.ok(joinIdx > 0 && filterIdx > joinIdx && groupIdx > filterIdx, "r.agent = @agent must run after LEFT JOIN and before GROUP BY");
+});
+
+import { DatabaseSync } from "node:sqlite";
+
+function runHitlSqlAgainstRows(events, opts = {}) {
+  const { start = "2026-08-06T00:00:00Z", end = "2026-08-07T00:00:00Z", agent = null } =
+    typeof opts === "string" ? { start: opts } : opts;
+  const db = new DatabaseSync(":memory:");
+  db.function("REGEXP_EXTRACT", (str, pattern) => {
+    if (str == null || pattern == null) return null;
+    const m = new RegExp(String(pattern)).exec(String(str));
+    return m ? (m[1] ?? m[0]) : null;
+  });
+  db.function("TIMESTAMP_DIFF_SEC", (a, b) => {
+    if (a == null || b == null) return null;
+    return Math.trunc((Date.parse(String(a)) - Date.parse(String(b))) / 1000);
+  });
+  db.exec(`
+    CREATE TABLE agent_events (
+      session_id TEXT,
+      invocation_id TEXT,
+      agent TEXT,
+      event_type TEXT,
+      timestamp TEXT
+    );
+  `);
+  const ins = db.prepare(
+    "INSERT INTO agent_events (session_id, invocation_id, agent, event_type, timestamp) VALUES (?, ?, ?, ?, ?)",
+  );
+  for (const e of events) {
+    ins.run(e.session_id ?? null, e.invocation_id ?? null, e.agent ?? null, e.event_type, e.timestamp);
+  }
+  const agentFilter = agent != null;
+  const rawSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter }).hitl;
+  // Translate only BigQuery-only syntax tokens while executing the actual CTEs and window logic.
+  const sqliteSql = rawSql
+    .replaceAll("`p.d.t`", "agent_events")
+    .replaceAll("r'^HITL_([A-Z]+)_'", "'^HITL_([A-Z]+)_'")
+    .replace(/COUNTIF\(([^)]+)\)/g, "SUM(CASE WHEN $1 THEN 1 ELSE 0 END)")
+    .replace(/TIMESTAMP_DIFF\(([^,]+),\s*([^,]+),\s*SECOND\)/g, "TIMESTAMP_DIFF_SEC($1, $2)")
+    .replaceAll("@start", ":start")
+    .replaceAll("@end", ":end")
+    .replaceAll("@agent", ":agent");
+  try {
+    const params = agentFilter ? { start, end, agent } : { start, end };
+    return db.prepare(sqliteSql).all(params);
+  } finally {
+    db.close();
+  }
+}
+
+test("HITL SQL result-based pairing handles retries, duplicates, predating completions, NULL keys, and >30 groups (#636)", () => {
+  const ts = (sec) => new Date(Date.parse("2026-08-06T00:00:00Z") + sec * 1000).toISOString();
+
+  // 1. Retried duplicate completion at same timestamp (PR #948 review repro):
+  //    R@10s, C@12s, C@12s (retry), R@30s, C@35s -> 2 of 2 completed (avg 3.5s, max 5s)
+  const retrySame = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST_COMPLETED", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST_COMPLETED", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(30) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(35) },
+  ]);
+  assert.equal(retrySame.length, 1);
+  assert.equal(retrySame[0].total_requests, 2);
+  assert.equal(retrySame[0].completed, 2, "retried completion for req 1 must not consume req 2's ordinal");
+  assert.equal(retrySame[0].avg_wait_sec, 3.5);
+  assert.equal(retrySame[0].max_wait_sec, 5);
+
+  // 2. Retried completion at a later timestamp before req 2: R@10s, C@12s, C@15s, R@30s, C@35s -> 2 of 2
+  const retryLater = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(15) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_REQUEST", timestamp: ts(30) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(35) },
+  ]);
+  assert.equal(retryLater[0].total_requests, 2);
+  assert.equal(retryLater[0].completed, 2);
+  assert.equal(retryLater[0].avg_wait_sec, 3.5);
+
+  // 3. Two requests, one completion: R@10s, R@20s, C@25s -> 1 of 2 (never 2 of 2)
+  const twoReqOneComp = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(20) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+  ]);
+  assert.equal(twoReqOneComp[0].total_requests, 2);
+  assert.equal(twoReqOneComp[0].completed, 1);
+  assert.equal(twoReqOneComp[0].avg_wait_sec, 15);
+
+  // 4. Concurrent requests + surplus retry + later request:
+  //    R@10s, R@20s, C@25s x3, R@40s, C@45s -> 3 of 3
+  const concurrentSurplus = runHitlSqlAgainstRows([
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(20) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(25) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(40) },
+    { session_id: "s1", invocation_id: "inv1", agent: "coder", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(45) },
+  ]);
+  assert.equal(concurrentSurplus[0].total_requests, 3);
+  assert.equal(concurrentSurplus[0].completed, 3);
+
+  // 5. Predating completion before first request + unanswered request + NULL key isolation
+  const edgeCases = runHitlSqlAgainstRows([
+    // predating completion before R@10s + valid C@12s -> 1 of 1 (wait 2s)
+    { session_id: "s1", invocation_id: "inv-pre", agent: "a1", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(5) },
+    { session_id: "s1", invocation_id: "inv-pre", agent: "a1", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv-pre", agent: "a1", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(12) },
+    // only predating completion -> 0 of 1 (never negative wait)
+    { session_id: "s1", invocation_id: "inv-only-pre", agent: "a2", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(5) },
+    { session_id: "s1", invocation_id: "inv-only-pre", agent: "a2", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    // NULL invocation_id must never pair
+    { session_id: "s1", invocation_id: null, agent: "a3", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: null, agent: "a3", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(15) },
+  ]);
+  const byAgent = Object.fromEntries(edgeCases.map((r) => [r.agent, r]));
+  assert.equal(byAgent.a1.completed, 1);
+  assert.equal(byAgent.a1.avg_wait_sec, 2);
+  assert.equal(byAgent.a2.completed, 0);
+  assert.equal(byAgent.a2.avg_wait_sec, null);
+  assert.equal(byAgent.a3.total_requests, 1);
+  assert.equal(byAgent.a3.completed, 0);
+
+  // 6. >30 groups: LIMIT 30 caps rows while _window_* totals cover all 32 groups
+  const manyEvents = [];
+  for (let i = 0; i < 32; i++) {
+    manyEvents.push({
+      session_id: `s-${i}`,
+      invocation_id: `inv-${i}`,
+      agent: `agent-${String(i).padStart(2, "0")}`,
+      event_type: "HITL_CONFIRMATION_REQUEST",
+      timestamp: ts(10),
+    });
+    if (i < 20) {
+      manyEvents.push({
+        session_id: `s-${i}`,
+        invocation_id: `inv-${i}`,
+        agent: `agent-${String(i).padStart(2, "0")}`,
+        event_type: "HITL_CONFIRMATION_COMPLETED",
+        timestamp: ts(15),
+      });
+    }
+  }
+  const capped = runHitlSqlAgainstRows(manyEvents);
+  assert.equal(capped.length, 30);
+  assert.equal(capped[0]._window_total_requests, 32);
+  assert.equal(capped[0]._window_total_completed, 20);
+  assert.equal(capped[0]._window_total_groups, 32);
+});
+
+test("HITL SQL keeps per-agent counts and wait times identical between All Agents and single-agent views (#636)", () => {
+  const ts = (sec) => new Date(Date.parse("2026-08-06T00:00:00Z") + sec * 1000).toISOString();
+
+  // Parallel agents sharing (session_id, invocation_id, request_type):
+  // - alpha requests at t=10s, beta requests at t=12s, one completion arrives at t=15s (logged on beta).
+  // - All Agents pairs the completion with alpha (seq=1, wait=5s) and leaves beta 0/1 (wait=null).
+  // - Selecting beta MUST keep beta at 0/1 (null wait) instead of stealing alpha's completion;
+  //   selecting alpha MUST keep alpha at 1/1 (5s wait) even though the completion event had agent='beta'.
+  const sharedInvocationEvents = [
+    { session_id: "s1", invocation_id: "inv-par", agent: "alpha", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv-par", agent: "beta", event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(12) },
+    { session_id: "s1", invocation_id: "inv-par", agent: "beta", event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(15) },
+    // Second shared invocation with retry + cross-agent completion
+    { session_id: "s2", invocation_id: "inv-par2", agent: "alpha", event_type: "HITL_INPUT_REQUEST", timestamp: ts(20) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "coordinator", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(24) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "coordinator", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(24) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "beta", event_type: "HITL_INPUT_REQUEST", timestamp: ts(30) },
+    { session_id: "s2", invocation_id: "inv-par2", agent: "coordinator", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(36) },
+  ];
+
+  const allRows = runHitlSqlAgainstRows(sharedInvocationEvents);
+  const byKey = (rows) =>
+    Object.fromEntries(
+      rows.map((r) => [
+        `${r.agent}:${r.request_type}`,
+        {
+          total_requests: r.total_requests,
+          completed: r.completed,
+          avg_wait_sec: r.avg_wait_sec,
+          max_wait_sec: r.max_wait_sec,
+        },
+      ]),
+    );
+  const allMap = byKey(allRows);
+  assert.deepEqual(allMap["alpha:CONFIRMATION"], { total_requests: 1, completed: 1, avg_wait_sec: 5, max_wait_sec: 5 });
+  assert.deepEqual(allMap["beta:CONFIRMATION"], { total_requests: 1, completed: 0, avg_wait_sec: null, max_wait_sec: null });
+  assert.deepEqual(allMap["alpha:INPUT"], { total_requests: 1, completed: 1, avg_wait_sec: 4, max_wait_sec: 4 });
+  assert.deepEqual(allMap["beta:INPUT"], { total_requests: 1, completed: 1, avg_wait_sec: 6, max_wait_sec: 6 });
+
+  for (const agent of ["alpha", "beta"]) {
+    const filteredRows = runHitlSqlAgainstRows(sharedInvocationEvents, { agent });
+    const filteredMap = byKey(filteredRows);
+    for (const [k, expected] of Object.entries(allMap)) {
+      if (k.startsWith(`${agent}:`)) {
+        assert.deepEqual(filteredMap[k], expected, `${k} must not change when filtered to agent=${agent}`);
+      } else {
+        assert.equal(filteredMap[k], undefined, `other agent ${k} must be excluded when filtered to ${agent}`);
+      }
+    }
+    // Window totals for the filtered view must reflect only that agent's groups.
+    const expectedReqs = filteredRows.reduce((a, r) => a + r.total_requests, 0);
+    const expectedDone = filteredRows.reduce((a, r) => a + r.completed, 0);
+    assert.equal(filteredRows[0]._window_total_requests, expectedReqs);
+    assert.equal(filteredRows[0]._window_total_completed, expectedDone);
+    assert.equal(filteredRows[0]._window_total_groups, filteredRows.length);
+  }
+});
+
+test("tool failure-rate ranking uses unrounded ratio so ties at 2 decimals never invert (#636)", () => {
+  // quiet_tool: 1/3000 = 0.0333...% (rounds to 0.03%)
+  // busy_tool:  3/10000 = 0.0300%   (rounds to 0.03%, more raw failures)
+  // Unrounded ranking MUST choose quiet_tool over busy_tool.
+  const fallback = extractToolStats([
+    {
+      tool_name: "busy_tool",
+      tool_origin: "builtin",
+      total_calls: 10000,
+      failures: 3,
+      fail_rate_pct: 0.03,
+      avg_latency_ms: 50,
+      p95_latency_ms: 100,
+    },
+    {
+      tool_name: "quiet_tool",
+      tool_origin: "builtin",
+      total_calls: 3000,
+      failures: 1,
+      fail_rate_pct: 0.03,
+      avg_latency_ms: 40,
+      p95_latency_ms: 90,
+    },
+  ]);
+  assert.equal(fallback.totals.worst_tool, "quiet_tool");
+  assert.equal(fallback.totals.worst_tool_calls, 3000);
+  assert.equal(fallback.totals.worst_fail_rate_pct, 0.03);
+
+  // Also verify the SQL window ranking directly in SQLite against the actual tools query logic.
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE grouped (
+        tool_name TEXT,
+        tool_origin TEXT,
+        total_calls INTEGER,
+        failures INTEGER,
+        fail_rate_ratio REAL,
+        fail_rate_pct REAL,
+        avg_latency_ms REAL,
+        p95_latency_ms REAL
+      );
+      INSERT INTO grouped VALUES
+        ('busy_tool', 'builtin', 10000, 3, 3.0 / 10000.0, ROUND((3.0 / 10000.0) * 100, 2), 50, 100),
+        ('quiet_tool', 'builtin', 3000, 1, 1.0 / 3000.0, ROUND((1.0 / 3000.0) * 100, 2), 40, 90);
+    `);
+    const toolsSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).tools;
+    const outerSelect = toolsSql.slice(toolsSql.lastIndexOf("\n    SELECT\n"));
+    const rows = db.prepare(outerSelect).all();
+    assert.equal(rows[0].tool_name, "busy_tool");
+    assert.equal(rows[0]._window_worst_tool, "quiet_tool");
+    assert.equal(rows[0]._window_worst_tool_calls, 3000);
+    assert.equal(rows[0]._window_worst_fail_rate_pct, 0.03);
+  } finally {
+    db.close();
+  }
 });

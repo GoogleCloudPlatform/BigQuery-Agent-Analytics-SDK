@@ -32,9 +32,9 @@ PUBLIC_DEMO_DATASOURCE = {
 
 # Panel IDs are stable across title and layout changes. Only panel 2 embeds the
 # overview query; panels 3-5 consume its result through Grafana's Dashboard data
-# source and are checked separately below. Likewise, panel 12 embeds the cost
-# query and panel 20 (Total tokens) reuses its result, so it adds no BigQuery
-# load.
+# source and are checked separately below. Likewise, panel 23 (LLM calls) also
+# returns the estimated cost and total tokens, and panels 12 (Estimated cost)
+# and 20 (Total tokens) reuse its result, so they add no BigQuery load.
 PANEL_QUERIES = {
     2: "overview_totals.sql",
     6: "events_over_time.sql",
@@ -42,7 +42,6 @@ PANEL_QUERIES = {
     9: "llm_tokens_over_time.sql",
     10: "llm_latency_percentiles.sql",
     11: "tokens_by_model.sql",
-    12: "estimated_cost.sql",
     14: "tool_usage.sql",
     15: "tool_latency.sql",
     16: "tool_errors.sql",
@@ -65,15 +64,16 @@ DASHBOARD_DATA_PANEL_SOURCES = {
     3: 2,
     4: 2,
     5: 2,
-    20: 12,
+    12: 23,
+    20: 23,
 }
 
 # The public demo keeps the interactive build's panel ids so the two dashboards
 # stay comparable, but every panel carries its own query: Dashboard-data panels
 # resolve in the browser and render empty for an anonymous viewer, so panels
-# 3-5 and 20 embed standalone SQL here instead of reusing panels 2 and 12.
+# 3-5, 12 and 20 embed standalone SQL here instead of reusing panels 2 and 23.
 # Panel 19 (Trace detail) is absent by design — it would expose a raw event
-# timeline — so this map has 18 entries against the interactive build's 15.
+# timeline — so this map has 18 entries against the interactive build's 14.
 PUBLIC_DEMO_PANEL_QUERIES = {
     2: "overview_sessions.sql",
     3: "overview_events.sql",
@@ -134,6 +134,39 @@ PUBLIC_DEMO_TABLE_PLACEHOLDER = "YOUR_PROJECT_ID.YOUR_DATASET_ID"
 UNQUOTED_TABLE_PATH = re.compile(
     r"\b(?:FROM|JOIN)\s+([A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+)", re.IGNORECASE
 )
+# Used by `has_or_bypassing_time_bound()` to mask
+# comments, string literals, and backticked identifiers before tokenizing, and
+# by `strip_comments()` to drop only the comments.
+# Leaving `active_sql()` unchanged preserves existing interpolation and
+# table-path checks.
+_SQL_QUOTED_OR_COMMENT = re.compile(
+    r"'''(?:\\.|(?!''')[\s\S])*'''"
+    r'|"""(?:\\.|(?!""")[\s\S])*"""'
+    r"|'(?:\\.|''|[^'\\])*'"
+    r'|"(?:\\.|""|[^"\\])*"'
+    r"|`(?:\\[\s\S]|[^`\\])*`"
+    r"|/\*[\s\S]*?\*/"
+    r"|(?:--|#)[^\r\n]*"
+)
+# Match each canonical predicate as one token, even after a table qualifier.
+# Consume the decimal point in a number so it cannot introduce a field.
+_SQL_TOKEN = re.compile(
+    "|".join(map(re.escape, PUBLIC_DEMO_TIME_PREDICATES))
+    + r"|\d+(?:\.\d*)?|[A-Za-z_]\w*|[^\s]"
+)
+_FILTER_CLAUSES = frozenset({"WHERE", "ON", "HAVING", "QUALIFY"})
+_CLAUSE_BOUNDARIES = _FILTER_CLAUSES | {
+    "JOIN",
+    "USING",
+    "GROUP",
+    "WINDOW",
+    "ORDER",
+    "LIMIT",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    ";",
+}
 
 
 def normalize(query: str) -> str:
@@ -390,6 +423,142 @@ def active_sql(query: str) -> str:
   )
 
 
+def strip_comments(query: str) -> str:
+  """Return the query without comments, keeping literals that look like one.
+
+  `active_sql()` would cut a line at a `#` or `--` inside quotes. For the All
+  sentinel check that could hide a filter, so it would pass unchecked.
+  """
+
+  return _SQL_QUOTED_OR_COMMENT.sub(
+      lambda m: " " if m[0].startswith(("--", "#", "/*")) else m[0], query
+  )
+
+
+def all_branch_pattern(
+    variable_name: str, formatter: str, sentinel: str
+) -> re.Pattern[str]:
+  """Match one filter that pairs a variable with its own All sentinel.
+
+  This is the form documented in dashboards/grafana/queries/README.md. The
+  parentheses are part of it: without them the `OR` would also bypass the
+  filters around it.
+  """
+
+  values = re.escape("${" + variable_name + ":" + formatter + "}")
+  if formatter == "sqlstring":
+    values = rf"\[\s*{values}\s*\]"
+  in_values = (
+      r"\s+(?i:IN)\s+(?i:UNNEST)\s*\(\s*(?i:ARRAY)\s*<\s*(?i:STRING)\s*>\s*"
+      + values
+      + r"\s*\)"
+  )
+  return re.compile(
+      rf"\(\s*{re.escape(sentinel)}{in_values}\s+(?i:OR)\s+"
+      rf"(?:\w+\.)?{re.escape(variable_name)}{in_values}\s*\)"
+  )
+
+
+def _filter_has_disjunction(tokens: list[str], start: int) -> bool:
+  """Check one filter, leaving nested filters to their own clause walks."""
+  # A group's opening offset is its unique identity, even among siblings.
+  groups = [start]
+  # Each nested query remembers its depth and whether its SELECT list ended.
+  queries: list[tuple[int, bool]] = []
+  or_groups = set()
+  bound_groups = set()
+  direct_bounds = set()
+  nested_bounds = {bound: set() for bound in PUBLIC_DEMO_TIME_PREDICATES}
+  for index in range(start + 1, len(tokens)):
+    token = tokens[index]
+    depth = len(groups) - 1
+    query_depth, after_projection = queries[-1] if queries else (-1, False)
+    if token in ("(", "[", "CASE"):
+      groups.append(index)
+      if (
+          token == "("
+          and index + 1 < len(tokens)
+          and tokens[index + 1] in ("SELECT", "WITH")
+      ):
+        queries.append((depth + 1, False))
+    elif token in (")", "]", "END"):
+      if token == "END" and tokens[groups[-1]] != "CASE":
+        continue
+      if depth == 0:
+        break
+      if depth == query_depth:
+        queries.pop()
+      groups.pop()
+    elif depth == query_depth and token == "SELECT":
+      # A set operation starts a new projected expression at the same depth.
+      groups[-1] = index
+      queries[-1] = (depth, False)
+    elif (
+        token in _CLAUSE_BOUNDARIES
+        and not (
+            token == "EXCEPT"
+            and tokens[index - 1] in ("*", ".*")
+            and index + 1 < len(tokens)
+            and tokens[index + 1] == "("
+        )
+    ) or (
+        depth == query_depth
+        and token == "FROM"
+        and tokens[index - 1] != "DISTINCT"
+    ):
+      if depth == 0:
+        break
+      if depth == query_depth:
+        queries[-1] = (depth, True)
+    elif token in nested_bounds:
+      if after_projection:
+        # Inner filters get their own walks. Their bounds can also refer to
+        # the outer row. Without alias binding, retain qualified references
+        # conservatively. A bare bound needs a matching outer guard.
+        ancestors = groups[:query_depth]
+        if tokens[index - 1] == ".":
+          bound_groups.update(ancestors)
+        else:
+          nested_bounds[token].update(ancestors)
+      else:
+        bound_groups.update(groups)
+        if not queries and tokens[index - 1] != ".":
+          direct_bounds.add(token)
+    elif token == "OR" and not after_projection:
+      or_groups.add(groups[-1])
+
+  if or_groups & bound_groups:
+    return True
+  return any(
+      bound not in direct_bounds and or_groups & ancestors
+      for bound, ancestors in nested_bounds.items()
+  )
+
+
+def has_or_bypassing_time_bound(query: str) -> bool:
+  """Look for a disjunction enclosing a canonical bound in a filter clause."""
+  # Preserve a quoted operand between a selector and the next keyword.
+  # Comments, in contrast, separate tokens just like whitespace.
+  masked = _SQL_QUOTED_OR_COMMENT.sub(
+      lambda m: " " if m[0].startswith(("--", "#", "/*")) else "?", query
+  )
+  tokens = []
+  previous = ""
+  for token in _SQL_TOKEN.findall(masked):
+    if token in PUBLIC_DEMO_TIME_PREDICATES:
+      tokens.append(token)
+    elif previous == ".":
+      tokens.append("." + token)
+    else:
+      tokens.append(token.upper())
+    previous = token
+  return any(
+      _filter_has_disjunction(tokens, index)
+      for index, token in enumerate(tokens)
+      if token in _FILTER_CLAUSES
+  )
+
+
 def check_public_demo_queries(canonical_queries: dict[str, str]) -> int:
   """Lint the shipped public demo SQL against its documented conventions.
 
@@ -397,16 +566,25 @@ def check_public_demo_queries(canonical_queries: dict[str, str]) -> int:
   variables, so each one has to bound its own scan, interpolate nothing, and
   name its table through the shipped placeholders only.
 
-  Works on comment-stripped text: it catches an edit that drops a bound, leaves
-  a variable in, or pastes a real table path, not SQL written to slip past it
-  (`WHERE <bound> OR TRUE` still reads as bounded). Review of these files, not
-  this script, clears the public dashboard.
+  Checks comment-stripped SQL for required bounds, forbidden interpolation,
+  foreign table paths, and `OR` disjunctions that sit at the same or enclosing
+  parenthesis level as a required time bound in a `WHERE`, `JOIN ... ON`,
+  `HAVING`, or `QUALIFY` clause. Reviewers still need to verify that each
+  table scan is bounded.
   """
 
   errors = 0
   for filename, query in sorted(canonical_queries.items()):
     label = repository_path(PUBLIC_DEMO_QUERIES_DIRECTORY / filename)
     executable = active_sql(query)
+
+    if has_or_bypassing_time_bound(query):
+      fail(
+          f"public demo query {label} has an OR at the same or outer "
+          "parenthesis level as a required 72-hour time bound; the window "
+          "may not restrict the scan"
+      )
+      errors += 1
 
     for syntax in PUBLIC_DEMO_FORBIDDEN_SYNTAX:
       if syntax in executable:
@@ -626,24 +804,58 @@ def check_main_dashboard() -> int:
     all_value = variable.get("allValue")
     if all_value is None:
       continue
-    if not isinstance(all_value, str) or not all_value:
+    if not isinstance(all_value, str) or not all_value.strip():
       fail(
           f"template variable {variable_name} allValue must be a "
-          "non-empty string when set"
+          "non-blank string when set"
       )
       errors += 1
       continue
-    interpolation = "${" + variable_name + ":sqlstring}"
-    for filename in PANEL_QUERIES.values():
-      canonical_query = check.canonical_queries.get(filename)
-      if canonical_query is None:
-        continue
-      if interpolation in canonical_query and all_value not in canonical_query:
-        fail(
-            f"canonical query {filename} uses {interpolation} but does not "
-            f"contain the variable's allValue sentinel {all_value!r}"
-        )
-        errors += 1
+    # A filter reaches the SQL through :sqlstring, where the custom All value
+    # is the quoted sentinel itself ('___ALL___'), or through :json, where it
+    # is a JSON array holding the sentinel (["___ALL___"]). Either way every
+    # filter on the variable must test for the sentinel itself, or picking All
+    # would filter on the sentinel as a literal value and match nothing.
+    try:
+      decoded = json.loads(all_value)
+    except ValueError:
+      decoded = None
+    json_sentinel = (
+        "'" + decoded[0] + "'"
+        if isinstance(decoded, list)
+        and len(decoded) == 1
+        and isinstance(decoded[0], str)
+        and decoded[0].strip()
+        else None
+    )
+    for formatter, sentinel in (
+        ("sqlstring", all_value),
+        ("json", json_sentinel),
+    ):
+      interpolation = "${" + variable_name + ":" + formatter + "}"
+      for filename in PANEL_QUERIES.values():
+        canonical_query = check.canonical_queries.get(filename)
+        if canonical_query is None:
+          continue
+        query = strip_comments(canonical_query)
+        if interpolation not in query:
+          continue
+        if sentinel is None:
+          fail(
+              f"canonical query {filename} uses {interpolation}, so template "
+              f"variable {variable_name} allValue must be a one-element JSON "
+              f"array holding a non-blank string, found {all_value!r}"
+          )
+          errors += 1
+        elif interpolation in all_branch_pattern(
+            variable_name, formatter, sentinel
+        ).sub("", query):
+          fail(
+              f"canonical query {filename} does not pair every active "
+              f"{interpolation} with the variable's allValue sentinel "
+              f"{sentinel!r}"
+          )
+          errors += 1
 
   for panel_id in find_dashboard_data_panels(check.panels):
     if panel_id not in DASHBOARD_DATA_PANEL_SOURCES:

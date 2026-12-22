@@ -218,6 +218,50 @@ def test_read_transcript_since_collects_assistant_text_and_usage(tmp_path):
   assert truncated is False
 
 
+def test_read_transcript_since_counts_usage_once_per_message(tmp_path):
+  # Claude Code writes one line per content block of a message, and each
+  # line repeats that message's id and usage.
+  def line(message_id, block, input_tokens, output_tokens):
+    return json.dumps(
+        {
+            "type": "assistant",
+            "message": {
+                "id": message_id,
+                "content": [block],
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 20,
+                    "output_tokens": output_tokens,
+                },
+            },
+        }
+    )
+
+  transcript = tmp_path / "t.jsonl"
+  transcript.write_text(
+      "\n".join(
+          [
+              line("msg_1", {"type": "text", "text": "reading"}, 10, 5),
+              line("msg_1", {"type": "tool_use", "name": "Read"}, 10, 5),
+              line("msg_2", {"type": "text", "text": "done"}, 3, 7),
+          ]
+      )
+      + "\n"
+  )
+
+  text, _, usage, _ = _read_transcript_since(
+      str(transcript), start_line=0, max_bytes=1024
+  )
+
+  assert text == "reading\ndone"
+  assert usage == {
+      "prompt_tokens": 253,
+      "completion_tokens": 12,
+      "total_tokens": 265,
+  }
+
+
 def test_read_transcript_since_truncates_at_max_bytes(tmp_path):
   transcript = tmp_path / "t.jsonl"
   transcript.write_text(

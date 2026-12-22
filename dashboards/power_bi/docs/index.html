@@ -20,16 +20,16 @@ limitations under the License.
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta
       name="description"
-      content="Configure and download a ready-to-open Power BI Project (PBIP) dashboard connected to your BigQuery Agent Analytics event table."
+      content="Configure and download a ready-to-open Power BI Project (.pbip) template connected to your BigQuery Agent Analytics or BigQuery Conversational Analytics table."
     >
     <meta name="theme-color" content="#1967d2">
     <meta property="og:type" content="website">
     <meta property="og:title" content="Configure BigQuery Agent Analytics for Power BI">
     <meta
       property="og:description"
-      content="Download a pre-configured Power BI Project (TMDL + PBIR) bound to your BigQuery Agent Analytics table."
+      content="Download a pre-configured Power BI Project (.pbip) template connected to your BigQuery Agent Analytics or BigQuery Conversational Analytics table."
     >
-    <title>Configure BigQuery Agent Analytics — Power BI (PBIP)</title>
+    <title>Configure BigQuery Agent Analytics for Power BI</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="./styles.css">
   </head>
@@ -37,43 +37,66 @@ limitations under the License.
     <main>
       <section class="hero">
         <div>
-          <nav class="surface-toggle" aria-label="Dashboard platform">
-            <a class="surface-option" href="../">Looker Studio</a>
-            <a class="surface-option" href="./" aria-current="page">Power BI (PBIP)</a>
-          </nav>
-          <div class="eyebrow">BigQuery Agent Analytics · Power BI Port</div>
-          <h1>1-click Power BI template.</h1>
-          <p class="lede">
-            Enter your fully qualified BQAA event table ID and download a
-            ready-to-open <strong>Power BI Project (<code>.pbip</code>)</strong>
-            bundle pre-configured with your BigQuery project, dataset, and table
-            parameters — or explore the interactive 8-page dashboard preview
-            below.
+          <p class="platform-switch">
+            Looking for Looker Studio?
+            <a href="../">Open the Looker Studio configurator &rarr;</a>
           </p>
-          <ul class="facts" aria-label="Power BI dashboard facts">
-            <li>37 parity charts</li>
+          <div class="eyebrow" id="hero-eyebrow">BigQuery Agent Analytics · Power BI</div>
+          <h1>Your telemetry in Power BI.</h1>
+          <p class="lede" id="hero-lede">
+            Enter your BigQuery table ID to download a ready-to-open
+            <strong>Power BI Project (<code>.pbip</code>)</strong>
+            pre-configured for your project, dataset, and table. Supports both
+            the 8-page <strong>BigQuery Agent Analytics</strong> template and
+            the 7-page <strong>BigQuery Conversational Analytics</strong>
+            template.
+          </p>
+          <ul class="facts" id="facts-adk" aria-label="BigQuery Agent Analytics Power BI dashboard highlights">
+            <li>37 prebuilt charts</li>
             <li>8 report pages</li>
-            <li>50 DAX measures</li>
-            <li>100% client-side ZIP packager</li>
+            <li>50 prebuilt metrics</li>
+            <li>Packaged locally in your browser</li>
+          </ul>
+          <ul class="facts" id="facts-bqca" aria-label="BigQuery Conversational Analytics Power BI dashboard highlights" hidden>
+            <li>34 prebuilt charts &amp; KPIs</li>
+            <li>7 report pages</li>
+            <li>45 prebuilt metrics</li>
+            <li>Packaged locally in your browser</li>
           </ul>
         </div>
 
         <form class="card" id="configurator" novalidate>
-          <h2>Package your Power BI project</h2>
-          <p class="card-intro">
-            Generates a self-contained <code>BQAA_Agent_Analytics.pbip</code> +
-            <code>SemanticModel</code> (TMDL) + <code>Report</code> (PBIR)
-            archive in your browser with your parameters pre-populated in
-            <code>expressions.tmdl</code>.
-          </p>
-
-          <div class="preset-row">
-            <button type="button" class="chip-button" id="use-demo-fixture">
-              Use public demo fixture (test-project-0728-467323)
+          <h2>Download your Power BI project</h2>
+          <div class="surface-toggle profile-toggle" role="group" aria-label="Power BI template profile">
+            <button type="button" class="surface-option" id="profile-adk" data-profile="adk" aria-pressed="true">
+              BigQuery Agent Analytics events (8 pages)
+            </button>
+            <button type="button" class="surface-option" id="profile-bqca" data-profile="bqca" aria-pressed="false">
+              BigQuery Conversational Analytics (7 pages)
             </button>
           </div>
+          <p class="card-intro" id="card-intro-adk">
+            Builds a ready-to-open Power BI Project (<code>.zip</code>) right in
+            your browser, pre-configured for your BigQuery Agent Analytics event
+            table.
+          </p>
+          <p class="card-intro" id="card-intro-bqca" hidden>
+            Builds a ready-to-open Power BI Project (<code>.zip</code>) right in
+            your browser, pre-configured for your BigQuery Conversational
+            Analytics prompt and response log table.
+          </p>
 
-          <label for="table-id">Fully qualified BQAA table ID</label>
+          <p class="bqca-note" id="bqca-table-hint" hidden>
+            Enter your BigQuery Conversational Analytics prompt and response log
+            table (typically
+            <code>project.dataset.bqca_prompt_response_logs</code>).
+            <strong>Access note:</strong> This template imports prompt text,
+            generated SQL, and response summaries without Row-Level Security, so
+            restrict any published Power BI or Fabric workspace to users
+            authorized to read the raw logs.
+          </p>
+
+          <label for="table-id">BigQuery table ID</label>
           <input
             id="table-id"
             name="tableId"
@@ -83,7 +106,7 @@ limitations under the License.
             required
           >
           <span class="field-hint" id="table-id-hint">
-            <code>project.dataset.table</code> — paste a dotted ID or a
+            Format: <code>project.dataset.table</code>. You can also paste a
             BigQuery Console table URL; backticks, a colon after the project,
             and trailing <code>;</code> or <code>,</code> are cleaned up
             automatically.
@@ -91,22 +114,22 @@ limitations under the License.
           <span class="field-error" id="table-id-error" aria-live="polite"></span>
 
           <details id="advanced-settings">
-            <summary>Advanced settings (billing, window, Storage Read API)</summary>
+            <summary>Advanced settings</summary>
 
-            <label for="billing-project">Billing project ID (`BQAA_BillingProjectId`)</label>
+            <label for="billing-project">Billing project ID</label>
             <input
               id="billing-project"
               name="billingProject"
               autocomplete="off"
-              placeholder="Defaults to the source project"
+              placeholder="Defaults to the source project when packaging"
               aria-describedby="billing-project-hint billing-project-error"
             >
             <span class="field-hint" id="billing-project-hint">
-              Optional. Leave blank to bill BigQuery metadata and scan jobs to the source project.
+              Leave blank to bill BigQuery queries to the source project (defaults to the source project when packaging the ZIP).
             </span>
             <span class="field-error" id="billing-project-error" aria-live="polite"></span>
 
-            <label for="window-end-date">Window anchor end date (`BQAA_WindowEndDate`)</label>
+            <label for="window-end-date">Report end date</label>
             <input
               id="window-end-date"
               name="windowEndDate"
@@ -116,12 +139,11 @@ limitations under the License.
               aria-describedby="window-end-date-hint window-end-date-error"
             >
             <span class="field-hint" id="window-end-date-hint">
-              Default <code>auto</code> discovers the newest non-empty partition via
-              <code>INFORMATION_SCHEMA.PARTITIONS</code>. Set <code>YYYY-MM-DD</code> to pin a fixed date.
+              Use <code>auto</code> to anchor on the newest partition with data, or enter a fixed <code>YYYY-MM-DD</code> date.
             </span>
             <span class="field-error" id="window-end-date-error" aria-live="polite"></span>
 
-            <label for="lookback-days">Lookback window days (`BQAA_LookbackDays`)</label>
+            <label for="lookback-days">Lookback window (days)</label>
             <input
               id="lookback-days"
               name="lookbackDays"
@@ -132,13 +154,13 @@ limitations under the License.
               aria-describedby="lookback-days-hint lookback-days-error"
             >
             <span class="field-hint" id="lookback-days-hint">
-              1..366 days (default <code>90</code>). Loads <code>2 × L</code> days so period-over-period measures have a complete prior window.
+              1 to 366 days (default <code>90</code>). Loads twice this window so period-over-period comparisons have a complete prior period.
             </span>
             <span class="field-error" id="lookback-days-error" aria-live="polite"></span>
 
             <label class="checkbox-row" for="use-storage-api">
               <input id="use-storage-api" name="useStorageApi" type="checkbox" checked>
-              <span>Use BigQuery Storage Read API (`BQAA_UseStorageApi = true`)</span>
+              <span>Use BigQuery Storage Read API (recommended for faster imports)</span>
             </label>
           </details>
 
@@ -151,7 +173,7 @@ limitations under the License.
               type="button"
               disabled
             >
-              Download pre-configured PBIP (.zip)
+              Download Power BI project (.zip)
             </button>
             <button class="button button-secondary" id="copy-link" type="button">
               Copy setup link
@@ -159,23 +181,22 @@ limitations under the License.
           </div>
 
           <p class="privacy">
-            This page has no backend. The ZIP archive is assembled in your browser
-            from
+            This page has no backend — the ZIP archive is built locally in your
+            browser from the
             <a href="https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/tree/main/dashboards/power_bi">
-              the open-source PBIP files</a>, without uploading your inputs to a
-            server. Clicking <strong>Copy setup link</strong> encodes your project,
-            dataset, table, and window settings in the URL fragment (after
-            <code>#</code>), which browsers never send in HTTP requests to the
-            host, so share copied links deliberately.
+              open-source template files</a>, without uploading your settings.
+            <strong>Copy setup link</strong> stores your settings in the URL
+            fragment (after <code>#</code>), which browsers never send in HTTP
+            requests to the host, so share copied links deliberately.
           </p>
         </form>
       </section>
 
-      <section class="preview-section" aria-labelledby="preview-heading">
+      <section class="preview-section" id="preview-adk" aria-labelledby="preview-heading">
         <div class="preview-header">
           <div>
-            <div class="eyebrow">Interactive 8-Page Dashboard Tour</div>
-            <h2 id="preview-heading" data-capture-revision="a38c296">Live-verified on the BQAA synthetic fixture (100,004 events) — static capture at a38c296 on 2026-11-04; not a live check of the current package</h2>
+            <div class="eyebrow">Dashboard preview</div>
+            <h2 id="preview-heading" data-capture-revision="a38c296" data-capture-date="2026-11-04">Explore all 8 report pages (sample data preview)</h2>
           </div>
         </div>
         <div
@@ -197,16 +218,37 @@ limitations under the License.
         </div>
       </section>
 
+      <section class="preview-section" id="preview-bqca" aria-labelledby="bqca-preview-title" hidden>
+        <div class="preview-header">
+          <div>
+            <div class="eyebrow">Dashboard overview</div>
+            <h2 id="bqca-preview-title">Explore all 7 report pages for BigQuery Conversational Analytics</h2>
+          </div>
+        </div>
+        <div
+          class="page-tabs"
+          id="bqca-page-tabs"
+          role="tablist"
+          aria-label="BigQuery Conversational Analytics Power BI report pages"
+        ></div>
+        <p class="preview-caption" id="bqca-preview-caption">
+          Monitor total, input, output, thinking, and cached tokens across your data agents and over time.
+        </p>
+        <div class="preview-frame">
+          <div class="bqca-page-grid" id="bqca-page-grid"></div>
+        </div>
+      </section>
+
       <section class="how" aria-label="How Power BI setup works">
         <article class="step">
           <span class="step-number">01</span>
-          <h3>Download your PBIP (.zip)</h3>
+          <h3>Download and unzip</h3>
           <p>
             Enter your <code>project.dataset.table</code> above and click
-            <strong>Download pre-configured PBIP (.zip)</strong>. Unzip the
-            archive to get <code>BQAA_Agent_Analytics.pbip</code>,
-            <code>BQAA_Agent_Analytics.SemanticModel/</code>, and
-            <code>BQAA_Agent_Analytics.Report/</code>.
+            <strong>Download Power BI project (.zip)</strong>. Unzip the
+            archive to get <code id="step-pbip-file">BQAA_Agent_Analytics.pbip</code>,
+            <code id="step-model-dir">BQAA_Agent_Analytics.SemanticModel/</code>, and
+            <code id="step-report-dir">BQAA_Agent_Analytics.Report/</code>.
           </p>
         </article>
         <article class="step">
@@ -214,20 +256,20 @@ limitations under the License.
           <h3>Open in Power BI Desktop or Fabric</h3>
           <p>
             In <strong>Power BI Desktop</strong> (with
-            <em>PBIP / TMDL / PBIR preview features</em> enabled), open
-            <code>BQAA_Agent_Analytics.pbip</code>. Or deploy directly to a
-            Power BI Service / Microsoft Fabric workspace using
+            <em>Power BI Project preview features</em> enabled), open
+            <code id="step-open-pbip-file">BQAA_Agent_Analytics.pbip</code>, or deploy directly to a
+            Power BI Service or Microsoft Fabric workspace using
             <code>deploy_fabric.py</code> below.
           </p>
         </article>
         <article class="step">
           <span class="step-number">03</span>
-          <h3>Sign in with Google OAuth2 &amp; Refresh</h3>
+          <h3>Sign in with Google and refresh</h3>
           <p>
             When prompted for Google BigQuery credentials, choose
             <strong>OAuth2</strong> (Organizational privacy level), sign in with
-            a Google account that has <code>bigquery.dataViewer</code> and
-            <code>bigquery.jobUser</code>, and click <strong>Refresh</strong>.
+            a Google account that has <strong>BigQuery Data Viewer</strong> and
+            <strong>BigQuery Job User</strong> access, and click <strong>Refresh</strong>.
           </p>
         </article>
       </section>
@@ -235,11 +277,12 @@ limitations under the License.
       <section class="cli-panel" aria-label="CLI automation commands">
         <h3>Prefer the command line?</h3>
         <p class="field-hint">
-          Generate the same pre-configured <code>.zip</code> archive from a git
-          checkout or deploy directly to a Fabric / Power BI Service workspace:
+          Generate the same pre-configured <code>.zip</code> archive from a local
+          checkout, or deploy directly to a Power BI Service or Microsoft Fabric
+          workspace:
         </p>
         <div class="code-block">
-          <code id="cli-zip-cmd">python dashboards/power_bi/tools/generate_pbip.py --output-zip BQAA_Agent_Analytics.zip --project test-project-0728-467323 --dataset bqaa_fixture_adk_1_27_0 --table agent_events</code>
+          <code id="cli-zip-cmd">python dashboards/power_bi/tools/generate_pbip.py --output-zip BQAA_Agent_Analytics_my-project_my_dataset_agent_events.zip --project my-project --dataset my_dataset --table agent_events</code>
         </div>
         <div class="code-block">
           <code id="fabric-deploy-cmd">python dashboards/power_bi/tools/deploy_fabric.py --workspace-id &lt;WORKSPACE_GUID&gt; --token-file /path/to/fabric.token --project-dir ./BQAA_Agent_Analytics --display-name "BQAA Agent Analytics"</code>
@@ -248,6 +291,7 @@ limitations under the License.
     </main>
 
     <script src="./pbip-bundle.js"></script>
+    <script src="./bqca-pbip-bundle.js"></script>
     <script type="module" src="./configurator.mjs"></script>
   </body>
 </html>
