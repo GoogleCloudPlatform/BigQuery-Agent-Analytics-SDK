@@ -58,6 +58,8 @@ from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._genai_reply import generate_config
+from ._genai_reply import reply_text
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -75,61 +77,13 @@ _LLM_MAX_OUTPUT_TOKENS = 2048
 
 
 def _llm_config(types):
-  """Config for the two short helper calls (summary, profile JSON).
-
-  Gemini 3.x ignores temperature, so none is sent. Both tasks are
-  mechanical, so a low thinking level leaves most of the output cap for
-  the answer. ``ThinkingLevel`` only exists in google-genai 1.51.0 and
-  later; on older installs the thinking config is left out.
-  """
-  thinking_level = getattr(getattr(types, "ThinkingLevel", None), "LOW", None)
-  if thinking_level is None:
-    return types.GenerateContentConfig(max_output_tokens=_LLM_MAX_OUTPUT_TOKENS)
-  return types.GenerateContentConfig(
-      max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
-      thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
-  )
+  """Config for the two short helper calls (summary, profile JSON)."""
+  return generate_config(types, _LLM_MAX_OUTPUT_TOKENS, _LLM_MODEL)
 
 
 def _llm_text(response, task: str) -> Optional[str]:
-  """Returns the reply text, or None with a warning if it is unusable.
-
-  A reply cut off at the output cap, or one with no text at all, is
-  logged with its finish reason instead of failing on ``None.strip()``.
-  """
-  finish_reason = None
-  try:
-    finish_reason = response.candidates[0].finish_reason
-  except (AttributeError, IndexError, TypeError):
-    pass
-  text = (response.text or "").strip()
-  if not text:
-    # With no candidates at all, the prompt itself was usually blocked.
-    block_reason = None
-    if not getattr(response, "candidates", None):
-      block_reason = getattr(
-          getattr(response, "prompt_feedback", None), "block_reason", None
-      )
-    if block_reason is not None:
-      logger.warning(
-          "%s: the prompt was blocked (block_reason=%s).",
-          task,
-          block_reason,
-      )
-      return None
-    logger.warning(
-        "%s: the model returned no text (finish_reason=%s).",
-        task,
-        finish_reason,
-    )
-    return None
-  if str(finish_reason).endswith("MAX_TOKENS"):
-    logger.warning(
-        "%s: the reply hit max_output_tokens=%d and may be cut off.",
-        task,
-        _LLM_MAX_OUTPUT_TOKENS,
-    )
-  return text
+  """Returns the reply text, or None with a warning if it is unusable."""
+  return reply_text(response, task, _LLM_MAX_OUTPUT_TOKENS, logger)
 
 
 @dataclass
