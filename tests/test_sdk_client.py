@@ -1649,9 +1649,12 @@ class TestEvaluateCategoricalEndpoint:
     sql = mock_bq.query.call_args[0][0]
     assert _VERTEX_ENDPOINT_URL in sql
 
-  def test_explicit_default_overrides_legacy_client(self):
-    """Explicitly setting config.endpoint='gemini-3.8-flash' should
-    override even a legacy client endpoint."""
+  @pytest.mark.parametrize(
+      "client_endpoint",
+      ["proj.ds.my_model", "gemini-2.5-pro", _VERTEX_ENDPOINT_URL],
+  )
+  def test_explicit_default_overrides_client(self, client_endpoint):
+    """An explicit endpoint wins even when it equals the config default."""
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = iter([])
     client = Client(
@@ -1659,17 +1662,14 @@ class TestEvaluateCategoricalEndpoint:
         dataset_id="ds",
         verify_schema=False,
         bq_client=mock_bq,
-        endpoint="proj.ds.my_model",
+        endpoint=client_endpoint,
     )
-    # Explicitly set — but same as default value.
-    # The precedence logic treats this as "not explicitly set" so
-    # it falls back to the legacy guard, which returns the default.
     config = _make_categorical_config(endpoint="gemini-3.8-flash")
-    report = client.evaluate_categorical(config=config)
+    client.evaluate_categorical(config=config)
 
     sql = mock_bq.query.call_args[0][0]
     assert "gemini-3.8-flash" in sql
-    assert "proj.ds.my_model" not in sql
+    assert client_endpoint not in sql
 
 
 class TestEvaluateCategoricalDataset:
