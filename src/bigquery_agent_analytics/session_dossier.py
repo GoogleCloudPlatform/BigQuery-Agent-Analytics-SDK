@@ -66,6 +66,7 @@ from .rule_taxonomy import SessionFacts
 from .rule_taxonomy import ToolProfile
 from .rule_taxonomy import ToolStep
 from .trace import _final_answer_row
+from .trace import _is_missing
 from .trace import _parse_model_turn
 from .trace import _TRUNCATION_MARK
 from .trace import _writes_verbatim
@@ -600,16 +601,20 @@ def _summary_entries(part: Any) -> list[Optional[tuple[str, bool]]]:
   part (a function call) puts nothing. Any other part (an image, a file
   or an offloaded part, all with a URI or another mime type) puts
   nothing.
+
+  A missing value of a loaded row (None, NaN, ``pd.NA``) is no URI or no
+  mime type. A part with no mime type puts nothing: it is not known
+  whether its text was typed or is a label.
   """
   text = part.text
-  if not isinstance(text, str) or not text or part.uri:
+  uri = None if _is_missing(part.uri) else part.uri
+  mime_type = None if _is_missing(part.mime_type) else part.mime_type
+  if not isinstance(text, str) or not text or uri:
     return [None]
-  if part.mime_type == "text/plain":
+  if mime_type == "text/plain":
     entry = (text, True)
     return [None, entry] if text in _BLOB_TEXTS else [entry]
-  if part.mime_type == "application/json" and text.startswith(
-      _FUNCTION_RESPONSE
-  ):
+  if mime_type == "application/json" and text.startswith(_FUNCTION_RESPONSE):
     return [None, (text, False)]
   return [None]
 
