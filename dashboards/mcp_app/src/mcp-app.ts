@@ -1769,11 +1769,7 @@ window.addEventListener("hashchange", () => {
       effectiveHours = null;
       scopeChanged = true;
     }
-  } else if (
-    !embedded &&
-    location.protocol.startsWith("http") &&
-    (rangeTouched || rangeEl.value !== DEFAULT_RANGE_VALUE)
-  ) {
+  } else if (!embedded && location.protocol.startsWith("http") && rangeTouched) {
     ensureServerDefaultOption();
     rangeTouched = false;
     effectiveHours = null;
@@ -2053,10 +2049,11 @@ function renderLoginPrompt(initialNote?: string): void {
       const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
       if (res.ok) {
         loginInflight = false;
-        applyStandaloneLoginSuccess(authState, hasKnownWindow());
-        resetStandaloneInflightAfterLogin();
         loginDraft = "";
         input.value = "";
+        if (!authState.authRequired) return;
+        applyStandaloneLoginSuccess(authState, hasKnownWindow());
+        resetStandaloneInflightAfterLogin();
         renderView();
         void refresh();
       } else {

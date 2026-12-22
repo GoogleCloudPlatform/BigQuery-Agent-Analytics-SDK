@@ -2119,6 +2119,68 @@ test("behavioral: failed sign-in after mid-flight re-render re-enables button, s
       app.cleanup();
     }
   }
+
+  // Trigger C3 (concurrent /api/traces 200 dismisses Sign-in before /auth/login returns 204 -> does not abort new Ask)
+  {
+    const delayedTrace200 = makeDeferred();
+    const firstLogin = makeDeferred();
+    const askDeferred = makeDeferred();
+    let dashCount = 0;
+    const app = bootStandaloneApp({
+      hash: "#view=traces&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith("api/dashboard")) {
+          dashCount++;
+          return dashCount === 1 ? makeResponse(401, { error: "Unauthorized" }) : makeResponse(200, { data: dash24h });
+        }
+        if (u.startsWith("api/traces")) return delayedTrace200.promise;
+        if (u === "auth/login") return firstLogin.promise;
+        if (u === "api/ask") return askDeferred.promise;
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      pw.value = "s3cret";
+      pw.dispatchEvent({ type: "input" });
+      pw.dispatchEvent({ type: "keydown", key: "Enter" });
+      await flushMicrotasks();
+
+      // Concurrent 200 clears Sign-in; user switches to Ask and submits a question before /auth/login returns 204
+      delayedTrace200.resolve(makeResponse(200, { data: [] }));
+      await flushMicrotasks();
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      askInput.value = "live question?";
+      askInput.dispatchEvent({ type: "input" });
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+
+      // Late /auth/login 204 settles -> must NOT abort the in-flight Ask request
+      firstLogin.resolve(makeResponse(204, undefined));
+      await flushMicrotasks();
+      askDeferred.resolve(
+        makeResponse(200, {
+          data: {
+            question: "live question?",
+            answer: "Survives late login 204.",
+            steps: [],
+            sql: null,
+            schema: [],
+            rows: [],
+            followups: [],
+          },
+        }),
+      );
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Survives late login 204/);
+    } finally {
+      app.cleanup();
+    }
+  }
 });
 
 test("behavioral: omitting range on hashchange resets to Server default and handles 200 (6h), 503, and gated sign-in (#636)", async () => {
@@ -2252,6 +2314,93 @@ test("behavioral: omitting range on hashchange resets to Server default and hand
     } finally {
       app.cleanup();
     }
+  }
+});
+
+test("behavioral: omitted-range hashchange preserves an untouched 168h preset server default without reloading (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash168h = mockDashboard(new Date(end.getTime() - 168 * 3_600_000), end, "day", null);
+  const calls = [];
+  const app = bootStandaloneApp({
+    hash: "#view=overview",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u === "api/dashboard?") return makeResponse(200, { data: dash168h });
+      if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.deepEqual(calls, ["api/dashboard?"]);
+    assert.equal(app.rangeEl.value, "168");
+
+    app.navigateHash("#view=traces");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(
+      calls.filter((u) => u.startsWith("api/dashboard")).length,
+      1,
+      "omitted-range hashchange must not reload an untouched 168h preset server default",
+    );
+    assert.equal(app.rangeEl.value, "168");
+    assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?time_range_hours=168"]);
+
+    // Legacy hash form (#overview) must also keep the untouched 168h server default without reloading
+    app.navigateHash("#overview");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(calls.filter((u) => u.startsWith("api/dashboard")).length, 1);
+    assert.equal(app.rangeEl.value, "168");
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: 429 banner after omitted-range hashchange unblocks Traces without reopening Sign-in (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash72h = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+  const traceRow = {
+    trace_id: "trace-429-unblocked",
+    start_ts: "2026-12-21T10:00:00Z",
+    last_ts: "2026-12-21T10:00:01Z",
+    duration_ms: 1000,
+    events: 2,
+    error_events: 0,
+    agents: "coder",
+  };
+  const calls = [];
+  const app = bootStandaloneApp({
+    hash: "#view=overview&range=72",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u === "api/dashboard?time_range_hours=72") return makeResponse(200, { data: dash72h });
+      if (u === "api/dashboard?") {
+        return makeResponse(
+          429,
+          { error: "Too many failed authentication attempts — retry shortly." },
+          { "retry-after": "30" },
+        );
+      }
+      if (u.startsWith("api/traces")) return makeResponse(200, { data: [traceRow] });
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    app.navigateHash("#view=traces");
+    await new Promise((r) => setTimeout(r, 320));
+
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"), "429 with loaded data must stay a banner, not reopen Sign-in");
+    assert.match(app.statusEl.textContent, /retry in 30s/);
+    assert.deepEqual(
+      calls.filter((u) => u.startsWith("api/traces")),
+      ["api/traces?"],
+      "429 banner after omitted-range reset must unblock /api/traces omitting time_range_hours",
+    );
+    assert.ok(walk(app.viewEl).some((n) => n.tagName === "button" && n.title === "trace-429-unblocked"));
+  } finally {
+    app.cleanup();
   }
 });
 

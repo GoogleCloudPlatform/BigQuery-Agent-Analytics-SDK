@@ -250,9 +250,13 @@ single CSP-safe file and the chart set is small and bespoke.
   - responsive containment: `viewBox` + `max-width` guards, `ResizeObserver`
     re-measure, internally-scrolling tab row and tables — zero document
     overflow verified at 320/375/768 px.
-- **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets).
+- **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets); in
+  standalone HTTP mode `range` is omitted until a preset range is loaded or
+  explicitly selected, and an omitted `range` on `hashchange` resets a
+  user-picked range back to the server default (invalid explicit `range` values
+  are ignored).
 
-## 7. Testing strategy (`tests/`, `npm test` — 198 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 200 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,
