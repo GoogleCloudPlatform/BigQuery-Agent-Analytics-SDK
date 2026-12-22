@@ -249,20 +249,18 @@ def test_cloud_bigtable_export_is_well_formed():
 
 
 @pytest.mark.parametrize(
-    "template",
-    [
-        "bigtable_dashboard.sql",
-        "pubsub_alerting.sql",
-        "realtime_error_analysis.sql",
-        "session_scoring.sql",
-    ],
+    "path",
+    _CONTINUOUS_QUERY_FILES,
 )
-def test_continuous_query_appends_starts_at_current_timestamp(template):
-  # Keep every shipped template aligned with the README's first-run behavior.
-  sql = _read_required(_ROOT / "deploy" / "continuous_queries" / template)
+def test_continuous_query_appends_starts_one_second_before_current_timestamp(
+    path,
+):
+  # Keep every shipped query aligned with the README's first-run behavior.
+  sql = _read_required(_ROOT / path)
   code = _without_full_line_comments(sql)
   assert re.search(
-      r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,\s*CURRENT_TIMESTAMP\(\)\s*\)",
+      r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,\s*CURRENT_TIMESTAMP\(\)\s*"
+      r"-\s*INTERVAL\s+1\s+SECOND\s*\)",
       code,
       re.IGNORECASE,
   )
@@ -555,7 +553,7 @@ def test_realtime_error_analysis_documents_start_and_resume_timestamps():
   code = _without_full_line_comments(sql)
   assert re.search(
       r"APPENDS\(\s*TABLE\s+`PROJECT\.DATASET\.agent_events`\s*,\s*"
-      r"CURRENT_TIMESTAMP\(\)\s*\)",
+      r"CURRENT_TIMESTAMP\(\)\s*-\s*INTERVAL\s+1\s+SECOND\s*\)",
       code,
       re.IGNORECASE,
   )
@@ -585,7 +583,9 @@ def test_resume_docs_target_only_appends_start_timestamp():
   )
 
   for documentation in (readme, realtime_header, session_header):
-    assert "APPENDS(..., CURRENT_TIMESTAMP())" in documentation
+    assert (
+        "APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND)" in documentation
+    )
     assert re.search(r"replace\s+only", documentation, re.IGNORECASE)
     assert (
         "INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark"
@@ -601,6 +601,10 @@ def test_resume_docs_target_only_appends_start_timestamp():
   assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_code
   assert "CURRENT_TIMESTAMP() AS ingested_at" in session_code
   assert "MAX(analyzed_at)" in readme
+  assert "strip SQL comments" in readme
+  assert "exactly one executable occurrence" in readme
+  assert "`- INTERVAL 10 MINUTE`" in readme
+  assert "use `- INTERVAL 1 SECOND`" in readme
 
 
 def test_realtime_error_analysis_rejects_invalid_json_results():

@@ -55,16 +55,22 @@ error detection, and alerting in real time.
 bq query --use_legacy_sql=false --continuous=true < session_scoring.sql
 ```
 
-All four templates pass `CURRENT_TIMESTAMP()` as the second (start-timestamp)
-argument to `APPENDS`, so their first run processes only rows appended after the
-continuous query starts. To resume a stopped query, replace only that
-`APPENDS(..., CURRENT_TIMESTAMP())` argument with a timestamp at or before the
-last successfully processed append, for example
+All four templates pass `CURRENT_TIMESTAMP() - INTERVAL 1 SECOND` as the second
+(start-timestamp) argument to `APPENDS`. The small positive-width interval lets
+dry runs and normal analysis validate the query while limiting the first run to
+rows appended as the continuous query starts. To resume a stopped query, replace
+only that `APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND)` argument with
+a timestamp at or before the last successfully processed append, for example
 `APPENDS(..., TIMESTAMP '2026-12-21 20:00:00+00')`. Do not replace output
 timestamps such as `CURRENT_TIMESTAMP() AS analyzed_at` or
-`CURRENT_TIMESTAMP() AS ingested_at`. Automated retry scripts should also
-match `APPENDS(..., CURRENT_TIMESTAMP())` directly rather than looking for
-`- INTERVAL 10 MINUTE`.
+`CURRENT_TIMESTAMP() AS ingested_at`.
+
+Automated retry scripts should strip SQL comments before replacing the start
+timestamp (both `realtime_error_analysis.sql` and `session_scoring.sql` mention
+the expression in comments), and verify that exactly one executable occurrence
+was replaced. Google's published auto-retry sample looks for
+`- INTERVAL 10 MINUTE`; these templates use `- INTERVAL 1 SECOND`, so update
+that match before applying the sample to them.
 
 Use the
 `INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark` field as the
@@ -80,9 +86,11 @@ FROM `PROJECT.region-REGION.INFORMATION_SCHEMA.JOBS`
 WHERE job_id = 'JOB_ID';
 ```
 
-For `pubsub_alerting.sql`, subscribers should deduplicate replayed alerts using
-a stable event ID when available (deduplicating only on `(session_id,
-timestamp, event_type)` can collapse distinct events that share a timestamp).
+For `pubsub_alerting.sql`, operators who want downstream deduplication by stable
+event ID must add their schema's per-event key to the exported `STRUCT`.
+Subscribers should use that key to deduplicate replayed alerts; deduplicating
+only on `(session_id, timestamp, event_type)` can collapse distinct events that
+share a timestamp.
 
 ## Files
 

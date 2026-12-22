@@ -61,9 +61,10 @@
 --   );
 --
 -- Start the continuous query:
---   By default, APPENDS starts at CURRENT_TIMESTAMP(), so only rows appended
---   after the query starts are classified. To resume after a stopped query,
---   replace only the APPENDS(..., CURRENT_TIMESTAMP()) start-timestamp
+--   By default, APPENDS starts one second before CURRENT_TIMESTAMP(), so only
+--   rows appended as the query starts are classified. To resume after a
+--   stopped query, replace only the
+--   APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND) start-timestamp
 --   argument below with a TIMESTAMP literal at or before the last successfully
 --   processed append (for example from
 --   INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark). Do not
@@ -113,7 +114,7 @@ FROM
       FROM APPENDS(
         TABLE `PROJECT.DATASET.agent_events`,
         -- To resume, replace only this APPENDS start-timestamp argument.
-        CURRENT_TIMESTAMP()
+        CURRENT_TIMESTAMP() - INTERVAL 1 SECOND
       ) AS e
       WHERE
         ENDS_WITH(e.event_type, '_ERROR')

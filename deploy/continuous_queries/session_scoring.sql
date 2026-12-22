@@ -44,10 +44,10 @@
 --   );
 --
 -- Start the continuous query:
---   By default, APPENDS starts at CURRENT_TIMESTAMP(), so only rows appended
---   after the query starts are scored. To resume, replace only the
---   APPENDS(..., CURRENT_TIMESTAMP()) start-timestamp argument with a
---   TIMESTAMP literal (for example from
+--   By default, APPENDS starts one second before CURRENT_TIMESTAMP(), so only
+--   rows appended as the query starts are scored. To resume, replace only the
+--   APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND) start-timestamp
+--   argument with a TIMESTAMP literal (for example from
 --   INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark). Do not
 --   replace CURRENT_TIMESTAMP() AS ingested_at.
 --
@@ -76,5 +76,5 @@ FROM
   APPENDS(
     TABLE `PROJECT.DATASET.agent_events`,
     -- To resume, replace only this APPENDS start-timestamp argument.
-    CURRENT_TIMESTAMP()
+    CURRENT_TIMESTAMP() - INTERVAL 1 SECOND
   );

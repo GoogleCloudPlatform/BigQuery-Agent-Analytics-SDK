@@ -77,5 +77,5 @@ FROM
   APPENDS(
     TABLE `PROJECT.DATASET.agent_events`,
     -- To resume, replace only this APPENDS start-timestamp argument.
-    CURRENT_TIMESTAMP()
+    CURRENT_TIMESTAMP() - INTERVAL 1 SECOND
   );

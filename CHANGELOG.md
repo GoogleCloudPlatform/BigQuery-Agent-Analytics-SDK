@@ -184,7 +184,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Continuous query templates pass a start time to `APPENDS()`** — without
   one it starts at table creation, so the query failed to start on a table
   older than the time travel window. All four templates now start at
-  `CURRENT_TIMESTAMP()`. To resume a stopped query, pass
+  `CURRENT_TIMESTAMP() - INTERVAL 1 SECOND`, which also gives dry runs and
+  normal analysis a positive-width range. To resume a stopped query, pass
   `continuous_query_info.output_watermark` from `INFORMATION_SCHEMA.JOBS` as
   the start time, as described in `deploy/continuous_queries/README.md`.
 - **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
