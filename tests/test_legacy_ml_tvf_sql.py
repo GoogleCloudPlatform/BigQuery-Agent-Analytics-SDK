@@ -68,3 +68,22 @@ def test_legacy_text_queries_read_flattened_result(query):
 def test_legacy_embedding_queries_use_table_function(query):
   assert "FROM ML.GENERATE_EMBEDDING(" in query
   assert ").ml_generate_embedding_result" not in query
+
+
+def test_legacy_index_checks_status_before_replacing_table():
+  query = ai_ml_integration.EmbeddingSearchClient._LEGACY_INDEX_EMBEDDINGS_QUERY
+
+  assert "ml_generate_embedding_status as status" in query
+  assert "CREATE TEMP TABLE generated_embeddings AS" in query
+  assert "ASSERT NOT EXISTS" in query
+  assert "COALESCE(TRIM(status), '') != ''" in query
+  assert query.index("ASSERT NOT EXISTS") < query.index(
+      "CREATE OR REPLACE TABLE"
+  )
+
+
+def test_legacy_semantic_grouping_retains_status():
+  assert (
+      "ml_generate_text_status AS status"
+      in feedback._LEGACY_SEMANTIC_GROUPING_QUERY
+  )

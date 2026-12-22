@@ -596,10 +596,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
-  PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type
-  AS
+  CREATE TEMP TABLE generated_embeddings AS
   SELECT
     session_id,
     invocation_id,
@@ -607,7 +604,8 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     content,
     timestamp,
     user_id,
-    ml_generate_embedding_result as embedding
+    ml_generate_embedding_result as embedding,
+    ml_generate_embedding_status as status
   FROM ML.GENERATE_EMBEDDING(
     MODEL `{model}`,
     (
@@ -632,6 +630,27 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
     )
   )
+  ;
+
+  ASSERT NOT EXISTS (
+    SELECT 1
+    FROM generated_embeddings
+    WHERE COALESCE(TRIM(status), '') != ''
+  ) AS 'ML.GENERATE_EMBEDDING failed for one or more rows';
+
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
+  SELECT
+    session_id,
+    invocation_id,
+    event_type,
+    content,
+    timestamp,
+    user_id,
+    embedding
+  FROM generated_embeddings
   """
 
   def __init__(

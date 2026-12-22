@@ -18,6 +18,7 @@ from datetime import datetime
 from datetime import timezone
 from decimal import Decimal
 import json
+import logging
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -900,6 +901,27 @@ class TestEmbeddingSearchClient:
 
     query = mock_client.query.call_args.args[0]
     assert "connection_id" not in query
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_status_failure_uses_error_path(
+      self, mock_client, caplog
+  ):
+    """A failed inference row prevents the staged index from replacing it."""
+    mock_client.query.return_value.result.side_effect = RuntimeError(
+        "ML.GENERATE_EMBEDDING failed for one or more rows"
+    )
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    with caplog.at_level(logging.ERROR):
+      assert await client.build_embeddings_index() is False
+
+    assert "Failed to build embeddings index" in caplog.text
+    assert "ML.GENERATE_EMBEDDING failed" in caplog.text
 
   def test_non_string_connection_rejected(self, mock_client):
     """A bad index connection is rejected before any query."""
