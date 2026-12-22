@@ -626,10 +626,12 @@ def _summary_segments(
   an offloaded part is only in ``content_parts``. When the parts, in
   order, give exactly the summary in one way, each text part is a
   quotable segment, and the joiners, the labels and a cut's mark are
-  not, so a quote cannot span two parts or an omitted image or file.
-  Any other summary (a part kind it does not hold, such as code, a
-  part missing from it, no text part, two ways to read it, more than
-  ``_MAX_SUMMARY_PARTS`` parts) gives None: the summary is then one
+  not, so a quote cannot span two parts or an omitted image or file. A
+  summary that shows no text part (only function responses, or cut
+  before the first text) then has no quotable segment. Any other
+  summary (a part kind it does not hold, such as code, a part missing
+  from it, only parts that put nothing in it, two ways to read it, more
+  than ``_MAX_SUMMARY_PARTS`` parts) gives None: the summary is then one
   value.
   """
   options = [_summary_entries(part) for part in parts or ()]
@@ -643,7 +645,7 @@ def _summary_segments(
     aligned = _aligned(summary[: -len(_TRUNCATION_MARK)], options, cut=True)
     if aligned is not None:
       aligned = (*aligned, (_TRUNCATION_MARK, False))
-  if aligned is None or not any(quotable for _, quotable in aligned):
+  if aligned is None:
     return None
   segments = list(aligned)
   # The segments are neutralized one by one; keep the rendered text.
