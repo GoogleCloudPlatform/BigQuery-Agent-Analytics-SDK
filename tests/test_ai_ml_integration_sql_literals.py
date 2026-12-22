@@ -105,6 +105,11 @@ def _index_with_endpoint(bq, value):
   asyncio.run(search.build_embeddings_index())
 
 
+def _index_with_connection(bq, value):
+  search = _search_client(bq, connection_id=value)
+  asyncio.run(search.build_embeddings_index())
+
+
 def _index_with_model(bq, value):
   search = _search_client(bq, embedding_model=value)
   asyncio.run(search.build_embeddings_index())
@@ -180,6 +185,11 @@ _CONNECTION_SINKS = {
     "generate_embeddings-connection": (
         _embed_with_connection,
         "\n    ).result AS embedding\n",
+        "my-project.us.connection",
+    ),
+    "build_embeddings_index-connection": (
+        _index_with_connection,
+        "\n    ).result as embedding\n",
         "my-project.us.connection",
     ),
 }
