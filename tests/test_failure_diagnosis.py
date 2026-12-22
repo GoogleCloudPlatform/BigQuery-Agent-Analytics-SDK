@@ -31,6 +31,7 @@ from bigquery_agent_analytics.failure_judge import JudgeResult
 from bigquery_agent_analytics.rule_taxonomy import collect_session_facts
 from bigquery_agent_analytics.rule_taxonomy import RuleFailureLabel
 
+from .test_session_dossier import _missing
 from .test_session_dossier import PROFILE
 from .test_session_dossier import Session
 
@@ -374,3 +375,25 @@ class TestPR607Review:
     )
     with pytest.raises(ValueError, match="one session"):
       combine_diagnosis([_rule()], judge)
+
+
+@pytest.mark.parametrize("field", ["uri", "mime_type"])
+@pytest.mark.parametrize("missing", ["None", "NaN", "pd.NA"])
+def test_missing_part_fields_do_not_stop_the_diagnosis(field, missing):
+  # Rows loaded through pandas hold missing values that are not None (#775).
+  rows = _sentence_answer_session().rows
+  question = "What is the total rainfall?"
+  part = {"mime_type": "text/plain", "uri": None, "text": question}
+  part[field] = _missing(missing)
+  rows[1].update(
+      content=json.dumps({"text_summary": question}), content_parts=[part]
+  )
+  seen = []
+  d = diagnose_failed_session(
+      rows,
+      _backend(dict(_FINALIZATION, evidence_quote=question), seen),
+      profile=PROFILE,
+      reference_answer=41.7,
+  )
+  assert d.judge.status == "labeled" and len(seen) == 1
+  assert d.outcome == "agreed" and d.accepted

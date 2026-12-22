@@ -819,6 +819,14 @@ def _function_response(name):
   return {"mime_type": "application/json", "text": f"Function response: {name}"}
 
 
+def _missing(name):
+  if name == "None":
+    return None
+  if name == "NaN":
+    return float("nan")
+  return getattr(pytest.importorskip("pandas"), name.removeprefix("pd."))
+
+
 # One answer, as the plugin logs it in two text parts and as one value.
 _TWO_PARTS = "text: 'The median is 42 mm.' | text: 'Source: 2024.'"
 _ANSWER = "The median is 42 mm.\nSource: 2024."
@@ -1295,3 +1303,87 @@ class TestPR775Review:
     )
     d = dossier_from_events(session.rows)
     assert _final_quoted(d) == ["The median is 42 mm.", "Source: 2024."]
+
+  @pytest.mark.parametrize("missing", ["None", "NaN", "pd.NA", "pd.NaT"])
+  def test_part_with_a_missing_uri_is_inline(self, missing):
+    # Rows loaded through pandas hold missing values that are not None.
+    uri = _missing(missing)
+    parts = [
+        {**_function_response("approve"), "uri": uri},
+        {**_text("Find the median."), "uri": uri},
+        _IMAGE,
+        {**_text("Use 2024."), "uri": uri},
+    ]
+    summary = "Function response: approve | Find the median. | Use 2024."
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    assert _quoted(d) == ["Find the median.", "Use 2024.", "r"]
+    # A label on its own is not quotable; the same words typed are.
+    label = "Function response: approve"
+    for part, quoted in (
+        (parts[0], []),
+        ({**parts[1], "text": label}, [label]),
+    ):
+      d = dossier_from_events(
+          _summary_message(label, {"content_parts": [part]}).rows
+      )
+      assert _quoted(d) == [*quoted, "r"]
+
+  @pytest.mark.parametrize("mime_type", ["text/plain", "application/json"])
+  def test_part_with_a_uri_is_not_in_the_summary(self, mime_type):
+    offloaded = {
+        "mime_type": mime_type,
+        "uri": "gs://b/part",
+        "text": "Function response: approve",
+    }
+    for summary, quoted in (
+        ("Find the median. | Use 2024.", ["Find the median.", "Use 2024."]),
+        # The summary holds it: it does not match its parts.
+        (
+            "Find the median. | Function response: approve | Use 2024.",
+            ["Find the median. | Function response: approve | Use 2024."],
+        ),
+    ):
+      parts = [_text("Find the median."), offloaded, _text("Use 2024.")]
+      d = dossier_from_events(
+          _summary_message(summary, {"content_parts": parts}).rows
+      )
+      assert _quoted(d) == [*quoted, "r"]
+
+  @pytest.mark.parametrize("uri", ["None", "pd.NA"])
+  @pytest.mark.parametrize("missing", ["None", "NaN", "pd.NA", "pd.NaT"])
+  def test_part_with_a_missing_mime_type_is_neither_text_nor_label(
+      self, missing, uri
+  ):
+    def unknown(text):
+      return {
+          "mime_type": _missing(missing),
+          "uri": _missing(uri),
+          "text": text,
+      }
+
+    for summary, parts, quoted in (
+        # Like an image, it does not stop the text around it.
+        (
+            "Find the median. | Use 2024.",
+            [_text("Find the median."), unknown("x"), _text("Use 2024.")],
+            ["Find the median.", "Use 2024."],
+        ),
+        # Read as typed text, this would be two values.
+        (
+            "Find the median. | Use 2024.",
+            [_text("Find the median."), unknown("Use 2024.")],
+            ["Find the median. | Use 2024."],
+        ),
+        # Read as a function response, only the first text would be quotable.
+        (
+            "Find the median. | Function response: approve",
+            [_text("Find the median."), unknown("Function response: approve")],
+            ["Find the median. | Function response: approve"],
+        ),
+    ):
+      d = dossier_from_events(
+          _summary_message(summary, {"content_parts": parts}).rows
+      )
+      assert _quoted(d) == [*quoted, "r"]
