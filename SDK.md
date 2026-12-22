@@ -1626,7 +1626,9 @@ print(facets_df.columns.tolist())
 recent window are included. `location` must be a string or `None`, and
 `model_params` must be a mapping or `None`. An explicit location creates a
 dedicated session while preserving the other
-`bpd.options.bigquery` settings.
+`bpd.options.bigquery` settings (frames read through that dedicated session
+cannot be combined or merged with frames from the default BigFrames session,
+even when both use the same location).
 
 ---
 

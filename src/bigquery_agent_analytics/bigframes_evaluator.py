@@ -107,7 +107,9 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       model_params: Optional mapping of AI.GENERATE model parameters.
       location: Optional BigQuery processing location.  When set, reads use a
           dedicated BigFrames session that preserves the caller's other
-          ``bpd.options.bigquery`` settings.
+          ``bpd.options.bigquery`` settings.  Frames read through that
+          dedicated session cannot be combined or merged with frames from the
+          default BigFrames session, even when both use the same location.
   """
 
   def __init__(
@@ -130,6 +132,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self.model_params = dict(model_params) if model_params is not None else None
     self._session = None
     self._session_location = None
+    self._session_forwarded_options = None
     self.location = location
 
   @property
@@ -148,33 +151,39 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     if self.location is None:
       return bpd.read_gbq(query)
 
-    if self._session is None or self._session_location != self.location:
-      caller_options = bpd.options.bigquery
-      forwarded_options = dict(
-          credentials=caller_options.credentials,
-          project=caller_options.project,
-          bq_connection=caller_options.bq_connection,
-          use_regional_endpoints=caller_options.use_regional_endpoints,
-          application_name=caller_options.application_name,
-          kms_key_name=caller_options.kms_key_name,
-          skip_bq_connection_check=caller_options.skip_bq_connection_check,
-          ordering_mode=caller_options.ordering_mode,
-          client_endpoints_override=caller_options.client_endpoints_override,
-          requests_transport_adapters=(
-              caller_options.requests_transport_adapters
-          ),
-          enable_polars_execution=caller_options.enable_polars_execution,
+    caller_options = bpd.options.bigquery
+    forwarded_options = dict(
+        credentials=caller_options.credentials,
+        project=caller_options.project,
+        bq_connection=caller_options.bq_connection,
+        use_regional_endpoints=caller_options.use_regional_endpoints,
+        application_name=caller_options.application_name,
+        kms_key_name=caller_options.kms_key_name,
+        skip_bq_connection_check=caller_options.skip_bq_connection_check,
+        ordering_mode=caller_options.ordering_mode,
+        client_endpoints_override=caller_options.client_endpoints_override,
+        requests_transport_adapters=(
+            caller_options.requests_transport_adapters
+        ),
+        enable_polars_execution=caller_options.enable_polars_execution,
+    )
+    if hasattr(caller_options, "allow_large_results"):
+      forwarded_options["allow_large_results"] = (
+          caller_options.allow_large_results
       )
-      if hasattr(caller_options, "allow_large_results"):
-        forwarded_options["allow_large_results"] = (
-            caller_options.allow_large_results
-        )
+
+    if (
+        self._session is None
+        or self._session_location != self.location
+        or self._session_forwarded_options != forwarded_options
+    ):
       options = bigframes.BigQueryOptions(
           **forwarded_options,
           location=self.location,
       )
       self._session = bigframes.Session(context=options)
       self._session_location = self.location
+      self._session_forwarded_options = dict(forwarded_options)
     return self._session.read_gbq(query)
 
   def evaluate_sessions(
@@ -300,9 +309,10 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
-    max_sessions = _whole_int(max_sessions, "max_sessions")
-    if session_ids is None and max_sessions < 1:
-      raise ValueError("max_sessions must be a positive integer")
+    if session_ids is None:
+      max_sessions = _whole_int(max_sessions, "max_sessions")
+      if max_sessions < 1:
+        raise ValueError("max_sessions must be a positive integer")
     if days is not None:
       days = _whole_int(days, "days")
       if days < 1:

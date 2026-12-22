@@ -1091,3 +1091,59 @@ class TestBigFramesEvaluatorSqlPlan:
         "locations/global/publishers/google/models/gemini-3.8-flash"
     )
     assert any(endpoint in sql for sql in executed_sqls)
+
+  def test_dedicated_session_rebuilds_when_caller_options_change(self):
+    """Changing forwarded BigQuery options at the same location rebuilds session."""
+    bigframes = pytest.importorskip("bigframes")
+    bpd = pytest.importorskip("bigframes.pandas")
+
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        location="asia-south1",
+    )
+    created_contexts = []
+
+    def _fake_session(context=None):
+      created_contexts.append(context)
+      s = MagicMock()
+      s.read_gbq.return_value = f"df-{len(created_contexts)}"
+      return s
+
+    with patch.object(bigframes, "Session", side_effect=_fake_session):
+      with bigframes.option_context("bigquery.project", "billing-proj-a"):
+        res1 = ev._read_gbq("SELECT 1", bigframes, bpd)
+      with bigframes.option_context("bigquery.project", "billing-proj-b"):
+        res2 = ev._read_gbq("SELECT 2", bigframes, bpd)
+        res3 = ev._read_gbq("SELECT 3", bigframes, bpd)
+
+    assert res1 == "df-1"
+    assert res2 == "df-2"
+    assert res3 == "df-2"
+    assert [ctx.project for ctx in created_contexts] == [
+        "billing-proj-a",
+        "billing-proj-b",
+    ]
+    assert all(ctx.location == "asia-south1" for ctx in created_contexts)
+
+  def test_extract_facets_explicit_session_ids_allows_none_max_sessions(self):
+    """Explicit session_ids does not validate max_sessions."""
+    bpd = pytest.importorskip("bigframes.pandas")
+    bigquery = pytest.importorskip("google.cloud.bigquery")
+
+    schema = [
+        bigquery.SchemaField("session_id", "STRING"),
+        bigquery.SchemaField("transcript", "STRING"),
+    ]
+    session, _ = self._make_mock_session(schema)
+    df = session.read_gbq("test_project.test_dataset.test_table")
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        connection_id="us.my-conn",
+    )
+
+    with patch.object(bpd, "read_gbq", return_value=df):
+      out = ev.extract_facets(session_ids=["s1"], max_sessions=None)
+
+    assert "session_id" in out.columns
