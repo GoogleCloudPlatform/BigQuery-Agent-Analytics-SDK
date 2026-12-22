@@ -38,10 +38,13 @@ error detection, and alerting in real time.
    request priority, and target a cluster in the dataset's region.
    `realtime_error_analysis.sql` also needs `REMOTE_MODEL`, a remote model in
    that dataset, created over `CONNECTION_ID`, a Cloud resource connection in
-   the same location (the file header shows the `CREATE MODEL`, and the global
-   endpoint to use in regions such as `asia-south1`; the global endpoint may
-   process the error text outside the dataset's region, so check your
-   data-residency requirements first). Events whose classification call
+   the same location as the dataset and model. In regions such as
+   `asia-south1`, the model endpoint must be the fully qualified global
+   endpoint, for example
+   `https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global/publishers/google/models/gemini-3.8-flash`
+   (the SQL header shows the full `CREATE MODEL` statement). The global
+   endpoint may process the error text outside the dataset's region, so check
+   your data-residency requirements first. Events whose classification call
    fails (for example quota errors or a blocked reply) are not written to
    `error_analysis`; they stay in `agent_events`, which remains the system of
    record, so an empty `error_analysis` window can also mean the classifier
@@ -51,6 +54,15 @@ error detection, and alerting in real time.
 ```bash
 bq query --use_legacy_sql=false --continuous=true < session_scoring.sql
 ```
+
+The templates pass `CURRENT_TIMESTAMP()` as the `APPENDS` start timestamp, so
+their first run processes only rows appended after the continuous query starts.
+To resume a stopped query, replace `CURRENT_TIMESTAMP()` in the selected SQL
+file with a timestamp at or before the last successfully processed append, for
+example `TIMESTAMP '2026-12-21 20:00:00+00'`. The timestamp must be inside the
+source table's time travel window. Starting earlier avoids gaps but can
+reprocess rows; use an idempotent sink or deduplicate the sink when replaying an
+overlapping interval.
 
 ## Files
 

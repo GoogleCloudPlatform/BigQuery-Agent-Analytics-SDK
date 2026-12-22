@@ -475,11 +475,10 @@ def _assert_realtime_error_analysis(sql):
       r"\(\s*SELECT\b", query, re.IGNORECASE
   ), "the second argument must be a query with a prompt column"
   columns = _output_columns(query)
-  for column in ("session_id", "timestamp", "error_message", "prompt"):
-    assert column in columns, f"input query drops {column}"
-  # AI.GENERATE_TEXT adds its own result and status columns.
-  for column in ("result", "status"):
-    assert column not in columns, f"input query must not project {column}"
+  assert columns == ["session_id", "timestamp", "error_message", "prompt"], (
+      "AI.GENERATE_TEXT input query has unexpected output columns: "
+      f"{columns}"
+  )
   _assert_prompt_uses_event_type(_prompt_expression(query))
   assert re.search(
       r"JSON_VALUE\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.result\s*,",
@@ -522,8 +521,8 @@ def _assert_generate_text_options(extra_args):
       "low",
   }
   assert properties["action"]["type"] == "STRING"
-  # Thinking tokens count against the cap; 1024 is the default.
-  assert config["max_output_tokens"] > 1024
+  assert config["max_output_tokens"] == 200
+  assert config["thinking_config"] == {"thinking_budget": 0}
 
 
 def test_realtime_error_analysis_documents_connection_placeholders():
@@ -534,9 +533,33 @@ def test_realtime_error_analysis_documents_connection_placeholders():
         rf"(?m)^{placeholder}\s+—", header
     ), f"{placeholder} is not listed with the placeholders"
   assert "CONNECTION `PROJECT.REGION.CONNECTION_ID`" in header
-  assert "locations/global" in header, "show the global endpoint"
   readme = _read_required(path.parent / "README.md")
   assert "CONNECTION_ID" in readme
+  for documentation in (header, readme):
+    assert re.search(r"same\s+location", documentation, re.IGNORECASE)
+    assert "asia-south1" in documentation
+    assert "aiplatform.googleapis.com/v1/projects/PROJECT/locations/global" in (
+        documentation
+    )
+
+
+def test_realtime_error_analysis_documents_start_and_resume_timestamps():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  sql = _read_required(path)
+  code = _without_full_line_comments(sql)
+  assert re.search(
+      r"APPENDS\(\s*TABLE\s+`PROJECT\.DATASET\.agent_events`\s*,\s*"
+      r"CURRENT_TIMESTAMP\(\)\s*\)",
+      code,
+      re.IGNORECASE,
+  )
+  for documentation in (
+      _sql_comment_text(sql),
+      _read_required(path.parent / "README.md"),
+  ):
+    assert "resume" in documentation.lower()
+    assert re.search(r"TIMESTAMP\s+'[^']+'", documentation, re.IGNORECASE)
+    assert "time travel window" in documentation.lower()
 
 
 def _extract_udf_blocks(sql):

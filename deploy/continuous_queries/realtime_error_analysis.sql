@@ -61,6 +61,14 @@
 --   );
 --
 -- Start the continuous query:
+--   By default, APPENDS starts at CURRENT_TIMESTAMP(), so only rows appended
+--   after the query starts are classified. To resume after a stopped query,
+--   replace CURRENT_TIMESTAMP() below with a TIMESTAMP literal at or before
+--   the last successfully processed append, for example
+--   TIMESTAMP '2026-12-21 20:00:00+00'. The timestamp must remain inside the
+--   source table's time travel window. An overlap can reprocess rows, so use
+--   an idempotent sink or deduplicate after resuming from an earlier time.
+--
 --   bq query --use_legacy_sql=false --continuous=true \
 --     < realtime_error_analysis.sql
 
@@ -101,8 +109,8 @@ FROM
         ) AS prompt
       FROM APPENDS(
         TABLE `PROJECT.DATASET.agent_events`,
-        -- Start time: keep it inside the table's time travel window.
-        CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+        -- Replace with a TIMESTAMP literal to resume; see the header above.
+        CURRENT_TIMESTAMP()
       ) AS e
       WHERE
         ENDS_WITH(e.event_type, '_ERROR')
@@ -110,8 +118,8 @@ FROM
            ('', '<na>', 'nan', 'nat', 'none', 'null')
         OR e.status = 'ERROR'
     ),
-    -- Ask for JSON that matches the schema, with room for the model's
-    -- thinking tokens; the default 1024-token cap can cut the reply off.
+    -- Ask for JSON that matches the schema. This classification does not need
+    -- model reasoning, and 200 output tokens is enough for the three fields.
     STRUCT(
       '''{
         "generation_config": {
@@ -132,7 +140,8 @@ FROM
             },
             "required": ["category", "severity", "action"]
           },
-          "max_output_tokens": 8192
+          "max_output_tokens": 200,
+          "thinking_config": {"thinking_budget": 0}
         }
       }''' AS model_params
     )
