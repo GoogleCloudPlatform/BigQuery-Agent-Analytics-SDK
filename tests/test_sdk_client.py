@@ -2449,7 +2449,9 @@ class TestEvaluateCategoricalPersistence:
 
     mock_bq.query.side_effect = query_side_effect
 
+    client.endpoint = "gemini-2.5-pro"
     config = _make_categorical_config(
+        endpoint=_make_categorical_config().endpoint,
         persist_results=True,
         results_table="my_results",
     )
@@ -2474,6 +2476,7 @@ class TestEvaluateCategoricalPersistence:
     assert rows[0]["session_id"] == "s1"
     assert rows[0]["metric_name"] == "tone"
     assert rows[0]["category"] == "positive"
+    assert rows[0]["endpoint"] == config.endpoint
 
     assert report.details["persisted"] is True
     assert report.details["persisted_rows"] == 1

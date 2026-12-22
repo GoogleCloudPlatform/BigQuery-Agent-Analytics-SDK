@@ -3045,6 +3045,8 @@ class Client:
             overrides the client's endpoint, even when set to the default.
             If omitted, it inherits the client's endpoint unless that is a
             legacy BQML model reference, in which case the default is used.
+            Use ``config.model_dump(exclude_unset=True)`` when serializing
+            to keep an omitted endpoint unset on reload.
         filters: Optional trace filters.
         dataset: Optional events table override: one table name in this
             client's dataset, or a wildcard read such as
