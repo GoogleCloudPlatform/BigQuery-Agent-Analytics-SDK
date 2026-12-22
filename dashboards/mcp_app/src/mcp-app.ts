@@ -1346,11 +1346,15 @@ let tracesGen = 0;
 let tracesAbort: AbortController | null = null;
 let embeddedTracesBusy = false;
 
+function hasKnownWindow(): boolean {
+  return data != null && (effectiveHours != null || isPresetRange(rangeEl.value));
+}
+
 function standaloneQueryHours(): number | null {
   return resolveStandaloneQueryHours({
     embedded,
     isHttp: location.protocol.startsWith("http"),
-    hasLoadedData: data != null,
+    hasLoadedData: hasKnownWindow(),
     rangeTouched,
     currentHours: currentHours(),
   });
@@ -1364,7 +1368,7 @@ function deferInitialTracesFetch(): boolean {
   return shouldDeferStandaloneTracesFetch({
     embedded,
     isHttp: location.protocol.startsWith("http"),
-    hasLoadedData: data != null,
+    hasLoadedData: hasKnownWindow(),
     rangeTouched,
     dashboardLoadStatus: authState.dashboardLoadStatus,
   });
@@ -1757,11 +1761,23 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range && state.range !== rangeEl.value && isPresetRange(state.range)) {
-    clearServerDefaultOption();
-    rangeEl.value = state.range;
-    rangeTouched = true;
+  if (state.range) {
+    if (state.range !== rangeEl.value && isPresetRange(state.range)) {
+      clearServerDefaultOption();
+      rangeEl.value = state.range;
+      rangeTouched = true;
+      effectiveHours = null;
+      scopeChanged = true;
+    }
+  } else if (
+    !embedded &&
+    location.protocol.startsWith("http") &&
+    (rangeTouched || rangeEl.value !== DEFAULT_RANGE_VALUE)
+  ) {
+    ensureServerDefaultOption();
+    rangeTouched = false;
     effectiveHours = null;
+    authState.dashboardLoadStatus = "pending";
     scopeChanged = true;
   }
   const agentUpd = resolveHashAgentUpdate(
@@ -2006,8 +2022,10 @@ async function fetchStandalone(
 // STATE (#17) — a resize/re-render rebuilds it instead of erasing it.
 let loginDraft = ""; // #15: a half-typed token survives resize re-renders
 let loginInflight = false;
+let loginPromptGen = 0;
 
 function renderLoginPrompt(initialNote?: string): void {
+  const gen = ++loginPromptGen;
   authState.authRequired = true;
   if (initialNote !== undefined) authState.authPromptNote = initialNote;
   statusEl.textContent = "";
@@ -2034,16 +2052,23 @@ function renderLoginPrompt(initialNote?: string): void {
     try {
       const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
       if (res.ok) {
-        applyStandaloneLoginSuccess(authState, data != null);
+        loginInflight = false;
+        applyStandaloneLoginSuccess(authState, hasKnownWindow());
         resetStandaloneInflightAfterLogin();
         loginDraft = "";
         input.value = "";
         renderView();
         void refresh();
       } else {
-        btn.disabled = false;
+        loginInflight = false;
+        if (!authState.authRequired) return;
         authState.authPromptNote = res.error ?? "Invalid token — try again.";
-        note.textContent = authState.authPromptNote;
+        if (gen === loginPromptGen) {
+          btn.disabled = false;
+          note.textContent = authState.authPromptNote;
+        } else {
+          renderView();
+        }
       }
     } finally {
       loginInflight = false;
@@ -2081,7 +2106,7 @@ async function refresh(staleRetried = false): Promise<void> {
   }
   const seq = ++refreshSeq;
   const reqEpoch = authState.authEpoch;
-  if (!embedded && data == null) authState.dashboardLoadStatus = "pending";
+  if (!embedded && !hasKnownWindow()) authState.dashboardLoadStatus = "pending";
   inflightAbort?.abort();
   const abort = new AbortController();
   inflightAbort = abort;
@@ -2155,9 +2180,10 @@ async function refresh(staleRetried = false): Promise<void> {
       if (outcome.action === "banner") {
         statusEl.textContent = outcome.note;
         statusEl.classList.add("error");
+        if (!hasKnownWindow() && currentView === "traces") renderView();
         return;
       }
-      if (data == null && currentView === "traces") renderView();
+      if (!hasKnownWindow() && currentView === "traces") renderView();
     } else if (pushed !== undefined && authState.pendingAgent === undefined) {
       authState.pendingAgent = pushed;
     }

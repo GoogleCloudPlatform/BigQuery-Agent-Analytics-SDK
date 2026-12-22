@@ -319,7 +319,7 @@ export function applyStandaloneDashboardFailure(
   if (outcome.action === "login") {
     state.authRequired = true;
     state.authPromptNote = outcome.note;
-  } else if (!hasLoadedData) {
+  } else if (!hasLoadedData || state.dashboardLoadStatus === "pending") {
     state.dashboardLoadStatus = "failed";
   }
   return outcome;

@@ -131,11 +131,14 @@ class FakeNode {
     return this.children[0] ?? null;
   }
   appendChild(child) {
+    if (child.parentElement) child.remove();
     child.parentElement = this;
     this.children.push(child);
     return child;
   }
   insertBefore(child, ref) {
+    if (child === ref) return child;
+    if (child.parentElement) child.remove();
     child.parentElement = this;
     if (!ref) {
       this.children.push(child);
@@ -804,6 +807,9 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
     navigateHash(nextHash) {
       location.hash = nextHash;
       win.dispatch("hashchange");
+    },
+    triggerResize() {
+      win.dispatch("resize");
     },
     cleanup() {
       for (const t of timers) clearTimeout(t);
@@ -1801,113 +1807,504 @@ test("behavioral: shared Traces URL after 503 keeps Server default and omits ran
   }
 });
 
-test("behavioral: replacement refresh during sign-in & double-Enter preserve #agent=, and late traces 200 refreshes Overview (#636)", async () => {
+test("behavioral: replacement refresh during sign-in and double-Enter preserve #agent= (#636)", async () => {
   const end = new Date("2026-12-21T12:00:00Z");
   const dash24hCoder = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", "coder");
+  const dashCalls = [];
+  let loginCalls = 0;
+  const initialDash = makeDeferred();
+  const loginDeferred = makeDeferred();
+  let tracesCount = 0;
+
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24&agent=coder",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard")) {
+        dashCalls.push(u);
+        return dashCalls.length === 1 ? initialDash.promise : makeResponse(200, { data: dash24hCoder });
+      }
+      if (u.startsWith("api/traces")) {
+        tracesCount++;
+        return tracesCount === 1 ? makeResponse(401, { error: "Unauthorized" }) : makeResponse(200, { data: [] });
+      }
+      if (u === "auth/login") {
+        loginCalls++;
+        return loginDeferred.promise;
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.deepEqual(dashCalls, ["api/dashboard?time_range_hours=24&agent=coder"]);
+    assert.match(app.viewEl.textContent, /Sign in/);
+
+    // Press Enter twice while POST /auth/login is in flight
+    const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+    assert.ok(pw);
+    pw.value = "s3cret";
+    pw.dispatchEvent({ type: "input" });
+    pw.dispatchEvent({ type: "keydown", key: "Enter" });
+    pw.dispatchEvent({ type: "keydown", key: "Enter" });
+    await flushMicrotasks();
+    assert.equal(loginCalls, 1, "double-Enter while Sign in is disabled must not fire duplicate /auth/login requests");
+
+    loginDeferred.resolve(makeResponse(204, undefined));
+    await flushMicrotasks();
+    assert.deepEqual(
+      dashCalls,
+      [
+        "api/dashboard?time_range_hours=24&agent=coder",
+        "api/dashboard?time_range_hours=24&agent=coder",
+      ],
+      "replacement refresh during sign-in must carry inflightAgent instead of dropping #agent=coder",
+    );
+    assert.equal(app.agentEl.value, "coder");
+    assert.match(app.location.hash, /agent=coder/);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: late /api/traces 200 after dashboard 401 dismisses Sign-in and refreshes Overview (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
   const dash24hAll = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
   const dash72hAll = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+  const dash72Calls = [];
+  const dash72Deferred = makeDeferred();
+  const traces72Deferred = makeDeferred();
 
-  // Part A: signing in from Traces after 401 while initial #agent=coder refresh is still pending,
-  //         plus pressing Enter twice in the sign-in form, must preserve agent=coder and submit once.
-  {
-    const dashCalls = [];
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24hAll });
+      if (u === "api/traces?time_range_hours=24") return makeResponse(200, { data: [] });
+      if (u === "api/dashboard?time_range_hours=72") {
+        dash72Calls.push(u);
+        return dash72Calls.length === 1 ? dash72Deferred.promise : makeResponse(200, { data: dash72hAll });
+      }
+      if (u === "api/traces?time_range_hours=72") return traces72Deferred.promise;
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.match(app.scopeEl.textContent, /last 24 h/);
+
+    app.navigateHash("#view=traces&range=72");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(dash72Calls.length, 1);
+
+    dash72Deferred.resolve(makeResponse(401, { error: "Unauthorized" }));
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /Sign in/);
+
+    traces72Deferred.resolve(makeResponse(200, { data: [] }));
+    await flushMicrotasks();
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+    assert.equal(dash72Calls.length, 2, "late traces 200 after dashboard 401 must trigger a fresh dashboard refresh");
+    assert.match(app.scopeEl.textContent, /last 3 days/);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: failed sign-in on same prompt displays error, re-enables button, and succeeds on retry (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  let dashCount = 0;
+  let loginCalls = 0;
+  const app = bootStandaloneApp({
+    hash: "#view=overview&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard")) {
+        dashCount++;
+        return dashCount === 1 ? makeResponse(401, { error: "Unauthorized" }) : makeResponse(200, { data: dash24h });
+      }
+      if (u === "auth/login") {
+        loginCalls++;
+        return loginCalls === 1 ? makeResponse(401, { error: "Invalid token" }) : makeResponse(204, undefined);
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+    const btn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+    assert.ok(pw && btn);
+    pw.value = "wrong";
+    pw.dispatchEvent({ type: "input" });
+    btn.click();
+    await flushMicrotasks();
+
+    assert.equal(loginCalls, 1);
+    assert.equal(btn.disabled, false, "Sign in button must re-enable after failed login on same prompt");
+    assert.match(app.viewEl.textContent, /Invalid token/);
+
+    pw.value = "good";
+    pw.dispatchEvent({ type: "input" });
+    pw.dispatchEvent({ type: "keydown", key: "Enter" });
+    await flushMicrotasks();
+    assert.equal(loginCalls, 2);
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+    assert.match(app.scopeEl.textContent, /last 24 h/);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: failed sign-in after mid-flight re-render re-enables button, shows error, and accepts retry; concurrent 200 suppresses late failure (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+
+  // Trigger A (tab click) & Trigger B (window.resize)
+  for (const trigger of ["tab", "resize"]) {
+    let authed = false;
     let loginCalls = 0;
-    const initialDash = makeDeferred();
-    const loginDeferred = makeDeferred();
-    let tracesCount = 0;
-
+    const firstLogin = makeDeferred();
     const app = bootStandaloneApp({
-      hash: "#view=traces&range=24&agent=coder",
+      hash: "#view=traces&range=24",
       fetchImpl: async (url) => {
         const u = String(url);
         if (u.startsWith("api/dashboard")) {
-          dashCalls.push(u);
-          return dashCalls.length === 1 ? initialDash.promise : makeResponse(200, { data: dash24hCoder });
+          return authed ? makeResponse(200, { data: dash24h }) : makeResponse(401, { error: "Unauthorized" });
         }
         if (u.startsWith("api/traces")) {
-          tracesCount++;
-          return tracesCount === 1 ? makeResponse(401, { error: "Unauthorized" }) : makeResponse(200, { data: [] });
+          return authed ? makeResponse(200, { data: [] }) : makeResponse(401, { error: "Unauthorized" });
         }
         if (u === "auth/login") {
           loginCalls++;
-          return loginDeferred.promise;
+          if (loginCalls === 1) return firstLogin.promise;
+          authed = true;
+          return makeResponse(204, undefined);
         }
         throw new Error(`unexpected fetch: ${u}`);
       },
     });
     try {
       await flushMicrotasks();
-      assert.deepEqual(dashCalls, ["api/dashboard?time_range_hours=24&agent=coder"]);
-      assert.match(app.viewEl.textContent, /Sign in/);
-
-      // Press Enter twice while POST /auth/login is in flight
-      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
-      assert.ok(pw);
-      pw.value = "s3cret";
-      pw.dispatchEvent({ type: "input" });
-      pw.dispatchEvent({ type: "keydown", key: "Enter" });
-      pw.dispatchEvent({ type: "keydown", key: "Enter" });
+      const pw1 = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      pw1.value = "wrong";
+      pw1.dispatchEvent({ type: "input" });
+      pw1.dispatchEvent({ type: "keydown", key: "Enter" });
       await flushMicrotasks();
-      assert.equal(loginCalls, 1, "double-Enter while Sign in is disabled must not fire duplicate /auth/login requests");
+      assert.equal(loginCalls, 1);
 
-      loginDeferred.resolve(makeResponse(204, undefined));
+      // Re-render Sign-in while POST /auth/login is still in flight
+      if (trigger === "tab") {
+        walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Overview").click();
+        await flushMicrotasks();
+      } else {
+        app.triggerResize();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      // Newly mounted button must stay disabled while login is pending and reject duplicate Enter
+      const pwMid = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const btnMid = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      assert.equal(btnMid.disabled, true, `${trigger} re-render mid-flight must keep Sign in disabled while pending`);
+      pwMid.dispatchEvent({ type: "keydown", key: "Enter" });
       await flushMicrotasks();
-      assert.deepEqual(
-        dashCalls,
-        [
-          "api/dashboard?time_range_hours=24&agent=coder",
-          "api/dashboard?time_range_hours=24&agent=coder",
-        ],
-        "replacement refresh during sign-in must carry inflightAgent instead of dropping #agent=coder",
-      );
-      assert.equal(app.agentEl.value, "coder");
-      assert.match(app.location.hash, /agent=coder/);
+      assert.equal(loginCalls, 1, `${trigger} re-render mid-flight must not allow duplicate /auth/login`);
+
+      // Resolve first login with 401 -> visible prompt must re-enable, show error, and allow retry
+      firstLogin.resolve(makeResponse(401, { error: "Invalid token" }));
+      await flushMicrotasks();
+
+      const pwAfter = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const btnAfter = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      assert.equal(btnAfter.disabled, false, `${trigger} mid-flight failure must re-enable visible Sign in button`);
+      assert.match(app.viewEl.textContent, /Invalid token/);
+
+      pwAfter.value = "good";
+      pwAfter.dispatchEvent({ type: "input" });
+      pwAfter.dispatchEvent({ type: "keydown", key: "Enter" });
+      await flushMicrotasks();
+      assert.equal(loginCalls, 2, `${trigger} retry after failed mid-flight login must submit /auth/login`);
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
     } finally {
       app.cleanup();
     }
   }
 
-  // Part B: late api/traces 200 arriving right after a dashboard 401 when data != null
-  //         must dismiss Sign-in AND refresh Overview totals instead of keeping stale 24h data.
+  // Trigger C1 (concurrent /api/traces 401 re-renders prompt while login is pending)
   {
-    const dash72Calls = [];
-    const dash72Deferred = makeDeferred();
-    const traces72Deferred = makeDeferred();
-
+    let authed = false;
+    let loginCalls = 0;
+    const delayedTrace401 = makeDeferred();
+    const firstLogin = makeDeferred();
     const app = bootStandaloneApp({
       hash: "#view=traces&range=24",
       fetchImpl: async (url) => {
         const u = String(url);
-        if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24hAll });
-        if (u === "api/traces?time_range_hours=24") return makeResponse(200, { data: [] });
-        if (u === "api/dashboard?time_range_hours=72") {
-          dash72Calls.push(u);
-          return dash72Calls.length === 1 ? dash72Deferred.promise : makeResponse(200, { data: dash72hAll });
+        if (u.startsWith("api/dashboard")) {
+          return authed ? makeResponse(200, { data: dash24h }) : makeResponse(401, { error: "Unauthorized" });
         }
-        if (u === "api/traces?time_range_hours=72") return traces72Deferred.promise;
+        if (u.startsWith("api/traces")) return authed ? makeResponse(200, { data: [] }) : delayedTrace401.promise;
+        if (u === "auth/login") {
+          loginCalls++;
+          if (loginCalls === 1) return firstLogin.promise;
+          authed = true;
+          return makeResponse(204, undefined);
+        }
         throw new Error(`unexpected fetch: ${u}`);
       },
     });
     try {
       await flushMicrotasks();
-      assert.match(app.scopeEl.textContent, /last 24 h/);
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      pw.value = "wrong";
+      pw.dispatchEvent({ type: "input" });
+      pw.dispatchEvent({ type: "keydown", key: "Enter" });
+      await flushMicrotasks();
 
-      // Move to 72h -> both dashboard and traces are in flight
-      app.navigateHash("#view=traces&range=72");
+      // Overlapping /api/traces 401 re-renders the login prompt while POST /auth/login is pending
+      delayedTrace401.resolve(makeResponse(401, { error: "Unauthorized" }));
+      await flushMicrotasks();
+      assert.equal(walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in").disabled, true);
+
+      firstLogin.resolve(makeResponse(401, { error: "Bad secret" }));
+      await flushMicrotasks();
+      const btnAfter = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      assert.equal(btnAfter.disabled, false);
+      assert.match(app.viewEl.textContent, /Bad secret/);
+      btnAfter.click();
+      await flushMicrotasks();
+      assert.equal(loginCalls, 2);
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Trigger C2 (concurrent /api/traces 200 dismisses Sign-in before /auth/login fails -> no stale error overwrite)
+  {
+    const delayedTrace200 = makeDeferred();
+    const firstLogin = makeDeferred();
+    let dashCount = 0;
+    const app = bootStandaloneApp({
+      hash: "#view=traces&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith("api/dashboard")) {
+          dashCount++;
+          return dashCount === 1 ? makeResponse(401, { error: "Unauthorized" }) : makeResponse(200, { data: dash24h });
+        }
+        if (u.startsWith("api/traces")) return delayedTrace200.promise;
+        if (u === "auth/login") return firstLogin.promise;
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      pw.value = "wrong";
+      pw.dispatchEvent({ type: "input" });
+      pw.dispatchEvent({ type: "keydown", key: "Enter" });
+      await flushMicrotasks();
+
+      delayedTrace200.resolve(makeResponse(200, { data: [] }));
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+      firstLogin.resolve(makeResponse(401, { error: "Invalid token" }));
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+      assert.ok(!app.viewEl.textContent.includes("Invalid token"), "late login failure after concurrent 200 must not surface stale error");
+    } finally {
+      app.cleanup();
+    }
+  }
+});
+
+test("behavioral: omitting range on hashchange resets to Server default and handles 200 (6h), 503, and gated sign-in (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash72h = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+  const dash6h = mockDashboard(new Date(end.getTime() - 6 * 3_600_000), end, "hour", null);
+
+  // Case A: #view=overview&range=72 loaded -> hashchange to #view=traces -> resets to Server default & loads 6h default
+  {
+    const calls = [];
+    const defaultDash = makeDeferred();
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=72",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u === "api/dashboard?time_range_hours=72") return makeResponse(200, { data: dash72h });
+        if (u === "api/dashboard?") return defaultDash.promise;
+        if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.equal(app.rangeEl.value, "72");
+
+      app.navigateHash("#view=traces");
+      await flushMicrotasks();
+      assert.equal(app.rangeEl.value, "", "omitted range on hashchange must reset selector to Server default");
+      assert.equal(app.rangeEl.options[0].textContent, "Server default");
+      assert.equal(
+        calls.filter((u) => u.startsWith("api/traces")).length,
+        0,
+        "traces must defer until server default dashboard window arrives instead of guessing 72h or 168h",
+      );
+
       await new Promise((r) => setTimeout(r, 320));
-      assert.equal(dash72Calls.length, 1);
+      assert.ok(calls.includes("api/dashboard?"), "replacement dashboard fetch must omit time_range_hours");
+      assert.equal(calls.filter((u) => u.startsWith("api/traces")).length, 0);
 
-      // Dashboard 401 settles first -> opens Sign-in while old 24h data remains in memory
-      dash72Deferred.resolve(makeResponse(401, { error: "Unauthorized" }));
+      defaultDash.resolve(makeResponse(200, { data: dash6h }));
+      await flushMicrotasks();
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?time_range_hours=6"]);
+      assert.equal(app.rangeEl.value, "");
+      assert.equal(app.rangeEl.options[0].textContent, "Server default (6 h)");
+
+      // Navigating between views while already on the 6h server default must not trigger a redundant dashboard reload
+      const dashCountBefore = calls.filter((u) => u.startsWith("api/dashboard")).length;
+      app.navigateHash("#view=overview");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(calls.filter((u) => u.startsWith("api/dashboard")).length, dashCountBefore);
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Case B: #view=overview&range=72 loaded -> hashchange to #view=traces -> replacement api/dashboard? fails 503 -> Traces omits hours
+  {
+    const calls = [];
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=72",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u === "api/dashboard?time_range_hours=72") return makeResponse(200, { data: dash72h });
+        if (u === "api/dashboard?") return makeResponse(503, { error: "Server busy" });
+        if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      app.navigateHash("#view=traces");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.deepEqual(
+        calls.filter((u) => u.startsWith("api/traces")),
+        ["api/traces?"],
+        "after 503 on server-default reset, /api/traces must unblock omitting time_range_hours",
+      );
+      assert.equal(app.rangeEl.value, "");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Case C: #view=overview&range=72 loaded -> 401 opens Sign-in -> gated hashchange to #view=traces -> sign in uses server default
+  {
+    const calls = [];
+    const postLoginDash = makeDeferred();
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=72",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u === "api/dashboard?time_range_hours=72") return makeResponse(200, { data: dash72h });
+        if (u === "api/ask") return makeResponse(401, { error: "Unauthorized" });
+        if (u === "auth/login") return makeResponse(204, undefined);
+        if (u === "api/dashboard?") return postLoginDash.promise;
+        if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      askInput.value = "check";
+      askInput.dispatchEvent({ type: "input" });
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
       await flushMicrotasks();
       assert.match(app.viewEl.textContent, /Sign in/);
 
-      // Late api/traces 200 arrives -> dismisses Sign-in AND triggers refresh() to update Overview totals to 72h
-      traces72Deferred.resolve(makeResponse(200, { data: [] }));
+      const callsBefore = calls.length;
+      app.navigateHash("#view=traces");
       await flushMicrotasks();
-      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
-      assert.equal(dash72Calls.length, 2, "late traces 200 after dashboard 401 must trigger a fresh dashboard refresh");
-      assert.match(app.scopeEl.textContent, /last 3 days/);
+      assert.equal(calls.length, callsBefore, "gated omitted-range hashchange must not fire unauthenticated fetch");
+      assert.equal(app.rangeEl.value, "");
+
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      pw.value = "s3cret";
+      pw.dispatchEvent({ type: "input" });
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in").click();
+      await flushMicrotasks();
+      assert.equal(calls.at(-1), "api/dashboard?", "post-login refresh after gated omitted-range hashchange must omit time_range_hours");
+      assert.equal(calls.filter((u) => u.startsWith("api/traces")).length, 0);
+
+      postLoginDash.resolve(makeResponse(200, { data: dash6h }));
+      await flushMicrotasks();
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?time_range_hours=6"]);
+    } finally {
+      app.cleanup();
+    }
+  }
+});
+
+test("behavioral: clearServerDefaultOption runs immediately on hash preset, dropdown pick, and preset dashboard load (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+
+  // Site 1: hashchange to a preset immediately clears Server default before any response arrives
+  {
+    const pendingDash = makeDeferred();
+    const app = bootStandaloneApp({
+      hash: "#view=overview",
+      fetchImpl: async () => pendingDash.promise,
+    });
+    try {
+      await flushMicrotasks();
+      assert.ok(app.rangeEl.options.some((o) => o.value === ""));
+      app.navigateHash("#view=overview&range=72");
+      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "hashchange preset must clear Server default immediately");
+      assert.equal(app.rangeEl.value, "72");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Site 2: setData with a preset server default (24h) clears Server default
+  {
+    const app = bootStandaloneApp({
+      hash: "#view=overview",
+      fetchImpl: async () => makeResponse(200, { data: dash24h }),
+    });
+    try {
+      await flushMicrotasks();
+      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "preset setData must clear Server default");
+      assert.equal(app.rangeEl.value, "24");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Site 3: rangeEl dropdown pick after a 503 immediately clears Server default before debounce/response
+  {
+    const app = bootStandaloneApp({
+      hash: "#view=overview",
+      fetchImpl: async () => makeResponse(503, { error: "Server busy" }),
+    });
+    try {
+      await flushMicrotasks();
+      assert.ok(app.rangeEl.options.some((o) => o.value === ""));
+      app.rangeEl.value = "72";
+      app.rangeEl.dispatchEvent({ type: "change" });
+      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "dropdown preset pick must clear Server default immediately");
+      assert.equal(app.rangeEl.value, "72");
     } finally {
       app.cleanup();
     }
