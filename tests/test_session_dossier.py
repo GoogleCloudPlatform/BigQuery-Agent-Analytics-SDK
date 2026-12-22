@@ -27,6 +27,7 @@ import re
 
 import pytest
 
+from bigquery_agent_analytics.failure_judge import verify_quote
 from bigquery_agent_analytics.rule_taxonomy import collect_session_facts
 from bigquery_agent_analytics.rule_taxonomy import label_failed_session_rules
 from bigquery_agent_analytics.rule_taxonomy import ToolProfile
@@ -814,6 +815,21 @@ def _text(text):
   return {"mime_type": "text/plain", "text": text}
 
 
+def _function_response(name):
+  return {"mime_type": "application/json", "text": f"Function response: {name}"}
+
+
+# One answer, as the plugin logs it in two text parts and as one value.
+_TWO_PARTS = "text: 'The median is 42 mm.' | text: 'Source: 2024.'"
+_ANSWER = "The median is 42 mm.\nSource: 2024."
+_ADK = {"adk": {}}
+
+
+def _final_quoted(d):
+  begin, end = d.sections["final_response"]
+  return [d.text[a:b] for a, b in d.quotable if begin <= a and b <= end]
+
+
 class TestPR775Review:
   """Follow-ups from the review of #775."""
 
@@ -1113,3 +1129,169 @@ class TestPR775Review:
     final = d.text[slice(*d.sections["final_response"])]
     assert "The median is 42 mm.\nSource: 2024." in final
     assert _quoted(d)[-1] == "The median is 42 mm.\nSource: 2024."
+
+  @pytest.mark.parametrize(
+      "summary, parts",
+      [
+          (
+              "Function response: approve",
+              [_function_response("approve")],
+          ),
+          (
+              "Function response: approve | Function response: confirm",
+              [
+                  _function_response("approve"),
+                  _IMAGE,
+                  _function_response("confirm"),
+              ],
+          ),
+          # Cut after, or inside, the label.
+          (
+              "Function response: approve...[TRUNCATED]",
+              [_function_response("approve"), _text("Now find the median.")],
+          ),
+          (
+              "Function resp...[TRUNCATED]",
+              [_function_response("approve"), _text("Now find the median.")],
+          ),
+      ],
+  )
+  def test_summary_with_no_text_part_shown_is_not_quotable(
+      self, summary, parts
+  ):
+    # The plugin wrote all of it: labels, joiners and the cut's mark.
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    assert _quoted(d) == ["r"]
+    assert verify_quote(summary, d) is None
+    assert verify_quote(summary[:13], d) is None
+    # It is still shown, and the text is the one without parts.
+    plain = dossier_from_events(_summary_message(summary, {}).rows)
+    assert f"\n## Task\n```\n{summary}\n```\n" in d.text
+    assert d.text == plain.text and d.digest == plain.digest
+
+  @pytest.mark.parametrize(
+      "summary, parts",
+      [
+          # The user typed the label's words: a text part.
+          (
+              "Function response: approve",
+              [_text("Function response: approve")],
+          ),
+          (
+              "Function response: approve",
+              [
+                  _function_response("approve"),
+                  _text("Function response: approve"),
+              ],
+          ),
+          # A summary of parts that put nothing in one is one value.
+          ("Look at this chart.", [_IMAGE]),
+          ("Look at this chart.", [_IMAGE, _IMAGE]),
+          ("Look at this chart.", []),
+      ],
+  )
+  def test_typed_label_and_summary_of_images_stay_quotable(
+      self, summary, parts
+  ):
+    d = dossier_from_events(
+        _summary_message(summary, {"content_parts": parts}).rows
+    )
+    assert _quoted(d) == [summary, "r"]
+    assert verify_quote(summary, d) == "task"
+
+  @pytest.mark.parametrize(
+      "event_type, attributes",
+      [
+          ("AGENT_COMPLETED", {}),
+          ("LLM_RESPONSE", {"writer": {"name": "sdk"}}),
+      ],
+  )
+  def test_verbatim_answer_is_not_split_like_an_earlier_turn(
+      self, event_type, attributes
+  ):
+    # No invocation ids: the first turn gave the same text in two parts.
+    session = Session().start("First?")
+    session.add("LLM_RESPONSE", {"response": _TWO_PARTS}, attributes=_ADK)
+    session.add("USER_MESSAGE_RECEIVED", {"text": "Second?"})
+    session.add("LLM_RESPONSE", {"response": "call: t"}, attributes=_ADK)
+    session.add(event_type, {"response": _ANSWER}, attributes=attributes)
+    d = dossier_from_events(session.rows)
+    assert _final_quoted(d) == [_ANSWER]
+    assert verify_quote("42 mm. Source: 2024.", d) == "final_response"
+
+  def test_answer_after_a_tool_call_is_not_split_like_the_turn_before_it(self):
+    # In one invocation: the last turn calls a tool, so the answer is the
+    # AGENT_COMPLETED row's, not that of the turn before the call.
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start()
+    session.add("LLM_RESPONSE", {"response": _TWO_PARTS}, attributes=_ADK)
+    session.tool("t", {}, "r")
+    session.add("AGENT_COMPLETED", {"response": _ANSWER})
+    d = dossier_from_events(session.rows)
+    assert _final_quoted(d) == [_ANSWER]
+    assert verify_quote("42 mm. Source: 2024.", d) == "final_response"
+
+  @pytest.mark.parametrize("attributes", [_ADK, {}])
+  def test_agent_completed_does_not_hide_the_parts_of_the_answer(
+      self, attributes
+  ):
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start().tool("t", {}, "r")
+    session.add(
+        "LLM_RESPONSE",
+        {
+            "response": (
+                "text: 'The median is 42 mm.' | other | text: 'Source: 2024.'"
+            )
+        },
+        attributes=_ADK,
+    )
+    session.add("AGENT_COMPLETED", {"response": _ANSWER}, attributes=attributes)
+    d = dossier_from_events(session.rows)
+    assert _final_quoted(d) == ["The median is 42 mm.", "Source: 2024."]
+    # The quote would span the part that the answer leaves out.
+    assert verify_quote("42 mm. Source: 2024.", d) is None
+
+  @pytest.mark.parametrize(
+      "text_summary, quoted",
+      [
+          # The answer is the text_summary, when there is one.
+          (_ANSWER, [_ANSWER]),
+          (" ", ["The median is 42 mm.", "Source: 2024."]),
+          (None, ["The median is 42 mm.", "Source: 2024."]),
+      ],
+  )
+  def test_agent_response_text_summary_is_one_value(self, text_summary, quoted):
+    session = Session()
+    session.invocation_id = "inv-1"
+    session.start().tool("t", {}, "r")
+    session.add(
+        "AGENT_RESPONSE",
+        {"text_summary": text_summary, "response": _TWO_PARTS},
+        attributes=_ADK,
+    )
+    d = dossier_from_events(session.rows)
+    assert _final_quoted(d) == quoted
+
+  def test_nested_invocation_does_not_hide_the_parts_of_the_answer(self):
+    # Ids that no two rows share: the run is every row, and the answer is
+    # the parent's, not that of the agent it called as a tool.
+    session = Session().start()
+    session.add(
+        "LLM_RESPONSE",
+        {"response": _TWO_PARTS},
+        invocation_id="inv-1",
+        attributes=_ADK,
+    )
+    session.add(
+        "LLM_RESPONSE",
+        {"response": f"text: '{_ANSWER}'"},
+        invocation_id="inv-2",
+        attributes={"adk": {"parent_invocation_id": "inv-1"}},
+    )
+    d = dossier_from_events(session.rows)
+    assert _final_quoted(d) == ["The median is 42 mm.", "Source: 2024."]
