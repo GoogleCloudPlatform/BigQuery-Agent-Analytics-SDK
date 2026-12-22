@@ -263,7 +263,7 @@ export function classifyStandaloneAuthFailure(
   if (status === 429 && isAuthThrottleMessage(detail)) {
     const note = authFailureNote(429, detail, retryAfter);
     return hasLoadedData
-      ? { action: "banner", note: `${note} Showing previously loaded data.` }
+      ? { action: "banner", note: `${note} Cached dashboard panels show previously loaded data.` }
       : { action: "login", note };
   }
   if (status === 401 || (status == null && /\b(?:unauthorized|401)\b/i.test(detail))) {
@@ -317,8 +317,11 @@ export function applyStandaloneDashboardFailure(
     return { action: "stale", note: "" };
   }
   if (outcome.action === "login") {
+    // Preserve an active Retry-After throttle notice when a concurrent 401
+    // arrives with no guidance of its own.
+    const preserveNote = state.authRequired && outcome.note === "" && state.authPromptNote !== "";
     state.authRequired = true;
-    state.authPromptNote = outcome.note;
+    if (!preserveNote) state.authPromptNote = outcome.note;
   } else if (!hasLoadedData || state.dashboardLoadStatus === "pending") {
     state.dashboardLoadStatus = "failed";
   }

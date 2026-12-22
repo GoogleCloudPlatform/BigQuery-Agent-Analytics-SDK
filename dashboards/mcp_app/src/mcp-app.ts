@@ -1377,7 +1377,7 @@ function deferInitialTracesFetch(): boolean {
 }
 
 async function fetchTracesList(force = false, staleRetried = false): Promise<void> {
-  if (!force && deferInitialTracesFetch()) return;
+  if (!force && (deferInitialTracesFetch() || tracesFetchDebounced)) return;
   const key = tracesKey();
   if (tracesState.loading || (tracesState.rows && tracesState.key === key)) return;
   // #1(r13): a failure for the CURRENT scope is terminal — no automatic
@@ -1445,6 +1445,7 @@ async function fetchTracesList(force = false, staleRetried = false): Promise<voi
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
     const wasGated = authState.authRequired;
+    if (wasGated) loginDraft = "";
     applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = key;
@@ -1486,10 +1487,31 @@ async function fetchTracesList(force = false, staleRetried = false): Promise<voi
   }
 }
 
+function formatWindowLabel(hours: number | null): string {
+  if (hours == null) return "Server default";
+  return `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`}`;
+}
+
+function dashboardWindowHours(d: DashboardData): number {
+  return Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+}
+
+function dashboardScopeStale(): boolean {
+  if (!data) return false;
+  const dataHours = dashboardWindowHours(data);
+  const dataAgent = data.meta.agent ?? "";
+  return standaloneQueryHours() !== dataHours || currentAgent() !== dataAgent;
+}
+
 function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
+  const reqHours = standaloneQueryHours();
+  const reqAgent = currentAgent();
+  const tracesScope = reqAgent
+    ? `${formatWindowLabel(reqHours)} · agent: ${reqAgent}`
+    : formatWindowLabel(reqHours);
   const { card, body } = chartCard(
     "Trace explorer",
-    "recent traces in this scope, newest first — click one to open its waterfall, then click spans to expand",
+    `${tracesScope} — recent traces, newest first · click one to open its waterfall, then click spans to expand`,
     [],
   );
   card.classList.add("span-full");
@@ -1522,7 +1544,7 @@ function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
     body.appendChild(errBox);
   } else if (!tracesState.rows || tracesState.key !== tracesKey()) {
     body.appendChild(el("div", "empty", "Loading traces…"));
-    if (!deferInitialTracesFetch()) void fetchTracesList();
+    if (!deferInitialTracesFetch() && !tracesFetchDebounced) void fetchTracesList();
   } else if (!tracesState.rows.length) {
     body.appendChild(el("div", "empty", tracesState.errorsOnly ? "No traces with errors in this window." : "No traces in this window."));
   } else {
@@ -1696,6 +1718,8 @@ function handleStandaloneSecondaryAuthError(
 }
 
 function resetStandaloneInflightAfterLogin(): void {
+  clearTimeout(refreshDebounce);
+  tracesFetchDebounced = false;
   tracesGen++;
   tracesAbort?.abort();
   tracesState.loading = false;
@@ -1816,6 +1840,8 @@ window.addEventListener("hashchange", () => {
   }
   if (authState.authRequired) {
     if (scopeChanged) {
+      clearTimeout(refreshDebounce);
+      tracesFetchDebounced = false;
       refreshSeq++;
       inflightAbort?.abort();
       inflightAgent = undefined;
@@ -1877,6 +1903,49 @@ function updateScopeNotice(): void {
   scopeEl.appendChild(warn);
 }
 
+function renderScopeHeader(): void {
+  scopeEl.replaceChildren();
+  if (data) {
+    scopeEl.appendChild(el("span", "pill", data.meta.source === "mock" ? "sample data" : data.meta.source));
+    updateScopeNotice();
+    const dataHours = dashboardWindowHours(data);
+    const dataAgent = data.meta.agent ?? "";
+    if (dashboardScopeStale()) {
+      const cachedLabel = `cached dashboard panels: ${formatWindowLabel(dataHours)}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
+      if (currentView === "traces" && !authState.authRequired) {
+        const reqLabel = formatWindowLabel(standaloneQueryHours());
+        const reqAgent = currentAgent();
+        const tracesPart = reqAgent ? `Traces: ${reqLabel} (${reqAgent})` : `Traces: ${reqLabel}`;
+        scopeEl.appendChild(document.createTextNode(`${tracesPart} · ${cachedLabel}`));
+      } else {
+        scopeEl.appendChild(document.createTextNode(cachedLabel));
+      }
+    } else {
+      scopeEl.appendChild(document.createTextNode(`${formatWindowLabel(dataHours)} · by ${data.meta.granularity}`));
+    }
+    // data-freshness indicator from the newest event in the window
+    if (data.overview.last_event_ts) {
+      const ageMs = Date.now() - Date.parse(data.overview.last_event_ts);
+      const ageH = ageMs / 3_600_000;
+      const badge =
+        ageH < 2
+          ? el("span", "fresh good", "live")
+          : ageH < 48
+            ? el("span", "fresh ok", `updated ${Math.round(ageH)}h ago`)
+            : el("span", "fresh stale", `data ${Math.round(ageH / 24)}d old`);
+      badge.title = `newest event: ${data.overview.last_event_ts}`;
+      scopeEl.appendChild(badge);
+    }
+  } else {
+    updateScopeNotice();
+    if (currentView === "traces" && !authState.authRequired) {
+      const reqLabel = formatWindowLabel(standaloneQueryHours());
+      const reqAgent = currentAgent();
+      scopeEl.appendChild(document.createTextNode(reqAgent ? `Traces: ${reqLabel} (${reqAgent})` : `Traces: ${reqLabel}`));
+    }
+  }
+}
+
 // render_trace asked for the SPAN VIEW, not the dashboard: while focused,
 // only the waterfall card renders. Tabs and Close exit focus.
 let traceFocus = false;
@@ -1884,7 +1953,7 @@ let traceFocus = false;
 function renderView(): void {
   hideTooltip();
   syncPendingAgentOption();
-  updateScopeNotice();
+  renderScopeHeader();
   mainEl.replaceChildren();
   if (authState.authRequired) {
     renderLoginPrompt(); // #17: survives resize-triggered re-renders
@@ -1911,10 +1980,12 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
+  if (authState.authRequired) loginDraft = "";
+  tracesFetchDebounced = false;
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
-  const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+  const hours = dashboardWindowHours(d);
   // reflect the data's actual window in the range control when it matches a
   // preset; otherwise remember it so widget/trace/ask queries stay in sync
   if (isPresetRange(String(hours))) {
@@ -1926,27 +1997,6 @@ function setData(d: DashboardData): void {
     if (!embedded && location.protocol.startsWith("http")) {
       ensureServerDefaultOption(`Server default (${hours} h)`);
     }
-  }
-  scopeEl.replaceChildren();
-  scopeEl.appendChild(el("span", "pill", d.meta.source === "mock" ? "sample data" : d.meta.source));
-  updateScopeNotice(); // #7(r11): recomputed here AND on every Explore change
-  scopeEl.appendChild(
-    document.createTextNode(
-      `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`} · by ${d.meta.granularity}`,
-    ),
-  );
-  // data-freshness indicator from the newest event in the window
-  if (d.overview.last_event_ts) {
-    const ageMs = Date.now() - Date.parse(d.overview.last_event_ts);
-    const ageH = ageMs / 3_600_000;
-    const badge =
-      ageH < 2
-        ? el("span", "fresh good", "live")
-        : ageH < 48
-          ? el("span", "fresh ok", `updated ${Math.round(ageH)}h ago`)
-          : el("span", "fresh stale", `data ${Math.round(ageH / 24)}d old`);
-    badge.title = `newest event: ${d.overview.last_event_ts}`;
-    scopeEl.appendChild(badge);
   }
   const bytes = d.meta.bytes_processed;
   const fmtBytes =
@@ -2052,8 +2102,11 @@ let loginPromptGen = 0;
 
 function renderLoginPrompt(initialNote?: string): void {
   const gen = ++loginPromptGen;
+  const wasRequired = authState.authRequired;
   authState.authRequired = true;
-  if (initialNote !== undefined) authState.authPromptNote = initialNote;
+  if (initialNote !== undefined && (initialNote !== "" || !wasRequired)) {
+    authState.authPromptNote = initialNote;
+  }
   statusEl.textContent = "";
   statusEl.classList.remove("error");
   mainEl.classList.remove("loading");
@@ -2208,15 +2261,23 @@ async function refresh(staleRetried = false): Promise<void> {
       if (outcome.action === "banner") {
         statusEl.textContent = outcome.note;
         statusEl.classList.add("error");
-        if (!hasKnownWindow() && currentView === "traces") renderView();
+        if (!hasKnownWindow() && currentView === "traces") {
+          renderView();
+        } else {
+          renderScopeHeader();
+        }
         return;
       }
-      if (!hasKnownWindow() && currentView === "traces") renderView();
+      if (!hasKnownWindow() && currentView === "traces") {
+        renderView();
+      } else {
+        renderScopeHeader();
+      }
     } else if (pushed !== undefined && authState.pendingAgent === undefined) {
       authState.pendingAgent = pushed;
     }
     statusEl.textContent = data
-      ? `Refresh failed: ${detail} — showing previously loaded data`
+      ? `Refresh failed: ${detail} — cached dashboard panels show previously loaded data`
       : `Load failed: ${detail}`;
     statusEl.classList.add("error");
   } finally {
@@ -2638,6 +2699,7 @@ function invalidateTrace(): void {
 // (embedded included) loses publication rights the moment the scope changes
 // and can never reset the controls before the queued rerun reads them.
 let refreshDebounce: ReturnType<typeof setTimeout> | undefined;
+let tracesFetchDebounced = false;
 function scheduleRefresh(): void {
   refreshSeq++; // stale publication is dead from this instant
   inflightAbort?.abort(); // standalone work stops before the debounce, too
@@ -2651,7 +2713,12 @@ function scheduleRefresh(): void {
   tracesState.error = null; // #1(r13): a stale error must not block the new scope
   tracesState.key = "";
   clearTimeout(refreshDebounce);
-  refreshDebounce = setTimeout(() => void refresh(), 250);
+  tracesFetchDebounced = true;
+  refreshDebounce = setTimeout(() => {
+    tracesFetchDebounced = false;
+    void refresh();
+    if (currentView === "traces" && !authState.authRequired) renderView();
+  }, 250);
 }
 
 rangeEl.addEventListener("change", () => {

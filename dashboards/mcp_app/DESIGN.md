@@ -256,7 +256,7 @@ single CSP-safe file and the chart set is small and bespoke.
   user-picked range back to the server default (invalid explicit `range` values
   are ignored).
 
-## 7. Testing strategy (`tests/`, `npm test` — 203 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 206 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,

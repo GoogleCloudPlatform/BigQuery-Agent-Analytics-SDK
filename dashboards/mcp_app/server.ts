@@ -1388,8 +1388,10 @@ function recordAuthFailure(ip: string, now: number): number | null {
   if (!b || b.resetAt <= now) {
     if (b) authFailsByIp.delete(ip);
     // Keep the map strictly bounded: prune expired entries first, then evict
-    // an older non-throttled bucket; if every slot holds an active lockout,
-    // fail closed with 429 rather than evicting an active lockout.
+    // an older non-throttled bucket. If every slot already holds an active
+    // lockout, preserve all active lockouts and return a 429 Retry-After hint
+    // on invalid credentials without recording an overflow bucket (so valid
+    // tokens from untracked IPs still succeed — avoiding cross-IP lockout DoS).
     if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
       for (const [k, v] of authFailsByIp) {
         if (v.resetAt <= now) authFailsByIp.delete(k);

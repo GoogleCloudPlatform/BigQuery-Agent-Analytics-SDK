@@ -426,7 +426,7 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   // 2. Shared-IP 429 during refresh with already-loaded data keeps dashboard visible (banner, not login card).
   const o2 = applyStandaloneDashboardFailure(state, 429, throttleMsg, "45", true, undefined, state.authEpoch);
   assert.equal(o2.action, "banner");
-  assert.equal(o2.note, "Too many failed authentication attempts — retry in 45s. Showing previously loaded data.");
+  assert.equal(o2.note, "Too many failed authentication attempts — retry in 45s. Cached dashboard panels show previously loaded data.");
   assert.equal(state.authRequired, false, "shared-IP 429 must not wipe an already-loaded dashboard");
 
   // 3. True 401 with loaded data still forces Sign in and preserves any pending agent push.
@@ -2610,6 +2610,205 @@ test("behavioral: changing range or agent dropdown during dashboard 503 immediat
     await new Promise((r) => setTimeout(r, 320));
     assert.equal(app.location.hash, "#view=traces&range=72&agent=beta", "agent dropdown change during dashboard 503 must sync URL hash");
     assert.ok(traceCalls.includes("api/traces?time_range_hours=72&agent=beta"));
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: Traces labels requested window (Server default & 168h) and scopes stale 24h dashboard header/banner on 503 (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const dash168h = mockDashboard(new Date(end.getTime() - 168 * 3_600_000), end, "day", null);
+  // 96h-old trace — explicitly outside the cached 24h dashboard window
+  const trace96hOld = {
+    trace_id: "trace-96h-outside-24h",
+    start_ts: "2026-12-17T12:00:00Z",
+    last_ts: "2026-12-17T12:00:02Z",
+    duration_ms: 2000,
+    events: 4,
+    error_events: 0,
+    agents: "coder",
+  };
+  let allow168hRecovery = false;
+  const app = bootStandaloneApp({
+    hash: "#view=overview&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
+      if (u === "api/dashboard?") return makeResponse(503, { error: "Server busy" });
+      if (u === "api/dashboard?time_range_hours=168") {
+        return allow168hRecovery
+          ? makeResponse(200, { data: dash168h })
+          : makeResponse(503, { error: "Server busy" });
+      }
+      if (u === "api/traces?" || u === "api/traces?time_range_hours=168") {
+        return makeResponse(200, { data: [trace96hOld] });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.match(app.scopeEl.textContent, /last 24 h · by hour/);
+    assert.ok(!app.scopeEl.textContent.includes("cached dashboard panels"));
+
+    // 1. Navigate to #view=traces (omitted range -> Server default) while /api/dashboard? returns 503
+    app.navigateHash("#view=traces");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(
+      walk(app.viewEl).some((n) => n.tagName === "button" && n.title === "trace-96h-outside-24h"),
+      "96h-old trace row must render after independent /api/traces? settles",
+    );
+    assert.match(
+      app.viewEl.textContent,
+      /Server default — recent traces/,
+      "Traces card must label results with Server default when hours are unknown",
+    );
+    assert.match(
+      app.scopeEl.textContent,
+      /Traces: Server default · cached dashboard panels: last 24 h · by hour/,
+      "header must label Traces as Server default and scope last 24 h to cached dashboard panels",
+    );
+    assert.match(
+      app.statusEl.textContent,
+      /cached dashboard panels show previously loaded data/,
+      "stale-data banner must be scoped to cached dashboard panels",
+    );
+
+    // 2. Pick 168h (7 days) from Traces dropdown while /api/dashboard?time_range_hours=168 returns 503
+    app.rangeEl.value = "168";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(walk(app.viewEl).some((n) => n.tagName === "button" && n.title === "trace-96h-outside-24h"));
+    assert.match(
+      app.viewEl.textContent,
+      /last 7 days — recent traces/,
+      "Traces card must label results with requested last 7 days window",
+    );
+    assert.match(
+      app.scopeEl.textContent,
+      /Traces: last 7 days · cached dashboard panels: last 24 h · by hour/,
+      "header must label Traces as last 7 days and scope last 24 h to cached dashboard panels",
+    );
+    assert.match(app.statusEl.textContent, /cached dashboard panels show previously loaded data/);
+
+    // 3. Recovery clears the cached-panels qualifier once /api/dashboard catches up to 168h
+    allow168hRecovery = true;
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.match(app.scopeEl.textContent, /last 7 days · by day/);
+    assert.ok(!app.scopeEl.textContent.includes("cached dashboard panels"));
+    assert.equal(app.statusEl.textContent, "");
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: rapid Traces dropdown changes coalesce /api/traces under the 250ms debounce (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = { ...mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null), agentsList: ["alpha", "beta"] };
+  const traceCalls = [];
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
+      if (u.startsWith("api/dashboard")) return makeResponse(503, { error: "Server busy" });
+      if (u.startsWith("api/traces")) {
+        traceCalls.push(u);
+        return makeResponse(200, { data: [] });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.deepEqual(traceCalls, ["api/traces?time_range_hours=24"]);
+
+    // Rapid clicks across range & agent within 250ms must not fire intermediate /api/traces requests
+    app.rangeEl.value = "72";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    app.rangeEl.value = "168";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    app.agentEl.value = "alpha";
+    app.agentEl.dispatchEvent({ type: "change" });
+    app.agentEl.value = "beta";
+    app.agentEl.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(traceCalls.length, 1, "rapid dropdown changes must coalesce instead of firing immediate /api/traces calls");
+    assert.equal(app.location.hash, "#view=traces&range=168&agent=beta");
+
+    await new Promise((r) => setTimeout(r, 320));
+    assert.deepEqual(
+      traceCalls,
+      ["api/traces?time_range_hours=24", "api/traces?time_range_hours=168&agent=beta"],
+      "exactly one coalesced /api/traces request must fire for the final dropdown scope",
+    );
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: concurrent empty-note 401 preserves active Retry-After notice and auto-recovery clears loginDraft (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const throttleBody = { error: "Too many failed authentication attempts — retry shortly." };
+  const tracesLate401 = makeDeferred();
+  const dashLate200 = makeDeferred();
+  let dashCalls = 0;
+  let tracesCalls = 0;
+
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard")) {
+        dashCalls++;
+        if (dashCalls === 1) return makeResponse(429, throttleBody, { "retry-after": "45" });
+        if (dashCalls === 2) return dashLate200.promise;
+        return makeResponse(401, { error: "Unauthorized" });
+      }
+      if (u.startsWith("api/traces")) {
+        tracesCalls++;
+        if (tracesCalls === 1) return tracesLate401.promise;
+        return makeResponse(200, { data: [] });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /retry in 45s/, "initial 429 must display Retry-After guidance");
+
+    // User types a half-entered token draft while Sign-in is open
+    const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+    pw.value = "half-typed-secret";
+    pw.dispatchEvent({ type: "input" });
+
+    // A concurrent /api/traces 401 (with empty guidance note) must NOT wipe the active Retry-After notice
+    tracesLate401.resolve(makeResponse(401, { error: "Unauthorized" }));
+    await flushMicrotasks();
+    assert.match(
+      app.viewEl.textContent,
+      /retry in 45s/,
+      "late empty-note 401 must preserve active Retry-After throttle guidance",
+    );
+
+    // Trigger an automatic recovery via dashboard 200 (without submitting the form) -> must clear loginDraft
+    app.rangeEl.value = "72";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    dashLate200.resolve(makeResponse(200, { data: dash24h }));
+    await flushMicrotasks();
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+    // Later 401 reopens Sign-in -> input must NOT resurrect the stale half-typed-secret draft
+    app.rangeEl.value = "168";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    const pwReopened = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+    assert.ok(pwReopened, "later 401 must reopen Sign-in");
+    assert.equal(pwReopened.value, "", "automatic Sign-in dismissal must clear saved loginDraft");
   } finally {
     app.cleanup();
   }
