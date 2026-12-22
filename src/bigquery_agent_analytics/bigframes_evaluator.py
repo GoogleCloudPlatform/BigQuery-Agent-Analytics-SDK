@@ -41,6 +41,7 @@ Requires the optional ``bigframes`` dependency::
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Any, Optional
 
 from ._defaults import DEFAULT_ENDPOINT
@@ -103,8 +104,10 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       endpoint: AI.GENERATE endpoint (default
           ``gemini-3.8-flash``).
       connection_id: Optional BigQuery connection resource ID.
-      model_params: Optional AI.GENERATE model parameters.
-      location: Optional BigQuery processing location.
+      model_params: Optional mapping of AI.GENERATE model parameters.
+      location: Optional BigQuery processing location.  When set, reads use a
+          dedicated BigFrames session that preserves the caller's other
+          ``bpd.options.bigquery`` settings.
   """
 
   def __init__(
@@ -114,9 +117,13 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       table_id: str = "agent_events",
       endpoint: Optional[str] = None,
       connection_id: Optional[str] = None,
-      model_params: Optional[dict[str, Any]] = None,
+      model_params: Optional[Mapping[str, Any]] = None,
       location: Optional[str] = None,
   ) -> None:
+    if model_params is not None and not isinstance(model_params, Mapping):
+      raise TypeError("model_params must be a mapping or None")
+    if location is not None and not isinstance(location, str):
+      raise TypeError("location must be a string or None")
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
@@ -125,15 +132,34 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self.model_params = model_params
     self.location = (location or "").strip() or None
     self._session = None
+    self._session_location = None
 
   def _read_gbq(self, query: str, bigframes: Any, bpd: Any):
     """Reads a query without changing the caller's global BigFrames options."""
     if self.location is None:
       return bpd.read_gbq(query)
 
-    if self._session is None:
-      options = bigframes.BigQueryOptions(location=self.location)
+    if self._session is None or self._session_location != self.location:
+      caller_options = bpd.options.bigquery
+      options = bigframes.BigQueryOptions(
+          credentials=caller_options.credentials,
+          project=caller_options.project,
+          location=self.location,
+          bq_connection=caller_options.bq_connection,
+          use_regional_endpoints=caller_options.use_regional_endpoints,
+          application_name=caller_options.application_name,
+          kms_key_name=caller_options.kms_key_name,
+          skip_bq_connection_check=caller_options.skip_bq_connection_check,
+          allow_large_results=caller_options.allow_large_results,
+          ordering_mode=caller_options.ordering_mode,
+          client_endpoints_override=caller_options.client_endpoints_override,
+          requests_transport_adapters=(
+              caller_options.requests_transport_adapters
+          ),
+          enable_polars_execution=caller_options.enable_polars_execution,
+      )
       self._session = bigframes.Session(context=options)
+      self._session_location = self.location
     return self._session.read_gbq(query)
 
   def evaluate_sessions(
@@ -157,7 +183,8 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         max_sessions: Maximum sessions to evaluate.
         judge_prompt: Custom judge prompt prefix.  Defaults to
             a built-in quality evaluation prompt.
-        days: Optional positive number of recent days to include.
+        days: Optional positive integer lookback in days.  Only sessions with
+            events in that recent window are included.
 
     Returns:
         A ``bigframes.dataframe.DataFrame`` with columns
@@ -225,7 +252,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
   def extract_facets(
       self,
-      session_ids: Optional[list[str]] = None,
+      session_ids: Optional[Iterable[str]] = None,
       max_sessions: int = 50,
       days: Optional[int] = None,
   ):
@@ -239,12 +266,13 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     runs once per session rather than once per facet column.
 
     Args:
-        session_ids: Optional list of session IDs.  If ``None``,
-            the most recent *max_sessions* are used.  An empty list
-            selects no sessions.
+        session_ids: Optional iterable of session IDs.  If ``None``, the most
+            recent *max_sessions* are used.  An empty iterable selects no
+            sessions.
         max_sessions: Maximum sessions when *session_ids* is
             ``None``.
-        days: Optional positive number of recent days to include.
+        days: Optional positive integer lookback in days.  Only events in that
+            recent window are included.
 
     Returns:
         A ``bigframes.dataframe.DataFrame`` with columns
@@ -269,6 +297,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     if session_ids is not None:
       if isinstance(session_ids, (str, bytes)):
         raise ValueError("session_ids must be a sequence of strings")
+      session_ids = list(session_ids)
       if not session_ids:
         conditions.append("FALSE")
       else:

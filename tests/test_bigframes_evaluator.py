@@ -85,6 +85,20 @@ class TestBigFramesEvaluatorInit:
   @pytest.mark.parametrize(
       ("argument", "value"),
       [
+          ("model_params", []),
+          ("model_params", "temperature=0"),
+          ("location", 123),
+          ("location", ["US"]),
+      ],
+  )
+  def test_rejects_invalid_generation_options(self, argument, value):
+    kwargs = {"project_id": "proj", "dataset_id": "ds", argument: value}
+    with pytest.raises(TypeError, match=argument):
+      BigFramesEvaluator(**kwargs)
+
+  @pytest.mark.parametrize(
+      ("argument", "value"),
+      [
           ("project_id", "proj`x"),
           ("dataset_id", "ds.name"),
           ("table_id", "events` WHERE TRUE"),
@@ -531,6 +545,21 @@ class TestBigFramesEvaluatorEvaluate:
     mock_session.read_gbq.return_value = mock_df
     mock_bbq.ai.generate.return_value = _FakeStructSeries(_generated_fields())
     model_params = {"generationConfig": {"temperature": 0}}
+    credentials = object()
+    mock_bpd.options.bigquery.project = "billing-project"
+    mock_bpd.options.bigquery.credentials = credentials
+    mock_bpd.options.bigquery.kms_key_name = "projects/p/locations/us/keys/k"
+    mock_bpd.options.bigquery.use_regional_endpoints = True
+    original_options = {
+        name: getattr(mock_bpd.options.bigquery, name)
+        for name in (
+            "project",
+            "credentials",
+            "location",
+            "kms_key_name",
+            "use_regional_endpoints",
+        )
+    }
 
     with patch.dict(sys.modules, modules):
       ev = BigFramesEvaluator(
@@ -541,7 +570,13 @@ class TestBigFramesEvaluatorEvaluate:
       )
       getattr(ev, method_name)()
 
-    modules["bigframes"].BigQueryOptions.assert_called_once_with(location="US")
+    modules["bigframes"].BigQueryOptions.assert_called_once()
+    forwarded = modules["bigframes"].BigQueryOptions.call_args.kwargs
+    assert forwarded["location"] == "US"
+    assert forwarded["project"] == "billing-project"
+    assert forwarded["credentials"] is credentials
+    assert forwarded["kms_key_name"] == "projects/p/locations/us/keys/k"
+    assert forwarded["use_regional_endpoints"] is True
     modules["bigframes"].Session.assert_called_once_with(
         context=modules["bigframes"].BigQueryOptions.return_value
     )
@@ -549,11 +584,42 @@ class TestBigFramesEvaluatorEvaluate:
     mock_bpd.read_gbq.assert_not_called()
     assert ev._session is mock_session
     assert mock_bbq.ai.generate.call_args.kwargs["model_params"] is model_params
+    for name, value in original_options.items():
+      assert getattr(mock_bpd.options.bigquery, name) is value
+
+  def test_reuses_session_for_same_location(self):
+    modules, mock_bpd, _ = _install_mock_bigframes()
+    mock_session = modules["bigframes"].Session.return_value
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds", location="US")
+      ev._read_gbq("SELECT 1", modules["bigframes"], mock_bpd)
+      ev._read_gbq("SELECT 2", modules["bigframes"], mock_bpd)
+
+    modules["bigframes"].BigQueryOptions.assert_called_once()
+    modules["bigframes"].Session.assert_called_once()
+    assert mock_session.read_gbq.call_args_list == [
+        (("SELECT 1",), {}),
+        (("SELECT 2",), {}),
+    ]
 
   def test_explicit_location_does_not_mutate_locked_default_options(self):
     """An active default session must not block an explicit location."""
 
     class _LockedBigQueryOptions:
+
+      credentials = None
+      project = "billing-project"
+      bq_connection = None
+      use_regional_endpoints = False
+      application_name = None
+      kms_key_name = None
+      skip_bq_connection_check = False
+      allow_large_results = False
+      ordering_mode = "strict"
+      client_endpoints_override = None
+      requests_transport_adapters = ()
+      enable_polars_execution = False
 
       @property
       def location(self):
@@ -805,6 +871,17 @@ class TestBigFramesEvaluatorFacets:
       ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
       with pytest.raises(ValueError, match="session_ids"):
         ev.extract_facets(session_ids=[123])
+
+  def test_extract_facets_accepts_generator_session_ids(self):
+    modules, mock_bpd, _ = _install_mock_bigframes()
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
+      ev.extract_facets(session_ids=(sid for sid in ["s1", "s2"]))
+
+    query = mock_bpd.read_gbq.call_args.args[0]
+    assert "session_id IN ('s1', 's2')" in query
+    assert "LIMIT" not in query
 
   @pytest.mark.parametrize("session_ids", ["session-1", b"session-1"])
   def test_extract_facets_rejects_bare_string_session_ids(self, session_ids):
