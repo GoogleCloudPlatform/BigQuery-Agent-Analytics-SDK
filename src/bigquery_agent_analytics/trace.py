@@ -481,7 +481,14 @@ _RESPONSE_ROWS = _ANSWER_TURNS + ("AGENT_COMPLETED",)
 
 
 def _final_answer(events: Sequence[Any]) -> Optional[str]:
-  """The answer of the session's latest invocation, or None.
+  """The answer of the session's latest invocation, or None."""
+  return _final_answer_row(events)[1]
+
+
+def _final_answer_row(
+    events: Sequence[Any],
+) -> tuple[Optional[Any], Optional[str]]:
+  """The row that holds ``_final_answer`` and its answer, or two Nones.
 
   Reads the invocation's last LLM_RESPONSE or AGENT_RESPONSE with answer
   text, skipping turns with none. If the last turn with content calls a
@@ -503,15 +510,15 @@ def _final_answer(events: Sequence[Any]) -> Optional[str]:
       continue
     kind, text = _turn_answer(event)
     if kind == "answer":
-      return text
+      return event, text
     if kind == "call":
       break
   for event in reversed(rows):
     if getattr(event, "event_type", None) == "AGENT_COMPLETED":
       kind, text = _turn_answer(event)
       if kind == "answer":
-        return text
-  return None
+        return event, text
+  return None, None
 
 
 # The SQL judge queries pick each session's final answer

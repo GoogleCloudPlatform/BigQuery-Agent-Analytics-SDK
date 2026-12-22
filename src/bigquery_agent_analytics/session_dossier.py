@@ -65,10 +65,9 @@ from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import SessionFacts
 from .rule_taxonomy import ToolProfile
 from .rule_taxonomy import ToolStep
+from .trace import _final_answer_row
 from .trace import _parse_model_turn
-from .trace import _RESPONSE_ROWS
 from .trace import _TRUNCATION_MARK
-from .trace import _turn_answer
 from .trace import _writes_verbatim
 from .trace import Span
 
@@ -843,31 +842,33 @@ def _final_section(facts: SessionFacts, limit: int) -> tuple[str, list[str]]:
 def _final_parts(facts: SessionFacts) -> list[str]:
   """The final response as the text parts of the model turn it was read
   from, when it joins several (``Trace.final_response`` joins them with
-  newlines); else the response as one part. That turn is the run's
-  latest one in the plugin's encoding that gives this answer; an earlier
-  turn with the same text is never read."""
+  newlines); else the response as one part. Only the row that
+  ``Trace.final_response`` reads counts, so another row with the same
+  text never changes the parts. An answer stored as written, or read
+  from an AGENT_RESPONSE's ``text_summary``, is one part."""
   final = facts.final_response
-  for span in reversed(facts.spans):
-    if span.event_type not in _RESPONSE_ROWS or not facts.in_run(
-        _usable_text(span.invocation_id)
-    ):
-      continue
-    if _turn_answer(span) != ("answer", final) or _writes_verbatim(span):
-      continue
-    content = span.content
-    value = content.get("response") if isinstance(content, Mapping) else content
+  span, answer = _final_answer_row(
+      [s for s in facts.spans if facts.in_run(_usable_text(s.invocation_id))]
+  )
+  if span is None or answer != final or _writes_verbatim(span):
+    return [final]
+  content = span.content
+  value = content
+  if isinstance(content, Mapping):
+    summary = content.get("text_summary")
     if (
-        isinstance(content, Mapping)
-        and value is None
-        and set(content) == {"raw"}
+        span.event_type == "AGENT_RESPONSE"
+        and isinstance(summary, str)
+        and summary.strip()
     ):
+      return [final]
+    value = content.get("response")
+    if value is None and set(content) == {"raw"}:
       value = content["raw"]
-    turn = _parse_model_turn(value) if isinstance(value, str) else None
-    if turn is not None and len(turn.texts) > 1:
-      if "\n".join(turn.texts) == final:
-        return list(turn.texts)
-    break
-  return [final]
+  turn = _parse_model_turn(value) if isinstance(value, str) else None
+  if turn is None or "\n".join(turn.texts) != final:
+    return [final]
+  return list(turn.texts)
 
 
 def _gap_anchor(facts: SessionFacts) -> Optional[tuple[str, Optional[str]]]:
