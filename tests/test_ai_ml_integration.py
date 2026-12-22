@@ -471,6 +471,30 @@ class TestBigQueryAIClient:
     assert results[0].embedding == [0.1, 0.2, 0.3]
 
   @pytest.mark.asyncio
+  async def test_legacy_embedding_status_is_reported(self, mock_client, caplog):
+    """Legacy per-row failures are retained and logged."""
+    mock_client.query.return_value.result.return_value = [
+        {
+            "content": "Text",
+            "embedding": None,
+            "status": "quota exceeded",
+        }
+    ]
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        embedding_model="p.d.embedding_model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      results = await client.generate_embeddings(["Text"])
+
+    assert results[0].embedding == []
+    assert results[0].metadata == {"status": "quota exceeded"}
+    assert "ML.GENERATE_EMBEDDING status: quota exceeded" in caplog.text
+
+  @pytest.mark.asyncio
   async def test_generate_embeddings_uses_connection(self, mock_client):
     """The client's connection is passed to AI.EMBED."""
     mock_client.query.return_value.result.return_value = []
@@ -903,12 +927,12 @@ class TestEmbeddingSearchClient:
     assert "connection_id" not in query
 
   @pytest.mark.asyncio
-  async def test_legacy_index_status_failure_uses_error_path(
+  async def test_legacy_index_all_failed_uses_error_path(
       self, mock_client, caplog
   ):
-    """A failed inference row prevents the staged index from replacing it."""
+    """All failed non-empty rows prevent the staged index replacement."""
     mock_client.query.return_value.result.side_effect = RuntimeError(
-        "ML.GENERATE_EMBEDDING failed for one or more rows"
+        "ML.GENERATE_EMBEDDING failed for all non-empty rows"
     )
     client = EmbeddingSearchClient(
         project_id="test-project",
@@ -922,6 +946,24 @@ class TestEmbeddingSearchClient:
 
     assert "Failed to build embeddings index" in caplog.text
     assert "ML.GENERATE_EMBEDDING failed" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_partial_failure_warns(self, mock_client, caplog):
+    """Successful staged rows are indexed while failures are reported."""
+    mock_client.query.return_value.result.return_value = [
+        {"failed_rows": 2, "total_rows": 5}
+    ]
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      assert await client.build_embeddings_index() is True
+
+    assert "failed for 2 of 5 row(s)" in caplog.text
 
   def test_non_string_connection_rejected(self, mock_client):
     """A bad index connection is rejected before any query."""
@@ -1019,6 +1061,7 @@ class TestEmbeddingSearchClient:
     # the same value, so a row the filter keeps never embeds NULL.
     assert f"{fallback} as content" in sql
     assert sql.count(summary) == sql.count(fallback)
+    assert f"TRIM({fallback}) != ''" in sql
     if embedding_model is None:
       assert f"AI.EMBED( {fallback}," in sql
 

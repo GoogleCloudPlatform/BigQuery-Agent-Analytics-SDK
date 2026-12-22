@@ -71,6 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Legacy inference failures are visible without discarding successful rows
+  (#976)** — legacy semantic grouping now retains
+  `ml_generate_text_status`, and `QuestionDistribution.summary()` reports
+  questions excluded after inference failures. Legacy embedding generation
+  logs each `ml_generate_embedding_status` and exposes it in
+  `EmbeddingResult.metadata`. Index rebuilds skip blank source text, retain
+  successful embeddings when only some rows fail, warn with failed and total
+  row counts, and fail closed when every non-empty row fails.
+
 - **Real-time error analysis asks for JSON and skips failed calls (#856)** —
   `deploy/continuous_queries/realtime_error_analysis.sql` called
   `AI.GENERATE_TEXT` with no options, so an empty, truncated (default

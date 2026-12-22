@@ -74,16 +74,22 @@ def test_legacy_index_checks_status_before_replacing_table():
   query = ai_ml_integration.EmbeddingSearchClient._LEGACY_INDEX_EMBEDDINGS_QUERY
 
   assert "ml_generate_embedding_status as status" in query
-  assert "CREATE TEMP TABLE generated_embeddings AS" in query
-  assert "ASSERT NOT EXISTS" in query
-  assert "COALESCE(TRIM(status), '') != ''" in query
-  assert query.index("ASSERT NOT EXISTS") < query.index(
-      "CREATE OR REPLACE TABLE"
+  assert re.search(
+      r"CREATE\s+(?:OR\s+REPLACE\s+)?TEMP\s+TABLE\s+generated_embeddings\s+AS",
+      query,
   )
+  assert "COUNT(*) = 0" in query
+  assert "COUNTIF(COALESCE(TRIM(status), '') = '') > 0" in query
+  assert "WHERE COALESCE(TRIM(status), '') = ''" in query
+  assert "COALESCE(TRIM(status), '') != ''" in query
+  assert "AS failed_rows" in query
+  assert "COUNT(*) AS total_rows" in query
+  assert query.index("ASSERT (") < query.index("CREATE OR REPLACE TABLE")
 
 
 def test_legacy_semantic_grouping_retains_status():
-  assert (
-      "ml_generate_text_status AS status"
-      in feedback._LEGACY_SEMANTIC_GROUPING_QUERY
+  assert re.search(
+      r"\bml_generate_text_status\s+AS\s+status\b",
+      feedback._LEGACY_SEMANTIC_GROUPING_QUERY,
+      re.IGNORECASE,
   )
