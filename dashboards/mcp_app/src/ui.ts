@@ -199,10 +199,11 @@ export function shouldDeferStandaloneTracesFetch(opts: {
   );
 }
 
-// Omit time_range_hours on standalone HTTP /api/traces when no explicit range
-// was picked and no dashboard has loaded yet, so the server applies its
-// configured BQAA_DEFAULT_HOURS instead of guessing the HTML preset (168h).
-export function resolveStandaloneTracesHours(opts: {
+// Omit time_range_hours on standalone HTTP /api/traces, /api/trace, and /api/ask
+// when no explicit range was picked and no dashboard has loaded yet, so the
+// server applies its configured BQAA_DEFAULT_HOURS instead of guessing the HTML
+// preset (168h).
+export function resolveStandaloneQueryHours(opts: {
   embedded: boolean;
   isHttp: boolean;
   hasLoadedData: boolean;
@@ -214,6 +215,8 @@ export function resolveStandaloneTracesHours(opts: {
   }
   return opts.currentHours;
 }
+
+export const resolveStandaloneTracesHours = resolveStandaloneQueryHours;
 
 export interface HashAgentResolution {
   changed: boolean;
@@ -307,11 +310,11 @@ export function applyStandaloneDashboardFailure(
   requestAuthEpoch: number = state.authEpoch,
 ): StandaloneAuthOutcome {
   const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
-  if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
-    return { action: "stale", note: "" };
-  }
   if (pushedAgent !== undefined && state.pendingAgent === undefined) {
     state.pendingAgent = pushedAgent;
+  }
+  if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
+    return { action: "stale", note: "" };
   }
   if (outcome.action === "login") {
     state.authRequired = true;

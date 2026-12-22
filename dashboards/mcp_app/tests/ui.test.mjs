@@ -50,6 +50,7 @@ import {
   niceMax,
   renderAskExchangeCard,
   resolveHashAgentUpdate,
+  resolveStandaloneQueryHours,
   resolveStandaloneTracesHours,
   shouldDeferStandaloneTracesFetch,
   sparkline,
@@ -493,6 +494,20 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
   );
   assert.equal(late429.action, "stale", "late pre-login shared-IP 429 must not paint a stale Retry-After banner after login");
 
+  // 4b. Stale-epoch 401/429 must still restore pushedAgent when state.pendingAgent is undefined
+  //     so a concurrent refresh() retry under the new epoch never drops #agent=...
+  const staleAgentState = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: undefined,
+    authEpoch: 1,
+    dashboardLoadStatus: "loaded",
+  };
+  const staleWithAgent = applyStandaloneDashboardFailure(staleAgentState, 401, "Unauthorized", null, true, "zeta", 0);
+  assert.equal(staleWithAgent.action, "stale");
+  assert.equal(staleAgentState.authRequired, false);
+  assert.equal(staleAgentState.pendingAgent, "zeta", "stale-epoch failure must restore pushedAgent for retry");
+
   // 5. Restoring pushedAgent on an older failure must never overwrite a newer pendingAgent (including "").
   const newerSpecific = {
     authRequired: false,
@@ -538,9 +553,13 @@ test("traces deferral, default hours omission, and hash agent resolution handle 
     "once initial dashboard load fails with a non-auth error, /api/traces must stop deferring",
   );
   assert.equal(
-    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false, currentHours: 168 }),
+    resolveStandaloneQueryHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false, currentHours: 168 }),
     null,
     "omits time_range_hours so server applies BQAA_DEFAULT_HOURS instead of guessing 168h",
+  );
+  assert.equal(
+    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false, currentHours: 168 }),
+    null,
   );
   assert.equal(
     resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: true, currentHours: 24 }),
@@ -716,7 +735,28 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
     URLSearchParams,
     AbortController,
     DOMException,
-    fetch: fetchImpl,
+    fetch: (url, opts) => {
+      const signal = opts?.signal;
+      if (signal?.aborted) {
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      }
+      const p = Promise.resolve(fetchImpl(url, opts));
+      if (!signal) return p;
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        p.then(
+          (v) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(v);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    },
     setTimeout: (fn, ms) => {
       const t = setTimeout(() => {
         timers.delete(t);
@@ -760,24 +800,59 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
 
 const flushMicrotasks = () => new Promise((r) => setTimeout(r, 15));
 
-test("behavioral: failed initial /api/dashboard (503) unblocks Traces tab omitting time_range_hours (#636)", async () => {
+test("behavioral: failed initial /api/dashboard (503) unblocks Traces, trace drill-down, and Ask omitting time_range_hours (#636)", async () => {
   const calls = [];
+  const askBodies = [];
   const dashDeferred = makeDeferred();
   const traceRow = {
     trace_id: "trace-503-ok",
     start_ts: "2026-12-21T10:00:00Z",
     last_ts: "2026-12-21T10:00:02Z",
     duration_ms: 2000,
-    events: 4,
+    events: 2,
     error_events: 0,
     agents: "coder",
   };
+  const traceEvents = [
+    {
+      timestamp: "2026-12-21T10:00:00Z",
+      event_type: "AGENT_STARTING",
+      agent: "coder",
+      span_id: "sp-503",
+      parent_span_id: null,
+      latency_ms: null,
+    },
+    {
+      timestamp: "2026-12-21T10:00:02Z",
+      event_type: "AGENT_COMPLETED",
+      agent: "coder",
+      span_id: "sp-503",
+      parent_span_id: null,
+      latency_ms: 2000,
+    },
+  ];
   const app = bootStandaloneApp({
     hash: "#view=traces",
-    fetchImpl: async (url) => {
-      calls.push(String(url));
-      if (String(url).startsWith("api/dashboard")) return dashDeferred.promise;
-      if (String(url).startsWith("api/traces")) return makeResponse(200, { data: [traceRow] });
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith("api/dashboard")) return dashDeferred.promise;
+      if (u.startsWith("api/traces")) return makeResponse(200, { data: [traceRow] });
+      if (u.startsWith("api/trace?")) return makeResponse(200, { data: traceEvents, truncated: false });
+      if (u === "api/ask") {
+        askBodies.push(JSON.parse(opts?.body ?? "{}"));
+        return makeResponse(200, {
+          data: {
+            question: "top errors?",
+            answer: "No major errors in the default window.",
+            steps: [],
+            sql: null,
+            schema: [],
+            rows: [],
+            followups: [],
+          },
+        });
+      }
       throw new Error(`unexpected fetch: ${url}`);
     },
   });
@@ -792,11 +867,23 @@ test("behavioral: failed initial /api/dashboard (503) unblocks Traces tab omitti
     await flushMicrotasks();
 
     // Traces tab immediately runs /api/traces WITHOUT time_range_hours (server uses BQAA_DEFAULT_HOURS) and renders rows.
-    const traceCalls = calls.filter((u) => u.startsWith("api/traces"));
-    assert.equal(traceCalls.length, 1);
-    assert.ok(!traceCalls[0].includes("time_range_hours="), `expected omitted time_range_hours, got ${traceCalls[0]}`);
+    const traceListCalls = calls.filter((u) => u.startsWith("api/traces"));
+    assert.equal(traceListCalls.length, 1);
+    assert.ok(!traceListCalls[0].includes("time_range_hours="), `expected omitted time_range_hours, got ${traceListCalls[0]}`);
     assert.match(app.viewEl.textContent, /trace-503-ok/);
     assert.match(app.statusEl.textContent, /Load failed: Server busy/);
+
+    // Clicking the listed trace opens /api/trace WITHOUT time_range_hours and renders its waterfall events.
+    const traceBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.title === "trace-503-ok");
+    assert.ok(traceBtn, "trace drill-down button must render");
+    traceBtn.click();
+    await flushMicrotasks();
+    const traceDetailCalls = calls.filter((u) => u.startsWith("api/trace?"));
+    assert.deepEqual(traceDetailCalls, ["api/trace?trace_id=trace-503-ok"]);
+    const traceCard = walk(app.viewEl).find((n) => n.id === "trace-card");
+    assert.ok(traceCard, "trace waterfall card must render");
+    assert.match(traceCard.textContent, /AGENT_STARTING/);
+    assert.match(traceCard.textContent, /AGENT_COMPLETED/);
 
     // Toggling "errors only" refetches /api/traces?errors_only=1 (still omitting time_range_hours).
     const cb = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "checkbox");
@@ -805,6 +892,22 @@ test("behavioral: failed initial /api/dashboard (503) unblocks Traces tab omitti
     cb.dispatchEvent({ type: "change" });
     await flushMicrotasks();
     assert.equal(calls.at(-1), "api/traces?errors_only=1");
+
+    // Switching to Ask and submitting a question also omits time_range_hours so Ask matches BQAA_DEFAULT_HOURS.
+    const askTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+    assert.ok(askTab);
+    askTab.click();
+    await flushMicrotasks();
+    const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+    const askBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+    assert.ok(askInput && askBtn);
+    askInput.value = "top errors?";
+    askInput.dispatchEvent({ type: "input" });
+    askBtn.click();
+    await flushMicrotasks();
+    assert.equal(askBodies.length, 1);
+    assert.equal("time_range_hours" in askBodies[0], false, "Ask must omit time_range_hours after failed initial dashboard load");
+    assert.match(app.viewEl.textContent, /\(default window\)/);
   } finally {
     app.cleanup();
   }
@@ -927,13 +1030,59 @@ test("behavioral: hash range change while first #agent=coder load is pending or 
         "changing hash range after first load failed with 503 must preserve agent=coder",
       );
       assert.match(app.location.hash, /agent=coder/);
+      assert.equal(app.agentEl.value, "coder");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Case C: switching tabs (syncHash) and changing the rangeEl dropdown while first #agent=coder load is pending
+  {
+    const calls = [];
+    const firstDash = makeDeferred();
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=24&agent=coder",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u.startsWith("api/dashboard") && calls.filter((c) => c.startsWith("api/dashboard")).length === 1) {
+          return firstDash.promise;
+        }
+        if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+        return makeResponse(200, { data: dash72hCoder });
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.deepEqual(calls, ["api/dashboard?time_range_hours=24&agent=coder"]);
+
+      // Tab click calls syncHash(), which must keep agent=coder in the URL hash while in-flight.
+      const tracesTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Traces");
+      assert.ok(tracesTab);
+      tracesTab.click();
+      await flushMicrotasks();
+      assert.match(app.location.hash, /agent=coder/, "tab switch syncHash must preserve pending/in-flight agent");
+
+      // Changing the rangeEl dropdown must also preserve pending #agent=coder.
+      app.rangeEl.value = "72";
+      app.rangeEl.dispatchEvent({ type: "change" });
+      await new Promise((r) => setTimeout(r, 320));
+      const dashCalls = calls.filter((c) => c.startsWith("api/dashboard"));
+      assert.equal(dashCalls.length, 2);
+      assert.equal(
+        dashCalls[1],
+        "api/dashboard?time_range_hours=72&agent=coder",
+        "dropdown range change while first load is pending must preserve agent=coder",
+      );
+      assert.match(app.location.hash, /agent=coder/);
+      assert.equal(app.agentEl.value, "coder");
     } finally {
       app.cleanup();
     }
   }
 });
 
-test("behavioral: late pre-login trace 401/429 cannot overwrite signed-in view and hash clears pendingAgent & traceCard (#636)", async () => {
+test("behavioral: late pre-login trace 401 cannot overwrite signed-in view and hash clears pendingAgent & traceCard (#636)", async () => {
   // Part A: delayed pre-login /api/traces 401 cannot overwrite signed-in Overview, and hash clears pendingAgent while gated.
   {
     const calls = [];
@@ -1069,6 +1218,473 @@ test("behavioral: late pre-login trace 401/429 cannot overwrite signed-in view a
       await flushMicrotasks();
       assert.ok(!walk(app.viewEl).some((n) => n.id === "trace-card"), "stale trace waterfall must be invalidated on scope change during Sign-in");
       assert.equal(app.statusEl.textContent, "");
+    } finally {
+      app.cleanup();
+    }
+  }
+});
+
+test("behavioral: gated hashchange clears Explore estimate/table and superseded refresh 401; login clears stuck Explore/trace loaders (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const dash720h = mockDashboard(new Date(end.getTime() - 720 * 3_600_000), end, "day", null);
+  const widgetSpec = { v: 1, measure: "events", dimension: "agent", granularity: "hour", filters: {} };
+
+  // Part A: Explore estimate & result table at 24h -> 401 -> hash navigates to 720h -> Sign in -> old estimate & table cleared.
+  {
+    const calls = [];
+    const app = bootStandaloneApp({
+      hash: "#view=explore&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u.startsWith("api/dashboard?time_range_hours=720")) return makeResponse(200, { data: dash720h });
+        if (u.startsWith("api/dashboard")) return makeResponse(200, { data: dash24h });
+        if (u.startsWith("api/widget?") && u.includes("dry_run=1")) {
+          return makeResponse(200, {
+            data: { spec: widgetSpec, window: { start: dash24h.meta.start, end: dash24h.meta.end }, rows: [], dry_run: true, estimated_bytes: 12_345_678, source: "mock" },
+          });
+        }
+        if (u.startsWith("api/widget?")) {
+          return makeResponse(200, {
+            data: {
+              spec: widgetSpec,
+              window: { start: dash24h.meta.start, end: dash24h.meta.end },
+              rows: [{ dim: "alpha-24h", value: 42 }],
+              bytes_processed: 12_345_678,
+              source: "mock",
+            },
+          });
+        }
+        if (u === "api/ask") return makeResponse(401, { error: "Unauthorized" });
+        if (u === "auth/login") return makeResponse(204, undefined);
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      const estBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Estimate scan");
+      assert.ok(estBtn);
+      estBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /12\.3 MB scan/);
+
+      const runBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query");
+      assert.ok(runBtn);
+      runBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /alpha-24h/);
+
+      // Trigger 401 on Ask -> Sign-in opens
+      const askTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askTab.click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      const askBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askInput.value = "check";
+      askInput.dispatchEvent({ type: "input" });
+      askBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+
+      // Navigate hash to 720h while Sign-in is open (must NOT fire unauthenticated refresh)
+      const callsBefore = calls.length;
+      app.navigateHash("#view=explore&range=720");
+      await flushMicrotasks();
+      assert.equal(calls.length, callsBefore, "gated hashchange must not fire an unauthenticated refresh");
+
+      // Sign in -> header reflects 30 days and old 24h Explore estimate & table are gone
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const loginBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      pw.value = "s3cret";
+      pw.dispatchEvent({ type: "input" });
+      loginBtn.click();
+      await flushMicrotasks();
+      assert.match(app.scopeEl.textContent, /last 30 days/);
+      assert.ok(!app.viewEl.textContent.includes("12.3 MB scan"), "stale 24h Explore scan estimate must be cleared");
+      assert.ok(!app.viewEl.textContent.includes("alpha-24h"), "stale 24h Explore result table must be cleared");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Part B: resetStandaloneInflightAfterLogin clears stuck "Estimating…" and "Loading trace…" indicators.
+  {
+    const dashWithTrace = {
+      ...dash24h,
+      topSessions: [{ ...dash24h.topSessions[0], trace_ids: ["trace-stuck-1"] }],
+    };
+    const pendingWidget = makeDeferred();
+    const pendingTrace = makeDeferred();
+    const app = bootStandaloneApp({
+      hash: "#view=explore&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith("api/dashboard")) return makeResponse(200, { data: dashWithTrace });
+        if (u.startsWith("api/widget?")) return pendingWidget.promise;
+        if (u.startsWith("api/trace?")) return pendingTrace.promise;
+        if (u === "api/ask") return makeResponse(401, { error: "Unauthorized" });
+        if (u === "auth/login") return makeResponse(204, undefined);
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      const estBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Estimate scan");
+      estBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Estimating…/);
+
+      const tokensTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Tokens");
+      tokensTab.click();
+      await flushMicrotasks();
+      const viewTraceBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "View");
+      assert.ok(viewTraceBtn);
+      viewTraceBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Loading trace…/);
+
+      const askTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askTab.click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      const askBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askInput.value = "open gate";
+      askInput.dispatchEvent({ type: "input" });
+      askBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const loginBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      pw.value = "s3cret";
+      pw.dispatchEvent({ type: "input" });
+      loginBtn.click();
+      await flushMicrotasks();
+
+      const exploreTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Explore");
+      exploreTab.click();
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("Estimating…"), "post-login reset must clear stuck Estimating… indicator");
+
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Tokens").click();
+      await flushMicrotasks();
+      assert.ok(!walk(app.viewEl).some((n) => n.id === "trace-card"), "post-login reset must clear still-loading trace card");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Part C: gated hashchange invalidates a delayed refresh 401 so a removed #agent=coder cannot be restored on sign-in.
+  {
+    const calls = [];
+    const delayedDash = makeDeferred();
+    let dashCount = 0;
+    const app = bootStandaloneApp({
+      hash: "#view=traces&range=24&agent=coder",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u.startsWith("api/dashboard")) {
+          dashCount++;
+          if (dashCount === 1) return delayedDash.promise;
+          return makeResponse(200, { data: dash24h });
+        }
+        if (u.startsWith("api/traces")) return makeResponse(401, { error: "Unauthorized" });
+        if (u === "auth/login") return makeResponse(204, undefined);
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+      // Navigate hash removing agent=coder while the initial refresh is still in flight
+      app.navigateHash("#view=overview&range=24");
+      await flushMicrotasks();
+      // Even if the delayed refresh resolves with 401, it was aborted & superseded by gated hashchange
+      delayedDash.resolve(makeResponse(401, { error: "Unauthorized" }));
+      await flushMicrotasks();
+
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      const loginBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
+      pw.value = "s3cret";
+      pw.dispatchEvent({ type: "input" });
+      loginBtn.click();
+      await flushMicrotasks();
+      assert.equal(calls.at(-1), "api/dashboard?time_range_hours=24", "delayed 401 must not restore removed #agent=coder");
+    } finally {
+      app.cleanup();
+    }
+  }
+});
+
+test("behavioral: concurrent auth-flip stale 401/429 does not reopen Sign-in, preserves #agent=, and recovers refresh/Ask/Explore/Trace (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24hBase = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const dash72hZeta = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", "zeta");
+  const dash720h = mockDashboard(new Date(end.getTime() - 720 * 3_600_000), end, "day", null);
+  const traceEvents = [
+    {
+      timestamp: "2026-12-21T10:00:00Z",
+      event_type: "AGENT_STARTING",
+      agent: "zeta",
+      span_id: "sp-race",
+      parent_span_id: null,
+      latency_ms: null,
+    },
+    {
+      timestamp: "2026-12-21T10:00:01Z",
+      event_type: "AGENT_COMPLETED",
+      agent: "zeta",
+      span_id: "sp-race",
+      parent_span_id: null,
+      latency_ms: 1000,
+    },
+  ];
+  const throttleBody = { error: "Too many failed authentication attempts — retry shortly." };
+
+  // Part A: data loaded -> concurrent refresh (401, #agent=zeta), Ask (429), Explore Estimate (401)
+  //         -> showTrace 401 opens Sign-in -> /api/traces 200 clears gate (bumping authEpoch without aborting)
+  //         -> stale responses settle -> Sign-in stays closed, refresh retries preserving #agent=zeta,
+  //            and Explore/Ask recover with neutral retryable messages instead of staying stuck or silent.
+  {
+    const dashWithTrace = {
+      ...dash24hBase,
+      topSessions: [{ ...dash24hBase.topSessions[0], trace_ids: ["trace-gate-1"] }],
+    };
+    const dashZetaCalls = [];
+    const dashStale401 = makeDeferred();
+    const tracesOk = makeDeferred();
+    const askStale429 = makeDeferred();
+    const estStale401 = makeDeferred();
+
+    const app = bootStandaloneApp({
+      hash: "#view=traces&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dashWithTrace });
+        if (u === "api/traces?time_range_hours=24") return makeResponse(200, { data: [] });
+        if (u === "api/dashboard?time_range_hours=72&agent=zeta") {
+          dashZetaCalls.push(u);
+          return dashZetaCalls.length === 1 ? dashStale401.promise : makeResponse(200, { data: dash72hZeta });
+        }
+        if (u === "api/traces?time_range_hours=72&agent=zeta") return tracesOk.promise;
+        if (u === "api/ask") return askStale429.promise;
+        if (u.startsWith("api/widget?") && u.includes("dry_run=1")) return estStale401.promise;
+        if (u.startsWith("api/trace?")) return makeResponse(401, { error: "Unauthorized" });
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      // Start refresh (#agent=zeta) + tracesOk at authEpoch 0
+      app.navigateHash("#view=traces&range=72&agent=zeta");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(dashZetaCalls.length, 1);
+
+      // Start Ask and Explore Estimate at authEpoch 0
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      const askBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askInput.value = "why slow?";
+      askInput.dispatchEvent({ type: "input" });
+      askBtn.click();
+      await flushMicrotasks();
+
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Explore").click();
+      await flushMicrotasks();
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Estimate scan").click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Estimating…/);
+
+      // Open Sign-in at authEpoch 0 via showTrace 401
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Tokens").click();
+      await flushMicrotasks();
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "View").click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+
+      // Concurrent /api/traces 200 clears Sign-in and bumps authEpoch 0 -> 1 (without aborting older requests)
+      tracesOk.resolve(makeResponse(200, { data: [] }));
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+      // Older epoch-0 responses now settle (NOT aborted — genuinely exercise stale-epoch branches)
+      dashStale401.resolve(makeResponse(401, { error: "Unauthorized" }));
+      askStale429.resolve(makeResponse(429, throttleBody, { "retry-after": "30" }));
+      estStale401.resolve(makeResponse(401, { error: "Unauthorized" }));
+      await flushMicrotasks();
+
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"), "stale 401/429 must not reopen Sign-in");
+      assert.equal(dashZetaCalls.length, 2, "stale refresh must retry once under the new authEpoch preserving #agent=zeta");
+      assert.equal(app.rangeEl.value, "72");
+      assert.equal(app.agentEl.value, "zeta");
+      assert.match(app.location.hash, /agent=zeta/);
+      assert.equal(app.statusEl.textContent, "");
+
+      // Explore is not stuck on "Estimating…"
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Explore").click();
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("Estimating…"));
+      assert.match(app.viewEl.textContent, /Session updated — click Estimate scan to retry/);
+
+      // Ask is neither silent nor stuck disabled
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Session updated — retry your question/);
+      const askBtnAfter = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      assert.ok(askBtnAfter && !askBtnAfter.disabled, "Ask button must be re-enabled after stale settlement");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Part B: refresh 429 (#agent=zeta), Explore Run 429, showTrace 401 retry, AND fetchTracesList 401 retry.
+  {
+    const dashWithTrace = {
+      ...dash24hBase,
+      topSessions: [{ ...dash24hBase.topSessions[0], trace_ids: ["trace-race-2"] }],
+    };
+    const dashZetaCalls = [];
+    const traceDetailCalls = [];
+    const traces720Calls = [];
+    const dashStale429 = makeDeferred();
+    const tracesOk = makeDeferred();
+    const runStale429 = makeDeferred();
+    const traceDetailStale401 = makeDeferred();
+    const dash720Ok = makeDeferred();
+    const traces720Stale401 = makeDeferred();
+    const recoveredRow = {
+      trace_id: "trace-720-recovered",
+      start_ts: "2026-12-21T10:00:00Z",
+      last_ts: "2026-12-21T10:00:01Z",
+      duration_ms: 1000,
+      events: 2,
+      error_events: 0,
+      agents: "coder",
+    };
+
+    const app = bootStandaloneApp({
+      hash: "#view=tokens&range=24",
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dashWithTrace });
+        if (u === "api/dashboard?time_range_hours=72&agent=zeta") {
+          dashZetaCalls.push(u);
+          return dashZetaCalls.length === 1 ? dashStale429.promise : makeResponse(200, { data: dash72hZeta });
+        }
+        if (u === "api/traces?time_range_hours=72&agent=zeta") return tracesOk.promise;
+        if (u.startsWith("api/widget?")) return runStale429.promise;
+        if (u === "api/trace?trace_id=trace-race-2&time_range_hours=72") {
+          traceDetailCalls.push(u);
+          return traceDetailCalls.length === 1
+            ? traceDetailStale401.promise
+            : makeResponse(200, { data: traceEvents, truncated: false });
+        }
+        if (u === "api/ask") return makeResponse(401, { error: "Unauthorized" });
+        if (u === "api/dashboard?time_range_hours=720") return dash720Ok.promise;
+        if (u === "api/traces?time_range_hours=720") {
+          traces720Calls.push(u);
+          return traces720Calls.length === 1
+            ? traces720Stale401.promise
+            : makeResponse(200, { data: [recoveredRow] });
+        }
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      // Start refresh (#agent=zeta) + tracesOk at authEpoch 0
+      app.navigateHash("#view=traces&range=72&agent=zeta");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(dashZetaCalls.length, 1);
+
+      // Start Explore Run and showTrace at authEpoch 0
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Explore").click();
+      await flushMicrotasks();
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query").click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Running…/);
+
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Tokens").click();
+      await flushMicrotasks();
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "View").click();
+      await flushMicrotasks();
+      assert.equal(traceDetailCalls.length, 1);
+      assert.match(app.viewEl.textContent, /Loading trace…/);
+
+      // Open Sign-in at authEpoch 0 via Ask 401
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      const askBtn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askInput.value = "open gate";
+      askInput.dispatchEvent({ type: "input" });
+      askBtn.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+
+      // /api/traces 200 clears Sign-in, bumping authEpoch 0 -> 1
+      tracesOk.resolve(makeResponse(200, { data: [] }));
+      await flushMicrotasks();
+
+      // Settle stale refresh 429, Explore Run 429, and showTrace 401
+      dashStale429.resolve(makeResponse(429, throttleBody, { "retry-after": "45" }));
+      runStale429.resolve(makeResponse(429, throttleBody, { "retry-after": "45" }));
+      traceDetailStale401.resolve(makeResponse(401, { error: "Unauthorized" }));
+      await flushMicrotasks();
+
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+      assert.equal(dashZetaCalls.length, 2, "stale 429 refresh must retry preserving #agent=zeta");
+      assert.equal(app.agentEl.value, "zeta");
+      assert.equal(app.statusEl.textContent, "", "stale 429 must not paint a Retry-After banner");
+      assert.equal(traceDetailCalls.length, 2, "stale showTrace 401 must retry once under the new authEpoch");
+
+      // Explore Run cleared "Running…" with retryable note
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Explore").click();
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("Running…"));
+      assert.match(app.viewEl.textContent, /Session updated — click Run query to retry/);
+
+      // Tokens tab still owns the retried waterfall card and rendered its events
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Tokens").click();
+      await flushMicrotasks();
+      const traceCard = walk(app.viewEl).find((n) => n.id === "trace-card");
+      assert.ok(traceCard, "retried trace waterfall must remain on its originating Tokens tab");
+      assert.match(traceCard.textContent, /AGENT_STARTING/);
+
+      // Exercise fetchTracesList stale-epoch retry: start 720h refresh + traces at authEpoch 1 ->
+      // Ask 401 opens Sign-in -> switch back to Traces -> dashboard 200 bumps authEpoch 1 -> 2 ->
+      // older traces 401 hits handled.stale and retries once under authEpoch 2.
+      app.navigateHash("#view=traces&range=720");
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(traces720Calls.length, 1);
+
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      const askInput2 = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      const askBtn2 = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask");
+      askInput2.value = "open gate 2";
+      askInput2.dispatchEvent({ type: "input" });
+      askBtn2.click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /Sign in/);
+
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Traces").click();
+      await flushMicrotasks();
+
+      dash720Ok.resolve(makeResponse(200, { data: dash720h }));
+      await flushMicrotasks();
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+      traces720Stale401.resolve(makeResponse(401, { error: "Unauthorized" }));
+      await flushMicrotasks();
+      assert.equal(traces720Calls.length, 2, "stale /api/traces 401 must retry once under the new authEpoch");
+      assert.ok(
+        walk(app.viewEl).some((n) => n.tagName === "button" && n.title === "trace-720-recovered"),
+        "retried /api/traces must render trace-720-recovered row",
+      );
     } finally {
       app.cleanup();
     }
