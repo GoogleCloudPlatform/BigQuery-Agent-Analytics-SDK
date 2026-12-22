@@ -655,8 +655,10 @@ class Client:
       gcs_bucket_name: Optional GCS bucket name (reserved for future
           GCS-offloaded payload resolution; not yet implemented).
       verify_schema: Whether to verify the table schema on init.
-      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash).
-          Pass a fully-qualified BQ ML model reference
+      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash): a
+          model name or a full Vertex AI ``https://`` endpoint URL.
+          Direct Gemini API calls use the model name at the end of
+          the URL's path. Pass a fully-qualified BQ ML model reference
           (``project.dataset.model``) to use legacy
           ``ML.GENERATE_TEXT`` instead.
       connection_id: Optional BigQuery connection resource ID
@@ -2551,9 +2553,10 @@ class Client:
     """Returns True when *ref* looks like a BQ ML model reference.
 
     Legacy model references have the form
-    ``project.dataset.model_name`` (two or more dots).
+    ``project.dataset.model_name`` (two or more dots). A Vertex AI
+    ``https://`` endpoint URL has dots too and is not one.
     """
-    return ref.count(".") >= 2
+    return not ref.startswith("https://") and ref.count(".") >= 2
 
   def _evaluate_llm_judge(
       self,
@@ -3038,7 +3041,12 @@ class Client:
 
     Args:
         config: Categorical evaluation configuration with metric
-            definitions and allowed categories.
+            definitions and allowed categories. An explicit ``endpoint``
+            overrides the client's endpoint, even when set to the default.
+            If omitted, it inherits the client's endpoint unless that is a
+            legacy BQML model reference, in which case the default is used.
+            Use ``config.model_dump(exclude_unset=True)`` when serializing
+            to keep an omitted endpoint unset on reload.
         filters: Optional trace filters.
         dataset: Optional events table override: one table name in this
             client's dataset, or a wildcard read such as
@@ -3124,15 +3132,12 @@ class Client:
           " per-trace prompt input, which AI.CLASSIFY cannot accept."
       )
 
-    # Endpoint precedence: config.endpoint wins when explicitly set.
-    # When config uses the default, fall back to client.endpoint —
-    # but guard against legacy BQML model refs which are incompatible
-    # with AI.GENERATE.
-    _default_ep = CategoricalEvaluationConfig.model_fields["endpoint"].default
-    if config.endpoint != _default_ep:
+    # An explicit choice wins even when it equals the field default.
+    # Legacy BQML model refs cannot be used with AI.GENERATE.
+    if "endpoint" in config.model_fields_set or self._is_legacy_model_ref(
+        self.endpoint
+    ):
       endpoint = config.endpoint
-    elif self._is_legacy_model_ref(self.endpoint):
-      endpoint = _default_ep
     else:
       endpoint = self.endpoint
 
@@ -3236,7 +3241,7 @@ class Client:
           table,
           where,
           params,
-          endpoint,
+          self._gemini_api_model(endpoint),
           evaluation_inputs=identity_bound_inputs,
       )
       for result in session_results:
@@ -3438,7 +3443,7 @@ class Client:
       retried = self._retry_failed_sessions(
           failed_sessions,
           config,
-          endpoint,
+          self._gemini_api_model(endpoint),
           max_retries=3,
           **retry_kwargs,
       )
@@ -4051,12 +4056,21 @@ class Client:
     The facet fallback, the analysis prompts and the executive summary
     call the Gemini API, which takes a model name. The run's
     *text_model* wins over the client's ``endpoint``, as it does in
-    BigQuery. A full Vertex AI endpoint URL names the model at the end
-    of its path; its query and fragment name nothing. A BigQuery ML
-    model reference names no Gemini API model, so it is skipped, and
-    ``DEFAULT_ENDPOINT`` is used only when neither value names one.
+    BigQuery.
     """
-    for value in (text_model, self.endpoint):
+    return self._gemini_api_model(text_model, self.endpoint)
+
+  @classmethod
+  def _gemini_api_model(cls, *values: Optional[str]) -> str:
+    """The Gemini API model name for the first value that names one.
+
+    BigQuery takes a model name or a full Vertex AI endpoint URL, but
+    the Gemini API takes only a name. A full URL names the model at the
+    end of its path; its query and fragment name nothing. A BigQuery ML
+    model reference names no Gemini API model, so it is skipped, and
+    ``DEFAULT_ENDPOINT`` is used only when no value names one.
+    """
+    for value in values:
       if not isinstance(value, str) or not value:
         continue
       if value.startswith("https://"):
@@ -4067,7 +4081,7 @@ class Client:
         name = re.split(r"[:/]", rest, maxsplit=1)[0] if found else ""
         if name:
           return name
-      elif not self._is_legacy_model_ref(value):
+      elif not cls._is_legacy_model_ref(value):
         return value
     return DEFAULT_ENDPOINT
 
