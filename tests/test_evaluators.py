@@ -14,6 +14,7 @@
 
 """Tests for legacy LLMAsJudge adapter and backward-compatibility re-exports, shims, and deprecation warnings in evaluators.py."""
 
+import logging
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -97,6 +98,64 @@ async def test_llm_as_judge_evaluate_session_fail():
 
     assert score.scores["correctness"] == 0.5
     assert score.passed is False
+
+
+def _judge_genai(text, finish_reason=None, candidates=True):
+  response = MagicMock(text=text)
+  response.candidates = (
+      [MagicMock(finish_reason=finish_reason)] if candidates else []
+  )
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(return_value=response)
+  return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [None, "", "  \n"])
+async def test_llm_as_judge_reports_an_empty_reply(text, caplog):
+  """A reply with no text (e.g. thinking used up the output cap) is
+  reported with its finish reason, not as a None.strip() error."""
+  from google.genai import types
+
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  client = _judge_genai(text, types.FinishReason.MAX_TOKENS)
+  with caplog.at_level(logging.WARNING):
+    with patch("google.genai.Client", return_value=client):
+      score = await judge.evaluate_session(
+          trace_text="User: hi\nAgent: hello",
+          final_response="hello",
+      )
+
+  assert score.scores["correctness"] == 0.0
+  assert score.passed is False
+  assert "correctness: The judge model returned no text" in (score.llm_feedback)
+  assert "MAX_TOKENS" in score.llm_feedback
+  assert "LLM judge: the model returned no text" in caplog.text
+  assert "MAX_TOKENS" in caplog.text
+  assert "NoneType" not in caplog.text
+  assert "NoneType" not in score.llm_feedback
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_reports_a_blocked_prompt(caplog):
+  from google.genai import types
+
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  client = _judge_genai(None, candidates=False)
+  response = client.aio.models.generate_content.return_value
+  response.prompt_feedback.block_reason = types.BlockedReason.SAFETY
+  with caplog.at_level(logging.WARNING):
+    with patch("google.genai.Client", return_value=client):
+      score = await judge.evaluate_session(
+          trace_text="User: hi\nAgent: hello",
+          final_response="hello",
+      )
+
+  assert score.scores["correctness"] == 0.0
+  assert "block_reason=" in score.llm_feedback
+  assert "SAFETY" in score.llm_feedback
+  assert "LLM judge: the model returned no text (block_reason=" in (caplog.text)
+  assert "SAFETY" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `llm_judge_evaluate()` passes `default=str` when serializing actual and
   expected trajectories.
 
+- **`LLMAsJudge` reports an empty judge reply** — the Gemini API judge
+  called `response.text.strip()`. When `response.text` was `None` (for
+  example when thinking used up `max_output_tokens`), the criterion
+  scored 0 with the feedback "'NoneType' object has no attribute
+  'strip'"; an empty or whitespace-only reply scored 0 with no
+  explanation. Both still score 0, and the feedback and a warning now say
+  the model returned no text, with the finish reason or the prompt's
+  block reason.
+
 - **`Client` no longer treats a Vertex AI endpoint URL as a BQML model
   (#769)** — `Client._is_legacy_model_ref` counted the dots in an
   `https://` endpoint URL, so a client built with a full Vertex AI URL
