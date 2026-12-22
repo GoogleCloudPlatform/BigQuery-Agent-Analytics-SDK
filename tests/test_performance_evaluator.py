@@ -14,8 +14,10 @@
 
 """Tests for trace-based evaluation harness."""
 
+import asyncio
 from datetime import datetime
 from datetime import timezone
+from decimal import Decimal
 import json
 import math
 import threading
@@ -2149,3 +2151,261 @@ class TestPerformanceEvaluatorAdditions:
     for request in calls:
       assert request.kwargs["model"] == "gemini-3.8-flash"
       assert request.kwargs["config"].max_output_tokens == 2048
+
+
+class TestPerformanceEvaluatorIssue983:
+  """Regression tests for PerformanceEvaluator validation and JSON handling."""
+
+  @pytest.fixture
+  def evaluator(self):
+    return PerformanceEvaluator(
+        project_id="proj", dataset_id="ds", client=MagicMock()
+    )
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "concurrency",
+      [0, -1, False, True, 1.5, float("nan"), float("inf"), "2", None],
+  )
+  @pytest.mark.parametrize("dataset", [[], [{"session_id": "s1"}]])
+  async def test_evaluate_batch_rejects_invalid_concurrency(
+      self, evaluator, concurrency, dataset
+  ):
+    evaluator.get_session_trace = AsyncMock(
+        side_effect=AssertionError("must not fetch trace")
+    )
+    with pytest.raises(ValueError, match="concurrency"):
+      await asyncio.wait_for(
+          evaluator.evaluate_batch(dataset, concurrency=concurrency),
+          timeout=0.2,
+      )
+    evaluator.get_session_trace.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  async def test_evaluate_batch_forwards_custom_metrics_and_trace(
+      self, evaluator
+  ):
+    evaluator.get_session_trace = AsyncMock(
+        side_effect=AssertionError("must not fetch trace")
+    )
+    trace_ok = SessionTrace(
+        session_id="s-ok", user_id="u1", events=[], final_response="done"
+    )
+    trace_fail = SessionTrace(
+        session_id="s-fail", user_id="u1", events=[], final_response="nope"
+    )
+    results = await evaluator.evaluate_batch(
+        [
+            {
+                "session_id": "s-ok",
+                "trace": trace_ok,
+                "custom_metrics": {
+                    "has_done": lambda t, _gt, _gr: (
+                        1.0 if t.final_response == "done" else 0.0
+                    )
+                },
+            },
+            {
+                "session_id": "s-fail",
+                "trace": trace_fail,
+                "custom_metrics": {
+                    "has_done": lambda t, _gt, _gr: (
+                        1.0 if t.final_response == "done" else 0.0
+                    )
+                },
+            },
+        ],
+        concurrency=1,
+    )
+    evaluator.get_session_trace.assert_not_awaited()
+    assert [r.session_id for r in results] == ["s-ok", "s-fail"]
+    assert results[0].eval_status is EvalStatus.PASSED
+    assert results[0].scores == {"has_done": 1.0}
+    assert results[1].eval_status is EvalStatus.FAILED
+    assert results[1].scores == {"has_done": 0.0}
+
+  @pytest.mark.parametrize(
+      "threshold",
+      [
+          float("nan"),
+          float("inf"),
+          float("-inf"),
+          -0.01,
+          1.01,
+          True,
+          False,
+          "0.5",
+          None,
+          10**400,
+          -(10**400),
+          Decimal("0.5"),
+      ],
+  )
+  def test_add_rubric_rejects_invalid_threshold(self, evaluator, threshold):
+    with pytest.raises(ValueError, match="threshold"):
+      evaluator.add_rubric(
+          "quality", "Score {final_response}", "quality", threshold=threshold
+      )
+
+  @pytest.mark.parametrize("threshold", [0, 0.5, 1])
+  def test_add_rubric_accepts_unit_interval_threshold(
+      self, evaluator, threshold
+  ):
+    evaluator.add_rubric(
+        "quality", "Score {final_response}", "quality", threshold=threshold
+    )
+    assert evaluator._custom_rubrics[-1]["threshold"] == float(threshold)
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "threshold",
+      [
+          float("nan"),
+          float("inf"),
+          float("-inf"),
+          True,
+          False,
+          "0.5",
+          None,
+          10**400,
+          -(10**400),
+          Decimal("0.5"),
+      ],
+  )
+  async def test_evaluate_session_rejects_invalid_thresholds_before_fetch(
+      self, evaluator, threshold
+  ):
+    evaluator.get_session_trace = AsyncMock(
+        side_effect=AssertionError("must not fetch trace")
+    )
+    with pytest.raises(ValueError, match="threshold"):
+      await evaluator.evaluate_session(
+          "s1",
+          golden_response="right",
+          thresholds={"response_match": threshold},
+      )
+    evaluator.get_session_trace.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  async def test_evaluate_session_rejects_non_mapping_thresholds_before_fetch(
+      self, evaluator
+  ):
+    evaluator.get_session_trace = AsyncMock(
+        side_effect=AssertionError("must not fetch trace")
+    )
+    with pytest.raises(TypeError, match="thresholds"):
+      await evaluator.evaluate_session(
+          "s1", thresholds=[("response_match", 0.5)]
+      )
+    evaluator.get_session_trace.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  async def test_evaluate_session_allows_unbounded_finite_custom_thresholds(
+      self, evaluator
+  ):
+    trace = SessionTrace(session_id="s1", user_id="u1", events=[])
+    result = await evaluator.evaluate_session(
+        "s1",
+        trace=trace,
+        custom_metrics={"count": lambda *_: 42, "delta": lambda *_: -1.5},
+        thresholds={"count": 10.0, "delta": -2.0},
+    )
+    assert result.eval_status is EvalStatus.PASSED
+    assert result.scores == {"count": 42.0, "delta": -1.5}
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "value, expected_msg",
+      [
+          (True, "numeric"),
+          (False, "numeric"),
+          ("1.0", "numeric"),
+          (Decimal("0.9"), "numeric"),
+          (10**400, "finite"),
+          (-(10**400), "finite"),
+          (float("-inf"), "finite"),
+      ],
+  )
+  async def test_evaluate_session_rejects_invalid_custom_metric_return(
+      self, evaluator, value, expected_msg
+  ):
+    trace = SessionTrace(session_id="s1", user_id="u1", events=[])
+    result = await evaluator.evaluate_session(
+        "s1",
+        trace=trace,
+        custom_metrics={"custom": lambda *_: value},
+        thresholds={"custom": 0.0},
+    )
+    assert result.eval_status is EvalStatus.FAILED
+    assert result.scores == {}
+    assert expected_msg in result.details["errors"][0]
+
+  @pytest.mark.parametrize(
+      "raw_latency",
+      [
+          "null",
+          "42",
+          "12.5",
+          "true",
+          '"fast"',
+          "[1, 2]",
+          "[" * 2000 + "]" * 2000,
+      ],
+  )
+  def test_trace_event_non_dict_or_deep_latency_ms_json(self, raw_latency):
+    event = TraceEvent.from_bigquery_row(
+        {"event_type": "LLM_RESPONSE", "latency_ms": raw_latency}
+    )
+    assert event.latency_ms is None
+
+  def test_trace_event_zero_latency_ms_json_preserved(self):
+    event = TraceEvent.from_bigquery_row(
+        {"event_type": "LLM_RESPONSE", "latency_ms": '{"total_ms": 0}'}
+    )
+    assert event.latency_ms == 0
+
+  @pytest.mark.asyncio
+  async def test_llm_judge_serializes_non_json_trajectory_values(
+      self, evaluator
+  ):
+    recorded_at = datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc)
+    trace = SessionTrace(
+        session_id="s1",
+        user_id="u1",
+        events=[],
+        tool_calls=[
+            ToolCall(tool_name="lookup", args={"at": recorded_at}),
+        ],
+        final_response="ok",
+    )
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=[
+            MagicMock(text='{"sentiment": 9, "hallucination": 10}'),
+            MagicMock(
+                text=(
+                    '{"final_answer_correct": 1, "tool_usage_correct": 1,'
+                    ' "sound_reasoning": 1, "efficiency": 1}'
+                )
+            ),
+        ]
+    )
+    with patch("google.genai.Client", return_value=mock_client):
+      scores, _ = await evaluator.llm_judge_evaluate(
+          trace=trace,
+          task_description="Check order",
+          expected_trajectory=[
+              {"tool_name": "lookup", "args": {"amount": Decimal("12.34")}}
+          ],
+          golden_response="ok",
+      )
+    assert scores["llm_judge_sentiment"] == 0.9
+    assert scores["llm_judge_correctness"] == 1.0
+    prompts = [
+        req.kwargs["contents"]
+        for req in mock_client.aio.models.generate_content.await_args_list
+    ]
+    assert len(prompts) == 2
+    assert str(recorded_at) in prompts[0]
+    assert str(recorded_at) in prompts[1]
+    assert "12.34" in prompts[1]
