@@ -71,6 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Client` no longer treats a Vertex AI endpoint URL as a BQML model
+  (#769)** — `Client._is_legacy_model_ref` counted the dots in an
+  `https://` endpoint URL, so a client built with a full Vertex AI URL
+  sent the LLM judge and insights down the legacy `ML.GENERATE_TEXT`
+  path and swapped the URL for the default model in
+  `evaluate_categorical`. It now skips `https://` URLs, like
+  `feedback._is_legacy_model_ref` already does. BigQuery still gets the
+  full URL, while `evaluate_categorical`'s NULL-row retries and Gemini
+  API fallback get the model name at the end of the URL's path, the
+  same way the insights API calls already did.
+
 - **Real-time error analysis asks for JSON and skips failed calls (#856)** —
   `deploy/continuous_queries/realtime_error_analysis.sql` called
   `AI.GENERATE_TEXT` with no options, so an empty, truncated (default
