@@ -121,6 +121,27 @@ class _JudgeCriterion:
   threshold: float = 0.5
 
 
+def _empty_reply_reason(response) -> str:
+  """Why a Gemini API reply has no text: block or finish reason.
+
+  With no candidates at all, the prompt itself was usually blocked;
+  otherwise the finish reason says why the reply stopped (for example
+  ``MAX_TOKENS`` when thinking used up the output cap).
+  """
+  candidates = getattr(response, "candidates", None)
+  if not candidates:
+    block_reason = getattr(
+        getattr(response, "prompt_feedback", None), "block_reason", None
+    )
+    if block_reason is not None:
+      return f"block_reason={block_reason}"
+  try:
+    finish_reason = candidates[0].finish_reason
+  except (AttributeError, IndexError, TypeError):
+    finish_reason = None
+  return f"finish_reason={finish_reason}"
+
+
 class LLMAsJudge:
   """Legacy criterion-based evaluator using the Gemini API per session.
 
@@ -243,7 +264,11 @@ class LLMAsJudge:
           ),
       )
 
-      text = response.text.strip()
+      text = (response.text or "").strip()
+      if not text:
+        reason = _empty_reply_reason(response)
+        logger.warning("LLM judge: the model returned no text (%s).", reason)
+        return 0.0, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
       if result and criterion.score_key in result:
