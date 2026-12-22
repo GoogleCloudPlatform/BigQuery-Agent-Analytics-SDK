@@ -55,14 +55,22 @@ error detection, and alerting in real time.
 bq query --use_legacy_sql=false --continuous=true < session_scoring.sql
 ```
 
-The templates pass `CURRENT_TIMESTAMP()` as the `APPENDS` start timestamp, so
-their first run processes only rows appended after the continuous query starts.
-To resume a stopped query, replace `CURRENT_TIMESTAMP()` in the selected SQL
-file with a timestamp at or before the last successfully processed append, for
-example `TIMESTAMP '2026-12-21 20:00:00+00'`. The timestamp must be inside the
-source table's time travel window. Starting earlier avoids gaps but can
-reprocess rows; use an idempotent sink or deduplicate the sink when replaying an
-overlapping interval.
+All four templates pass `CURRENT_TIMESTAMP()` as the second (start-timestamp)
+argument to `APPENDS`, so their first run processes only rows appended after the
+continuous query starts. To resume a stopped query, replace only that
+`APPENDS(..., CURRENT_TIMESTAMP())` argument with a timestamp at or before the
+last successfully processed append, for example
+`APPENDS(..., TIMESTAMP '2026-12-21 20:00:00+00')`. Do not replace output
+timestamps such as `CURRENT_TIMESTAMP() AS analyzed_at` or
+`CURRENT_TIMESTAMP() AS ingested_at`.
+
+Use the
+`INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark` field as the
+accurate checkpoint for all four templates. Do not infer the checkpoint from
+`MAX(analyzed_at)` or similar sink timestamps. The restart timestamp must be
+inside the source table's time travel window. Starting earlier avoids gaps but
+can reprocess rows; use an idempotent sink or deduplicate the sink when
+replaying an overlapping interval.
 
 ## Files
 

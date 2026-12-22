@@ -257,12 +257,15 @@ def test_cloud_bigtable_export_is_well_formed():
         "session_scoring.sql",
     ],
 )
-def test_continuous_query_appends_has_start_timestamp(template):
-  # Without one, APPENDS starts at table creation, and the query fails to
-  # start once that is older than the time travel window.
+def test_continuous_query_appends_starts_at_current_timestamp(template):
+  # Keep every shipped template aligned with the README's first-run behavior.
   sql = _read_required(_ROOT / "deploy" / "continuous_queries" / template)
   code = _without_full_line_comments(sql)
-  assert re.search(r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,", code)
+  assert re.search(
+      r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,\s*CURRENT_TIMESTAMP\(\)\s*\)",
+      code,
+      re.IGNORECASE,
+  )
 
 
 def _extract_where_clause(sql):
@@ -453,13 +456,16 @@ def _assert_realtime_error_analysis(sql):
   args = _split_top_level_args(code[call.end() : close])
   assert len(args) >= 2, "AI.GENERATE_TEXT needs a model and a prompt query"
   _assert_generate_text_options(args[2:])
-  # A failed call leaves result empty and the error in status.
+  # A failed call leaves result empty and the error in status; a truncated
+  # response can be non-empty but invalid JSON.
   assert re.match(
       r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
-      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''\s*;",
+      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''"
+      r"\s+AND\s+SAFE\.PARSE_JSON\s*\(\s*classified\.result\s*\)"
+      r"\s+IS\s+NOT\s+NULL\s*;",
       code[close + 1 :],
       re.IGNORECASE,
-  ), "skip rows whose status reports a failed call or whose result is blank"
+  ), "skip failed, blank, or invalid-JSON generated results"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")
@@ -521,7 +527,7 @@ def _assert_generate_text_options(extra_args):
       "low",
   }
   assert properties["action"]["type"] == "STRING"
-  assert config["max_output_tokens"] == 200
+  assert config["max_output_tokens"] == 512
   assert config["thinking_config"] == {"thinking_budget": 0}
 
 
@@ -560,6 +566,43 @@ def test_realtime_error_analysis_documents_start_and_resume_timestamps():
     assert "resume" in documentation.lower()
     assert re.search(r"TIMESTAMP\s+'[^']+'", documentation, re.IGNORECASE)
     assert "time travel window" in documentation.lower()
+
+
+def test_resume_docs_target_only_appends_start_timestamp():
+  directory = _ROOT / "deploy" / "continuous_queries"
+  readme = _read_required(directory / "README.md")
+  realtime_header = _sql_comment_text(
+      _read_required(directory / "realtime_error_analysis.sql")
+  )
+  session_header = _sql_comment_text(
+      _read_required(directory / "session_scoring.sql")
+  )
+
+  for documentation in (readme, realtime_header, session_header):
+    assert "APPENDS(..., CURRENT_TIMESTAMP())" in documentation
+    assert re.search(r"replace\s+only", documentation, re.IGNORECASE)
+    assert (
+        "INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark"
+        in documentation
+    )
+  assert re.search(
+      r"Do not replace\s+output\s+timestamps", readme, re.IGNORECASE
+  )
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in readme
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in readme
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_header
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in session_header
+  assert "MAX(analyzed_at)" in readme
+
+
+def test_realtime_error_analysis_rejects_invalid_json_results():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  code = _without_full_line_comments(_read_required(path))
+  assert re.search(
+      r"SAFE\.PARSE_JSON\(\s*classified\.result\s*\)\s+IS\s+NOT\s+NULL",
+      code,
+      re.IGNORECASE,
+  )
 
 
 def _extract_udf_blocks(sql):

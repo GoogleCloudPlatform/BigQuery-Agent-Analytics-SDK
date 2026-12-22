@@ -55,8 +55,8 @@ SELECT
 FROM
   APPENDS(
     TABLE `PROJECT.DATASET.agent_events`,
-    -- Start time: keep it inside the table's time travel window.
-    CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+    -- To resume, replace only this APPENDS start-timestamp argument.
+    CURRENT_TIMESTAMP()
   )
 WHERE
   ENDS_WITH(event_type, '_ERROR')

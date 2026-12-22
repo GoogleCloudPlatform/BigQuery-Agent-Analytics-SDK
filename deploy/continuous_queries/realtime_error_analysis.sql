@@ -63,8 +63,11 @@
 -- Start the continuous query:
 --   By default, APPENDS starts at CURRENT_TIMESTAMP(), so only rows appended
 --   after the query starts are classified. To resume after a stopped query,
---   replace CURRENT_TIMESTAMP() below with a TIMESTAMP literal at or before
---   the last successfully processed append, for example
+--   replace only the APPENDS(..., CURRENT_TIMESTAMP()) start-timestamp
+--   argument below with a TIMESTAMP literal at or before the last successfully
+--   processed append (for example from
+--   INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark). Do not
+--   replace CURRENT_TIMESTAMP() AS analyzed_at. For example, use
 --   TIMESTAMP '2026-12-21 20:00:00+00'. The timestamp must remain inside the
 --   source table's time travel window. An overlap can reprocess rows, so use
 --   an idempotent sink or deduplicate after resuming from an earlier time.
@@ -109,7 +112,7 @@ FROM
         ) AS prompt
       FROM APPENDS(
         TABLE `PROJECT.DATASET.agent_events`,
-        -- Replace with a TIMESTAMP literal to resume; see the header above.
+        -- To resume, replace only this APPENDS start-timestamp argument.
         CURRENT_TIMESTAMP()
       ) AS e
       WHERE
@@ -119,7 +122,7 @@ FROM
         OR e.status = 'ERROR'
     ),
     -- Ask for JSON that matches the schema. This classification does not need
-    -- model reasoning, and 200 output tokens is enough for the three fields.
+    -- model reasoning; 512 output tokens leaves headroom for the three fields.
     STRUCT(
       '''{
         "generation_config": {
@@ -140,7 +143,7 @@ FROM
             },
             "required": ["category", "severity", "action"]
           },
-          "max_output_tokens": 200,
+          "max_output_tokens": 512,
           "thinking_config": {"thinking_budget": 0}
         }
       }''' AS model_params
@@ -151,4 +154,7 @@ FROM
 -- instead of storing a row with NULL category, severity and action
 -- (TRIM of a NULL result is NULL, so this also drops NULL results).
 -- Skipped errors stay in agent_events, which remains the system of record.
-WHERE classified.status = '' AND TRIM(classified.result) <> '';
+WHERE
+  classified.status = ''
+  AND TRIM(classified.result) <> ''
+  AND SAFE.PARSE_JSON(classified.result) IS NOT NULL;
