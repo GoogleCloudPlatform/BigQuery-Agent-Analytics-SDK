@@ -1383,31 +1383,38 @@ function authThrottleRetryAfterSec(ip: string, now: number): number | null {
   return null;
 }
 
-function recordAuthFailure(ip: string, now: number): void {
+function recordAuthFailure(ip: string, now: number): number | null {
   let b = authFailsByIp.get(ip);
   if (!b || b.resetAt <= now) {
-    // Keep the map strictly bounded: prune expired entries first, then prefer
-    // evicting an older non-throttled bucket before evicting an active lockout.
+    if (b) authFailsByIp.delete(ip);
+    // Keep the map strictly bounded: prune expired entries first, then evict
+    // an older non-throttled bucket; if every slot holds an active lockout,
+    // fail closed with 429 rather than evicting an active lockout.
     if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
       for (const [k, v] of authFailsByIp) {
         if (v.resetAt <= now) authFailsByIp.delete(k);
       }
       if (authFailsByIp.size >= AUTH_MAX_TRACKED_IPS) {
         let evictKey: string | undefined;
+        let earliestResetAt = Infinity;
         for (const [k, v] of authFailsByIp) {
           if (v.count < AUTH_MAX_FAILS_PER_IP) {
             evictKey = k;
             break;
           }
+          if (v.resetAt < earliestResetAt) earliestResetAt = v.resetAt;
         }
-        evictKey ??= authFailsByIp.keys().next().value;
-        if (evictKey !== undefined) authFailsByIp.delete(evictKey);
+        if (evictKey === undefined) {
+          return Number.isFinite(earliestResetAt) ? Math.max(1, Math.ceil((earliestResetAt - now) / 1000)) : 1;
+        }
+        authFailsByIp.delete(evictKey);
       }
     }
     b = { count: 0, resetAt: now + AUTH_WINDOW_MS };
     authFailsByIp.set(ip, b);
   }
   b.count++;
+  return null;
 }
 
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
@@ -1427,7 +1434,14 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
     const hasCookieCred = /(?:^|;\s*)bqaa_token=/.test(req.headers.cookie ?? "");
     const presentedCred = header !== "" || hasCookieCred;
     if (!tokenMatches(bearer, CONFIG.authToken) && !tokenMatches(cookieToken(req), CONFIG.authToken)) {
-      if (presentedCred) recordAuthFailure(ip, now);
+      if (presentedCred) {
+        const saturatedRetry = recordAuthFailure(ip, now);
+        if (saturatedRetry != null) {
+          res.setHeader("Retry-After", String(saturatedRetry));
+          res.status(429).json({ error: "Too many failed authentication attempts — retry shortly." });
+          return;
+        }
+      }
       res.status(401).json({ error: "Unauthorized. Send Authorization: Bearer <token>, or sign in at /auth/login." });
       return;
     }
@@ -1543,7 +1557,12 @@ app.post("/auth/login", checkOrigin, (req, res) => {
   }
   const token = typeof req.body?.token === "string" ? req.body.token : "";
   if (!tokenMatches(token, CONFIG.authToken)) {
-    recordAuthFailure(ip, now);
+    const saturatedRetry = recordAuthFailure(ip, now);
+    if (saturatedRetry != null) {
+      res.setHeader("Retry-After", String(saturatedRetry));
+      res.status(429).json({ error: "Too many failed login attempts — retry shortly." });
+      return;
+    }
     res.status(401).json({ error: "Invalid token" });
     return;
   }

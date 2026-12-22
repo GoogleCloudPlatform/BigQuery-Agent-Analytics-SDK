@@ -736,6 +736,7 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
   win.parent = win;
   win.window = win;
 
+  let lastClipboard = "";
   const timers = new Set();
   const ctx = vm.createContext({
     window: win,
@@ -743,7 +744,13 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
     document: doc,
     location,
     history,
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          lastClipboard = String(text);
+        },
+      },
+    },
     ResizeObserver: class {
       observe() {}
       disconnect() {}
@@ -810,6 +817,9 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
     },
     triggerResize() {
       win.dispatch("resize");
+    },
+    getClipboard() {
+      return lastClipboard;
     },
     cleanup() {
       for (const t of timers) clearTimeout(t);
@@ -2457,6 +2467,151 @@ test("behavioral: clearServerDefaultOption runs immediately on hash preset, drop
     } finally {
       app.cleanup();
     }
+  }
+});
+
+test("behavioral: Explore omits time_range_hours for Estimate, Run, and Copy widget JSON while selector shows Server default (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash72h = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+  const widgetCalls = [];
+  const widgetSpec = { v: 1, measure: "events", dimension: "agent", granularity: "hour", filters: {} };
+  const app = bootStandaloneApp({
+    hash: "#view=explore&range=72",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=72") return makeResponse(200, { data: dash72h });
+      if (u === "api/dashboard?") return makeResponse(503, { error: "Server busy" });
+      if (u.startsWith("api/widget?")) {
+        widgetCalls.push(u);
+        if (u.includes("dry_run=1")) {
+          return makeResponse(200, {
+            data: { spec: widgetSpec, window: { start: dash72h.meta.start, end: dash72h.meta.end }, rows: [], dry_run: true, estimated_bytes: 5_000_000, source: "mock" },
+          });
+        }
+        return makeResponse(200, {
+          data: { spec: widgetSpec, window: { start: dash72h.meta.start, end: dash72h.meta.end }, rows: [{ dim: "coder", value: 7 }], bytes_processed: 5_000_000, source: "mock" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.equal(app.rangeEl.value, "72");
+
+    // In-tab hash navigation to #view=explore (omitted range) while replacement /api/dashboard returns 503
+    app.navigateHash("#view=explore");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.rangeEl.value, "", "selector must display Server default");
+
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Estimate scan").click();
+    await flushMicrotasks();
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query").click();
+    await flushMicrotasks();
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Copy widget JSON").click();
+    await flushMicrotasks();
+
+    assert.equal(widgetCalls.length, 2);
+    for (const u of widgetCalls) {
+      assert.ok(!u.includes("time_range_hours="), `Explore /api/widget must omit time_range_hours on Server default, got ${u}`);
+    }
+    const copied = JSON.parse(app.getClipboard());
+    assert.equal("time_range_hours" in copied, false, "Copy widget JSON must omit time_range_hours while Server default is unknown");
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: Traces selects a temporary option for an unknown pending #agent= during dashboard 503 and reconciles on recovery (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24hAlpha = { ...mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", "alpha"), agentsList: ["alpha"] };
+  const dash72hBeta = { ...mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", "beta"), agentsList: ["alpha", "beta"] };
+  const betaRow = {
+    trace_id: "trace-beta-503",
+    start_ts: "2026-12-21T10:00:00Z",
+    last_ts: "2026-12-21T10:00:01Z",
+    duration_ms: 1000,
+    events: 2,
+    error_events: 0,
+    agents: "beta",
+  };
+  let betaDashAttempts = 0;
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24&agent=alpha",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24&agent=alpha") return makeResponse(200, { data: dash24hAlpha });
+      if (u === "api/dashboard?time_range_hours=72&agent=beta") {
+        betaDashAttempts++;
+        return betaDashAttempts === 1 ? makeResponse(503, { error: "Server busy" }) : makeResponse(200, { data: dash72hBeta });
+      }
+      if (u === "api/dashboard?time_range_hours=720&agent=beta") return makeResponse(200, { data: dash72hBeta });
+      if (u === "api/traces?time_range_hours=24&agent=alpha") return makeResponse(200, { data: [] });
+      if (u.startsWith("api/traces?") && u.includes("agent=beta")) return makeResponse(200, { data: [betaRow] });
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.equal(app.agentEl.value, "alpha");
+
+    // Navigate to agent=beta (absent from prior 24h agentsList) while /api/dashboard returns 503
+    app.navigateHash("#view=traces&range=72&agent=beta");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.agentEl.value, "beta", "agent selector must show beta rather than stale alpha while rendering beta rows");
+    assert.ok(walk(app.viewEl).some((n) => n.tagName === "button" && n.title === "trace-beta-503"));
+    assert.ok(app.agentEl.options.some((o) => o.value === "beta" && o.dataset.pendingAgent === "1"));
+
+    // Dashboard recovery reconciles the temporary option with authoritative agentsList
+    app.rangeEl.value = "720";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.agentEl.value, "beta");
+    assert.ok(
+      !app.agentEl.options.some((o) => o.dataset.pendingAgent === "1"),
+      "temporary pending option must be replaced by authoritative options after setData()",
+    );
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: changing range or agent dropdown during dashboard 503 immediately syncs shared Traces hash and refetches Traces (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = { ...mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null), agentsList: ["alpha", "beta"] };
+  const traceCalls = [];
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
+      if (u.startsWith("api/dashboard")) return makeResponse(503, { error: "Server busy" });
+      if (u.startsWith("api/traces")) {
+        traceCalls.push(u);
+        return makeResponse(200, { data: [] });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.equal(app.location.hash, "#view=traces&range=24");
+
+    // Change range dropdown to 72 while /api/dashboard returns 503
+    app.rangeEl.value = "72";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.location.hash, "#view=traces&range=72", "range dropdown change during dashboard 503 must sync URL hash");
+    assert.ok(traceCalls.includes("api/traces?time_range_hours=72"), "Traces must refetch for the new 72h dropdown range");
+
+    // Change agent dropdown to beta while /api/dashboard returns 503
+    app.agentEl.value = "beta";
+    app.agentEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.location.hash, "#view=traces&range=72&agent=beta", "agent dropdown change during dashboard 503 must sync URL hash");
+    assert.ok(traceCalls.includes("api/traces?time_range_hours=72&agent=beta"));
+  } finally {
+    app.cleanup();
   }
 });
 

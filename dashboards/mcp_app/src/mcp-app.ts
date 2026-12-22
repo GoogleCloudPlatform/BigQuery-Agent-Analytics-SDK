@@ -835,12 +835,13 @@ function dispatchWidgetAction(action: () => Promise<void>): void {
 }
 
 async function runWidget(dryRun: boolean): Promise<WidgetResult> {
-  const hours = currentHours();
+  const queryHours = standaloneQueryHours();
+  const hours = queryHours ?? currentHours();
   const s = explore.spec;
   const args: Record<string, unknown> = {
     measure: s.measure,
     dimension: s.dimension,
-    time_range_hours: hours,
+    ...(queryHours != null ? { time_range_hours: queryHours } : {}),
     ...(s.granularity ? { granularity: s.granularity } : {}),
     ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
     ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -1072,10 +1073,11 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   copyBtn.addEventListener("click", () => {
     // the copied shape IS the query_widget / render_widget tool-argument shape,
     // so it can be replayed directly by any MCP client
+    const queryHours = standaloneQueryHours();
     const args = {
       measure: s.measure,
       dimension: s.dimension,
-      time_range_hours: currentHours(),
+      ...(queryHours != null ? { time_range_hours: queryHours } : {}),
       ...(s.granularity ? { granularity: s.granularity } : {}),
       ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
       ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -1666,7 +1668,7 @@ const embedded = window.parent !== window;
 const authState: StandaloneAuthState = {
   authRequired: false,
   authPromptNote: "",
-  pendingAgent: HASH_STATE.agent || undefined,
+  pendingAgent: HASH_STATE.agent && HASH_STATE.agent.length <= 200 ? HASH_STATE.agent : undefined,
   authEpoch: 0,
   dashboardLoadStatus: !embedded && location.protocol.startsWith("http") ? "pending" : "loaded",
 };
@@ -1734,6 +1736,33 @@ function clearServerDefaultOption(): void {
   opt?.remove();
 }
 
+function knownAgentOptions(): string[] {
+  return [...agentEl.options].filter((o) => !o.dataset?.pendingAgent).map((o) => o.value);
+}
+
+// Keep <select id="f-agent"> aligned with a validated pending share-link agent
+// while /api/dashboard is pending or returning 503, so Traces never displays
+// rows for a new agent under a stale prior agent label.
+function syncPendingAgentOption(): void {
+  if (embedded) return;
+  const active = currentAgent();
+  for (const o of [...agentEl.options]) {
+    if (o.dataset?.pendingAgent && o.value !== active) {
+      const wasSelected = agentEl.value === o.value;
+      o.remove();
+      if (wasSelected) agentEl.value = "";
+    }
+  }
+  if (!active || active.length > 200) return;
+  if (![...agentEl.options].some((o) => o.value === active)) {
+    const tmp = el("option", undefined, active) as HTMLOptionElement;
+    tmp.value = active;
+    tmp.dataset.pendingAgent = "1";
+    agentEl.appendChild(tmp);
+  }
+  agentEl.value = active;
+}
+
 let syncingHash = false;
 function syncHash(): void {
   if (embedded) return; // hash state is for shareable browser URLs
@@ -1779,7 +1808,7 @@ window.addEventListener("hashchange", () => {
   const agentUpd = resolveHashAgentUpdate(
     state.agent ?? "",
     currentAgent(),
-    [...agentEl.options].map((o) => o.value),
+    knownAgentOptions(),
   );
   if (agentUpd.changed) {
     if (agentUpd.selectValue !== undefined) agentEl.value = agentUpd.selectValue;
@@ -1854,6 +1883,7 @@ let traceFocus = false;
 
 function renderView(): void {
   hideTooltip();
+  syncPendingAgentOption();
   updateScopeNotice();
   mainEl.replaceChildren();
   if (authState.authRequired) {
@@ -2114,10 +2144,11 @@ async function refresh(staleRetried = false): Promise<void> {
   // If a replacement refresh aborts an earlier in-flight refresh (e.g., signing
   // in while the initial #agent=... load is still pending), carry inflightAgent
   // forward so the filter is not silently dropped when agentEl is still empty.
+  const isPendingOpt = [...agentEl.options].some((o) => o.value === agentEl.value && o.dataset?.pendingAgent);
   const pushed =
     authState.pendingAgent !== undefined
       ? authState.pendingAgent
-      : inflightAgent !== undefined && inflightAgent !== agentEl.value
+      : inflightAgent !== undefined && (inflightAgent !== agentEl.value || isPendingOpt)
         ? inflightAgent
         : undefined;
   authState.pendingAgent = undefined;
@@ -2628,7 +2659,7 @@ rangeEl.addEventListener("change", () => {
     ? resolveHashAgentUpdate(
         currentAgent(),
         currentAgent(),
-        [...agentEl.options].map((o) => o.value),
+        knownAgentOptions(),
       ).pendingAgent
     : undefined;
   const picked = rangeEl.value;
@@ -2643,10 +2674,16 @@ rangeEl.addEventListener("change", () => {
   invalidateTrace();
   scheduleRefresh();
   if (keepPending !== undefined) authState.pendingAgent = keepPending;
+  syncPendingAgentOption();
+  syncHash();
+  if (!authState.authRequired) renderView();
 });
 agentEl.addEventListener("change", () => {
   invalidateTrace();
   scheduleRefresh();
+  syncPendingAgentOption();
+  syncHash();
+  if (!authState.authRequired) renderView();
 });
 
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;

@@ -518,13 +518,25 @@ test("auth throttle bounded-map eviction prefers non-throttled buckets over acti
     }
     assert.equal((await tryValidFrom("203.0.113.1")).status, 429, "active lockout must survive non-throttled probe churn");
 
-    // 3. Only when >cap distinct IPs are ALL actively locked out does the oldest lockout get evicted to bound memory.
+    // 3. Once all cap slots hold active lockouts, active lockouts are NEVER evicted;
+    //    further invalid attempts from untracked IPs fail closed with 429 + Retry-After,
+    //    while valid credentials from untracked IPs still succeed.
     await failFrom("203.0.113.51", 5);
     await failFrom("203.0.113.52", 5);
-    await failFrom("203.0.113.53", 5);
-    assert.equal((await tryValidFrom("203.0.113.1")).status, 204, "oldest lockout is evicted once cap is filled with active lockouts");
-    for (const ip of ["203.0.113.51", "203.0.113.52", "203.0.113.53"]) {
-      assert.equal((await tryValidFrom(ip)).status, 429, `eviction must retain newer active lockout for ${ip}`);
+    const saturatedFail = await fetch(`${base}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.53" },
+      body: JSON.stringify({ token: "wrong" }),
+    });
+    assert.equal(saturatedFail.status, 429, "saturated lockout table must fail closed with 429 on invalid attempts");
+    assert.ok(Number(saturatedFail.headers.get("retry-after")) >= 1);
+    const saturatedBearerFail = await fetch(`${base}/api/dashboard`, {
+      headers: { Authorization: "Bearer wrong", "X-Forwarded-For": "203.0.113.54" },
+    });
+    assert.equal(saturatedBearerFail.status, 429, "saturated lockout table must also fail closed on invalid Bearer auth");
+    assert.equal((await tryValidFrom("203.0.113.53")).status, 204, "valid token from untracked IP must still succeed");
+    for (const ip of ["203.0.113.1", "203.0.113.51", "203.0.113.52"]) {
+      assert.equal((await tryValidFrom(ip)).status, 429, `saturated table must retain active lockout for ${ip}`);
     }
   } finally {
     await stopServer(srv);
