@@ -369,6 +369,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Examples (repo side, not in the wheel)
 
+- **Skill-evolution job's bottleneck tool uses `EVOLUTION_MODEL_ID`
+  (#746)** — `detect_bottleneck_tool` called `detect_bottleneck` without a
+  model, so the orchestrator's bottleneck classification always used the
+  function's literal default, and `run_coevolution` then reused that
+  cached result even when `EVOLUTION_MODEL_ID` named another model. It now
+  passes `EVOLUTION_MODEL_ID`, like `run_coevolution` does. The job README
+  also lists the quality-report judge default (`gemini-3.8-flash`) for
+  `EVAL_MODEL_ID` instead of a dash.
+
 - **Failure diagnosis notebook, section 7 and example checks (#691)** —
   `examples/failure_diagnosis_demo.ipynb`:
   - `fetch_session_rows` also refuses a session id whose rows come from
