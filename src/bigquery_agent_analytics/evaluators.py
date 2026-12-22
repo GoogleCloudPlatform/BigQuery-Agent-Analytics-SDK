@@ -267,7 +267,10 @@ class LLMAsJudge:
       text = (response.text or "").strip()
       if not text:
         reason = _empty_reply_reason(response)
-        logger.warning("LLM judge: the model returned no text (%s).", reason)
+        logger.warning(
+            "LLM judge: the model returned no text (%s).",
+            escape_log_text(reason),
+        )
         return 0.0, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
