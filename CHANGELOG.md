@@ -78,8 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored a row with NULL category, severity and action, and a failed call
   did the same. The call now passes `model_params` with
   `response_mime_type: application/json`, a response schema with the
-  category and severity values, `max_output_tokens: 512` and
-  `thinking_budget: 0`. Rows whose `status` reports an error, whose result is
+  category and severity values, `max_output_tokens: 8192` and
+  `thinking_level: LOW`. Rows whose `status` reports an error, whose result is
   NULL or blank (a blocked or cut-off reply), or whose result does not satisfy
   `SAFE.PARSE_JSON(classified.result) IS NOT NULL` are skipped; those errors
   stay in `agent_events`. The header and README also list the `REGION` and

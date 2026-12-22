@@ -527,8 +527,8 @@ def _assert_generate_text_options(extra_args):
       "low",
   }
   assert properties["action"]["type"] == "STRING"
-  assert config["max_output_tokens"] == 512
-  assert config["thinking_config"] == {"thinking_budget": 0}
+  assert config["max_output_tokens"] == 8192
+  assert config["thinking_config"] == {"thinking_level": "LOW"}
 
 
 def test_realtime_error_analysis_documents_connection_placeholders():

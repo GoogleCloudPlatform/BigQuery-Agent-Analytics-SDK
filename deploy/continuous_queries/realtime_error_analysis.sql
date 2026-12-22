@@ -121,8 +121,8 @@ FROM
            ('', '<na>', 'nan', 'nat', 'none', 'null')
         OR e.status = 'ERROR'
     ),
-    -- Ask for JSON that matches the schema. This classification does not need
-    -- model reasoning; 512 output tokens leaves headroom for the three fields.
+    -- Ask for JSON that matches the schema. Keep thinking_level LOW and
+    -- 8192 output tokens so thinking tokens do not truncate the JSON reply.
     STRUCT(
       '''{
         "generation_config": {
@@ -143,8 +143,8 @@ FROM
             },
             "required": ["category", "severity", "action"]
           },
-          "max_output_tokens": 512,
-          "thinking_config": {"thinking_budget": 0}
+          "max_output_tokens": 8192,
+          "thinking_config": {"thinking_level": "LOW"}
         }
       }''' AS model_params
     )

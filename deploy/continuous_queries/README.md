@@ -62,7 +62,9 @@ continuous query starts. To resume a stopped query, replace only that
 last successfully processed append, for example
 `APPENDS(..., TIMESTAMP '2026-12-21 20:00:00+00')`. Do not replace output
 timestamps such as `CURRENT_TIMESTAMP() AS analyzed_at` or
-`CURRENT_TIMESTAMP() AS ingested_at`.
+`CURRENT_TIMESTAMP() AS ingested_at`. Automated retry scripts should also
+match `APPENDS(..., CURRENT_TIMESTAMP())` directly rather than looking for
+`- INTERVAL 10 MINUTE`.
 
 Use the
 `INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark` field as the
@@ -78,8 +80,9 @@ FROM `PROJECT.region-REGION.INFORMATION_SCHEMA.JOBS`
 WHERE job_id = 'JOB_ID';
 ```
 
-For `pubsub_alerting.sql`, subscribers should deduplicate replayed alerts on
-`session_id`, `timestamp`, and `event_type`.
+For `pubsub_alerting.sql`, subscribers should deduplicate replayed alerts using
+a stable event ID when available (deduplicating only on `(session_id,
+timestamp, event_type)` can collapse distinct events that share a timestamp).
 
 ## Files
 
