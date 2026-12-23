@@ -615,7 +615,7 @@ Required JSON format:
     """Adds a custom LLM rubric to the PerformanceEvaluator.
 
     Args:
-        name: Rubric metric name.
+        name: Metric name unique among registered rubrics.
         prompt_template: Prompt with {trace_text}, {final_response}, and
           {golden_response} placeholders. The judge is instructed to return
           a JSON score on a 0-10 scale.
@@ -627,11 +627,14 @@ Required JSON format:
         Self for chaining.
 
     Raises:
-        ValueError: If threshold is not a finite number in [0.0, 1.0].
+        ValueError: If name is already registered or threshold is not a
+          finite number in [0.0, 1.0].
     """
     validated_threshold = self._validated_threshold(
         threshold, "threshold", unit_interval=True
     )
+    if any(rubric["name"] == name for rubric in self._custom_rubrics):
+      raise ValueError(f"Duplicate rubric name: {name!r}")
     self._custom_rubrics.append(
         {
             "name": name,
@@ -808,7 +811,8 @@ Required JSON format:
     ``trace`` and ``selector`` cannot be supplied together. Missing or invalid
     requested metrics fail evaluation, including an entirely empty score set.
     Custom metrics and active rubrics must use distinct names. A duplicate
-    fails the evaluation and leaves the original score intact.
+    fails the evaluation and leaves the original score intact. An active
+    rubric reserves its name even if it fails to produce a score.
     """
     validated_thresholds: dict[str, float] = {}
     if thresholds is not None:
@@ -878,6 +882,7 @@ Required JSON format:
           else 0.0
       )
 
+    active_rubric_names: set[str] = set()
     rubric_thresholds: dict[str, float] = {}
     llm_feedback = None
     if use_llm_judge:
@@ -921,6 +926,7 @@ Required JSON format:
         )
         for rubric in self._custom_rubrics:
           name = rubric["name"]
+          active_rubric_names.add(name)
           if name in scores:
             errors.append(f"Duplicate metric name: {name!r}")
             continue
@@ -941,7 +947,7 @@ Required JSON format:
 
     if custom_metrics:
       for metric_name, metric_fn in custom_metrics.items():
-        if metric_name in scores:
+        if metric_name in scores or metric_name in active_rubric_names:
           errors.append(f"Duplicate metric name: {metric_name!r}")
           continue
         try:
