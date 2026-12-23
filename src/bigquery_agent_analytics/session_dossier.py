@@ -61,6 +61,7 @@ from typing import Any, Optional
 
 from .evalbench import _usable_text
 from .rule_taxonomy import _CALL_LIMIT_RE
+from .rule_taxonomy import _message
 from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import SessionFacts
 from .rule_taxonomy import ToolProfile
@@ -767,7 +768,7 @@ def _outcome(facts: SessionFacts, limit: int) -> list[str]:
             span.error_message
             for span in facts.spans
             if facts.in_run(_usable_text(span.invocation_id))
-            and _CALL_LIMIT_RE.search(str(span.error_message or ""))
+            and _CALL_LIMIT_RE.search(_message(span))
         ),
         None,
     )

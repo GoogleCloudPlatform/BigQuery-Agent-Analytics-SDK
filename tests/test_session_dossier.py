@@ -253,8 +253,10 @@ class TestLayout:
 
 class TestOutcome:
 
-  def test_call_limit(self):
+  @pytest.mark.parametrize("missing", ["None", "NaN", "pd.NA", "pd.NaT"])
+  def test_call_limit(self, missing):
     session = Session().start().tool("t", {}, "r")
+    session.rows[0]["error_message"] = _missing(missing)
     session.add(
         "INVOCATION_ERROR",
         status="ERROR",

@@ -2046,6 +2046,92 @@ class TestPerformanceEvaluatorAdditions:
     assert scores["step_efficiency"] == 1.0
 
   @pytest.mark.asyncio
+  async def test_custom_metric_cannot_replace_response_match(self, evaluator):
+    trace = SessionTrace(
+        session_id="s1", user_id=None, events=[], final_response="no"
+    )
+    result = await evaluator.evaluate_session(
+        "s1",
+        trace=trace,
+        golden_response="yes",
+        custom_metrics={"response_match": lambda *_: 1.0},
+    )
+
+    assert result.eval_status is EvalStatus.FAILED
+    assert result.scores == {"response_match": 0.0}
+    assert "response_match" in result.details["errors"][0]
+
+  def test_add_rubric_rejects_duplicate_name(self, evaluator):
+    evaluator.add_rubric("quality", "{trace_text}", "score")
+    with pytest.raises(ValueError, match="Duplicate rubric name: 'quality'"):
+      evaluator.add_rubric("quality", "{final_response}", "other_score")
+
+  @pytest.mark.asyncio
+  async def test_rubric_cannot_replace_judge_score(self, evaluator):
+    evaluator.add_rubric("llm_judge_sentiment", "{trace_text}", "score")
+    evaluator.llm_judge_evaluate = AsyncMock(
+        return_value=(
+            {"llm_judge_sentiment": 1.0, "llm_judge_hallucination": 1.0},
+            None,
+        )
+    )
+    evaluator._evaluate_custom_rubric = AsyncMock(
+        return_value=(0.25, "ignored")
+    )
+
+    result = await evaluator.evaluate_session(
+        "s1",
+        trace=SessionTrace(session_id="s1", user_id=None, events=[]),
+        use_llm_judge=True,
+    )
+
+    assert result.eval_status is EvalStatus.FAILED
+    assert result.scores["llm_judge_sentiment"] == 1.0
+    assert "llm_judge_sentiment" in result.details["errors"][0]
+    evaluator._evaluate_custom_rubric.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "failure",
+      [(None, "No score"), (float("nan"), ""), RuntimeError("timeout")],
+  )
+  async def test_failed_rubric_reserves_metric_name(self, evaluator, failure):
+    evaluator.add_rubric("quality", "{trace_text}", "score")
+    evaluator.llm_judge_evaluate = AsyncMock(
+        return_value=(
+            {"llm_judge_sentiment": 1.0, "llm_judge_hallucination": 1.0},
+            None,
+        )
+    )
+    evaluator._evaluate_custom_rubric = AsyncMock(side_effect=[failure])
+    metric = MagicMock(return_value=1.0)
+
+    result = await evaluator.evaluate_session(
+        "s1",
+        trace=SessionTrace(session_id="s1", user_id=None, events=[]),
+        use_llm_judge=True,
+        custom_metrics={"quality": metric},
+    )
+
+    assert result.eval_status is EvalStatus.FAILED
+    assert "quality" not in result.scores
+    assert "Duplicate metric name: 'quality'" in result.details["errors"]
+    metric.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_inactive_rubric_does_not_set_metric_threshold(self, evaluator):
+    evaluator.add_rubric("quality", "{trace_text}", "score", threshold=0.0)
+    result = await evaluator.evaluate_session(
+        "s1",
+        trace=SessionTrace(session_id="s1", user_id=None, events=[]),
+        custom_metrics={"quality": lambda *_: 0.25},
+        use_llm_judge=False,
+    )
+
+    assert result.eval_status is EvalStatus.FAILED
+    assert result.details["quality_threshold"] == 0.5
+
+  @pytest.mark.asyncio
   async def test_custom_rubric_serializes_numpy_scalar_content(self, evaluator):
     np = pytest.importorskip("numpy")
     trace = SessionTrace(
