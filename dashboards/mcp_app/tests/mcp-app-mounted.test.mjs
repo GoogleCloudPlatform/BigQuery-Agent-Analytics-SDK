@@ -203,17 +203,42 @@ function findButton(root, label) {
   return root.querySelectorAll("button").find((button) => button.textContent === label);
 }
 
+const GLOBAL_KEYS = [
+  "document",
+  "window",
+  "location",
+  "history",
+  "fetch",
+  "ResizeObserver",
+  "CSS",
+  "navigator",
+  "__mountedApp",
+  "__callServerTool",
+];
+
+function saveGlobals() {
+  return GLOBAL_KEYS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+}
+
+function restoreGlobals(saved) {
+  for (const [key, descriptor] of saved) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else delete globalThis[key];
+  }
+}
+
 async function mount(options) {
+  const saved = saveGlobals();
   delete globalThis.__mountedApp;
   delete globalThis.__callServerTool;
   const environment = makeEnvironment(options);
   const source = await appBundle();
   await import(`data:text/javascript;base64,${Buffer.from(`${source}\n// mount ${Math.random()}`).toString("base64")}`);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  return environment;
+  return { ...environment, restore: () => restoreGlobals(saved) };
 }
 
-test("mounted Explore remains usable after dashboard 503 and a range change", async () => {
+test("mounted Explore remains usable after dashboard 503 and a range change", async (t) => {
   const requests = [];
   const env = await mount({
     hash: "#view=explore",
@@ -229,11 +254,21 @@ test("mounted Explore remains usable after dashboard 503 and a range change", as
       });
     },
   });
+  t.after(env.restore);
 
-  assert.ok(findButton(env.required.get("view"), "Run query"), "Explore controls render during the initial 503");
+  const initialRun = findButton(env.required.get("view"), "Run query");
+  assert.ok(initialRun, "Explore controls render during the initial 503");
+  initialRun.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(
+    requests.some((url) => url.startsWith("api/widget?") && !url.includes("time_range_hours=")),
+    "Explore omits unresolved time_range_hours before any range change",
+  );
+
   const range = env.required.get("f-range");
   range.value = "24";
   range.dispatchEvent({ type: "change" });
+  assert.equal(env.location.hash, "#view=explore&range=24");
   const run = findButton(env.required.get("view"), "Run query");
   assert.ok(run, "range changes must not replace Explore with Waiting for data");
   run.click();
@@ -242,11 +277,12 @@ test("mounted Explore remains usable after dashboard 503 and a range change", as
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
-test("mounted unresolved standalone agent changes do not pin the placeholder range", async () => {
+test("mounted unresolved standalone agent changes do not pin the placeholder range", async (t) => {
   const env = await mount({
     hash: "#view=traces&agent=reviewer",
     fetchImpl: async () => response(503, { error: "temporarily unavailable" }),
   });
+  t.after(env.restore);
 
   const agent = env.required.get("f-agent");
   agent.value = "";
@@ -255,12 +291,20 @@ test("mounted unresolved standalone agent changes do not pin the placeholder ran
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
-test("mounted embedded host push clears pending agent and adopts the host agent", async () => {
+test("mounted embedded host push clears pending agent and adopts the host agent", async (t) => {
   const env = await mount({
     hash: "#view=traces&agent=stale-agent",
     embedded: true,
     fetchImpl: async () => { throw new Error("unexpected HTTP request"); },
   });
+  t.after(env.restore);
+
+  const toolCalls = [];
+  globalThis.__callServerTool = async (call) => {
+    toolCalls.push(call);
+    return { structuredContent: { data: [] } };
+  };
+
   const pushed = mockDashboard(
     new Date("2026-12-21T00:00:00Z"),
     new Date("2026-12-22T00:00:00Z"),
@@ -269,9 +313,13 @@ test("mounted embedded host push clears pending agent and adopts the host agent"
   );
   pushed.agentsList = ["other-agent"];
   globalThis.__mountedApp.ontoolresult({ structuredContent: { data: pushed } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
   const agent = env.required.get("f-agent");
   assert.equal(agent.value, "host-agent");
   assert.deepEqual(agent.options.map((option) => option.value), ["", "other-agent", "host-agent"]);
   assert.ok(!agent.options.some((option) => option.value === "stale-agent"));
+  const tracesCall = toolCalls.find((call) => call.name === "list_traces");
+  assert.ok(tracesCall, "host push must trigger list_traces with the adopted agent");
+  assert.equal(tracesCall.arguments?.agent, "host-agent");
 });
