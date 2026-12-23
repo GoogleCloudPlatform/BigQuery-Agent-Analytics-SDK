@@ -71,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`PerformanceEvaluator` rubric names (#991)** — A custom metric can
+  no longer fill in for a failed rubric and skew multi-trial averages.
+  With `use_llm_judge=False`, a custom metric can still use a registered
+  rubric's name without inheriting its threshold. `add_rubric` raises
+  `ValueError` if the same name is registered twice.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client
