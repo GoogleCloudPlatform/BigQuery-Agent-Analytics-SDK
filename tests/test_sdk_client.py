@@ -856,19 +856,15 @@ class TestAIGenerateJudge:
     assert "ai_generate" in report.details["fallback_reason"]
     assert "AI.GENERATE not available" in report.details["fallback_reason"]
 
-  def test_ai_generate_row_error_falls_back_to_ml_generate_text(self):
-    from bigquery_agent_analytics.evaluators import LLMAsJudge
-
+  @pytest.mark.parametrize("position", [0, 5, 9])
+  def test_judge_row_error_preserves_scored_sessions(self, position):
+    rows = [{"session_id": str(i), "score": 9} for i in range(9)]
+    rows.insert(
+        position,
+        {"session_id": "bad", "score": 10, "gen_status": "quota exceeded"},
+    )
     mock_bq = _mock_bq_client()
-    generate = MagicMock()
-    generate.result.return_value = [
-        {"session_id": "s1", "score": None, "gen_status": "quota exceeded"}
-    ]
-    legacy = MagicMock()
-    legacy.result.return_value = [
-        {"session_id": "s1", "evaluation": '{"correctness": 8}'}
-    ]
-    mock_bq.query.side_effect = [generate, legacy]
+    mock_bq.query.return_value.result.return_value = rows
     client = Client(
         project_id="proj",
         dataset_id="ds",
@@ -876,13 +872,69 @@ class TestAIGenerateJudge:
         bq_client=mock_bq,
     )
 
-    report = client._evaluate_llm_judge(
-        LLMAsJudge.correctness(), "agent_events", "TRUE", []
+    report = client.evaluate(LLMAsJudge.correctness())
+
+    assert mock_bq.query.call_count == 1
+    assert report.details["execution_mode"] == "ai_generate"
+    assert "fallback_reason" not in report.details
+    assert report.details["unevaluated_sessions"] == {"bad": ["correctness"]}
+    assert report.details["inference_errors"] == 1
+    assert "quota exceeded" not in str(report)
+    assert report.passed_sessions == report.total_sessions == 9
+    assert report.failed_sessions == 0
+    assert report.aggregate_scores == {"correctness": pytest.approx(0.9)}
+    assert [s.session_id for s in report.session_scores] == [
+        str(i) for i in range(9)
+    ]
+
+  def test_judge_error_in_one_criterion_excludes_incomplete_session(self):
+    judge = LLMAsJudge.correctness().add_criterion(
+        "helpfulness", "Rate {trace_text} and {final_response}", "helpfulness"
+    )
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.side_effect = [
+        [{"session_id": "a", "score": 9}, {"session_id": "b", "score": 1}],
+        [
+            {"session_id": "b", "score": None, "gen_status": "unavailable"},
+            {"session_id": "a", "score": 8},
+        ],
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client.evaluate(judge, strict=True)
+
+    assert mock_bq.query.call_count == 2
+    assert report.details["unevaluated_sessions"] == {"b": ["helpfulness"]}
+    assert report.passed_sessions == report.total_sessions == 1
+    assert report.aggregate_scores == {"correctness": 0.9, "helpfulness": 0.8}
+
+  def test_legacy_judge_excludes_row_errors(self):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": "invalid", "gen_status": "quota"}
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client.evaluate(LLMAsJudge.correctness())
+
+    assert (
+        "ml_generate_text_status AS gen_status" in mock_bq.query.call_args[0][0]
     )
     assert report.details["execution_mode"] == "ml_generate_text"
-    assert "gen_status" in report.details["fallback_reason"]
-    assert "quota exceeded" not in report.details["fallback_reason"]
-    assert report.session_scores[0].scores == {"correctness": 0.8}
+    assert report.details["unevaluated_sessions"] == {"s1": ["correctness"]}
+    assert report.total_sessions == report.failed_sessions == 0
+    assert report.aggregate_scores == {}
 
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""
