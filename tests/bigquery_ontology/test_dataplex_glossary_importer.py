@@ -4196,7 +4196,7 @@ def _raw(page):
 
 
 _MALFORMED_ENTRY_LINKS = [None, 0, False, "", b"", {}]
-_MALFORMED_PAGE_TOKENS = [b"more", 7, ["more"]]
+_MALFORMED_PAGE_TOKENS = [b"more", 7, ["more"], 0, False, b""]
 
 
 @pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
