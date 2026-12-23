@@ -74,7 +74,7 @@ import {
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
-  setViewKeyProvider,
+  setViewKeyProvider, setAgentSelectOptions, timeRangeArgument, resolveStandaloneTimeRange,
 } from "./ui.js";
 import type { HBarRow, Col, ChartData } from "./ui.js";
 // ---------------------------------------------------------------- views (primitives live in ui.ts)
@@ -783,6 +783,14 @@ function currentHours(): number {
   return effectiveHours ?? Number(rangeEl.value);
 }
 
+// Before the first standalone dashboard response, the selected 168-hour UI
+// preset is only a placeholder. Omit the window so /api/widget uses the same
+// configured default as /api/dashboard. An explicit range choice or loaded
+// dashboard makes the window authoritative.
+function standaloneQueryHours(): number | null {
+  return resolveStandaloneTimeRange(rangeTouched, data != null, currentHours());
+}
+
 // #1(r24): the ACTIVE agent scope — a pending share-link/host agent outranks
 // the select while the refresh that will adopt it is still in flight. Every
 // query surface (Ask, traces, scope labels) must resolve through this, never
@@ -821,12 +829,12 @@ function dispatchWidgetAction(action: () => Promise<void>): void {
 }
 
 async function runWidget(dryRun: boolean): Promise<WidgetResult> {
-  const hours = currentHours();
+  const hours = embedded ? currentHours() : standaloneQueryHours();
   const s = explore.spec;
   const args: Record<string, unknown> = {
     measure: s.measure,
     dimension: s.dimension,
-    time_range_hours: hours,
+    ...timeRangeArgument(hours),
     ...(s.granularity ? { granularity: s.granularity } : {}),
     ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
     ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -874,9 +882,10 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
     return body.data as WidgetResult;
   }
+  const mockHours = hours ?? Number(rangeEl.value);
   const end = new Date();
-  const start = new Date(end.getTime() - hours * 3_600_000);
-  const result = mockWidget({ ...s, granularity: s.granularity ?? (hours <= 72 ? "hour" : "day") }, start, end);
+  const start = new Date(end.getTime() - mockHours * 3_600_000);
+  const result = mockWidget({ ...s, granularity: s.granularity ?? (mockHours <= 72 ? "hour" : "day") }, start, end);
   return dryRun ? { ...result, rows: [], dry_run: true, estimated_bytes: 12_345_678 } : result;
 }
 
@@ -1043,7 +1052,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
     const args = {
       measure: s.measure,
       dimension: s.dimension,
-      time_range_hours: currentHours(),
+      ...timeRangeArgument(embedded ? currentHours() : standaloneQueryHours()),
       ...(s.granularity ? { granularity: s.granularity } : {}),
       ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
       ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -1567,7 +1576,9 @@ const initialView = VIEWS.find((v) => v.id === HASH_STATE.view)?.id;
 let currentView: (typeof VIEWS)[number]["id"] = initialView ?? "overview";
 const embedded = window.parent !== window;
 // agent filter arriving via a share link, applied on the first fetch
-let pendingAgent: string | undefined = HASH_STATE.agent || undefined;
+let pendingAgent: string | undefined =
+  HASH_STATE.agent && HASH_STATE.agent.length <= 200 ? HASH_STATE.agent : undefined;
+setAgentSelectOptions(agentEl, [], pendingAgent ?? "");
 
 let syncingHash = false;
 function syncHash(): void {
@@ -1616,6 +1627,9 @@ window.addEventListener("hashchange", () => {
       scopeChanged = true;
     }
   }
+  if (pendingHashAgent !== undefined) {
+    setAgentSelectOptions(agentEl, data?.agentsList ?? [], pendingHashAgent);
+  }
   renderTabs();
   renderView();
   if (scopeChanged) {
@@ -1623,7 +1637,10 @@ window.addEventListener("hashchange", () => {
     scheduleRefresh();
     // AFTER scheduleRefresh: it clears pendingAgent (local-beats-host-push),
     // but a hash navigation IS the newest local intent
-    if (pendingHashAgent !== undefined) pendingAgent = pendingHashAgent;
+    if (pendingHashAgent !== undefined) {
+      pendingAgent = pendingHashAgent;
+    }
+    syncHash();
   }
 });
 
@@ -1745,24 +1762,10 @@ function setData(d: DashboardData): void {
     ).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` +
     (fmtBytes ? ` · ${fmtBytes} scanned${d.meta.cache_hit ? " (cached)" : ""}` : "");
   renderPulse(d);
-  agentEl.replaceChildren();
-  const all = el("option", undefined, "All agents");
-  all.value = "";
-  agentEl.appendChild(all);
-  for (const a of d.agentsList) {
-    const o = el("option", undefined, a);
-    o.value = a;
-    agentEl.appendChild(o);
-  }
   // #12: the payload's own scope is authoritative — the selector must show
   // the agent this data was actually filtered by, not a stale prior choice
   const dataAgent = d.meta.agent ?? "";
-  if (dataAgent && !d.agentsList.includes(dataAgent)) {
-    const extra = el("option", undefined, dataAgent);
-    extra.value = dataAgent;
-    agentEl.appendChild(extra);
-  }
-  agentEl.value = dataAgent;
+  setAgentSelectOptions(agentEl, d.agentsList, dataAgent);
   // one failed panel must not read as "no data" — say which panels failed
   const failed = Object.keys(d.meta.section_errors ?? {});
   if (failed.length) {
@@ -2358,14 +2361,23 @@ function scheduleRefresh(): void {
 }
 
 rangeEl.addEventListener("change", () => {
+  const transientAgent = pendingAgent ?? inflightAgent;
   rangeTouched = true;
   effectiveHours = null; // user picked a preset — it wins
   invalidateTrace();
   scheduleRefresh();
+  // scheduleRefresh clears transient scope. Restore a validated share-link or
+  // in-flight agent so a failed /api/dashboard cannot drop the Traces scope.
+  if (transientAgent && transientAgent.length <= 200) {
+    pendingAgent = transientAgent;
+    setAgentSelectOptions(agentEl, data?.agentsList ?? [], transientAgent);
+  }
+  syncHash();
 });
 agentEl.addEventListener("change", () => {
   invalidateTrace();
   scheduleRefresh();
+  syncHash();
 });
 
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
