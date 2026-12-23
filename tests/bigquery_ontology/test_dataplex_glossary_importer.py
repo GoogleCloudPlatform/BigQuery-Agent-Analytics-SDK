@@ -4263,6 +4263,53 @@ def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap, response):
   assert not any("page_token" in call for call in catalog.calls)
 
 
+_MALFORMED_SECOND_PAGES = [
+    (
+        FakeLinksResponse(entry_links=None),  # type: ignore[arg-type]
+        "not a collection of items",
+    ),
+    (
+        FakeLinksResponse(entry_links=[], next_page_token=7),  # type: ignore[arg-type]
+        "page token that is not a string",
+    ),
+]
+
+
+@pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
+@pytest.mark.parametrize(
+    "second_page, problem",
+    _MALFORMED_SECOND_PAGES,
+    ids=["entry_links_none", "token_not_a_string"],
+)
+def test_a_malformed_page_after_a_valid_one_fails_the_import(
+    raw_responses, second_page, problem
+):
+  """A malformed page fails the import even after a valid page of links
+  has been read: the links of the first page are not emitted as a
+  partial ontology."""
+  first_page = FakeLinksResponse(_definitions("churn", 2), "page-2")
+  served: list[dict] = []
+
+  def lookup(request):
+    served.append(dict(request))
+    if request["entry"] != _term_entry("churn"):
+      return FakeLinksResponse() if raw_responses else _PagesPager([])
+    if not raw_responses:
+      return _PagesPager([first_page, second_page])
+    return second_page if "page_token" in request else first_page
+
+  with pytest.raises(DataplexImportError, match=problem):
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_definitions=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=_ListCatalogClient(lookup),
+    )
+  churn = [r for r in served if r["entry"] == _term_entry("churn")]
+  if raw_responses:
+    assert [r.get("page_token") for r in churn] == [None, "page-2"]
+
+
 @pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
 @pytest.mark.parametrize(
     "count", [0, 1, 10], ids=["empty_pages", "one_link", "full_pages"]
