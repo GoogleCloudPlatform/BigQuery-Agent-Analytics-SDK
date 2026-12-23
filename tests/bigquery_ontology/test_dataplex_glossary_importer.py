@@ -4192,7 +4192,7 @@ def test_unreadable_lookup_results_fail_the_import(catalog, problem):
         glossary_client=_links_glossary_client(),
         catalog_client=catalog,
     )
-  assert "LookupEntryLinks" in str(info.value)
+  assert str(info.value).startswith(_lookup_failure("churn"))
 
 
 @pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])

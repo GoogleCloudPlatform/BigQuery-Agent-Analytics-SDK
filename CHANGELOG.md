@@ -73,12 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`gm import-dataplex-glossary` names the term and location of a
   failed entry-link lookup (#833)** — A client failure or an unreadable
-  page during `LookupEntryLinks` was reported as `Dataplex
-  LookupEntryLinks failed: ...` with no term, which is hard to trace on a
-  large glossary. The message now reads `Dataplex LookupEntryLinks for
-  term '<term resource name>' in location '<location>' ...`, like the
-  existing per-term limit error, without the page token. The client's
-  exception stays the cause and the permission or credentials hint is
+  page during `LookupEntryLinks` was reported without the term, which is
+  hard to trace on a large glossary. Client and page errors now start
+  with `Dataplex LookupEntryLinks for term '<term resource name>' in
+  location '<location>'`, like the existing per-term limit error, without
+  adding the request's page token. The client's exception text is kept
+  as is, it stays the cause, and the permission or credentials hint is
   kept.
 
 - **`evaluate_categorical` honors an explicitly selected default model
