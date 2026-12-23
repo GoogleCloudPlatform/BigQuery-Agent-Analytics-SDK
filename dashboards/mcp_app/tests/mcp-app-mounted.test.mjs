@@ -599,6 +599,187 @@ test("mounted non-preset dashboard window is visible and not replaced by a view-
   );
 });
 
+test("mounted Traces keeps loaded rows when the 24-hour server default resolves", async (t) => {
+  const dashboardRequest = deferred();
+  const traceId = "trace-loaded-before-dashboard";
+  let tracesRequests = 0;
+  const dashboard = mockDashboard(
+    new Date("2026-12-21T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+  );
+  const env = await mount({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("api/dashboard")) return dashboardRequest.promise;
+      if (String(url).startsWith("api/traces?")) {
+        tracesRequests++;
+        if (tracesRequests > 1) return response(503, { error: "redundant request" });
+        return response(200, {
+          data: [{ trace_id: traceId, start_ts: "2026-12-22T00:00:00Z", events: 1, error_events: 0 }],
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  assert.ok(env.required.get("view").querySelectorAll("button").some((button) => button.title === traceId));
+  dashboardRequest.resolve(response(200, { data: dashboard }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(tracesRequests, 1);
+  assert.ok(env.required.get("view").querySelectorAll("button").some((button) => button.title === traceId));
+  assert.ok(!env.required.get("view").textContent.includes("Trace list failed"));
+});
+
+test("mounted Traces refetches a failed server-default list when the dashboard resolves", async (t) => {
+  const dashboardRequest = deferred();
+  const traceId = "trace-after-default-recovery";
+  const tracesRequests = [];
+  const dashboard = mockDashboard(
+    new Date("2026-12-21T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+  );
+  const env = await mount({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      if (requestUrl.startsWith("api/dashboard")) return dashboardRequest.promise;
+      if (requestUrl.startsWith("api/traces?")) {
+        tracesRequests.push(requestUrl);
+        if (tracesRequests.length === 1) return response(503, { error: "temporarily unavailable" });
+        return response(200, {
+          data: [{ trace_id: traceId, start_ts: "2026-12-22T00:00:00Z", events: 1, error_events: 0 }],
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(tracesRequests.length, 1);
+  assert.ok(findButton(env.required.get("view"), "Retry"));
+
+  dashboardRequest.resolve(response(200, { data: dashboard }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(tracesRequests.length, 2);
+  assert.ok(tracesRequests[1].includes("time_range_hours=24"));
+  assert.ok(env.required.get("view").querySelectorAll("button").some((button) => button.title === traceId));
+  assert.equal(findButton(env.required.get("view"), "Retry"), undefined);
+});
+
+test("mounted Traces keeps an in-flight list when a non-preset server default resolves", async (t) => {
+  const dashboardRequest = deferred();
+  const tracesRequest = deferred();
+  const traceId = "trace-in-flight-before-dashboard";
+  let tracesRequests = 0;
+  const dashboard = mockDashboard(
+    new Date("2026-12-20T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+  );
+  const env = await mount({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("api/dashboard")) return dashboardRequest.promise;
+      if (String(url).startsWith("api/traces?")) {
+        tracesRequests++;
+        return tracesRequest.promise;
+      }
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  dashboardRequest.resolve(response(200, { data: dashboard }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  tracesRequest.resolve(response(200, {
+    data: [{ trace_id: traceId, start_ts: "2026-12-22T00:00:00Z", events: 1, error_events: 0 }],
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(tracesRequests, 1);
+  assert.equal(env.required.get("f-range").value, "48");
+  assert.ok(env.required.get("view").querySelectorAll("button").some((button) => button.title === traceId));
+});
+
+test("mounted Estimate adopts its window without refetching loaded server-default traces", async (t) => {
+  const traceId = "trace-before-estimate-window";
+  const requests = [];
+  const env = await mount({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      requests.push(requestUrl);
+      if (requestUrl.startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      if (requestUrl.startsWith("api/traces?")) {
+        return response(200, {
+          data: [{ trace_id: traceId, start_ts: "2026-12-22T00:00:00Z", events: 1, error_events: 0 }],
+        });
+      }
+      if (requestUrl.startsWith("api/widget?")) {
+        return response(200, {
+          data: {
+            spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+            rows: [],
+            window: { start: "2026-11-22T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+            estimated_bytes: 12_345_678,
+          },
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  assert.ok(env.required.get("view").querySelectorAll("button").some((button) => button.title === traceId));
+  findButton(env.required.get("tabs"), "Explore").click();
+  findButton(env.required.get("view"), "Estimate scan").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(env.required.get("f-range").value, "720");
+  findButton(env.required.get("tabs"), "Traces").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const tracesRequests = requests.filter((url) => url.startsWith("api/traces?"));
+  assert.equal(tracesRequests.length, 1);
+  assert.ok(!tracesRequests[0].includes("time_range_hours="));
+  assert.ok(env.required.get("view").querySelectorAll("button").some((button) => button.title === traceId));
+});
+
+test("mounted Traces refetches after an explicit range change from the resolved default", async (t) => {
+  const requests = [];
+  const dashboard = mockDashboard(
+    new Date("2026-12-21T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+  );
+  const env = await mount({
+    hash: "#view=traces",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(200, { data: dashboard });
+      if (String(url).startsWith("api/traces?")) return response(200, { data: [] });
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  const range = env.required.get("f-range");
+  range.value = "72";
+  range.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const tracesRequests = requests.filter((url) => url.startsWith("api/traces?"));
+  assert.equal(tracesRequests.length, 2);
+  assert.ok(tracesRequests[1].includes("time_range_hours=72"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
 test("mounted dashboard default does not cancel an unresolved Explore query using that default", async (t) => {
   const dashboardRequest = deferred();
   const widgetRequest = deferred();

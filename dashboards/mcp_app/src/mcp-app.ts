@@ -822,10 +822,13 @@ function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
   if (!window?.start || !window?.end) return;
   const hours = Math.round((Date.parse(window.end) - Date.parse(window.start)) / 3_600_000);
   if (!Number.isInteger(hours) || hours <= 0) return;
+  const unresolvedServerDefault = !embedded && data == null && !rangeTouched && effectiveHours == null;
+  const agent = currentAgent();
   const previousHours = currentHours();
   selectRangeHours(hours);
   if (!embedded) rangeTouched = true;
-  if (hours !== previousHours) invalidateTrace();
+  if (unresolvedServerDefault) restampServerDefaultTraces(agent, hours, agent);
+  else if (hours !== previousHours) invalidateTrace();
 }
 
 // #1(r24): the ACTIVE agent scope — a pending share-link/host agent outranks
@@ -1366,9 +1369,26 @@ const tracesState: { rows: TraceListRow[] | null; loading: boolean; error: strin
 let tracesGen = 0;
 let tracesAbort: AbortController | null = null;
 let embeddedTracesBusy = false;
+let tracesRequest: { key: string } | null = null;
+
+function traceListKey(hours: number | "server-default", agent: string, errorsOnly: boolean): string {
+  return `${hours}|${agent}|${errorsOnly}`;
+}
 
 function tracesKey(): string {
-  return `${currentQueryHours() ?? "server-default"}|${currentAgent()}|${tracesState.errorsOnly}`;
+  return traceListKey(currentQueryHours() ?? "server-default", currentAgent(), tracesState.errorsOnly);
+}
+
+function restampServerDefaultTraces(previousAgent: string, hours: number, nextAgent: string): void {
+  if (previousAgent !== nextAgent) return;
+  const previousKey = traceListKey("server-default", previousAgent, tracesState.errorsOnly);
+  const nextKey = traceListKey(hours, nextAgent, tracesState.errorsOnly);
+  if (
+    tracesState.key === previousKey &&
+    tracesState.rows !== null &&
+    tracesState.error === null
+  ) tracesState.key = nextKey;
+  if (tracesRequest?.key === previousKey) tracesRequest.key = nextKey;
 }
 
 async function fetchTracesList(force = false): Promise<void> {
@@ -1380,6 +1400,8 @@ async function fetchTracesList(force = false): Promise<void> {
   if (!force && tracesState.error && tracesState.key === key) return;
   if (embedded && embeddedTracesBusy) return; // the settle path re-checks the key
   const gen = ++tracesGen;
+  const request = { key };
+  tracesRequest = request;
   tracesState.loading = true;
   tracesState.error = null;
   // P2(r19): NO synchronous renderView here — this function is called from
@@ -1437,19 +1459,20 @@ async function fetchTracesList(force = false): Promise<void> {
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
     tracesState.rows = rows;
-    tracesState.key = key;
+    tracesState.key = request.key;
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
     tracesState.error = e instanceof Error ? e.message : String(e);
     tracesState.rows = null;
-    tracesState.key = key; // #1(r13): the error ANSWERS this key — it must not refetch itself
+    tracesState.key = request.key; // #1(r13): the error ANSWERS this key — it must not refetch itself
   } finally {
+    if (tracesRequest === request) tracesRequest = null;
     if (gen === tracesGen) {
       tracesState.loading = false;
       renderView();
       // an embedded fetch cannot be cancelled — refetch ONLY when the scope
       // moved while this request ran (#1-r13: never on a same-scope failure)
-      if (tracesKey() !== key && currentView === "traces") void fetchTracesList();
+      if (tracesKey() !== request.key && currentView === "traces") void fetchTracesList();
     }
   }
 }
@@ -1780,6 +1803,9 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
+  const unresolvedServerDefault = !embedded && data == null && !rangeTouched && effectiveHours == null;
+  const previousAgent = currentAgent();
+  const dataAgent = d.meta.agent ?? "";
   const previousHours = currentHours();
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
@@ -1788,6 +1814,7 @@ function setData(d: DashboardData): void {
   // when the server returns a window outside the built-in presets.
   selectRangeHours(hours);
   const nextHours = currentHours();
+  if (unresolvedServerDefault) restampServerDefaultTraces(previousAgent, nextHours, dataAgent);
   if (
     nextHours !== previousHours &&
     exploreWindowHours != null &&
@@ -1831,7 +1858,6 @@ function setData(d: DashboardData): void {
   renderPulse(d);
   // #12: the payload's own scope is authoritative — the selector must show
   // the agent this data was actually filtered by, not a stale prior choice
-  const dataAgent = d.meta.agent ?? "";
   setAgentSelectOptions(agentEl, d.agentsList, dataAgent);
   // one failed panel must not read as "no data" — say which panels failed
   const failed = Object.keys(d.meta.section_errors ?? {});
