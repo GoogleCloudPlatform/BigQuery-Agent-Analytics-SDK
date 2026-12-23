@@ -587,6 +587,7 @@ class TestAIGenerateJudge:
                 "trace_text": "USER: hi",
                 "final_response": "hello",
                 "score": 8,
+                "gen_status": "",
                 "justification": "Good response",
             }
         ),
@@ -596,6 +597,7 @@ class TestAIGenerateJudge:
                 "trace_text": "USER: bye",
                 "final_response": "goodbye",
                 "score": 3,
+                "gen_status": None,
                 "justification": "Incomplete",
             }
         ),
@@ -853,6 +855,34 @@ class TestAIGenerateJudge:
     assert report.details["execution_mode"] == "ml_generate_text"
     assert "ai_generate" in report.details["fallback_reason"]
     assert "AI.GENERATE not available" in report.details["fallback_reason"]
+
+  def test_ai_generate_row_error_falls_back_to_ml_generate_text(self):
+    from bigquery_agent_analytics.evaluators import LLMAsJudge
+
+    mock_bq = _mock_bq_client()
+    generate = MagicMock()
+    generate.result.return_value = [
+        {"session_id": "s1", "score": None, "gen_status": "quota exceeded"}
+    ]
+    legacy = MagicMock()
+    legacy.result.return_value = [
+        {"session_id": "s1", "evaluation": '{"correctness": 8}'}
+    ]
+    mock_bq.query.side_effect = [generate, legacy]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client._evaluate_llm_judge(
+        LLMAsJudge.correctness(), "agent_events", "TRUE", []
+    )
+    assert report.details["execution_mode"] == "ml_generate_text"
+    assert "gen_status" in report.details["fallback_reason"]
+    assert "quota exceeded" not in report.details["fallback_reason"]
+    assert report.session_scores[0].scores == {"correctness": 0.8}
 
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""

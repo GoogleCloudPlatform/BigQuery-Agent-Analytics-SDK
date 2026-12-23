@@ -2777,6 +2777,8 @@ class Client:
 
     session_scores = []
     for row in results:
+      if row.get("gen_status"):
+        raise RuntimeError("AI.GENERATE returned a non-empty gen_status")
       sid = row.get("session_id", "unknown")
       raw_score = row.get("score")
       justification = row.get("justification", "")

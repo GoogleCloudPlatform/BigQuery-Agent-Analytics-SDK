@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **LLM judge row errors (#769)** — A non-empty `gen_status` from
+  `AI.GENERATE` now triggers the existing judge fallback instead of
+  counting an inference error as a failed session.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client
