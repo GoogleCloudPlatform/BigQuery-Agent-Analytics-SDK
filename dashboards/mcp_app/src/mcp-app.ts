@@ -814,6 +814,10 @@ function standaloneQueryHours(): number | null {
   return resolveStandaloneTimeRange(rangeTouched, data != null, currentHours());
 }
 
+function currentQueryHours(): number | null {
+  return embedded ? currentHours() : standaloneQueryHours();
+}
+
 function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
   if (!window?.start || !window?.end) return;
   const hours = Math.round((Date.parse(window.end) - Date.parse(window.start)) / 3_600_000);
@@ -1005,7 +1009,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   const filterAllowed = (k: string): boolean => !measureCompat || measureCompat.filters.includes(k);
   if (filterAllowed("agent"))
   controls.appendChild(
-    exploreSelect("Agent", opt(d?.agentsList ?? []), s.filters?.agent ?? "", (v) => {
+    exploreSelect("Agent", opt([...(d?.agentsList ?? []), s.filters?.agent]), s.filters?.agent ?? "", (v) => {
       s.filters = { ...s.filters, agent: v || undefined };
       exploreSpecChanged();
       renderView();
@@ -1220,8 +1224,9 @@ async function submitQuestion(question: string): Promise<void> {
   const abort = new AbortController();
   askAbort = abort;
   const activeAgent = currentAgent(); // #1(r24): pending share-link agent included
-  const scope = { time_range_hours: currentHours(), ...(activeAgent ? { agent: activeAgent } : {}) };
-  const scopeLabel = `last ${scope.time_range_hours}h${scope.agent ? ` · agent ${scope.agent}` : ""}`;
+  const hours = currentQueryHours();
+  const scope = { ...timeRangeArgument(hours), ...(activeAgent ? { agent: activeAgent } : {}) };
+  const scopeLabel = `${hours == null ? "server default" : `last ${hours}h`}${scope.agent ? ` · agent ${scope.agent}` : ""}`;
   try {
     let result: AskResult;
     const history = askState.exchanges.slice(-3).map((e) => ({ question: e.question, answer: e.answer }));
@@ -1266,7 +1271,7 @@ async function submitQuestion(question: string): Promise<void> {
       await new Promise((r) => setTimeout(r, 600));
       // #5(r8): the sample must reflect the labeled scope, even from file://
       const end = new Date();
-      const start = new Date(end.getTime() - scope.time_range_hours * 3_600_000);
+      const start = new Date(end.getTime() - (hours ?? currentHours()) * 3_600_000);
       result = mockAsk(q, {
         startIso: start.toISOString(),
         endIso: end.toISOString(),
@@ -1363,7 +1368,7 @@ let tracesAbort: AbortController | null = null;
 let embeddedTracesBusy = false;
 
 function tracesKey(): string {
-  return `${currentHours()}|${currentAgent()}|${tracesState.errorsOnly}`;
+  return `${currentQueryHours() ?? "server-default"}|${currentAgent()}|${tracesState.errorsOnly}`;
 }
 
 async function fetchTracesList(force = false): Promise<void> {
@@ -1383,6 +1388,7 @@ async function fetchTracesList(force = false): Promise<void> {
   // pass repaint themselves; the settle path repaints on completion.
   try {
     let rows: TraceListRow[];
+    const hours = currentQueryHours();
     const agent = currentAgent() || undefined; // #1(r24): pending scope included
     if (embedded && appBridge) {
       embeddedTracesBusy = true;
@@ -1390,7 +1396,7 @@ async function fetchTracesList(force = false): Promise<void> {
         const r: any = await appBridge.callServerTool({
           name: "list_traces",
           arguments: {
-            time_range_hours: currentHours(),
+            ...timeRangeArgument(hours),
             errors_only: tracesState.errorsOnly,
             ...(agent ? { agent } : {}),
           },
@@ -1418,7 +1424,7 @@ async function fetchTracesList(force = false): Promise<void> {
       const abort = new AbortController();
       tracesAbort = abort;
       const q = new URLSearchParams({
-        time_range_hours: String(currentHours()),
+        ...(hours == null ? {} : { time_range_hours: String(hours) }),
         ...(tracesState.errorsOnly ? { errors_only: "1" } : {}),
         ...(agent ? { agent } : {}),
       });
@@ -2014,11 +2020,11 @@ async function refresh(): Promise<void> {
 // ------------------------------------------------------------ trace drill-down
 
 async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ events: TraceEvent[]; truncated: boolean }> {
-  const hours = currentHours();
+  const hours = currentQueryHours();
   if (embedded && appBridge) {
     const result: any = await appBridge.callServerTool({
       name: "get_trace",
-      arguments: { trace_id: traceId, time_range_hours: hours },
+      arguments: { trace_id: traceId, ...timeRangeArgument(hours) },
     });
     const err = toolResultError(result);
     if (err) throw new Error(err);
@@ -2028,7 +2034,7 @@ async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ even
     throw new Error("no trace data in tool result");
   }
   if (location.protocol.startsWith("http")) {
-    const q = new URLSearchParams({ trace_id: traceId, time_range_hours: String(hours) });
+    const q = new URLSearchParams({ trace_id: traceId, ...(hours == null ? {} : { time_range_hours: String(hours) }) });
     const res = await fetch(`api/trace?${q}`, { headers: authHeaders(), signal });
     const body: any = await res.json().catch(() => null);
     if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);

@@ -100,6 +100,14 @@ class NodeElement {
     }
     this.parentElement = null;
   }
+  replaceWith(replacement) {
+    if (!this.parentElement) return;
+    const parent = this.parentElement;
+    const index = parent.children.indexOf(this);
+    parent.children[index] = replacement;
+    replacement.parentElement = parent;
+    this.parentElement = null;
+  }
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
     if (name === "class") this.className = value;
@@ -380,6 +388,89 @@ test("mounted unresolved range is explicit and only a user-selected 168-hour ran
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.ok(requests.findLast((url) => url.startsWith("api/widget?")).includes("time_range_hours=168"));
   await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test("mounted Traces, drill-down, and Ask preserve an unresolved non-168 server default", async (t) => {
+  const requests = [];
+  const traceId = "trace-default-72h";
+  const env = await mount({
+    hash: "#view=traces",
+    fetchImpl: async (url, options = {}) => {
+      const request = { url: String(url), options };
+      requests.push(request);
+      if (request.url.startsWith("api/dashboard")) {
+        return response(503, { error: "temporarily unavailable" });
+      }
+      if (request.url.startsWith("api/traces?")) {
+        return response(200, {
+          data: [{ trace_id: traceId, start_ts: "2026-12-22T00:00:00Z", events: 1, error_events: 0 }],
+        });
+      }
+      if (request.url.startsWith("api/trace?")) return response(200, { data: [] });
+      if (request.url === "api/ask") {
+        const body = JSON.parse(options.body);
+        return response(200, {
+          data: {
+            question: body.question,
+            answer: "72-hour server default",
+            steps: [],
+            sql: "SELECT 1",
+            schema: [],
+            rows: [],
+            followups: [],
+          },
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const range = env.required.get("f-range");
+  assert.equal(range.options.find((option) => option.value === range.value)?.textContent, "Server default");
+  assert.ok(requests.some((request) => request.url.startsWith("api/traces?")));
+  assert.ok(
+    requests.filter((request) => request.url.startsWith("api/traces?")).every(
+      (request) => !request.url.includes("time_range_hours="),
+    ),
+  );
+
+  env.required.get("view").querySelectorAll("button").find((button) => button.title === traceId).click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(
+    requests.filter((request) => request.url.startsWith("api/trace?")).every(
+      (request) => !request.url.includes("time_range_hours="),
+    ),
+  );
+
+  findButton(env.required.get("tabs"), "Ask").click();
+  const askInput = env.required.get("view").querySelector('input[aria-label="Question about the agent_events table"]');
+  askInput.value = "Use the configured default";
+  findButton(env.required.get("view"), "Ask").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const unresolvedAsk = JSON.parse(requests.findLast((request) => request.url === "api/ask").options.body);
+  assert.equal("time_range_hours" in unresolvedAsk, false);
+  assert.ok(env.required.get("view").textContent.includes("server default"));
+
+  range.value = "168";
+  range.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  findButton(env.required.get("tabs"), "Traces").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(requests.findLast((request) => request.url.startsWith("api/traces?")).url.includes("time_range_hours=168"));
+  env.required.get("view").querySelectorAll("button").find((button) => button.title === traceId).click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(requests.findLast((request) => request.url.startsWith("api/trace?")).url.includes("time_range_hours=168"));
+
+  findButton(env.required.get("tabs"), "Ask").click();
+  const explicitAskInput = env.required.get("view").querySelector('input[aria-label="Question about the agent_events table"]');
+  explicitAskInput.value = "Use seven days";
+  findButton(env.required.get("view"), "Ask").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const explicitAsk = JSON.parse(requests.findLast((request) => request.url === "api/ask").options.body);
+  assert.equal(explicitAsk.time_range_hours, 168);
 });
 
 test("mounted Estimate adopts and reuses its returned 720-hour window", async (t) => {
@@ -730,6 +821,11 @@ test("mounted embedded widget agent remains visible and clearable after metrics 
   const agent = env.required.get("f-agent");
   assert.equal(agent.value, "host-agent");
   assert.deepEqual(agent.options.map((option) => option.value), ["", "host-agent"]);
+  const exploreAgent = env.required.get("view").querySelectorAll(".explore-field")
+    .find((field) => field.children[0]?.textContent === "Agent")
+    ?.querySelector("select");
+  assert.equal(exploreAgent?.value, "host-agent");
+  assert.deepEqual(exploreAgent?.options.map((option) => option.value), ["", "host-agent"]);
 
   const range = env.required.get("f-range");
   range.value = "72";
