@@ -4238,13 +4238,20 @@ def test_non_string_page_tokens_fail_the_import(wrap, token):
   )
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeLinksResponse(entry_links=[], next_page_token=None),  # type: ignore[arg-type]
+        types.SimpleNamespace(entry_links=[]),
+    ],
+    ids=["none", "absent"],
+)
 @pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
-def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap):
-  """An unset token (``None``, as a plain mapping reads a missing key) is
-  the last page, like an empty one."""
-  catalog = wrap(
-      FakeLinksResponse(entry_links=[], next_page_token=None)  # type: ignore[arg-type]
-  )
+def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap, response):
+  """An unset token (``None``, as a plain mapping reads a missing key) or a
+  response with no ``next_page_token`` attribute at all is the last page,
+  like an empty one."""
+  catalog = wrap(response)
 
   import_dataplex_glossary(
       _GLOSSARY,
