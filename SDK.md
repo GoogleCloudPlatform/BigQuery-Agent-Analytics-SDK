@@ -631,6 +631,15 @@ The client's `endpoint` and `connection_id` continue to configure BigQuery
 execution. `report.details["execution_mode"]` identifies the successful path;
 `fallback_reason` records why an earlier path failed.
 
+A BigQuery inference error on one row does not retry the batch. The report
+excludes the affected session from `session_scores`, `total_sessions`,
+`pass_rate` and all score averages, even if another criterion scored below
+threshold. A 100% pass rate can therefore cover only part of the batch.
+Check the unevaluated count in `report.summary()` or use `--exit-code` with
+`evaluate` or `evalbench-score` to fail the gate on any inference error.
+These errors do not count toward strict-mode `parse_errors`. The Gemini
+API fallback still records judge exceptions as failed zero scores.
+
 ```python
 from bigquery_agent_analytics import LLMAsJudge
 
@@ -688,6 +697,8 @@ The `details` dict on `EvaluationReport` holds operational metadata that is sepa
 
 | Key | Type | When Present | Description |
 |-----|------|-------------|-------------|
+| `inference_errors` | `int` | BigQuery judge row errors | Number of errored rows across all criteria |
+| `unevaluated_sessions` | `dict[str, list[str]]` | BigQuery judge row errors | Session IDs mapped to the criteria that errored |
 | `parse_errors` | `int` | strict mode | Count of sessions with empty/unparseable LLM output |
 | `parse_error_rate` | `float` | strict mode | `parse_errors / total_sessions` |
 
@@ -2641,7 +2652,7 @@ bq-agent-sdk views create LLM_REQUEST --project-id=P --dataset-id=D
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or evaluation passed with `--exit-code`) |
-| 1 | Evaluation failed (only with `--exit-code`) |
+| 1 | Evaluation failed or a BigQuery judge row errored (only with `--exit-code`) |
 | 2 | Infrastructure error (connection, auth, bad input) |
 
 ---

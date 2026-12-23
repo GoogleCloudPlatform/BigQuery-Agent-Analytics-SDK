@@ -37,6 +37,7 @@ Usage::
 
 from __future__ import annotations
 
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -466,6 +467,12 @@ def get_trace(
     raise typer.Exit(code=2)
 
 
+_STRICT_HELP = (
+    "Mark empty judge scores as parse errors. BigQuery inference errors"
+    " leave sessions unevaluated and are counted separately."
+)
+
+
 @app.command()
 def evaluate(
     project_id: str = typer.Option(
@@ -500,7 +507,7 @@ def evaluate(
     exit_code: bool = typer.Option(
         False,
         "--exit-code",
-        help="Return exit code 1 on evaluation failure.",
+        help="Exit 1 on failed or unevaluated sessions.",
     ),
     fail_on_missing_cache_telemetry: bool = typer.Option(
         False,
@@ -512,14 +519,7 @@ def evaluate(
     ),
     strict: bool = typer.Option(
         False,
-        help=(
-            "Stamp parse-error metadata on AI.GENERATE judge rows with"
-            " empty or NULL typed output. Those rows already fail"
-            " (empty score < threshold); --strict adds"
-            " details['parse_error']=True and a report-level"
-            " parse_errors counter so dashboards can tell 'no"
-            " parseable score' apart from 'low score' failures."
-        ),
+        help=_STRICT_HELP,
     ),
     endpoint: Optional[str] = typer.Option(
         None,
@@ -591,11 +591,7 @@ def evaluate(
         connection_id=connection_id,
     )
     report = client.evaluate(evaluator=ev, filters=filters, strict=strict)
-    _echo_report(report, fmt)
-
-    if exit_code and report.pass_rate < 1.0:
-      _emit_evaluate_failures(report)
-      raise typer.Exit(code=1)
+    _echo_report(report, fmt, exit_code)
   except typer.Exit:
     raise
   except Exception as exc:
@@ -603,8 +599,8 @@ def evaluate(
     raise typer.Exit(code=2)
 
 
-def _echo_report(report: EvaluationReport, fmt: str) -> None:
-  """Print an evaluation report so a CI log cannot run text from it.
+def _echo_report(report: EvaluationReport, fmt: str, exit_code: bool) -> None:
+  """Print a CI-safe report and apply the optional exit-code gate.
 
   Session IDs, judge feedback and judge-chosen metric names come from
   outside the CI job. JSON and the table's reprs already escape line
@@ -613,6 +609,11 @@ def _echo_report(report: EvaluationReport, fmt: str) -> None:
   writes its ``[`` as an escape that JSON and Python decode back to ``[``.
   """
   typer.echo(escape_encoded_log_text(format_output(report, fmt)))
+  if exit_code and (
+      report.pass_rate < 1.0 or report.details.get("inference_errors", 0) > 0
+  ):
+    _emit_evaluate_failures(report)
+    raise typer.Exit(code=1)
 
 
 def _echo_error(exc: Exception) -> None:
@@ -671,7 +672,7 @@ def _format_feedback_snippet(
 def _emit_evaluate_failures(
     report: EvaluationReport, max_sessions: int = 10
 ) -> None:
-  """Emit readable FAIL lines for failing sessions before --exit-code exits.
+  """Report unevaluated sessions and threshold failures before --exit-code exits.
 
   One line per (session_id, metric_name) that failed its threshold.
   Prefers the raw observed + budget pair (``SystemEvaluator`` prebuilts);
@@ -689,7 +690,22 @@ def _emit_evaluate_failures(
   never just the summary header. Capped at ``max_sessions`` most-recent
   failures so CI logs stay scannable.
   """
-  failed = [s for s in report.session_scores if not s.passed]
+  unevaluated = report.details.get("unevaluated_sessions", {})
+  if unevaluated:
+    typer.echo(
+        f"--exit-code: {len(unevaluated)} session(s) unevaluated"
+        " (judge inference error)",
+        err=True,
+    )
+    for sid in islice(unevaluated, max_sessions):
+      typer.echo(f"  UNEVALUATED session={escape_log_text(str(sid))}", err=True)
+  elif report.details.get("inference_errors", 0) > 0:
+    typer.echo(
+        f"--exit-code: {report.details['inference_errors']} judge inference error(s)",
+        err=True,
+    )
+
+  failed = report.failed_session_scores
   if not failed:
     return
   typer.echo("", err=True)
@@ -2879,15 +2895,12 @@ def evalbench_score(
     strict: bool = typer.Option(
         False,
         "--strict",
-        help=(
-            "Stamp parse-error metadata on judge rows with empty or NULL"
-            " typed output (same as `evaluate --strict`)."
-        ),
+        help=_STRICT_HELP,
     ),
     exit_code: bool = typer.Option(
         False,
         "--exit-code",
-        help="Return exit code 1 when any session fails the judge threshold.",
+        help="Exit 1 on failed or unevaluated sessions.",
     ),
     endpoint: Optional[str] = typer.Option(
         None, "--endpoint", help="AI.GENERATE endpoint for the LLM judge."
@@ -2916,7 +2929,7 @@ def evalbench_score(
   Exit codes:
       0 — the scorecard was produced (failures included, without
           ``--exit-code``).
-      1 — ``--exit-code`` and at least one session failed the threshold.
+      1 — ``--exit-code`` and a session failed or could not be judged.
       2 — invalid input (unknown ``--evaluator``, a ``--threshold``
           outside ``[0.0, 1.0]`` or non-finite, the reserved
           ``agent_events`` table, a job or version with no published
@@ -2989,11 +3002,7 @@ def evalbench_score(
         "events_table": pinned.events_table,
         "pinned_sessions": pinned.session_count,
     }
-    _echo_report(report, fmt)
-
-    if exit_code and report.pass_rate < 1.0:
-      _emit_evaluate_failures(report)
-      raise typer.Exit(code=1)
+    _echo_report(report, fmt, exit_code)
   except typer.Exit:
     raise
   except Exception as exc:  # noqa: BLE001

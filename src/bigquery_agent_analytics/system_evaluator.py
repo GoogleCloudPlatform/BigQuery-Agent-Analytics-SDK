@@ -151,6 +151,13 @@ class EvaluationReport(BaseModel):
         f"  Passed: {self.passed_sessions} ({self.pass_rate:.0%})",
         f"  Failed: {self.failed_sessions}",
     ]
+    unevaluated = self.details.get("unevaluated_sessions")
+    if unevaluated:
+      lines.append(f"  Unevaluated (judge error): {len(unevaluated)}")
+    elif self.details.get("inference_errors", 0) > 0:
+      lines.append(
+          f"  Judge inference errors: {self.details['inference_errors']}"
+      )
     if self.aggregate_scores:
       lines.append("  Aggregate Scores:")
       for name, score in sorted(self.aggregate_scores.items()):

@@ -73,9 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **LLM judge row errors (#769)** — If `AI.GENERATE` or
   `ML.GENERATE_TEXT` reports an inference error for a session, the judge
-  excludes that session from scoring and keeps the other sessions' results.
-  Report details list the affected sessions and criteria in
-  `unevaluated_sessions` and count the errored rows in `inference_errors`.
+  excludes the entire session from `total_sessions`, `pass_rate` and score
+  averages, even if another criterion failed its threshold. Strict mode
+  counts these errors separately from `parse_errors`. Both `evaluate` and
+  `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
 
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default

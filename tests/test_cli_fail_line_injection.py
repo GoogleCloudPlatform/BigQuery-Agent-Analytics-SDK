@@ -284,7 +284,13 @@ _GATE_ARGS = {
 
 
 def _invoke_judge_gate(
-    monkeypatch, command, fmt, bq_client, endpoint=None, pinned=_PINNED
+    monkeypatch,
+    command,
+    fmt,
+    bq_client,
+    endpoint=None,
+    pinned=_PINNED,
+    strict=False,
 ):
   """Run *command* with ``--format=fmt`` against a fake BigQuery client."""
   monkeypatch.setattr(
@@ -292,6 +298,8 @@ def _invoke_judge_gate(
   )
   monkeypatch.setattr(evalbench, "import_sessions", lambda **kwargs: pinned)
   args = _GATE_ARGS[command] + [f"--format={fmt}"]
+  if strict:
+    args.append("--strict")
   if endpoint is not None:
     args.append(f"--endpoint={endpoint}")
   result = runner.invoke(app, args)
@@ -320,6 +328,77 @@ def _decoded_report(stdout, fmt):
       key: ast.literal_eval(values[key])
       for key in ("aggregate_scores", "session_scores")
   }
+
+
+def test_judge_error_with_null_session_id_reports_the_error(monkeypatch):
+  bq_client = MagicMock()
+  bq_client.query.return_value.result.return_value = [
+      {"session_id": None, "gen_status": "quota"}
+  ]
+
+  result = _invoke_judge_gate(monkeypatch, "evaluate", "text", bq_client)
+
+  assert "UNEVALUATED session=None" in result.stderr
+
+
+def test_judge_gate_reports_row_count_when_session_ids_are_unavailable():
+  client = MagicMock()
+  client.evaluate.return_value = EvaluationReport(
+      dataset="test",
+      evaluator_name="correctness_judge",
+      total_sessions=1,
+      passed_sessions=1,
+      details={"inference_errors": 2},
+  )
+  with patch("bigquery_agent_analytics.cli._build_client", return_value=client):
+    result = runner.invoke(app, _GATE_ARGS["evaluate"] + ["--format=text"])
+
+  assert result.exit_code == 1
+  assert "Judge inference errors: 2" in result.stdout
+  assert "2 judge inference error(s)" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["evaluate", "evalbench-score"])
+@pytest.mark.parametrize(
+    "score, fmt, strict",
+    [
+        (9, "json", False),
+        (9, "text", True),
+        (None, "text", False),
+        (2, "json", True),
+    ],
+)
+def test_judge_errors_fail_the_gate_and_escape_unevaluated_session_ids(
+    monkeypatch, command, score, fmt, strict
+):
+  session_id = "bad\n##[debug]injected"
+  rows = [{"session_id": session_id, "gen_status": "quota exceeded"}]
+  if score is not None:
+    rows.append({"session_id": "scored", "score": score})
+  bq_client = MagicMock()
+  bq_client.query.return_value.result.return_value = rows
+  pinned = dataclasses.replace(
+      _PINNED, session_ids=tuple(row["session_id"] for row in rows)
+  )
+
+  result = _invoke_judge_gate(
+      monkeypatch, command, fmt, bq_client, pinned=pinned, strict=strict
+  )
+
+  assert (
+      "--exit-code: 1 session(s) unevaluated (judge inference error)"
+      in result.stderr
+  )
+  assert r"bad\n##\x5bdebug]injected" in result.stderr
+  assert _command_lines(result.stderr) == _command_lines(result.stdout) == []
+  assert "quota exceeded" not in result.output
+  if score == 2:
+    assert "FAIL session=scored" in result.stderr
+  if fmt == "text":
+    assert "Unevaluated (judge error): 1" in result.stdout
+  else:
+    details = json.loads(result.stdout)["details"]
+    assert details["unevaluated_sessions"] == {session_id: ["correctness"]}
 
 
 @pytest.mark.parametrize("fmt", ["json", "table"])

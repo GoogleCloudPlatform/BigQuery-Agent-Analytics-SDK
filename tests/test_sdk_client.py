@@ -893,8 +893,13 @@ class TestAIGenerateJudge:
     )
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.side_effect = [
-        [{"session_id": "a", "score": 9}, {"session_id": "b", "score": 1}],
         [
+            {"session_id": "a", "score": 9},
+            {"session_id": "b", "score": 1},
+            {"session_id": "c", "gen_status": "unavailable"},
+        ],
+        [
+            {"session_id": "c", "gen_status": "quota"},
             {"session_id": "b", "score": None, "gen_status": "unavailable"},
             {"session_id": "a", "score": 8},
         ],
@@ -909,14 +914,25 @@ class TestAIGenerateJudge:
     report = client.evaluate(judge, strict=True)
 
     assert mock_bq.query.call_count == 2
-    assert report.details["unevaluated_sessions"] == {"b": ["helpfulness"]}
+    assert report.details["unevaluated_sessions"] == {
+        "b": ["helpfulness"],
+        "c": ["correctness", "helpfulness"],
+    }
+    assert report.details["inference_errors"] == 3
+    assert report.details["parse_errors"] == 0
+    assert "Unevaluated (judge error): 2" in report.summary()
     assert report.passed_sessions == report.total_sessions == 1
     assert report.aggregate_scores == {"correctness": 0.9, "helpfulness": 0.8}
 
   def test_legacy_judge_excludes_row_errors(self):
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = [
-        {"session_id": "s1", "evaluation": "invalid", "gen_status": "quota"}
+        {"session_id": "s1", "evaluation": "invalid", "gen_status": "quota"},
+        {
+            "session_id": "s2",
+            "evaluation": '{"correctness": 9}',
+            "gen_status": "",
+        },
     ]
     client = Client(
         project_id="proj",
@@ -933,8 +949,8 @@ class TestAIGenerateJudge:
     )
     assert report.details["execution_mode"] == "ml_generate_text"
     assert report.details["unevaluated_sessions"] == {"s1": ["correctness"]}
-    assert report.total_sessions == report.failed_sessions == 0
-    assert report.aggregate_scores == {}
+    assert report.total_sessions == report.passed_sessions == 1
+    assert report.aggregate_scores == {"correctness": 0.9}
 
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""
