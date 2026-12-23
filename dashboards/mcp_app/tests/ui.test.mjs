@@ -46,9 +46,9 @@ import {
   table,
   tile,
   tileRow,
+  timeRangeArgument,
   toCSV,
   toolResultError,
-  timeRangeArgument,
   validateTraceListRows,
 } from "../src/ui.js";
 
@@ -234,6 +234,10 @@ test("pending Traces agent is selectable before dashboard data and reconciled af
     setAgentSelectOptions(select, ["coder"], "scoped-agent");
     assert.equal(select.value, "scoped-agent");
     assert.deepEqual(select.children.map((option) => option.value), ["", "coder", "scoped-agent"]);
+
+    setAgentSelectOptions(select, ["a"], "");
+    assert.equal(select.value, "");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "a"]);
   });
 });
 

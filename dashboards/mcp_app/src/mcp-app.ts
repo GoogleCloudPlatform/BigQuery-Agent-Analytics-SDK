@@ -1630,8 +1630,6 @@ window.addEventListener("hashchange", () => {
   if (pendingHashAgent !== undefined) {
     setAgentSelectOptions(agentEl, data?.agentsList ?? [], pendingHashAgent);
   }
-  renderTabs();
-  renderView();
   if (scopeChanged) {
     invalidateTrace();
     scheduleRefresh();
@@ -1642,6 +1640,8 @@ window.addEventListener("hashchange", () => {
     }
     syncHash();
   }
+  renderTabs();
+  renderView();
 });
 
 function renderTabs(): void {
@@ -2344,10 +2344,14 @@ function invalidateTrace(): void {
 // (embedded included) loses publication rights the moment the scope changes
 // and can never reset the controls before the queued rerun reads them.
 let refreshDebounce: ReturnType<typeof setTimeout> | undefined;
-function scheduleRefresh(): void {
+function scheduleRefresh({ preserveTransientAgent = false }: { preserveTransientAgent?: boolean } = {}): void {
+  const transientAgent = preserveTransientAgent ? pendingAgent ?? inflightAgent : undefined;
   refreshSeq++; // stale publication is dead from this instant
   inflightAbort?.abort(); // standalone work stops before the debounce, too
-  pendingAgent = undefined; // #3(r8): a LOCAL choice outranks any queued host push
+  // #3(r8): a LOCAL choice outranks any queued host push. A range change is
+  // different: it keeps the active agent while moving that scope to a new
+  // window, including while the dashboard request that supplied it is in flight.
+  pendingAgent = transientAgent;
   inflightAgent = undefined; // #1(r24): and outranks the superseded refresh's scope
   exploreSpecChanged(); // #15(r9): Explore results computed under the old scope are stale
   tracesGen++; // the trace-explorer list belongs to the old scope too
@@ -2361,23 +2365,18 @@ function scheduleRefresh(): void {
 }
 
 rangeEl.addEventListener("change", () => {
-  const transientAgent = pendingAgent ?? inflightAgent;
   rangeTouched = true;
   effectiveHours = null; // user picked a preset — it wins
   invalidateTrace();
-  scheduleRefresh();
-  // scheduleRefresh clears transient scope. Restore a validated share-link or
-  // in-flight agent so a failed /api/dashboard cannot drop the Traces scope.
-  if (transientAgent && transientAgent.length <= 200) {
-    pendingAgent = transientAgent;
-    setAgentSelectOptions(agentEl, data?.agentsList ?? [], transientAgent);
-  }
+  scheduleRefresh({ preserveTransientAgent: true });
   syncHash();
+  renderView();
 });
 agentEl.addEventListener("change", () => {
   invalidateTrace();
   scheduleRefresh();
   syncHash();
+  renderView();
 });
 
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
