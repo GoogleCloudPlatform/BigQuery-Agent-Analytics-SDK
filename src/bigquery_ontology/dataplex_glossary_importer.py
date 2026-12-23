@@ -1583,7 +1583,10 @@ def _page_entry_links(page: Any) -> Iterable[Any]:
         "Dataplex LookupEntryLinks returned an unexpected page object "
         "without 'entry_links'; refusing to emit a partial ontology."
     )
-  return _plain_page_items("LookupEntryLinks", page.entry_links or ())
+  # Passed as it is: a falsy value that isn't a collection (``None``,
+  # ``0``, ``""``) is an unreadable page, not an empty one. An empty
+  # repeated field is still an iterable, so real pages read as before.
+  return _plain_page_items("LookupEntryLinks", page.entry_links)
 
 
 def _next_page_token(page: Any, tokens: set[str]) -> str:
@@ -1593,10 +1596,23 @@ def _next_page_token(page: Any, tokens: set[str]) -> str:
   before would request a page already read, again and again, so it
   raises instead.
 
+  An unset token (missing, ``None`` or empty) ends the lookup. A token
+  that is set but isn't a string can't be followed, so it raises instead
+  of being read as the last page.
+
   Raises:
-      DataplexImportError: The token is in ``tokens`` already.
+      DataplexImportError: The token is not a string, or is in ``tokens``
+          already.
   """
-  token = _field(page, "next_page_token")
+  token = _raw_field(page, "next_page_token")
+  if token is None:
+    return ""
+  if not isinstance(token, str):
+    raise DataplexImportError(
+        "Dataplex LookupEntryLinks returned a page token that is not a "
+        f"string ({type(token).__name__}); refusing to emit a partial "
+        "ontology."
+    )
   if token:
     if token in tokens:
       raise DataplexImportError(

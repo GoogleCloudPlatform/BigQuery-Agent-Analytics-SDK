@@ -4187,6 +4187,75 @@ def test_unreadable_lookup_results_fail_the_import(catalog, problem):
   assert "LookupEntryLinks" in str(info.value)
 
 
+def _pager_of(page):
+  return _ListCatalogClient(_PagesPager([page]))
+
+
+def _raw(page):
+  return _ListCatalogClient(page)
+
+
+_MALFORMED_ENTRY_LINKS = [None, 0, False, "", b"", {}]
+_MALFORMED_PAGE_TOKENS = [b"more", 7, ["more"]]
+
+
+@pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
+@pytest.mark.parametrize(
+    "entry_links", _MALFORMED_ENTRY_LINKS, ids=lambda v: repr(v)
+)
+def test_falsy_non_collection_entry_links_fail_the_import(wrap, entry_links):
+  """A page's ``entry_links`` that is present but not a collection fails
+  the lookup, even when it is falsy: it is not read as an empty page."""
+  catalog = wrap(FakeLinksResponse(entry_links=entry_links))
+
+  with pytest.raises(DataplexImportError, match="not a collection of items"):
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_links=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+
+
+@pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
+@pytest.mark.parametrize("token", _MALFORMED_PAGE_TOKENS, ids=repr)
+def test_non_string_page_tokens_fail_the_import(wrap, token):
+  """A ``next_page_token`` that is set but not a string fails the lookup
+  instead of being read as the last page."""
+  catalog = wrap(FakeLinksResponse(entry_links=[], next_page_token=token))
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_links=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+  assert str(info.value) == (
+      "Dataplex LookupEntryLinks returned a page token that is not a "
+      f"string ({type(token).__name__}); refusing to emit a partial "
+      "ontology."
+  )
+
+
+@pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
+def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap):
+  """An unset token (``None``, as a plain mapping reads a missing key) is
+  the last page, like an empty one."""
+  catalog = wrap(
+      FakeLinksResponse(entry_links=[], next_page_token=None)  # type: ignore[arg-type]
+  )
+
+  import_dataplex_glossary(
+      _GLOSSARY,
+      include_links=True,
+      glossary_client=_links_glossary_client(),
+      catalog_client=catalog,
+  )
+  assert catalog.calls
+  assert not any("page_token" in call for call in catalog.calls)
+
+
 @pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
 @pytest.mark.parametrize(
     "count", [0, 1, 10], ids=["empty_pages", "one_link", "full_pages"]
