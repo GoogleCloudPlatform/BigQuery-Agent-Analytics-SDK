@@ -1,0 +1,277 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import assert from "node:assert/strict";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { mockDashboard } from "../src/mock.js";
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+let bundle;
+
+async function appBundle() {
+  if (!bundle) {
+    const result = await build({
+      absWorkingDir: root,
+      entryPoints: ["src/mcp-app.ts"],
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      write: false,
+      loader: { ".css": "empty" },
+      alias: { "@modelcontextprotocol/ext-apps": path.join(root, "tests/ext-apps-stub.ts") },
+    });
+    bundle = result.outputFiles[0].text;
+  }
+  return bundle;
+}
+
+class ClassList {
+  #names = new Set();
+  add(...names) { names.filter(Boolean).forEach((name) => this.#names.add(name)); }
+  remove(...names) { names.forEach((name) => this.#names.delete(name)); }
+  contains(name) { return this.#names.has(name); }
+  toString() { return [...this.#names].join(" "); }
+}
+
+function matches(node, selector) {
+  if (selector.startsWith(".")) return node.classList.contains(selector.slice(1));
+  if (selector.startsWith("#")) return node.id === selector.slice(1);
+  const attr = selector.match(/^([a-z0-9-]+)?\[([^=]+)="([^"]+)"\]$/i);
+  if (attr) return (!attr[1] || node.tagName === attr[1].toUpperCase()) && node.getAttribute(attr[2]) === attr[3];
+  return node.tagName === selector.toUpperCase();
+}
+
+class NodeElement {
+  constructor(tag, text = "") {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentElement = null;
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.classList = new ClassList();
+    this.style = {};
+    this.dataset = {};
+    this.hidden = false;
+    this.clientWidth = 800;
+    this._text = text;
+    this._value = "";
+  }
+  get id() { return this.getAttribute("id") ?? ""; }
+  set id(value) { this.setAttribute("id", value); }
+  get className() { return this.classList.toString(); }
+  set className(value) {
+    this.classList = new ClassList();
+    String(value ?? "").split(/\s+/).filter(Boolean).forEach((name) => this.classList.add(name));
+  }
+  get textContent() { return this.children.length ? this.children.map((child) => child.textContent).join("") : this._text; }
+  set textContent(value) { this.replaceChildren(); this._text = String(value ?? ""); }
+  get options() { return this.children; }
+  get value() { return this._value; }
+  set value(value) { this._value = String(value ?? ""); }
+  appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
+  replaceChildren(...children) {
+    this.children.forEach((child) => { child.parentElement = null; });
+    this.children = [];
+    this._text = "";
+    children.forEach((child) => this.appendChild(child));
+  }
+  remove() {
+    if (!this.parentElement) return;
+    this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+    this.parentElement = null;
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === "class") this.className = value;
+    if (name.startsWith("data-")) this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(value);
+  }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  addEventListener(type, listener) {
+    const listeners = this.listeners.get(type) ?? [];
+    listeners.push(listener);
+    this.listeners.set(type, listeners);
+  }
+  dispatchEvent(event) {
+    event.target = this;
+    for (const listener of this.listeners.get(event.type) ?? []) listener.call(this, event);
+    return true;
+  }
+  click() { this.dispatchEvent({ type: "click" }); }
+  focus() { globalThis.document.activeElement = this; }
+  closest(selector) {
+    for (let node = this; node; node = node.parentElement) if (matches(node, selector)) return node;
+    return null;
+  }
+  querySelectorAll(selector) {
+    const found = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (matches(child, selector)) found.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 800, bottom: 240, width: 800, height: 240 }; }
+  scrollIntoView() {}
+}
+
+function makeEnvironment({ hash, embedded = false, fetchImpl }) {
+  const body = new NodeElement("body");
+  const required = new Map();
+  for (const id of ["view", "tabs", "scope-note", "status-note", "f-range", "f-agent", "pulse-wrap", "pulse", "foot-note", "tooltip"]) {
+    const node = new NodeElement(id === "f-range" || id === "f-agent" ? "select" : "div");
+    node.id = id;
+    body.appendChild(node);
+    required.set(id, node);
+  }
+  for (const value of ["24", "72", "168", "720", "2160"]) {
+    const option = new NodeElement("option", value);
+    option.value = value;
+    required.get("f-range").appendChild(option);
+  }
+  required.get("f-range").value = "168";
+  const all = new NodeElement("option", "All agents");
+  all.value = "";
+  required.get("f-agent").appendChild(all);
+
+  const document = {
+    body,
+    activeElement: body,
+    createElement: (tag) => new NodeElement(tag),
+    createElementNS: (_namespace, tag) => new NodeElement(tag),
+    createTextNode: (text) => new NodeElement("#text", String(text)),
+    getElementById: (id) => body.querySelector(`#${id}`),
+    querySelector: (selector) => body.querySelector(selector),
+    querySelectorAll: (selector) => body.querySelectorAll(selector),
+  };
+  const listeners = new Map();
+  const location = { hash, protocol: "https:" };
+  const window = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    addEventListener(type, listener) {
+      const current = listeners.get(type) ?? [];
+      current.push(listener);
+      listeners.set(type, current);
+    },
+  };
+  window.parent = embedded ? {} : window;
+  const history = {
+    replaceState(_state, _unused, nextHash) { location.hash = String(nextHash); },
+  };
+
+  Object.assign(globalThis, {
+    document,
+    window,
+    location,
+    history,
+    fetch: fetchImpl,
+    ResizeObserver: class { observe() {} },
+    CSS: { escape: (value) => String(value) },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { async writeText() {} } },
+  });
+  return { document, location, required };
+}
+
+function response(status, body) {
+  return { ok: status >= 200 && status < 300, status, async json() { return body; } };
+}
+
+function findButton(root, label) {
+  return root.querySelectorAll("button").find((button) => button.textContent === label);
+}
+
+async function mount(options) {
+  delete globalThis.__mountedApp;
+  delete globalThis.__callServerTool;
+  const environment = makeEnvironment(options);
+  const source = await appBundle();
+  await import(`data:text/javascript;base64,${Buffer.from(`${source}\n// mount ${Math.random()}`).toString("base64")}`);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return environment;
+}
+
+test("mounted Explore remains usable after dashboard 503 and a range change", async () => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          window: { start: "2026-12-21T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+        },
+      });
+    },
+  });
+
+  assert.ok(findButton(env.required.get("view"), "Run query"), "Explore controls render during the initial 503");
+  const range = env.required.get("f-range");
+  range.value = "24";
+  range.dispatchEvent({ type: "change" });
+  const run = findButton(env.required.get("view"), "Run query");
+  assert.ok(run, "range changes must not replace Explore with Waiting for data");
+  run.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(requests.some((url) => url.startsWith("api/widget?") && url.includes("time_range_hours=24")));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test("mounted unresolved standalone agent changes do not pin the placeholder range", async () => {
+  const env = await mount({
+    hash: "#view=traces&agent=reviewer",
+    fetchImpl: async () => response(503, { error: "temporarily unavailable" }),
+  });
+
+  const agent = env.required.get("f-agent");
+  agent.value = "";
+  agent.dispatchEvent({ type: "change" });
+  assert.equal(env.location.hash, "#view=traces", "the unresolved 168-hour placeholder must be omitted");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test("mounted embedded host push clears pending agent and adopts the host agent", async () => {
+  const env = await mount({
+    hash: "#view=traces&agent=stale-agent",
+    embedded: true,
+    fetchImpl: async () => { throw new Error("unexpected HTTP request"); },
+  });
+  const pushed = mockDashboard(
+    new Date("2026-12-21T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+    "host-agent",
+  );
+  pushed.agentsList = ["other-agent"];
+  globalThis.__mountedApp.ontoolresult({ structuredContent: { data: pushed } });
+
+  const agent = env.required.get("f-agent");
+  assert.equal(agent.value, "host-agent");
+  assert.deepEqual(agent.options.map((option) => option.value), ["", "other-agent", "host-agent"]);
+  assert.ok(!agent.options.some((option) => option.value === "stale-agent"));
+});

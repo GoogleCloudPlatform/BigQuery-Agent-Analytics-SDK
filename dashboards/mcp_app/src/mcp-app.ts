@@ -1585,7 +1585,10 @@ function syncHash(): void {
   if (embedded) return; // hash state is for shareable browser URLs
   const q = new URLSearchParams();
   q.set("view", currentView);
-  q.set("range", rangeEl.value);
+  // Before the first dashboard response, the preset is only a display
+  // placeholder. Do not turn it into an explicit share-link scope unless the
+  // user chose it; the server may have a different configured default.
+  if (rangeTouched || data != null) q.set("range", rangeEl.value);
   if (agentEl.value) q.set("agent", agentEl.value);
   syncingHash = true;
   history.replaceState(null, "", `#${q}`);
@@ -1705,7 +1708,7 @@ function renderView(): void {
     return;
   }
   if (traceFocus) traceFocus = false; // the focused trace is gone — fall through
-  if (!data && !(currentView === "explore" && explore.result) && currentView !== "ask" && currentView !== "traces") {
+  if (!data && currentView !== "explore" && currentView !== "ask" && currentView !== "traces") {
     mainEl.appendChild(el("div", "empty", "Waiting for data…"));
     renderTraceCard(mainEl); // #4(r9): a pushed waterfall must not be hidden by a failed refresh
     return;
@@ -2488,6 +2491,10 @@ if (embedded) {
       inflightAbort?.abort();
       embeddedRefreshQueued = false; // #4(r11): the host result IS the rerun
       invalidateTrace();
+      // The host push is newer than a queued share-link/widget scope. Clear
+      // that transient intent before setData adopts meta.agent and exposes it
+      // in the selector (including agents absent from agentsList).
+      pendingAgent = undefined;
       setData(d);
     }
   };
