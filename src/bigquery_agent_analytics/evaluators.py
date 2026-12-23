@@ -610,7 +610,8 @@ SELECT
   session_id,
   trace_text,
   final_response,
-  ml_generate_text_llm_result AS evaluation
+  ml_generate_text_llm_result AS evaluation,
+  ml_generate_text_status AS gen_status
 FROM ML.GENERATE_TEXT(
   MODEL `{model}`,
   (
