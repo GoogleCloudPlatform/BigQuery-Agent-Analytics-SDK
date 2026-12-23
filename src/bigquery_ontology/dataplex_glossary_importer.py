@@ -230,8 +230,9 @@ class CatalogServiceClientProtocol(Protocol):
   called with a single ``request`` mapping. It may return a GAPIC pager,
   a ``LookupEntryLinksResponse`` (whose ``next_page_token`` is then
   followed), or a plain collection of entry links. A response's
-  ``entry_links`` must be an iterable, empty for a page with no links;
-  ``None`` fails the import as an unreadable page.
+  ``entry_links`` must be a collection of links (a list, tuple or
+  repeated field; not a string, bytes or mapping), empty for a page with
+  no links; ``None`` fails the import as an unreadable page.
   """
 
   def lookup_entry_links(self, request: Any = None, **kwargs: Any) -> Any:
@@ -1648,8 +1649,9 @@ def _entry_link_pages(
 
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
-          ``entry_links``, a page token repeats, or the result is not a
-          collection of links.
+          ``entry_links`` or its ``entry_links`` is not a collection of
+          links, a page token repeats or is set but isn't a string, or the
+          result is not a collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
   tokens: set[str] = set()

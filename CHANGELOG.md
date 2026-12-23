@@ -77,7 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   page, and a `next_page_token` that is set but isn't a string (bytes, a
   number) was read as the last page, so the import could exit 0 with the
   links read so far. Both now fail the import as unreadable pages. Real
-  SDK responses are read as before.
+  SDK responses are read as before; a custom `catalog_client` that
+  returns `entry_links=None` for a page with no links should return `[]`.
 
 - **`gm import-dataplex-glossary` names the term and location of a
   failed entry-link lookup (#833)** — A client failure or an unreadable
