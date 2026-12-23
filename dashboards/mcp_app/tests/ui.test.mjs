@@ -2814,6 +2814,170 @@ test("behavioral: concurrent empty-note 401 preserves active Retry-After notice 
   }
 });
 
+test("behavioral: successful login after concurrent Traces 200 advances authEpoch so pre-cookie dashboard 401 retries without reopening Sign-in (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const dash72h = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+  const slowTraces200 = makeDeferred();
+  const loginDeferred = makeDeferred();
+  const preCookieDash401 = makeDeferred();
+  const askDeferred = makeDeferred();
+  let dash72Calls = 0;
+
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
+      if (u === "api/traces?time_range_hours=24") return makeResponse(200, { data: [] });
+      if (u === "api/dashboard?time_range_hours=72") {
+        dash72Calls++;
+        if (dash72Calls === 1) return makeResponse(401, { error: "Unauthorized" });
+        if (dash72Calls === 2) return preCookieDash401.promise;
+        return makeResponse(200, { data: dash72h });
+      }
+      if (u === "api/traces?time_range_hours=72") return slowTraces200.promise;
+      if (u === "auth/login") return loginDeferred.promise;
+      if (u === "api/ask") return askDeferred.promise;
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+
+    // Navigate to 72h: dashboard returns 401 (opens Sign-in at epoch 0) while slow Traces stays in flight
+    app.navigateHash("#view=traces&range=72");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(dash72Calls, 1);
+    assert.match(app.viewEl.textContent, /this dashboard requires an access token/);
+
+    // User submits valid token (POST /auth/login stays in flight)
+    const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+    pw.value = "valid-token";
+    pw.dispatchEvent({ type: "input" });
+    pw.dispatchEvent({ type: "keydown", key: "Enter" });
+    await flushMicrotasks();
+
+    // Slow Traces 200 arrives first: closes Sign-in (epoch 0 -> 1) and triggers pre-cookie refresh #2 at epoch 1
+    slowTraces200.resolve(makeResponse(200, { data: [] }));
+    await flushMicrotasks();
+    assert.equal(dash72Calls, 2);
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+    // User also starts an Ask query after Sign-in closed (must NOT be disturbed by login 204)
+    walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+    await flushMicrotasks();
+    const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+    askInput.value = "top errors?";
+    askInput.dispatchEvent({ type: "input" });
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /Analyzing…/);
+
+    // Login 204 lands: prompt is already closed, so it must advance authEpoch (1 -> 2) without aborting Ask
+    loginDeferred.resolve(makeResponse(204, null));
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /Analyzing…/, "late login 204 must not abort in-flight Ask when prompt already closed");
+
+    // Pre-cookie refresh #2 (reqEpoch 1) now returns 401 -> must be treated as stale and retry (#3 -> 200), NOT reopen Sign-in
+    preCookieDash401.resolve(makeResponse(401, { error: "Unauthorized" }));
+    await flushMicrotasks();
+    assert.equal(dash72Calls, 3, "stale pre-cookie dashboard 401 must retry with the new session cookie");
+    assert.ok(
+      !app.viewEl.textContent.includes("this dashboard requires an access token"),
+      "newly signed-in user must NOT be sent back to Sign-in by a pre-cookie dashboard 401",
+    );
+    assert.match(app.scopeEl.textContent, /last 3 days/);
+
+    // In-flight Ask completes undisturbed
+    askDeferred.resolve(
+      makeResponse(200, {
+        data: { question: "top errors?", answer: "None", steps: [], sql: null, schema: [], rows: [], followups: [] },
+      }),
+    );
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /None/);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: delayed Traces 401 after cached-dashboard 429 banner preserves unexpired Retry-After deadline on Sign-in (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const throttleBody = { error: "Too many failed authentication attempts — retry shortly." };
+  const delayedTraces401 = makeDeferred();
+
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
+      if (u === "api/traces?time_range_hours=24") return makeResponse(200, { data: [] });
+      if (u === "api/dashboard?time_range_hours=72") return makeResponse(429, throttleBody, { "retry-after": "45" });
+      if (u === "api/traces?time_range_hours=72") return delayedTraces401.promise;
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    app.navigateHash("#view=traces&range=72");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.match(app.statusEl.textContent, /retry in 45s/, "cached dashboard 429 must paint Retry-After banner");
+    assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+    // Delayed Traces 401 opens Sign-in and clears statusEl -> Sign-in must carry over the remaining Retry-After guidance
+    delayedTraces401.resolve(makeResponse(401, { error: "Unauthorized" }));
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /this dashboard requires an access token/);
+    assert.equal(app.statusEl.textContent, "");
+    assert.match(
+      app.viewEl.textContent,
+      /retry in 4[0-5]s/,
+      "Sign-in opened after a 429 banner must preserve the unexpired Retry-After deadline",
+    );
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: explicit empty #range= on hashchange keeps current window like other invalid explicit values (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const dash72h = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+  const dashCalls = [];
+
+  const app = bootStandaloneApp({
+    hash: "#view=overview&range=72",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard")) {
+        dashCalls.push(u);
+        return makeResponse(200, { data: dash72h });
+      }
+      if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.equal(app.rangeEl.value, "72");
+    assert.equal(dashCalls.length, 1);
+
+    // Explicit empty #range= must keep 72h (not reset to Server default)
+    app.navigateHash("#view=traces&range=");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.rangeEl.value, "72", "explicit empty #range= must keep the current window");
+    assert.equal(dashCalls.length, 1, "explicit empty #range= must not trigger a server-default reload");
+
+    // Truly omitted range still resets a user-picked range to Server default
+    app.navigateHash("#view=traces");
+    await flushMicrotasks();
+    assert.equal(app.rangeEl.value, "", "omitted range must still reset a user-picked range to Server default");
+  } finally {
+    app.cleanup();
+  }
+});
+
 test("strict Ask rejection omits result-bearing step titles in both serialized payload and rendered card (#636)", () => {
   const scope = { startIso: "2026-08-06T00:00:00Z", endIso: "2026-08-07T00:00:00Z", agent: "billing" };
   const unscoped = {

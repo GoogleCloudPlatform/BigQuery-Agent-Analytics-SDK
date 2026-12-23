@@ -149,10 +149,14 @@ export function isAuthThrottleMessage(message: string): boolean {
   return /too many failed (?:authentication|login) attempts/i.test(message);
 }
 
+export function parseRetryAfterSec(retryAfterHeader?: string | null): number | null {
+  const parsed = retryAfterHeader != null ? Number(retryAfterHeader.trim()) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : null;
+}
+
 export function authFailureNote(status: number, bodyError?: string | null, retryAfterHeader?: string | null): string {
   if (status === 429) {
-    const parsed = retryAfterHeader != null ? Number(retryAfterHeader.trim()) : NaN;
-    const sec = Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : null;
+    const sec = parseRetryAfterSec(retryAfterHeader);
     const base = (bodyError ?? "").trim() || "Too many failed authentication attempts.";
     if (sec != null) {
       const stem = base.replace(/[\s.—-]*retry shortly[\s.—-]*$/i, "").replace(/[\s.—-]+$/, "");

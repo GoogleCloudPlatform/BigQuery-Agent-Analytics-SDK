@@ -50,7 +50,9 @@ function authHeaders(): Record<string, string> {
   return {}; // the HttpOnly cookie rides along automatically
 }
 
-async function loginWithToken(token: string): Promise<{ ok: boolean; error?: string }> {
+async function loginWithToken(
+  token: string,
+): Promise<{ ok: boolean; error?: string; status?: number; retryAfter?: string | null; rawError?: string }> {
   const res = await fetch("auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -58,9 +60,14 @@ async function loginWithToken(token: string): Promise<{ ok: boolean; error?: str
   });
   if (res.ok) return { ok: true };
   const body: any = await res.json().catch(() => null);
+  const retryAfter = res.headers.get("retry-after");
+  const rawError = typeof body?.error === "string" ? body.error : "";
   return {
     ok: false,
-    error: authFailureNote(res.status, body?.error, res.headers.get("retry-after")),
+    status: res.status,
+    retryAfter,
+    rawError,
+    error: authFailureNote(res.status, body?.error, retryAfter),
   };
 }
 
@@ -77,7 +84,8 @@ class HttpError extends Error {
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
   bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
-  authFailureNote, classifyStandaloneAuthFailure, applyStandaloneLoginSuccess,
+  authFailureNote, isAuthThrottleMessage, parseRetryAfterSec,
+  classifyStandaloneAuthFailure, applyStandaloneLoginSuccess,
   applyStandaloneDashboardSuccess, applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
   canOpenLoginPromptForEpoch, shouldDeferStandaloneTracesFetch, resolveStandaloneQueryHours,
   resolveHashAgentUpdate,
@@ -1445,7 +1453,10 @@ async function fetchTracesList(force = false, staleRetried = false): Promise<voi
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
     const wasGated = authState.authRequired;
-    if (wasGated) loginDraft = "";
+    if (wasGated) {
+      loginDraft = "";
+      clearAuthThrottleDeadline();
+    }
     applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = key;
@@ -1695,6 +1706,30 @@ const authState: StandaloneAuthState = {
   dashboardLoadStatus: !embedded && location.protocol.startsWith("http") ? "pending" : "loaded",
 };
 
+let authThrottleUntilMs = 0;
+let authThrottleBaseMsg = "";
+
+function recordAuthThrottleDeadline(detail: string, retryAfter: string | null): void {
+  const sec = parseRetryAfterSec(retryAfter);
+  if (sec == null) return;
+  const until = Date.now() + sec * 1000;
+  if (until > authThrottleUntilMs) {
+    authThrottleUntilMs = until;
+    authThrottleBaseMsg = detail;
+  }
+}
+
+function clearAuthThrottleDeadline(): void {
+  authThrottleUntilMs = 0;
+  authThrottleBaseMsg = "";
+}
+
+function activeAuthThrottleNote(now = Date.now()): string {
+  if (authThrottleUntilMs <= now) return "";
+  const remSec = Math.max(1, Math.ceil((authThrottleUntilMs - now) / 1000));
+  return authFailureNote(429, authThrottleBaseMsg, String(remSec));
+}
+
 function handleStandaloneSecondaryAuthError(
   e: unknown,
   reqEpoch: number,
@@ -1706,6 +1741,9 @@ function handleStandaloneSecondaryAuthError(
   const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, data != null);
   if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(authState, reqEpoch)) {
     return { loginOpened: false, stale: true, message: "" };
+  }
+  if (status === 429 && isAuthThrottleMessage(detail)) {
+    recordAuthThrottleDeadline(detail, retryAfter);
   }
   if (outcome.action === "login") {
     renderLoginPrompt(outcome.note);
@@ -1814,7 +1852,7 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range) {
+  if (Object.prototype.hasOwnProperty.call(state, "range")) {
     if (state.range !== rangeEl.value && isPresetRange(state.range)) {
       clearServerDefaultOption();
       rangeEl.value = state.range;
@@ -1981,6 +2019,7 @@ function renderView(): void {
 
 function setData(d: DashboardData): void {
   if (authState.authRequired) loginDraft = "";
+  clearAuthThrottleDeadline();
   tracesFetchDebounced = false;
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
@@ -2104,8 +2143,17 @@ function renderLoginPrompt(initialNote?: string): void {
   const gen = ++loginPromptGen;
   const wasRequired = authState.authRequired;
   authState.authRequired = true;
-  if (initialNote !== undefined && (initialNote !== "" || !wasRequired)) {
-    authState.authPromptNote = initialNote;
+  const fallbackThrottle = activeAuthThrottleNote();
+  if (initialNote !== undefined) {
+    if (initialNote !== "") {
+      authState.authPromptNote = initialNote;
+    } else if (!wasRequired) {
+      authState.authPromptNote = fallbackThrottle;
+    } else if (!authState.authPromptNote && fallbackThrottle) {
+      authState.authPromptNote = fallbackThrottle;
+    }
+  } else if (!authState.authPromptNote && fallbackThrottle) {
+    authState.authPromptNote = fallbackThrottle;
   }
   statusEl.textContent = "";
   statusEl.classList.remove("error");
@@ -2129,12 +2177,26 @@ function renderLoginPrompt(initialNote?: string): void {
     loginInflight = true;
     btn.disabled = true;
     try {
-      const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
+      const res = await loginWithToken(input.value).catch(() => ({
+        ok: false as const,
+        error: "Sign-in request failed — try again.",
+        status: undefined,
+        retryAfter: null,
+        rawError: "",
+      }));
       if (res.ok) {
         loginInflight = false;
         loginDraft = "";
         input.value = "";
-        if (!authState.authRequired) return;
+        clearAuthThrottleDeadline();
+        if (!authState.authRequired) {
+          // Even if an earlier 200 already closed Sign-in (and may have launched
+          // a pre-cookie refresh), advance authEpoch so any stale pre-cookie 401
+          // retries with the new session instead of reopening Sign-in.
+          authState.authEpoch++;
+          authState.authPromptNote = "";
+          return;
+        }
         applyStandaloneLoginSuccess(authState, hasKnownWindow());
         resetStandaloneInflightAfterLogin();
         renderView();
@@ -2142,6 +2204,9 @@ function renderLoginPrompt(initialNote?: string): void {
       } else {
         loginInflight = false;
         if (!authState.authRequired) return;
+        if (res.status === 429 && isAuthThrottleMessage(res.rawError ?? "")) {
+          recordAuthThrottleDeadline(res.rawError ?? "", res.retryAfter ?? null);
+        }
         authState.authPromptNote = res.error ?? "Invalid token — try again.";
         if (gen === loginPromptGen) {
           btn.disabled = false;
@@ -2253,6 +2318,9 @@ async function refresh(staleRetried = false): Promise<void> {
           statusEl.classList.remove("error");
         }
         return;
+      }
+      if (status === 429 && isAuthThrottleMessage(detail)) {
+        recordAuthThrottleDeadline(detail, retryAfter);
       }
       if (outcome.action === "login") {
         renderLoginPrompt(outcome.note);
