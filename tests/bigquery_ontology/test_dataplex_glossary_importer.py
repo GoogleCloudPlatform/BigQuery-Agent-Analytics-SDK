@@ -4240,7 +4240,7 @@ def test_non_string_page_tokens_fail_the_import(wrap, token):
         catalog_client=catalog,
     )
   assert str(info.value) == (
-      "Dataplex LookupEntryLinks returned a page token that is not a "
+      f"{_lookup_failure('churn')} returned a page token that is not a "
       f"string ({type(token).__name__}); refusing to emit a partial "
       "ontology."
   )
@@ -4269,6 +4269,38 @@ def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap, response):
   )
   assert catalog.calls
   assert not any("page_token" in call for call in catalog.calls)
+
+
+@pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
+def test_an_empty_page_with_a_token_is_followed_to_the_next_page(
+    raw_responses,
+):
+  """An empty page that still has a ``next_page_token`` is not the last
+  page: the links on the page after it are read."""
+  links = _definitions("churn", 2)
+  first_page = FakeLinksResponse(entry_links=[], next_page_token="page-2")
+  second_page = FakeLinksResponse(links)
+
+  def lookup(request):
+    if request["entry"] != _term_entry("churn"):
+      return FakeLinksResponse() if raw_responses else _PagesPager([])
+    if not raw_responses:
+      return _PagesPager([first_page, second_page])
+    return second_page if "page_token" in request else first_page
+
+  result = import_dataplex_glossary(
+      _GLOSSARY,
+      include_definitions=True,
+      glossary_client=_links_glossary_client(),
+      catalog_client=_ListCatalogClient(lookup),
+  )
+
+  assert result == _map_links(
+      include_links=False,
+      include_definitions=True,
+      links=links,
+      link_locations=[_LOCATION],
+  )
 
 
 _MALFORMED_SECOND_PAGES = [
@@ -4449,8 +4481,9 @@ def test_unreadable_lookup_pages_name_the_term_and_the_location_searched():
     )
 
   assert str(info.value) == (
-      f"{_lookup_failure('churn', 'us')} returned a page that is not a "
-      "collection of items; refusing to emit a partial ontology."
+      f"{_lookup_failure('churn', 'us')} returned a page whose "
+      "'entry_links' is not a collection of items; refusing to emit a "
+      "partial ontology."
   )
   assert isinstance(info.value.__cause__, DataplexImportError)
 

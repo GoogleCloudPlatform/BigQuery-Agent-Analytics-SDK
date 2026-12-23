@@ -229,7 +229,9 @@ class CatalogServiceClientProtocol(Protocol):
   ``lookup_entry_links`` (google-cloud-dataplex 2.17.0 or later) is
   called with a single ``request`` mapping. It may return a GAPIC pager,
   a ``LookupEntryLinksResponse`` (whose ``next_page_token`` is then
-  followed), or a plain collection of entry links.
+  followed), or a plain collection of entry links. A response's
+  ``entry_links`` must be an iterable, empty for a page with no links;
+  ``None`` fails the import as an unreadable page.
   """
 
   def lookup_entry_links(self, request: Any = None, **kwargs: Any) -> Any:
@@ -1586,7 +1588,13 @@ def _page_entry_links(page: Any) -> Iterable[Any]:
   # Passed as it is: a falsy value that isn't a collection (``None``,
   # ``0``, ``""``) is an unreadable page, not an empty one. An empty
   # repeated field is still an iterable, so real pages read as before.
-  return _plain_page_items("LookupEntryLinks", page.entry_links)
+  try:
+    return _plain_page_items("LookupEntryLinks", page.entry_links)
+  except DataplexImportError:
+    raise DataplexImportError(
+        "Dataplex LookupEntryLinks returned a page whose 'entry_links' is "
+        "not a collection of items; refusing to emit a partial ontology."
+    ) from None
 
 
 def _next_page_token(page: Any, tokens: set[str]) -> str:
