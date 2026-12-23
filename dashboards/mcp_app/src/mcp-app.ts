@@ -765,6 +765,9 @@ const explore: ExploreState = {
 // #8: only the most recent Estimate/Run may publish into explore state — a
 // slow older response must never overwrite a newer selection's results.
 let exploreOpSeq = 0;
+// The window sent by the current/last Explore operation. null is the
+// unresolved standalone default; undefined means no scoped operation exists.
+let exploreWindowHours: number | null | undefined;
 
 function exploreSpecChanged(): void {
   exploreOpSeq++; // cancels any in-flight op's right to publish
@@ -773,6 +776,7 @@ function exploreSpecChanged(): void {
   explore.estimate = null;
   explore.result = null;
   explore.note = ""; // #6(r10): a superseded op must not leave "Running..." behind
+  exploreWindowHours = undefined;
 }
 
 // #9/#21: the effective window can differ from the preset control (e.g. a
@@ -783,12 +787,30 @@ function currentHours(): number {
   return effectiveHours ?? Number(rangeEl.value);
 }
 
+function windowScopeText(hours: number): string {
+  return `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`}`;
+}
+
 // Before the first standalone dashboard response, the selected 168-hour UI
 // preset is only a placeholder. Omit the window so /api/widget uses the same
 // configured default as /api/dashboard. An explicit range choice or loaded
 // dashboard makes the window authoritative.
 function standaloneQueryHours(): number | null {
+  if (effectiveHours != null) return effectiveHours;
   return resolveStandaloneTimeRange(rangeTouched, data != null, currentHours());
+}
+
+function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
+  if (!window?.start || !window?.end) return;
+  const hours = Math.round((Date.parse(window.end) - Date.parse(window.start)) / 3_600_000);
+  if (!Number.isInteger(hours) || hours <= 0) return;
+  if ([...rangeEl.options].some((o) => o.value === String(hours))) {
+    rangeEl.value = String(hours);
+    effectiveHours = null;
+    if (!embedded) rangeTouched = true;
+  } else {
+    effectiveHours = hours;
+  }
 }
 
 // #1(r24): the ACTIVE agent scope — a pending share-link/host agent outranks
@@ -830,6 +852,7 @@ function dispatchWidgetAction(action: () => Promise<void>): void {
 
 async function runWidget(dryRun: boolean): Promise<WidgetResult> {
   const hours = embedded ? currentHours() : standaloneQueryHours();
+  exploreWindowHours = hours;
   const s = explore.spec;
   const args: Record<string, unknown> = {
     measure: s.measure,
@@ -1038,6 +1061,11 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       const result = await runWidget(false);
       if (op !== exploreOpSeq) return; // superseded
       explore.result = result;
+      if (result.window?.start && result.window?.end) {
+        adoptWidgetWindow(result.window);
+        exploreWindowHours = currentHours();
+      }
+      syncHash();
       explore.note = "";
     } catch (e) {
       if (op !== exploreOpSeq) return;
@@ -1079,7 +1107,14 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   const fmt = widgetValueFmt(r.spec.measure);
   const title = `${WIDGET_MEASURES[r.spec.measure]?.label ?? r.spec.measure} by ${WIDGET_DIMENSIONS[r.spec.dimension]?.label ?? r.spec.dimension}`;
   const gran: "hour" | "day" = r.spec.granularity ?? "day";
-  const chart = chartCard(title, r.bytes_processed != null ? `${(r.bytes_processed / 1e6).toFixed(1)} MB scanned` : null, [], "full", {
+  const resultHours = r.window?.start && r.window?.end
+    ? Math.round((Date.parse(r.window.end) - Date.parse(r.window.start)) / 3_600_000)
+    : null;
+  const captions = [
+    resultHours != null && resultHours > 0 ? `Window: ${windowScopeText(resultHours)}` : null,
+    r.bytes_processed != null ? `${(r.bytes_processed / 1e6).toFixed(1)} MB scanned` : null,
+  ].filter((caption): caption is string => caption != null);
+  const chart = chartCard(title, captions.length ? captions.join(" · ") : null, [], "full", {
     filename: "widget.csv",
     get: () => ({
       head: [r.spec.dimension, r.spec.measure],
@@ -1588,7 +1623,7 @@ function syncHash(): void {
   // Before the first dashboard response, the preset is only a display
   // placeholder. Do not turn it into an explicit share-link scope unless the
   // user chose it; the server may have a different configured default.
-  if (rangeTouched || data != null) q.set("range", rangeEl.value);
+  if ((rangeTouched || data != null) && effectiveHours == null) q.set("range", String(currentHours()));
   if (agentEl.value) q.set("agent", agentEl.value);
   syncingHash = true;
   history.replaceState(null, "", `#${q}`);
@@ -1608,11 +1643,14 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range && state.range !== rangeEl.value && [...rangeEl.options].some((o) => o.value === state.range)) {
-    rangeEl.value = state.range;
-    rangeTouched = true;
-    effectiveHours = null;
-    scopeChanged = true;
+  if (state.range && [...rangeEl.options].some((o) => o.value === state.range)) {
+    const unresolvedPlaceholder = data == null && !rangeTouched;
+    if (state.range !== String(currentHours()) || unresolvedPlaceholder) {
+      rangeEl.value = state.range;
+      rangeTouched = true;
+      effectiveHours = null;
+      scopeChanged = true;
+    }
   }
   const agent = state.agent ?? "";
   let pendingHashAgent: string | undefined;
@@ -1718,6 +1756,7 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
+  const previousHours = currentHours();
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
@@ -1729,12 +1768,18 @@ function setData(d: DashboardData): void {
   } else {
     effectiveHours = hours;
   }
+  const nextHours = currentHours();
+  if (
+    nextHours !== previousHours &&
+    exploreWindowHours != null &&
+    exploreWindowHours !== nextHours
+  ) exploreSpecChanged();
   scopeEl.replaceChildren();
   scopeEl.appendChild(el("span", "pill", d.meta.source === "mock" ? "sample data" : d.meta.source));
   updateScopeNotice(); // #7(r11): recomputed here AND on every Explore change
   scopeEl.appendChild(
     document.createTextNode(
-      `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`} · by ${d.meta.granularity}`,
+      `${windowScopeText(hours)} · by ${d.meta.granularity}`,
     ),
   );
   // data-freshness indicator from the newest event in the window
@@ -2441,7 +2486,9 @@ if (embedded) {
       }
       // promote the pushed scope so curated tabs match the widget; an absent
       // agent filter means ALL agents and must clear any previous selection
-      pendingAgent = payload.spec.filters?.agent ?? "";
+      const widgetAgent = payload.spec.filters?.agent ?? "";
+      pendingAgent = widgetAgent;
+      setAgentSelectOptions(agentEl, data?.agentsList ?? [], widgetAgent);
       currentView = "explore";
       renderTabs();
       renderView();

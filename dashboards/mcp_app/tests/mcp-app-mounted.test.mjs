@@ -173,6 +173,10 @@ function makeEnvironment({ hash, embedded = false, fetchImpl }) {
       current.push(listener);
       listeners.set(type, current);
     },
+    dispatchEvent(event) {
+      for (const listener of listeners.get(event.type) ?? []) listener.call(this, event);
+      return true;
+    },
   };
   window.parent = embedded ? {} : window;
   const history = {
@@ -188,15 +192,22 @@ function makeEnvironment({ hash, embedded = false, fetchImpl }) {
     ResizeObserver: class { observe() {} },
     CSS: { escape: (value) => String(value) },
   });
+  const clipboardWrites = [];
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
-    value: { clipboard: { async writeText() {} } },
+    value: { clipboard: { async writeText(value) { clipboardWrites.push(String(value)); } } },
   });
-  return { document, location, required };
+  return { clipboardWrites, document, location, required, window };
 }
 
 function response(status, body) {
   return { ok: status >= 200 && status < 300, status, async json() { return body; } };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 function findButton(root, label) {
@@ -277,6 +288,211 @@ test("mounted Explore remains usable after dashboard 503 and a range change", as
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
+test("mounted hash navigation makes an explicit placeholder range authoritative during a 503", async (t) => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          window: { start: "2026-12-15T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  env.location.hash = "#view=explore&range=168";
+  env.window.dispatchEvent({ type: "hashchange" });
+  const run = findButton(env.required.get("view"), "Run query");
+  assert.ok(run);
+  run.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.ok(
+    requests.some((url) => url.startsWith("api/widget?") && url.includes("time_range_hours=168")),
+    "an explicit range=168 navigation must not be treated as the unresolved placeholder",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test("mounted view-only hash navigation does not rescope an already loaded preset", async (t) => {
+  const requests = [];
+  const dashboard = mockDashboard(
+    new Date("2026-12-15T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "day",
+  );
+  const env = await mount({
+    hash: "#view=overview",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(200, { data: dashboard });
+      return response(200, { data: [] });
+    },
+  });
+  t.after(env.restore);
+
+  assert.equal(requests.filter((url) => url.startsWith("api/dashboard")).length, 1);
+  env.location.hash = "#view=traces&range=168";
+  env.window.dispatchEvent({ type: "hashchange" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  assert.equal(
+    requests.filter((url) => url.startsWith("api/dashboard")).length,
+    1,
+    "changing only the view must not refresh the dashboard scope",
+  );
+});
+
+test("mounted non-preset dashboard window is not replaced by a view-only navigation", async (t) => {
+  const requests = [];
+  const dashboard = mockDashboard(
+    new Date("2026-12-20T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+  );
+  const env = await mount({
+    hash: "#view=overview",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(200, { data: dashboard });
+      return response(200, { data: [] });
+    },
+  });
+  t.after(env.restore);
+
+  assert.equal(env.location.hash, "#view=overview", "a non-preset effective window must not serialize the placeholder");
+  findButton(env.required.get("tabs"), "Traces").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(env.location.hash, "#view=traces");
+  assert.ok(
+    requests.some((url) => url.startsWith("api/traces?") && url.includes("time_range_hours=48")),
+    "the view-only navigation must retain the effective 48-hour scope",
+  );
+});
+
+test("mounted dashboard default does not cancel an unresolved Explore query using that default", async (t) => {
+  const dashboardRequest = deferred();
+  const widgetRequest = deferred();
+  const dashboard = mockDashboard(
+    new Date("2026-12-21T00:00:00Z"),
+    new Date("2026-12-22T00:00:00Z"),
+    "hour",
+  );
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("api/dashboard")) return dashboardRequest.promise;
+      if (String(url).startsWith("api/widget?")) return widgetRequest.promise;
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  t.after(env.restore);
+
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  dashboardRequest.resolve(response(200, { data: dashboard }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  widgetRequest.resolve(response(200, {
+    data: {
+      spec: { v: 1, measure: "events", dimension: "agent", filters: {} },
+      rows: [{ dim: "kept-result", value: 1 }],
+      window: { start: "2026-12-21T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+    },
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.ok(
+    env.required.get("view").textContent.includes("kept-result"),
+    "the unresolved query result must publish when the dashboard reveals the same default window",
+  );
+});
+
+test("mounted Explore accepts a query_widget result without a window", async (t) => {
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "agent", filters: {} },
+          rows: [{ dim: "legacy-result", value: 1 }],
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.ok(env.required.get("view").textContent.includes("legacy-result"));
+  assert.ok(!env.required.get("view").textContent.includes("Query failed:"));
+});
+
+test("mounted Explore adopts the widget response window when the dashboard default is unresolved", async (t) => {
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          window: { start: "2026-12-21T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  const run = findButton(env.required.get("view"), "Run query");
+  assert.ok(run);
+  run.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(env.required.get("f-range").value, "24");
+  assert.equal(env.location.hash, "#view=explore&range=24");
+  findButton(env.required.get("view"), "Copy widget JSON").click();
+  assert.equal(JSON.parse(env.clipboardWrites.at(-1)).time_range_hours, 24);
+});
+
+test("mounted Explore shows and reuses a non-preset widget response window", async (t) => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          window: { start: "2026-12-20T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.ok(env.required.get("view").textContent.includes("Window: last 2 days"));
+
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const widgetRequests = requests.filter((url) => url.startsWith("api/widget?"));
+  assert.ok(!widgetRequests[0].includes("time_range_hours="));
+  assert.ok(widgetRequests[1].includes("time_range_hours=48"));
+});
+
 test("mounted unresolved standalone agent changes do not pin the placeholder range", async (t) => {
   const env = await mount({
     hash: "#view=traces&agent=reviewer",
@@ -288,6 +504,32 @@ test("mounted unresolved standalone agent changes do not pin the placeholder ran
   agent.value = "";
   agent.dispatchEvent({ type: "change" });
   assert.equal(env.location.hash, "#view=traces", "the unresolved 168-hour placeholder must be omitted");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test("mounted hash navigation exposes an unseen agent and scopes traces during a 503", async (t) => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, { data: [] });
+    },
+  });
+  t.after(env.restore);
+
+  env.location.hash = "#view=traces&agent=unseen-agent";
+  env.window.dispatchEvent({ type: "hashchange" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const agent = env.required.get("f-agent");
+  assert.equal(agent.value, "unseen-agent");
+  assert.deepEqual(agent.options.map((option) => option.value), ["", "unseen-agent"]);
+  assert.ok(
+    requests.some((url) => url.startsWith("api/traces?") && url.includes("agent=unseen-agent")),
+    "the initial traces request must use the pending hash agent",
+  );
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
@@ -322,4 +564,53 @@ test("mounted embedded host push clears pending agent and adopts the host agent"
   const tracesCall = toolCalls.find((call) => call.name === "list_traces");
   assert.ok(tracesCall, "host push must trigger list_traces with the adopted agent");
   assert.equal(tracesCall.arguments?.agent, "host-agent");
+});
+
+test("mounted embedded widget agent remains visible and clearable after metrics failure and range change", async (t) => {
+  const env = await mount({
+    hash: "#view=explore",
+    embedded: true,
+    fetchImpl: async () => { throw new Error("unexpected HTTP request"); },
+  });
+  t.after(env.restore);
+
+  const toolCalls = [];
+  globalThis.__callServerTool = async (call) => {
+    toolCalls.push(call);
+    if (call.name === "query_agent_metrics") throw new Error("metrics unavailable");
+    return { structuredContent: { data: [] } };
+  };
+
+  globalThis.__mountedApp.ontoolresult({
+    structuredContent: {
+      data: {
+        spec: { v: 1, measure: "events", dimension: "time", filters: { agent: "host-agent" } },
+        rows: [],
+        window: { start: "2026-12-21T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+      },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const agent = env.required.get("f-agent");
+  assert.equal(agent.value, "host-agent");
+  assert.deepEqual(agent.options.map((option) => option.value), ["", "host-agent"]);
+
+  const range = env.required.get("f-range");
+  range.value = "72";
+  range.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  findButton(env.required.get("tabs"), "Traces").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const scopedTraceCall = toolCalls.findLast((call) => call.name === "list_traces");
+  assert.equal(scopedTraceCall?.arguments?.agent, "host-agent");
+
+  agent.value = "";
+  agent.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const clearedTraceCall = toolCalls.findLast((call) => call.name === "list_traces");
+  assert.ok(clearedTraceCall);
+  assert.equal("agent" in clearedTraceCall.arguments, false);
+  await new Promise((resolve) => setTimeout(resolve, 300));
 });
