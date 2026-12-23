@@ -71,6 +71,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gm import-dataplex-glossary` names the term and location of a
+  failed entry-link lookup (#833)** — A client failure or an unreadable
+  page during `LookupEntryLinks` was reported as `Dataplex
+  LookupEntryLinks failed: ...` with no term, which is hard to trace on a
+  large glossary. The message now reads `Dataplex LookupEntryLinks for
+  term '<term resource name>' in location '<location>' ...`, like the
+  existing per-term limit error, without the page token. The client's
+  exception stays the cause and the permission or credentials hint is
+  kept.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client

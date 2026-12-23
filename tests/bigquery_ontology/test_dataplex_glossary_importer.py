@@ -3072,6 +3072,14 @@ class FakeCatalogClient:
     return FakeLinksPager(self, request, response)
 
 
+def _lookup_failure(term_id: str, location: str = _LOCATION) -> str:
+  """How a failed lookup names its term and location."""
+  return (
+      f"Dataplex LookupEntryLinks for term '{_GLOSSARY}/terms/{term_id}' "
+      f"in location '{location}'"
+  )
+
+
 def _lookup(term_id: str, link_types=None, page_size=10, page_token=None):
   """The request ``import_dataplex_glossary`` sends for one term, in the
   glossary's location (the default)."""
@@ -4212,7 +4220,7 @@ def test_a_repeated_page_token_fails_before_it_is_requested_again(
     )
 
   assert str(info.value) == (
-      "Dataplex LookupEntryLinks returned the same page token twice; "
+      f"{_lookup_failure('churn')} returned the same page token twice; "
       "refusing to emit a partial ontology."
   )
   # The first term's lookup fails on its second page, the one that
@@ -4240,7 +4248,7 @@ def test_lookup_errors_are_wrapped_with_the_iam_hint():
     )
 
   assert str(info.value).startswith(
-      "Dataplex LookupEntryLinks failed: PermissionDenied: 403"
+      f"{_lookup_failure('clv-2024')} failed: PermissionDenied: 403"
   )
   assert "roles/dataplex.catalogViewer" in str(info.value)
   assert info.value.__cause__ is denied
@@ -4264,8 +4272,64 @@ def test_errors_raised_while_paging_lookups_are_wrapped():
         catalog_client=catalog,
     )
   assert str(info.value) == (
-      "Dataplex LookupEntryLinks failed: ConnectionError: connection reset"
+      f"{_lookup_failure('ltv')} failed: ConnectionError: connection reset"
   )
+  # The page token is not part of the message.
+  assert "page_token" not in str(info.value)
+
+
+def test_lookup_failures_name_the_term_and_the_location_searched():
+  """A client failure in the second location searched names that
+  location and the term, and keeps the client's exception as the cause."""
+  reset = ConnectionError("connection reset")
+
+  def result(request):
+    if request["name"].endswith(f"/locations/{_LOCATION}"):
+      raise reset
+    return []
+
+  catalog = _ListCatalogClient(result)
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_links=True,
+        link_locations=["us", _LOCATION],
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+
+  assert str(info.value) == (
+      f"{_lookup_failure('churn', _LOCATION)} failed: "
+      "ConnectionError: connection reset"
+  )
+  assert info.value.__cause__ is reset
+  assert [call["name"].rsplit("/", 1)[-1] for call in catalog.calls] == [
+      "us",
+      _LOCATION,
+  ]
+
+
+def test_unreadable_lookup_pages_name_the_term_and_the_location_searched():
+  def result(request):
+    if request["name"].endswith("/locations/us"):
+      return FakeLinksResponse(entry_links=7)
+    return []
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_links=True,
+        link_locations=["us", _LOCATION],
+        glossary_client=_links_glossary_client(),
+        catalog_client=_ListCatalogClient(result),
+    )
+
+  assert str(info.value) == (
+      f"{_lookup_failure('churn', 'us')} returned a page that is not a "
+      "collection of items; refusing to emit a partial ontology."
+  )
+  assert isinstance(info.value.__cause__, DataplexImportError)
 
 
 @pytest.mark.parametrize(
@@ -5067,7 +5131,7 @@ def test_real_pager_repeated_page_token_fails_before_it_is_requested_again(
     )
 
   assert str(info.value) == (
-      "Dataplex LookupEntryLinks returned the same page token twice; "
+      f"{_lookup_failure('churn')} returned the same page token twice; "
       "refusing to emit a partial ontology."
   )
   assert served == ["", "same-token"]
