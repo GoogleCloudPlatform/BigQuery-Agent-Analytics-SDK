@@ -138,6 +138,14 @@ class EvaluationReport(BaseModel):
     """
     return [s for s in self.session_scores if not s.passed]
 
+  @property
+  def unevaluated_session_ids(self) -> list[str | None]:
+    """Sessions excluded by the BigQuery judge, including the NULL group."""
+    ids: list[str | None] = list(self.details.get("unevaluated_sessions", {}))
+    if self.details.get("null_session_errors"):
+      ids.append(None)
+    return ids
+
   def summary(self) -> str:
     """Returns a human-readable summary.
 
@@ -151,7 +159,7 @@ class EvaluationReport(BaseModel):
         f"  Passed: {self.passed_sessions} ({self.pass_rate:.0%})",
         f"  Failed: {self.failed_sessions}",
     ]
-    unevaluated = self.details.get("unevaluated_sessions")
+    unevaluated = self.unevaluated_session_ids
     if unevaluated:
       lines.append(f"  Unevaluated (judge error): {len(unevaluated)}")
     elif self.details.get("inference_errors", 0) > 0:

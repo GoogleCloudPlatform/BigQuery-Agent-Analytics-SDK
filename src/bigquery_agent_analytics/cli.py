@@ -37,7 +37,6 @@ Usage::
 
 from __future__ import annotations
 
-from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -690,15 +689,20 @@ def _emit_evaluate_failures(
   never just the summary header. Capped at ``max_sessions`` most-recent
   failures so CI logs stay scannable.
   """
-  unevaluated = report.details.get("unevaluated_sessions", {})
+  unevaluated = report.unevaluated_session_ids
   if unevaluated:
     typer.echo(
         f"--exit-code: {len(unevaluated)} session(s) unevaluated"
         " (judge inference error)",
         err=True,
     )
-    for sid in islice(unevaluated, max_sessions):
-      typer.echo(f"  UNEVALUATED session={escape_log_text(str(sid))}", err=True)
+    for sid in unevaluated[:max_sessions]:
+      label = (
+          "(NULL session ID)"
+          if sid is None
+          else f"session={escape_log_text(sid)}"
+      )
+      typer.echo(f"  UNEVALUATED {label}", err=True)
   elif report.details.get("inference_errors", 0) > 0:
     typer.echo(
         f"--exit-code: {report.details['inference_errors']} judge inference error(s)",

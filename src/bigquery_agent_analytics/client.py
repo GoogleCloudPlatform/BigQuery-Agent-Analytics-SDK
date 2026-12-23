@@ -2413,8 +2413,9 @@ class Client:
         EvaluationReport with per-session and aggregate scores. If a
         BigQuery judge row reports an inference error, the session is
         excluded from scoring. ``details["unevaluated_sessions"]`` maps
-        affected session IDs to criterion names, and
-        ``details["inference_errors"]`` counts errored rows. When
+        affected session IDs to criterion names. Criteria for a NULL
+        session ID are listed separately in ``details["null_session_errors"]``.
+        ``details["inference_errors"]`` counts all errored rows. When
         the API fallback expands one session into multiple identity/
         scope evaluation units, each ``SessionScore.details`` carries
         authoritative ``user_id``, ``root_agent_name``, and
@@ -4745,7 +4746,7 @@ def _merge_criterion_reports(
 
   # A failed inference on any criterion leaves the session unevaluated,
   # even if another criterion returned a valid score for it.
-  unevaluated: dict[str, list[str]] = {}
+  unevaluated: dict[str | None, list[str]] = {}
   for criterion, report in criterion_reports:
     for sid in report.details.get("row_errors", []):
       unevaluated.setdefault(sid, []).append(criterion.name)
@@ -4798,8 +4799,11 @@ def _merge_criterion_reports(
       session_scores=session_scores,
   )
   if unevaluated:
-    merged.details["unevaluated_sessions"] = unevaluated
     merged.details["inference_errors"] = sum(map(len, unevaluated.values()))
+    # JSON object keys cannot distinguish SQL NULL from the string "None".
+    if None in unevaluated:
+      merged.details["null_session_errors"] = unevaluated.pop(None)
+    merged.details["unevaluated_sessions"] = unevaluated
   return merged
 
 

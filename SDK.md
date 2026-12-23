@@ -699,6 +699,7 @@ The `details` dict on `EvaluationReport` holds operational metadata that is sepa
 |-----|------|-------------|-------------|
 | `inference_errors` | `int` | BigQuery judge row errors | Number of errored rows across all criteria |
 | `unevaluated_sessions` | `dict[str, list[str]]` | BigQuery judge row errors | Session IDs mapped to the criteria that errored |
+| `null_session_errors` | `list[str]` | BigQuery row errors with a NULL session ID | Criteria that errored for the SQL NULL group, separate from any session named `"None"` |
 | `parse_errors` | `int` | strict mode | Count of sessions with empty/unparseable LLM output |
 | `parse_error_rate` | `float` | strict mode | `parse_errors / total_sessions` |
 

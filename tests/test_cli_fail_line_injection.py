@@ -330,15 +330,22 @@ def _decoded_report(stdout, fmt):
   }
 
 
-def test_judge_error_with_null_session_id_reports_the_error(monkeypatch):
+def test_null_session_id_is_distinct_from_literal_none(monkeypatch):
   bq_client = MagicMock()
   bq_client.query.return_value.result.return_value = [
-      {"session_id": None, "gen_status": "quota"}
+      {"session_id": None, "gen_status": "quota"},
+      {"session_id": "None", "gen_status": "quota"},
   ]
 
-  result = _invoke_judge_gate(monkeypatch, "evaluate", "text", bq_client)
+  result = _invoke_judge_gate(monkeypatch, "evaluate", "json", bq_client)
 
+  details = json.loads(result.stdout)["details"]
+  assert details["inference_errors"] == 2
+  assert details["unevaluated_sessions"] == {"None": ["correctness"]}
+  assert details["null_session_errors"] == ["correctness"]
+  assert "2 session(s) unevaluated" in result.stderr
   assert "UNEVALUATED session=None" in result.stderr
+  assert "UNEVALUATED (NULL session ID)" in result.stderr
 
 
 def test_judge_gate_reports_row_count_when_session_ids_are_unavailable():
