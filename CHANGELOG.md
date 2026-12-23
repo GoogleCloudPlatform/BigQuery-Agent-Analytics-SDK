@@ -102,6 +102,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rubric's name without inheriting its threshold. `add_rubric` raises
   `ValueError` if the same name is registered twice.
 
+- **LLM judge row errors (#769)** — If `AI.GENERATE` or
+  `ML.GENERATE_TEXT` reports an inference error for a session, the judge
+  excludes the entire session from `total_sessions`, `pass_rate` and score
+  averages, even if another criterion failed its threshold. Strict mode
+  counts these errors separately from `parse_errors`. Both `evaluate` and
+  `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client
