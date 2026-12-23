@@ -93,7 +93,11 @@ class NodeElement {
   }
   remove() {
     if (!this.parentElement) return;
-    this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+    const parent = this.parentElement;
+    parent.children = parent.children.filter((child) => child !== this);
+    if (parent.tagName === "SELECT" && parent.value === this.value) {
+      parent.value = parent.children[0]?.value ?? "";
+    }
     this.parentElement = null;
   }
   setAttribute(name, value) {
@@ -134,7 +138,7 @@ class NodeElement {
   scrollIntoView() {}
 }
 
-function makeEnvironment({ hash, embedded = false, fetchImpl }) {
+function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:" }) {
   const body = new NodeElement("body");
   const required = new Map();
   for (const id of ["view", "tabs", "scope-note", "status-note", "f-range", "f-agent", "pulse-wrap", "pulse", "foot-note", "tooltip"]) {
@@ -143,12 +147,22 @@ function makeEnvironment({ hash, embedded = false, fetchImpl }) {
     body.appendChild(node);
     required.set(id, node);
   }
-  for (const value of ["24", "72", "168", "720", "2160"]) {
-    const option = new NodeElement("option", value);
+  const serverDefault = new NodeElement("option", "Server default");
+  serverDefault.id = "server-default";
+  serverDefault.value = "server-default";
+  required.get("f-range").appendChild(serverDefault);
+  for (const [value, label] of [
+    ["24", "Last 24 hours"],
+    ["72", "Last 3 days"],
+    ["168", "Last 7 days"],
+    ["720", "Last 30 days"],
+    ["2160", "Last 90 days"],
+  ]) {
+    const option = new NodeElement("option", label);
     option.value = value;
     required.get("f-range").appendChild(option);
   }
-  required.get("f-range").value = "168";
+  required.get("f-range").value = embedded ? "168" : "server-default";
   const all = new NodeElement("option", "All agents");
   all.value = "";
   required.get("f-agent").appendChild(all);
@@ -164,7 +178,7 @@ function makeEnvironment({ hash, embedded = false, fetchImpl }) {
     querySelectorAll: (selector) => body.querySelectorAll(selector),
   };
   const listeners = new Map();
-  const location = { hash, protocol: "https:" };
+  const location = { hash, protocol };
   const window = {
     innerWidth: 1024,
     innerHeight: 768,
@@ -288,6 +302,118 @@ test("mounted Explore remains usable after dashboard 503 and a range change", as
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
+test("mounted explicit hash range removes Server default during an initial 503", async (t) => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore&range=72",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          window: { start: "2026-12-19T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  const range = env.required.get("f-range");
+  assert.equal(range.value, "72");
+  assert.equal(range.options.some((option) => option.value === "server-default"), false);
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(requests.some((url) => url.startsWith("api/widget?") && url.includes("time_range_hours=72")));
+});
+
+test("mounted file preview resolves Server default to a valid seven-day mock window", async (t) => {
+  const env = await mount({
+    hash: "#view=explore",
+    protocol: "file:",
+    fetchImpl: async () => { throw new Error("file preview must not fetch"); },
+  });
+  t.after(env.restore);
+
+  assert.equal(env.required.get("status-note").classList.contains("error"), false);
+  assert.equal(env.required.get("f-range").value, "168");
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.match(env.required.get("view").textContent, /Window: last 7 days/);
+});
+
+test("mounted unresolved range is explicit and only a user-selected 168-hour range is sent", async (t) => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          estimated_bytes: 12_345_678,
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  const range = env.required.get("f-range");
+  assert.equal(range.options.find((option) => option.value === range.value)?.textContent, "Server default");
+  range.dispatchEvent({ type: "change" });
+  assert.equal(range.value, "server-default", "selecting Server default must not fall through to 24 hours");
+
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  findButton(env.required.get("view"), "Estimate scan").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const unresolved = requests.filter((url) => url.startsWith("api/widget?"));
+  assert.equal(unresolved.length, 2);
+  assert.ok(unresolved.every((url) => !url.includes("time_range_hours=")));
+
+  range.value = "168";
+  range.dispatchEvent({ type: "change" });
+  findButton(env.required.get("view"), "Run query").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(requests.findLast((url) => url.startsWith("api/widget?")).includes("time_range_hours=168"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test("mounted Estimate adopts and reuses its returned 720-hour window", async (t) => {
+  const requests = [];
+  const env = await mount({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      requests.push(String(url));
+      if (String(url).startsWith("api/dashboard")) return response(503, { error: "temporarily unavailable" });
+      return response(200, {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time", filters: {} },
+          rows: [],
+          window: { start: "2026-11-22T00:00:00Z", end: "2026-12-22T00:00:00Z" },
+          estimated_bytes: 12_345_678,
+        },
+      });
+    },
+  });
+  t.after(env.restore);
+
+  findButton(env.required.get("view"), "Estimate scan").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const range = env.required.get("f-range");
+  assert.equal(range.value, "720");
+  assert.equal(range.options.find((option) => option.value === range.value)?.textContent, "Last 30 days");
+  findButton(env.required.get("view"), "Estimate scan").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const widgetRequests = requests.filter((url) => url.startsWith("api/widget?"));
+  assert.ok(!widgetRequests[0].includes("time_range_hours="));
+  assert.ok(widgetRequests[1].includes("time_range_hours=720"));
+});
+
 test("mounted hash navigation makes an explicit placeholder range authoritative during a 503", async (t) => {
   const requests = [];
   const env = await mount({
@@ -308,6 +434,10 @@ test("mounted hash navigation makes an explicit placeholder range authoritative 
 
   env.location.hash = "#view=explore&range=168";
   env.window.dispatchEvent({ type: "hashchange" });
+  assert.equal(
+    env.required.get("f-range").options.some((option) => option.value === "server-default"),
+    false,
+  );
   const run = findButton(env.required.get("view"), "Run query");
   assert.ok(run);
   run.click();
@@ -349,7 +479,7 @@ test("mounted view-only hash navigation does not rescope an already loaded prese
   );
 });
 
-test("mounted non-preset dashboard window is not replaced by a view-only navigation", async (t) => {
+test("mounted non-preset dashboard window is visible and not replaced by a view-only navigation", async (t) => {
   const requests = [];
   const dashboard = mockDashboard(
     new Date("2026-12-20T00:00:00Z"),
@@ -366,7 +496,8 @@ test("mounted non-preset dashboard window is not replaced by a view-only navigat
   });
   t.after(env.restore);
 
-  assert.equal(env.location.hash, "#view=overview", "a non-preset effective window must not serialize the placeholder");
+  assert.equal(env.required.get("f-range").value, "48");
+  assert.equal(env.location.hash, "#view=overview", "a non-preset effective window must not serialize an unrestorable range");
   findButton(env.required.get("tabs"), "Traces").click();
   await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -485,12 +616,16 @@ test("mounted Explore shows and reuses a non-preset widget response window", asy
   await new Promise((resolve) => setTimeout(resolve, 0));
 
   assert.ok(env.required.get("view").textContent.includes("Window: last 2 days"));
+  const range = env.required.get("f-range");
+  assert.equal(range.value, "48");
+  assert.equal(range.options.find((option) => option.value === "48")?.textContent, "Last 2 days");
 
-  findButton(env.required.get("view"), "Run query").click();
+  findButton(env.required.get("tabs"), "Traces").click();
   await new Promise((resolve) => setTimeout(resolve, 0));
-  const widgetRequests = requests.filter((url) => url.startsWith("api/widget?"));
-  assert.ok(!widgetRequests[0].includes("time_range_hours="));
-  assert.ok(widgetRequests[1].includes("time_range_hours=48"));
+  assert.ok(
+    requests.some((url) => url.startsWith("api/traces?") && url.includes("time_range_hours=48")),
+    "Traces must use the non-preset window shown in the selector",
+  );
 });
 
 test("mounted unresolved standalone agent changes do not pin the placeholder range", async (t) => {

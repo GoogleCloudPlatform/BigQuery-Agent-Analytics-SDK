@@ -784,15 +784,29 @@ function exploreSpecChanged(): void {
 let effectiveHours: number | null = null;
 
 function currentHours(): number {
-  return effectiveHours ?? Number(rangeEl.value);
+  return effectiveHours ?? (rangeEl.value === "server-default" ? 168 : Number(rangeEl.value));
 }
 
 function windowScopeText(hours: number): string {
   return `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`}`;
 }
 
-// Before the first standalone dashboard response, the selected 168-hour UI
-// preset is only a placeholder. Omit the window so /api/widget uses the same
+function selectRangeHours(hours: number): void {
+  [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+  let option = [...rangeEl.options].find((o) => o.value === String(hours));
+  if (!option) {
+    option = document.createElement("option");
+    option.value = String(hours);
+    option.textContent = windowScopeText(hours).replace(/^last/, "Last");
+    option.dataset.dynamic = "true";
+    rangeEl.appendChild(option);
+  }
+  rangeEl.value = String(hours);
+  effectiveHours = option.dataset.dynamic ? hours : null;
+}
+
+// Before the first standalone dashboard response, the selected server-default
+// state has no known duration. Omit the window so /api/widget uses the same
 // configured default as /api/dashboard. An explicit range choice or loaded
 // dashboard makes the window authoritative.
 function standaloneQueryHours(): number | null {
@@ -804,13 +818,10 @@ function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
   if (!window?.start || !window?.end) return;
   const hours = Math.round((Date.parse(window.end) - Date.parse(window.start)) / 3_600_000);
   if (!Number.isInteger(hours) || hours <= 0) return;
-  if ([...rangeEl.options].some((o) => o.value === String(hours))) {
-    rangeEl.value = String(hours);
-    effectiveHours = null;
-    if (!embedded) rangeTouched = true;
-  } else {
-    effectiveHours = hours;
-  }
+  const previousHours = currentHours();
+  selectRangeHours(hours);
+  if (!embedded) rangeTouched = true;
+  if (hours !== previousHours) invalidateTrace();
 }
 
 // #1(r24): the ACTIVE agent scope — a pending share-link/host agent outranks
@@ -905,7 +916,7 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
     return body.data as WidgetResult;
   }
-  const mockHours = hours ?? Number(rangeEl.value);
+  const mockHours = hours ?? currentHours();
   const end = new Date();
   const start = new Date(end.getTime() - mockHours * 3_600_000);
   const result = mockWidget({ ...s, granularity: s.granularity ?? (mockHours <= 72 ? "hour" : "day") }, start, end);
@@ -1045,6 +1056,11 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       const r = await runWidget(true);
       if (op !== exploreOpSeq) return; // superseded
       explore.estimate = r.estimated_bytes ?? null;
+      if (r.window?.start && r.window?.end) {
+        adoptWidgetWindow(r.window);
+        exploreWindowHours = currentHours();
+      }
+      syncHash();
       explore.note = "";
     } catch (e) {
       if (op !== exploreOpSeq) return;
@@ -1610,6 +1626,7 @@ let data: DashboardData | null = null;
 const initialView = VIEWS.find((v) => v.id === HASH_STATE.view)?.id;
 let currentView: (typeof VIEWS)[number]["id"] = initialView ?? "overview";
 const embedded = window.parent !== window;
+if (embedded && rangeEl.value === "server-default") rangeEl.value = "168";
 // agent filter arriving via a share link, applied on the first fetch
 let pendingAgent: string | undefined =
   HASH_STATE.agent && HASH_STATE.agent.length <= 200 ? HASH_STATE.agent : undefined;
@@ -1620,9 +1637,9 @@ function syncHash(): void {
   if (embedded) return; // hash state is for shareable browser URLs
   const q = new URLSearchParams();
   q.set("view", currentView);
-  // Before the first dashboard response, the preset is only a display
-  // placeholder. Do not turn it into an explicit share-link scope unless the
-  // user chose it; the server may have a different configured default.
+  // Before the first dashboard response, do not turn the unresolved server
+  // default into an explicit share-link scope. Non-preset effective windows
+  // are also omitted because a fresh page cannot reconstruct that option.
   if ((rangeTouched || data != null) && effectiveHours == null) q.set("range", String(currentHours()));
   if (agentEl.value) q.set("agent", agentEl.value);
   syncingHash = true;
@@ -1643,8 +1660,9 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range && [...rangeEl.options].some((o) => o.value === state.range)) {
+  if (state.range && state.range !== "server-default" && [...rangeEl.options].some((o) => o.value === state.range)) {
     const unresolvedPlaceholder = data == null && !rangeTouched;
+    [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
     if (state.range !== String(currentHours()) || unresolvedPlaceholder) {
       rangeEl.value = state.range;
       rangeTouched = true;
@@ -1760,14 +1778,9 @@ function setData(d: DashboardData): void {
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
-  // reflect the data's actual window in the range control when it matches a
-  // preset; otherwise remember it so widget/trace/ask queries stay in sync
-  if ([...rangeEl.options].some((o) => o.value === String(hours))) {
-    rangeEl.value = String(hours);
-    effectiveHours = null;
-  } else {
-    effectiveHours = hours;
-  }
+  // Reflect the data's actual window in the range control, adding an option
+  // when the server returns a window outside the built-in presets.
+  selectRangeHours(hours);
   const nextHours = currentHours();
   if (
     nextHours !== previousHours &&
@@ -1870,7 +1883,7 @@ async function fetchStandalone(
     if (!body?.data?.overview) throw new Error("malformed dashboard payload");
     return body.data as DashboardData;
   }
-  const h = hours ?? Number(rangeEl.value);
+  const h = hours ?? currentHours();
   const end = new Date();
   const start = new Date(end.getTime() - h * 3_600_000);
   return mockDashboard(start, end, h <= 72 ? "hour" : "day", agent ?? null);
@@ -2413,8 +2426,12 @@ function scheduleRefresh({ preserveTransientAgent = false }: { preserveTransient
 }
 
 rangeEl.addEventListener("change", () => {
-  rangeTouched = true;
-  effectiveHours = null; // user picked a preset — it wins
+  const serverDefaultSelected = rangeEl.value === "server-default";
+  rangeTouched = !serverDefaultSelected;
+  effectiveHours = null; // a user-selected preset or unresolved default wins
+  if (!serverDefaultSelected) {
+    [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+  }
   invalidateTrace();
   scheduleRefresh({ preserveTransientAgent: true });
   syncHash();
@@ -2447,9 +2464,14 @@ new ResizeObserver(() => {
 }).observe(mainEl);
 
 // share-link state: restore the time range before the first fetch
-if (HASH_STATE.range && [...rangeEl.options].some((o) => o.value === HASH_STATE.range)) {
+if (
+  HASH_STATE.range &&
+  HASH_STATE.range !== "server-default" &&
+  [...rangeEl.options].some((o) => o.value === HASH_STATE.range)
+) {
   rangeEl.value = HASH_STATE.range;
   rangeTouched = true;
+  [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
 }
 
 renderTabs();
@@ -2477,12 +2499,7 @@ if (embedded) {
       // keep the pushed widget's window as the effective one
       if (payload.window?.start && payload.window?.end) {
         const h = Math.round((Date.parse(payload.window.end) - Date.parse(payload.window.start)) / 3_600_000);
-        if ([...rangeEl.options].some((o) => o.value === String(h))) {
-          rangeEl.value = String(h);
-          effectiveHours = null;
-        } else {
-          effectiveHours = h;
-        }
+        selectRangeHours(h);
       }
       // promote the pushed scope so curated tabs match the widget; an absent
       // agent filter means ALL agents and must clear any previous selection
@@ -2506,12 +2523,7 @@ if (embedded) {
       // is labeled and refreshed with the SAME scope the trace was fetched in
       const h = Math.trunc(Number(payload.time_range_hours));
       if (Number.isInteger(h) && h > 0) {
-        if ([...rangeEl.options].some((o) => o.value === String(h))) {
-          rangeEl.value = String(h);
-          effectiveHours = null;
-        } else {
-          effectiveHours = h;
-        }
+        selectRangeHours(h);
       }
       traceCard = {
         traceId: payload.trace_id,
