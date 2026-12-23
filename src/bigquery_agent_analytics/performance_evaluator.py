@@ -807,6 +807,8 @@ Required JSON format:
     data without another query. Its session ID must match ``session_id``;
     ``trace`` and ``selector`` cannot be supplied together. Missing or invalid
     requested metrics fail evaluation, including an entirely empty score set.
+    Custom metrics and active rubrics must use distinct names. A duplicate
+    fails the evaluation and leaves the original score intact.
     """
     validated_thresholds: dict[str, float] = {}
     if thresholds is not None:
@@ -876,6 +878,7 @@ Required JSON format:
           else 0.0
       )
 
+    rubric_thresholds: dict[str, float] = {}
     llm_feedback = None
     if use_llm_judge:
       try:
@@ -917,26 +920,30 @@ Required JSON format:
             for e in trace.events
         )
         for rubric in self._custom_rubrics:
+          name = rubric["name"]
+          if name in scores:
+            errors.append(f"Duplicate metric name: {name!r}")
+            continue
           try:
             score, feedback = await self._evaluate_custom_rubric(
                 rubric, trace_text, trace.final_response, golden_response
             )
             if score is None:
-              errors.append(
-                  f"Custom rubric {rubric['name']} failed: {feedback}"
-              )
+              errors.append(f"Custom rubric {name} failed: {feedback}")
             else:
-              scores[rubric["name"]] = self._validated_score(
-                  score, rubric["name"], 1.0
-              )
+              scores[name] = self._validated_score(score, name, 1.0)
+              rubric_thresholds[name] = rubric["threshold"]
             if feedback:
-              feedback_parts.append(f"{rubric['name']}: {feedback}")
+              feedback_parts.append(f"{name}: {feedback}")
           except Exception as exc:
-            errors.append(f"Custom rubric {rubric['name']} failed: {exc}")
+            errors.append(f"Custom rubric {name} failed: {exc}")
       llm_feedback = "\n".join(feedback_parts)
 
     if custom_metrics:
       for metric_name, metric_fn in custom_metrics.items():
+        if metric_name in scores:
+          errors.append(f"Duplicate metric name: {metric_name!r}")
+          continue
         try:
           raw_score = metric_fn(trace, golden_trajectory, golden_response)
           if isinstance(raw_score, bool) or not isinstance(
@@ -958,9 +965,6 @@ Required JSON format:
       errors.append("No evaluation metrics were produced.")
     if errors:
       details["errors"] = errors
-    rubric_thresholds = {
-        r["name"]: r["threshold"] for r in self._custom_rubrics
-    }
     rubric_thresholds.update(validated_thresholds)
     passed = bool(scores) and not errors
     for metric_name, score in scores.items():
