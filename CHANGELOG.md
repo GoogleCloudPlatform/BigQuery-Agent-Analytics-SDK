@@ -109,6 +109,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts these errors separately from `parse_errors`. Both `evaluate` and
   `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
 
+- **Legacy inference failures are visible without discarding successful rows
+  (#976)** — legacy semantic grouping now retains
+  `ml_generate_text_status`, and `QuestionDistribution.summary()` reports
+  questions excluded after inference failures. Legacy embedding generation
+  logs each `ml_generate_embedding_status` and exposes it in
+  `EmbeddingResult.metadata`. Index rebuilds skip blank source text, retain
+  successful embeddings when only some rows fail, warn with failed and total
+  row counts, and fail closed when every non-empty row fails.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client
