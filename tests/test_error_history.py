@@ -18,13 +18,17 @@ from dataclasses import FrozenInstanceError
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from datetime import tzinfo
 import json
 import random
 import re
 import sqlite3
+import time
 from types import SimpleNamespace
 
 from google.api_core import exceptions as gcp_exceptions
+from google.auth import exceptions as auth_exceptions
+from google.cloud.bigquery.job.base import _error_result_to_exception
 import pytest
 
 import bigquery_agent_analytics
@@ -38,6 +42,7 @@ _OLDEST = datetime(2026, 3, 2, tzinfo=timezone.utc)
 _FIRST = datetime(2026, 3, 3, tzinfo=timezone.utc)
 _LAST = datetime(2026, 3, 4, tzinfo=timezone.utc)
 _MINIMUM_BILLED = 10_485_760
+_MIB = 1_048_576
 
 
 class _Config:
@@ -227,6 +232,7 @@ def _sqlite_error_history_query():
   replace(
       "  ARRAY_AGG(\n"
       "    DISTINCT IF(is_match, identity_json, NULL) IGNORE NULLS\n"
+      "    ORDER BY IF(is_match, identity_json, NULL)\n"
       "    LIMIT 3\n"
       "  ) AS example_sessions",
       "  array_agg_3(\n"
@@ -249,13 +255,13 @@ def _execute_error_history(rows, text, tool, start, end):
       self.seen = set()
 
     def step(self, value):
-      if value is None or value in self.seen or len(self.values) == 3:
+      if value is None or value in self.seen:
         return
       self.seen.add(value)
       self.values.append(value)
 
     def finalize(self):
-      return json.dumps(self.values)
+      return json.dumps(sorted(self.values)[:3])
 
   def timestamp(row):
     value = row["timestamp"]
@@ -342,7 +348,12 @@ def test_literal_search_is_parameterized_and_keeps_wildcards_literal():
   assert "STRPOS(error_message, @text) > 0" in sql
   assert "LIKE" not in sql
   assert text not in sql
-  assert _parameters(config)["text"].value == text
+  parameters = _parameters(config)
+  assert parameters["text"].value == text
+  assert parameters["text"].type_ == "STRING"
+  assert parameters["tool"].type_ == "STRING"
+  assert parameters["start"].type_ == "TIMESTAMP"
+  assert parameters["end"].type_ == "TIMESTAMP"
 
 
 @pytest.mark.parametrize("text", ["O'Reilly", "雪☃", "x" * 10_000])
@@ -539,6 +550,52 @@ def test_all_null_identity_is_counted_and_returned_as_an_example():
   }
 
 
+def test_example_sessions_are_ordered_by_canonical_identity():
+  rows = [
+      {
+          "timestamp": _FIRST + timedelta(seconds=index),
+          "session_id": session_id,
+          "user_id": "user",
+          "content": "{}",
+          "attributes": "{}",
+          "error_message": "needle",
+      }
+      for index, session_id in enumerate(("z", "a", "m", "b"))
+  ]
+
+  result = _execute_error_history(rows, "needle", None, _START, _END)
+
+  assert [
+      json.loads(value)["session_id"] for value in result["example_sessions"]
+  ] == ["a", "b", "m"]
+
+
+def test_executable_translation_uses_half_open_period():
+  rows = [
+      {
+          "timestamp": timestamp,
+          "session_id": session_id,
+          "user_id": "user",
+          "content": "{}",
+          "attributes": "{}",
+          "error_message": "needle",
+      }
+      for timestamp, session_id in (
+          (_START - timedelta(microseconds=1), "before"),
+          (_START, "at-start"),
+          (_FIRST, "inside"),
+          (_END, "at-end"),
+      )
+  ]
+
+  result = _execute_error_history(rows, "needle", None, _START, _END)
+
+  assert result["oldest_event_time"] == _START.isoformat()
+  assert result["first_seen"] == _START.isoformat()
+  assert result["last_seen"] == _FIRST.isoformat()
+  assert result["session_count"] == 2
+
+
 def test_shipped_sql_keeps_json_typed_experiments_distinct():
   rows = [
       {
@@ -615,7 +672,7 @@ def test_match_result_carries_dates_count_examples_period_and_estimate():
   assert result.start == _START
   assert result.end == _END
   assert result.oldest_event_time == _OLDEST
-  assert result.bytes_estimate == 321
+  assert result.bytes_estimate == _MIB
   assert result.max_bytes_billed == _MINIMUM_BILLED + 500
   assert "3 sessions" in result.summary
   with pytest.raises(FrozenInstanceError):
@@ -715,7 +772,7 @@ def test_scan_over_limit_is_distinct_and_never_runs_real_query():
   )
 
   assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
-  assert result.bytes_estimate == _MINIMUM_BILLED + 1
+  assert result.bytes_estimate == 11 * _MIB
   assert result.max_bytes_billed == _MINIMUM_BILLED
   assert len(fake.calls) == 1
   assert fake.calls[0][1].dry_run is True
@@ -732,10 +789,42 @@ def test_minimum_bigquery_billing_is_used_for_dry_run_decision():
   )
 
   assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
-  assert result.bytes_estimate == 1
+  assert result.bytes_estimate == _MIB
   assert result.max_bytes_billed == _MINIMUM_BILLED - 1
   assert str(_MINIMUM_BILLED) in result.summary
   assert len(fake.calls) == 1
+
+
+def test_estimate_is_rounded_up_to_mib_before_limit_check():
+  estimate = 11 * _MIB - 1
+  fake = _FakeBigQueryClient(estimate=estimate, rows=[_aggregate_row()])
+
+  result = _client(fake).error_history(
+      "needle",
+      start=_START,
+      end=_END,
+      max_bytes_billed=estimate,
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.bytes_estimate == 11 * _MIB
+  assert len(fake.calls) == 1
+
+
+def test_rounded_billed_bytes_equal_to_limit_are_allowed():
+  limit = 11 * _MIB
+  fake = _FakeBigQueryClient(estimate=limit, rows=[_aggregate_row()])
+
+  result = _client(fake).error_history(
+      "needle",
+      start=_START,
+      end=_END,
+      max_bytes_billed=limit,
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.MATCH_FOUND
+  assert result.bytes_estimate == limit
+  assert len(fake.calls) == 2
 
 
 def test_real_query_failure_is_a_distinct_result():
@@ -745,7 +834,7 @@ def test_real_query_failure_is_a_distinct_result():
 
   assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
   assert result.error == "query broke"
-  assert result.bytes_estimate == 100
+  assert result.bytes_estimate == _MIB
   assert len(fake.calls) == 2
 
 
@@ -756,7 +845,7 @@ def test_empty_real_query_result_is_a_failed_query():
 
   assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
   assert result.error == "Query returned no aggregate row."
-  assert result.bytes_estimate == 100
+  assert result.bytes_estimate == _MIB
   assert len(fake.calls) == 2
 
 
@@ -779,6 +868,35 @@ def test_real_job_bytes_billed_error_maps_to_scan_over_limit(error):
   assert result.error is None
   assert result.max_bytes_billed == 1_000_000_000
   assert len(fake.calls) == 2
+
+
+def test_library_mapped_internal_error_maps_to_scan_over_limit():
+  error = _error_result_to_exception(
+      {
+          "reason": "bytesBilledLimitExceeded",
+          "message": "billing cap",
+      }
+  )
+  assert isinstance(error, gcp_exceptions.InternalServerError)
+  fake = _FakeBigQueryClient(real_error=error)
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.error is None
+
+
+def test_unrelated_internal_error_remains_a_failed_query():
+  error = gcp_exceptions.InternalServerError(
+      "backend failed",
+      errors=[{"reason": "backendError"}],
+  )
+  fake = _FakeBigQueryClient(real_error=error)
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.error == "500 backend failed"
 
 
 @pytest.mark.parametrize(
@@ -819,6 +937,17 @@ def test_dry_run_failure_is_a_distinct_result_and_stops():
   assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
   assert result.error == "dry run broke"
   assert result.bytes_estimate is None
+  assert len(fake.calls) == 1
+
+
+def test_missing_dry_run_estimate_stops_as_a_failed_query():
+  fake = _FakeBigQueryClient(estimate=None, rows=[_aggregate_row()])
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.bytes_estimate is None
+  assert result.error == "Dry run did not report total bytes processed."
   assert len(fake.calls) == 1
 
 
@@ -960,13 +1089,40 @@ def test_end_defaults_to_current_utc_time():
   assert result.end.tzinfo is timezone.utc
 
 
-def test_naive_datetimes_are_interpreted_as_utc():
+def test_naive_datetimes_are_interpreted_as_utc(monkeypatch):
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  if not hasattr(time, "tzset"):
+    pytest.skip("time.tzset is unavailable")
+  try:
+    with monkeypatch.context() as timezone_patch:
+      timezone_patch.setenv("TZ", "America/Los_Angeles")
+      time.tzset()
+      assert time.timezone != 0
+      result = _client(fake).error_history(
+          "needle",
+          start=datetime(2026, 3, 1),
+          end=datetime(2026, 4, 1),
+      )
+  finally:
+    time.tzset()
+
+  assert result.start == _START
+  assert result.end == _END
+
+
+def test_tzinfo_with_no_utc_offset_is_interpreted_as_utc():
+  class NoOffset(tzinfo):
+
+    def utcoffset(self, value):
+      return None
+
   fake = _FakeBigQueryClient(rows=[_aggregate_row()])
 
   result = _client(fake).error_history(
       "needle",
-      start=datetime(2026, 3, 1),
-      end=datetime(2026, 4, 1),
+      start=datetime(2026, 3, 1, tzinfo=NoOffset()),
+      end=datetime(2026, 4, 1, tzinfo=NoOffset()),
   )
 
   assert result.start == _START
@@ -994,13 +1150,56 @@ def test_offset_aware_datetimes_are_normalized_to_utc():
         (_END, _START),
     ],
 )
-def test_invalid_period_order_is_rejected(start, end):
+def test_invalid_period_order_is_a_failed_query(start, end):
   fake = _FakeBigQueryClient()
 
-  with pytest.raises(ValueError, match="start must be earlier"):
-    _client(fake).error_history("needle", start=start, end=end)
+  result = _client(fake).error_history("needle", start=start, end=end)
 
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.bytes_estimate is None
+  assert result.error == "start must be earlier than end"
   assert fake.calls == []
+
+
+def test_invalid_period_is_checked_before_lazy_client_creation(monkeypatch):
+  calls = 0
+
+  def fail_client(*args, **kwargs):
+    nonlocal calls
+    calls += 1
+    raise auth_exceptions.DefaultCredentialsError("missing credentials")
+
+  monkeypatch.setattr(client_module, "make_bq_client", fail_client)
+  client = Client(
+      project_id="project",
+      dataset_id="dataset",
+      verify_schema=False,
+  )
+
+  result = client.error_history("needle", start=_START, end=_START)
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.bytes_estimate is None
+  assert result.error == "start must be earlier than end"
+  assert calls == 0
+
+
+def test_lazy_client_initialization_failure_is_a_failed_query(monkeypatch):
+  def fail_client(*args, **kwargs):
+    raise auth_exceptions.DefaultCredentialsError("missing credentials")
+
+  monkeypatch.setattr(client_module, "make_bq_client", fail_client)
+  client = Client(
+      project_id="project",
+      dataset_id="dataset",
+      verify_schema=False,
+  )
+
+  result = client.error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.bytes_estimate is None
+  assert result.error == "missing credentials"
 
 
 @pytest.mark.parametrize("name", ["start", "end"])

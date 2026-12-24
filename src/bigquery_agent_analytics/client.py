@@ -212,6 +212,7 @@ SELECT
   ) AS session_count,
   ARRAY_AGG(
     DISTINCT IF(is_match, identity_json, NULL) IGNORE NULLS
+    ORDER BY IF(is_match, identity_json, NULL)
     LIMIT 3
   ) AS example_sessions
 FROM period_rows
@@ -219,6 +220,7 @@ FROM period_rows
 
 _ERROR_HISTORY_EARLIEST = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ERROR_HISTORY_MAX_BYTES = 1_000_000_000
+_BIGQUERY_MIB = 1_048_576
 # BigQuery bills at least 10 MiB per table referenced by an on-demand query.
 _BIGQUERY_MINIMUM_BYTES_BILLED_PER_TABLE = 10_485_760
 
@@ -518,12 +520,12 @@ WHERE e.session_id = @session_id
 def _error_history_time(
     name: str, value: Optional[datetime]
 ) -> Optional[datetime]:
-  """Normalizes one optional error-history bound to UTC."""
+  """Normalizes one bound to UTC, interpreting naive values as UTC."""
   if value is None:
     return None
   if not isinstance(value, datetime):
     raise ValueError(f"{name} must be a datetime or None")
-  if value.tzinfo is None:
+  if value.utcoffset() is None:
     return value.replace(tzinfo=timezone.utc)
   return value.astimezone(timezone.utc)
 
@@ -557,9 +559,7 @@ def _error_history_session(value: Any) -> ErrorHistorySession:
 
 def _is_bytes_billed_limit_error(error: Exception) -> bool:
   """Whether a real BigQuery job failed specifically on its byte cap."""
-  if not isinstance(
-      error, (gcp_exceptions.BadRequest, gcp_exceptions.Forbidden)
-  ):
+  if not isinstance(error, gcp_exceptions.GoogleAPICallError):
     return False
   if "bytesBilledLimitExceeded" in str(error):
     return True
@@ -1308,8 +1308,10 @@ class Client:
     Args:
         text: Non-empty substring to find in ``error_message``.
         tool: Optional exact ``content.tool`` value.
-        start: Inclusive period start. Defaults to 1970-01-01 UTC.
-        end: Exclusive period end. Defaults to the current UTC time.
+        start: Inclusive period start. Naive values are interpreted as UTC.
+            Defaults to 1970-01-01 UTC.
+        end: Exclusive period end. Naive values are interpreted as UTC.
+            Defaults to the current UTC time.
         max_bytes_billed: Optional positive per-query byte limit. Defaults to
             1 GB. A lower client-wide default still applies.
 
@@ -1318,7 +1320,7 @@ class Client:
         empty period, a scan over the limit, and a failed query.
 
     Raises:
-        ValueError: If an argument or the requested period is invalid, or the
+        ValueError: If an argument other than period order is invalid, or the
             events table is a wildcard read. Wildcards are refused before the
             dry run because their per-table billing floor cannot be checked.
     """
@@ -1339,17 +1341,29 @@ class Client:
         if max_bytes_billed is None
         else max_bytes_billed
     )
-    default_config = getattr(self.bq_client, "default_query_job_config", None)
-    client_limit = getattr(default_config, "maximum_bytes_billed", None)
-    if isinstance(client_limit, int) and not isinstance(client_limit, bool):
-      effective_limit = min(effective_limit, client_limit)
-
     period_start = (
         _error_history_time("start", start) or _ERROR_HISTORY_EARLIEST
     )
     period_end = _error_history_time("end", end) or datetime.now(timezone.utc)
     if period_start >= period_end:
-      raise ValueError("start must be earlier than end")
+      return _error_history_failure(
+          period_start,
+          period_end,
+          None,
+          effective_limit,
+          ValueError("start must be earlier than end"),
+      )
+
+    try:
+      bq_client = self.bq_client
+    except Exception as exc:
+      return _error_history_failure(
+          period_start, period_end, None, effective_limit, exc
+      )
+    default_config = getattr(bq_client, "default_query_job_config", None)
+    client_limit = getattr(default_config, "maximum_bytes_billed", None)
+    if isinstance(client_limit, int) and not isinstance(client_limit, bool):
+      effective_limit = min(effective_limit, client_limit)
 
     query = _ERROR_HISTORY_QUERY.format(
         project=self.project_id,
@@ -1369,8 +1383,14 @@ class Client:
     )
     dry_config = with_sdk_labels(dry_config, feature="trace-read")
     try:
-      dry_job = self.bq_client.query(query, job_config=dry_config)
-      bytes_estimate = int(dry_job.total_bytes_processed or 0)
+      dry_job = bq_client.query(query, job_config=dry_config)
+      raw_estimate = dry_job.total_bytes_processed
+      if raw_estimate is None:
+        raise RuntimeError("Dry run did not report total bytes processed.")
+      raw_estimate = int(raw_estimate)
+      bytes_estimate = (
+          (raw_estimate + _BIGQUERY_MIB - 1) // _BIGQUERY_MIB
+      ) * _BIGQUERY_MIB
     except Exception as exc:
       if _is_bytes_billed_limit_error(exc):
         return ErrorHistoryResult(
@@ -1420,7 +1440,7 @@ class Client:
     real_config.maximum_bytes_billed = effective_limit
     real_config = with_sdk_labels(real_config, feature="trace-read")
     try:
-      rows = list(self.bq_client.query(query, job_config=real_config).result())
+      rows = list(bq_client.query(query, job_config=real_config).result())
     except Exception as exc:
       if _is_bytes_billed_limit_error(exc):
         return ErrorHistoryResult(

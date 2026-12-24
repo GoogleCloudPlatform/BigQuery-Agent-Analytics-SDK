@@ -158,7 +158,7 @@ from bigquery_agent_analytics import ErrorHistoryStatus
 
 history = client.error_history(
     "legacy_crm_db",
-    tool="customer_lookup",
+    tool="lookup_order_history",
     max_bytes_billed=1_000_000_000,
 )
 
@@ -176,20 +176,26 @@ are distinct by session ID, user, root agent, and experiment. Root-agent and
 experiment JSON types remain distinct: for example, experiment `1` and `"1"`
 count separately. Example identities expose those attributes as decoded Python
 values. With no `start`, the search begins at `1970-01-01T00:00:00Z`; `end`
-defaults to the current UTC time.
+defaults to the current UTC time. Naive `start` and `end` values are
+interpreted as UTC rather than the machine's local timezone. The period is
+half open: `start` is included and `end` is excluded.
 
 There are five explicit statuses: `match_found`, plus four distinct outcomes
 that must not be conflated: `no_match`, `empty_period`, `scan_over_limit`, and
 `query_failed`. A no-match summary names the oldest event searched, so it does
 not imply coverage before retained data begins.
 
-The method first submits a BigQuery dry run with the query cache disabled. If
-the greater of the estimate and BigQuery's 10 MiB minimum on-demand charge for
-the events table exceeds `max_bytes_billed`, it returns `scan_over_limit`
-without running the query. Otherwise, the real query uses the effective limit
-as `maximum_bytes_billed`. The method default is 1 GB. If the BigQuery client
-has a lower `default_query_job_config.maximum_bytes_billed`, that client-wide
-limit caps both a caller-provided value and the method default. The result's
+The method first submits a BigQuery dry run with the query cache disabled. It
+rounds the estimate up to a whole MiB, as BigQuery does when enforcing
+`maximum_bytes_billed`, and reports that rounded value as `bytes_estimate`.
+If the greater of the rounded estimate and BigQuery's 10 MiB minimum on-demand
+charge for the events table exceeds `max_bytes_billed`, it returns
+`scan_over_limit` without running the query. An unavailable dry-run estimate
+returns `query_failed` without risking a real query. Otherwise, the real query
+uses the effective limit as `maximum_bytes_billed`. The method default is 1
+GB. If the BigQuery client has a lower
+`default_query_job_config.maximum_bytes_billed`, that client-wide limit caps
+both a caller-provided value and the method default. The result's
 `max_bytes_billed` reports the effective limit.
 
 Three limits apply. The lookup does not detect gaps inside the retained data.
