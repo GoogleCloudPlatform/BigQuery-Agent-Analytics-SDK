@@ -29,6 +29,7 @@ is missing or malformed.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -179,7 +180,7 @@ def run_evolution(
   if not os.path.isfile(skill_path):
     return {"error": f"SKILL.md not found in {skill_dir}"}
 
-  cached = _bottleneck_cache.get(os.path.abspath(quality_report_path))
+  cached = _bottleneck_cache.get(_report_cache_key(quality_report_path))
   if not targets and cached and cached.get("recommendation") == "none":
     return {
         "status": "refused",
@@ -358,7 +359,7 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
-  cached = _bottleneck_cache.get(os.path.abspath(quality_report_path))
+  cached = _bottleneck_cache.get(_report_cache_key(quality_report_path))
   if cached is not None:
     return {**cached, "note": "cached (already classified this report)"}
 
@@ -393,7 +394,7 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
     # Cache so coevolve (and repeat tool calls) reuse this instead of
     # re-classifying the same report (~5 min of LLM calls, observed
     # running twice per loop before this).
-    _bottleneck_cache[os.path.abspath(quality_report_path)] = out
+    _bottleneck_cache[_report_cache_key(quality_report_path)] = out
     return out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
@@ -452,7 +453,23 @@ def _round_release(key: str) -> None:
     _rounds_run[key] -= 1
 
 
-_bottleneck_cache: dict = {}  # report path -> classification (once per report)
+_bottleneck_cache: dict = {}  # report key -> classification (once per report)
+
+
+def _report_cache_key(quality_report_path: str) -> str:
+  """The ``_bottleneck_cache`` key for a quality report.
+
+  The report's absolute path plus a digest of its content, so a report
+  rewritten in place (the same path reused across runs in one process)
+  is classified again instead of reusing the previous report's result.
+  """
+  path = os.path.abspath(quality_report_path)
+  try:
+    with open(path, "rb") as f:
+      digest = hashlib.sha256(f.read()).hexdigest()
+  except OSError:
+    return path
+  return f"{path}#{digest}"
 
 
 def run_coevolution(
