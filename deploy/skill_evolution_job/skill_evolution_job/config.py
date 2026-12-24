@@ -153,7 +153,7 @@ class JobConfig:
 
   # --- Models ----------------------------------------------------------
   skill_evolution_model_id: str  # the orchestrator agent's own model
-  evolution_model_id: str  # engine consolidation model
+  evolution_model_id: str  # analyst, consolidation + bottleneck model
   eval_model_id: str | None
   model_location: str | None
 
