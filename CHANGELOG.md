@@ -71,6 +71,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Hardened categorical evaluation parsing, report distributions, and config
+  validation (#1000)** — `build_categorical_report()` now counts only
+  validated, non-error classifications for configured metrics into
+  `category_distributions`, preventing unrecognized labels (including echoed
+  trusted judge context) from leaking into distributions or `summary()` and
+  avoiding `KeyError` on unconfigured metric results. `parse_classifications()`
+  now handles non-string `raw_json`, catches `RecursionError` on deeply nested
+  JSON, ignores non-string/unhashable `metric_name` entries, stops coercing
+  `null`/boolean/numeric `category` values via `str(...)` into valid labels,
+  and handles non-string `category` or `justification` values without raising
+  `ValidationError`. `CategoricalMetricCategory`, `CategoricalMetricDefinition`,
+  and `CategoricalEvaluationConfig` now reject blank names, duplicate metric or
+  case-insensitive category names, configs with empty `metrics` or
+  empty-category metrics, boolean numeric options, and non-finite or negative
+  `temperature` values.
+- **`gm import-dataplex-glossary` names the term and location of a
+  failed entry-link lookup (#833)** — A client failure or an unreadable
+  page during `LookupEntryLinks` was reported without the term, which is
+  hard to trace on a large glossary. Client and page errors now start
+  with `Dataplex LookupEntryLinks for term '<term resource name>' in
+  location '<location>'`, like the existing per-term limit error, without
+  adding the request's page token. The client's exception text is kept
+  as is, it stays the cause, and the permission or credentials hint is
+  kept.
+
+- **`PerformanceEvaluator` rubric names (#991)** — A custom metric can
+  no longer fill in for a failed rubric and skew multi-trial averages.
+  With `use_llm_judge=False`, a custom metric can still use a registered
+  rubric's name without inheriting its threshold. `add_rubric` raises
+  `ValueError` if the same name is registered twice.
+
+- **LLM judge row errors (#769)** — If `AI.GENERATE` or
+  `ML.GENERATE_TEXT` reports an inference error for a session, the judge
+  excludes the entire session from `total_sessions`, `pass_rate` and score
+  averages, even if another criterion failed its threshold. Strict mode
+  counts these errors separately from `parse_errors`. Both `evaluate` and
+  `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
+
+- **`evaluate_categorical` honors an explicitly selected default model
+  (#981)** — When `config.endpoint` is explicitly set to the default
+  model, the evaluation uses and records that model even if the client
+  specifies a different model or a Vertex AI endpoint URL.
+  Use `model_dump(exclude_unset=True)` when saving a config to preserve
+  the distinction between omitted and explicitly set endpoints.
+
+- **Hardened `PerformanceEvaluator` batch, threshold, and JSON handling
+  (#983)** — `PerformanceEvaluator.evaluate_batch()` now rejects invalid
+  `concurrency` values (booleans, non-integers, and values below `1`, such as
+  `0`, which previously deadlocked `asyncio.Semaphore(0)`) with `ValueError`,
+  even for empty datasets, and forwards `custom_metrics` and `trace` from each
+  dataset item to `evaluate_session()` (matching
+  `MultiTrialPerformanceEvaluator.run_trials_batch()`). `add_rubric()` now
+  rejects non-finite, boolean, non-real, overflowing, or out-of-range
+  (`not 0 <= threshold <= 1`) thresholds, and `evaluate_session()` validates
+  `thresholds` as a mapping of finite non-boolean real numbers before trace or
+  judge calls (so `NaN` thresholds no longer pass failing scores) while
+  rejecting boolean, non-real, and overflowing `custom_metrics` returns as
+  per-metric errors. `TraceEvent.from_bigquery_row()` now returns `None`
+  instead of raising `AttributeError` or `RecursionError` when a JSON-string
+  `latency_ms` decodes to a non-object or overflows recursion, and
+  `llm_judge_evaluate()` passes `default=str` when serializing actual and
+  expected trajectories.
+
+- **`LLMAsJudge` reports an empty judge reply** — the Gemini API judge
+  called `response.text.strip()`. When `response.text` was `None` (for
+  example when thinking used up `max_output_tokens`), the criterion
+  scored 0 with the feedback "'NoneType' object has no attribute
+  'strip'"; an empty or whitespace-only reply scored 0 with no
+  explanation. Both still score 0, and the feedback and a warning now say
+  the model returned no text, with the finish reason or the prompt's
+  block reason.
+
+- **`Client` no longer treats a Vertex AI endpoint URL as a BQML model
+  (#769)** — `Client._is_legacy_model_ref` counted the dots in an
+  `https://` endpoint URL, so a client built with a full Vertex AI URL
+  sent the LLM judge and insights down the legacy `ML.GENERATE_TEXT`
+  path and swapped the URL for the default model in
+  `evaluate_categorical`. It now skips `https://` URLs, like
+  `feedback._is_legacy_model_ref` already does. BigQuery still gets the
+  full URL, while `evaluate_categorical`'s NULL-row retries and Gemini
+  API fallback get the model name at the end of the URL's path, the
+  same way the insights API calls already did.
+
+- **Memory service LLM helpers report empty or cut-off replies (#761)** —
+  `ContextManager.summarize_old_context` and the `UserProfileBuilder`
+  pattern extraction now log a warning with the finish reason when
+  `gemini-3.8-flash` returns no text (instead of failing on
+  `None.strip()` behind a generic error), the block reason when the
+  prompt was blocked, and a warning when a reply hits
+  `max_output_tokens`. Both calls now ask for a low thinking level, so
+  thinking leaves room under the 2048-token cap (left out on
+  google-genai releases before 1.51.0, which have no `ThinkingLevel`),
+  and no longer send `temperature=0.3`, which Gemini 3.x ignores.
+
 - **Real-time error analysis asks for JSON and skips failed calls (#856)** —
   `deploy/continuous_queries/realtime_error_analysis.sql` called
   `AI.GENERATE_TEXT` with no options, so an empty, truncated (default
@@ -360,8 +454,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Subclasses that override `__post_init__` must call the base hook before
   reading `source_events`. (#726 / #732, #737 / #752, #753 / #754, #757,
   #772)
+- **`failure_judge` and `session_dossier` follow-ups from the #607 review
+  (#609)** — quotes, request sizing, the task turn and judgement calls:
+  - `verify_quote()` no longer accepts text the dossier or the producer
+    put inside a value: the newline or ` | ` between two text parts of a
+    user message or a model turn (so a quote cannot span an omitted image
+    or two answer parts), and the producer's `...[TRUNCATED]` mark
+    wherever a value holds it, also when the dossier's own cut falls
+    inside it (the task, the expected answer and context values, a
+    tool's purpose, arguments, code and result, an error message, the
+    final response). For a user message the ADK plugin logs as a
+    `text_summary` (its text parts and function response labels joined
+    by ` | `) plus `content_parts`, the text parts are found in the
+    summary, so a quote cannot span an omitted image or file (an inline
+    `text/plain` file included) or a function response label; a summary
+    that does not match its parts in exactly one way (code entries, for
+    example) stays one value.
+    The dossier text and digest are unchanged.
+  - A zero-width space between two whitespace runs no longer makes a
+    quote of that text impossible to match.
+  - The dossier's task is the user message of the run's turn when that
+    message, or every message, has no `invocation_id`, instead of the
+    session's first question. A message that carries another run's
+    `invocation_id` is never the task; a run with no message in its turn
+    shows `(no task text recorded)`.
+  - A `judgement call` reply must name a `runner_up` category other than
+    `primary_category` and give a rationale; otherwise it is rejected and
+    sent back for repair. The system prompt states this, so the prompt
+    hash changes. `unknown` replies are unaffected.
+  - `BigQueryJudgeBackend` checks `max_request_bytes` against the request
+    body the client sends, including its `default_query_job_config` and
+    the SDK labels, instead of an estimate. This includes
+    google-cloud-bigquery releases before 3.10, which have no public
+    `default_query_job_config`. The error for a request that is not sent
+    now gives the body size.
+  - `BigQueryJudgeBackend` settings (`endpoint`, `connection_id`,
+    `temperature`, `max_output_tokens`, `max_request_bytes`,
+    `is_remote_model`, `model_id`) are read-only; assigning one raises
+    `AttributeError` instead of skipping validation. The `JudgeBackend`
+    protocol declares `model_id` as a read-only property to match.
+  - Endpoints must be complete Vertex AI resource names or URLs
+    (`projects/P/locations/L/publishers/X/models/M`, `.../endpoints/E` or
+    `.../models/M`), and a project id may hold `.` only in a domain
+    prefix, for endpoints and connections. `alpha.beta.gamma.delta` and
+    `projects/analytics` now raise `ValueError`.
+  - Building a dossier over its budget no longer holds every step body at
+    once.
 
 ### Examples (repo side, not in the wheel)
+
+- **Skill-evolution job's bottleneck tool uses `EVOLUTION_MODEL_ID`
+  (#746)** — `detect_bottleneck_tool` called `detect_bottleneck` without a
+  model, so the orchestrator's bottleneck classification always used the
+  function's literal default, and `run_coevolution` then reused that
+  cached result even when `EVOLUTION_MODEL_ID` named another model. It now
+  passes `EVOLUTION_MODEL_ID`, like `run_coevolution` does. The job README
+  also lists the quality-report judge default (`gemini-3.8-flash`) for
+  `EVAL_MODEL_ID` instead of a dash.
 
 - **Failure diagnosis notebook, section 7 and example checks (#691)** —
   `examples/failure_diagnosis_demo.ipynb`:

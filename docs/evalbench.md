@@ -606,13 +606,15 @@ back to the version it judged. `--strict`, `--endpoint`, and
 `--connection-id` behave as they do for `bq-agent-sdk evaluate`.
 
 Exit codes match `evaluate`: `0` when the scorecard was produced (failing
-sessions included), `1` with `--exit-code` when at least one session failed
-the threshold (the same `FAIL session=... metric=... feedback="..."` lines
-are printed to stderr first), and `2` on invalid input — an unknown
+sessions included), `1` with `--exit-code` when a session fails the threshold
+or a BigQuery judge row reports an inference error, and `2` on invalid
+input or a BigQuery job error. Invalid inputs include an unknown
 `--evaluator`, the reserved `agent_events` table, a job or version with no
 published import, a `--table-id` the version was not published to, or a
-version with no sessions — or a BigQuery error. `examples/evalbench_score_gate.sh`
-shows the CI gate form.
+version with no sessions. Before exiting with `1`,
+the CLI prints threshold failures as `FAIL session=...` and unevaluated
+sessions as `UNEVALUATED session=...` on stderr. See
+`examples/evalbench_score_gate.sh` for the CI gate form.
 
 `examples/evalbench_mvp_e2e.sh` runs the three commands above in order on
 one job (import → failed-sessions → score), following one failed

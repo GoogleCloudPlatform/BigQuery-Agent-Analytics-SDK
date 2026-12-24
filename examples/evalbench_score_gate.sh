@@ -36,7 +36,7 @@
 #
 # Exit codes (same as `bq-agent-sdk evaluate`):
 #   0 every session passed the judge threshold
-#   1 at least one session failed (FAIL lines are printed to stderr)
+#   1 at least one session failed or could not be judged (details on stderr)
 #   2 invalid input (unknown judge, unpublished job/version, wrong table)
 #     or a BigQuery error
 

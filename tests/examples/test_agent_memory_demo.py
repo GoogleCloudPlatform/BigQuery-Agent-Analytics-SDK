@@ -1053,6 +1053,113 @@ def test_tool_stats_count_failures_and_average_latency(ana):
   ]
 
 
+# A decoded JSON cell can hold any JSON value, not only an object.
+NON_OBJECT_CONTENT = [False, 0, '"done"', ["sku-1", "sku-2"]]
+NON_OBJECT_IDS = ["false", "zero", "string", "list"]
+
+
+@pytest.mark.parametrize("content", NON_OBJECT_CONTENT, ids=NON_OBJECT_IDS)
+def test_a_tool_row_whose_content_is_not_an_object_has_no_result(
+    fixture, content
+):
+  rows = copy.deepcopy(fixture.rows)
+  _row(rows, "sp-101-tool-2", "TOOL_COMPLETED")["content"] = content
+  memory = memory_layers.load_user_memory(_client(rows), "u-ana")
+
+  first = memory.reasoning.get_trace_with_steps("inv-101").steps[0]
+
+  assert [
+      (c.tool_name, c.arguments, c.result, c.status) for c in first.tool_calls
+  ] == [
+      (
+          "save_preference",
+          {"key": "diet", "value": "vegetarian"},
+          {"status": "saved", "key": "diet"},
+          "success",
+      ),
+      ("save_preference", {"key": "seat", "value": "window"}, None, "success"),
+  ]
+
+
+@pytest.mark.parametrize("content", NON_OBJECT_CONTENT, ids=NON_OBJECT_IDS)
+def test_rows_whose_content_is_not_an_object_read_as_empty(fixture, content):
+  rows = copy.deepcopy(fixture.rows)
+  for row in rows:
+    if row["session_id"] == "s-101" and row["event_type"] in (
+        "USER_MESSAGE_RECEIVED",
+        "LLM_RESPONSE",
+        "TOOL_STARTING",
+        "TOOL_COMPLETED",
+    ):
+      row["content"] = content
+  memory = memory_layers.load_user_memory(
+      _client(rows), "u-ana", entity_args=TRIP_ENTITY_ARGS
+  )
+
+  trace = memory.reasoning.get_trace_with_steps("inv-101")
+
+  assert all(
+      m.role != "user" for m in memory.short_term.get_conversation("s-101")
+  )
+  assert trace.outcome is None
+  assert trace.metrics["total_tokens"] == 0
+  calls = [c for step in trace.steps for c in step.tool_calls]
+  assert calls
+  assert all(
+      (c.tool_name, c.arguments, c.result) == ("unknown", {}, None)
+      for c in calls
+  )
+  assert all(
+      mention.session_id != "s-101"
+      for entity in memory.long_term.get_entities()
+      for mention in entity.mentions
+  )
+
+
+NON_OBJECT_ARGS = ["diet", 7, ["diet", "vegetarian"]]
+NON_OBJECT_ARGS_IDS = ["string", "number", "list"]
+
+
+@pytest.mark.parametrize("args", NON_OBJECT_ARGS, ids=NON_OBJECT_ARGS_IDS)
+def test_tool_args_that_are_not_an_object_read_as_none(fixture, args):
+  rows = copy.deepcopy(fixture.rows)
+  _row(rows, "sp-101-tool-1", "TOOL_STARTING")["content"]["args"] = args
+  memory = memory_layers.load_user_memory(_client(rows), "u-ana")
+
+  first = memory.reasoning.get_trace_with_steps("inv-101").steps[0]
+
+  assert (first.tool_calls[0].tool_name, first.tool_calls[0].arguments) == (
+      "save_preference",
+      {},
+  )
+
+
+@pytest.mark.parametrize("args", NON_OBJECT_ARGS, ids=NON_OBJECT_ARGS_IDS)
+def test_pending_tool_args_that_are_not_an_object_read_as_none(fixture, args):
+  rows = [
+      r
+      for r in copy.deepcopy(fixture.rows)
+      if not (
+          r["span_id"] == "sp-101-tool-1"
+          and r["event_type"] == "TOOL_COMPLETED"
+      )
+  ]
+  _row(rows, "sp-101-tool-1", "TOOL_STARTING")["content"]["args"] = args
+  memory = memory_layers.load_user_memory(_client(rows), "u-ana")
+
+  first = memory.reasoning.get_trace_with_steps("inv-101").steps[0]
+
+  assert (
+      first.tool_calls[0].tool_name,
+      first.tool_calls[0].arguments,
+      first.tool_calls[0].status,
+  ) == ("save_preference", {}, "pending")
+
+
+def test_span_content_is_empty_for_a_missing_span():
+  assert memory_layers.span_content(None) == {}
+
+
 # ---- combined context and scoping -------------------------------------------
 
 
