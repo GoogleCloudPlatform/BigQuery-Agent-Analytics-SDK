@@ -727,6 +727,24 @@ def test_bad_or_non_object_example_identity_is_defensive(identity):
   )
 
 
+def test_malformed_inner_example_identity_values_are_defensive():
+  identity = json.dumps(
+      {
+          "session_id": "session",
+          "user_id": "user",
+          "root_agent_name": "{bad",
+          "experiment": 123,
+      }
+  )
+  fake = _FakeBigQueryClient(rows=[_aggregate_row(example_sessions=[identity])])
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.example_sessions == (
+      client_module.ErrorHistorySession("session", "user", None, None),
+  )
+
+
 def test_no_match_is_distinct_and_names_oldest_event_searched():
   row = _aggregate_row(
       first_seen=None,
