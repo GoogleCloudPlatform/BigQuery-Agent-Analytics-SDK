@@ -1314,3 +1314,300 @@ def test_real_langsmith_transient_errors_and_groups_are_retryable() -> None:
   )
   assert not _is_retryable(langsmith_utils.LangSmithConflictError("conflict"))
   assert not _is_retryable(_RetryableError(409))
+
+
+@pytest.mark.parametrize(
+    "latency",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        1e300,
+        10**400,
+        1e16,
+        -1,
+        -0.5,
+        Decimal("-10"),
+        False,
+    ],
+)
+def test_invalid_or_overflowing_latency_omits_end_time_without_dropping_row(
+    latency: object,
+) -> None:
+  row = {
+      **_standard_rows()[0],
+      "latency_ms": {"total_ms": latency},
+  }
+  stats = export(
+      "project.dataset.agent_events",
+      config=ExportConfig(requests_per_second=None),
+      bq_client=_BigQueryClient([row]),
+      langsmith_client=(langsmith := _LangSmithClient()),
+  )
+
+  assert stats.exported == 1
+  assert stats.skipped == 0
+  assert stats.failed == 0
+  exported_run = langsmith.calls[0]["create"][1]
+  assert "end_time" not in exported_run
+
+
+def test_latency_overflowing_datetime_max_omits_end_time() -> None:
+  row = {
+      **_standard_rows()[0],
+      "timestamp": datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+      "latency_ms": {"total_ms": 5000},
+  }
+  prepared = _prepare_trace_runs(
+      [row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="source",
+      project_name="p",
+  )
+
+  assert prepared.skipped_count == 0
+  assert "end_time" not in prepared.runs[1]
+
+
+@pytest.mark.parametrize("latency", [0, 0.0, Decimal("0")])
+def test_zero_latency_sets_end_time_equal_to_start_time(
+    latency: object,
+) -> None:
+  row = {
+      **_standard_rows()[0],
+      "latency_ms": {"total_ms": latency},
+  }
+  run = _prepare_trace_runs(
+      [row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="source",
+      project_name="p",
+  ).runs[1]
+
+  assert run["end_time"] == _T0
+
+
+@pytest.mark.parametrize("field_name", ["trace_id", "span_id"])
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+    ],
+)
+def test_bool_and_non_finite_required_ids_are_skipped_and_not_watermarked(
+    tmp_path: Path, field_name: str, bad_id: object
+) -> None:
+  watermark_path = tmp_path / "watermark.json"
+  row = {**_standard_rows()[0], field_name: bad_id}
+  langsmith = _LangSmithClient()
+
+  stats = export(
+      "project.dataset.agent_events",
+      config=ExportConfig(
+          incremental=True,
+          watermark_path=watermark_path,
+          requests_per_second=None,
+      ),
+      bq_client=_BigQueryClient([row]),
+      langsmith_client=langsmith,
+  )
+
+  assert stats.exported == 0
+  assert stats.skipped == 1
+  assert stats.failed == 0
+  assert langsmith.calls == []
+  stored = json.loads(watermark_path.read_text(encoding="utf-8"))
+  expected_key = "trace_id" if field_name == "trace_id" else "run_id"
+  assert stored[expected_key] == ""
+
+
+@pytest.mark.parametrize(
+    "bad_scalar",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+    ],
+)
+def test_bool_and_non_finite_optional_scalars_are_ignored(
+    bad_scalar: object,
+) -> None:
+  healthy_row = {
+      **_standard_rows()[0],
+      "event_type": bad_scalar,
+      "parent_span_id": bad_scalar,
+      "error_message": bad_scalar,
+      "status": "OK",
+  }
+  errored_row = {
+      **_standard_rows()[0],
+      "span_id": "span-errored",
+      "error_message": bad_scalar,
+      "status": "ERROR",
+  }
+  bad_status_row = {
+      **_standard_rows()[0],
+      "span_id": "span-bad-status",
+      "error_message": None,
+      "status": bad_scalar,
+  }
+
+  prepared = _prepare_trace_runs(
+      [healthy_row, errored_row, bad_status_row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="source",
+      project_name="p",
+  )
+
+  by_source_id = {
+      run["extra"]["bqaa"]["source_run_id"]: run for run in prepared.runs[1:]
+  }
+  healthy = by_source_id["span-root"]
+  assert healthy["name"] == "BQAA event"
+  assert "error" not in healthy
+  assert "source_parent_run_id" not in healthy["extra"]["bqaa"]
+
+  errored = by_source_id["span-errored"]
+  assert errored["error"] == "[SOURCE_STATUS_ERROR]"
+
+  bad_status = by_source_id["span-bad-status"]
+  assert "error" not in bad_status
+
+
+def test_non_finite_floats_are_encoded_for_strict_json_across_payloads() -> (
+    None
+):
+  mapping = FieldMapping.from_dict(
+      {
+          "run_id": "event_key",
+          "trace_id": "trace_key",
+          "start_time": "occurred_at",
+          "inputs": "inputs_col",
+          "outputs": "outputs_col",
+      }
+  )
+  row = {
+      "event_key": "ev-1",
+      "trace_key": "tr-1",
+      "occurred_at": _T0,
+      "inputs_col": {
+          "nan": float("nan"),
+          "pos_inf": float("inf"),
+          "neg_inf": float("-inf"),
+          "nested": [1.5, float("nan"), True, 7],
+      },
+      "outputs_col": float("inf"),
+      "extra_metric": float("-inf"),
+  }
+
+  run = _prepare_trace_runs(
+      [row], mapping=mapping, source_fingerprint="src", project_name="p"
+  ).runs[1]
+
+  assert run["inputs"] == {
+      "nan": "NaN",
+      "pos_inf": "Infinity",
+      "neg_inf": "-Infinity",
+      "nested": [1.5, "NaN", True, 7],
+  }
+  assert run["outputs"] == {"value": "Infinity"}
+  assert run["extra"]["metadata"]["extra_metric"] == "-Infinity"
+  json.dumps(run["inputs"], allow_nan=False)
+  json.dumps(run["outputs"], allow_nan=False)
+  json.dumps(run["extra"], allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"batch_size": True}, "batch_size"),
+        ({"batch_size": False}, "batch_size"),
+        ({"batch_size": 1.5}, "batch_size"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"max_retries": True}, "max_retries"),
+        ({"max_retries": 1.5}, "max_retries"),
+        ({"max_retries": -1}, "max_retries"),
+        ({"max_dropped_rows": False}, "max_dropped_rows"),
+        ({"max_dropped_rows": 2.5}, "max_dropped_rows"),
+        ({"max_dropped_rows": -1}, "max_dropped_rows"),
+        ({"requests_per_second": True}, "requests_per_second"),
+        ({"requests_per_second": float("nan")}, "requests_per_second"),
+        ({"requests_per_second": float("inf")}, "requests_per_second"),
+        ({"requests_per_second": float("-inf")}, "requests_per_second"),
+        ({"requests_per_second": 10**400}, "requests_per_second"),
+        ({"requests_per_second": 1e-320}, "requests_per_second"),
+        ({"requests_per_second": 0}, "requests_per_second"),
+        ({"requests_per_second": -1.0}, "requests_per_second"),
+        ({"requests_per_second": Decimal("5.0")}, "requests_per_second"),
+        ({"retry_backoff_seconds": False}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": float("nan")}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": float("inf")}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": float("-inf")}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": 10**400}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": -0.1}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": Decimal("1.0")}, "retry_backoff_seconds"),
+        ({"since": date(2026, 8, 10)}, "since"),
+        ({"until": "2026-08-10T00:00:00Z"}, "until"),
+    ],
+)
+def test_export_config_rejects_invalid_bounds_and_types(
+    kwargs: dict[str, Any], match: str
+) -> None:
+  with pytest.raises(ValueError, match=match):
+    ExportConfig(**kwargs)
+
+
+def test_export_config_normalizes_naive_and_aware_since_until_to_utc() -> None:
+  naive_t0 = datetime(2026, 8, 10, 12, 0)
+  aware_t1 = datetime(2026, 8, 10, 14, 0, tzinfo=timezone(timedelta(hours=1)))
+  config = ExportConfig(since=naive_t0, until=aware_t1)
+
+  assert config.since == datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc)
+  assert config.until == datetime(2026, 8, 10, 13, 0, tzinfo=timezone.utc)
+
+  with pytest.raises(ValueError, match="since must be before until"):
+    ExportConfig(
+        since=datetime(2026, 8, 10, 12, 0),
+        until=datetime(2026, 8, 10, 14, 0, tzinfo=timezone(timedelta(hours=2))),
+    )
+
+
+def test_watermark_rejects_boolean_version(tmp_path: Path) -> None:
+  watermark_path = tmp_path / "watermark.json"
+  config = ExportConfig(
+      incremental=True,
+      watermark_path=watermark_path,
+      requests_per_second=None,
+  )
+  export(
+      "project.dataset.agent_events",
+      config=config,
+      bq_client=_BigQueryClient(_standard_rows()),
+      langsmith_client=_LangSmithClient(),
+  )
+  stored = json.loads(watermark_path.read_text(encoding="utf-8"))
+  stored["version"] = True
+  watermark_path.write_text(json.dumps(stored), encoding="utf-8")
+
+  with pytest.raises(ValueError, match="unsupported watermark version"):
+    export(
+        "project.dataset.agent_events",
+        config=config,
+        bq_client=_BigQueryClient([]),
+        langsmith_client=_LangSmithClient(),
+    )

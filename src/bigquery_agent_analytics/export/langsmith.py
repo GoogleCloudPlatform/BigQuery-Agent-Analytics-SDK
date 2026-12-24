@@ -37,6 +37,8 @@ from decimal import Decimal
 import hashlib
 import json
 import logging
+import math
+import numbers
 import os
 from pathlib import Path
 import re
@@ -199,17 +201,41 @@ class ExportConfig:
   max_dropped_rows: int = 1000
 
   def __post_init__(self) -> None:
-    if self.batch_size < 1:
-      raise ValueError("batch_size must be at least 1")
-    if self.requests_per_second is not None and self.requests_per_second <= 0:
-      raise ValueError("requests_per_second must be positive or None")
-    if self.max_retries < 0:
-      raise ValueError("max_retries cannot be negative")
-    if self.retry_backoff_seconds < 0:
-      raise ValueError("retry_backoff_seconds cannot be negative")
-    if self.max_dropped_rows < 0:
-      raise ValueError("max_dropped_rows cannot be negative")
-    if self.since and self.until and self.since >= self.until:
+    _validate_int_option(self.batch_size, "batch_size", minimum=1)
+    if self.requests_per_second is not None:
+      rps = _validate_finite_float_option(
+          self.requests_per_second,
+          "requests_per_second",
+          strictly_positive=True,
+      )
+      try:
+        interval = 1.0 / rps
+      except OverflowError as exc:
+        raise ValueError(
+            "requests_per_second must be positive or None"
+        ) from exc
+      if not math.isfinite(interval):
+        raise ValueError("requests_per_second must be positive or None")
+    _validate_int_option(self.max_retries, "max_retries", minimum=0)
+    _validate_finite_float_option(
+        self.retry_backoff_seconds,
+        "retry_backoff_seconds",
+        strictly_positive=False,
+    )
+    _validate_int_option(self.max_dropped_rows, "max_dropped_rows", minimum=0)
+    if self.since is not None:
+      object.__setattr__(
+          self, "since", _normalize_config_datetime(self.since, "since")
+      )
+    if self.until is not None:
+      object.__setattr__(
+          self, "until", _normalize_config_datetime(self.until, "until")
+      )
+    if (
+        self.since is not None
+        and self.until is not None
+        and self.since >= self.until
+    ):
       raise ValueError("since must be before until")
 
 
@@ -378,14 +404,73 @@ def _path_value(
   return value
 
 
+def _validate_int_option(value: Any, name: str, *, minimum: int) -> None:
+  if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    raise ValueError(f"{name} must be an integer")
+  if value < minimum:
+    if minimum == 0:
+      raise ValueError(f"{name} cannot be negative")
+    raise ValueError(f"{name} must be at least {minimum}")
+
+
+def _validate_finite_float_option(
+    value: Any, name: str, *, strictly_positive: bool
+) -> float:
+  if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    raise ValueError(
+        f"{name} must be a finite positive number or None"
+        if strictly_positive
+        else f"{name} must be a finite non-negative number"
+    )
+  try:
+    numeric = float(value)
+  except (OverflowError, ValueError) as exc:
+    raise ValueError(
+        f"{name} must be a finite positive number or None"
+        if strictly_positive
+        else f"{name} must be a finite non-negative number"
+    ) from exc
+  if not math.isfinite(numeric):
+    raise ValueError(
+        f"{name} must be a finite positive number or None"
+        if strictly_positive
+        else f"{name} must be a finite non-negative number"
+    )
+  if strictly_positive and numeric <= 0:
+    raise ValueError(f"{name} must be positive or None")
+  if not strictly_positive and numeric < 0:
+    raise ValueError(f"{name} cannot be negative")
+  return numeric
+
+
+def _normalize_config_datetime(value: Any, name: str) -> datetime:
+  if not isinstance(value, datetime):
+    raise ValueError(f"{name} must be a datetime or None")
+  if value.tzinfo is None:
+    return value.replace(tzinfo=timezone.utc)
+  return value.astimezone(timezone.utc)
+
+
+def _is_valid_scalar_text(value: Any) -> bool:
+  if isinstance(value, bool):
+    return False
+  if isinstance(value, (str, int)):
+    return True
+  if isinstance(value, float):
+    return math.isfinite(value)
+  if isinstance(value, Decimal):
+    return value.is_finite()
+  return False
+
+
 def _required_string(
     row: Mapping[str, Any], path: tuple[str, ...], name: str
 ) -> str:
   value = _path_value(row, path)
   if value is _MISSING or value is None or value == "":
     raise ValueError(f"missing mapped {name}")
-  if not isinstance(value, (str, int, float, Decimal)):
-    raise ValueError(f"mapped {name} must be a scalar")
+  if not _is_valid_scalar_text(value):
+    raise ValueError(f"mapped {name} must be a finite scalar")
   return str(value)
 
 
@@ -395,7 +480,7 @@ def _optional_string(
   value = _path_value(row, path)
   if value is _MISSING or value is None:
     return None
-  if not isinstance(value, (str, int, float, Decimal)):
+  if not _is_valid_scalar_text(value):
     return None
   return str(value)
 
@@ -425,7 +510,13 @@ def _as_io(value: Any) -> dict[str, Any] | None:
 
 def _json_compatible(value: Any) -> Any:
   """Encode BigQuery scalar/container values without inspecting semantics."""
-  if value is None or isinstance(value, (str, int, float, bool)):
+  if value is None or isinstance(value, (str, bool, int)):
+    return value
+  if isinstance(value, float):
+    if math.isnan(value):
+      return "NaN"
+    if math.isinf(value):
+      return "Infinity" if value > 0 else "-Infinity"
     return value
   if isinstance(value, bytes):
     return {
@@ -446,6 +537,26 @@ def _json_compatible(value: Any) -> Any:
   return str(value)
 
 
+def _add_latency(start_time: datetime, latency: Any) -> datetime | None:
+  """Add a non-negative finite millisecond duration to ``start_time``."""
+  if isinstance(latency, bool) or not isinstance(
+      latency, (int, float, Decimal)
+  ):
+    return None
+  if isinstance(latency, Decimal) and not latency.is_finite():
+    return None
+  try:
+    latency_ms = float(latency)
+  except (OverflowError, ValueError):
+    return None
+  if not math.isfinite(latency_ms) or latency_ms < 0:
+    return None
+  try:
+    return start_time + timedelta(milliseconds=latency_ms)
+  except (OverflowError, ValueError):
+    return None
+
+
 def _map_row(
     row: Mapping[str, Any],
     mapping: FieldMapping,
@@ -463,12 +574,8 @@ def _map_row(
       mapping.latency_ms,
       decode_json=mapping._decode_standard_adk_json,
   )
-  if (
-      end_time is None
-      and not isinstance(latency, bool)
-      and isinstance(latency, (int, float, Decimal))
-  ):
-    end_time = start_time + timedelta(milliseconds=float(latency))
+  if end_time is None:
+    end_time = _add_latency(start_time, latency)
   error = _optional_string(row, mapping.error)
   status = _optional_string(row, mapping.status)
   if not error and status is not None and status.upper() == "ERROR":
@@ -832,7 +939,8 @@ def _load_watermark(
   raw = json.loads(path.read_text(encoding="utf-8"))
   if not isinstance(raw, dict):
     raise ValueError("watermark file must contain an object")
-  if raw.get("version") != _WATERMARK_VERSION:
+  version = raw.get("version")
+  if isinstance(version, bool) or version != _WATERMARK_VERSION:
     raise ValueError("unsupported watermark version")
   if (
       raw.get("source") != source

@@ -71,6 +71,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Hardened LangSmith export latency, scalar, JSON, and config handling (#1030)** —
+  `_map_row()` now ignores negative, non-finite, and overflowing `latency_ms`
+  values (leaving `end_time` unset) instead of aborting exports with
+  `OverflowError`, dropping valid rows on `NaN`, or emitting `end_time <
+  start_time`. `_required_string()` and `_optional_string()` reject booleans and
+  non-finite `float`/`Decimal` scalars (including `Decimal("sNaN")`), preventing
+  malformed IDs from exporting as `"True"`/`"nan"` and preventing `NaN`
+  `error_message` or `parent_span_id` cells from marking healthy runs as errored
+  or corrupting parent links/watermarks. `_json_compatible()` encodes non-finite
+  floats (`NaN`, `Infinity`, `-Infinity`) as strings for strict JSON compliance
+  across `inputs`, `outputs`, and `extra.metadata`. `ExportConfig` now rejects
+  boolean and non-integral integer limits, rejects boolean/non-finite
+  `requests_per_second` and `retry_backoff_seconds` (including via CLI), and
+  normalizes naive `since`/`until` datetimes to UTC before comparison;
+  `_load_watermark()` also rejects boolean `version` values.
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
   validated, non-error classifications for configured metrics into

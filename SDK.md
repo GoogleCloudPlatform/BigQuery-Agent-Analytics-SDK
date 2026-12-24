@@ -2990,8 +2990,9 @@ scalar/list is wrapped as `{"value": ...}` because LangSmith inputs and outputs
 are objects. Unmapped columns are copied to `extra.metadata`. When a nested
 path is mapped, the original top-level column also remains in metadata so
 sibling data is not lost. Non-JSON BigQuery scalars use loss-minimizing
-transport encodings: decimal/date/time values become strings and bytes become
-a tagged base64 object.
+transport encodings: decimal, date, time, and non-finite float values (`NaN`,
+`Infinity`, `-Infinity`) become strings, and bytes become a tagged base64
+object.
 
 ```python
 from bigquery_agent_analytics.export import FieldMapping
