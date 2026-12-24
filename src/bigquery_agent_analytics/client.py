@@ -655,8 +655,10 @@ class Client:
       gcs_bucket_name: Optional GCS bucket name (reserved for future
           GCS-offloaded payload resolution; not yet implemented).
       verify_schema: Whether to verify the table schema on init.
-      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash).
-          Pass a fully-qualified BQ ML model reference
+      endpoint: AI.GENERATE endpoint (default gemini-3.8-flash): a
+          model name or a full Vertex AI ``https://`` endpoint URL.
+          Direct Gemini API calls use the model name at the end of
+          the URL's path. Pass a fully-qualified BQ ML model reference
           (``project.dataset.model``) to use legacy
           ``ML.GENERATE_TEXT`` instead.
       connection_id: Optional BigQuery connection resource ID
@@ -2408,7 +2410,12 @@ class Client:
             sessions continue.
 
     Returns:
-        EvaluationReport with per-session and aggregate scores. When
+        EvaluationReport with per-session and aggregate scores. If a
+        BigQuery judge row reports an inference error, the session is
+        excluded from scoring. ``details["unevaluated_sessions"]`` maps
+        affected session IDs to criterion names. Criteria for a NULL
+        session ID are listed separately in ``details["null_session_errors"]``.
+        ``details["inference_errors"]`` counts all errored rows. When
         the API fallback expands one session into multiple identity/
         scope evaluation units, each ``SessionScore.details`` carries
         authoritative ``user_id``, ``root_agent_name``, and
@@ -2551,9 +2558,10 @@ class Client:
     """Returns True when *ref* looks like a BQ ML model reference.
 
     Legacy model references have the form
-    ``project.dataset.model_name`` (two or more dots).
+    ``project.dataset.model_name`` (two or more dots). A Vertex AI
+    ``https://`` endpoint URL has dots too and is not one.
     """
-    return ref.count(".") >= 2
+    return not ref.startswith("https://") and ref.count(".") >= 2
 
   def _evaluate_llm_judge(
       self,
@@ -2773,8 +2781,12 @@ class Client:
     results = list(self.bq_client.query(query, job_config=job_config).result())
 
     session_scores = []
+    row_errors = []
     for row in results:
       sid = row.get("session_id", "unknown")
+      if row.get("gen_status"):
+        row_errors.append(sid)
+        continue
       raw_score = row.get("score")
       justification = row.get("justification", "")
 
@@ -2797,11 +2809,14 @@ class Client:
           )
       )
 
-    return _build_report(
+    report = _build_report(
         evaluator_name=evaluator.name,
         dataset=f"{self._table_ref} WHERE {where}",
         session_scores=session_scores,
     )
+    if row_errors:
+      report.details["row_errors"] = row_errors
+    return report
 
   def _bqml_judge(
       self,
@@ -2843,8 +2858,12 @@ class Client:
     results = list(self.bq_client.query(query, job_config=job_config).result())
 
     session_scores = []
+    row_errors = []
     for row in results:
       sid = row.get("session_id", "unknown")
+      if row.get("gen_status"):
+        row_errors.append(sid)
+        continue
       eval_text = row.get("evaluation", "")
       parsed = _parse_json_from_text(eval_text or "")
 
@@ -2871,11 +2890,14 @@ class Client:
           )
       )
 
-    return _build_report(
+    report = _build_report(
         evaluator_name=evaluator.name,
         dataset=f"{self._table_ref} WHERE {where}",
         session_scores=session_scores,
     )
+    if row_errors:
+      report.details["row_errors"] = row_errors
+    return report
 
   def _api_judge(
       self,
@@ -3038,7 +3060,12 @@ class Client:
 
     Args:
         config: Categorical evaluation configuration with metric
-            definitions and allowed categories.
+            definitions and allowed categories. An explicit ``endpoint``
+            overrides the client's endpoint, even when set to the default.
+            If omitted, it inherits the client's endpoint unless that is a
+            legacy BQML model reference, in which case the default is used.
+            Use ``config.model_dump(exclude_unset=True)`` when serializing
+            to keep an omitted endpoint unset on reload.
         filters: Optional trace filters.
         dataset: Optional events table override: one table name in this
             client's dataset, or a wildcard read such as
@@ -3124,15 +3151,12 @@ class Client:
           " per-trace prompt input, which AI.CLASSIFY cannot accept."
       )
 
-    # Endpoint precedence: config.endpoint wins when explicitly set.
-    # When config uses the default, fall back to client.endpoint —
-    # but guard against legacy BQML model refs which are incompatible
-    # with AI.GENERATE.
-    _default_ep = CategoricalEvaluationConfig.model_fields["endpoint"].default
-    if config.endpoint != _default_ep:
+    # An explicit choice wins even when it equals the field default.
+    # Legacy BQML model refs cannot be used with AI.GENERATE.
+    if "endpoint" in config.model_fields_set or self._is_legacy_model_ref(
+        self.endpoint
+    ):
       endpoint = config.endpoint
-    elif self._is_legacy_model_ref(self.endpoint):
-      endpoint = _default_ep
     else:
       endpoint = self.endpoint
 
@@ -3236,7 +3260,7 @@ class Client:
           table,
           where,
           params,
-          endpoint,
+          self._gemini_api_model(endpoint),
           evaluation_inputs=identity_bound_inputs,
       )
       for result in session_results:
@@ -3438,7 +3462,7 @@ class Client:
       retried = self._retry_failed_sessions(
           failed_sessions,
           config,
-          endpoint,
+          self._gemini_api_model(endpoint),
           max_retries=3,
           **retry_kwargs,
       )
@@ -4051,12 +4075,21 @@ class Client:
     The facet fallback, the analysis prompts and the executive summary
     call the Gemini API, which takes a model name. The run's
     *text_model* wins over the client's ``endpoint``, as it does in
-    BigQuery. A full Vertex AI endpoint URL names the model at the end
-    of its path; its query and fragment name nothing. A BigQuery ML
-    model reference names no Gemini API model, so it is skipped, and
-    ``DEFAULT_ENDPOINT`` is used only when neither value names one.
+    BigQuery.
     """
-    for value in (text_model, self.endpoint):
+    return self._gemini_api_model(text_model, self.endpoint)
+
+  @classmethod
+  def _gemini_api_model(cls, *values: Optional[str]) -> str:
+    """The Gemini API model name for the first value that names one.
+
+    BigQuery takes a model name or a full Vertex AI endpoint URL, but
+    the Gemini API takes only a name. A full URL names the model at the
+    end of its path; its query and fragment name nothing. A BigQuery ML
+    model reference names no Gemini API model, so it is skipped, and
+    ``DEFAULT_ENDPOINT`` is used only when no value names one.
+    """
+    for value in values:
       if not isinstance(value, str) or not value:
         continue
       if value.startswith("https://"):
@@ -4067,7 +4100,7 @@ class Client:
         name = re.split(r"[:/]", rest, maxsplit=1)[0] if found else ""
         if name:
           return name
-      elif not self._is_legacy_model_ref(value):
+      elif not cls._is_legacy_model_ref(value):
         return value
     return DEFAULT_ENDPOINT
 
@@ -4711,8 +4744,17 @@ def _merge_criterion_reports(
   # would silently overwrite one pass's scores with another's.
   session_data: dict[tuple, dict[str, Any]] = {}
 
+  # A failed inference on any criterion leaves the session unevaluated,
+  # even if another criterion returned a valid score for it.
+  unevaluated: dict[str | None, list[str]] = {}
+  for criterion, report in criterion_reports:
+    for sid in report.details.get("row_errors", []):
+      unevaluated.setdefault(sid, []).append(criterion.name)
+
   for criterion, report in criterion_reports:
     for ss in report.session_scores:
+      if ss.session_id in unevaluated:
+        continue
       key = (
           ss.session_id,
           ss.details.get("user_id"),
@@ -4751,11 +4793,18 @@ def _merge_criterion_reports(
         )
     )
 
-  return _build_report(
+  merged = _build_report(
       evaluator_name=evaluator_name,
       dataset=dataset,
       session_scores=session_scores,
   )
+  if unevaluated:
+    merged.details["inference_errors"] = sum(map(len, unevaluated.values()))
+    # JSON object keys cannot distinguish SQL NULL from the string "None".
+    if None in unevaluated:
+      merged.details["null_session_errors"] = unevaluated.pop(None)
+    merged.details["unevaluated_sessions"] = unevaluated
+  return merged
 
 
 # Sentinel: the row carries no SQL-side JSON_TYPE attestation (foreign

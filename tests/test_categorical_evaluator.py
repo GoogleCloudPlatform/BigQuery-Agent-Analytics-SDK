@@ -166,6 +166,85 @@ class TestCategoricalModels:
     assert report.session_results == []
     assert report.created_at is not None
 
+  @pytest.mark.parametrize("name", ["", "   "])
+  def test_blank_category_name_rejected(self, name):
+    with pytest.raises(ValueError, match="Category name"):
+      CategoricalMetricCategory(name=name, definition="Blank.")
+
+  @pytest.mark.parametrize("name", ["", "   "])
+  def test_blank_metric_name_rejected(self, name):
+    with pytest.raises(ValueError, match="Metric name"):
+      CategoricalMetricDefinition(
+          name=name,
+          definition="Blank.",
+          categories=[CategoricalMetricCategory(name="ok", definition="OK.")],
+      )
+
+  def test_empty_categories_rejected_in_config(self):
+    empty_metric = CategoricalMetricDefinition(
+        name="tone",
+        definition="Tone.",
+        categories=[],
+    )
+    with pytest.raises(ValueError, match="at least one category"):
+      CategoricalEvaluationConfig(metrics=[empty_metric])
+
+    bypassed_empty_cat = CategoricalEvaluationConfig.model_construct(
+        metrics=[empty_metric],
+        include_justification=True,
+    )
+    with pytest.raises(ValueError, match="at least one category"):
+      build_categorical_prompt(bypassed_empty_cat)
+    with pytest.raises(ValueError, match="at least one category"):
+      build_ai_classify_query(bypassed_empty_cat, "p", "d", "t", "1=1")
+
+    bypassed_empty_metrics = CategoricalEvaluationConfig.model_construct(
+        metrics=[],
+        include_justification=True,
+    )
+    with pytest.raises(ValueError, match="at least one metric"):
+      build_categorical_prompt(bypassed_empty_metrics)
+    with pytest.raises(ValueError, match="at least one metric"):
+      build_ai_classify_query(bypassed_empty_metrics, "p", "d", "t", "1=1")
+
+  def test_duplicate_categories_case_insensitive_rejected(self):
+    with pytest.raises(ValueError, match="Duplicate category name"):
+      CategoricalMetricDefinition(
+          name="tone",
+          definition="Tone.",
+          categories=[
+              CategoricalMetricCategory(name="positive", definition="Good."),
+              CategoricalMetricCategory(name=" Positive ", definition="Also."),
+          ],
+      )
+
+  def test_empty_metrics_rejected(self):
+    with pytest.raises(ValueError, match="at least one metric"):
+      CategoricalEvaluationConfig(metrics=[])
+
+  def test_duplicate_metric_names_rejected(self):
+    metric = CategoricalMetricDefinition(
+        name="tone",
+        definition="Tone.",
+        categories=[CategoricalMetricCategory(name="ok", definition="OK.")],
+    )
+    with pytest.raises(ValueError, match="Duplicate metric name"):
+      CategoricalEvaluationConfig(metrics=[metric, metric])
+
+  @pytest.mark.parametrize(
+      "temperature",
+      [float("nan"), float("inf"), float("-inf"), -0.1, True, False],
+  )
+  def test_invalid_temperature_rejected(self, temperature):
+    with pytest.raises(ValueError, match="temperature"):
+      _make_config(temperature=temperature)
+
+  @pytest.mark.parametrize("field", ["max_output_tokens", "api_concurrency"])
+  @pytest.mark.parametrize("value", [True, False])
+  def test_boolean_integer_options_rejected(self, field, value):
+    with pytest.raises(ValueError, match=field):
+      _make_config(**{field: value})
+
 
 # ------------------------------------------------------------------ #
 # Prompt Builder Tests                                                 #
@@ -434,6 +513,108 @@ class TestParseClassifications:
     assert results[0].category == "positive"
     assert results[0].parse_error is False
 
+  @pytest.mark.parametrize(
+      "raw_input", [123, ["tone"], {"metric_name": "tone"}]
+  )
+  def test_non_string_raw_json_returns_parse_errors(self, raw_input):
+    config = _make_config()
+    results = parse_classifications(raw_input, config)
+    assert len(results) == 2
+    assert all(r.parse_error is True for r in results)
+    assert all(r.passed_validation is False for r in results)
+    assert all(r.raw_response is None for r in results)
+
+  def test_deeply_nested_json_recursion_error_returns_parse_errors(self):
+    config = _make_config()
+    deeply_nested = "[" * 2000 + "]" * 2000
+    results = parse_classifications(deeply_nested, config)
+    assert len(results) == 2
+    assert all(r.parse_error is True for r in results)
+    assert all(r.passed_validation is False for r in results)
+
+  @pytest.mark.parametrize("bad_name", [["tone"], {"name": "tone"}, 42, None])
+  def test_unhashable_or_non_string_metric_name_ignored(self, bad_name):
+    config = _make_config()
+    raw = json.dumps(
+        [
+            {"metric_name": bad_name, "category": "positive"},
+            {"metric_name": "tone", "category": "positive"},
+            {"metric_name": "safety", "category": "safe"},
+        ]
+    )
+    results = parse_classifications(raw, config)
+    assert results[0].category == "positive"
+    assert results[0].passed_validation is True
+    assert results[1].category == "safe"
+    assert results[1].passed_validation is True
+
+  @pytest.mark.parametrize("raw_cat", [None, True, False, 1])
+  def test_non_string_category_not_coerced_to_matching_label(self, raw_cat):
+    config = CategoricalEvaluationConfig(
+        metrics=[
+            CategoricalMetricDefinition(
+                name="flag",
+                definition="Flag.",
+                categories=[
+                    CategoricalMetricCategory(name="none", definition="None."),
+                    CategoricalMetricCategory(name="true", definition="True."),
+                    CategoricalMetricCategory(
+                        name="false", definition="False."
+                    ),
+                    CategoricalMetricCategory(name="1", definition="One."),
+                ],
+            )
+        ]
+    )
+    raw = json.dumps([{"metric_name": "flag", "category": raw_cat}])
+    results = parse_classifications(raw, config)
+    assert len(results) == 1
+    assert results[0].category is None
+    assert results[0].passed_validation is False
+    assert results[0].parse_error is True
+
+  @pytest.mark.parametrize("bad_cat", [["positive"], {"label": "positive"}, 99])
+  def test_non_string_invalid_category_recorded_as_parse_error(self, bad_cat):
+    config = _make_config()
+    raw = json.dumps(
+        [
+            {"metric_name": "tone", "category": bad_cat},
+            {"metric_name": "safety", "category": "safe"},
+        ]
+    )
+    results = parse_classifications(raw, config)
+    assert results[0].category is None
+    assert results[0].passed_validation is False
+    assert results[0].parse_error is True
+    assert results[1].category == "safe"
+    assert results[1].passed_validation is True
+
+  @pytest.mark.parametrize("bad_just", [["point 1"], {"detail": "x"}, 42, True])
+  def test_non_string_justification_dropped_without_crashing(self, bad_just):
+    config = _make_config()
+    raw = json.dumps(
+        [
+            {
+                "metric_name": "tone",
+                "category": "positive",
+                "justification": bad_just,
+            },
+            {
+                "metric_name": "safety",
+                "category": "invalid_label",
+                "justification": bad_just,
+            },
+        ]
+    )
+    results = parse_classifications(raw, config)
+    assert results[0].category == "positive"
+    assert results[0].passed_validation is True
+    assert results[0].justification is None
+    assert results[1].category == "invalid_label"
+    assert results[1].passed_validation is False
+    assert results[1].parse_error is True
+    assert results[1].justification is None
+
 
 # ------------------------------------------------------------------ #
 # strip_markdown_fences Tests                                          #
@@ -647,6 +828,78 @@ class TestBuildCategoricalReport:
     assert "categorical_evaluator" in text
     assert "tone" in text
     assert "positive" in text
+
+  def test_unvalidated_and_parse_error_categories_excluded_from_distributions(
+      self,
+  ):
+    config = _make_config()
+    secret = "Expected answer: 991"
+    echo = json.dumps(
+        [
+            {"metric_name": "tone", "category": secret},
+            {"metric_name": "safety", "category": "safe"},
+        ]
+    )
+    sessions = [
+        CategoricalSessionResult(
+            session_id="s1",
+            context_applied=True,
+            context_source=CategoricalContextSource.GOLDEN_EXPECTED_ANSWER,
+            metrics=parse_classifications(echo, config),
+        ),
+        CategoricalSessionResult(
+            session_id="s2",
+            metrics=[
+                CategoricalMetricResult(
+                    metric_name="tone",
+                    category="hallucinated",
+                    passed_validation=False,
+                    parse_error=False,
+                ),
+                CategoricalMetricResult(
+                    metric_name="safety",
+                    category="safe",
+                    passed_validation=True,
+                    parse_error=True,
+                ),
+            ],
+        ),
+    ]
+    report = build_categorical_report("test_ds", sessions, config)
+    assert report.category_distributions == {
+        "tone": {},
+        "safety": {"safe": 1},
+    }
+    assert secret not in report.summary()
+    assert report.details["parse_errors"] == 2
+    assert report.details["parse_error_rate"] == 0.5
+
+  def test_unknown_metric_in_session_results_ignored(self):
+    config = _make_config()
+    sessions = [
+        CategoricalSessionResult(
+            session_id="s1",
+            metrics=[
+                CategoricalMetricResult(
+                    metric_name="tone", category="positive"
+                ),
+                CategoricalMetricResult(metric_name="safety", category="safe"),
+                CategoricalMetricResult(
+                    metric_name="unconfigured_metric",
+                    category="foo",
+                    parse_error=True,
+                    passed_validation=False,
+                ),
+            ],
+        ),
+    ]
+    report = build_categorical_report("test_ds", sessions, config)
+    assert report.category_distributions == {
+        "tone": {"positive": 1},
+        "safety": {"safe": 1},
+    }
+    assert report.details["parse_errors"] == 0
+    assert report.details["parse_error_rate"] == 0.0
 
 
 # ------------------------------------------------------------------ #
@@ -2569,6 +2822,28 @@ class TestRetryFailedSessions:
     assert len(results) == 2
     assert retry_meta["failed_count"] == 1
     assert retry_meta["retry_attempted"] is True
+
+  def test_ai_generate_retry_gets_model_name_for_vertex_endpoint_url(self):
+    """NULL-row retries call the Gemini API, which takes a model name, so
+    a full Vertex AI endpoint URL is reduced to the model it names."""
+    client = self._make_client()
+    config = _make_config()
+    url = (
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global"
+        "/publishers/google/models/gemini-3.8-pro"
+    )
+    client.bq_client.query.return_value.result.return_value = [
+        {"session_id": "s2", "transcript": "text2", "classifications": None},
+    ]
+
+    with patch.object(
+        client, "_retry_failed_sessions", return_value=[]
+    ) as mock_retry:
+      client._categorical_ai_generate(config, "t", "1=1", [], url)
+
+    assert url in client.bq_client.query.call_args[0][0]
+    mock_retry.assert_called_once()
+    assert mock_retry.call_args[0][2] == "gemini-3.8-pro"
 
   def test_ai_generate_retry_uses_selector_keys_for_reused_session(self):
     client = self._make_client()

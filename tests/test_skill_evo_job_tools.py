@@ -50,6 +50,8 @@ _ENV_VARS = (
     "GITHUB_TOKEN",
     "QUALITY_APP_NAME",
     "PROJECT_ID",
+    "EVOLUTION_MODEL_ID",
+    "EVOLUTION_TARGET_AGENTS",
 )
 
 
@@ -587,6 +589,57 @@ def test_collect_quality_metrics_baseline_picked_by_mtime_not_name(tmp_path):
 
   metrics = tools._collect_quality_metrics(str(run_dir), "v1")
   assert metrics["baseline_label"] == "v0"
+
+
+# ---------------------------------------------------------------------------
+# detect_bottleneck_tool
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("env_model", "expected"),
+    [
+        (None, "gemini-3.8-flash"),
+        ("gemini-custom-model", "gemini-custom-model"),
+    ],
+)
+def test_detect_bottleneck_tool_uses_evolution_model_id(
+    tmp_path, monkeypatch, env_model, expected
+):
+  # run_coevolution classifies with EVOLUTION_MODEL_ID and reuses this
+  # tool's cached result, so the tool must use the same model.
+  from types import SimpleNamespace
+  from unittest.mock import MagicMock
+
+  from skill_evolution_job import bottleneck
+
+  if env_model:
+    monkeypatch.setenv("EVOLUTION_MODEL_ID", env_model)
+  report_path = tmp_path / "report.json"
+  _write_report(str(report_path), meaningful_rate=50.0)
+  monkeypatch.setattr("google.genai.Client", MagicMock())
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  seen = {}
+
+  def fake_detect(report, client, model_id="unset", **kwargs):
+    seen["model_id"] = model_id
+    return SimpleNamespace(
+        recommendation="none",
+        confidence=0.0,
+        total_failures=0,
+        routing_failures=[],
+        skill_failures=[],
+        tool_failures=[],
+        architecture_failures=[],
+        summary="",
+    )
+
+  monkeypatch.setattr(bottleneck, "detect_bottleneck", fake_detect)
+
+  out = tools.detect_bottleneck_tool(str(report_path))
+
+  assert "error" not in out
+  assert seen["model_id"] == expected
 
 
 # ---------------------------------------------------------------------------

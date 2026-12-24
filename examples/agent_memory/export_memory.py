@@ -140,32 +140,41 @@ def _timeline(spans: list[Span]) -> list[dict[str, Any]]:
     if span.event_type == "TOOL_STARTING":
       row = {
           "kind": "tool",
-          "label": span.content.get("tool") or "unknown",
+          "label": memory_layers.span_content(span).get("tool") or "unknown",
           "start_ms": offset(span.timestamp),
           "end_ms": None,
           "status": "pending",
           "span_id": span.span_id,
           "detail": None,
       }
-      open_tools[span.span_id or row["label"]] = row
+      # Keyed like the reasoning steps pair calls, so both read the same
+      # rows as one call.
+      key = span.span_id or memory_layers.span_content(span).get("tool")
+      open_tools[key] = row
       entries.append((index, row))
     elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-      key = span.span_id or span.content.get("tool")
+      tool = memory_layers.span_content(span).get("tool")
+      key = span.span_id or tool
       row = open_tools.pop(key, None)
       if row is None:
         row = {
             "kind": "tool",
-            "label": span.content.get("tool") or "unknown",
+            "label": tool or "unknown",
             "start_ms": offset(span.timestamp),
             "span_id": span.span_id,
         }
         entries.append((index, row))
+      elif tool and row["label"] == "unknown":
+        # The reasoning trace takes the completion's tool name too.
+        row["label"] = tool
       # The same failure rule as tool calls and trace outcomes.
       error = memory_layers.row_error(span)
       row["end_ms"] = offset(span.timestamp)
       row["status"] = "error" if error is not None else "success"
       row["detail"] = (
-          error if error is not None else _short(span.content.get("result"))
+          error
+          if error is not None
+          else _short(memory_layers.span_content(span).get("result"))
       )
   entries.sort(key=lambda entry: entry[0])
   return [row for _, row in entries]

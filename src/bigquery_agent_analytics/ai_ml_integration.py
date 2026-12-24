@@ -581,7 +581,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
         JSON_EXTRACT_SCALAR(e.content, '$.response')
       ),
-      endpoint => '{endpoint}'
+      endpoint => '{endpoint}'{connection_arg}
     ).result as embedding
   FROM `{project}.{dataset}.{source_table}` e
   WHERE e.event_type IN (
@@ -643,6 +643,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
       client: Optional[bigquery.Client] = None,
       embedding_model: Optional[str] = None,
       embedding_endpoint: str = "text-embedding-005",
+      connection_id: Optional[str] = None,
   ) -> None:
     """Initializes EmbeddingSearchClient.
 
@@ -657,12 +658,14 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
             is used.  Pass ``None`` (default) to use ``AI.EMBED``.
         embedding_endpoint: Vertex AI endpoint for ``AI.EMBED``
             (default ``text-embedding-005``).
+        connection_id: Optional BigQuery connection resource ID used by
+            ``AI.EMBED``.
 
     Raises:
         ValueError: If *project_id* or *dataset_id* fails the project or
             dataset ID check that ``Client`` runs, or *embeddings_table*
             or *source_table* is neither one table name nor one wildcard
-            read.
+            read, or *connection_id* is not a string.
     """
     self.project_id = project_id
     self.dataset_id = dataset_id
@@ -672,6 +675,9 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     self._warned_unlabeled_client = False
     self.embedding_model = embedding_model
     self.embedding_endpoint = embedding_endpoint
+    if connection_id is not None and not isinstance(connection_id, str):
+      raise ValueError("connection_id must be a string")
+    self.connection_id = (connection_id or "").strip() or None
 
   @property
   def embeddings_table(self) -> str:
@@ -894,12 +900,19 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
       )
       ai_function = "ml-generate-embedding"
     else:
+      connection_arg = ""
+      if self.connection_id:
+        connection_arg = (
+            ",\n      connection_id => "
+            f"'{_escape_sql_quoted(self.connection_id)}'"
+        )
       query = self._AI_EMBED_INDEX_QUERY.format(
           project=self.project_id,
           dataset=self.dataset_id,
           table=self.embeddings_table,
           source_table=self.source_table,
           endpoint=_escape_sql_quoted(self.embedding_endpoint),
+          connection_arg=connection_arg,
       )
       ai_function = "ai-embed"
 
