@@ -473,9 +473,12 @@ class BigQueryAIClient:
       embeddings = []
       for row in results:
         embedding_data = row.get("embedding")
-        status = (row.get("status") or "") if is_legacy else ""
+        status = (row.get("status") or "").strip() if is_legacy else ""
         if status:
-          logger.warning("ML.GENERATE_EMBEDDING status: %s", status)
+          logger.warning(
+              "ML.GENERATE_EMBEDDING status: %s",
+              escape_log_text(status),
+          )
         embedding_values = []
         if embedding_data:
           if isinstance(embedding_data, (list, tuple)):
@@ -608,7 +611,7 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE TEMP TABLE generated_embeddings AS
+  CREATE OR REPLACE TEMP TABLE generated_embeddings AS
   SELECT
     session_id,
     invocation_id,
@@ -900,7 +903,9 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Replaces the entire ``embeddings_table`` with rows from the last
     ``since_days`` days. Uses ``AI.EMBED`` by default. Falls back to
     ``ML.GENERATE_EMBEDDING`` when ``embedding_model`` is a legacy
-    BQ ML model reference (fully-qualified ``project.dataset.model``).
+    BQ ML model reference (fully-qualified ``project.dataset.model``). The
+    legacy path replaces the index with successfully embedded rows when a
+    batch partially succeeds and fails only when every non-empty row fails.
 
     Args:
         since_days: Positive number of days of data to index.
@@ -933,7 +938,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           " a source_table wildcard, to avoid overwriting a source events"
           " table."
       )
-    if self.embedding_model and self.embedding_model.count(".") >= 2:
+    is_legacy = bool(
+        self.embedding_model and self.embedding_model.count(".") >= 2
+    )
+    if is_legacy:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(
           project=self.project_id,
           dataset=self.dataset_id,
@@ -975,16 +983,24 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           lambda: self.client.query(query, job_config=job_config),
       )
       result = await loop.run_in_executor(None, lambda: query_job.result())
-      rows = list(result) if result is not None else []
-      if rows:
-        failed_rows = rows[0].get("failed_rows") or 0
-        total_rows = rows[0].get("total_rows") or 0
-        if failed_rows:
+      if is_legacy:
+        try:
+          rows = await loop.run_in_executor(None, lambda: list(result or ()))
+          if rows:
+            failed_rows = rows[0].get("failed_rows") or 0
+            total_rows = rows[0].get("total_rows") or 0
+            if failed_rows:
+              logger.warning(
+                  "ML.GENERATE_EMBEDDING failed for %d of %d row(s); "
+                  "successfully embedded rows were indexed.",
+                  failed_rows,
+                  total_rows,
+              )
+        except Exception as e:
           logger.warning(
-              "ML.GENERATE_EMBEDDING failed for %d of %d row(s); "
-              "successfully embedded rows were indexed.",
-              failed_rows,
-              total_rows,
+              "Embeddings index was built, but its failure counts could not "
+              "be fetched: %s",
+              escape_log_text(str(e)),
           )
       logger.info("Embeddings index built successfully")
       return True

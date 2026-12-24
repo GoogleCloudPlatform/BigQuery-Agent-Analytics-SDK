@@ -475,10 +475,15 @@ class TestBigQueryAIClient:
     """Legacy per-row failures are retained and logged."""
     mock_client.query.return_value.result.return_value = [
         {
+            "content": "Success",
+            "embedding": [0.1, 0.2],
+            "status": "  ",
+        },
+        {
             "content": "Text",
             "embedding": None,
-            "status": "quota exceeded",
-        }
+            "status": " quota exceeded\n##[warning] ",
+        },
     ]
     client = BigQueryAIClient(
         project_id="p",
@@ -490,9 +495,14 @@ class TestBigQueryAIClient:
     with caplog.at_level(logging.WARNING):
       results = await client.generate_embeddings(["Text"])
 
-    assert results[0].embedding == []
-    assert results[0].metadata == {"status": "quota exceeded"}
-    assert "ML.GENERATE_EMBEDDING status: quota exceeded" in caplog.text
+    query = mock_client.query.call_args.args[0]
+    assert "ml_generate_embedding_status as status" in query.lower()
+    assert results[0].embedding == [0.1, 0.2]
+    assert results[0].metadata == {"status": ""}
+    assert results[1].embedding == []
+    assert results[1].metadata == {"status": "quota exceeded\n##[warning]"}
+    assert "quota exceeded\\n##\\x5bwarning]" in caplog.text
+    assert "quota exceeded\n##[warning]" not in caplog.text
 
   @pytest.mark.asyncio
   async def test_generate_embeddings_uses_connection(self, mock_client):
@@ -882,8 +892,14 @@ class TestEmbeddingSearchClient:
   @pytest.mark.asyncio
   async def test_build_embeddings_index(self, search_client, mock_client):
     """Test building embeddings index."""
+
+    class UnexpectedSummaryRows:
+
+      def __iter__(self):
+        raise AssertionError("AI.EMBED has no summary rows")
+
     mock_query_job = MagicMock()
-    mock_query_job.result.return_value = None
+    mock_query_job.result.return_value = UnexpectedSummaryRows()
     mock_client.query.return_value = mock_query_job
 
     success = await search_client.build_embeddings_index(since_days=30)
@@ -964,6 +980,56 @@ class TestEmbeddingSearchClient:
       assert await client.build_embeddings_index() is True
 
     assert "failed for 2 of 5 row(s)" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_consumes_summary_off_event_loop(
+      self, mock_client
+  ):
+    """Lazy summary rows are consumed by an executor worker."""
+    event_loop_thread = threading.get_ident()
+    consumed_threads = []
+
+    class LazyRows:
+
+      def __iter__(self):
+        consumed_threads.append(threading.get_ident())
+        return iter([{"failed_rows": 0, "total_rows": 1}])
+
+    mock_client.query.return_value.result.return_value = LazyRows()
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    assert await client.build_embeddings_index() is True
+    assert consumed_threads
+    assert all(thread_id != event_loop_thread for thread_id in consumed_threads)
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_summary_fetch_failure_warns(
+      self, mock_client, caplog
+  ):
+    """A failed summary fetch does not undo a replaced index."""
+
+    class BrokenRows:
+
+      def __iter__(self):
+        raise RuntimeError("summary unavailable")
+
+    mock_client.query.return_value.result.return_value = BrokenRows()
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      assert await client.build_embeddings_index() is True
+
+    assert "failure counts could not be fetched" in caplog.text
 
   def test_non_string_connection_rejected(self, mock_client):
     """A bad index connection is rejected before any query."""
