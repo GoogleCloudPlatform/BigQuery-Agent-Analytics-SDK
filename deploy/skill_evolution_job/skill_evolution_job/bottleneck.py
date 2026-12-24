@@ -228,10 +228,15 @@ def _find_dominant_agent(classifications: list[dict], failure_type: str) -> str:
   """Find the most frequently responsible agent for a failure type."""
   from collections import Counter
 
+  # A malformed reply can name the agent with a list, an object, a
+  # number or null, or leave it empty; those are skipped (a list would
+  # also make Counter raise TypeError).
   agents = [
-      c.get("classification", {}).get("agent_responsible", "")
+      agent
       for c in classifications
       if c.get("classification", {}).get("classification") == failure_type
+      for agent in [c.get("classification", {}).get("agent_responsible", "")]
+      if isinstance(agent, str) and agent
   ]
   if not agents:
     return ""
