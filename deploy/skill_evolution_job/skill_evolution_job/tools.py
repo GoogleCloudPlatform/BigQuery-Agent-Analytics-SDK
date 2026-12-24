@@ -507,10 +507,6 @@ def run_coevolution(
 
   model_id = model_id or config.get_config().evolution_model_id
 
-  refused = _round_guard("run_coevolution")
-  if refused:
-    return refused
-
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
@@ -518,6 +514,10 @@ def run_coevolution(
     reg = registry.get_registry()
   except registry.RegistryError as exc:
     return {"status": "error", "error": str(exc)}
+
+  refused = _round_guard("run_coevolution")
+  if refused:
+    return refused
 
   try:
     result = coevolve_mod.coevolve(

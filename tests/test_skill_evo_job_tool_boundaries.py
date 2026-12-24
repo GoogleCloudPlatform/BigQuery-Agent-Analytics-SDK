@@ -29,6 +29,7 @@ if _JOB_DIR not in sys.path:
   sys.path.insert(0, _JOB_DIR)
 
 from skill_evolution_job import bottleneck
+from skill_evolution_job import coevolve
 from skill_evolution_job import config
 from skill_evolution_job import evolve
 from skill_evolution_job import hooks
@@ -110,6 +111,7 @@ def test_evolution_respects_bottleneck(
   assert result["recommendation"] == expected
   generation = Mock(return_value="changed")
   monkeypatch.setattr(evolve, "evolve", generation)
+  monkeypatch.setattr(coevolve, "evolve", generation)
   if expected == "none":
     single = tools.run_evolution(str(report), "allowed", candidates=1)
     assert single["status"] == "refused"
@@ -137,16 +139,28 @@ def test_evolution_respects_bottleneck(
   assert classifier.call_count == len(labels)
 
 
-def test_direct_coevolution_skip_protects_later_writes(job, monkeypatch):
-  skills, report = job
+@pytest.fixture
+def unbound_coevolution(job, monkeypatch):
   monkeypatch.delenv("EVOLUTION_TARGET_AGENTS")
-  monkeypatch.setenv("EVOLUTION_MAX_ROUNDS", "1")
   monkeypatch.setattr(evolve, "_vertex_client", Mock())
+  monkeypatch.setattr(bottleneck.genai, "Client", Mock())
   monkeypatch.setattr(evolve, "partition_trajectories", lambda _: ([], [{}]))
-  classifier = Mock(return_value={"classification": "TOOL_FAILURE"})
+  classifier = Mock()
   monkeypatch.setattr(bottleneck, "classify_failure", classifier)
   generation = Mock(return_value="changed")
   monkeypatch.setattr(evolve, "evolve", generation)
+  monkeypatch.setattr(coevolve, "evolve", generation)
+  monkeypatch.setattr(coevolve, "validate_evolved_skill", lambda *_: [])
+  return classifier, generation
+
+
+def test_direct_coevolution_skip_protects_later_writes(
+    job, unbound_coevolution, monkeypatch
+):
+  skills, report = job
+  classifier, generation = unbound_coevolution
+  classifier.return_value = {"classification": "TOOL_FAILURE"}
+  monkeypatch.setenv("EVOLUTION_MAX_ROUNDS", "1")
 
   skipped = tools.run_coevolution(str(report))
   assert skipped["bottleneck_recommendation"] == "none"
@@ -161,6 +175,56 @@ def test_direct_coevolution_skip_protects_later_writes(job, monkeypatch):
   )
   assert tools.detect_bottleneck_tool(str(report))["tool_failures"] == 1
   classifier.assert_called_once()
+
+
+def test_successful_coevolution_consumes_the_only_round(
+    job, unbound_coevolution, monkeypatch
+):
+  skills, report = job
+  classifier, generation = unbound_coevolution
+  classifier.return_value = {
+      "classification": "SKILL_FAILURE",
+      "agent_responsible": "allowed",
+  }
+  monkeypatch.setenv("EVOLUTION_MAX_ROUNDS", "1")
+
+  result = tools.run_coevolution(str(report))
+  assert result["bottleneck_recommendation"] == "allowed"
+  assert (skills["allowed"] / "SKILL.md").read_text() == "changed"
+  assert tools._rounds_run["run_coevolution"] == 1
+  assert tools.run_coevolution(str(report))["status"] == "refused"
+  generation.assert_called_once()
+
+
+@pytest.mark.parametrize("first", ["SKILL_FAILURE", "TOOL_FAILURE"])
+def test_coevolution_reclassifies_a_replaced_report(
+    job, unbound_coevolution, first
+):
+  _, report = job
+  classifier, _ = unbound_coevolution
+  second = "TOOL_FAILURE" if first == "SKILL_FAILURE" else "SKILL_FAILURE"
+  for label in (first, second):
+    report.write_text(json.dumps({"sessions": [{"question": label}]}))
+    classifier.return_value = {
+        "classification": label,
+        "agent_responsible": "allowed",
+    }
+    expected = "allowed" if label == "SKILL_FAILURE" else "none"
+    result = tools.run_coevolution(str(report))
+    assert result["bottleneck_recommendation"] == expected
+    assert (
+        tools.detect_bottleneck_tool(str(report))["recommendation"] == expected
+    )
+    single = tools.run_evolution(str(report), "allowed", candidates=1)
+    assert single["status"] == ("refused" if expected == "none" else "success")
+  assert classifier.call_count == 2
+
+
+def test_missing_coevolution_report_does_not_consume_a_round(job):
+  _, report = job
+  result = tools.run_coevolution(str(report.with_name("missing.json")))
+  assert "Quality report not found" in result["error"]
+  assert not tools._rounds_run
 
 
 def test_unknown_label_counts_as_skill_failure(monkeypatch, caplog):
