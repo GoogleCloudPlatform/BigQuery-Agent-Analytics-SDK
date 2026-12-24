@@ -39,11 +39,14 @@ import {
   lineChart,
   niceMax,
   renderAskExchangeCard,
+  resolveStandaloneTimeRange,
+  setAgentSelectOptions,
   sparkline,
   stackedColumns,
   table,
   tile,
   tileRow,
+  timeRangeArgument,
   toCSV,
   toolResultError,
   validateTraceListRows,
@@ -204,6 +207,38 @@ test("numeric formatters and niceMax handle boundaries cleanly", () => {
   assert.equal(niceMax(0), 1);
   assert.equal(niceMax(23), 25);
   assert.equal(niceMax(73), 100);
+});
+
+test("unresolved Explore range omits time_range_hours until the scope is known (#980)", () => {
+  const unresolved = resolveStandaloneTimeRange(false, false, 168);
+  assert.equal(unresolved, null, "the display preset is not authoritative after the initial dashboard 503");
+  assert.deepEqual(timeRangeArgument(unresolved), {});
+
+  assert.deepEqual(timeRangeArgument(resolveStandaloneTimeRange(true, false, 24)), { time_range_hours: 24 });
+  assert.deepEqual(timeRangeArgument(resolveStandaloneTimeRange(false, true, 72)), { time_range_hours: 72 });
+});
+
+test("pending Traces agent is selectable before dashboard data and reconciled afterward (#980)", () => {
+  withFakeDom(() => {
+    const select = document.createElement("select");
+    setAgentSelectOptions(select, [], "share-link-agent");
+    assert.equal(select.value, "share-link-agent");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "share-link-agent"]);
+
+    setAgentSelectOptions(select, ["coder", "reviewer"], "coder");
+    assert.equal(select.value, "coder");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "coder", "reviewer"]);
+    assert.ok(!select.children.some((option) => option.value === "share-link-agent"));
+
+    // A valid scoped agent absent from the unfiltered list remains visible.
+    setAgentSelectOptions(select, ["coder"], "scoped-agent");
+    assert.equal(select.value, "scoped-agent");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "coder", "scoped-agent"]);
+
+    setAgentSelectOptions(select, ["a"], "");
+    assert.equal(select.value, "");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "a"]);
+  });
 });
 
 // ---- Traces tab MCP error handling (#636)
