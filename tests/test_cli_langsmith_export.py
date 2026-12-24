@@ -262,3 +262,28 @@ def test_export_package_exposes_stable_public_surface() -> None:
   assert ExportStats.__name__ == "ExportStats"
   assert FieldMapping.__name__ == "FieldMapping"
   assert DroppedRow.__name__ == "DroppedRow"
+
+
+@pytest.mark.parametrize(
+    ("rps", "expected"),
+    [
+        ("nan", "Invalid value"),
+        ("inf", "Error: requests_per_second"),
+        ("-inf", "Invalid value"),
+    ],
+)
+def test_langsmith_export_rejects_non_finite_requests_per_second(
+    rps: str, expected: str
+) -> None:
+  result = runner.invoke(
+      app,
+      [
+          "export",
+          "langsmith",
+          "--source=project.dataset.events",
+          f"--requests-per-second={rps}",
+      ],
+  )
+
+  assert result.exit_code == 2
+  assert expected in click.unstyle(result.stderr)
