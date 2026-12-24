@@ -157,7 +157,7 @@ def coevolve(
 
     _precomputed = tools._bottleneck_cache.get(os.path.abspath(report_path))
   except Exception:  # noqa: BLE001
-    pass
+    tools = None
   if _bound_targets:
     # Target bound (--mode <agent>): skip the ~5-min LLM
     # classification; agents_to_evolve is filtered to the bound
@@ -190,8 +190,13 @@ def coevolve(
         tool_failures=_precomputed.get("tool_failures", 0),
         architecture_failures=_precomputed.get("architecture_failures", 0),
     )
-  else:
+  elif tools is None:
+    # Standalone callers can still classify without the orchestrator cache.
     bottleneck = detect_bottleneck(report, client, model_id)
+  else:
+    bottleneck = SimpleNamespace(
+        **tools._classify_and_cache(report_path, report, client, model_id)
+    )
   result.bottleneck_recommendation = bottleneck.recommendation
   result.bottleneck_summary = bottleneck.summary
   logger.info("Bottleneck: %s", bottleneck.summary)

@@ -48,6 +48,7 @@ def job(tmp_path, monkeypatch):
   config.reset_workdir_cache()
   registry.reset_cache()
   monkeypatch.setattr(tools, "_rounds_run", {})
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
   monkeypatch.setattr(hooks, "get_hook", lambda name: (None, "test"))
   skills = {}
   for name in ("allowed", "other"):
@@ -90,7 +91,7 @@ def test_evolution_respects_bottleneck(
 ):
   skills, report = job
   monkeypatch.delenv("EVOLUTION_TARGET_AGENTS")
-  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  monkeypatch.setenv("BOTTLENECK_WORKERS", "1")
   monkeypatch.setattr(bottleneck.genai, "Client", Mock())
   monkeypatch.setattr(evolve, "_vertex_client", Mock())
   labels = (
@@ -107,9 +108,9 @@ def test_evolution_respects_bottleneck(
 
   result = tools.detect_bottleneck_tool(str(report))
   assert result["recommendation"] == expected
+  generation = Mock(return_value="changed")
+  monkeypatch.setattr(evolve, "evolve", generation)
   if expected == "none":
-    generation = Mock(return_value="changed")
-    monkeypatch.setattr(evolve, "evolve", generation)
     single = tools.run_evolution(str(report), "allowed", candidates=1)
     assert single["status"] == "refused"
     assert "40%" in single["reason"]
@@ -118,6 +119,7 @@ def test_evolution_respects_bottleneck(
     assert multi["bottleneck_recommendation"] == "none"
     assert "40%" in multi["bottleneck_summary"]
     assert not multi["deployed"]
+    assert tools._rounds_run.get("run_coevolution", 0) == 0
     generation.assert_not_called()
     for directory in skills.values():
       assert (directory / "SKILL.md").read_bytes() == b"original\r\n"
@@ -127,12 +129,38 @@ def test_evolution_respects_bottleneck(
     assert (
         tools.detect_bottleneck_tool(str(report))["recommendation"] == "allowed"
     )
-    assert (
-        tools.run_evolution(str(report), "allowed", candidates=1)["status"]
-        == "success"
-    )
-    assert (skills["allowed"] / "SKILL.md").read_text() == "changed"
-    assert classifier.call_count == len(labels)
+
+  # At and above the threshold an unbound write must also succeed.
+  single = tools.run_evolution(str(report), "allowed", candidates=1)
+  assert single["status"] == "success"
+  assert (skills["allowed"] / "SKILL.md").read_text() == "changed"
+  assert classifier.call_count == len(labels)
+
+
+def test_direct_coevolution_skip_protects_later_writes(job, monkeypatch):
+  skills, report = job
+  monkeypatch.delenv("EVOLUTION_TARGET_AGENTS")
+  monkeypatch.setenv("EVOLUTION_MAX_ROUNDS", "1")
+  monkeypatch.setattr(evolve, "_vertex_client", Mock())
+  monkeypatch.setattr(evolve, "partition_trajectories", lambda _: ([], [{}]))
+  classifier = Mock(return_value={"classification": "TOOL_FAILURE"})
+  monkeypatch.setattr(bottleneck, "classify_failure", classifier)
+  generation = Mock(return_value="changed")
+  monkeypatch.setattr(evolve, "evolve", generation)
+
+  skipped = tools.run_coevolution(str(report))
+  assert skipped["bottleneck_recommendation"] == "none"
+  single = tools.run_evolution(str(report), "allowed", candidates=1)
+  assert single["status"] == "refused"
+  generation.assert_not_called()
+  assert (skills["allowed"] / "SKILL.md").read_bytes() == b"original\r\n"
+
+  # The skipped call leaves the only round available and the counts cached.
+  assert (
+      tools.run_coevolution(str(report))["bottleneck_recommendation"] == "none"
+  )
+  assert tools.detect_bottleneck_tool(str(report))["tool_failures"] == 1
+  classifier.assert_called_once()
 
 
 def test_unknown_label_counts_as_skill_failure(monkeypatch, caplog):
