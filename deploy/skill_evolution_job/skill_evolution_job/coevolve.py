@@ -155,7 +155,9 @@ def coevolve(
   try:
     from . import tools
 
-    _precomputed = tools._bottleneck_cache.get(os.path.abspath(report_path))
+    _precomputed = tools._bottleneck_cache.get(
+        tools._report_cache_key(report_path)
+    )
   except Exception:  # noqa: BLE001
     pass
   if _bound_targets:
@@ -197,7 +199,7 @@ def coevolve(
   logger.info("Bottleneck: %s", bottleneck.summary)
 
   if bottleneck.recommendation == "none":
-    logger.info("No failures to address. Skipping evolution.")
+    logger.info("No skill bottleneck detected. Skipping evolution.")
     result.elapsed_seconds = time.time() - t0
     return result
 
