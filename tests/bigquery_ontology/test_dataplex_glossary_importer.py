@@ -4195,6 +4195,161 @@ def test_unreadable_lookup_results_fail_the_import(catalog, problem):
   assert str(info.value).startswith(_lookup_failure("churn"))
 
 
+def _pager_of(page):
+  return _ListCatalogClient(_PagesPager([page]))
+
+
+def _raw(page):
+  return _ListCatalogClient(page)
+
+
+_MALFORMED_ENTRY_LINKS = [None, 0, False, "", b"", {}]
+_MALFORMED_PAGE_TOKENS = [b"more", 7, ["more"], 0, False, b""]
+
+
+@pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
+@pytest.mark.parametrize(
+    "entry_links", _MALFORMED_ENTRY_LINKS, ids=lambda v: repr(v)
+)
+def test_falsy_non_collection_entry_links_fail_the_import(wrap, entry_links):
+  """A page's ``entry_links`` that is present but not a collection fails
+  the lookup, even when it is falsy: it is not read as an empty page."""
+  catalog = wrap(FakeLinksResponse(entry_links=entry_links))
+
+  with pytest.raises(DataplexImportError, match="not a collection of items"):
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_links=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+
+
+@pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
+@pytest.mark.parametrize("token", _MALFORMED_PAGE_TOKENS, ids=repr)
+def test_non_string_page_tokens_fail_the_import(wrap, token):
+  """A ``next_page_token`` that is set but not a string fails the lookup
+  instead of being read as the last page."""
+  catalog = wrap(FakeLinksResponse(entry_links=[], next_page_token=token))
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_links=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+  assert str(info.value) == (
+      f"{_lookup_failure('churn')} returned a page token that is not a "
+      f"string ({type(token).__name__}); refusing to emit a partial "
+      "ontology."
+  )
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeLinksResponse(entry_links=[], next_page_token=None),  # type: ignore[arg-type]
+        types.SimpleNamespace(entry_links=[]),
+    ],
+    ids=["none", "absent"],
+)
+@pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
+def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap, response):
+  """An unset token (``None``, as a plain mapping reads a missing key) or a
+  response with no ``next_page_token`` attribute at all is the last page,
+  like an empty one."""
+  catalog = wrap(response)
+
+  import_dataplex_glossary(
+      _GLOSSARY,
+      include_links=True,
+      glossary_client=_links_glossary_client(),
+      catalog_client=catalog,
+  )
+  assert catalog.calls
+  assert not any("page_token" in call for call in catalog.calls)
+
+
+@pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
+def test_an_empty_page_with_a_token_is_followed_to_the_next_page(
+    raw_responses,
+):
+  """An empty page that still has a ``next_page_token`` is not the last
+  page: the links on the page after it are read."""
+  links = _definitions("churn", 2)
+  first_page = FakeLinksResponse(entry_links=[], next_page_token="page-2")
+  second_page = FakeLinksResponse(links)
+
+  def lookup(request):
+    if request["entry"] != _term_entry("churn"):
+      return FakeLinksResponse() if raw_responses else _PagesPager([])
+    if not raw_responses:
+      return _PagesPager([first_page, second_page])
+    return second_page if "page_token" in request else first_page
+
+  result = import_dataplex_glossary(
+      _GLOSSARY,
+      include_definitions=True,
+      glossary_client=_links_glossary_client(),
+      catalog_client=_ListCatalogClient(lookup),
+  )
+
+  assert result == _map_links(
+      include_links=False,
+      include_definitions=True,
+      links=links,
+      link_locations=[_LOCATION],
+  )
+
+
+_MALFORMED_SECOND_PAGES = [
+    (
+        FakeLinksResponse(entry_links=None),  # type: ignore[arg-type]
+        "not a collection of items",
+    ),
+    (
+        FakeLinksResponse(entry_links=[], next_page_token=7),  # type: ignore[arg-type]
+        "page token that is not a string",
+    ),
+]
+
+
+@pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
+@pytest.mark.parametrize(
+    "second_page, problem",
+    _MALFORMED_SECOND_PAGES,
+    ids=["entry_links_none", "token_not_a_string"],
+)
+def test_a_malformed_page_after_a_valid_one_fails_the_import(
+    raw_responses, second_page, problem
+):
+  """A malformed page fails the import even after a valid page of links
+  has been read: the links of the first page are not emitted as a
+  partial ontology."""
+  first_page = FakeLinksResponse(_definitions("churn", 2), "page-2")
+  served: list[dict] = []
+
+  def lookup(request):
+    served.append(dict(request))
+    if request["entry"] != _term_entry("churn"):
+      return FakeLinksResponse() if raw_responses else _PagesPager([])
+    if not raw_responses:
+      return _PagesPager([first_page, second_page])
+    return second_page if "page_token" in request else first_page
+
+  with pytest.raises(DataplexImportError, match=problem):
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_definitions=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=_ListCatalogClient(lookup),
+    )
+  churn = [r for r in served if r["entry"] == _term_entry("churn")]
+  if raw_responses:
+    assert [r.get("page_token") for r in churn] == [None, "page-2"]
+
+
 @pytest.mark.parametrize("raw_responses", [False, True], ids=["pager", "raw"])
 @pytest.mark.parametrize(
     "count", [0, 1, 10], ids=["empty_pages", "one_link", "full_pages"]
@@ -4326,8 +4481,9 @@ def test_unreadable_lookup_pages_name_the_term_and_the_location_searched():
     )
 
   assert str(info.value) == (
-      f"{_lookup_failure('churn', 'us')} returned a page that is not a "
-      "collection of items; refusing to emit a partial ontology."
+      f"{_lookup_failure('churn', 'us')} returned a page whose "
+      "'entry_links' is not a collection of items; refusing to emit a "
+      "partial ontology."
   )
   assert isinstance(info.value.__cause__, DataplexImportError)
 
