@@ -66,11 +66,13 @@ from enum import Enum
 import hashlib
 import json
 import logging
+import math
 from typing import Any, Optional
 
 from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import field_validator
 from pydantic import model_validator
 
 from bigquery_agent_analytics._defaults import DEFAULT_ENDPOINT
@@ -337,6 +339,13 @@ class CategoricalMetricCategory(BaseModel):
   name: str = Field(description="Category label.")
   definition: str = Field(description="What this category means.")
 
+  @field_validator("name")
+  @classmethod
+  def _validate_name(cls, value: str) -> str:
+    if not value.strip():
+      raise ValueError("Category name must be a non-empty string.")
+    return value
+
 
 class CategoricalMetricDefinition(BaseModel):
   """Definition of one categorical metric to evaluate."""
@@ -351,6 +360,29 @@ class CategoricalMetricDefinition(BaseModel):
       description="Whether this metric must be classified.",
   )
 
+  @field_validator("name")
+  @classmethod
+  def _validate_name(cls, value: str) -> str:
+    if not value.strip():
+      raise ValueError("Metric name must be a non-empty string.")
+    return value
+
+  @field_validator("categories")
+  @classmethod
+  def _validate_categories(
+      cls, value: list[CategoricalMetricCategory]
+  ) -> list[CategoricalMetricCategory]:
+    seen: dict[str, str] = {}
+    for cat in value:
+      normalized = cat.name.lower().strip()
+      if normalized in seen:
+        raise ValueError(
+            f"Duplicate category name {cat.name!r} (conflicts with"
+            f" {seen[normalized]!r})."
+        )
+      seen[normalized] = cat.name
+    return value
+
 
 class CategoricalEvaluationConfig(BaseModel):
   """Configuration for a categorical evaluation run."""
@@ -360,7 +392,11 @@ class CategoricalEvaluationConfig(BaseModel):
   )
   endpoint: str = Field(
       default=DEFAULT_ENDPOINT,
-      description="Model endpoint for classification.",
+      description=(
+          "Model endpoint for classification. If omitted, evaluate_categorical "
+          "uses the client's endpoint unless it is a legacy BQML model "
+          "reference, in which case it uses the default endpoint."
+      ),
   )
   temperature: float = Field(
       default=0.0,
@@ -401,6 +437,47 @@ class CategoricalEvaluationConfig(BaseModel):
       default=None,
       description="Tracks prompt version for reproducibility.",
   )
+
+  @field_validator("metrics")
+  @classmethod
+  def _validate_metrics(
+      cls, value: list[CategoricalMetricDefinition]
+  ) -> list[CategoricalMetricDefinition]:
+    if not value:
+      raise ValueError("Config must define at least one metric.")
+    seen: set[str] = set()
+    for metric in value:
+      if not metric.categories:
+        raise ValueError(
+            f"Metric {metric.name!r} must define at least one category."
+        )
+      if metric.name in seen:
+        raise ValueError(f"Duplicate metric name {metric.name!r}.")
+      seen.add(metric.name)
+    return value
+
+  @field_validator("temperature", mode="before")
+  @classmethod
+  def _reject_bool_temperature(cls, value: Any) -> Any:
+    if isinstance(value, bool):
+      raise ValueError(f"temperature must be a finite number; got {value!r}")
+    return value
+
+  @field_validator("temperature")
+  @classmethod
+  def _validate_temperature(cls, value: float) -> float:
+    if not math.isfinite(value):
+      raise ValueError(f"temperature must be a finite number; got {value!r}")
+    if value < 0.0:
+      raise ValueError(f"temperature must be >= 0.0; got {value!r}")
+    return value
+
+  @field_validator("max_output_tokens", "api_concurrency", mode="before")
+  @classmethod
+  def _reject_bool_int_options(cls, value: Any, info: Any) -> Any:
+    if isinstance(value, bool):
+      raise ValueError(f"{info.field_name} must be an integer; got {value!r}")
+    return value
 
 
 # ------------------------------------------------------------------ #
@@ -665,6 +742,9 @@ def build_ai_classify_query(
   Returns:
       Complete SQL query string.
   """
+  if not config.metrics:
+    raise ValueError("Config must define at least one metric.")
+
   optional_params = []
   if connection_id:
     optional_params.append(
@@ -677,6 +757,10 @@ def build_ai_classify_query(
 
   classify_columns = []
   for i, metric in enumerate(config.metrics):
+    if not metric.categories:
+      raise ValueError(
+          f"Metric {metric.name!r} must define at least one category."
+      )
     cats_literal = build_classify_categories_literal(metric)
     parts = [f"    categories => {cats_literal}"]
     parts.extend(optional_params)
@@ -912,6 +996,9 @@ def build_categorical_prompt(
   Returns:
       Prompt string instructing the model to classify the session.
   """
+  if not config.metrics:
+    raise ValueError("Config must define at least one metric.")
+
   lines = [
       "You are classifying an agent conversation session.",
       "For each metric below, choose exactly one category from the"
@@ -958,6 +1045,10 @@ def build_categorical_prompt(
   )
   example = []
   for metric in config.metrics:
+    if not metric.categories:
+      raise ValueError(
+          f"Metric {metric.name!r} must define at least one category."
+      )
     entry: dict[str, str] = {
         "metric_name": metric.name,
         "category": metric.categories[0].name,
@@ -1008,13 +1099,14 @@ def parse_classifications(
   required_metrics = {m.name for m in config.metrics if m.required}
   all_metrics = {m.name for m in config.metrics}
 
-  if not raw_json or not raw_json.strip():
+  if not isinstance(raw_json, str) or not raw_json.strip():
+    raw_value = raw_json if isinstance(raw_json, str) else None
     return [
         CategoricalMetricResult(
             metric_name=m.name,
             parse_error=True,
             passed_validation=False,
-            raw_response=raw_json,
+            raw_response=raw_value,
         )
         for m in config.metrics
     ]
@@ -1025,7 +1117,7 @@ def parse_classifications(
 
   try:
     parsed = json.loads(text)
-  except (json.JSONDecodeError, TypeError):
+  except (json.JSONDecodeError, TypeError, RecursionError):
     return [
         CategoricalMetricResult(
             metric_name=m.name,
@@ -1045,8 +1137,8 @@ def parse_classifications(
     if not isinstance(entry, dict):
       continue
 
-    metric_name = entry.get("metric_name", "")
-    if metric_name not in all_metrics:
+    metric_name = entry.get("metric_name")
+    if not isinstance(metric_name, str) or metric_name not in all_metrics:
       continue
 
     # Duplicate metric entries are malformed — the prompt asks for
@@ -1060,24 +1152,33 @@ def parse_classifications(
       )
       continue
 
-    raw_category = str(entry.get("category", "")).lower().strip()
-    canonical = lookup.get(metric_name, {}).get(raw_category)
+    raw_justification = entry.get("justification")
+    justification = (
+        raw_justification if isinstance(raw_justification, str) else None
+    )
+
+    raw_cat = entry.get("category")
+    canonical = (
+        lookup.get(metric_name, {}).get(raw_cat.lower().strip())
+        if isinstance(raw_cat, str)
+        else None
+    )
 
     if canonical is not None:
       results_by_metric[metric_name] = CategoricalMetricResult(
           metric_name=metric_name,
           category=canonical,
           passed_validation=True,
-          justification=entry.get("justification"),
+          justification=justification,
           raw_response=raw_json,
       )
     else:
       results_by_metric[metric_name] = CategoricalMetricResult(
           metric_name=metric_name,
-          category=entry.get("category"),
+          category=raw_cat if isinstance(raw_cat, str) else None,
           passed_validation=False,
           parse_error=True,
-          justification=entry.get("justification"),
+          justification=justification,
           raw_response=raw_json,
       )
 
@@ -1130,6 +1231,9 @@ def build_categorical_report(
 ) -> CategoricalEvaluationReport:
   """Builds an aggregate report from per-session results.
 
+  Only classifications for configured metrics that passed validation without
+  a parse error are counted in ``category_distributions``.
+
   Args:
       dataset: Dataset description for the report.
       session_results: Per-session classification results.
@@ -1145,9 +1249,15 @@ def build_categorical_report(
 
   for sr in session_results:
     for mr in sr.metrics:
+      if mr.metric_name not in distributions:
+        continue
       if mr.parse_error:
         parse_error_count += 1
-      if mr.category is not None:
+      if (
+          mr.passed_validation
+          and not mr.parse_error
+          and mr.category is not None
+      ):
         distributions[mr.metric_name][mr.category] += 1
 
   total_classifications = len(session_results) * len(config.metrics)

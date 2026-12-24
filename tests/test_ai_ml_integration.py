@@ -867,6 +867,53 @@ class TestEmbeddingSearchClient:
     mock_client.query.assert_called_once()
 
   @pytest.mark.asyncio
+  async def test_build_embeddings_index_uses_escaped_connection(
+      self, mock_client
+  ):
+    """The AI.EMBED index query uses one escaped connection literal."""
+    mock_client.query.return_value.result.return_value = None
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        connection_id="  us.connection'--  ",
+    )
+
+    assert await client.build_embeddings_index() is True
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.connection\\'--'" in query
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_does_not_add_connection(self, mock_client):
+    """The model-backed legacy path does not render a connection."""
+    mock_client.query.return_value.result.return_value = None
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+        connection_id="us.connection",
+    )
+
+    assert await client.build_embeddings_index() is True
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id" not in query
+
+  def test_non_string_connection_rejected(self, mock_client):
+    """A bad index connection is rejected before any query."""
+    with pytest.raises(ValueError, match="connection_id must be a string"):
+      EmbeddingSearchClient(
+          project_id="test-project",
+          dataset_id="test-dataset",
+          client=mock_client,
+          connection_id=123,
+      )
+
+    mock_client.query.assert_not_called()
+
+  @pytest.mark.asyncio
   async def test_build_embeddings_index_accepts_numpy_integer(
       self, search_client, mock_client
   ):
