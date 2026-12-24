@@ -169,7 +169,7 @@ ORDER BY timestamp ASC
 """
 
 _ERROR_HISTORY_QUERY = """\
-WITH period_rows AS (
+WITH decoded_period_rows AS (
   SELECT
     timestamp,
     session_id,
@@ -188,26 +188,30 @@ WITH period_rows AS (
   FROM `{project}.{dataset}.{table}`
   WHERE timestamp >= @start
     AND timestamp < @end
+),
+period_rows AS (
+  SELECT
+    timestamp,
+    is_match,
+    TO_JSON_STRING(
+      STRUCT(
+        session_id,
+        user_id,
+        root_agent_name,
+        experiment
+      )
+    ) AS identity_json
+  FROM decoded_period_rows
 )
 SELECT
   MIN(timestamp) AS oldest_event_time,
   MIN(IF(is_match, timestamp, NULL)) AS first_seen,
   MAX(IF(is_match, timestamp, NULL)) AS last_seen,
   COUNT(
-    DISTINCT IF(
-      is_match,
-      TO_JSON_STRING(
-        STRUCT(session_id, user_id, root_agent_name, experiment)
-      ),
-      NULL
-    )
+    DISTINCT IF(is_match, identity_json, NULL)
   ) AS session_count,
   ARRAY_AGG(
-    DISTINCT IF(
-      is_match,
-      STRUCT(session_id, user_id, root_agent_name, experiment),
-      NULL
-    ) IGNORE NULLS
+    DISTINCT IF(is_match, identity_json, NULL) IGNORE NULLS
     LIMIT 3
   ) AS example_sessions
 FROM period_rows
@@ -527,15 +531,25 @@ def _error_history_time(
 def _error_history_session(value: Any) -> ErrorHistorySession:
   """Decodes canonical JSON identity values for the public value object."""
 
+  try:
+    identity = json.loads(value)
+  except (TypeError, ValueError):
+    identity = {}
+  if not isinstance(identity, Mapping):
+    identity = {}
+
   def decode(name: str) -> Any:
-    encoded = value.get(name)
+    encoded = identity.get(name)
     if encoded is None:
       return None
-    return json.loads(encoded)
+    try:
+      return json.loads(encoded)
+    except (TypeError, ValueError):
+      return None
 
   return ErrorHistorySession(
-      session_id=value.get("session_id"),
-      user_id=value.get("user_id"),
+      session_id=identity.get("session_id"),
+      user_id=identity.get("user_id"),
       root_agent=decode("root_agent_name"),
       experiment=decode("experiment"),
   )
@@ -1400,6 +1414,7 @@ class Client:
 
     real_config = bigquery.QueryJobConfig(
         query_parameters=params,
+        dry_run=False,
         use_query_cache=False,
     )
     real_config.maximum_bytes_billed = effective_limit
@@ -1426,6 +1441,14 @@ class Client:
         )
       return _error_history_failure(
           period_start, period_end, bytes_estimate, effective_limit, exc
+      )
+    if not rows:
+      return _error_history_failure(
+          period_start,
+          period_end,
+          bytes_estimate,
+          effective_limit,
+          RuntimeError("Query returned no aggregate row."),
       )
     row = rows[0]
     oldest = row.get("oldest_event_time")
