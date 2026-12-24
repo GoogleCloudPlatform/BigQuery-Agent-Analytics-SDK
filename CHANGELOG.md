@@ -143,6 +143,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the model returned no text, with the finish reason or the prompt's
   block reason.
 
+- **Insights API fallbacks report empty or cut-off replies (#769)** —
+  `extract_facets_via_api`, `run_analysis_prompt` and
+  `generate_executive_summary` no longer fail on `None.strip()` when the
+  model returns no text. A session whose facet reply is empty keeps an
+  empty facet, and the analysis section and executive summary say the
+  model returned no text, with a warning naming the finish reason or the
+  prompt's block reason. All three calls now use a 2048-token cap (the
+  facet and summary calls had 1024) and no temperature, the same config
+  as the memory service helpers. They keep the low thinking level only
+  for Gemini 3 and later: a caller-supplied Gemini 1.x or 2.x model gets
+  no thinking config, since those models reject `thinking_level`. The shared
+  reply check also warns when a reply stopped for a reason other than a
+  normal stop (for example `SAFETY` or `RECITATION`), not only at
+  `MAX_TOKENS`. Reply warnings still come from each caller's own module
+  logger.
+
 - **`Client` no longer treats a Vertex AI endpoint URL as a BQML model
   (#769)** — `Client._is_legacy_model_ref` counted the dots in an
   `https://` endpoint URL, so a client built with a full Vertex AI URL
