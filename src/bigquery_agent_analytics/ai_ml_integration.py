@@ -244,7 +244,8 @@ class BigQueryAIClient:
   _LEGACY_GENERATE_EMBEDDING_QUERY = """
   SELECT
     content,
-    ml_generate_embedding_result as embedding
+    ml_generate_embedding_result as embedding,
+    ml_generate_embedding_status as status
   FROM ML.GENERATE_EMBEDDING(
     MODEL `{model}`,
     (SELECT content FROM UNNEST(@texts) as content)
@@ -429,7 +430,10 @@ class BigQueryAIClient:
       return []
 
     # Route: legacy ML.GENERATE_EMBEDDING when a BQ ML model ref is set
-    if self.embedding_model and self.embedding_model.count(".") >= 2:
+    is_legacy = bool(
+        self.embedding_model and self.embedding_model.count(".") >= 2
+    )
+    if is_legacy:
       query = self._LEGACY_GENERATE_EMBEDDING_QUERY.format(
           model=_escape_sql_quoted(self.embedding_model, quote="`"),
       )
@@ -469,6 +473,12 @@ class BigQueryAIClient:
       embeddings = []
       for row in results:
         embedding_data = row.get("embedding")
+        status = (row.get("status") or "").strip() if is_legacy else ""
+        if status:
+          logger.warning(
+              "ML.GENERATE_EMBEDDING status: %s",
+              escape_log_text(status),
+          )
         embedding_values = []
         if embedding_data:
           if isinstance(embedding_data, (list, tuple)):
@@ -480,6 +490,7 @@ class BigQueryAIClient:
             EmbeddingResult(
                 text=row.get("content", ""),
                 embedding=embedding_values,
+                metadata={"status": status} if is_legacy else {},
             )
         )
 
@@ -591,15 +602,16 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
       JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
       JSON_EXTRACT_SCALAR(e.content, '$.response')
     ) IS NOT NULL
+    AND TRIM(COALESCE(
+      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+      JSON_EXTRACT_SCALAR(e.content, '$.response')
+    )) != ''
     AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
   """
 
   # Legacy: ML.GENERATE_EMBEDDING (requires pre-created BQ ML model)
   _LEGACY_INDEX_EMBEDDINGS_QUERY = """
-  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
-  PARTITION BY DATE(timestamp)
-  CLUSTER BY user_id, event_type
-  AS
+  CREATE OR REPLACE TEMP TABLE generated_embeddings AS
   SELECT
     session_id,
     invocation_id,
@@ -607,7 +619,8 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     content,
     timestamp,
     user_id,
-    ml_generate_embedding_result as embedding
+    ml_generate_embedding_result as embedding,
+    ml_generate_embedding_status as status
   FROM ML.GENERATE_EMBEDDING(
     MODEL `{model}`,
     (
@@ -629,9 +642,42 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
           JSON_EXTRACT_SCALAR(e.content, '$.response')
         ) IS NOT NULL
+        AND TRIM(COALESCE(
+          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          JSON_EXTRACT_SCALAR(e.content, '$.response')
+        )) != ''
         AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
     )
   )
+  ;
+
+  ASSERT (
+    SELECT
+      COUNT(*) = 0
+      OR COUNTIF(COALESCE(TRIM(status), '') = '') > 0
+    FROM generated_embeddings
+  ) AS 'ML.GENERATE_EMBEDDING failed for all non-empty rows';
+
+  CREATE OR REPLACE TABLE `{project}.{dataset}.{table}`
+  PARTITION BY DATE(timestamp)
+  CLUSTER BY user_id, event_type
+  AS
+  SELECT
+    session_id,
+    invocation_id,
+    event_type,
+    content,
+    timestamp,
+    user_id,
+    embedding
+  FROM generated_embeddings
+  WHERE COALESCE(TRIM(status), '') = ''
+  ;
+
+  SELECT
+    COUNTIF(COALESCE(TRIM(status), '') != '') AS failed_rows,
+    COUNT(*) AS total_rows
+  FROM generated_embeddings
   """
 
   def __init__(
@@ -857,7 +903,9 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     Replaces the entire ``embeddings_table`` with rows from the last
     ``since_days`` days. Uses ``AI.EMBED`` by default. Falls back to
     ``ML.GENERATE_EMBEDDING`` when ``embedding_model`` is a legacy
-    BQ ML model reference (fully-qualified ``project.dataset.model``).
+    BQ ML model reference (fully-qualified ``project.dataset.model``). The
+    legacy path replaces the index with successfully embedded rows when a
+    batch partially succeeds and fails only when every non-empty row fails.
 
     Args:
         since_days: Positive number of days of data to index.
@@ -890,7 +938,10 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           " a source_table wildcard, to avoid overwriting a source events"
           " table."
       )
-    if self.embedding_model and self.embedding_model.count(".") >= 2:
+    is_legacy = bool(
+        self.embedding_model and self.embedding_model.count(".") >= 2
+    )
+    if is_legacy:
       query = self._LEGACY_INDEX_EMBEDDINGS_QUERY.format(
           project=self.project_id,
           dataset=self.dataset_id,
@@ -931,7 +982,26 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
           None,
           lambda: self.client.query(query, job_config=job_config),
       )
-      await loop.run_in_executor(None, lambda: query_job.result())
+      result = await loop.run_in_executor(None, lambda: query_job.result())
+      if is_legacy:
+        try:
+          rows = await loop.run_in_executor(None, lambda: list(result or ()))
+          if rows:
+            failed_rows = rows[0].get("failed_rows") or 0
+            total_rows = rows[0].get("total_rows") or 0
+            if failed_rows:
+              logger.warning(
+                  "ML.GENERATE_EMBEDDING failed for %d of %d row(s); "
+                  "successfully embedded rows were indexed.",
+                  failed_rows,
+                  total_rows,
+              )
+        except Exception as e:
+          logger.warning(
+              "Embeddings index was built, but its failure counts could not "
+              "be fetched: %s",
+              escape_log_text(str(e)),
+          )
       logger.info("Embeddings index built successfully")
       return True
 
