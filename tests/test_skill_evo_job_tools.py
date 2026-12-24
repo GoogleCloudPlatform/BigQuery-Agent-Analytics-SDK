@@ -642,6 +642,52 @@ def test_detect_bottleneck_tool_uses_evolution_model_id(
   assert seen["model_id"] == expected
 
 
+def test_detect_bottleneck_tool_reclassifies_a_report_rewritten_in_place(
+    tmp_path, monkeypatch
+):
+  # The cache outlives one run in a process. A report path reused for a
+  # new report must be classified again: a cached "none" from the old
+  # report would otherwise block evolution on the new one.
+  from types import SimpleNamespace
+  from unittest.mock import MagicMock
+
+  from skill_evolution_job import bottleneck
+
+  report_path = tmp_path / "report.json"
+  monkeypatch.setattr("google.genai.Client", MagicMock())
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  recommendations = iter(["none", "skill"])
+  calls = []
+
+  def fake_detect(report, client, model_id="unset", **kwargs):
+    calls.append(report)
+    return SimpleNamespace(
+        recommendation=next(recommendations),
+        confidence=0.0,
+        total_failures=0,
+        routing_failures=[],
+        skill_failures=[],
+        tool_failures=[],
+        architecture_failures=[],
+        summary="",
+    )
+
+  monkeypatch.setattr(bottleneck, "detect_bottleneck", fake_detect)
+
+  _write_report(str(report_path), meaningful_rate=50.0)
+  first = tools.detect_bottleneck_tool(str(report_path))
+  again = tools.detect_bottleneck_tool(str(report_path))
+  _write_report(str(report_path), meaningful_rate=20.0)
+  rewritten = tools.detect_bottleneck_tool(str(report_path))
+
+  assert first["recommendation"] == "none"
+  assert again["recommendation"] == "none"
+  assert "cached" in again["note"]
+  assert rewritten["recommendation"] == "skill"
+  assert "note" not in rewritten
+  assert len(calls) == 2
+
+
 # ---------------------------------------------------------------------------
 # _identical_prior_report (run_quality_report stale detection)
 # ---------------------------------------------------------------------------
