@@ -109,6 +109,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts these errors separately from `parse_errors`. Both `evaluate` and
   `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
 
+- **Legacy inference failures are visible without discarding successful rows
+  (#976)** — legacy semantic grouping now retains
+  `ml_generate_text_status`, and `QuestionDistribution.summary()` reports
+  questions excluded after inference failures. Legacy embedding generation
+  logs each `ml_generate_embedding_status` and exposes it in
+  `EmbeddingResult.metadata`. Index rebuilds skip blank source text, retain
+  successful embeddings when only some rows fail, warn with failed and total
+  row counts, and fail closed when every non-empty row fails.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client
@@ -143,6 +152,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the model returned no text, with the finish reason or the prompt's
   block reason.
 
+- **Insights API fallbacks report empty or cut-off replies (#769)** —
+  `extract_facets_via_api`, `run_analysis_prompt` and
+  `generate_executive_summary` no longer fail on `None.strip()` when the
+  model returns no text. A session whose facet reply is empty keeps an
+  empty facet, and the analysis section and executive summary say the
+  model returned no text, with a warning naming the finish reason or the
+  prompt's block reason. All three calls now use a 2048-token cap (the
+  facet and summary calls had 1024) and no temperature, the same config
+  as the memory service helpers. They keep the low thinking level only
+  for Gemini 3 and later: a caller-supplied Gemini 1.x or 2.x model gets
+  no thinking config, since those models reject `thinking_level`. The shared
+  reply check also warns when a reply stopped for a reason other than a
+  normal stop (for example `SAFETY` or `RECITATION`), not only at
+  `MAX_TOKENS`. Reply warnings still come from each caller's own module
+  logger.
+
 - **`Client` no longer treats a Vertex AI endpoint URL as a BQML model
   (#769)** — `Client._is_legacy_model_ref` counted the dots in an
   `https://` endpoint URL, so a client built with a full Vertex AI URL
@@ -172,12 +197,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored a row with NULL category, severity and action, and a failed call
   did the same. The call now passes `model_params` with
   `response_mime_type: application/json`, a response schema with the
-  category and severity values, and a larger output cap, and rows whose
-  `status` reports an error or whose result is NULL or blank (a blocked or
-  cut-off reply) are skipped; those errors stay in `agent_events`. The header and
-  README also list the `REGION` and `CONNECTION_ID` placeholders, the
-  same-location requirement and the global endpoint for regions such as
-  `asia-south1`, with a data-residency note.
+  category and severity values, `max_output_tokens: 8192` and
+  `thinking_level: LOW`. Rows whose `status` reports an error, whose result is
+  NULL or blank (a blocked or cut-off reply), or whose result does not satisfy
+  `SAFE.PARSE_JSON(classified.result) IS NOT NULL` are skipped; those errors
+  stay in `agent_events`. The header and README also list the `REGION` and
+  `CONNECTION_ID` placeholders, the same-location requirement and the global
+  endpoint for regions such as `asia-south1`, with a data-residency note.
 
 - **Embedding index keeps response-only events' text (#845)** —
   `EmbeddingSearchClient.build_embeddings_index()` kept events whose content
@@ -276,7 +302,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when `event_type` is blank) instead of the placeholder.
 - **Continuous query templates pass a start time to `APPENDS()`** — without
   one it starts at table creation, so the query failed to start on a table
-  older than the time travel window. The templates now start 10 minutes back.
+  older than the time travel window. All four templates now start at
+  `CURRENT_TIMESTAMP() - INTERVAL 1 SECOND`, which also gives dry runs and
+  normal analysis a positive-width range. To resume a stopped query, pass
+  `continuous_query_info.output_watermark` from `INFORMATION_SCHEMA.JOBS` as
+  the start time, as described in `deploy/continuous_queries/README.md`.
 - **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
   run** — an empty `session_ids` sequence was treated like `None`, omitting
   `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire
@@ -311,9 +341,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   materialize `session_id` together with the struct returned by
   `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
   `.struct.explode()` (so `AI.GENERATE` runs once per session), normalize and
-  forward `connection_id`, and select explicit output columns (omitting
-  `full_response` and `status`; in `extract_facets()`, failed rows surface
-  as `NULL` for scalar facets and `[]` for `ARRAY` facets). (#857)
+  forward `connection_id`, `model_params`, and `location`, and retain `status`
+  while omitting `full_response`. Both methods accept a positive `days` window,
+  validate identifiers and positive whole-number limits, order default selection
+  by the latest event, and use all supported content fallbacks. Explicit facet
+  session IDs are escaped and are no longer truncated by `max_sessions`. (#857)
 - `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
   dictionary keys in `content` and decode JSON from zero-dimensional NumPy
   string arrays in `content` and `attributes`. Non-object JSON and non-text or
