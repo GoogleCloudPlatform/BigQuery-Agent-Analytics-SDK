@@ -159,6 +159,32 @@ async def test_llm_as_judge_reports_a_blocked_prompt(caplog):
 
 
 @pytest.mark.asyncio
+async def test_llm_as_judge_escapes_the_reason_in_its_warning(caplog):
+  """A finish reason with a line break or a control character stays on
+  one warning line, escaped like the judge's other log lines."""
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  client = _judge_genai(None, "STOP\n##[error]forged\x1b[31m")
+  with caplog.at_level(logging.WARNING):
+    with patch("google.genai.Client", return_value=client):
+      score = await judge.evaluate_session(
+          trace_text="User: hi\nAgent: hello",
+          final_response="hello",
+      )
+
+  assert score.scores["correctness"] == 0.0
+  [record] = [
+      r
+      for r in caplog.records
+      if "LLM judge: the model returned no text" in r.getMessage()
+  ]
+  message = record.getMessage()
+  assert "\n" not in message
+  assert "\x1b" not in message
+  assert "##[" not in message
+  assert "finish_reason=STOP\\n##\\x5berror]forged\\x1b[31m" in message
+
+
+@pytest.mark.asyncio
 async def test_llm_as_judge_correctness_model_override():
   """Test LLMAsJudge.correctness with model override."""
   judge = LLMAsJudge.correctness(model="gemini-custom")
