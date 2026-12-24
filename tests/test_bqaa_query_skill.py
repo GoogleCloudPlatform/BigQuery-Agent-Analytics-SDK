@@ -94,6 +94,14 @@ def events():
     yield add, run
 
 
+@pytest.mark.parametrize(
+    "path", sorted(_QUERIES.glob("*.sql")), ids=lambda p: p.name
+)
+def test_query_does_not_start_with_a_cli_flag(path):
+  # bq query "$(cat ...)" can interpret a leading SQL comment as a flag.
+  assert not path.read_text(encoding="utf-8").lstrip().startswith("--")
+
+
 def test_tool_errors(events):
   add, run = events
   sql = (_QUERIES / "tool_errors.sql").read_text(encoding="utf-8")
@@ -158,6 +166,28 @@ def test_model_fallback_uses_only_matching_requests_in_the_window(events):
       ("alpha", 1, 0, 7),
       ("beta", 1, 1, None),
   ]
+
+
+@pytest.mark.parametrize(
+    "version,model,requested,expected",
+    [
+        ("", "actual", "requested", "actual"),
+        ("", "", "requested", "requested"),
+        ("", "", "", "(unknown)"),
+        (" ", "  ", " requested ", "requested"),
+    ],
+)
+def test_blank_model_fields_fall_through(
+    events, version, model, requested, expected
+):
+  add, run = events
+  add("LLM_REQUEST", attributes={"model": requested})
+  add(
+      "LLM_RESPONSE",
+      attributes={"model_version": version, "model": model},
+      content={"usage": {"total": 7}},
+  )
+  assert run("tokens_by_model") == [(expected, 1, 0, 7)]
 
 
 def test_response_model_takes_precedence_over_request(events):

@@ -1,7 +1,8 @@
 WITH events AS (
   -- Requests can supply a model name, but never a token count.
   SELECT trace_id, span_id, event_type,
-    CASE WHEN event_type = 'LLM_REQUEST' THEN JSON_VALUE(attributes, '$.model') END AS requested_model,
+    CASE WHEN event_type = 'LLM_REQUEST'
+      THEN NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), '') END AS requested_model,
     CASE WHEN event_type = 'LLM_RESPONSE' THEN attributes END AS attributes,
     CASE WHEN event_type = 'LLM_RESPONSE' THEN content END AS content
   FROM `my-project.analytics.agent_events`
@@ -11,8 +12,8 @@ WITH events AS (
 ), calls AS (
   -- One cumulative reading per response span, even when usage repeats on chunks.
   SELECT trace_id, span_id,
-    COALESCE(MAX(JSON_VALUE(attributes, '$.model_version')),
-             MAX(JSON_VALUE(attributes, '$.model')),
+    COALESCE(MAX(NULLIF(TRIM(JSON_VALUE(attributes, '$.model_version')), '')),
+             MAX(NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), '')),
              MAX(requested_model), '(unknown)') AS model,
     MAX(COALESCE(
       SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64),

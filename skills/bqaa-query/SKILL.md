@@ -37,7 +37,8 @@ For coding-agent traces, use the tracing plugin's own schema.
 - [Token usage by model](queries/tokens_by_model.sql) counts response-bearing
   calls by `(trace_id, span_id)`. It excludes rows missing either ID. Prefer
   the response's `model_version`, then its `model`, then the matching request's
-  `model` within the time window. Otherwise report `(unknown)`.
+  `model` within the time window. Skip blank values. If all three are
+  missing or blank, report `(unknown)`.
   For streams with cumulative usage, take one total per call. Check the producer
   before using this for deltas. Prefer explicit totals, which can include
   thinking tokens. Fall back to input plus output only when both are known.
@@ -47,8 +48,11 @@ For coding-agent traces, use the tracing plugin's own schema.
   Bind a typed NULL for a known absent dimension. If a value is unknown,
   resolve it first. Count sessions by grouping on all four dimensions.
   A named experiment combines all its labeled runs and omits shared events
-  with a NULL `experiment_id`. For a single labeled run, pass the
+  with a NULL `experiment_id`. For a specific label set, pass the
   [exact selector](../../SDK.md#resolve-a-session-safely) to `get_trace_by_selector()`.
+  This lookup can scan partitions outside the SQL time window. If runs
+  reuse the same labels, filter the SQL by the producer's `trace_id` to
+  isolate one run.
 - For evaluation scores, filter `categorical_results_latest` on the evaluation's
   `created_at` with the same time bounds. The view ranks results before this
   filter, so a later re-evaluation can move a score out of an earlier window.
