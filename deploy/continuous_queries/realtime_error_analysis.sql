@@ -30,15 +30,25 @@
 --      NOT as part of the continuous query)
 --
 -- Placeholders:
---   PROJECT      — GCP project ID
---   DATASET      — BigQuery dataset
---   REMOTE_MODEL — remote model name in that dataset
+--   PROJECT       — GCP project ID
+--   DATASET       — BigQuery dataset
+--   REGION        — the dataset's location (for example us or asia-south1)
+--   CONNECTION_ID — Cloud resource connection in REGION; its service
+--                   account needs roles/aiplatform.user
+--   REMOTE_MODEL  — remote model name in that dataset
 --
 -- One-time setup (run before starting the continuous query):
 --
 --   CREATE OR REPLACE MODEL `PROJECT.DATASET.REMOTE_MODEL`
---   REMOTE WITH CONNECTION `PROJECT.REGION.connection`
+--   REMOTE WITH CONNECTION `PROJECT.REGION.CONNECTION_ID`
 --   OPTIONS (endpoint = 'gemini-3.8-flash');
+--
+--   The connection, the model and the dataset must be in the same
+--   location. In a region where the Gemini model isn't served directly
+--   (such as asia-south1), use the fully qualified global endpoint, e.g.
+--   'https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global/publishers/google/models/gemini-3.8-flash'.
+--   The global endpoint may process the error text outside the dataset's
+--   region, so check your data-residency requirements before using it.
 --
 --   CREATE TABLE IF NOT EXISTS `PROJECT.DATASET.error_analysis` (
 --     session_id STRING,
@@ -51,6 +61,18 @@
 --   );
 --
 -- Start the continuous query:
+--   By default, APPENDS starts one second before CURRENT_TIMESTAMP(), so only
+--   rows appended as the query starts are classified. To resume after a
+--   stopped query, replace only the
+--   APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND) start-timestamp
+--   argument below with a TIMESTAMP literal at or before the last successfully
+--   processed append (for example from
+--   INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark). Do not
+--   replace CURRENT_TIMESTAMP() AS analyzed_at. For example, use
+--   TIMESTAMP '2026-12-21 20:00:00+00'. The timestamp must remain inside the
+--   source table's time travel window. An overlap can reprocess rows, so use
+--   an idempotent sink or deduplicate after resuming from an earlier time.
+--
 --   bq query --use_legacy_sql=false --continuous=true \
 --     < realtime_error_analysis.sql
 
@@ -91,13 +113,49 @@ FROM
         ) AS prompt
       FROM APPENDS(
         TABLE `PROJECT.DATASET.agent_events`,
-        -- Start time: keep it inside the table's time travel window.
-        CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+        -- To resume, replace only this APPENDS start-timestamp argument.
+        CURRENT_TIMESTAMP() - INTERVAL 1 SECOND
       ) AS e
       WHERE
         ENDS_WITH(e.event_type, '_ERROR')
         OR LOWER(TRIM(e.error_message)) NOT IN
            ('', '<na>', 'nan', 'nat', 'none', 'null')
         OR e.status = 'ERROR'
+    ),
+    -- Ask for JSON that matches the schema. Keep thinking_level LOW and
+    -- 8192 output tokens so thinking tokens do not truncate the JSON reply.
+    STRUCT(
+      '''{
+        "generation_config": {
+          "response_mime_type": "application/json",
+          "response_schema": {
+            "type": "OBJECT",
+            "properties": {
+              "category": {
+                "type": "STRING",
+                "enum": ["configuration", "authentication", "rate_limit",
+                         "data_quality", "timeout", "internal", "unknown"]
+              },
+              "severity": {
+                "type": "STRING",
+                "enum": ["critical", "high", "medium", "low"]
+              },
+              "action": {"type": "STRING"}
+            },
+            "required": ["category", "severity", "action"]
+          },
+          "max_output_tokens": 8192,
+          "thinking_config": {"thinking_level": "LOW"}
+        }
+      }''' AS model_params
     )
-  ) AS classified;
+  ) AS classified
+-- A failed call returns an error in status and no result, and a blocked
+-- or cut-off reply can succeed with a NULL, blank, or invalid/non-JSON result;
+-- skip those instead of storing a row with NULL category, severity and action
+-- (TRIM of a NULL result is NULL, so this also drops NULL results).
+-- Skipped errors stay in agent_events, which remains the system of record.
+WHERE
+  classified.status = ''
+  AND TRIM(classified.result) <> ''
+  AND SAFE.PARSE_JSON(classified.result) IS NOT NULL;

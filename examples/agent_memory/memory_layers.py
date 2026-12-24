@@ -42,8 +42,9 @@ import dataclasses
 from datetime import datetime
 from datetime import timezone
 import json
+import math
 import re
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from bigquery_agent_analytics import Client
 from bigquery_agent_analytics import Span
@@ -368,8 +369,22 @@ def _ordered_spans(trace: Trace) -> list[Span]:
   return sorted(trace.spans, key=lambda span: span.timestamp)
 
 
+def span_content(span: Optional[Span]) -> Mapping[str, Any]:
+  """A row's content if it is a JSON object, else an empty mapping.
+
+  The loader keeps a decoded JSON answer as it is, so ``content`` can be a
+  boolean, number, string or list (a ``TOOL_COMPLETED`` of ``false`` or
+  ``["sku-1"]``). The readers here look up keys, so any other value reads
+  as having none of them.
+  """
+  content = span.content if span is not None else None
+  return content if isinstance(content, Mapping) else {}
+
+
 def _user_text(span: Span) -> Optional[str]:
-  text = span.content.get("text_summary") or span.content.get("text")
+  text = span_content(span).get("text_summary") or span_content(span).get(
+      "text"
+  )
   return text if isinstance(text, str) and text else None
 
 
@@ -397,7 +412,7 @@ def row_error(span: Span) -> Optional[str]:
   if span.is_error:
     return span.error_message or span.event_type
   if span.event_type == "TOOL_COMPLETED":
-    return tool_result_error(span.content.get("result"))
+    return tool_result_error(span_content(span).get("result"))
   return None
 
 
@@ -533,7 +548,7 @@ def response_parts(
 
 
 def _usage_total(span: Span) -> int:
-  usage = span.content.get("usage")
+  usage = span_content(span).get("usage")
   if isinstance(usage, dict) and isinstance(usage.get("total"), int):
     return usage["total"]
   return 0
@@ -579,7 +594,7 @@ def model_calls(spans: list[Span]) -> list[ModelCall]:
     # Tools it asked for: TOOL_STARTING rows before the next model call.
     upto = next((i for i in firsts if i > last), len(spans))
     executed = [
-        span.content.get("tool") or "unknown"
+        span_content(span).get("tool") or "unknown"
         for span in spans[last + 1 : upto]
         if span.event_type == "TOOL_STARTING"
     ]
@@ -589,7 +604,7 @@ def model_calls(spans: list[Span]) -> list[ModelCall]:
       sources = terminal or responses[-1:]
       for span in sources:
         found, asked = response_parts(
-            span.content.get("response"),
+            span_content(span).get("response"),
             executed if len(sources) == 1 else None,
         )
         texts += [text for text in found if text not in texts]
@@ -598,7 +613,7 @@ def model_calls(spans: list[Span]) -> list[ModelCall]:
       # Fragments are deltas: join them, but do not call them an answer.
       fragments = []
       for span in responses:
-        found, asked = response_parts(span.content.get("response"))
+        found, asked = response_parts(span_content(span).get("response"))
         fragments += found
         called += asked
       texts = ["".join(fragments)] if fragments else []
@@ -679,16 +694,442 @@ def _session_trace(traces: list[Trace], session_id: str) -> Trace:
   return matches[0]
 
 
+def _call_args(content: Mapping[str, Any]) -> dict[str, Any]:
+  """A tool row's ``args`` if they are a JSON object, else none."""
+  args = content.get("args")
+  return dict(args) if isinstance(args, Mapping) else {}
+
+
+_Key = tuple[Optional[str], Optional[str], Optional[str]]
+
+
+def _tool_key(span: Span) -> _Key:
+  """Tool rows pair by span id and tool name; either can be missing.
+
+  A row without a span id also keys on its agent, so two agents calling
+  one tool never close each other's calls.
+  """
+  tool = span_content(span).get("tool")
+  span_id = span.span_id or None
+  return (
+      span_id,
+      tool if isinstance(tool, str) and tool else None,
+      None if span_id else getattr(span, "agent", None),
+  )
+
+
+def _same_args(args: Any, start: Span) -> bool:
+  """Whether an end row's ``args`` object repeats a start's arguments.
+
+  Compared as JSON, so ``1`` and ``True`` are different values.
+  """
+  if not isinstance(args, Mapping):
+    return False
+  started = _call_args(span_content(start))
+  return json.dumps(dict(args), sort_keys=True, default=str) == json.dumps(
+      started, sort_keys=True, default=str
+  )
+
+
+def _micros(at: datetime) -> int:
+  """A timestamp in whole microseconds, so equal times compare equal."""
+  return round(at.timestamp() * 1_000_000)
+
+
+def _began(span: Span) -> Optional[int]:
+  """When an end row's call began (microseconds), from its ``latency_ms``.
+
+  ``None`` when the row logs no latency, or one that is NaN, infinite or
+  negative.
+  """
+  latency = getattr(span, "latency_ms", None)
+  ended = getattr(span, "timestamp", None)
+  if (
+      not isinstance(latency, (int, float))
+      or isinstance(latency, bool)
+      or ended is None
+      or not 0 <= latency < math.inf
+  ):
+    return None
+  return _micros(ended) - round(latency * 1000)
+
+
+# Above this many overlapping calls of one tool, pairing skips the argument
+# solver and only keeps argument matches that are the only one of their row.
+_SOLVER_LIMIT = 12
+# latency_ms is logged in whole milliseconds, so the start time it implies
+# can land up to 1 ms after the real one (microseconds, with some slack).
+_LATENCY_WINDOW = (-100, 1250)
+_MODEL_EVENTS = ("LLM_REQUEST", "LLM_RESPONSE", "LLM_ERROR")
+
+
+@dataclasses.dataclass
+class _OpenGroup:
+  """Overlapping calls under one tool key that are not paired yet."""
+
+  agent: Optional[str]
+  starts: list[int] = dataclasses.field(default_factory=list)
+  ends: list[int] = dataclasses.field(default_factory=list)
+
+
+def _best_assignment(weight: list[list[int]]) -> list[Optional[int]]:
+  """Column for each row that maximizes the total weight (Hungarian method).
+
+  ``weight`` has one row per end row and one column per start row, with no
+  more rows than columns; every row gets a distinct column.
+  """
+  rows, cols = len(weight), len(weight[0]) if weight else 0
+  if rows > cols:
+    raise ValueError(f"{rows} end rows for {cols} start rows")
+  top = max((w for line in weight for w in line), default=0)
+  cost = [[top - w for w in line] for line in weight]
+  # e-maxx's O(rows^2 * cols) form, 1-based, column 0 as the free slot.
+  u, v = [0] * (rows + 1), [0] * (cols + 1)
+  owner, way = [0] * (cols + 1), [0] * (cols + 1)
+  for row in range(1, rows + 1):
+    owner[0], col0 = row, 0
+    low, used = [float("inf")] * (cols + 1), [False] * (cols + 1)
+    while owner[col0]:
+      used[col0] = True
+      r, delta, col1 = owner[col0], float("inf"), 0
+      for col in range(1, cols + 1):
+        if not used[col]:
+          gap = cost[r - 1][col - 1] - u[r] - v[col]
+          if gap < low[col]:
+            low[col], way[col] = gap, col0
+          if low[col] < delta:
+            delta, col1 = low[col], col
+      for col in range(cols + 1):
+        if used[col]:
+          u[owner[col]] += delta
+          v[col] -= delta
+        else:
+          low[col] -= delta
+      col0 = col1
+    while col0:
+      col1 = way[col0]
+      owner[col0] = owner[col1]
+      col0 = col1
+  chosen: list[Optional[int]] = [None] * rows
+  for col in range(1, cols + 1):
+    if owner[col]:
+      chosen[owner[col] - 1] = col - 1
+  return chosen
+
+
+def pair_tool_rows(spans: Sequence[Span]) -> dict[int, Optional[int]]:
+  """Which ``TOOL_STARTING`` row each tool end row closes.
+
+  Returns end row index -> start row index, or ``None`` for an end row with
+  no open call; starts that no end row closes are still pending.
+
+  Rows pair under a key of span id and tool name, plus the agent when the
+  row has no span id. Rows of different tools on one span id never pair
+  with each other; an end row or a start with no tool name pairs by span
+  id alone. A start logged at the same instant as an end row counts as
+  before it, since BigQuery's ordering can put the end row first on a tie.
+
+  Calls under one key that run one after another pair as they arrive.
+  Only calls that overlap form a group, which is paired once all of them
+  have ended, or when the same agent's next model call begins (every
+  result of a turn comes before the next model call), or when the rows run
+  out. Within a group:
+
+  - an end row only closes a call that started before it;
+  - pair as many calls as possible;
+  - then let as many end rows carrying an ``args`` object (a
+    ``TOOL_ERROR`` does, even ``{}``) as possible close a call with the
+    same arguments;
+  - then let as many end rows logging ``latency_ms`` as possible close a
+    start it fits; each row takes the earliest start (or, for an argument
+    match, the one its ``latency_ms`` fits) that still allows the goals
+    above. Above 12 overlapping calls, only argument matches that are the
+    only one for their row count, and latency fits are taken greedily by
+    implied start time;
+  - then the other end rows, in order, close the earliest start left that
+    fits their ``latency_ms`` (the nearest if none fits), or without it the
+    earliest start left.
+
+  ``latency_ms`` is logged in whole milliseconds, so a start fits when the
+  time it implies is within about 1 ms after the start's timestamp.
+
+  A call whose end row was never logged stays pending at its turn's end
+  and only takes a later end row that finds no open call of its own, so
+  later calls pair as they would without it. Inside one turn, without
+  ``latency_ms``, a missing end row can't be told apart from a call still
+  running: the end rows close the earliest starts and the last call is
+  left pending.
+  """
+  pairs: dict[int, Optional[int]] = {}
+  # Row -> its position in pairing order (a tied start moves up).
+  order: dict[int, int] = {}
+  groups: dict[_Key, _OpenGroup] = {}
+  # Starts left unpaired when their group closed, per key.
+  left: dict[_Key, list[int]] = {}
+
+  def register(index: int) -> None:
+    order[index] = len(order)
+    span = spans[index]
+    groups.setdefault(
+        _tool_key(span), _OpenGroup(getattr(span, "agent", None))
+    ).starts.append(index)
+
+  def is_open(group: _OpenGroup) -> bool:
+    return len(group.starts) > len(group.ends)
+
+  def fitting(end: int, starts: list[int]) -> Optional[list[int]]:
+    """The starts the end row's ``latency_ms`` fits, earliest first.
+
+    ``None`` when the row logs no usable latency.
+    """
+    began = _began(spans[end])
+    stamps = [getattr(spans[s], "timestamp", None) for s in starts]
+    if began is None or None in stamps:
+      return None
+    low, high = _LATENCY_WINDOW
+    return [
+        s for s, at in zip(starts, stamps) if low <= began - _micros(at) <= high
+    ]
+
+  def preferred(end: int, starts: list[int]) -> list[int]:
+    """``starts`` in the order the end row's ``latency_ms`` ranks them."""
+    fits = fitting(end, starts)
+    if fits is None:
+      return starts
+    began = _began(spans[end])
+    rest = sorted(
+        (s for s in starts if s not in fits),
+        key=lambda s: abs(_micros(spans[s].timestamp) - began),
+    )
+    return fits + rest
+
+  def settle(starts: list[int], ends: list[int]) -> None:
+    rows = sorted(starts + ends, key=order.__getitem__)
+    is_start = set(starts)
+    fixed: dict[int, int] = {}  # end row -> start
+
+    def most_pairs(extra: dict[int, int]) -> int:
+      """Pairs reachable with ``fixed`` and ``extra`` kept.
+
+      Every start before an end row can take it, so the other end rows
+      pair greedily in order.
+      """
+      chosen = {**fixed, **extra}
+      taken = set(chosen.values())
+      free, count = 0, len(chosen)
+      for row in rows:
+        if row in is_start:
+          free += row not in taken
+        elif row not in chosen and free:
+          free -= 1
+          count += 1
+      return count
+
+    def best(extra: dict[int, int]) -> int:
+      # Tiers: one more pair outweighs every argument match, and one more
+      # argument match outweighs every latency fit the group can have.
+      arg_weight = len(ends) + 1
+      pair_weight = arg_weight * arg_weight
+
+      def edge(end: int, start: int) -> int:
+        if order[start] > order[end]:
+          return 0
+        args = span_content(spans[end]).get("args")
+        return (
+            pair_weight
+            + arg_weight * _same_args(args, spans[start])
+            + bool(fitting(end, [start]))
+        )
+
+      chosen = {**fixed, **extra}
+      rest_starts = [s for s in starts if s not in chosen.values()]
+      weight = [
+          [edge(end, start) for start in rest_starts]
+          for end in ends
+          if end not in chosen
+      ]
+      score = sum(edge(end, start) for end, start in chosen.items())
+      for j, i in enumerate(_best_assignment(weight)):
+        if i is not None:
+          score += weight[j][i]
+      return score
+
+    def earlier(end: int) -> list[int]:
+      taken = set(fixed.values())
+      return [s for s in starts if order[s] < order[end] and s not in taken]
+
+    def reserve(choices: dict[int, int], target: int) -> None:
+      """Keep ``choices`` (end row -> start) that keep ``target`` pairs."""
+      if most_pairs(choices) == target:
+        fixed.update(choices)
+        return
+      for end, start in choices.items():
+        if most_pairs({end: start}) == target:
+          fixed[end] = start
+
+    def unique(pick) -> dict[int, int]:
+      """End rows that ``pick`` gives exactly one free start, first wins."""
+      choices: dict[int, int] = {}
+      taken = set(fixed.values())
+      for end in ends:
+        if end in fixed:
+          continue
+        found = pick(end, [s for s in earlier(end) if s not in taken])
+        if found is not None and len(found) == 1:
+          choices[end] = found[0]
+          taken.add(found[0])
+      return choices
+
+    def same_args(end: int, free: list[int]) -> Optional[list[int]]:
+      args = span_content(spans[end]).get("args")
+      if not isinstance(args, Mapping):
+        return None
+      return [s for s in free if _same_args(args, spans[s])]
+
+    # End rows with a usable latency_ms, by the start time each implies
+    # (whole microseconds, so equal times tie and keep the rows' order).
+    timed = sorted(
+        (e for e in ends if _began(spans[e]) is not None),
+        key=lambda e: _began(spans[e]),
+    )
+    target = most_pairs({})
+    if len(starts) <= _SOLVER_LIMIT:
+      top = best({})
+      for end in ends:
+        matches = same_args(end, earlier(end)) or []
+        start = next(
+            (s for s in preferred(end, matches) if best({end: s}) == top),
+            None,
+        )
+        if start is not None:
+          fixed[end] = start
+      # Then each takes the earliest start its latency fits that keeps the
+      # most pairs, argument matches and latency fits.
+      for end in timed:
+        if end not in fixed:
+          fits = fitting(end, earlier(end)) or []
+          start = next((s for s in fits if best({end: s}) == top), None)
+          if start is not None:
+            fixed[end] = start
+    else:
+      reserve(unique(same_args), target)
+      # Each takes the earliest free start in its window: the most rows get
+      # a start, and implied start times keep the order of the starts
+      # (rounding can only blur that order by 1 ms).
+      taken, claims = set(fixed.values()), {}
+      for end in timed:
+        if end not in fixed:
+          fits = fitting(end, [s for s in earlier(end) if s not in taken])
+          if fits:
+            claims[end] = fits[0]
+            taken.add(fits[0])
+      reserve(claims, target)
+    for end in ends:
+      if end not in fixed:
+        start = (preferred(end, earlier(end)) or [None])[0]
+        if start is not None:
+          fixed[end] = start
+      pairs[end] = fixed.get(end)
+
+  def close(key: _Key) -> None:
+    group = groups.pop(key)
+    settle(group.starts, group.ends)
+    closed = {pairs[end] for end in group.ends}
+    left.setdefault(key, []).extend(s for s in group.starts if s not in closed)
+
+  def shares_span(key: _Key, other: _Key) -> bool:
+    """Rows that may pair though their keys differ.
+
+    Same span id and one of the two rows names no tool, or no span id,
+    the same tool and one of the two rows names no agent.
+    """
+    if key[0] is not None:
+      return other[0] == key[0] and (key[1] is None or other[1] is None)
+    return (
+        other[0] is None
+        and other[1] == key[1]
+        and (key[2] is None or other[2] is None)
+    )
+
+  for index, span in enumerate(spans):
+    if span.event_type in _MODEL_EVENTS:
+      agent = getattr(span, "agent", None)
+      for key in [k for k, g in groups.items() if g.agent == agent]:
+        close(key)
+    elif span.event_type == "TOOL_STARTING":
+      if index not in order:
+        register(index)
+    elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+      key = _tool_key(span)
+      stamp = getattr(span, "timestamp", None)
+      later = index + 1
+      while (
+          stamp is not None
+          and later < len(spans)
+          and getattr(spans[later], "timestamp", None) == stamp
+      ):
+        tied = spans[later]
+        if tied.event_type in _MODEL_EVENTS and getattr(
+            tied, "agent", None
+        ) == getattr(span, "agent", None):
+          break
+        tied_key = _tool_key(tied)
+        if (
+            tied.event_type == "TOOL_STARTING"
+            and later not in order
+            and (tied_key == key or shares_span(key, tied_key))
+        ):
+          register(later)
+        later += 1
+      order[index] = len(order)
+      target = key if key in groups and is_open(groups[key]) else None
+      if target is None:
+        target = next(
+            (
+                k
+                for k, g in groups.items()
+                if shares_span(key, k) and is_open(g)
+            ),
+            None,
+        )
+      if target is not None:
+        group = groups[target]
+        group.ends.append(index)
+        if not is_open(group):
+          close(target)
+        continue
+      # No open call: a start its group left unpaired, if any.
+      pool = key if left.get(key) else None
+      if pool is None:
+        pool = next(
+            (k for k, starts in left.items() if starts and shares_span(key, k)),
+            None,
+        )
+      if pool is None:
+        pairs[index] = None
+        continue
+      args = span_content(span).get("args")
+      starts = left[pool]
+      matches = [s for s in starts if _same_args(args, spans[s])]
+      start = preferred(index, matches or starts)[0]
+      starts.remove(start)
+      pairs[index] = start
+  for key in list(groups):
+    close(key)
+  return pairs
+
+
 def _tool_call(session_id: str, start: Optional[Span], end: Span) -> ToolCall:
-  start_content = start.content if start is not None else {}
-  tool = end.content.get("tool") or start_content.get("tool") or "unknown"
-  arguments = start_content.get("args") or end.content.get("args") or {}
+  start_content = span_content(start)
+  end_content = span_content(end)
+  tool = end_content.get("tool") or start_content.get("tool") or "unknown"
+  arguments = _call_args(start_content) or _call_args(end_content)
   error = row_error(end)
   # An error row has no result; a result that reports an error is kept.
-  result = None if end.is_error else end.content.get("result")
+  result = None if end.is_error else end_content.get("result")
   return ToolCall(
       tool_name=tool,
-      arguments=dict(arguments),
+      arguments=arguments,
       result=result,
       status="error" if error is not None else "success",
       duration_ms=end.latency_ms,
@@ -701,8 +1142,8 @@ def _tool_call(session_id: str, start: Optional[Span], end: Span) -> ToolCall:
 
 def _pending_call(session_id: str, start: Span) -> ToolCall:
   return ToolCall(
-      tool_name=start.content.get("tool") or "unknown",
-      arguments=dict(start.content.get("args") or {}),
+      tool_name=span_content(start).get("tool") or "unknown",
+      arguments=_call_args(span_content(start)),
       result=None,
       status="pending",
       duration_ms=None,
@@ -744,8 +1185,11 @@ def _reasoning_trace(
 
   task = None
   drafts: list[_StepDraft] = []
-  # Tool span id -> (step index, call index, TOOL_STARTING span).
-  open_calls: dict[Any, tuple[int, int, Span]] = {}
+  pairs = pair_tool_rows(spans)
+  # A start tied with an earlier end row is closed when it is reached.
+  late = {s: e for e, s in pairs.items() if s is not None and s > e}
+  # TOOL_STARTING row -> (step index, call index) of its pending call.
+  slots: dict[int, tuple[int, int]] = {}
   for index, span in enumerate(spans):
     if span.event_type == "USER_MESSAGE_RECEIVED" and task is None:
       task = _user_text(span)
@@ -762,17 +1206,22 @@ def _reasoning_trace(
       drafts.append(_StepDraft(" ".join(call.texts) or None, action))
     elif span.event_type == "TOOL_STARTING":
       if not drafts:
-        tool = span.content.get("tool") or "unknown"
+        tool = span_content(span).get("tool") or "unknown"
         drafts.append(_StepDraft(None, f"call: {tool}"))
-      key = span.span_id or span.content.get("tool")
-      open_calls[key] = (len(drafts) - 1, len(drafts[-1].calls), span)
-      drafts[-1].calls.append(_pending_call(trace.session_id, span))
+      slots[index] = (len(drafts) - 1, len(drafts[-1].calls))
+      drafts[-1].calls.append(
+          _tool_call(trace.session_id, span, spans[late[index]])
+          if index in late
+          else _pending_call(trace.session_id, span)
+      )
     elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-      key = span.span_id or span.content.get("tool")
-      if key in open_calls:
-        step_index, call_index, start = open_calls.pop(key)
+      start = pairs[index]
+      if start is not None and start > index:
+        continue
+      if start is not None:
+        step_index, call_index = slots[start]
         drafts[step_index].calls[call_index] = _tool_call(
-            trace.session_id, start, span
+            trace.session_id, spans[start], span
         )
       else:
         call = _tool_call(trace.session_id, None, span)
@@ -1002,7 +1451,7 @@ class LongTermMemory:
       for span in _ordered_spans(trace):
         if span.event_type != "TOOL_STARTING":
           continue
-        args = span.content.get("args")
+        args = span_content(span).get("args")
         if not isinstance(args, dict):
           continue
         for argument, entity_type in self._entity_args.items():
@@ -1012,7 +1461,7 @@ class LongTermMemory:
             names.setdefault(key, (value.strip(), entity_type))
             mentions.setdefault(key, []).append(
                 EntityMention(
-                    tool_name=span.content.get("tool") or "unknown",
+                    tool_name=span_content(span).get("tool") or "unknown",
                     argument=argument,
                     session_id=trace.session_id,
                     span_id=span.span_id,

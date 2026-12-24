@@ -17,12 +17,16 @@
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.genai import types
 import pytest
 
+from bigquery_agent_analytics import memory_service
 from bigquery_agent_analytics.memory_service import BigQueryEpisodicMemory
 from bigquery_agent_analytics.memory_service import BigQueryMemoryService
 from bigquery_agent_analytics.memory_service import BigQuerySessionMemory
@@ -796,12 +800,37 @@ class TestLLMModel:
   """The LLM helpers must call a model that is still served."""
 
   @staticmethod
-  def _fake_genai(text):
+  def _fake_genai(text, finish_reason=types.FinishReason.STOP):
+    response = MagicMock(text=text)
+    response.candidates = [MagicMock(finish_reason=finish_reason)]
     client = MagicMock()
-    client.aio.models.generate_content = AsyncMock(
-        return_value=MagicMock(text=text)
-    )
+    client.aio.models.generate_content = AsyncMock(return_value=response)
     return client
+
+  @staticmethod
+  def _episodes():
+    return [
+        Episode(
+            session_id="1",
+            timestamp=datetime.now(timezone.utc),
+            user_message="hello",
+            agent_response="hi",
+        )
+        for _ in range(3)
+    ]
+
+  @staticmethod
+  def _assert_config(kwargs):
+    config = kwargs["config"]
+    assert config.max_output_tokens == 2048
+    # Gemini 3.x ignores temperature; a low thinking level keeps room
+    # under the cap for the answer.
+    assert config.temperature is None
+    # google-genai < 1.51.0 has no ThinkingLevel, so no thinking config.
+    if hasattr(types, "ThinkingLevel"):
+      assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    else:
+      assert config.thinking_config is None
 
   @pytest.mark.asyncio
   async def test_summarize_uses_current_model(self):
@@ -822,7 +851,7 @@ class TestLLMModel:
     assert summary == "summary"
     kwargs = client.aio.models.generate_content.call_args.kwargs
     assert kwargs["model"] == "gemini-3.8-flash"
-    assert kwargs["config"].max_output_tokens >= 1024
+    self._assert_config(kwargs)
 
   @pytest.mark.asyncio
   async def test_profile_patterns_use_current_model(self):
@@ -837,4 +866,97 @@ class TestLLMModel:
       await builder._extract_patterns_with_llm(["hi"], profile)
     kwargs = client.aio.models.generate_content.call_args.kwargs
     assert kwargs["model"] == "gemini-3.8-flash"
+    self._assert_config(kwargs)
     assert profile.topics_of_interest == ["a"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("text", [None, "", "   "])
+  async def test_summarize_reports_an_empty_reply(self, text, caplog):
+    client = self._fake_genai(text, types.FinishReason.MAX_TOKENS)
+    with caplog.at_level(logging.WARNING, logger=memory_service.logger.name):
+      with patch("google.genai.Client", return_value=client):
+        summary, recent = await ContextManager().summarize_old_context(
+            self._episodes(), preserve_recent=1
+        )
+    assert summary is None
+    assert len(recent) == 1
+    assert "Context summary: the model returned no text" in caplog.text
+    assert "MAX_TOKENS" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_summarize_warns_on_a_truncated_reply(self, caplog):
+    client = self._fake_genai("partial summ", types.FinishReason.MAX_TOKENS)
+    with caplog.at_level(logging.WARNING, logger=memory_service.logger.name):
+      with patch("google.genai.Client", return_value=client):
+        summary, _ = await ContextManager().summarize_old_context(
+            self._episodes(), preserve_recent=1
+        )
+    assert summary == "partial summ"
+    assert "Context summary: the reply hit max_output_tokens" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_profile_patterns_report_an_empty_reply(self, caplog):
+    client = self._fake_genai(None, types.FinishReason.MAX_TOKENS)
+    builder = UserProfileBuilder(
+        project_id="p", dataset_id="d", table_id="t", client=MagicMock()
+    )
+    profile = UserProfile(user_id="u")
+    with caplog.at_level(logging.WARNING, logger=memory_service.logger.name):
+      with patch("google.genai.Client", return_value=client):
+        await builder._extract_patterns_with_llm(["hi"], profile)
+    assert profile.topics_of_interest == []
+    assert (
+        "Profile pattern extraction: the model returned no text" in caplog.text
+    )
+    # The empty reply is reported once, not again as a parsing error.
+    assert "Failed to extract patterns" not in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_config_without_thinking_level_on_older_genai(
+      self, monkeypatch
+  ):
+    # google-genai < 1.51.0 has no ThinkingLevel; the helpers must still
+    # call the model, just without a thinking config.
+    old_types = SimpleNamespace(
+        GenerateContentConfig=types.GenerateContentConfig,
+    )
+    config = memory_service._llm_config(old_types)
+    assert config.max_output_tokens == 2048
+    assert config.thinking_config is None
+
+    client = self._fake_genai("summary")
+    monkeypatch.delattr(types, "ThinkingLevel", raising=False)
+    with patch("google.genai.Client", return_value=client):
+      summary, _ = await ContextManager().summarize_old_context(
+          self._episodes(), preserve_recent=1
+      )
+    assert summary == "summary"
+    kwargs = client.aio.models.generate_content.call_args.kwargs
+    assert kwargs["config"].thinking_config is None
+    assert kwargs["config"].max_output_tokens == 2048
+
+  @pytest.mark.asyncio
+  async def test_summarize_reports_a_blocked_prompt(self, caplog):
+    response = MagicMock(text=None, candidates=[])
+    response.prompt_feedback.block_reason = types.BlockedReason.SAFETY
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(return_value=response)
+    with caplog.at_level(logging.WARNING, logger=memory_service.logger.name):
+      with patch("google.genai.Client", return_value=client):
+        summary, _ = await ContextManager().summarize_old_context(
+            self._episodes(), preserve_recent=1
+        )
+    assert summary is None
+    assert "Context summary: the prompt was blocked" in caplog.text
+    assert "SAFETY" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_reply_warnings_stay_on_the_memory_service_logger(self, caplog):
+    client = self._fake_genai("partial summ", types.FinishReason.MAX_TOKENS)
+    with caplog.at_level(logging.WARNING):
+      with patch("google.genai.Client", return_value=client):
+        await ContextManager().summarize_old_context(
+            self._episodes(), preserve_recent=1
+        )
+    assert [r.name for r in caplog.records] == [memory_service.logger.name]
+    assert "the reply hit max_output_tokens=2048" in caplog.text

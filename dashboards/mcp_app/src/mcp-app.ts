@@ -50,13 +50,18 @@ function authHeaders(): Record<string, string> {
   return {}; // the HttpOnly cookie rides along automatically
 }
 
-async function loginWithToken(token: string): Promise<boolean> {
+async function loginWithToken(token: string): Promise<{ ok: boolean; error?: string }> {
   const res = await fetch("auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
-  return res.ok;
+  if (res.ok) return { ok: true };
+  const body: any = await res.json().catch(() => null);
+  return {
+    ok: false,
+    error: body?.error ?? (res.status === 429 ? "Too many failed attempts — retry shortly." : "Invalid token — try again."),
+  };
 }
 
 function isUnauthorized(message: string): boolean {
@@ -65,10 +70,11 @@ function isUnauthorized(message: string): boolean {
 
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
-  bucketLabel, el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
+  bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows, renderAskExchangeCard,
+  el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
-  setViewKeyProvider,
+  setViewKeyProvider, setAgentSelectOptions, timeRangeArgument, resolveStandaloneTimeRange,
 } from "./ui.js";
 import type { HBarRow, Col, ChartData } from "./ui.js";
 // ---------------------------------------------------------------- views (primitives live in ui.ts)
@@ -165,7 +171,7 @@ function renderOverview(d: DashboardData, main: HTMLElement): void {
 
 function renderLatency(d: DashboardData, main: HTMLElement): void {
   const rows = d.latencyByAgent;
-  const calls = rows.reduce((a, r) => a + r.calls, 0);
+  const lt = d.latencyTotals;
   // #2(r19): each group average describes only its MEASURED rows — weighting
   // by r.calls lets groups with missing measurements dilute the global tile
   // (100ms x 1-sample group with 99 unmeasured rows outweighed a 1000ms group)
@@ -185,6 +191,10 @@ function renderLatency(d: DashboardData, main: HTMLElement): void {
     }
     return den ? num / den : null;
   };
+  // #636: prefer pre-LIMIT window totals so tiles cover all groups, not top 30
+  const calls = lt ? lt.total_calls : rows.reduce((a, r) => a + r.calls, 0);
+  const avgTotalMs = lt ? lt.avg_total_ms : wavg((r) => r.avg_total_ms, (r) => r.latency_samples ?? r.calls);
+  const avgTtftMs = lt ? lt.avg_ttft_ms : wavg((r) => r.avg_ttft_ms, (r) => r.ttft_samples ?? r.calls);
   const slowest = rows[0];
   const latErr = sectionsFailed(d, "latency");
   main.appendChild(
@@ -199,8 +209,8 @@ function renderLatency(d: DashboardData, main: HTMLElement): void {
           // #1(r16): this counts the latency section's population — responses
           // with measured latency — not attempts; the label must not claim more
           tile("Successful responses", fmtCompact(calls)),
-          tile("Avg latency", fmtMs(wavg((r) => r.avg_total_ms, (r) => r.latency_samples ?? r.calls))),
-          tile("Avg TTFT", fmtMs(wavg((r) => r.avg_ttft_ms, (r) => r.ttft_samples ?? r.calls))),
+          tile("Avg latency", fmtMs(avgTotalMs)),
+          tile("Avg TTFT", fmtMs(avgTtftMs)),
           tile(
             "Slowest p95",
             fmtMs(slowest?.p95_total_ms),
@@ -229,7 +239,12 @@ function renderLatency(d: DashboardData, main: HTMLElement): void {
   );
   main.appendChild(bars.card);
 
-  const tbl = chartCard("All agents", null, []);
+  const latTruncated = lt && lt.total_groups > rows.length;
+  const tbl = chartCard(
+    latTruncated ? "Top agents" : "All agents",
+    latTruncated ? `showing top ${rows.length} of ${fmtInt(lt.total_groups)} agent × model groups by p95 — tiles above reflect all groups` : null,
+    [],
+  );
   table(tbl.body, [
     { label: "Agent", get: (r) => `${r.agent} · ${r.model_id ?? "?"}` },
     { label: "Responses", get: (r) => fmtInt(r.calls) },
@@ -351,9 +366,16 @@ function renderTokens(d: DashboardData, main: HTMLElement): void {
 
 function renderTools(d: DashboardData, main: HTMLElement): void {
   const rows = d.toolStats;
-  const calls = rows.reduce((a, r) => a + r.total_calls, 0);
-  const failures = rows.reduce((a, r) => a + r.failures, 0);
-  const slowest = [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
+  const tt = d.toolTotals;
+  // #636: prefer pre-LIMIT window totals so quiet failing/slow tools outside
+  // the top-30 call volume slice are still reflected in KPI tiles.
+  const calls = tt ? tt.total_calls : rows.reduce((a, r) => a + r.total_calls, 0);
+  const failures = tt ? tt.failures : rows.reduce((a, r) => a + r.failures, 0);
+  const slowest = tt
+    ? tt.slowest_p95_ms != null
+      ? { tool_name: tt.slowest_tool, p95_latency_ms: tt.slowest_p95_ms }
+      : undefined
+    : [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
   const toolsErr = sectionsFailed(d, "tools");
   main.appendChild(
     toolsErr
@@ -391,7 +413,12 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
   );
   main.appendChild(bars.card);
 
-  const tbl = chartCard("All tools", null, []);
+  const toolsTruncated = tt && tt.total_groups > rows.length;
+  const tbl = chartCard(
+    toolsTruncated ? "Top tools" : "All tools",
+    toolsTruncated ? `showing top ${rows.length} of ${fmtInt(tt.total_groups)} tool groups by calls — tiles above reflect all tools` : null,
+    [],
+  );
   table(tbl.body, [
     { label: "Tool", get: (r) => r.tool_name ?? "?" },
     { label: "Origin", get: (r) => r.tool_origin ?? "—" },
@@ -613,9 +640,13 @@ function renderCostRest(
 function renderAgents(d: DashboardData, main: HTMLElement): void {
   const deleg = d.delegation ?? [];
   const hitl = d.hitl ?? [];
-  const delegTotal = deleg.reduce((a, r) => a + r.delegation_count, 0);
-  const hitlTotal = hitl.reduce((a, r) => a + r.total_requests, 0);
-  const hitlDone = hitl.reduce((a, r) => a + r.completed, 0);
+  const dt = d.delegationTotals;
+  const ht = d.hitlTotals;
+  // #636: prefer pre-LIMIT window totals over the top-30 slice
+  const delegTotal = dt ? dt.total_delegations : deleg.reduce((a, r) => a + r.delegation_count, 0);
+  const delegPairs = dt ? dt.total_pairs : deleg.length;
+  const hitlTotal = ht ? ht.total_requests : hitl.reduce((a, r) => a + r.total_requests, 0);
+  const hitlDone = ht ? ht.completed : hitl.reduce((a, r) => a + r.completed, 0);
   const delegErr = sectionsFailed(d, "delegation");
   const hitlErr = sectionsFailed(d, "hitl");
   main.appendChild(
@@ -623,7 +654,7 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
       tile("Agents", fmtCompact(d.overview.agents)),
       delegErr
         ? unavailableTile("Delegations")
-        : tile("Delegations", fmtCompact(delegTotal), `${deleg.length} parent→child pairs`),
+        : tile("Delegations", fmtCompact(delegTotal), `${fmtInt(delegPairs)} parent→child pairs`),
       hitlErr ? unavailableTile("HITL requests") : tile("HITL requests", fmtCompact(hitlTotal)),
       hitlErr
         ? unavailableTile("HITL completion")
@@ -633,9 +664,10 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
 
   // #8(r7): a header-only CSV from a failed query looks like a real no-data
   // result — the export exists only when the section succeeded
+  const DELEG_CHART_LIMIT = 12;
   const bars = chartCard(
     "Delegation map",
-    "parent → child span relationships",
+    delegationSubtitle(deleg.length, delegPairs, DELEG_CHART_LIMIT),
     [],
     "full",
     delegErr
@@ -650,7 +682,7 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
   );
   hBars(
     bars.body,
-    deleg.slice(0, 12).map((r) => ({
+    deleg.slice(0, DELEG_CHART_LIMIT).map((r) => ({
       label: `${r.parent_agent} → ${r.child_agent}`,
       segs: [{ cssVar: "--s1", value: r.delegation_count }],
       display: fmtCompact(r.delegation_count),
@@ -663,18 +695,31 @@ function renderAgents(d: DashboardData, main: HTMLElement): void {
     d.meta.section_errors?.delegation,
   );
   if (deleg.length) {
+    const dtLabel =
+      delegPairs > deleg.length
+        ? `Show data (top ${deleg.length} of ${fmtInt(delegPairs)} pairs)`
+        : deleg.length > DELEG_CHART_LIMIT
+          ? `Show data (all ${fmtInt(deleg.length)} pairs)`
+          : "Show data";
     bars.card.appendChild(
-      dataTable({
-        head: ["Parent", "Child", "Delegations", "Unique traces"],
-        rows: deleg.map((r) => [r.parent_agent, r.child_agent, fmtInt(r.delegation_count), fmtInt(r.unique_traces)]),
-      }),
+      dataTable(
+        {
+          head: ["Parent", "Child", "Delegations", "Unique traces"],
+          rows: deleg.map((r) => [r.parent_agent, r.child_agent, fmtInt(r.delegation_count), fmtInt(r.unique_traces)]),
+        },
+        undefined,
+        dtLabel,
+      ),
     );
   }
   main.appendChild(bars.card);
 
+  const hitlTruncated = ht && ht.total_groups > hitl.length;
   const tbl = chartCard(
     "Human-in-the-loop",
-    "requests vs completions by type",
+    hitlTruncated
+      ? `requests vs completions by type (showing top ${hitl.length} of ${fmtInt(ht.total_groups)} groups)`
+      : "requests vs completions by type",
     [],
     "full",
     hitlErr
@@ -720,6 +765,9 @@ const explore: ExploreState = {
 // #8: only the most recent Estimate/Run may publish into explore state — a
 // slow older response must never overwrite a newer selection's results.
 let exploreOpSeq = 0;
+// The window sent by the current/last Explore operation. null is the
+// unresolved standalone default; undefined means no scoped operation exists.
+let exploreWindowHours: number | null | undefined;
 
 function exploreSpecChanged(): void {
   exploreOpSeq++; // cancels any in-flight op's right to publish
@@ -728,6 +776,7 @@ function exploreSpecChanged(): void {
   explore.estimate = null;
   explore.result = null;
   explore.note = ""; // #6(r10): a superseded op must not leave "Running..." behind
+  exploreWindowHours = undefined;
 }
 
 // #9/#21: the effective window can differ from the preset control (e.g. a
@@ -735,7 +784,51 @@ function exploreSpecChanged(): void {
 let effectiveHours: number | null = null;
 
 function currentHours(): number {
-  return effectiveHours ?? Number(rangeEl.value);
+  return effectiveHours ?? (rangeEl.value === "server-default" ? 168 : Number(rangeEl.value));
+}
+
+function windowScopeText(hours: number): string {
+  return `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`}`;
+}
+
+function selectRangeHours(hours: number): void {
+  [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+  let option = [...rangeEl.options].find((o) => o.value === String(hours));
+  if (!option) {
+    option = document.createElement("option");
+    option.value = String(hours);
+    option.textContent = windowScopeText(hours).replace(/^last/, "Last");
+    option.dataset.dynamic = "true";
+    rangeEl.appendChild(option);
+  }
+  rangeEl.value = String(hours);
+  effectiveHours = option.dataset.dynamic ? hours : null;
+}
+
+// Before the first standalone dashboard response, the selected server-default
+// state has no known duration. Omit the window so /api/widget uses the same
+// configured default as /api/dashboard. An explicit range choice or loaded
+// dashboard makes the window authoritative.
+function standaloneQueryHours(): number | null {
+  if (effectiveHours != null) return effectiveHours;
+  return resolveStandaloneTimeRange(rangeTouched, data != null, currentHours());
+}
+
+function currentQueryHours(): number | null {
+  return embedded ? currentHours() : standaloneQueryHours();
+}
+
+function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
+  if (!window?.start || !window?.end) return;
+  const hours = Math.round((Date.parse(window.end) - Date.parse(window.start)) / 3_600_000);
+  if (!Number.isInteger(hours) || hours <= 0) return;
+  const unresolvedServerDefault = !embedded && data == null && !rangeTouched && effectiveHours == null;
+  const agent = currentAgent();
+  const previousHours = currentHours();
+  selectRangeHours(hours);
+  if (!embedded) rangeTouched = true;
+  if (unresolvedServerDefault) restampServerDefaultTraces(agent, hours, agent);
+  else if (hours !== previousHours) invalidateTrace();
 }
 
 // #1(r24): the ACTIVE agent scope — a pending share-link/host agent outranks
@@ -776,12 +869,13 @@ function dispatchWidgetAction(action: () => Promise<void>): void {
 }
 
 async function runWidget(dryRun: boolean): Promise<WidgetResult> {
-  const hours = currentHours();
+  const hours = embedded ? currentHours() : standaloneQueryHours();
+  exploreWindowHours = hours;
   const s = explore.spec;
   const args: Record<string, unknown> = {
     measure: s.measure,
     dimension: s.dimension,
-    time_range_hours: hours,
+    ...timeRangeArgument(hours),
     ...(s.granularity ? { granularity: s.granularity } : {}),
     ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
     ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -796,6 +890,8 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     embeddedWidgetBusy = true;
     try {
       const result: any = await appBridge.callServerTool({ name: "query_widget", arguments: args });
+      const err = toolResultError(result);
+      if (err) throw new Error(err);
       const data = result?.structuredContent?.data;
       if (!data?.spec) throw new Error("no widget data in tool result");
       return data as WidgetResult;
@@ -827,9 +923,10 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
     return body.data as WidgetResult;
   }
+  const mockHours = hours ?? currentHours();
   const end = new Date();
-  const start = new Date(end.getTime() - hours * 3_600_000);
-  const result = mockWidget({ ...s, granularity: s.granularity ?? (hours <= 72 ? "hour" : "day") }, start, end);
+  const start = new Date(end.getTime() - mockHours * 3_600_000);
+  const result = mockWidget({ ...s, granularity: s.granularity ?? (mockHours <= 72 ? "hour" : "day") }, start, end);
   return dryRun ? { ...result, rows: [], dry_run: true, estimated_bytes: 12_345_678 } : result;
 }
 
@@ -915,7 +1012,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   const filterAllowed = (k: string): boolean => !measureCompat || measureCompat.filters.includes(k);
   if (filterAllowed("agent"))
   controls.appendChild(
-    exploreSelect("Agent", opt(d?.agentsList ?? []), s.filters?.agent ?? "", (v) => {
+    exploreSelect("Agent", opt([...(d?.agentsList ?? []), s.filters?.agent]), s.filters?.agent ?? "", (v) => {
       s.filters = { ...s.filters, agent: v || undefined };
       exploreSpecChanged();
       renderView();
@@ -966,6 +1063,11 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       const r = await runWidget(true);
       if (op !== exploreOpSeq) return; // superseded
       explore.estimate = r.estimated_bytes ?? null;
+      if (r.window?.start && r.window?.end) {
+        adoptWidgetWindow(r.window);
+        exploreWindowHours = currentHours();
+      }
+      syncHash();
       explore.note = "";
     } catch (e) {
       if (op !== exploreOpSeq) return;
@@ -982,6 +1084,11 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       const result = await runWidget(false);
       if (op !== exploreOpSeq) return; // superseded
       explore.result = result;
+      if (result.window?.start && result.window?.end) {
+        adoptWidgetWindow(result.window);
+        exploreWindowHours = currentHours();
+      }
+      syncHash();
       explore.note = "";
     } catch (e) {
       if (op !== exploreOpSeq) return;
@@ -996,7 +1103,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
     const args = {
       measure: s.measure,
       dimension: s.dimension,
-      time_range_hours: currentHours(),
+      ...timeRangeArgument(embedded ? currentHours() : standaloneQueryHours()),
       ...(s.granularity ? { granularity: s.granularity } : {}),
       ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
       ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -1023,7 +1130,14 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   const fmt = widgetValueFmt(r.spec.measure);
   const title = `${WIDGET_MEASURES[r.spec.measure]?.label ?? r.spec.measure} by ${WIDGET_DIMENSIONS[r.spec.dimension]?.label ?? r.spec.dimension}`;
   const gran: "hour" | "day" = r.spec.granularity ?? "day";
-  const chart = chartCard(title, r.bytes_processed != null ? `${(r.bytes_processed / 1e6).toFixed(1)} MB scanned` : null, [], "full", {
+  const resultHours = r.window?.start && r.window?.end
+    ? Math.round((Date.parse(r.window.end) - Date.parse(r.window.start)) / 3_600_000)
+    : null;
+  const captions = [
+    resultHours != null && resultHours > 0 ? `Window: ${windowScopeText(resultHours)}` : null,
+    r.bytes_processed != null ? `${(r.bytes_processed / 1e6).toFixed(1)} MB scanned` : null,
+  ].filter((caption): caption is string => caption != null);
+  const chart = chartCard(title, captions.length ? captions.join(" · ") : null, [], "full", {
     filename: "widget.csv",
     get: () => ({
       head: [r.spec.dimension, r.spec.measure],
@@ -1094,32 +1208,6 @@ function invalidateAskScope(): void {
   }
 }
 
-// Minimal, injection-safe renderer for the API's markdown-ish answers:
-// headings, bullets, **bold**, `code` — everything else is plain text.
-function renderAnswer(text: string): HTMLElement {
-  const wrap = el("div", "ans");
-  for (const rawLine of text.split("\n")) {
-    let line = rawLine.trimEnd();
-    if (!line.trim()) continue;
-    let cls = "ans-p";
-    if (/^#{2,4} /.test(line)) {
-      cls = "ans-h";
-      line = line.replace(/^#{2,4} /, "");
-    } else if (/^\s*[-*] /.test(line)) {
-      cls = "ans-li";
-      line = line.replace(/^\s*[-*] /, "");
-    }
-    const p = el("div", cls);
-    for (const tok of line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)) {
-      if (tok.startsWith("**") && tok.endsWith("**")) p.appendChild(el("strong", undefined, tok.slice(2, -2)));
-      else if (tok.startsWith("`") && tok.endsWith("`")) p.appendChild(el("code", undefined, tok.slice(1, -1)));
-      else if (tok) p.appendChild(document.createTextNode(tok));
-    }
-    wrap.appendChild(p);
-  }
-  return wrap;
-}
-
 async function submitQuestion(question: string): Promise<void> {
   const q = question.trim();
   if (!q) return;
@@ -1139,8 +1227,9 @@ async function submitQuestion(question: string): Promise<void> {
   const abort = new AbortController();
   askAbort = abort;
   const activeAgent = currentAgent(); // #1(r24): pending share-link agent included
-  const scope = { time_range_hours: currentHours(), ...(activeAgent ? { agent: activeAgent } : {}) };
-  const scopeLabel = `last ${scope.time_range_hours}h${scope.agent ? ` · agent ${scope.agent}` : ""}`;
+  const hours = currentQueryHours();
+  const scope = { ...timeRangeArgument(hours), ...(activeAgent ? { agent: activeAgent } : {}) };
+  const scopeLabel = `${hours == null ? "server default" : `last ${hours}h`}${scope.agent ? ` · agent ${scope.agent}` : ""}`;
   try {
     let result: AskResult;
     const history = askState.exchanges.slice(-3).map((e) => ({ question: e.question, answer: e.answer }));
@@ -1148,6 +1237,8 @@ async function submitQuestion(question: string): Promise<void> {
       embeddedAskBusy = true;
       try {
         const r: any = await appBridge.callServerTool({ name: "ask_data", arguments: { question: q, history, ...scope } });
+        const err = toolResultError(r);
+        if (err) throw new Error(err);
         const d = r?.structuredContent?.data;
         if (!d?.answer) throw new Error("no answer in tool result");
         result = d as AskResult;
@@ -1183,7 +1274,7 @@ async function submitQuestion(question: string): Promise<void> {
       await new Promise((r) => setTimeout(r, 600));
       // #5(r8): the sample must reflect the labeled scope, even from file://
       const end = new Date();
-      const start = new Date(end.getTime() - scope.time_range_hours * 3_600_000);
+      const start = new Date(end.getTime() - (hours ?? currentHours()) * 3_600_000);
       result = mockAsk(q, {
         startIso: start.toISOString(),
         endIso: end.toISOString(),
@@ -1204,15 +1295,6 @@ async function submitQuestion(question: string): Promise<void> {
     if (op === askOp && askState.pending === q) askState.pending = null;
     renderView();
   }
-}
-
-function fmtCell(v: unknown): string {
-  if (v == null) return "—";
-  if (typeof v === "number") {
-    if (Number.isInteger(v)) return v.toLocaleString("en-US");
-    return Math.abs(v) < 1 ? v.toFixed(4) : v.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  }
-  return String(v);
 }
 
 function renderAsk(d: DashboardData | null, main: HTMLElement): void {
@@ -1267,42 +1349,7 @@ function renderAsk(d: DashboardData | null, main: HTMLElement): void {
   main.appendChild(form.card);
 
   for (const ex of [...askState.exchanges].reverse()) {
-    const card = el("div", "card span-full ask-exchange");
-    card.appendChild(el("div", "ask-q", ex.question));
-    if (ex.steps.length) card.appendChild(el("div", "sub", `${ex.steps.length} analysis steps · ${ex.steps.slice(0, 3).join(" · ")}`));
-    if (ex.scope && ex.scope.verified === false) {
-      card.appendChild(el("div", "empty error", "Scope not verified — the generated SQL may cover a different slice than the label."));
-    }
-    card.appendChild(renderAnswer(ex.answer));
-    if (ex.sql) {
-      const det = statefulDetails("data-table", "Generated SQL", `ask-sql:${ex.question}`);
-      const pre = el("pre", "ask-sql");
-      pre.textContent = ex.sql;
-      det.appendChild(pre);
-      card.appendChild(det);
-    }
-    if (ex.rows.length) {
-      const cols = ex.schema.length ? ex.schema : Object.keys(ex.rows[0]);
-      card.appendChild(
-        dataTable(
-          {
-            head: cols,
-            rows: ex.rows.slice(0, 30).map((r) => cols.map((c) => fmtCell((r as Record<string, unknown>)[c]))),
-          },
-          `ask-data:${ex.question}`, // #22(r5): per-exchange, not per-column-shape
-        ),
-      );
-    }
-    if (ex.followups.length) {
-      const chips = el("div", "ask-hints");
-      for (const f of ex.followups) {
-        const chip = el("button", "chip-btn", f);
-        chip.addEventListener("click", () => void submitQuestion(f));
-        chips.appendChild(chip);
-      }
-      card.appendChild(chips);
-    }
-    main.appendChild(card);
+    main.appendChild(renderAskExchangeCard(ex, (f) => void submitQuestion(f)));
   }
 }
 
@@ -1322,9 +1369,26 @@ const tracesState: { rows: TraceListRow[] | null; loading: boolean; error: strin
 let tracesGen = 0;
 let tracesAbort: AbortController | null = null;
 let embeddedTracesBusy = false;
+let tracesRequest: { key: string } | null = null;
+
+function traceListKey(hours: number | "server-default", agent: string, errorsOnly: boolean): string {
+  return `${hours}|${agent}|${errorsOnly}`;
+}
 
 function tracesKey(): string {
-  return `${currentHours()}|${currentAgent()}|${tracesState.errorsOnly}`;
+  return traceListKey(currentQueryHours() ?? "server-default", currentAgent(), tracesState.errorsOnly);
+}
+
+function restampServerDefaultTraces(previousAgent: string, hours: number, nextAgent: string): void {
+  if (previousAgent !== nextAgent) return;
+  const previousKey = traceListKey("server-default", previousAgent, tracesState.errorsOnly);
+  const nextKey = traceListKey(hours, nextAgent, tracesState.errorsOnly);
+  if (
+    tracesState.key === previousKey &&
+    tracesState.rows !== null &&
+    tracesState.error === null
+  ) tracesState.key = nextKey;
+  if (tracesRequest?.key === previousKey) tracesRequest.key = nextKey;
 }
 
 async function fetchTracesList(force = false): Promise<void> {
@@ -1336,6 +1400,8 @@ async function fetchTracesList(force = false): Promise<void> {
   if (!force && tracesState.error && tracesState.key === key) return;
   if (embedded && embeddedTracesBusy) return; // the settle path re-checks the key
   const gen = ++tracesGen;
+  const request = { key };
+  tracesRequest = request;
   tracesState.loading = true;
   tracesState.error = null;
   // P2(r19): NO synchronous renderView here — this function is called from
@@ -1344,6 +1410,7 @@ async function fetchTracesList(force = false): Promise<void> {
   // pass repaint themselves; the settle path repaints on completion.
   try {
     let rows: TraceListRow[];
+    const hours = currentQueryHours();
     const agent = currentAgent() || undefined; // #1(r24): pending scope included
     if (embedded && appBridge) {
       embeddedTracesBusy = true;
@@ -1351,12 +1418,14 @@ async function fetchTracesList(force = false): Promise<void> {
         const r: any = await appBridge.callServerTool({
           name: "list_traces",
           arguments: {
-            time_range_hours: currentHours(),
+            ...timeRangeArgument(hours),
             errors_only: tracesState.errorsOnly,
             ...(agent ? { agent } : {}),
           },
         });
-        rows = (r?.structuredContent?.data as TraceListRow[]) ?? [];
+        // #636: surface MCP tool errors and malformed payloads via the Retry
+        // banner instead of defaulting to [] ("No traces in this window").
+        rows = extractTraceListRows(r);
       } finally {
         embeddedTracesBusy = false;
         // #2(r14): this settle is the ONLY wake-up there is — if the scope
@@ -1377,32 +1446,33 @@ async function fetchTracesList(force = false): Promise<void> {
       const abort = new AbortController();
       tracesAbort = abort;
       const q = new URLSearchParams({
-        time_range_hours: String(currentHours()),
+        ...(hours == null ? {} : { time_range_hours: String(hours) }),
         ...(tracesState.errorsOnly ? { errors_only: "1" } : {}),
         ...(agent ? { agent } : {}),
       });
       const res = await fetch(`api/traces?${q}`, { headers: authHeaders(), signal: abort.signal });
       const body: any = await res.json().catch(() => null);
       if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
-      rows = body.data as TraceListRow[];
+      rows = validateTraceListRows(body?.data);
     } else {
       rows = mockTracesList(currentHours(), tracesState.errorsOnly, agent);
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
     tracesState.rows = rows;
-    tracesState.key = key;
+    tracesState.key = request.key;
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
     tracesState.error = e instanceof Error ? e.message : String(e);
     tracesState.rows = null;
-    tracesState.key = key; // #1(r13): the error ANSWERS this key — it must not refetch itself
+    tracesState.key = request.key; // #1(r13): the error ANSWERS this key — it must not refetch itself
   } finally {
+    if (tracesRequest === request) tracesRequest = null;
     if (gen === tracesGen) {
       tracesState.loading = false;
       renderView();
       // an embedded fetch cannot be cancelled — refetch ONLY when the scope
       // moved while this request ran (#1-r13: never on a same-scope failure)
-      if (tracesKey() !== key && currentView === "traces") void fetchTracesList();
+      if (tracesKey() !== request.key && currentView === "traces") void fetchTracesList();
     }
   }
 }
@@ -1450,15 +1520,20 @@ function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
     table(body, [
       {
         label: "Trace",
-        get: (r: TraceListRow) => r.trace_id,
+        get: (r: TraceListRow) => (typeof r.trace_id === "string" ? r.trace_id : ""),
         cell: (r: TraceListRow) => {
-          const b = el("button", "link-btn", r.trace_id.slice(0, 12) + (r.trace_id.length > 12 ? "…" : ""));
-          b.title = r.trace_id;
-          b.addEventListener("click", () => void showTrace(r.trace_id));
+          const id = typeof r.trace_id === "string" ? r.trace_id : "";
+          const b = el("button", "link-btn", id.slice(0, 12) + (id.length > 12 ? "…" : ""));
+          b.title = id;
+          b.addEventListener("click", () => void showTrace(id));
           return b;
         },
       },
-      { label: "Started", get: (r: TraceListRow) => r.start_ts.replace("T", " ").replace(/\.\d+Z$|Z$/, "") },
+      {
+        label: "Started (UTC)",
+        get: (r: TraceListRow) =>
+          typeof r.start_ts === "string" ? r.start_ts.replace("T", " ").replace(/\.\d+Z$|Z$/, "") : "—",
+      },
       { label: "Duration", get: (r: TraceListRow) => fmtMs(r.duration_ms) },
       { label: "Events", get: (r: TraceListRow) => fmtInt(r.events) },
       {
@@ -1580,15 +1655,21 @@ let data: DashboardData | null = null;
 const initialView = VIEWS.find((v) => v.id === HASH_STATE.view)?.id;
 let currentView: (typeof VIEWS)[number]["id"] = initialView ?? "overview";
 const embedded = window.parent !== window;
+if (embedded && rangeEl.value === "server-default") rangeEl.value = "168";
 // agent filter arriving via a share link, applied on the first fetch
-let pendingAgent: string | undefined = HASH_STATE.agent || undefined;
+let pendingAgent: string | undefined =
+  HASH_STATE.agent && HASH_STATE.agent.length <= 200 ? HASH_STATE.agent : undefined;
+setAgentSelectOptions(agentEl, [], pendingAgent ?? "");
 
 let syncingHash = false;
 function syncHash(): void {
   if (embedded) return; // hash state is for shareable browser URLs
   const q = new URLSearchParams();
   q.set("view", currentView);
-  q.set("range", rangeEl.value);
+  // Before the first dashboard response, do not turn the unresolved server
+  // default into an explicit share-link scope. Non-preset effective windows
+  // are also omitted because a fresh page cannot reconstruct that option.
+  if ((rangeTouched || data != null) && effectiveHours == null) q.set("range", String(currentHours()));
   if (agentEl.value) q.set("agent", agentEl.value);
   syncingHash = true;
   history.replaceState(null, "", `#${q}`);
@@ -1608,11 +1689,15 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range && state.range !== rangeEl.value && [...rangeEl.options].some((o) => o.value === state.range)) {
-    rangeEl.value = state.range;
-    rangeTouched = true;
-    effectiveHours = null;
-    scopeChanged = true;
+  if (state.range && state.range !== "server-default" && [...rangeEl.options].some((o) => o.value === state.range)) {
+    const unresolvedPlaceholder = data == null && !rangeTouched;
+    [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+    if (state.range !== String(currentHours()) || unresolvedPlaceholder) {
+      rangeEl.value = state.range;
+      rangeTouched = true;
+      effectiveHours = null;
+      scopeChanged = true;
+    }
   }
   const agent = state.agent ?? "";
   let pendingHashAgent: string | undefined;
@@ -1630,15 +1715,21 @@ window.addEventListener("hashchange", () => {
       scopeChanged = true;
     }
   }
-  renderTabs();
-  renderView();
+  if (pendingHashAgent !== undefined) {
+    setAgentSelectOptions(agentEl, data?.agentsList ?? [], pendingHashAgent);
+  }
   if (scopeChanged) {
     invalidateTrace();
     scheduleRefresh();
     // AFTER scheduleRefresh: it clears pendingAgent (local-beats-host-push),
     // but a hash navigation IS the newest local intent
-    if (pendingHashAgent !== undefined) pendingAgent = pendingHashAgent;
+    if (pendingHashAgent !== undefined) {
+      pendingAgent = pendingHashAgent;
+    }
+    syncHash();
   }
+  renderTabs();
+  renderView();
 });
 
 function renderTabs(): void {
@@ -1702,7 +1793,7 @@ function renderView(): void {
     return;
   }
   if (traceFocus) traceFocus = false; // the focused trace is gone — fall through
-  if (!data && !(currentView === "explore" && explore.result) && currentView !== "ask" && currentView !== "traces") {
+  if (!data && currentView !== "explore" && currentView !== "ask" && currentView !== "traces") {
     mainEl.appendChild(el("div", "empty", "Waiting for data…"));
     renderTraceCard(mainEl); // #4(r9): a pushed waterfall must not be hidden by a failed refresh
     return;
@@ -1712,23 +1803,29 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
+  const unresolvedServerDefault = !embedded && data == null && !rangeTouched && effectiveHours == null;
+  const previousAgent = currentAgent();
+  const dataAgent = d.meta.agent ?? "";
+  const previousHours = currentHours();
   data = d;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
-  // reflect the data's actual window in the range control when it matches a
-  // preset; otherwise remember it so widget/trace/ask queries stay in sync
-  if ([...rangeEl.options].some((o) => o.value === String(hours))) {
-    rangeEl.value = String(hours);
-    effectiveHours = null;
-  } else {
-    effectiveHours = hours;
-  }
+  // Reflect the data's actual window in the range control, adding an option
+  // when the server returns a window outside the built-in presets.
+  selectRangeHours(hours);
+  const nextHours = currentHours();
+  if (unresolvedServerDefault) restampServerDefaultTraces(previousAgent, nextHours, dataAgent);
+  if (
+    nextHours !== previousHours &&
+    exploreWindowHours != null &&
+    exploreWindowHours !== nextHours
+  ) exploreSpecChanged();
   scopeEl.replaceChildren();
   scopeEl.appendChild(el("span", "pill", d.meta.source === "mock" ? "sample data" : d.meta.source));
   updateScopeNotice(); // #7(r11): recomputed here AND on every Explore change
   scopeEl.appendChild(
     document.createTextNode(
-      `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`} · by ${d.meta.granularity}`,
+      `${windowScopeText(hours)} · by ${d.meta.granularity}`,
     ),
   );
   // data-freshness indicator from the newest event in the window
@@ -1759,24 +1856,9 @@ function setData(d: DashboardData): void {
     ).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` +
     (fmtBytes ? ` · ${fmtBytes} scanned${d.meta.cache_hit ? " (cached)" : ""}` : "");
   renderPulse(d);
-  agentEl.replaceChildren();
-  const all = el("option", undefined, "All agents");
-  all.value = "";
-  agentEl.appendChild(all);
-  for (const a of d.agentsList) {
-    const o = el("option", undefined, a);
-    o.value = a;
-    agentEl.appendChild(o);
-  }
   // #12: the payload's own scope is authoritative — the selector must show
   // the agent this data was actually filtered by, not a stale prior choice
-  const dataAgent = d.meta.agent ?? "";
-  if (dataAgent && !d.agentsList.includes(dataAgent)) {
-    const extra = el("option", undefined, dataAgent);
-    extra.value = dataAgent;
-    agentEl.appendChild(extra);
-  }
-  agentEl.value = dataAgent;
+  setAgentSelectOptions(agentEl, d.agentsList, dataAgent);
   // one failed panel must not read as "no data" — say which panels failed
   const failed = Object.keys(d.meta.section_errors ?? {});
   if (failed.length) {
@@ -1833,7 +1915,7 @@ async function fetchStandalone(
     if (!body?.data?.overview) throw new Error("malformed dashboard payload");
     return body.data as DashboardData;
   }
-  const h = hours ?? Number(rangeEl.value);
+  const h = hours ?? currentHours();
   const end = new Date();
   const start = new Date(end.getTime() - h * 3_600_000);
   return mockDashboard(start, end, h <= 72 ? "hour" : "day", agent ?? null);
@@ -1865,14 +1947,14 @@ function renderLoginPrompt(): void {
   const note = el("div", "sub", "");
   const submit = async (): Promise<void> => {
     btn.disabled = true;
-    const ok = await loginWithToken(input.value).catch(() => false);
-    if (ok) {
+    const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
+    if (res.ok) {
       authRequired = false;
       loginDraft = "";
       void refresh();
     } else {
       btn.disabled = false;
-      note.textContent = "Invalid token — try again.";
+      note.textContent = res.error ?? "Invalid token — try again.";
     }
   };
   btn.addEventListener("click", () => void submit());
@@ -1929,6 +2011,8 @@ async function refresh(): Promise<void> {
           name: "query_agent_metrics",
           arguments: { time_range_hours: hours, ...(agent ? { agent } : {}) },
         });
+        const err = toolResultError(result);
+        if (err) throw new Error(err);
         d = extractData(result);
       } finally {
         embeddedRefreshBusy = false;
@@ -1962,19 +2046,21 @@ async function refresh(): Promise<void> {
 // ------------------------------------------------------------ trace drill-down
 
 async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ events: TraceEvent[]; truncated: boolean }> {
-  const hours = currentHours();
+  const hours = currentQueryHours();
   if (embedded && appBridge) {
     const result: any = await appBridge.callServerTool({
       name: "get_trace",
-      arguments: { trace_id: traceId, time_range_hours: hours },
+      arguments: { trace_id: traceId, ...timeRangeArgument(hours) },
     });
+    const err = toolResultError(result);
+    if (err) throw new Error(err);
     const d = result?.structuredContent?.data;
     if (Array.isArray(d?.events)) return { events: d.events, truncated: !!d.truncated };
     if (Array.isArray(d)) return { events: d, truncated: false }; // older servers
     throw new Error("no trace data in tool result");
   }
   if (location.protocol.startsWith("http")) {
-    const q = new URLSearchParams({ trace_id: traceId, time_range_hours: String(hours) });
+    const q = new URLSearchParams({ trace_id: traceId, ...(hours == null ? {} : { time_range_hours: String(hours) }) });
     const res = await fetch(`api/trace?${q}`, { headers: authHeaders(), signal });
     const body: any = await res.json().catch(() => null);
     if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
@@ -2351,10 +2437,14 @@ function invalidateTrace(): void {
 // (embedded included) loses publication rights the moment the scope changes
 // and can never reset the controls before the queued rerun reads them.
 let refreshDebounce: ReturnType<typeof setTimeout> | undefined;
-function scheduleRefresh(): void {
+function scheduleRefresh({ preserveTransientAgent = false }: { preserveTransientAgent?: boolean } = {}): void {
+  const transientAgent = preserveTransientAgent ? pendingAgent ?? inflightAgent : undefined;
   refreshSeq++; // stale publication is dead from this instant
   inflightAbort?.abort(); // standalone work stops before the debounce, too
-  pendingAgent = undefined; // #3(r8): a LOCAL choice outranks any queued host push
+  // #3(r8): a LOCAL choice outranks any queued host push. A range change is
+  // different: it keeps the active agent while moving that scope to a new
+  // window, including while the dashboard request that supplied it is in flight.
+  pendingAgent = transientAgent;
   inflightAgent = undefined; // #1(r24): and outranks the superseded refresh's scope
   exploreSpecChanged(); // #15(r9): Explore results computed under the old scope are stale
   tracesGen++; // the trace-explorer list belongs to the old scope too
@@ -2368,14 +2458,22 @@ function scheduleRefresh(): void {
 }
 
 rangeEl.addEventListener("change", () => {
-  rangeTouched = true;
-  effectiveHours = null; // user picked a preset — it wins
+  const serverDefaultSelected = rangeEl.value === "server-default";
+  rangeTouched = !serverDefaultSelected;
+  effectiveHours = null; // a user-selected preset or unresolved default wins
+  if (!serverDefaultSelected) {
+    [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+  }
   invalidateTrace();
-  scheduleRefresh();
+  scheduleRefresh({ preserveTransientAgent: true });
+  syncHash();
+  renderView();
 });
 agentEl.addEventListener("change", () => {
   invalidateTrace();
   scheduleRefresh();
+  syncHash();
+  renderView();
 });
 
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2398,9 +2496,14 @@ new ResizeObserver(() => {
 }).observe(mainEl);
 
 // share-link state: restore the time range before the first fetch
-if (HASH_STATE.range && [...rangeEl.options].some((o) => o.value === HASH_STATE.range)) {
+if (
+  HASH_STATE.range &&
+  HASH_STATE.range !== "server-default" &&
+  [...rangeEl.options].some((o) => o.value === HASH_STATE.range)
+) {
   rangeEl.value = HASH_STATE.range;
   rangeTouched = true;
+  [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
 }
 
 renderTabs();
@@ -2428,16 +2531,13 @@ if (embedded) {
       // keep the pushed widget's window as the effective one
       if (payload.window?.start && payload.window?.end) {
         const h = Math.round((Date.parse(payload.window.end) - Date.parse(payload.window.start)) / 3_600_000);
-        if ([...rangeEl.options].some((o) => o.value === String(h))) {
-          rangeEl.value = String(h);
-          effectiveHours = null;
-        } else {
-          effectiveHours = h;
-        }
+        selectRangeHours(h);
       }
       // promote the pushed scope so curated tabs match the widget; an absent
       // agent filter means ALL agents and must clear any previous selection
-      pendingAgent = payload.spec.filters?.agent ?? "";
+      const widgetAgent = payload.spec.filters?.agent ?? "";
+      pendingAgent = widgetAgent;
+      setAgentSelectOptions(agentEl, data?.agentsList ?? [], widgetAgent);
       currentView = "explore";
       renderTabs();
       renderView();
@@ -2455,12 +2555,7 @@ if (embedded) {
       // is labeled and refreshed with the SAME scope the trace was fetched in
       const h = Math.trunc(Number(payload.time_range_hours));
       if (Number.isInteger(h) && h > 0) {
-        if ([...rangeEl.options].some((o) => o.value === String(h))) {
-          rangeEl.value = String(h);
-          effectiveHours = null;
-        } else {
-          effectiveHours = h;
-        }
+        selectRangeHours(h);
       }
       traceCard = {
         traceId: payload.trace_id,
@@ -2487,6 +2582,10 @@ if (embedded) {
       inflightAbort?.abort();
       embeddedRefreshQueued = false; // #4(r11): the host result IS the rerun
       invalidateTrace();
+      // The host push is newer than a queued share-link/widget scope. Clear
+      // that transient intent before setData adopts meta.agent and exposes it
+      // in the selector (including agents absent from agentsList).
+      pendingAgent = undefined;
       setData(d);
     }
   };

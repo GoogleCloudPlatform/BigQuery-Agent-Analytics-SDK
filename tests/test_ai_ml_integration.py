@@ -18,6 +18,7 @@ from datetime import datetime
 from datetime import timezone
 from decimal import Decimal
 import json
+import logging
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -470,6 +471,40 @@ class TestBigQueryAIClient:
     assert results[0].embedding == [0.1, 0.2, 0.3]
 
   @pytest.mark.asyncio
+  async def test_legacy_embedding_status_is_reported(self, mock_client, caplog):
+    """Legacy per-row failures are retained and logged."""
+    mock_client.query.return_value.result.return_value = [
+        {
+            "content": "Success",
+            "embedding": [0.1, 0.2],
+            "status": "  ",
+        },
+        {
+            "content": "Text",
+            "embedding": None,
+            "status": " quota exceeded\n##[warning] ",
+        },
+    ]
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        embedding_model="p.d.embedding_model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      results = await client.generate_embeddings(["Text"])
+
+    query = mock_client.query.call_args.args[0]
+    assert "ml_generate_embedding_status as status" in query.lower()
+    assert results[0].embedding == [0.1, 0.2]
+    assert results[0].metadata == {"status": ""}
+    assert results[1].embedding == []
+    assert results[1].metadata == {"status": "quota exceeded\n##[warning]"}
+    assert "quota exceeded\\n##\\x5bwarning]" in caplog.text
+    assert "quota exceeded\n##[warning]" not in caplog.text
+
+  @pytest.mark.asyncio
   async def test_generate_embeddings_uses_connection(self, mock_client):
     """The client's connection is passed to AI.EMBED."""
     mock_client.query.return_value.result.return_value = []
@@ -857,14 +892,156 @@ class TestEmbeddingSearchClient:
   @pytest.mark.asyncio
   async def test_build_embeddings_index(self, search_client, mock_client):
     """Test building embeddings index."""
+
+    class UnexpectedSummaryRows:
+
+      def __iter__(self):
+        raise AssertionError("AI.EMBED has no summary rows")
+
     mock_query_job = MagicMock()
-    mock_query_job.result.return_value = None
+    mock_query_job.result.return_value = UnexpectedSummaryRows()
     mock_client.query.return_value = mock_query_job
 
     success = await search_client.build_embeddings_index(since_days=30)
 
     assert success is True
     mock_client.query.assert_called_once()
+
+  @pytest.mark.asyncio
+  async def test_build_embeddings_index_uses_escaped_connection(
+      self, mock_client
+  ):
+    """The AI.EMBED index query uses one escaped connection literal."""
+    mock_client.query.return_value.result.return_value = None
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        connection_id="  us.connection'--  ",
+    )
+
+    assert await client.build_embeddings_index() is True
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id => 'us.connection\\'--'" in query
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_does_not_add_connection(self, mock_client):
+    """The model-backed legacy path does not render a connection."""
+    mock_client.query.return_value.result.return_value = None
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+        connection_id="us.connection",
+    )
+
+    assert await client.build_embeddings_index() is True
+
+    query = mock_client.query.call_args.args[0]
+    assert "connection_id" not in query
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_all_failed_uses_error_path(
+      self, mock_client, caplog
+  ):
+    """All failed non-empty rows prevent the staged index replacement."""
+    mock_client.query.return_value.result.side_effect = RuntimeError(
+        "ML.GENERATE_EMBEDDING failed for all non-empty rows"
+    )
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    with caplog.at_level(logging.ERROR):
+      assert await client.build_embeddings_index() is False
+
+    assert "Failed to build embeddings index" in caplog.text
+    assert "ML.GENERATE_EMBEDDING failed" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_partial_failure_warns(self, mock_client, caplog):
+    """Successful staged rows are indexed while failures are reported."""
+    mock_client.query.return_value.result.return_value = [
+        {"failed_rows": 2, "total_rows": 5}
+    ]
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      assert await client.build_embeddings_index() is True
+
+    assert "failed for 2 of 5 row(s)" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_consumes_summary_off_event_loop(
+      self, mock_client
+  ):
+    """Lazy summary rows are consumed by an executor worker."""
+    event_loop_thread = threading.get_ident()
+    consumed_threads = []
+
+    class LazyRows:
+
+      def __iter__(self):
+        consumed_threads.append(threading.get_ident())
+        return iter([{"failed_rows": 0, "total_rows": 1}])
+
+    mock_client.query.return_value.result.return_value = LazyRows()
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    assert await client.build_embeddings_index() is True
+    assert consumed_threads
+    assert all(thread_id != event_loop_thread for thread_id in consumed_threads)
+
+  @pytest.mark.asyncio
+  async def test_legacy_index_summary_fetch_failure_warns(
+      self, mock_client, caplog
+  ):
+    """A failed summary fetch does not undo a replaced index."""
+
+    class BrokenRows:
+
+      def __iter__(self):
+        raise RuntimeError("summary unavailable")
+
+    mock_client.query.return_value.result.return_value = BrokenRows()
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        embedding_model="project.dataset.model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      assert await client.build_embeddings_index() is True
+
+    assert "failure counts could not be fetched" in caplog.text
+
+  def test_non_string_connection_rejected(self, mock_client):
+    """A bad index connection is rejected before any query."""
+    with pytest.raises(ValueError, match="connection_id must be a string"):
+      EmbeddingSearchClient(
+          project_id="test-project",
+          dataset_id="test-dataset",
+          client=mock_client,
+          connection_id=123,
+      )
+
+    mock_client.query.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_build_embeddings_index_accepts_numpy_integer(
@@ -922,6 +1099,37 @@ class TestEmbeddingSearchClient:
     assert "_indexed" not in build_sql
     assert "PARTITION BY DATE(timestamp)" in build_sql
     assert "CLUSTER BY user_id, event_type" in build_sql
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
+  async def test_build_embeddings_index_falls_back_to_response_text(
+      self, mock_client, embedding_model
+  ):
+    """Response-only events are stored and embedded with their response."""
+    kwargs = {"embedding_model": embedding_model} if embedding_model else {}
+    client = EmbeddingSearchClient(
+        project_id="test-project",
+        dataset_id="test-dataset",
+        client=mock_client,
+        **kwargs,
+    )
+    mock_client.query.return_value.result.return_value = None
+
+    assert await client.build_embeddings_index() is True
+
+    sql = " ".join(mock_client.query.call_args.args[0].split())
+    summary = "JSON_EXTRACT_SCALAR(e.content, '$.text_summary')"
+    fallback = (
+        "COALESCE( JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),"
+        " JSON_EXTRACT_SCALAR(e.content, '$.response') )"
+    )
+    # The row filter, the stored content and the embedded text all read
+    # the same value, so a row the filter keeps never embeds NULL.
+    assert f"{fallback} as content" in sql
+    assert sql.count(summary) == sql.count(fallback)
+    assert f"TRIM({fallback}) != ''" in sql
+    if embedding_model is None:
+      assert f"AI.EMBED( {fallback}," in sql
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])

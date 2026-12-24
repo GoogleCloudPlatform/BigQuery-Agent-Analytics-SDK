@@ -147,6 +147,65 @@ for trace in traces:
           f"final: {(trace.final_response or '')[:60]}...")
 ```
 
+### Look Up an Error Across Retained History
+
+Use `error_history()` to check whether the exact text in an error message has
+appeared before. The search treats `%`, `_`, and `\` literally. An optional
+tool name is matched exactly against `content.tool`.
+
+```python
+from bigquery_agent_analytics import ErrorHistoryStatus
+
+history = client.error_history(
+    "legacy_crm_db",
+    tool="lookup_order_history",
+    max_bytes_billed=1_000_000_000,
+)
+
+if history.status is ErrorHistoryStatus.MATCH_FOUND:
+    print(history.first_seen, history.last_seen, history.session_count)
+    for session in history.example_sessions:
+        print(session.session_id, session.user_id)
+else:
+    print(history.summary)
+```
+
+The result includes the searched period, the oldest event in that period, the
+dry-run byte estimate, and up to three distinct session identities. Sessions
+are distinct by session ID, user, root agent, and experiment. Root-agent and
+experiment JSON types remain distinct: for example, experiment `1` and `"1"`
+count separately. Example identities expose those attributes as decoded Python
+values. With no `start`, the search begins at `1970-01-01T00:00:00Z`; `end`
+defaults to the current UTC time. Naive `start` and `end` values are
+interpreted as UTC rather than the machine's local timezone. The period is
+half open: `start` is included and `end` is excluded.
+
+There are five explicit statuses: `match_found`, plus four distinct outcomes
+that must not be conflated: `no_match`, `empty_period`, `scan_over_limit`, and
+`query_failed`. A no-match summary names the oldest event searched, so it does
+not imply coverage before retained data begins.
+
+The method first submits a BigQuery dry run with the query cache disabled. It
+rounds the estimate up to a whole MiB, as BigQuery does when enforcing
+`maximum_bytes_billed`, and reports that rounded value as `bytes_estimate`.
+If the greater of the rounded estimate and BigQuery's 10 MiB minimum on-demand
+charge for the events table exceeds `max_bytes_billed`, it returns
+`scan_over_limit` without running the query. An unavailable dry-run estimate
+returns `query_failed` without risking a real query. Otherwise, the real query
+uses the effective limit as `maximum_bytes_billed`. The method default is 1
+GB. If the BigQuery client has a lower
+`default_query_job_config.maximum_bytes_billed`, that client-wide limit caps
+both a caller-provided value and the method default. The result's
+`max_bytes_billed` reports the effective limit. The execution request
+explicitly sets `dry_run=False`, overriding a client default of `dry_run=True`.
+
+Three limits apply. The lookup does not detect gaps inside the retained data.
+Tables partitioned by ingestion time are not supported when they require a
+partition filter; the fixed lower bound filters the event `timestamp` column,
+not `_PARTITIONTIME` or `_PARTITIONDATE`. Wildcard events tables are not
+supported because their per-physical-table billing floor cannot be checked
+before the job.
+
 ### Filter by Session IDs
 
 ```python
@@ -631,6 +690,15 @@ The client's `endpoint` and `connection_id` continue to configure BigQuery
 execution. `report.details["execution_mode"]` identifies the successful path;
 `fallback_reason` records why an earlier path failed.
 
+A BigQuery inference error on one row does not retry the batch. The report
+excludes the affected session from `session_scores`, `total_sessions`,
+`pass_rate` and all score averages, even if another criterion scored below
+threshold. A 100% pass rate can therefore cover only part of the batch.
+Check the unevaluated count in `report.summary()` or use `--exit-code` with
+`evaluate` or `evalbench-score` to fail the gate on any inference error.
+These errors do not count toward strict-mode `parse_errors`. The Gemini
+API fallback still records judge exceptions as failed zero scores.
+
 ```python
 from bigquery_agent_analytics import LLMAsJudge
 
@@ -688,6 +756,9 @@ The `details` dict on `EvaluationReport` holds operational metadata that is sepa
 
 | Key | Type | When Present | Description |
 |-----|------|-------------|-------------|
+| `inference_errors` | `int` | BigQuery judge row errors | Number of errored rows across all criteria |
+| `unevaluated_sessions` | `dict[str, list[str]]` | BigQuery judge row errors | Session IDs mapped to the criteria that errored |
+| `null_session_errors` | `list[str]` | BigQuery row errors with a NULL session ID | Criteria that errored for the SQL NULL group, separate from any session named `"None"` |
 | `parse_errors` | `int` | strict mode | Count of sessions with empty/unparseable LLM output |
 | `parse_error_rate` | `float` | strict mode | `parse_errors / total_sessions` |
 
@@ -1589,18 +1660,21 @@ bf_eval = BigFramesEvaluator(
     project_id="my-project",
     dataset_id="agent_analytics",
     endpoint="gemini-3.8-flash",
+    location="US",  # Optional; uses a dedicated session in this location
+    model_params={"generationConfig": {"temperature": 0}},
 )
 
-# Returns a BigFrames DataFrame with score + justification columns
+# Returns a BigFrames DataFrame with score, justification, and status columns
 df = bf_eval.evaluate_sessions(
     max_sessions=50,
     judge_prompt="Rate this agent session 1-10 for helpfulness.",
+    days=30,  # Optional positive-integer lookback window
 )
 
 print(df.head())
-# session_id  | score | justification
-# sess-001    | 8     | Accurate and helpful response...
-# sess-002    | 3     | Agent misunderstood the query...
+# session_id  | score | justification                         | status
+# sess-001    | 8     | Accurate and helpful response...      |
+# sess-002    | 3     | Agent misunderstood the query...      |
 ```
 
 ### Extract Session Facets as a DataFrame
@@ -1608,14 +1682,26 @@ print(df.head())
 ```python
 facets_df = bf_eval.extract_facets(
     session_ids=["sess-001", "sess-002", "sess-003"],
-    max_sessions=50,
+    days=30,
 )
 
 print(facets_df.columns.tolist())
 # ['session_id', 'goal_categories', 'outcome', 'satisfaction',
 #  'friction_types', 'session_type', 'agent_effectiveness',
-#  'primary_success', 'key_topics', 'summary']
+#  'primary_success', 'key_topics', 'summary', 'status']
 ```
+
+`session_ids` accepts any non-string iterable of strings. When IDs are supplied,
+`max_sessions` is ignored; when omitted, it limits the most recent sessions.
+`days` is an optional positive-integer lookback window; only events in that
+recent window are included. `location` must be a string or `None`, and
+`model_params` must be a mapping or `None`. An explicit location creates a
+dedicated session while preserving the other
+`bpd.options.bigquery` settings (frames read through that dedicated session
+cannot be combined or merged with frames from the default BigFrames session,
+even when both use the same location). Changing `location` or any forwarded
+BigFrames option replaces the dedicated session; frames created before and
+after that rebuild also cannot be combined or merged.
 
 ---
 
@@ -2641,7 +2727,7 @@ bq-agent-sdk views create LLM_REQUEST --project-id=P --dataset-id=D
 | Code | Meaning |
 |------|---------|
 | 0 | Success (or evaluation passed with `--exit-code`) |
-| 1 | Evaluation failed (only with `--exit-code`) |
+| 1 | Evaluation failed or a BigQuery judge row errored (only with `--exit-code`) |
 | 2 | Infrastructure error (connection, auth, bad input) |
 
 ---

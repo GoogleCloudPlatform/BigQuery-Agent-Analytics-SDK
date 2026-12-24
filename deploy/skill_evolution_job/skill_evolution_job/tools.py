@@ -29,6 +29,7 @@ is missing or malformed.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -178,6 +179,13 @@ def run_evolution(
   skill_path = os.path.join(skill_dir, "SKILL.md")
   if not os.path.isfile(skill_path):
     return {"error": f"SKILL.md not found in {skill_dir}"}
+
+  cached = _bottleneck_cache.get(_report_cache_key(quality_report_path))
+  if not targets and cached and cached.get("recommendation") == "none":
+    return {
+        "status": "refused",
+        "reason": cached.get("summary") or "No skill bottleneck detected.",
+    }
 
   # EVOLUTION_MAX_ROUNDS (set by main.py from --rounds) is BINDING here
   # too, per agent: the orchestrator cannot re-run evolution on the same
@@ -351,12 +359,17 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
-  cached = _bottleneck_cache.get(os.path.abspath(quality_report_path))
+  # Read the report once: the cache key and the classification both come
+  # from these bytes, so a rewrite mid-classification can't store this
+  # verdict under the new report's key.
+  with open(quality_report_path, "rb") as f:
+    data = f.read()
+  cache_key = _report_cache_key(quality_report_path, data)
+  cached = _bottleneck_cache.get(cache_key)
   if cached is not None:
     return {**cached, "note": "cached (already classified this report)"}
 
-  with open(quality_report_path) as f:
-    report = json.load(f)
+  report = json.loads(data)
 
   client = genai.Client(
       vertexai=True,
@@ -368,7 +381,11 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   )
 
   try:
-    result = bottleneck_mod.detect_bottleneck(report, client)
+    # Same model as run_coevolution's classification, which reuses this
+    # cached result.
+    result = bottleneck_mod.detect_bottleneck(
+        report, client, cfg.evolution_model_id
+    )
     out = {
         "recommendation": result.recommendation,
         "confidence": result.confidence,
@@ -382,7 +399,7 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
     # Cache so coevolve (and repeat tool calls) reuse this instead of
     # re-classifying the same report (~5 min of LLM calls, observed
     # running twice per loop before this).
-    _bottleneck_cache[os.path.abspath(quality_report_path)] = out
+    _bottleneck_cache[cache_key] = out
     return out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
@@ -441,7 +458,28 @@ def _round_release(key: str) -> None:
     _rounds_run[key] -= 1
 
 
-_bottleneck_cache: dict = {}  # report path -> classification (once per report)
+_bottleneck_cache: dict = {}  # report key -> classification (once per report)
+
+
+def _report_cache_key(
+    quality_report_path: str, data: bytes | None = None
+) -> str:
+  """The ``_bottleneck_cache`` key for a quality report.
+
+  The report's resolved path (symlinks followed, like the skill-dir
+  guards) plus a digest of its content, so a report rewritten in place
+  (the same path reused across runs in one process) is classified again
+  instead of reusing the previous report's result. Pass ``data`` when the
+  report's bytes were already read, to key on exactly those bytes.
+  """
+  path = os.path.realpath(quality_report_path)
+  if data is None:
+    try:
+      with open(path, "rb") as f:
+        data = f.read()
+    except OSError:
+      return path
+  return f"{path}#{hashlib.sha256(data).hexdigest()}"
 
 
 def run_coevolution(

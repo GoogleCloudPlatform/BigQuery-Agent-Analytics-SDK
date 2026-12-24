@@ -41,10 +41,15 @@ Requires the optional ``bigframes`` dependency::
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Any, Optional
 
 from ._defaults import DEFAULT_ENDPOINT
 from ._defaults import resolve_ai_generate_endpoint
+from .client import _CheckedProjectAndDataset
+from .client import _CheckedTableId
+from .evaluators import _escape_sql_quoted
+from .evaluators import _whole_int
 
 _JUDGE_PROMPT = (
     "You are evaluating an AI agent session. "
@@ -60,12 +65,28 @@ _FACET_PROMPT = (
 )
 
 
+def _snapshot_option(value: Any) -> Any:
+  """Returns a comparison snapshot for a potentially mutable option."""
+  if isinstance(value, Mapping):
+    return dict(value)
+  if isinstance(value, (list, tuple)):
+    return tuple(
+        tuple(item) if isinstance(item, list) else item for item in value
+    )
+  return value
+
+
 def _resolve_endpoint_for_dataframe(
-    project_id: str, endpoint: str, dataframe: Any, bpd: Any
+    project_id: str,
+    endpoint: str,
+    dataframe: Any,
+    bpd: Any,
+    location: Optional[str] = None,
 ) -> str:
   """Resolves an endpoint using the DataFrame's effective BQ location."""
-  bqclient = getattr(dataframe, "bqclient", None)
-  location = getattr(bqclient, "location", None)
+  if not isinstance(location, str) or not location.strip():
+    bqclient = getattr(dataframe, "bqclient", None)
+    location = getattr(bqclient, "location", None)
   if not isinstance(location, str) or not location.strip():
     options = getattr(bpd, "options", None)
     bigquery_options = getattr(options, "bigquery", None)
@@ -77,10 +98,11 @@ def _resolve_endpoint_for_dataframe(
   return resolve_ai_generate_endpoint(project_id, endpoint, location)
 
 
-class BigFramesEvaluator:
+class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
   """Evaluate agent sessions using BigFrames + AI.GENERATE.
 
-  In ``asia-south1``, short Gemini 3.x names use the global publisher URL.
+  In ``asia-south1``, short Gemini 3 and later names use the global
+  publisher URL.
 
   Wraps ``bigframes.pandas.read_gbq`` for data loading and
   ``bigframes.bigquery.ai.generate`` for LLM evaluation with
@@ -93,6 +115,15 @@ class BigFramesEvaluator:
       endpoint: AI.GENERATE endpoint (default
           ``gemini-3.8-flash``).
       connection_id: Optional BigQuery connection resource ID.
+      model_params: Optional mapping of AI.GENERATE model parameters.
+      location: Optional BigQuery processing location.  When set, reads use a
+          dedicated BigFrames session that preserves the caller's other
+          ``bpd.options.bigquery`` settings.  Frames read through that
+          dedicated session cannot be combined or merged with frames from the
+          default BigFrames session, even when both use the same location.
+          Changing ``location`` or a forwarded option replaces the dedicated
+          session, so frames created before and after a rebuild also cannot be
+          combined or merged.
   """
 
   def __init__(
@@ -102,17 +133,98 @@ class BigFramesEvaluator:
       table_id: str = "agent_events",
       endpoint: Optional[str] = None,
       connection_id: Optional[str] = None,
+      model_params: Optional[Mapping[str, Any]] = None,
+      location: Optional[str] = None,
   ) -> None:
+    if model_params is not None and not isinstance(model_params, Mapping):
+      raise TypeError("model_params must be a mapping or None")
     self.project_id = project_id
     self.dataset_id = dataset_id
     self.table_id = table_id
     self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = (connection_id or "").strip() or None
+    self.model_params = dict(model_params) if model_params is not None else None
+    self._session = None
+    self._session_location = None
+    self._session_forwarded_options = None
+    self.location = location
+
+  @property
+  def location(self) -> Optional[str]:
+    """The normalized BigQuery processing location."""
+    return self._location
+
+  @location.setter
+  def location(self, value: Optional[str]) -> None:
+    if value is not None and not isinstance(value, str):
+      raise TypeError("location must be a string or None")
+    self._location = (value or "").strip() or None
+
+  def _read_gbq(self, query: str, bigframes: Any, bpd: Any):
+    """Reads a query without changing the caller's global BigFrames options."""
+    if self.location is None:
+      return bpd.read_gbq(query)
+
+    caller_options = bpd.options.bigquery
+    forwarded_options = dict(
+        credentials=caller_options.credentials,
+        project=caller_options.project,
+        bq_connection=caller_options.bq_connection,
+        use_regional_endpoints=caller_options.use_regional_endpoints,
+        application_name=caller_options.application_name,
+        kms_key_name=caller_options.kms_key_name,
+        skip_bq_connection_check=caller_options.skip_bq_connection_check,
+        ordering_mode=caller_options.ordering_mode,
+        client_endpoints_override=caller_options.client_endpoints_override,
+        requests_transport_adapters=(
+            caller_options.requests_transport_adapters
+        ),
+        enable_polars_execution=caller_options.enable_polars_execution,
+    )
+    if hasattr(caller_options, "allow_large_results"):
+      forwarded_options["allow_large_results"] = (
+          caller_options.allow_large_results
+      )
+
+    forwarded_snapshot = dict(forwarded_options)
+    for name in (
+        "client_endpoints_override",
+        "requests_transport_adapters",
+    ):
+      forwarded_snapshot[name] = _snapshot_option(forwarded_options[name])
+
+    if (
+        self._session is None
+        or self._session_location != self.location
+        or self._session_forwarded_options != forwarded_snapshot
+    ):
+      options_values = dict(forwarded_options)
+      client_endpoints_override = options_values["client_endpoints_override"]
+      if isinstance(client_endpoints_override, Mapping):
+        options_values["client_endpoints_override"] = dict(
+            client_endpoints_override
+        )
+      requests_transport_adapters = options_values[
+          "requests_transport_adapters"
+      ]
+      if isinstance(requests_transport_adapters, list):
+        options_values["requests_transport_adapters"] = tuple(
+            requests_transport_adapters
+        )
+      options = bigframes.BigQueryOptions(
+          **options_values,
+          location=self.location,
+      )
+      self._session = bigframes.Session(context=options)
+      self._session_location = self.location
+      self._session_forwarded_options = forwarded_snapshot
+    return self._session.read_gbq(query)
 
   def evaluate_sessions(
       self,
       max_sessions: int = 50,
       judge_prompt: Optional[str] = None,
+      days: Optional[int] = None,
   ):
     """Evaluates sessions and returns a DataFrame with scores.
 
@@ -125,42 +237,58 @@ class BigFramesEvaluator:
     ``AI.GENERATE`` runs once per session rather than once per
     projected column.
 
-    Note:
-        The ``full_response`` and ``status`` struct fields from
-        ``AI.GENERATE`` are omitted from the returned DataFrame,
-        so per-row inference errors surface as ``NULL`` values in
-        ``score`` and ``justification``.
-
     Args:
         max_sessions: Maximum sessions to evaluate.
         judge_prompt: Custom judge prompt prefix.  Defaults to
             a built-in quality evaluation prompt.
+        days: Optional positive integer lookback in days.  Only events in that
+            recent window are included.
 
     Returns:
         A ``bigframes.dataframe.DataFrame`` with columns
-        ``session_id``, ``score``, and ``justification``.
+        ``session_id``, ``score``, ``justification``, and ``status``.
     """
+    import bigframes
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
+    max_sessions = _whole_int(max_sessions, "max_sessions")
+    if max_sessions < 1:
+      raise ValueError("max_sessions must be a positive integer")
+    if days is not None:
+      days = _whole_int(days, "days")
+      if days < 1:
+        raise ValueError("days must be a positive integer")
+
     prompt_prefix = judge_prompt or _JUDGE_PROMPT
+    where = ""
+    if days is not None:
+      where = (
+          "WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
+          f"INTERVAL {days} DAY) "
+      )
 
     query = (
         "SELECT session_id, STRING_AGG("
         "CONCAT(event_type, ': ', "
-        "COALESCE(JSON_EXTRACT_SCALAR("
-        "content, '$.text_summary'), '')), "
+        "COALESCE("
+        "JSON_EXTRACT_SCALAR(content, '$.text_summary'), "
+        "JSON_EXTRACT_SCALAR(content, '$.response'), "
+        "JSON_EXTRACT_SCALAR(content, '$.tool'), "
+        "'')), "
         "'\\n' ORDER BY timestamp) AS trace_text "
         f"FROM `{self.project_id}.{self.dataset_id}"
         f".{self.table_id}` "
+        f"{where}"
         "GROUP BY session_id "
         "HAVING LENGTH(trace_text) > 10 "
+        "ORDER BY MAX(timestamp) DESC "
         f"LIMIT {max_sessions}"
     )
 
-    df = bpd.read_gbq(query)
+    df = self._read_gbq(query, bigframes, bpd)
     endpoint = _resolve_endpoint_for_dataframe(
-        self.project_id, self.endpoint, df, bpd
+        self.project_id, self.endpoint, df, bpd, self.location
     )
     df["prompt"] = prompt_prefix + df["trace_text"]
 
@@ -168,6 +296,7 @@ class BigFramesEvaluator:
         df["prompt"],
         endpoint=endpoint,
         connection_id=self.connection_id,
+        model_params=self.model_params,
         output_schema={
             "score": "INT64",
             "justification": "STRING",
@@ -177,12 +306,13 @@ class BigFramesEvaluator:
     cached = df[["session_id", "_gen"]].cache()
     exploded = cached["_gen"].struct.explode()
     exploded["session_id"] = cached["session_id"]
-    return exploded[["session_id", "score", "justification"]]
+    return exploded[["session_id", "score", "justification", "status"]]
 
   def extract_facets(
       self,
-      session_ids: Optional[list[str]] = None,
+      session_ids: Optional[Iterable[str]] = None,
       max_sessions: int = 50,
+      days: Optional[int] = None,
   ):
     """Extracts structured facets for sessions.
 
@@ -193,50 +323,55 @@ class BigFramesEvaluator:
     BigQuery table) before ``.struct.explode()`` so ``AI.GENERATE``
     runs once per session rather than once per facet column.
 
-    Note:
-        The ``full_response`` and ``status`` struct fields from
-        ``AI.GENERATE`` are omitted from the returned DataFrame.
-        Per-row inference errors surface as ``NULL`` for scalar
-        facet columns, while the three ``ARRAY`` facet columns
-        (``goal_categories``, ``friction_types``, ``key_topics``)
-        surface as empty arrays (``[]``) in BigQuery, which
-        without ``status`` are indistinguishable from valid empty
-        lists.
-
     Args:
-        session_ids: Optional list of session IDs.  If ``None``,
-            the most recent *max_sessions* are used.  An empty list
-            selects no sessions.
+        session_ids: Optional iterable of session IDs.  If ``None``, the most
+            recent *max_sessions* are used.  An empty iterable selects no
+            sessions.
         max_sessions: Maximum sessions when *session_ids* is
             ``None``.
+        days: Optional positive integer lookback in days.  Only events in that
+            recent window are included.
 
     Returns:
         A ``bigframes.dataframe.DataFrame`` with columns
         ``session_id``, ``goal_categories``, ``outcome``,
         ``satisfaction``, ``friction_types``, ``session_type``,
         ``agent_effectiveness``, ``primary_success``,
-        ``key_topics``, and ``summary``.
+        ``key_topics``, ``summary``, and ``status``.
     """
+    import bigframes
     import bigframes.bigquery as bbq
     import bigframes.pandas as bpd
 
     if session_ids is None:
-      where = "TRUE"
-    elif not session_ids:
-      where = "FALSE"
-    else:
-      import re
+      max_sessions = _whole_int(max_sessions, "max_sessions")
+      if max_sessions < 1:
+        raise ValueError("max_sessions must be a positive integer")
+    if days is not None:
+      days = _whole_int(days, "days")
+      if days < 1:
+        raise ValueError("days must be a positive integer")
 
-      _SESSION_ID_RE = re.compile(r"^[\w\-\.]+$")
-      for sid in session_ids:
-        if not _SESSION_ID_RE.match(sid):
-          raise ValueError(
-              f"Invalid session_id: {sid!r}. "
-              "Only alphanumerics, hyphens, underscores, "
-              "and dots are allowed."
-          )
-      ids_str = ", ".join(f"'{s}'" for s in session_ids)
-      where = f"session_id IN ({ids_str})"
+    conditions = []
+    if session_ids is not None:
+      if isinstance(session_ids, (str, bytes)):
+        raise ValueError("session_ids must be a sequence of strings")
+      session_ids = list(session_ids)
+      if not session_ids:
+        conditions.append("FALSE")
+      else:
+        if not all(isinstance(sid, str) for sid in session_ids):
+          raise ValueError("session_ids must contain only strings")
+        ids_str = ", ".join(
+            f"'{_escape_sql_quoted(sid)}'" for sid in session_ids
+        )
+        conditions.append(f"session_id IN ({ids_str})")
+    if days is not None:
+      conditions.append(
+          "timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
+          f"INTERVAL {days} DAY)"
+      )
+    where = " AND ".join(conditions) or "TRUE"
 
     query = (
         "SELECT session_id, STRING_AGG("
@@ -252,12 +387,14 @@ class BigFramesEvaluator:
         f".{self.table_id}` "
         f"WHERE {where} "
         "GROUP BY session_id "
-        f"LIMIT {max_sessions}"
+        "ORDER BY MAX(timestamp) DESC "
     )
+    if session_ids is None:
+      query += f"LIMIT {max_sessions}"
 
-    df = bpd.read_gbq(query)
+    df = self._read_gbq(query, bigframes, bpd)
     endpoint = _resolve_endpoint_for_dataframe(
-        self.project_id, self.endpoint, df, bpd
+        self.project_id, self.endpoint, df, bpd, self.location
     )
     df["prompt"] = _FACET_PROMPT + df["transcript"]
 
@@ -276,10 +413,11 @@ class BigFramesEvaluator:
         df["prompt"],
         endpoint=endpoint,
         connection_id=self.connection_id,
+        model_params=self.model_params,
         output_schema=facet_schema,
     )
 
     cached = df[["session_id", "_gen"]].cache()
     exploded = cached["_gen"].struct.explode()
     exploded["session_id"] = cached["session_id"]
-    return exploded[["session_id", *facet_schema]]
+    return exploded[["session_id", *facet_schema, "status"]]

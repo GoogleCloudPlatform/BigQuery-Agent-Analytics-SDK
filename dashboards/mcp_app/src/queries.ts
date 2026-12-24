@@ -19,7 +19,19 @@
 // touching BigQuery, and so the metric contract can eventually be shared with
 // the Looker block (see upstream issue #396).
 
-import type { Granularity, TraceEvent, WidgetSpec } from "./types.js";
+import type {
+  AgentLatencyRow,
+  DelegationRow,
+  DelegationTotals,
+  Granularity,
+  HitlRow,
+  HitlTotals,
+  LatencyTotals,
+  ToolStatRow,
+  ToolTotals,
+  TraceEvent,
+  WidgetSpec,
+} from "./types.js";
 
 // The agent_events schema varies by producer. Canonical ADK plugins write
 // `model_version` / `*_token_count` and emit LLM_ERROR / TOOL_ERROR events;
@@ -348,6 +360,151 @@ export function applyCostBucketBound<T>(rows: T[]): { rows: T[]; truncated: bool
     : { rows, truncated: false };
 }
 
+function numOrNull(v: unknown): number | null {
+  if (v == null) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function stripWindowCols<T extends Record<string, any>>(row: T): T {
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (!k.startsWith("_window_")) out[k] = v;
+  }
+  return out as T;
+}
+
+// #636: Extract pre-LIMIT window totals carried on row 0 and strip the internal
+// _window_* columns before publishing rows. Falls back to aggregating the rows
+// when given legacy/mock inputs without window columns.
+export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals: ToolTotals } {
+  const rows: ToolStatRow[] = rawRows.map(stripWindowCols);
+  const first = rawRows[0];
+  if (first && first._window_total_calls != null) {
+    const slowestP95 = numOrNull(first._window_slowest_p95_ms);
+    const worstRate = numOrNull(first._window_worst_fail_rate_pct);
+    const worstCalls = numOrNull(first._window_worst_tool_calls);
+    return {
+      rows,
+      totals: {
+        total_calls: Number(first._window_total_calls) || 0,
+        failures: Number(first._window_total_failures) || 0,
+        total_groups: Number(first._window_total_groups) || rows.length,
+        slowest_tool: slowestP95 != null ? (first._window_slowest_tool ?? null) : null,
+        slowest_p95_ms: slowestP95,
+        worst_tool: worstCalls != null ? (first._window_worst_tool ?? null) : null,
+        worst_fail_rate_pct: worstRate,
+        worst_tool_calls: worstCalls,
+      },
+    };
+  }
+  const total_calls = rows.reduce((a, r) => a + (Number(r.total_calls) || 0), 0);
+  const failures = rows.reduce((a, r) => a + (Number(r.failures) || 0), 0);
+  const slowest = [...rows]
+    .filter((r) => r.p95_latency_ms != null)
+    .sort((a, b) => (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) || b.total_calls - a.total_calls)[0];
+  const rateOf = (r: ToolStatRow): number => (r.total_calls > 0 ? r.failures / r.total_calls : r.fail_rate_pct / 100);
+  const worst = [...rows].sort(
+    (a, b) => rateOf(b) - rateOf(a) || b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls,
+  )[0];
+  return {
+    rows,
+    totals: {
+      total_calls,
+      failures,
+      total_groups: rows.length,
+      slowest_tool: slowest?.tool_name ?? null,
+      slowest_p95_ms: slowest?.p95_latency_ms ?? null,
+      worst_tool: worst ? (worst.tool_name ?? null) : null,
+      worst_fail_rate_pct: worst ? worst.fail_rate_pct : null,
+      worst_tool_calls: worst ? worst.total_calls : null,
+    },
+  };
+}
+
+export function extractLatencyStats(rawRows: any[]): { rows: AgentLatencyRow[]; totals: LatencyTotals } {
+  const rows: AgentLatencyRow[] = rawRows.map(stripWindowCols);
+  const first = rawRows[0];
+  if (first && first._window_total_calls != null) {
+    return {
+      rows,
+      totals: {
+        total_calls: Number(first._window_total_calls) || 0,
+        avg_total_ms: numOrNull(first._window_avg_total_ms),
+        avg_ttft_ms: numOrNull(first._window_avg_ttft_ms),
+        total_groups: Number(first._window_total_groups) || rows.length,
+      },
+    };
+  }
+  const total_calls = rows.reduce((a, r) => a + (Number(r.calls) || 0), 0);
+  const wavg = (get: (r: AgentLatencyRow) => number | null, weightOf: (r: AgentLatencyRow) => number): number | null => {
+    let num = 0;
+    let den = 0;
+    for (const r of rows) {
+      const v = get(r);
+      const w = weightOf(r);
+      if (v != null && w > 0) {
+        num += v * w;
+        den += w;
+      }
+    }
+    return den ? Math.round(num / den) : null;
+  };
+  return {
+    rows,
+    totals: {
+      total_calls,
+      avg_total_ms: wavg((r) => r.avg_total_ms, (r) => r.latency_samples ?? r.calls),
+      avg_ttft_ms: wavg((r) => r.avg_ttft_ms, (r) => r.ttft_samples ?? r.calls),
+      total_groups: rows.length,
+    },
+  };
+}
+
+export function extractHitlStats(rawRows: any[]): { rows: HitlRow[]; totals: HitlTotals } {
+  const rows: HitlRow[] = rawRows.map(stripWindowCols);
+  const first = rawRows[0];
+  if (first && first._window_total_requests != null) {
+    return {
+      rows,
+      totals: {
+        total_requests: Number(first._window_total_requests) || 0,
+        completed: Number(first._window_total_completed) || 0,
+        total_groups: Number(first._window_total_groups) || rows.length,
+      },
+    };
+  }
+  return {
+    rows,
+    totals: {
+      total_requests: rows.reduce((a, r) => a + (Number(r.total_requests) || 0), 0),
+      completed: rows.reduce((a, r) => a + (Number(r.completed) || 0), 0),
+      total_groups: rows.length,
+    },
+  };
+}
+
+export function extractDelegationStats(rawRows: any[]): { rows: DelegationRow[]; totals: DelegationTotals } {
+  const rows: DelegationRow[] = rawRows.map(stripWindowCols);
+  const first = rawRows[0];
+  if (first && first._window_total_delegations != null) {
+    return {
+      rows,
+      totals: {
+        total_delegations: Number(first._window_total_delegations) || 0,
+        total_pairs: Number(first._window_total_pairs) || rows.length,
+      },
+    };
+  }
+  return {
+    rows,
+    totals: {
+      total_delegations: rows.reduce((a, r) => a + (Number(r.delegation_count) || 0), 0),
+      total_pairs: rows.length,
+    },
+  };
+}
+
 export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, string> {
   const T = opts.table;
   const G = opts.granularity === "hour" ? "HOUR" : "DAY";
@@ -409,22 +566,35 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
         CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS FLOAT64) AS ttft_ms
       FROM ${T}
       WHERE ${SUCCESSFUL_LLM_RESPONSE_EXPR} AND ${W}
+    ),
+    grouped AS (
+      SELECT
+        agent, model_id,
+        COUNT(*) AS calls,
+        -- #2(r19): AVG ignores NULLs, so aggregate weighting must use the
+        -- populations the averages actually describe, not the row count
+        COUNT(total_latency_ms) AS latency_samples,
+        COUNT(ttft_ms) AS ttft_samples,
+        SUM(total_latency_ms) AS sum_total_ms,
+        SUM(ttft_ms) AS sum_ttft_ms,
+        ROUND(AVG(total_latency_ms), 0) AS avg_total_ms,
+        ROUND(AVG(ttft_ms), 0) AS avg_ttft_ms,
+        APPROX_QUANTILES(total_latency_ms, 100)[OFFSET(50)] AS p50_total_ms,
+        APPROX_QUANTILES(total_latency_ms, 100)[OFFSET(95)] AS p95_total_ms,
+        APPROX_QUANTILES(total_latency_ms, 100)[OFFSET(99)] AS p99_total_ms
+      FROM llm_responses
+      GROUP BY agent, model_id
     )
     SELECT
-      agent, model_id,
-      COUNT(*) AS calls,
-      -- #2(r19): AVG ignores NULLs, so aggregate weighting must use the
-      -- populations the averages actually describe, not the row count
-      COUNT(total_latency_ms) AS latency_samples,
-      COUNT(ttft_ms) AS ttft_samples,
-      ROUND(AVG(total_latency_ms), 0) AS avg_total_ms,
-      ROUND(AVG(ttft_ms), 0) AS avg_ttft_ms,
-      APPROX_QUANTILES(total_latency_ms, 100)[OFFSET(50)] AS p50_total_ms,
-      APPROX_QUANTILES(total_latency_ms, 100)[OFFSET(95)] AS p95_total_ms,
-      APPROX_QUANTILES(total_latency_ms, 100)[OFFSET(99)] AS p99_total_ms
-    FROM llm_responses
-    GROUP BY agent, model_id
-    ORDER BY p95_total_ms DESC
+      agent, model_id, calls, latency_samples, ttft_samples,
+      avg_total_ms, avg_ttft_ms, p50_total_ms, p95_total_ms, p99_total_ms,
+      -- #636: window totals execute before LIMIT 30 so KPI tiles stay exact
+      SUM(calls) OVER () AS _window_total_calls,
+      ROUND(SAFE_DIVIDE(SUM(sum_total_ms) OVER (), SUM(latency_samples) OVER ()), 0) AS _window_avg_total_ms,
+      ROUND(SAFE_DIVIDE(SUM(sum_ttft_ms) OVER (), SUM(ttft_samples) OVER ()), 0) AS _window_avg_ttft_ms,
+      COUNT(*) OVER () AS _window_total_groups
+    FROM grouped
+    ORDER BY p95_total_ms DESC NULLS LAST
     LIMIT 30`,
 
     tools: `
@@ -436,16 +606,33 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
         ${ERROR_EXPR} AS failed
       FROM ${T}
       WHERE event_type IN ('TOOL_COMPLETED', 'TOOL_ERROR') AND ${W}
+    ),
+    grouped AS (
+      SELECT
+        tool_name, tool_origin,
+        COUNT(*) AS total_calls,
+        COUNTIF(failed) AS failures,
+        SAFE_DIVIDE(COUNTIF(failed), COUNT(*)) AS fail_rate_ratio,
+        ROUND(SAFE_DIVIDE(COUNTIF(failed), COUNT(*)) * 100, 2) AS fail_rate_pct,
+        ROUND(AVG(tool_latency_ms), 0) AS avg_latency_ms,
+        APPROX_QUANTILES(tool_latency_ms, 100)[OFFSET(95)] AS p95_latency_ms
+      FROM tool_calls
+      GROUP BY tool_name, tool_origin
     )
     SELECT
-      tool_name, tool_origin,
-      COUNT(*) AS total_calls,
-      COUNTIF(failed) AS failures,
-      ROUND(SAFE_DIVIDE(COUNTIF(failed), COUNT(*)) * 100, 2) AS fail_rate_pct,
-      ROUND(AVG(tool_latency_ms), 0) AS avg_latency_ms,
-      APPROX_QUANTILES(tool_latency_ms, 100)[OFFSET(95)] AS p95_latency_ms
-    FROM tool_calls
-    GROUP BY tool_name, tool_origin
+      tool_name, tool_origin, total_calls, failures, fail_rate_pct, avg_latency_ms, p95_latency_ms,
+      -- #636: compute totals, slowest tool, and highest failure rate BEFORE LIMIT 30
+      -- Rank on the unrounded fail_rate_ratio so tools rounding to the same 2-decimal
+      -- percentage never invert via the failure-count tiebreaker.
+      SUM(total_calls) OVER () AS _window_total_calls,
+      SUM(failures) OVER () AS _window_total_failures,
+      COUNT(*) OVER () AS _window_total_groups,
+      FIRST_VALUE(tool_name) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC) AS _window_slowest_tool,
+      MAX(p95_latency_ms) OVER () AS _window_slowest_p95_ms,
+      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC) AS _window_worst_tool,
+      ROUND(MAX(fail_rate_ratio) OVER () * 100, 2) AS _window_worst_fail_rate_pct,
+      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC) AS _window_worst_tool_calls
+    FROM grouped
     ORDER BY total_calls DESC
     LIMIT 30`,
 
@@ -541,36 +728,110 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
     // HITL pairing handles both event spellings: canonical
     // HITL_*_REQUEST → HITL_*_REQUEST_COMPLETED and the ADK v1 fixture's
     // HITL_*_REQUEST → HITL_*_COMPLETED.
+    // #636: Chronological 1-to-1 greedy pairing via running request balance
+    // (Lindley recursion) per (session_id, invocation_id, request_type):
+    // completions arriving when no unmatched request is open (predating or
+    // retried/duplicate completions) are skipped as surplus instead of shifting
+    // ordinals and breaking later requests. Pairing runs over the full window
+    // first so parallel agents sharing an invocation keep identical counts and
+    // wait times when filtered to a single agent (`WHERE r.agent = @agent`).
     hitl: `
-    WITH requests AS (
+    WITH raw_hitl AS (
       SELECT
-        session_id, invocation_id, agent,
+        session_id,
+        invocation_id,
+        agent,
         REGEXP_EXTRACT(event_type, r'^HITL_([A-Z]+)_') AS request_type,
-        timestamp AS request_time
+        timestamp AS ts,
+        event_type LIKE 'HITL_%_REQUEST' AS is_request
       FROM ${T}
-      WHERE event_type LIKE 'HITL_%_REQUEST' AND ${W}
+      WHERE (event_type LIKE 'HITL_%_REQUEST' OR event_type LIKE 'HITL_%COMPLETED')
+        AND timestamp BETWEEN @start AND @end
     ),
-    completions AS (
+    ordered AS (
       SELECT
-        session_id, invocation_id,
-        REGEXP_EXTRACT(event_type, r'^HITL_([A-Z]+)_') AS request_type,
-        timestamp AS completion_time
-      FROM ${T}
-      WHERE event_type LIKE 'HITL_%COMPLETED' AND ${W}
+        session_id, invocation_id, agent, request_type, ts, is_request,
+        CASE WHEN is_request THEN 1 ELSE -1 END AS delta,
+        ROW_NUMBER() OVER (
+          PARTITION BY session_id, invocation_id, request_type
+          ORDER BY ts ASC, CASE WHEN is_request THEN 0 ELSE 1 END ASC, COALESCE(agent, '') ASC
+        ) AS event_ord
+      FROM raw_hitl
+      WHERE session_id IS NOT NULL AND invocation_id IS NOT NULL AND request_type IS NOT NULL
+    ),
+    running AS (
+      SELECT
+        session_id, invocation_id, agent, request_type, ts, is_request, delta, event_ord,
+        SUM(delta) OVER (
+          PARTITION BY session_id, invocation_id, request_type
+          ORDER BY event_ord ASC
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS balance
+      FROM ordered
+    ),
+    balanced AS (
+      SELECT
+        session_id, invocation_id, agent, request_type, ts, is_request, event_ord,
+        balance - delta AS prev_balance,
+        COALESCE(
+          MIN(balance) OVER (
+            PARTITION BY session_id, invocation_id, request_type
+            ORDER BY event_ord ASC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ),
+          0
+        ) AS prev_min_raw
+      FROM running
+    ),
+    requests AS (
+      SELECT
+        session_id, invocation_id, agent, request_type, ts AS request_time,
+        CASE
+          WHEN session_id IS NOT NULL AND invocation_id IS NOT NULL AND request_type IS NOT NULL
+          THEN ROW_NUMBER() OVER (
+            PARTITION BY session_id, invocation_id, request_type
+            ORDER BY ts ASC, COALESCE(agent, '') ASC
+          )
+          ELSE NULL
+        END AS seq
+      FROM raw_hitl
+      WHERE is_request
+    ),
+    valid_completions AS (
+      SELECT
+        session_id, invocation_id, request_type, ts AS completion_time,
+        ROW_NUMBER() OVER (
+          PARTITION BY session_id, invocation_id, request_type
+          ORDER BY event_ord ASC
+        ) AS seq
+      FROM balanced
+      WHERE NOT is_request
+        AND prev_balance > CASE WHEN prev_min_raw < 0 THEN prev_min_raw ELSE 0 END
+    ),
+    grouped AS (
+      SELECT
+        r.agent,
+        r.request_type,
+        COUNT(*) AS total_requests,
+        COUNTIF(c.completion_time IS NOT NULL) AS completed,
+        ROUND(AVG(TIMESTAMP_DIFF(c.completion_time, r.request_time, SECOND)), 1) AS avg_wait_sec,
+        MAX(TIMESTAMP_DIFF(c.completion_time, r.request_time, SECOND)) AS max_wait_sec
+      FROM requests r
+      LEFT JOIN valid_completions c
+        ON r.session_id = c.session_id
+        AND r.invocation_id = c.invocation_id
+        AND r.request_type = c.request_type
+        AND r.seq = c.seq
+        AND c.completion_time >= r.request_time
+      ${opts.agentFilter ? "WHERE r.agent = @agent" : ""}
+      GROUP BY r.agent, r.request_type
     )
     SELECT
-      r.agent,
-      r.request_type,
-      COUNT(*) AS total_requests,
-      COUNTIF(c.completion_time IS NOT NULL) AS completed,
-      ROUND(AVG(TIMESTAMP_DIFF(c.completion_time, r.request_time, SECOND)), 1) AS avg_wait_sec,
-      MAX(TIMESTAMP_DIFF(c.completion_time, r.request_time, SECOND)) AS max_wait_sec
-    FROM requests r
-    LEFT JOIN completions c
-      ON r.session_id = c.session_id
-      AND r.invocation_id = c.invocation_id
-      AND r.request_type = c.request_type
-    GROUP BY r.agent, r.request_type
+      agent, request_type, total_requests, completed, avg_wait_sec, max_wait_sec,
+      SUM(total_requests) OVER () AS _window_total_requests,
+      SUM(completed) OVER () AS _window_total_completed,
+      COUNT(*) OVER () AS _window_total_groups
+    FROM grouped
     ORDER BY total_requests DESC
     LIMIT 30`,
 
@@ -600,14 +861,21 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
       WHERE a.agent IS NOT NULL
         AND b.agent IS NOT NULL
         AND a.agent != b.agent
+    ),
+    grouped AS (
+      SELECT
+        parent_agent, child_agent,
+        COUNT(*) AS delegation_count,
+        COUNT(DISTINCT trace_id) AS unique_traces
+      FROM agent_tree
+      ${opts.agentFilter ? "WHERE parent_agent = @agent OR child_agent = @agent" : ""}
+      GROUP BY parent_agent, child_agent
     )
     SELECT
-      parent_agent, child_agent,
-      COUNT(*) AS delegation_count,
-      COUNT(DISTINCT trace_id) AS unique_traces
-    FROM agent_tree
-    ${opts.agentFilter ? "WHERE parent_agent = @agent OR child_agent = @agent" : ""}
-    GROUP BY parent_agent, child_agent
+      parent_agent, child_agent, delegation_count, unique_traces,
+      SUM(delegation_count) OVER () AS _window_total_delegations,
+      COUNT(*) OVER () AS _window_total_pairs
+    FROM grouped
     ORDER BY delegation_count DESC
     LIMIT 30`,
 

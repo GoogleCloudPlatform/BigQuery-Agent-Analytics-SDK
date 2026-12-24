@@ -29,9 +29,11 @@ const MAX_ROWS = 100;
 import { sqlStringLiteral } from "./sqltext.js"; // shared with the mock layer (#9-r9)
 export { sqlStringLiteral };
 
-// #4: the requested scope is NON-OVERRIDABLE — the UI labels answers with
-// this scope, so the analysis must never silently escape it. Questions that
-// ask beyond the scope are answered within it, with the restriction stated.
+// #4 / #636: the prompt instructs CA to keep every generated query within the
+// active scope, and withScope() structurally verifies every data-bearing SQL
+// query after execution. In default mode, unverified answers are labeled with
+// scope.verified=false and a warning; when strictScope / enforce is enabled
+// (BQAA_CA_STRICT_SCOPE=1), unverified rows and prose are withheld.
 export function buildScopeInstruction(scope?: { startIso: string; endIso: string; agent?: string }): string {
   if (!scope) return "";
   return (
@@ -63,6 +65,9 @@ export interface CaConfig {
   // per-request budget — bound aggregate spend with project/user quotas.
   maxBilledBytes?: number;
   scope?: { startIso: string; endIso: string; agent?: string }; // active filters
+  // #636: when true, withScope() withholds unverified rows and prose instead
+  // of returning them with a warning.
+  strictScope?: boolean;
 }
 
 const SYSTEM_INSTRUCTION =
@@ -72,11 +77,17 @@ const SYSTEM_INSTRUCTION =
   "$.usage_metadata token counts), latency_ms ($.total_ms, $.time_to_first_token_ms). status is OK or ERROR. " +
   "The table is partitioned on timestamp — always constrain timestamp in queries. Answer concisely with numbers.";
 
+export interface AskDeps {
+  getAccessToken?: () => Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+
 export async function askConversational(
   cfg: CaConfig,
   question: string,
   history: AskExchange[] = [],
   callerSignal?: AbortSignal,
+  deps?: AskDeps,
 ): Promise<AskResult> {
   const location = cfg.location ?? "global";
   const parent = `projects/${cfg.project}/locations/${location}`;
@@ -95,8 +106,10 @@ export async function askConversational(
   const timeout = AbortSignal.timeout(150_000);
   const signal = callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
   if (signal.aborted) throw new Error("Ask aborted before start");
+  const getToken = deps?.getAccessToken ?? accessToken;
+  const fetchFn = deps?.fetchImpl ?? fetch;
   const token = await Promise.race([
-    accessToken(),
+    getToken(),
     new Promise<never>((_, reject) => {
       const fail = (): void => reject(new Error("Ask aborted while acquiring credentials"));
       if (signal.aborted) fail();
@@ -106,7 +119,7 @@ export async function askConversational(
 
   const scopeInstruction = buildScopeInstruction(cfg.scope);
 
-  const res = await fetch(`https://geminidataanalytics.googleapis.com/v1beta/${parent}:chat`, {
+  const res = await fetchFn(`https://geminidataanalytics.googleapis.com/v1beta/${parent}:chat`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -150,7 +163,9 @@ export async function askConversational(
     throw new Error("Conversational Analytics returned a non-JSON stream");
   }
   // #2(r11): certification is bound to the configured telemetry table
-  return withScope(parseMessages(question, parsed), cfg.scope, `${cfg.project}.${cfg.dataset}.${cfg.table}`);
+  return withScope(parseMessages(question, parsed), cfg.scope, `${cfg.project}.${cfg.dataset}.${cfg.table}`, {
+    enforce: cfg.strictScope,
+  });
 }
 
 export function parseMessages(question: string, parsed: any[]): AskResult {
@@ -512,6 +527,7 @@ export function withScope(
   result: AskResult,
   scope?: { startIso: string; endIso: string; agent?: string },
   expectedTable?: string,
+  opts?: { enforce?: boolean },
 ): AskResult {
   if (!scope) return result;
   // #1(r8): EVERY data-bearing query must pass — one unscoped result row set
@@ -521,6 +537,21 @@ export function withScope(
   const verified = dataPairs.length
     ? dataPairs.every((q) => q.sql != null && verifyScope(q.sql, scope, expectedTable))
     : verifyScope(result.sql, scope, expectedTable);
+  if (!verified && opts?.enforce) {
+    return {
+      question: result.question,
+      answer:
+        `Scope enforcement blocked this result: the generated SQL could not be confirmed to stay within the selected time window` +
+        `${scope.agent ? " and agent filter" : ""}. Unverified answer text, analysis steps, SQL, and rows were withheld.`,
+      steps: [],
+      sql: null,
+      schema: [],
+      rows: [],
+      followups: [],
+      queries: [],
+      scope: { ...scope, verified: false },
+    };
+  }
   return {
     ...result,
     scope: { ...scope, verified },

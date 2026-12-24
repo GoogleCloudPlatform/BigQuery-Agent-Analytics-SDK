@@ -58,6 +58,8 @@ from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._genai_reply import generate_config
+from ._genai_reply import reply_text
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -72,6 +74,16 @@ logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 # max_output_tokens, so leave room for the answer after the reasoning.
 _LLM_MODEL = "gemini-3.8-flash"
 _LLM_MAX_OUTPUT_TOKENS = 2048
+
+
+def _llm_config(types):
+  """Config for the two short helper calls (summary, profile JSON)."""
+  return generate_config(types, _LLM_MAX_OUTPUT_TOKENS, _LLM_MODEL)
+
+
+def _llm_text(response, task: str) -> Optional[str]:
+  """Returns the reply text, or None with a warning if it is unusable."""
+  return reply_text(response, task, _LLM_MAX_OUTPUT_TOKENS, logger)
 
 
 @dataclass
@@ -755,13 +767,10 @@ Conversation:
 {conversation_text}
 
 Summary:""",
-          config=types.GenerateContentConfig(
-              temperature=0.3,
-              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
-          ),
+          config=_llm_config(types),
       )
 
-      summary = response.text.strip()
+      summary = _llm_text(response, "Context summary")
       return summary, recent_memories
 
     except Exception as e:
@@ -956,16 +965,13 @@ Output as JSON:
       response = await client.aio.models.generate_content(
           model=_LLM_MODEL,
           contents=prompt,
-          config=types.GenerateContentConfig(
-              temperature=0.3,
-              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
-          ),
+          config=_llm_config(types),
       )
 
-      response_text = response.text.strip()
+      response_text = _llm_text(response, "Profile pattern extraction")
 
       # Extract JSON
-      if "{" in response_text:
+      if response_text and "{" in response_text:
         start = response_text.index("{")
         end = response_text.rindex("}") + 1
         json_str = response_text[start:end]
