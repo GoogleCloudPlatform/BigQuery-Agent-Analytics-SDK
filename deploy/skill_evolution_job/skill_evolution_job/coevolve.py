@@ -155,7 +155,9 @@ def coevolve(
   try:
     from . import tools
 
-    _precomputed = tools._bottleneck_cache.get(os.path.abspath(report_path))
+    _precomputed = tools._bottleneck_cache.get(
+        tools._report_cache_key(report_path)
+    )
   except Exception:  # noqa: BLE001
     tools = None
   if _bound_targets:
