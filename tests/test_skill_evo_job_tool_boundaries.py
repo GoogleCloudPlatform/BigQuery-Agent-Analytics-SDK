@@ -28,6 +28,7 @@ _JOB_DIR = str(
 if _JOB_DIR not in sys.path:
   sys.path.insert(0, _JOB_DIR)
 
+from skill_evolution_job import bottleneck
 from skill_evolution_job import config
 from skill_evolution_job import evolve
 from skill_evolution_job import hooks
@@ -73,6 +74,83 @@ def job(tmp_path, monkeypatch):
   yield skills, report
   config.reset_workdir_cache()
   registry.reset_cache()
+
+
+@pytest.mark.parametrize(
+    "routing,skill,tool,architecture,expected",
+    [
+        (3, 3, 14, 0, "none"),
+        (0, 3, 0, 7, "none"),
+        (2, 2, 0, 6, "both"),
+        (3, 3, 4, 0, "both"),
+    ],
+)
+def test_evolution_respects_bottleneck(
+    job, monkeypatch, routing, skill, tool, architecture, expected
+):
+  skills, report = job
+  monkeypatch.delenv("EVOLUTION_TARGET_AGENTS")
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  monkeypatch.setattr(bottleneck.genai, "Client", Mock())
+  monkeypatch.setattr(evolve, "_vertex_client", Mock())
+  labels = (
+      ["ROUTING_FAILURE"] * routing
+      + ["SKILL_FAILURE"] * skill
+      + ["TOOL_FAILURE"] * tool
+      + ["ARCHITECTURE_FAILURE"] * architecture
+  )
+  monkeypatch.setattr(
+      evolve, "partition_trajectories", lambda _: ([], [{} for _ in labels])
+  )
+  classifier = Mock(side_effect=[{"classification": c} for c in labels])
+  monkeypatch.setattr(bottleneck, "classify_failure", classifier)
+
+  result = tools.detect_bottleneck_tool(str(report))
+  assert result["recommendation"] == expected
+  if expected == "none":
+    generation = Mock(return_value="changed")
+    monkeypatch.setattr(evolve, "evolve", generation)
+    single = tools.run_evolution(str(report), "allowed", candidates=1)
+    assert single["status"] == "refused"
+    assert "40%" in single["reason"]
+    assert not tools._rounds_run
+    multi = tools.run_coevolution(str(report))
+    assert multi["bottleneck_recommendation"] == "none"
+    assert "40%" in multi["bottleneck_summary"]
+    assert not multi["deployed"]
+    generation.assert_not_called()
+    for directory in skills.values():
+      assert (directory / "SKILL.md").read_bytes() == b"original\r\n"
+
+    # A bound target skips classification, even with a cached recommendation.
+    monkeypatch.setenv("EVOLUTION_TARGET_AGENTS", "allowed")
+    assert (
+        tools.detect_bottleneck_tool(str(report))["recommendation"] == "allowed"
+    )
+    assert (
+        tools.run_evolution(str(report), "allowed", candidates=1)["status"]
+        == "success"
+    )
+    assert (skills["allowed"] / "SKILL.md").read_text() == "changed"
+    assert classifier.call_count == len(labels)
+
+
+def test_unknown_label_counts_as_skill_failure(monkeypatch, caplog):
+  monkeypatch.setattr(
+      evolve, "partition_trajectories", lambda _: ([], [{}] * 10)
+  )
+  monkeypatch.setattr(
+      bottleneck,
+      "classify_failure",
+      Mock(side_effect=[{}, {"classification": "UNKNOWN"}]),
+  )
+  result = bottleneck.detect_bottleneck(
+      {}, client=Mock(), agents={"support": {}}, max_failures=2
+  )
+  assert len(result.skill_failures) == 2
+  assert not result.architecture_failures
+  assert result.recommendation == "support"
+  assert "Unexpected" in caplog.text
 
 
 @pytest.mark.parametrize("form", ["name", "path", "symlink"])
