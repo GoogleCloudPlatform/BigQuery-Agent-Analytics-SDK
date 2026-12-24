@@ -826,7 +826,11 @@ class TestLLMModel:
     # Gemini 3.x ignores temperature; a low thinking level keeps room
     # under the cap for the answer.
     assert config.temperature is None
-    assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    # google-genai < 1.51.0 has no ThinkingLevel, so no thinking config.
+    if hasattr(types, "ThinkingLevel"):
+      assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    else:
+      assert config.thinking_config is None
 
   @pytest.mark.asyncio
   async def test_summarize_uses_current_model(self):
@@ -904,25 +908,28 @@ class TestLLMModel:
     assert (
         "Profile pattern extraction: the model returned no text" in caplog.text
     )
+    # The empty reply is reported once, not again as a parsing error.
+    assert "Failed to extract patterns" not in caplog.text
 
   @pytest.mark.asyncio
-  async def test_config_without_thinking_level_on_older_genai(self):
+  async def test_config_without_thinking_level_on_older_genai(
+      self, monkeypatch
+  ):
     # google-genai < 1.51.0 has no ThinkingLevel; the helpers must still
     # call the model, just without a thinking config.
     old_types = SimpleNamespace(
         GenerateContentConfig=types.GenerateContentConfig,
-        ThinkingConfig=types.ThinkingConfig,
     )
     config = memory_service._llm_config(old_types)
     assert config.max_output_tokens == 2048
     assert config.thinking_config is None
 
     client = self._fake_genai("summary")
-    with patch.object(types, "ThinkingLevel", None):
-      with patch("google.genai.Client", return_value=client):
-        summary, _ = await ContextManager().summarize_old_context(
-            self._episodes(), preserve_recent=1
-        )
+    monkeypatch.delattr(types, "ThinkingLevel", raising=False)
+    with patch("google.genai.Client", return_value=client):
+      summary, _ = await ContextManager().summarize_old_context(
+          self._episodes(), preserve_recent=1
+      )
     assert summary == "summary"
     kwargs = client.aio.models.generate_content.call_args.kwargs
     assert kwargs["config"].thinking_config is None
