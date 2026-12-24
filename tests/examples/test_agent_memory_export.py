@@ -138,6 +138,74 @@ def test_user_export_keeps_preference_versions_and_entities(ana):
   }
 
 
+@pytest.mark.parametrize(
+    "content",
+    [False, 0, '"done"', ["sku-1", "sku-2"]],
+    ids=["false", "zero", "string", "list"],
+)
+def test_trace_timeline_reads_non_object_tool_content_as_empty(
+    fixture, content
+):
+  rows = copy.deepcopy(fixture.rows)
+  for row in rows:
+    if row["span_id"] == "sp-102-tool-2":
+      row["content"] = content
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-102")
+
+  assert [
+      (row["kind"], row["label"], row["status"], row["detail"])
+      for row in trace["timeline"]
+      if row["kind"] == "tool"
+  ][1] == ("tool", "unknown", "success", None)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [False, 0, '"done"', ["sku-1", "sku-2"], {}],
+    ids=["false", "zero", "string", "list", "empty"],
+)
+def test_trace_timeline_takes_the_tool_name_from_the_completion(
+    fixture, content
+):
+  # As the reasoning trace does, when the start row doesn't name the tool.
+  rows = copy.deepcopy(fixture.rows)
+  _row(rows, "sp-102-tool-2", "TOOL_STARTING")["content"] = content
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-102")
+
+  assert [
+      (row["label"], row["status"])
+      for row in trace["timeline"]
+      if row["kind"] == "tool"
+  ] == [("search_hotels", "error"), ("search_hotels", "success")]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [False, 0, '"done"', ["sku-1", "sku-2"]],
+    ids=["false", "zero", "string", "list"],
+)
+def test_trace_timeline_pairs_rows_without_a_span_id_or_an_object(
+    fixture, content
+):
+  # Without a span id the rows pair by tool name, as the reasoning steps
+  # do, so a start and completion that both lack one are still one call.
+  rows = copy.deepcopy(fixture.rows)
+  for row in rows:
+    if row["span_id"] == "sp-102-tool-2":
+      row["span_id"] = None
+      row["content"] = content
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-102")
+
+  assert [
+      (row["label"], row["status"])
+      for row in trace["timeline"]
+      if row["kind"] == "tool"
+  ] == [("search_hotels", "error"), ("unknown", "success")]
+
+
 def test_trace_timeline_places_model_turns_and_tool_calls(ana):
   trace = next(t for t in ana["traces"] if t["trace_id"] == "inv-102")
 
