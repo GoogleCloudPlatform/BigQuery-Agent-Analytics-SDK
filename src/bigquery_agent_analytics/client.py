@@ -1361,6 +1361,10 @@ class Client:
           period_start, period_end, None, effective_limit, exc
       )
     default_config = getattr(bq_client, "default_query_job_config", None)
+    if default_config is None:
+      default_config = getattr(bq_client, "_default_query_job_config", None)
+    if not isinstance(default_config, bigquery.QueryJobConfig):
+      default_config = None
     client_limit = getattr(default_config, "maximum_bytes_billed", None)
     if isinstance(client_limit, int) and not isinstance(client_limit, bool):
       effective_limit = min(effective_limit, client_limit)
@@ -1488,8 +1492,9 @@ class Client:
     elif session_count == 0:
       status = ErrorHistoryStatus.NO_MATCH
       summary = (
-          f"No matching error since {oldest.date().isoformat()}, "
-          "the oldest event searched."
+          "No matching error in retained events for the searched window "
+          f"from {period_start.isoformat()} to {period_end.isoformat()}; "
+          f"the oldest event searched was {oldest.isoformat()}."
       )
     else:
       status = ErrorHistoryStatus.MATCH_FOUND

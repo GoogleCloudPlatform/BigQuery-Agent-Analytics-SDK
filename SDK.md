@@ -196,7 +196,8 @@ uses the effective limit as `maximum_bytes_billed`. The method default is 1
 GB. If the BigQuery client has a lower
 `default_query_job_config.maximum_bytes_billed`, that client-wide limit caps
 both a caller-provided value and the method default. The result's
-`max_bytes_billed` reports the effective limit.
+`max_bytes_billed` reports the effective limit. The execution request
+explicitly sets `dry_run=False`, overriding a client default of `dry_run=True`.
 
 Three limits apply. The lookup does not detect gaps inside the retained data.
 Tables partitioned by ingestion time are not supported when they require a

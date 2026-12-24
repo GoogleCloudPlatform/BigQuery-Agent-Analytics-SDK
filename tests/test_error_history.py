@@ -28,6 +28,8 @@ from types import SimpleNamespace
 
 from google.api_core import exceptions as gcp_exceptions
 from google.auth import exceptions as auth_exceptions
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 from google.cloud.bigquery.job.base import _error_result_to_exception
 import pytest
 
@@ -43,6 +45,8 @@ _FIRST = datetime(2026, 3, 3, tzinfo=timezone.utc)
 _LAST = datetime(2026, 3, 4, tzinfo=timezone.utc)
 _MINIMUM_BILLED = 10_485_760
 _MIB = 1_048_576
+_REAL_QUERY_JOB_CONFIG = bigquery.QueryJobConfig
+_REAL_SCALAR_QUERY_PARAMETER = bigquery.ScalarQueryParameter
 
 
 class _Config:
@@ -85,7 +89,7 @@ class _FakeBigQueryClient:
     self.dry_error = dry_error
     self.real_error = real_error
     self.calls = []
-    self.default_query_job_config = SimpleNamespace(
+    self.default_query_job_config = _Config(
         maximum_bytes_billed=default_limit,
         dry_run=default_dry_run,
     )
@@ -716,7 +720,9 @@ def test_example_identity_json_is_decoded_without_erasing_types():
   assert result.example_sessions[2].root_agent == {"name": "root"}
 
 
-@pytest.mark.parametrize("identity", ["not json", "[]", "null", 123])
+@pytest.mark.parametrize(
+    "identity", ["not json", "[]", "[1]", "1", "null", 123]
+)
 def test_bad_or_non_object_example_identity_is_defensive(identity):
   fake = _FakeBigQueryClient(rows=[_aggregate_row(example_sessions=[identity])])
 
@@ -759,7 +765,9 @@ def test_no_match_is_distinct_and_names_oldest_event_searched():
   assert result.status is client_module.ErrorHistoryStatus.NO_MATCH
   assert result.oldest_event_time == _OLDEST
   assert result.summary == (
-      "No matching error since 2026-03-02, the oldest event searched."
+      "No matching error in retained events for the searched window from "
+      "2026-03-01T00:00:00+00:00 to 2026-04-01T00:00:00+00:00; the "
+      "oldest event searched was 2026-03-02T00:00:00+00:00."
   )
 
 
@@ -1060,6 +1068,60 @@ def test_client_default_byte_limit_is_used_when_stricter_than_default():
   assert fake.calls[1][1].maximum_bytes_billed == client_limit
 
 
+def test_private_real_client_default_caps_execution_and_dry_run(monkeypatch):
+  client_limit = 20_000_000
+
+  class PublicDefaultUnavailable(bigquery.Client):
+
+    @property
+    def default_query_job_config(self):
+      return None
+
+    @default_query_job_config.setter
+    def default_query_job_config(self, value):
+      self._default_query_job_config = value
+
+    def query(self, query, job_config=None, **kwargs):
+      self.calls.append(job_config)
+      if job_config.dry_run:
+        return _Job(estimate=self.estimate)
+      return _Job(rows=[_aggregate_row()])
+
+  default = _REAL_QUERY_JOB_CONFIG(maximum_bytes_billed=client_limit)
+  real_client = PublicDefaultUnavailable(
+      project="project",
+      credentials=AnonymousCredentials(),
+      default_query_job_config=default,
+  )
+  real_client.calls = []
+  real_client.estimate = _MINIMUM_BILLED
+  monkeypatch.setattr(
+      client_module.bigquery, "QueryJobConfig", _REAL_QUERY_JOB_CONFIG
+  )
+  monkeypatch.setattr(
+      client_module.bigquery,
+      "ScalarQueryParameter",
+      _REAL_SCALAR_QUERY_PARAMETER,
+  )
+
+  result = _client(real_client).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.MATCH_FOUND
+  execution_config = real_client.calls[1]
+  assert execution_config.to_api_repr()["query"]["maximumBytesBilled"] == (
+      str(client_limit)
+  )
+
+  real_client.calls = []
+  real_client.estimate = client_limit + 1
+  result = _client(real_client).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.max_bytes_billed == client_limit
+  assert len(real_client.calls) == 1
+  assert real_client.calls[0].dry_run is True
+
+
 def test_caller_limit_is_capped_by_stricter_client_default():
   client_limit = 20_000_000
   fake = _FakeBigQueryClient(
@@ -1129,7 +1191,7 @@ def test_naive_datetimes_are_interpreted_as_utc(monkeypatch):
   assert result.end == _END
 
 
-def test_tzinfo_with_no_utc_offset_is_interpreted_as_utc():
+def test_tzinfo_with_no_utc_offset_is_interpreted_as_utc(monkeypatch):
   class NoOffset(tzinfo):
 
     def utcoffset(self, value):
@@ -1137,11 +1199,20 @@ def test_tzinfo_with_no_utc_offset_is_interpreted_as_utc():
 
   fake = _FakeBigQueryClient(rows=[_aggregate_row()])
 
-  result = _client(fake).error_history(
-      "needle",
-      start=datetime(2026, 3, 1, tzinfo=NoOffset()),
-      end=datetime(2026, 4, 1, tzinfo=NoOffset()),
-  )
+  if not hasattr(time, "tzset"):
+    pytest.skip("time.tzset is unavailable")
+  try:
+    with monkeypatch.context() as timezone_patch:
+      timezone_patch.setenv("TZ", "America/Los_Angeles")
+      time.tzset()
+      assert time.timezone != 0
+      result = _client(fake).error_history(
+          "needle",
+          start=datetime(2026, 3, 1, tzinfo=NoOffset()),
+          end=datetime(2026, 4, 1, tzinfo=NoOffset()),
+      )
+  finally:
+    time.tzset()
 
   assert result.start == _START
   assert result.end == _END
