@@ -1601,18 +1601,21 @@ bf_eval = BigFramesEvaluator(
     project_id="my-project",
     dataset_id="agent_analytics",
     endpoint="gemini-3.8-flash",
+    location="US",  # Optional; uses a dedicated session in this location
+    model_params={"generationConfig": {"temperature": 0}},
 )
 
-# Returns a BigFrames DataFrame with score + justification columns
+# Returns a BigFrames DataFrame with score, justification, and status columns
 df = bf_eval.evaluate_sessions(
     max_sessions=50,
     judge_prompt="Rate this agent session 1-10 for helpfulness.",
+    days=30,  # Optional positive-integer lookback window
 )
 
 print(df.head())
-# session_id  | score | justification
-# sess-001    | 8     | Accurate and helpful response...
-# sess-002    | 3     | Agent misunderstood the query...
+# session_id  | score | justification                         | status
+# sess-001    | 8     | Accurate and helpful response...      |
+# sess-002    | 3     | Agent misunderstood the query...      |
 ```
 
 ### Extract Session Facets as a DataFrame
@@ -1620,14 +1623,26 @@ print(df.head())
 ```python
 facets_df = bf_eval.extract_facets(
     session_ids=["sess-001", "sess-002", "sess-003"],
-    max_sessions=50,
+    days=30,
 )
 
 print(facets_df.columns.tolist())
 # ['session_id', 'goal_categories', 'outcome', 'satisfaction',
 #  'friction_types', 'session_type', 'agent_effectiveness',
-#  'primary_success', 'key_topics', 'summary']
+#  'primary_success', 'key_topics', 'summary', 'status']
 ```
+
+`session_ids` accepts any non-string iterable of strings. When IDs are supplied,
+`max_sessions` is ignored; when omitted, it limits the most recent sessions.
+`days` is an optional positive-integer lookback window; only events in that
+recent window are included. `location` must be a string or `None`, and
+`model_params` must be a mapping or `None`. An explicit location creates a
+dedicated session while preserving the other
+`bpd.options.bigquery` settings (frames read through that dedicated session
+cannot be combined or merged with frames from the default BigFrames session,
+even when both use the same location). Changing `location` or any forwarded
+BigFrames option replaces the dedicated session; frames created before and
+after that rebuild also cannot be combined or merged.
 
 ---
 
