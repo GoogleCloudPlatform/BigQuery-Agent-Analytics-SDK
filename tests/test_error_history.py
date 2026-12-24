@@ -1,0 +1,872 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline tests for the retained-history error lookup."""
+
+from dataclasses import FrozenInstanceError
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
+import json
+import random
+import sqlite3
+from types import SimpleNamespace
+
+from google.api_core import exceptions as gcp_exceptions
+import pytest
+
+import bigquery_agent_analytics
+from bigquery_agent_analytics.client import Client
+import bigquery_agent_analytics.client as client_module
+from bigquery_agent_analytics.seed_events import build_retail_returns_corpus
+
+_START = datetime(2026, 3, 1, tzinfo=timezone.utc)
+_END = datetime(2026, 4, 1, tzinfo=timezone.utc)
+_OLDEST = datetime(2026, 3, 2, tzinfo=timezone.utc)
+_FIRST = datetime(2026, 3, 3, tzinfo=timezone.utc)
+_LAST = datetime(2026, 3, 4, tzinfo=timezone.utc)
+_MINIMUM_BILLED = 10_485_760
+
+
+class _Config:
+
+  def __init__(self, **kwargs):
+    self.labels = kwargs.pop("labels", None)
+    self.maximum_bytes_billed = kwargs.pop("maximum_bytes_billed", None)
+    self.dry_run = kwargs.pop("dry_run", False)
+    for name, value in kwargs.items():
+      setattr(self, name, value)
+
+
+class _Job:
+
+  def __init__(self, *, estimate=0, rows=(), error=None):
+    self.total_bytes_processed = estimate
+    self._rows = rows
+    self._error = error
+
+  def result(self):
+    if self._error is not None:
+      raise self._error
+    return list(self._rows)
+
+
+class _FakeBigQueryClient:
+
+  def __init__(
+      self,
+      *,
+      estimate=100,
+      rows=(),
+      dry_error=None,
+      real_error=None,
+      default_limit=None,
+  ):
+    self.estimate = estimate
+    self.rows = rows
+    self.dry_error = dry_error
+    self.real_error = real_error
+    self.calls = []
+    self.default_query_job_config = (
+        SimpleNamespace(maximum_bytes_billed=default_limit)
+        if default_limit is not None
+        else None
+    )
+
+  def query(self, sql, job_config):
+    self.calls.append((sql, job_config))
+    if job_config.dry_run:
+      if self.dry_error is not None:
+        raise self.dry_error
+      return _Job(estimate=self.estimate)
+    return _Job(rows=self.rows, error=self.real_error)
+
+
+@pytest.fixture(autouse=True)
+def _plain_query_config(monkeypatch):
+  """Keep parameter assertions independent of BigQuery client versions."""
+
+  def parameter(name, type_, value):
+    return SimpleNamespace(name=name, type_=type_, value=value)
+
+  monkeypatch.setattr(client_module.bigquery, "QueryJobConfig", _Config)
+  monkeypatch.setattr(client_module.bigquery, "ScalarQueryParameter", parameter)
+
+
+def _aggregate_row(**overrides):
+  row = {
+      "oldest_event_time": _OLDEST,
+      "first_seen": _FIRST,
+      "last_seen": _LAST,
+      "session_count": 1,
+      "example_sessions": [
+          {
+              "session_id": "session-1",
+              "user_id": "user-1",
+              "root_agent_name": json.dumps("root-1"),
+              "experiment": json.dumps("experiment-1"),
+          }
+      ],
+  }
+  row.update(overrides)
+  return row
+
+
+def _client(fake):
+  return Client(
+      project_id="project",
+      dataset_id="dataset",
+      verify_schema=False,
+      bq_client=fake,
+  )
+
+
+def _parameters(config):
+  return {parameter.name: parameter for parameter in config.query_parameters}
+
+
+def test_error_history_types_are_exported_at_package_root():
+  assert (
+      bigquery_agent_analytics.ErrorHistoryResult
+      is client_module.ErrorHistoryResult
+  )
+  assert (
+      bigquery_agent_analytics.ErrorHistoryStatus
+      is client_module.ErrorHistoryStatus
+  )
+
+
+def _sqlite_error_history_query():
+  """Mechanically translate the shipped GoogleSQL for SQLite execution.
+
+  Each exact replacement is counted so a query edit fails loudly instead of
+  allowing this executable test to drift into a hand-written SQL copy. The
+  example ARRAY_AGG is dropped because SQLite has no ordered, limited array
+  aggregate; all filtering and identity/count aggregates remain shipped SQL.
+  """
+
+  query = client_module._ERROR_HISTORY_QUERY.format(
+      project="", dataset="", table="events"
+  )
+
+  def replace(old, new, expected=1):
+    nonlocal query
+    assert query.count(old) == expected, old
+    query = query.replace(old, new)
+
+  replace(
+      "NULLIF(\n"
+      "        TO_JSON_STRING(JSON_QUERY(attributes, "
+      "'$.root_agent_name')), 'null'\n"
+      "    )",
+      "NULLIF(json_quote(json_extract("
+      "attributes, '$.root_agent_name')), 'null')",
+  )
+  replace(
+      "NULLIF(\n"
+      "        TO_JSON_STRING(JSON_QUERY(attributes, "
+      "'$.experiment_id')), 'null'\n"
+      "    )",
+      "NULLIF(json_quote(json_extract("
+      "attributes, '$.experiment_id')), 'null')",
+  )
+  replace("STRPOS(error_message, @text)", "instr(error_message, @text)")
+  replace("JSON_VALUE(content, '$.tool')", "json_extract(content, '$.tool')")
+  replace(
+      "MIN(IF(is_match, timestamp, NULL))",
+      "MIN(CASE WHEN is_match THEN timestamp END)",
+  )
+  replace(
+      "MAX(IF(is_match, timestamp, NULL))",
+      "MAX(CASE WHEN is_match THEN timestamp END)",
+  )
+  replace(
+      "COUNT(\n"
+      "    DISTINCT IF(\n"
+      "      is_match,\n"
+      "      TO_JSON_STRING(\n"
+      "        STRUCT(session_id, user_id, root_agent_name, experiment)\n"
+      "      ),\n"
+      "      NULL\n"
+      "    )\n"
+      "  ) AS session_count",
+      "COUNT(DISTINCT CASE WHEN is_match THEN json_array(\n"
+      "    session_id, user_id, root_agent_name, experiment\n"
+      "  ) END) AS session_count",
+  )
+  replace(
+      ",\n"
+      "  ARRAY_AGG(\n"
+      "    DISTINCT IF(\n"
+      "      is_match,\n"
+      "      STRUCT(session_id, user_id, root_agent_name, experiment),\n"
+      "      NULL\n"
+      "    ) IGNORE NULLS\n"
+      "    LIMIT 3\n"
+      "  ) AS example_sessions",
+      "",
+  )
+  replace("`..events`", "events")
+  for name, expected in (("text", 1), ("tool", 2), ("start", 1), ("end", 1)):
+    replace(f"@{name}", f":{name}", expected)
+  return query
+
+
+def _execute_error_history(rows, text, tool, start, end):
+  """Execute the mechanically translated shipped query over seed rows."""
+
+  def timestamp(row):
+    value = row["timestamp"]
+    if isinstance(value, str):
+      return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value
+
+  connection = sqlite3.connect(":memory:")
+  connection.execute(
+      """
+      CREATE TABLE events (
+        timestamp TEXT,
+        session_id TEXT,
+        user_id TEXT,
+        content TEXT,
+        attributes TEXT,
+        error_message TEXT
+      )
+      """
+  )
+  connection.executemany(
+      "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
+      [
+          (
+              timestamp(row).isoformat(),
+              row["session_id"],
+              row["user_id"],
+              row["content"],
+              row["attributes"],
+              row["error_message"],
+          )
+          for row in rows
+      ],
+  )
+  connection.row_factory = sqlite3.Row
+  aggregate = connection.execute(
+      _sqlite_error_history_query(),
+      {
+          "text": text,
+          "tool": tool,
+          "start": start.isoformat(),
+          "end": end.isoformat(),
+      },
+  ).fetchone()
+  connection.close()
+  return dict(aggregate)
+
+
+class _SQLiteBigQueryClient(_FakeBigQueryClient):
+
+  def __init__(self, rows):
+    super().__init__()
+    self._event_rows = rows
+
+  def query(self, sql, job_config):
+    self.calls.append((sql, job_config))
+    if job_config.dry_run:
+      return _Job(estimate=self.estimate)
+    params = _parameters(job_config)
+    aggregate = _execute_error_history(
+        self._event_rows,
+        params["text"].value,
+        params["tool"].value,
+        params["start"].value,
+        params["end"].value,
+    )
+    for name in ("oldest_event_time", "first_seen", "last_seen"):
+      if aggregate[name] is not None:
+        aggregate[name] = datetime.fromisoformat(aggregate[name])
+    return _Job(rows=[aggregate])
+
+
+def test_literal_search_is_parameterized_and_keeps_wildcards_literal():
+  text = "legacy_crm_db%\\'private"
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  result = _client(fake).error_history(text, start=_START, end=_END)
+
+  sql, config = fake.calls[1]
+  assert result.status is client_module.ErrorHistoryStatus.MATCH_FOUND
+  assert "STRPOS(error_message, @text) > 0" in sql
+  assert "LIKE" not in sql
+  assert text not in sql
+  assert _parameters(config)["text"].value == text
+
+
+@pytest.mark.parametrize("text", ["O'Reilly", "雪☃", "x" * 10_000])
+def test_quotes_unicode_and_long_text_stay_in_parameters(text):
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  _client(fake).error_history(text, start=_START, end=_END)
+
+  sql, config = fake.calls[1]
+  assert text not in sql
+  assert _parameters(config)["text"].value == text
+
+
+def test_retail_returns_runs_shipped_sql_end_to_end_through_client():
+  now = datetime(2026, 3, 20, tzinfo=timezone.utc)
+  rows, _ = build_retail_returns_corpus(random.Random(99), now, 100)
+  carrier = next(
+      row
+      for row in rows
+      if row["error_message"] and "legacy_crm_db" in row["error_message"]
+  )
+  wildcard_only = dict(carrier)
+  wildcard_only["error_message"] = "legacyXcrm_db should not match"
+  wildcard_only["session_id"] = "wildcard-only"
+  all_rows = [wildcard_only, *rows]
+  with sqlite3.connect(":memory:") as connection:
+    old_like_would_match = connection.execute(
+        "SELECT ? LIKE ?",
+        (wildcard_only["error_message"], "%legacy_crm_db%"),
+    ).fetchone()[0]
+  assert old_like_would_match == 1
+  timestamps = [
+      datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
+      for row in all_rows
+  ]
+  start = min(timestamps) - timedelta(seconds=1)
+  end = now + timedelta(seconds=1)
+
+  matching_rows = [
+      row for row in rows if "legacy_crm_db" in (row["error_message"] or "")
+  ]
+  expected_sessions = {
+      (
+          row["session_id"],
+          row["user_id"],
+          json.dumps(
+              json.loads(row["attributes"]).get("root_agent_name"),
+              separators=(",", ":"),
+          ),
+          json.dumps(
+              json.loads(row["attributes"]).get("experiment_id"),
+              separators=(",", ":"),
+          ),
+      )
+      for row in matching_rows
+  }
+
+  result = _client(_SQLiteBigQueryClient(all_rows)).error_history(
+      "legacy_crm_db", start=start, end=end
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.MATCH_FOUND
+  assert result.session_count == len(expected_sessions)
+  assert result.first_seen == min(
+      datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
+      for row in matching_rows
+  )
+  assert result.last_seen == max(
+      datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
+      for row in matching_rows
+  )
+  assert result.oldest_event_time == min(timestamps)
+
+
+def test_oldest_event_is_aggregated_before_text_and_tool_filters():
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  _client(fake).error_history(
+      "needle", tool="inventory%_tool", start=_START, end=_END
+  )
+
+  sql = fake.calls[1][0]
+  period_where = sql.split("WHERE", 1)[1].split(")\nSELECT", 1)[0]
+  assert sql.count("FROM `project.dataset.agent_events`") == 1
+  assert "timestamp >= @start" in period_where
+  assert "timestamp < @end" in period_where
+  assert "STRPOS" not in period_where
+  assert "@tool" not in period_where
+  assert "MIN(timestamp) AS oldest_event_time" in sql
+
+
+def test_executable_translation_counts_full_null_safe_session_identity():
+  def row(
+      timestamp,
+      user_id,
+      root_agent=None,
+      experiment=None,
+      error_message="needle",
+  ):
+    return {
+        "timestamp": timestamp,
+        "session_id": "shared-session",
+        "user_id": user_id,
+        "content": "{}",
+        "attributes": json.dumps(
+            {
+                "root_agent_name": root_agent,
+                "experiment_id": experiment,
+            }
+        ),
+        "error_message": error_message,
+    }
+
+  rows = [
+      row(_FIRST, "user-1"),
+      row(_FIRST + timedelta(seconds=1), "user-1"),
+      row(_LAST, "user-2"),
+      row(_LAST + timedelta(seconds=1), "user-1", "root-2"),
+      row(
+          _LAST + timedelta(seconds=2),
+          "user-1",
+          None,
+          "experiment-2",
+      ),
+      {
+          "timestamp": _LAST + timedelta(seconds=3),
+          "session_id": None,
+          "user_id": None,
+          "content": "{}",
+          "attributes": "{}",
+          "error_message": "needle",
+      },
+  ]
+
+  result = _execute_error_history(rows, "needle", None, _START, _END)
+
+  assert result["session_count"] == 5
+
+
+def test_shipped_sql_keeps_json_typed_experiments_distinct():
+  rows = [
+      {
+          "timestamp": _FIRST + timedelta(seconds=index),
+          "session_id": "shared",
+          "user_id": "user",
+          "content": "{}",
+          "attributes": json.dumps({"experiment_id": experiment}),
+          "error_message": "needle",
+      }
+      for index, experiment in enumerate((1, "1", {"id": 1}, {"id": 2}))
+  ]
+
+  result = _execute_error_history(rows, "needle", None, _START, _END)
+
+  assert result["session_count"] == 4
+
+
+def test_executable_translation_matches_tool_exactly():
+  rows = [
+      {
+          "timestamp": _FIRST + timedelta(seconds=index),
+          "session_id": f"session-{index}",
+          "user_id": "user",
+          "content": json.dumps({"tool": tool}),
+          "attributes": "{}",
+          "error_message": "needle",
+      }
+      for index, tool in enumerate(("inventory%_tool", "inventoryX_tool"))
+  ]
+
+  result = _execute_error_history(
+      rows, "needle", "inventory%_tool", _START, _END
+  )
+
+  assert result["session_count"] == 1
+
+
+def test_match_result_carries_dates_count_examples_period_and_estimate():
+  examples = [
+      {
+          "session_id": f"session-{index}",
+          "user_id": f"user-{index}",
+          "root_agent_name": (json.dumps("root-0") if index == 0 else None),
+          "experiment": (json.dumps("experiment-0") if index == 0 else None),
+      }
+      for index in range(3)
+  ]
+  fake = _FakeBigQueryClient(
+      estimate=321,
+      rows=[_aggregate_row(session_count=3, example_sessions=examples)],
+  )
+
+  result = _client(fake).error_history(
+      "needle",
+      start=_START,
+      end=_END,
+      max_bytes_billed=_MINIMUM_BILLED + 500,
+  )
+
+  assert isinstance(result, client_module.ErrorHistoryResult)
+  assert result.status is client_module.ErrorHistoryStatus.MATCH_FOUND
+  assert result.first_seen == _FIRST
+  assert result.last_seen == _LAST
+  assert result.session_count == 3
+  assert len(result.example_sessions) == 3
+  assert result.example_sessions[0].session_id == "session-0"
+  assert result.example_sessions[0].root_agent == "root-0"
+  assert result.example_sessions[0].experiment == "experiment-0"
+  assert result.start == _START
+  assert result.end == _END
+  assert result.oldest_event_time == _OLDEST
+  assert result.bytes_estimate == 321
+  assert result.max_bytes_billed == _MINIMUM_BILLED + 500
+  assert "3 sessions" in result.summary
+  with pytest.raises(FrozenInstanceError):
+    result.session_count = 2
+
+
+def test_example_identity_json_is_decoded_without_erasing_types():
+  examples = [
+      {
+          "session_id": f"session-{index}",
+          "user_id": "user",
+          "root_agent_name": json.dumps(root),
+          "experiment": json.dumps(experiment),
+      }
+      for index, (root, experiment) in enumerate(
+          (("root", 1), ("root", "1"), ({"name": "root"}, {"id": 1}))
+      )
+  ]
+  fake = _FakeBigQueryClient(
+      rows=[_aggregate_row(session_count=3, example_sessions=examples)]
+  )
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert [example.experiment for example in result.example_sessions] == [
+      1,
+      "1",
+      {"id": 1},
+  ]
+  assert result.example_sessions[2].root_agent == {"name": "root"}
+
+
+def test_no_match_is_distinct_and_names_oldest_event_searched():
+  row = _aggregate_row(
+      first_seen=None,
+      last_seen=None,
+      session_count=0,
+      example_sessions=[],
+  )
+  fake = _FakeBigQueryClient(rows=[row])
+
+  result = _client(fake).error_history("absent", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.NO_MATCH
+  assert result.oldest_event_time == _OLDEST
+  assert result.summary == (
+      "No matching error since 2026-03-02, the oldest event searched."
+  )
+
+
+def test_empty_period_is_distinct_from_no_match():
+  row = _aggregate_row(
+      oldest_event_time=None,
+      first_seen=None,
+      last_seen=None,
+      session_count=0,
+      example_sessions=None,
+  )
+  fake = _FakeBigQueryClient(rows=[row])
+
+  result = _client(fake).error_history("absent", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.EMPTY_PERIOD
+  assert result.oldest_event_time is None
+  assert result.session_count == 0
+
+
+def test_scan_over_limit_is_distinct_and_never_runs_real_query():
+  fake = _FakeBigQueryClient(
+      estimate=_MINIMUM_BILLED + 1, rows=[_aggregate_row()]
+  )
+
+  result = _client(fake).error_history(
+      "needle", start=_START, end=_END, max_bytes_billed=_MINIMUM_BILLED
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.bytes_estimate == _MINIMUM_BILLED + 1
+  assert result.max_bytes_billed == _MINIMUM_BILLED
+  assert len(fake.calls) == 1
+  assert fake.calls[0][1].dry_run is True
+
+
+def test_minimum_bigquery_billing_is_used_for_dry_run_decision():
+  fake = _FakeBigQueryClient(estimate=1, rows=[_aggregate_row()])
+
+  result = _client(fake).error_history(
+      "needle",
+      start=_START,
+      end=_END,
+      max_bytes_billed=_MINIMUM_BILLED - 1,
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.bytes_estimate == 1
+  assert result.max_bytes_billed == _MINIMUM_BILLED - 1
+  assert str(_MINIMUM_BILLED) in result.summary
+  assert len(fake.calls) == 1
+
+
+def test_real_query_failure_is_a_distinct_result():
+  fake = _FakeBigQueryClient(real_error=RuntimeError("query broke"))
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.error == "query broke"
+  assert result.bytes_estimate == 100
+  assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        gcp_exceptions.BadRequest("Query exceeded bytesBilledLimitExceeded"),
+        gcp_exceptions.Forbidden(
+            "billing cap",
+            errors=[{"reason": "bytesBilledLimitExceeded"}],
+        ),
+    ],
+)
+def test_real_job_bytes_billed_error_maps_to_scan_over_limit(error):
+  fake = _FakeBigQueryClient(real_error=error)
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.error is None
+  assert result.max_bytes_billed == 1_000_000_000
+  assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        gcp_exceptions.BadRequest(
+            "billing cap",
+            errors=[{"reason": "bytesBilledLimitExceeded"}],
+        ),
+        gcp_exceptions.Forbidden(
+            "billing cap",
+            errors=[{"reason": "bytesBilledLimitExceeded"}],
+        ),
+    ],
+)
+def test_dry_run_client_limit_error_maps_to_scan_over_limit(error):
+  fake = _FakeBigQueryClient(default_limit=20_000_000, dry_error=error)
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.SCAN_OVER_LIMIT
+  assert result.error is None
+  assert result.bytes_estimate is None
+  assert result.max_bytes_billed == 20_000_000
+  assert result.summary == (
+      "BigQuery stopped the dry run because it exceeded the 20000000 byte "
+      "limit."
+  )
+  assert len(fake.calls) == 1
+  assert fake.calls[0][1].dry_run is True
+
+
+def test_dry_run_failure_is_a_distinct_result_and_stops():
+  fake = _FakeBigQueryClient(dry_error=RuntimeError("dry run broke"))
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.error == "dry run broke"
+  assert result.bytes_estimate is None
+  assert len(fake.calls) == 1
+
+
+def test_wildcard_events_table_is_rejected_before_dry_run():
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+  client = Client(
+      project_id="project",
+      dataset_id="dataset",
+      table_id="agent_events_*",
+      verify_schema=False,
+      bq_client=fake,
+  )
+
+  with pytest.raises(
+      ValueError,
+      match="events table .* must be one table name",
+  ):
+    client.error_history("needle", start=_START, end=_END)
+
+  assert fake.calls == []
+
+
+@pytest.mark.parametrize("text", ["", "  \t", None, 123])
+def test_empty_or_non_string_text_is_rejected(text):
+  fake = _FakeBigQueryClient()
+
+  with pytest.raises(ValueError, match="non-empty string"):
+    _client(fake).error_history(text)
+
+  assert fake.calls == []
+
+
+def test_tool_filter_reuses_view_expression_and_exact_parameter():
+  tool = "inventory%_lookup\\v2"
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  _client(fake).error_history(tool, tool=tool, start=_START, end=_END)
+
+  sql, config = fake.calls[1]
+  assert "JSON_VALUE(content, '$.tool') = @tool" in sql
+  assert tool not in sql
+  assert _parameters(config)["tool"].value == tool
+
+
+def test_real_query_has_same_maximum_bytes_billed_as_dry_run_guard():
+  fake = _FakeBigQueryClient(estimate=499, rows=[_aggregate_row()])
+
+  _client(fake).error_history(
+      "needle",
+      start=_START,
+      end=_END,
+      max_bytes_billed=_MINIMUM_BILLED + 500,
+  )
+
+  dry_config = fake.calls[0][1]
+  real_config = fake.calls[1][1]
+  assert dry_config.dry_run is True
+  assert dry_config.use_query_cache is False
+  assert dry_config.maximum_bytes_billed is None
+  assert real_config.use_query_cache is False
+  assert real_config.maximum_bytes_billed == _MINIMUM_BILLED + 500
+
+
+def test_client_default_byte_limit_is_used_when_stricter_than_default():
+  client_limit = 20_000_000
+  fake = _FakeBigQueryClient(
+      rows=[_aggregate_row()], default_limit=client_limit
+  )
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.max_bytes_billed == client_limit
+  assert fake.calls[1][1].maximum_bytes_billed == client_limit
+
+
+def test_caller_limit_is_capped_by_stricter_client_default():
+  client_limit = 20_000_000
+  fake = _FakeBigQueryClient(
+      rows=[_aggregate_row()], default_limit=client_limit
+  )
+
+  result = _client(fake).error_history(
+      "needle",
+      start=_START,
+      end=_END,
+      max_bytes_billed=40_000_000,
+  )
+
+  assert result.max_bytes_billed == client_limit
+  assert fake.calls[1][1].maximum_bytes_billed == client_limit
+
+
+def test_no_client_default_uses_one_gigabyte_limit():
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  result = _client(fake).error_history("needle", start=_START, end=_END)
+
+  assert result.max_bytes_billed == 1_000_000_000
+  assert fake.calls[1][1].maximum_bytes_billed == 1_000_000_000
+
+
+def test_start_defaults_to_fixed_utc_epoch():
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  result = _client(fake).error_history("needle", end=_END)
+
+  assert result.start == datetime(1970, 1, 1, tzinfo=timezone.utc)
+  config = fake.calls[0][1]
+  assert _parameters(config)["start"].value == result.start
+
+
+def test_end_defaults_to_current_utc_time():
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+  before = datetime.now(timezone.utc)
+
+  result = _client(fake).error_history("needle", start=_START)
+
+  after = datetime.now(timezone.utc)
+  assert before <= result.end <= after
+  assert result.end.tzinfo is timezone.utc
+
+
+def test_naive_datetimes_are_interpreted_as_utc():
+  fake = _FakeBigQueryClient(rows=[_aggregate_row()])
+
+  result = _client(fake).error_history(
+      "needle",
+      start=datetime(2026, 3, 1),
+      end=datetime(2026, 4, 1),
+  )
+
+  assert result.start == _START
+  assert result.end == _END
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (_START, _START),
+        (_END, _START),
+    ],
+)
+def test_invalid_period_order_is_rejected(start, end):
+  fake = _FakeBigQueryClient()
+
+  with pytest.raises(ValueError, match="start must be earlier"):
+    _client(fake).error_history("needle", start=start, end=end)
+
+  assert fake.calls == []
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+def test_non_datetime_period_bound_is_rejected(name):
+  fake = _FakeBigQueryClient()
+  kwargs = {name: "2026-03-01"}
+
+  with pytest.raises(ValueError, match=f"{name} must be a datetime"):
+    _client(fake).error_history("needle", **kwargs)
+
+  assert fake.calls == []
+
+
+def test_non_string_tool_is_rejected():
+  fake = _FakeBigQueryClient()
+
+  with pytest.raises(ValueError, match="tool must be"):
+    _client(fake).error_history("needle", tool=123)
+
+  assert fake.calls == []
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+def test_invalid_byte_limit_is_rejected(limit):
+  fake = _FakeBigQueryClient()
+
+  with pytest.raises(ValueError, match="positive integer"):
+    _client(fake).error_history("needle", max_bytes_billed=limit)
+
+  assert fake.calls == []
