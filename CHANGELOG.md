@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Embedding fallback and legacy failure reporting** — embedding indexes now
+  fall back to response text when summaries are blank, and legacy embedding
+  failures emit one summary warning while retaining per-row status metadata.
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
   validated, non-error classifications for configured metrics into
