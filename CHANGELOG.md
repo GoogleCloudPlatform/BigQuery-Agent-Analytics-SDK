@@ -188,12 +188,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored a row with NULL category, severity and action, and a failed call
   did the same. The call now passes `model_params` with
   `response_mime_type: application/json`, a response schema with the
-  category and severity values, and a larger output cap, and rows whose
-  `status` reports an error or whose result is NULL or blank (a blocked or
-  cut-off reply) are skipped; those errors stay in `agent_events`. The header and
-  README also list the `REGION` and `CONNECTION_ID` placeholders, the
-  same-location requirement and the global endpoint for regions such as
-  `asia-south1`, with a data-residency note.
+  category and severity values, `max_output_tokens: 8192` and
+  `thinking_level: LOW`. Rows whose `status` reports an error, whose result is
+  NULL or blank (a blocked or cut-off reply), or whose result does not satisfy
+  `SAFE.PARSE_JSON(classified.result) IS NOT NULL` are skipped; those errors
+  stay in `agent_events`. The header and README also list the `REGION` and
+  `CONNECTION_ID` placeholders, the same-location requirement and the global
+  endpoint for regions such as `asia-south1`, with a data-residency note.
 
 - **Embedding index keeps response-only events' text (#845)** —
   `EmbeddingSearchClient.build_embeddings_index()` kept events whose content
@@ -292,7 +293,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when `event_type` is blank) instead of the placeholder.
 - **Continuous query templates pass a start time to `APPENDS()`** — without
   one it starts at table creation, so the query failed to start on a table
-  older than the time travel window. The templates now start 10 minutes back.
+  older than the time travel window. All four templates now start at
+  `CURRENT_TIMESTAMP() - INTERVAL 1 SECOND`, which also gives dry runs and
+  normal analysis a positive-width range. To resume a stopped query, pass
+  `continuous_query_info.output_watermark` from `INFORMATION_SCHEMA.JOBS` as
+  the start time, as described in `deploy/continuous_queries/README.md`.
 - **`NativeAgentEventsRun.from_bigquery(session_ids=[])` returns an empty
   run** — an empty `session_ids` sequence was treated like `None`, omitting
   `WHERE session_id IN UNNEST(@session_ids)` and scanning the entire

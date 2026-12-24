@@ -77,7 +77,10 @@ SELECT
     )
   ) AS message
 FROM
-  APPENDS(TABLE `PROJECT.DATASET.agent_events`)
+  APPENDS(
+    TABLE `PROJECT.DATASET.agent_events`,
+    CURRENT_TIMESTAMP() - INTERVAL 1 SECOND
+  )
 WHERE
   -- Match the SDK's error semantics:
   -- *_ERROR events, status='ERROR', or a non-blank, non-placeholder
