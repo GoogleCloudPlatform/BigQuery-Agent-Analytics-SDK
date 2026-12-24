@@ -61,6 +61,18 @@
 --   );
 --
 -- Start the continuous query:
+--   By default, APPENDS starts one second before CURRENT_TIMESTAMP(), so only
+--   rows appended as the query starts are classified. To resume after a
+--   stopped query, replace only the
+--   APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND) start-timestamp
+--   argument below with a TIMESTAMP literal at or before the last successfully
+--   processed append (for example from
+--   INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark). Do not
+--   replace CURRENT_TIMESTAMP() AS analyzed_at. For example, use
+--   TIMESTAMP '2026-12-21 20:00:00+00'. The timestamp must remain inside the
+--   source table's time travel window. An overlap can reprocess rows, so use
+--   an idempotent sink or deduplicate after resuming from an earlier time.
+--
 --   bq query --use_legacy_sql=false --continuous=true \
 --     < realtime_error_analysis.sql
 
@@ -101,8 +113,8 @@ FROM
         ) AS prompt
       FROM APPENDS(
         TABLE `PROJECT.DATASET.agent_events`,
-        -- Start time: keep it inside the table's time travel window.
-        CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE
+        -- To resume, replace only this APPENDS start-timestamp argument.
+        CURRENT_TIMESTAMP() - INTERVAL 1 SECOND
       ) AS e
       WHERE
         ENDS_WITH(e.event_type, '_ERROR')
@@ -110,8 +122,8 @@ FROM
            ('', '<na>', 'nan', 'nat', 'none', 'null')
         OR e.status = 'ERROR'
     ),
-    -- Ask for JSON that matches the schema, with room for the model's
-    -- thinking tokens; the default 1024-token cap can cut the reply off.
+    -- Ask for JSON that matches the schema. Keep thinking_level LOW and
+    -- 8192 output tokens so thinking tokens do not truncate the JSON reply.
     STRUCT(
       '''{
         "generation_config": {
@@ -132,14 +144,18 @@ FROM
             },
             "required": ["category", "severity", "action"]
           },
-          "max_output_tokens": 8192
+          "max_output_tokens": 8192,
+          "thinking_config": {"thinking_level": "LOW"}
         }
       }''' AS model_params
     )
   ) AS classified
 -- A failed call returns an error in status and no result, and a blocked
--- or cut-off reply can succeed with a NULL or blank result; skip those
--- instead of storing a row with NULL category, severity and action
+-- or cut-off reply can succeed with a NULL, blank, or invalid/non-JSON result;
+-- skip those instead of storing a row with NULL category, severity and action
 -- (TRIM of a NULL result is NULL, so this also drops NULL results).
 -- Skipped errors stay in agent_events, which remains the system of record.
-WHERE classified.status = '' AND TRIM(classified.result) <> '';
+WHERE
+  classified.status = ''
+  AND TRIM(classified.result) <> ''
+  AND SAFE.PARSE_JSON(classified.result) IS NOT NULL;

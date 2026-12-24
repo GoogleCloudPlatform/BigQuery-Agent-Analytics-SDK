@@ -249,20 +249,21 @@ def test_cloud_bigtable_export_is_well_formed():
 
 
 @pytest.mark.parametrize(
-    "template",
-    [
-        "bigtable_dashboard.sql",
-        "pubsub_alerting.sql",
-        "realtime_error_analysis.sql",
-        "session_scoring.sql",
-    ],
+    "path",
+    _CONTINUOUS_QUERY_FILES,
 )
-def test_continuous_query_appends_has_start_timestamp(template):
-  # Without one, APPENDS starts at table creation, and the query fails to
-  # start once that is older than the time travel window.
-  sql = _read_required(_ROOT / "deploy" / "continuous_queries" / template)
+def test_continuous_query_appends_starts_one_second_before_current_timestamp(
+    path,
+):
+  # Keep every shipped query aligned with the README's first-run behavior.
+  sql = _read_required(_ROOT / path)
   code = _without_full_line_comments(sql)
-  assert re.search(r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,", code)
+  assert re.search(
+      r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,\s*CURRENT_TIMESTAMP\(\)\s*"
+      r"-\s*INTERVAL\s+1\s+SECOND\s*\)",
+      code,
+      re.IGNORECASE,
+  )
 
 
 def _extract_where_clause(sql):
@@ -453,13 +454,16 @@ def _assert_realtime_error_analysis(sql):
   args = _split_top_level_args(code[call.end() : close])
   assert len(args) >= 2, "AI.GENERATE_TEXT needs a model and a prompt query"
   _assert_generate_text_options(args[2:])
-  # A failed call leaves result empty and the error in status.
+  # A failed call leaves result empty and the error in status; a truncated
+  # response can be non-empty but invalid JSON.
   assert re.match(
       r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
-      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''\s*;",
+      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''"
+      r"\s+AND\s+SAFE\.PARSE_JSON\s*\(\s*classified\.result\s*\)"
+      r"\s+IS\s+NOT\s+NULL\s*;",
       code[close + 1 :],
       re.IGNORECASE,
-  ), "skip rows whose status reports a failed call or whose result is blank"
+  ), "skip failed, blank, or invalid-JSON generated results"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")
@@ -475,11 +479,10 @@ def _assert_realtime_error_analysis(sql):
       r"\(\s*SELECT\b", query, re.IGNORECASE
   ), "the second argument must be a query with a prompt column"
   columns = _output_columns(query)
-  for column in ("session_id", "timestamp", "error_message", "prompt"):
-    assert column in columns, f"input query drops {column}"
-  # AI.GENERATE_TEXT adds its own result and status columns.
-  for column in ("result", "status"):
-    assert column not in columns, f"input query must not project {column}"
+  assert columns == ["session_id", "timestamp", "error_message", "prompt"], (
+      "AI.GENERATE_TEXT input query has unexpected output columns: "
+      f"{columns}"
+  )
   _assert_prompt_uses_event_type(_prompt_expression(query))
   assert re.search(
       r"JSON_VALUE\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.result\s*,",
@@ -522,8 +525,8 @@ def _assert_generate_text_options(extra_args):
       "low",
   }
   assert properties["action"]["type"] == "STRING"
-  # Thinking tokens count against the cap; 1024 is the default.
-  assert config["max_output_tokens"] > 1024
+  assert config["max_output_tokens"] == 8192
+  assert config["thinking_config"] == {"thinking_level": "LOW"}
 
 
 def test_realtime_error_analysis_documents_connection_placeholders():
@@ -534,9 +537,84 @@ def test_realtime_error_analysis_documents_connection_placeholders():
         rf"(?m)^{placeholder}\s+—", header
     ), f"{placeholder} is not listed with the placeholders"
   assert "CONNECTION `PROJECT.REGION.CONNECTION_ID`" in header
-  assert "locations/global" in header, "show the global endpoint"
   readme = _read_required(path.parent / "README.md")
   assert "CONNECTION_ID" in readme
+  for documentation in (header, readme):
+    assert re.search(r"same\s+location", documentation, re.IGNORECASE)
+    assert "asia-south1" in documentation
+    assert "aiplatform.googleapis.com/v1/projects/PROJECT/locations/global" in (
+        documentation
+    )
+
+
+def test_realtime_error_analysis_documents_start_and_resume_timestamps():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  sql = _read_required(path)
+  code = _without_full_line_comments(sql)
+  assert re.search(
+      r"APPENDS\(\s*TABLE\s+`PROJECT\.DATASET\.agent_events`\s*,\s*"
+      r"CURRENT_TIMESTAMP\(\)\s*-\s*INTERVAL\s+1\s+SECOND\s*\)",
+      code,
+      re.IGNORECASE,
+  )
+  for documentation in (
+      _sql_comment_text(sql),
+      _read_required(path.parent / "README.md"),
+  ):
+    assert "resume" in documentation.lower()
+    assert re.search(r"TIMESTAMP\s+'[^']+'", documentation, re.IGNORECASE)
+    assert "time travel window" in documentation.lower()
+
+
+def test_resume_docs_target_only_appends_start_timestamp():
+  directory = _ROOT / "deploy" / "continuous_queries"
+  readme = _read_required(directory / "README.md")
+  realtime_header = _sql_comment_text(
+      _read_required(directory / "realtime_error_analysis.sql")
+  )
+  session_header = _sql_comment_text(
+      _read_required(directory / "session_scoring.sql")
+  )
+  realtime_code = _without_full_line_comments(
+      _read_required(directory / "realtime_error_analysis.sql")
+  )
+  session_code = _without_full_line_comments(
+      _read_required(directory / "session_scoring.sql")
+  )
+
+  for documentation in (readme, realtime_header, session_header):
+    assert (
+        "APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND)" in documentation
+    )
+    assert re.search(r"replace\s+only", documentation, re.IGNORECASE)
+    assert (
+        "INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark"
+        in documentation
+    )
+  assert re.search(
+      r"Do not replace\s+output\s+timestamps", readme, re.IGNORECASE
+  )
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in readme
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in readme
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_header
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in session_header
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_code
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in session_code
+  assert "MAX(analyzed_at)" in readme
+  assert "strip SQL comments" in readme
+  assert "exactly one executable occurrence" in readme
+  assert "`- INTERVAL 10 MINUTE`" in readme
+  assert "use `- INTERVAL 1 SECOND`" in readme
+
+
+def test_realtime_error_analysis_rejects_invalid_json_results():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  code = _without_full_line_comments(_read_required(path))
+  assert re.search(
+      r"SAFE\.PARSE_JSON\(\s*classified\.result\s*\)\s+IS\s+NOT\s+NULL",
+      code,
+      re.IGNORECASE,
+  )
 
 
 def _extract_udf_blocks(sql):
