@@ -2413,7 +2413,12 @@ class Client:
             sessions continue.
 
     Returns:
-        EvaluationReport with per-session and aggregate scores. When
+        EvaluationReport with per-session and aggregate scores. If a
+        BigQuery judge row reports an inference error, the session is
+        excluded from scoring. ``details["unevaluated_sessions"]`` maps
+        affected session IDs to criterion names. Criteria for a NULL
+        session ID are listed separately in ``details["null_session_errors"]``.
+        ``details["inference_errors"]`` counts all errored rows. When
         the API fallback expands one session into multiple identity/
         scope evaluation units, each ``SessionScore.details`` carries
         authoritative ``user_id``, ``root_agent_name``, and
@@ -2779,8 +2784,12 @@ class Client:
     results = list(self.bq_client.query(query, job_config=job_config).result())
 
     session_scores = []
+    row_errors = []
     for row in results:
       sid = row.get("session_id", "unknown")
+      if row.get("gen_status"):
+        row_errors.append(sid)
+        continue
       raw_score = row.get("score")
       justification = row.get("justification", "")
 
@@ -2803,11 +2812,14 @@ class Client:
           )
       )
 
-    return _build_report(
+    report = _build_report(
         evaluator_name=evaluator.name,
         dataset=f"{self._table_ref} WHERE {where}",
         session_scores=session_scores,
     )
+    if row_errors:
+      report.details["row_errors"] = row_errors
+    return report
 
   def _bqml_judge(
       self,
@@ -2849,8 +2861,12 @@ class Client:
     results = list(self.bq_client.query(query, job_config=job_config).result())
 
     session_scores = []
+    row_errors = []
     for row in results:
       sid = row.get("session_id", "unknown")
+      if row.get("gen_status"):
+        row_errors.append(sid)
+        continue
       eval_text = row.get("evaluation", "")
       parsed = _parse_json_from_text(eval_text or "")
 
@@ -2877,11 +2893,14 @@ class Client:
           )
       )
 
-    return _build_report(
+    report = _build_report(
         evaluator_name=evaluator.name,
         dataset=f"{self._table_ref} WHERE {where}",
         session_scores=session_scores,
     )
+    if row_errors:
+      report.details["row_errors"] = row_errors
+    return report
 
   def _api_judge(
       self,
@@ -4776,8 +4795,17 @@ def _merge_criterion_reports(
   # would silently overwrite one pass's scores with another's.
   session_data: dict[tuple, dict[str, Any]] = {}
 
+  # A failed inference on any criterion leaves the session unevaluated,
+  # even if another criterion returned a valid score for it.
+  unevaluated: dict[str | None, list[str]] = {}
+  for criterion, report in criterion_reports:
+    for sid in report.details.get("row_errors", []):
+      unevaluated.setdefault(sid, []).append(criterion.name)
+
   for criterion, report in criterion_reports:
     for ss in report.session_scores:
+      if ss.session_id in unevaluated:
+        continue
       key = (
           ss.session_id,
           ss.details.get("user_id"),
@@ -4816,11 +4844,18 @@ def _merge_criterion_reports(
         )
     )
 
-  return _build_report(
+  merged = _build_report(
       evaluator_name=evaluator_name,
       dataset=dataset,
       session_scores=session_scores,
   )
+  if unevaluated:
+    merged.details["inference_errors"] = sum(map(len, unevaluated.values()))
+    # JSON object keys cannot distinguish SQL NULL from the string "None".
+    if None in unevaluated:
+      merged.details["null_session_errors"] = unevaluated.pop(None)
+    merged.details["unevaluated_sessions"] = unevaluated
+  return merged
 
 
 # Sentinel: the row carries no SQL-side JSON_TYPE attestation (foreign

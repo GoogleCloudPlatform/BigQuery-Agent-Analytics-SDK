@@ -179,6 +179,13 @@ def run_evolution(
   if not os.path.isfile(skill_path):
     return {"error": f"SKILL.md not found in {skill_dir}"}
 
+  cached = _bottleneck_cache.get(os.path.abspath(quality_report_path))
+  if not targets and cached and cached.get("recommendation") == "none":
+    return {
+        "status": "refused",
+        "reason": cached.get("summary") or "No skill bottleneck detected.",
+    }
+
   # EVOLUTION_MAX_ROUNDS (set by main.py from --rounds) is BINDING here
   # too, per agent: the orchestrator cannot re-run evolution on the same
   # skill beyond the cap (a post-round quality report that re-measures

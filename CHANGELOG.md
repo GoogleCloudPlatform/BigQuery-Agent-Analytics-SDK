@@ -71,6 +71,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Hardened categorical evaluation parsing, report distributions, and config
+  validation (#1000)** — `build_categorical_report()` now counts only
+  validated, non-error classifications for configured metrics into
+  `category_distributions`, preventing unrecognized labels (including echoed
+  trusted judge context) from leaking into distributions or `summary()` and
+  avoiding `KeyError` on unconfigured metric results. `parse_classifications()`
+  now handles non-string `raw_json`, catches `RecursionError` on deeply nested
+  JSON, ignores non-string/unhashable `metric_name` entries, stops coercing
+  `null`/boolean/numeric `category` values via `str(...)` into valid labels,
+  and handles non-string `category` or `justification` values without raising
+  `ValidationError`. `CategoricalMetricCategory`, `CategoricalMetricDefinition`,
+  and `CategoricalEvaluationConfig` now reject blank names, duplicate metric or
+  case-insensitive category names, configs with empty `metrics` or
+  empty-category metrics, boolean numeric options, and non-finite or negative
+  `temperature` values.
+- **`gm import-dataplex-glossary` names the term and location of a
+  failed entry-link lookup (#833)** — A client failure or an unreadable
+  page during `LookupEntryLinks` was reported without the term, which is
+  hard to trace on a large glossary. Client and page errors now start
+  with `Dataplex LookupEntryLinks for term '<term resource name>' in
+  location '<location>'`, like the existing per-term limit error, without
+  adding the request's page token. The client's exception text is kept
+  as is, it stays the cause, and the permission or credentials hint is
+  kept.
+
+- **`PerformanceEvaluator` rubric names (#991)** — A custom metric can
+  no longer fill in for a failed rubric and skew multi-trial averages.
+  With `use_llm_judge=False`, a custom metric can still use a registered
+  rubric's name without inheriting its threshold. `add_rubric` raises
+  `ValueError` if the same name is registered twice.
+
+- **LLM judge row errors (#769)** — If `AI.GENERATE` or
+  `ML.GENERATE_TEXT` reports an inference error for a session, the judge
+  excludes the entire session from `total_sessions`, `pass_rate` and score
+  averages, even if another criterion failed its threshold. Strict mode
+  counts these errors separately from `parse_errors`. Both `evaluate` and
+  `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
+
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
   model, the evaluation uses and records that model even if the client

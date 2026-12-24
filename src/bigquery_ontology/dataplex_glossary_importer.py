@@ -1670,6 +1670,36 @@ def _read_entry_links(
   return links
 
 
+_LOOKUP_ERROR_PREFIX = "Dataplex LookupEntryLinks "
+
+
+def _lookup_with_context(
+    term_name: str, location: str, read: Callable[[], list[Any]]
+) -> list[Any]:
+  """Run one term's lookup in one location, naming both in any failure.
+
+  On a glossary with many terms, an error that names only the operation
+  can't be traced to a lookup, so the term's resource name and the
+  location searched follow the operation name (never the page token). A
+  client failure keeps its exception as the cause and its permission or
+  credentials hint. A page that can't be read, raised here as
+  ``DataplexImportError``, is raised again with the same context.
+  """
+  context = f"for term {term_name!r} in location {location!r}"
+  try:
+    return _call_api(f"LookupEntryLinks {context}", read)
+  except DataplexImportError as exc:
+    message = str(exc)
+    if not message.startswith(_LOOKUP_ERROR_PREFIX) or message.startswith(
+        _LOOKUP_ERROR_PREFIX + context
+    ):
+      raise
+    raise DataplexImportError(
+        f"{_LOOKUP_ERROR_PREFIX}{context} "
+        f"{message[len(_LOOKUP_ERROR_PREFIX):]}"
+    ) from exc
+
+
 def _lookup_term_links(
     catalog_client: Any,
     glossary: _GlossaryRef,
@@ -1709,8 +1739,9 @@ def _lookup_term_links(
           "entry_link_types": list(link_types),
           "page_size": page_size,
       }
-      found = _call_api(
-          "LookupEntryLinks",
+      found = _lookup_with_context(
+          term_name,
+          location,
           functools.partial(
               _read_entry_links, catalog_client, request, max_links_per_term + 1
           ),

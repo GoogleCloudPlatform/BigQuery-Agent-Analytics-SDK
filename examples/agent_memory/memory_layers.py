@@ -368,8 +368,22 @@ def _ordered_spans(trace: Trace) -> list[Span]:
   return sorted(trace.spans, key=lambda span: span.timestamp)
 
 
+def span_content(span: Optional[Span]) -> Mapping[str, Any]:
+  """A row's content if it is a JSON object, else an empty mapping.
+
+  The loader keeps a decoded JSON answer as it is, so ``content`` can be a
+  boolean, number, string or list (an ``AGENT_RESPONSE`` of ``false`` or
+  ``["sku-1"]``). The readers here look up keys, so any other value reads
+  as having none of them.
+  """
+  content = span.content if span is not None else None
+  return content if isinstance(content, Mapping) else {}
+
+
 def _user_text(span: Span) -> Optional[str]:
-  text = span.content.get("text_summary") or span.content.get("text")
+  text = span_content(span).get("text_summary") or span_content(span).get(
+      "text"
+  )
   return text if isinstance(text, str) and text else None
 
 
@@ -397,7 +411,7 @@ def row_error(span: Span) -> Optional[str]:
   if span.is_error:
     return span.error_message or span.event_type
   if span.event_type == "TOOL_COMPLETED":
-    return tool_result_error(span.content.get("result"))
+    return tool_result_error(span_content(span).get("result"))
   return None
 
 
@@ -533,7 +547,7 @@ def response_parts(
 
 
 def _usage_total(span: Span) -> int:
-  usage = span.content.get("usage")
+  usage = span_content(span).get("usage")
   if isinstance(usage, dict) and isinstance(usage.get("total"), int):
     return usage["total"]
   return 0
@@ -579,7 +593,7 @@ def model_calls(spans: list[Span]) -> list[ModelCall]:
     # Tools it asked for: TOOL_STARTING rows before the next model call.
     upto = next((i for i in firsts if i > last), len(spans))
     executed = [
-        span.content.get("tool") or "unknown"
+        span_content(span).get("tool") or "unknown"
         for span in spans[last + 1 : upto]
         if span.event_type == "TOOL_STARTING"
     ]
@@ -589,7 +603,7 @@ def model_calls(spans: list[Span]) -> list[ModelCall]:
       sources = terminal or responses[-1:]
       for span in sources:
         found, asked = response_parts(
-            span.content.get("response"),
+            span_content(span).get("response"),
             executed if len(sources) == 1 else None,
         )
         texts += [text for text in found if text not in texts]
@@ -598,7 +612,7 @@ def model_calls(spans: list[Span]) -> list[ModelCall]:
       # Fragments are deltas: join them, but do not call them an answer.
       fragments = []
       for span in responses:
-        found, asked = response_parts(span.content.get("response"))
+        found, asked = response_parts(span_content(span).get("response"))
         fragments += found
         called += asked
       texts = ["".join(fragments)] if fragments else []
@@ -679,16 +693,23 @@ def _session_trace(traces: list[Trace], session_id: str) -> Trace:
   return matches[0]
 
 
+def _call_args(content: Mapping[str, Any]) -> dict[str, Any]:
+  """A tool row's ``args`` if they are a JSON object, else none."""
+  args = content.get("args")
+  return dict(args) if isinstance(args, Mapping) else {}
+
+
 def _tool_call(session_id: str, start: Optional[Span], end: Span) -> ToolCall:
-  start_content = start.content if start is not None else {}
-  tool = end.content.get("tool") or start_content.get("tool") or "unknown"
-  arguments = start_content.get("args") or end.content.get("args") or {}
+  start_content = span_content(start)
+  end_content = span_content(end)
+  tool = end_content.get("tool") or start_content.get("tool") or "unknown"
+  arguments = _call_args(start_content) or _call_args(end_content)
   error = row_error(end)
   # An error row has no result; a result that reports an error is kept.
-  result = None if end.is_error else end.content.get("result")
+  result = None if end.is_error else end_content.get("result")
   return ToolCall(
       tool_name=tool,
-      arguments=dict(arguments),
+      arguments=arguments,
       result=result,
       status="error" if error is not None else "success",
       duration_ms=end.latency_ms,
@@ -701,8 +722,8 @@ def _tool_call(session_id: str, start: Optional[Span], end: Span) -> ToolCall:
 
 def _pending_call(session_id: str, start: Span) -> ToolCall:
   return ToolCall(
-      tool_name=start.content.get("tool") or "unknown",
-      arguments=dict(start.content.get("args") or {}),
+      tool_name=span_content(start).get("tool") or "unknown",
+      arguments=_call_args(span_content(start)),
       result=None,
       status="pending",
       duration_ms=None,
@@ -762,13 +783,13 @@ def _reasoning_trace(
       drafts.append(_StepDraft(" ".join(call.texts) or None, action))
     elif span.event_type == "TOOL_STARTING":
       if not drafts:
-        tool = span.content.get("tool") or "unknown"
+        tool = span_content(span).get("tool") or "unknown"
         drafts.append(_StepDraft(None, f"call: {tool}"))
-      key = span.span_id or span.content.get("tool")
+      key = span.span_id or span_content(span).get("tool")
       open_calls[key] = (len(drafts) - 1, len(drafts[-1].calls), span)
       drafts[-1].calls.append(_pending_call(trace.session_id, span))
     elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-      key = span.span_id or span.content.get("tool")
+      key = span.span_id or span_content(span).get("tool")
       if key in open_calls:
         step_index, call_index, start = open_calls.pop(key)
         drafts[step_index].calls[call_index] = _tool_call(
@@ -1002,7 +1023,7 @@ class LongTermMemory:
       for span in _ordered_spans(trace):
         if span.event_type != "TOOL_STARTING":
           continue
-        args = span.content.get("args")
+        args = span_content(span).get("args")
         if not isinstance(args, dict):
           continue
         for argument, entity_type in self._entity_args.items():
@@ -1012,7 +1033,7 @@ class LongTermMemory:
             names.setdefault(key, (value.strip(), entity_type))
             mentions.setdefault(key, []).append(
                 EntityMention(
-                    tool_name=span.content.get("tool") or "unknown",
+                    tool_name=span_content(span).get("tool") or "unknown",
                     argument=argument,
                     session_id=trace.session_id,
                     span_id=span.span_id,
