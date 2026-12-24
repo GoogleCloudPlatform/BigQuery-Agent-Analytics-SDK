@@ -144,6 +144,38 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return n;
 }
 
+// Keep agent selector construction in one place so a share-link agent can be
+// shown before dashboard data arrives, then cleanly replaced by the server's
+// authoritative option list. A selected value outside `agents` is temporary.
+export function setAgentSelectOptions(select: HTMLSelectElement, agents: string[], selected: string): void {
+  select.replaceChildren();
+  const all = el("option", undefined, "All agents");
+  all.value = "";
+  select.appendChild(all);
+  for (const agent of agents) {
+    const option = el("option", undefined, agent);
+    option.value = agent;
+    select.appendChild(option);
+  }
+  if (selected && !agents.includes(selected)) {
+    const pending = el("option", undefined, selected);
+    pending.value = selected;
+    select.appendChild(pending);
+  }
+  select.value = selected;
+}
+
+// Query arguments deliberately omit an unresolved standalone window so the
+// HTTP endpoint, rather than the UI's display preset, applies its configured
+// default.
+export function timeRangeArgument(hours: number | null): { time_range_hours?: number } {
+  return hours == null ? {} : { time_range_hours: hours };
+}
+
+export function resolveStandaloneTimeRange(rangeTouched: boolean, hasData: boolean, hours: number): number | null {
+  return rangeTouched || hasData ? hours : null;
+}
+
 const NS = "http://www.w3.org/2000/svg";
 export function svgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
@@ -889,4 +921,3 @@ export function renderAskExchangeCard(ex: AskResult, onFollowup: (question: stri
   }
   return card;
 }
-
