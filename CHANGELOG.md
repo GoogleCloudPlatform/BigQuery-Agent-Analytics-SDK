@@ -327,9 +327,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   materialize `session_id` together with the struct returned by
   `bigframes.bigquery.ai.generate()` via `.cache()` before unpacking with
   `.struct.explode()` (so `AI.GENERATE` runs once per session), normalize and
-  forward `connection_id`, and select explicit output columns (omitting
-  `full_response` and `status`; in `extract_facets()`, failed rows surface
-  as `NULL` for scalar facets and `[]` for `ARRAY` facets). (#857)
+  forward `connection_id`, `model_params`, and `location`, and retain `status`
+  while omitting `full_response`. Both methods accept a positive `days` window,
+  validate identifiers and positive whole-number limits, order default selection
+  by the latest event, and use all supported content fallbacks. Explicit facet
+  session IDs are escaped and are no longer truncated by `max_sessions`. (#857)
 - `Span.from_bigquery_row` and `TraceEvent.from_bigquery_row` convert NumPy
   dictionary keys in `content` and decode JSON from zero-dimensional NumPy
   string arrays in `content` and `attributes`. Non-object JSON and non-text or
