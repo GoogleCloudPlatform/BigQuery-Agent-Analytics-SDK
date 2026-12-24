@@ -24,11 +24,14 @@ from __future__ import annotations
 import copy
 import dataclasses
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import random
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -204,6 +207,1029 @@ def test_trace_timeline_pairs_rows_without_a_span_id_or_an_object(
       for row in trace["timeline"]
       if row["kind"] == "tool"
   ] == [("search_hotels", "error"), ("unknown", "success")]
+
+
+def _overlapping_saves(fixture):
+  """inv-101's two save_preference calls, overlapping and without span ids."""
+  rows = copy.deepcopy(fixture.rows)
+  for row in rows:
+    if row["span_id"] in ("sp-101-tool-1", "sp-101-tool-2"):
+      if row["span_id"] == "sp-101-tool-2" and (
+          row["event_type"] == "TOOL_STARTING"
+      ):
+        row["timestamp"] = _at(2026, 9, 28, 17, 0, 1, 510000)
+      row["span_id"] = None
+  return rows
+
+
+def test_overlapping_calls_of_one_tool_without_span_ids_pair_in_order(
+    fixture,
+):
+  # Two save_preference calls of one model turn run side by side and their
+  # rows carry no span id, so both pair by tool name. Each completion goes
+  # to the earliest start still open: neither start is overwritten, left
+  # pending, or shown again as a call of its own.
+  rows = _overlapping_saves(fixture)
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+
+  first = trace["steps"][0]
+  assert [
+      (call["arguments"].get("key"), call["status"], call["result"])
+      for call in first["tool_calls"]
+  ] == [
+      ("diet", "success", '{"status": "saved", "key": "diet"}'),
+      ("seat", "success", '{"status": "saved", "key": "seat"}'),
+  ]
+  # Each timeline row keeps its own start with the completion it paired
+  # with: the earliest start takes the first completion.
+  assert [
+      (row["label"], row["start_ms"], row["end_ms"], row["detail"])
+      for row in trace["timeline"]
+      if row["kind"] == "tool"
+  ][:2] == [
+      ("save_preference", 1500.0, 1530.0, '{"status": "saved", "key": "diet"}'),
+      ("save_preference", 1510.0, 1580.0, '{"status": "saved", "key": "seat"}'),
+  ]
+
+
+def test_an_overlapping_call_that_fails_first_keeps_its_own_failure(fixture):
+  # The second save_preference call fails before the first one finishes.
+  # The error row repeats the failed call's arguments, so it closes that
+  # call, not the oldest one, and the later completion goes to the first.
+  rows = _overlapping_saves(fixture)
+  first_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "diet")
+  second_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "seat")
+  second_done.update(
+      event_type="TOOL_ERROR",
+      timestamp=_at(2026, 9, 28, 17, 0, 1, 520000),
+      status="ERROR",
+      error_message="ValueError: seat",
+      content={
+          "tool": "save_preference",
+          "args": {"key": "seat", "value": "window"},
+          "tool_origin": "LOCAL",
+      },
+  )
+  rows.remove(second_done)
+  rows.insert(rows.index(first_done), second_done)
+  memory = _memory(rows)
+  export = export_memory.build_user_export(memory)
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+
+  assert [
+      (call["arguments"].get("key"), call["status"], call["error"])
+      for call in trace["steps"][0]["tool_calls"]
+  ] == [("diet", "success", None), ("seat", "error", "ValueError: seat")]
+  assert [
+      (row["start_ms"], row["end_ms"], row["status"])
+      for row in trace["timeline"]
+      if row["label"] == "save_preference"
+  ] == [(1500.0, 1530.0, "success"), (1510.0, 1520.0, "error")]
+  (stats,) = memory.reasoning.get_tool_stats("save_preference")
+  assert stats.last_failure.arguments == {"key": "seat", "value": "window"}
+
+
+def test_a_slow_call_that_fails_after_a_faster_one_keeps_its_own_failure(
+    fixture,
+):
+  # The second save_preference call completes first, without arguments,
+  # and then the first call fails with its own arguments. The completion
+  # must not take the first call's start: the error names that call, so
+  # the completion goes to the second one.
+  rows = _overlapping_saves(fixture)
+  first_start = _row_where(rows, "save_preference", "TOOL_STARTING", "diet")
+  first_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "diet")
+  second_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "seat")
+  diet_args = dict(first_start["content"]["args"])
+  second_done["timestamp"] = _at(2026, 9, 28, 17, 0, 1, 520000)
+  first_done.update(
+      event_type="TOOL_ERROR",
+      timestamp=_at(2026, 9, 28, 17, 0, 1, 580000),
+      status="ERROR",
+      error_message="ValueError: diet",
+      content={
+          "tool": "save_preference",
+          "args": diet_args,
+          "tool_origin": "LOCAL",
+      },
+  )
+  rows.remove(first_done)
+  rows.insert(rows.index(second_done) + 1, first_done)
+  memory = _memory(rows)
+  export = export_memory.build_user_export(memory)
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+
+  assert [
+      (call["arguments"].get("key"), call["status"], call["error"])
+      for call in trace["steps"][0]["tool_calls"]
+  ] == [("diet", "error", "ValueError: diet"), ("seat", "success", None)]
+  assert trace["steps"][0]["tool_calls"][1]["result"] == (
+      '{"status": "saved", "key": "seat"}'
+  )
+  assert [
+      (row["start_ms"], row["end_ms"], row["status"])
+      for row in trace["timeline"]
+      if row["label"] == "save_preference"
+  ] == [(1500.0, 1580.0, "error"), (1510.0, 1520.0, "success")]
+  (stats,) = memory.reasoning.get_tool_stats("save_preference")
+  assert stats.last_failure.arguments == diet_args
+
+
+def test_an_error_closes_the_first_of_several_calls_with_its_arguments(
+    fixture,
+):
+  # Two of three open calls share arguments. An error with those arguments
+  # closes the first of the two, not the unrelated oldest call.
+  rows = _overlapping_saves(fixture)
+  second_start = _row_where(rows, "save_preference", "TOOL_STARTING", "seat")
+  first_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "diet")
+  third_start = copy.deepcopy(second_start)
+  third_start["timestamp"] = _at(2026, 9, 28, 17, 0, 1, 515000)
+  rows.insert(rows.index(second_start) + 1, third_start)
+  error = copy.deepcopy(first_done)
+  error.update(
+      event_type="TOOL_ERROR",
+      timestamp=_at(2026, 9, 28, 17, 0, 1, 520000),
+      status="ERROR",
+      error_message="ValueError: seat",
+      content={
+          "tool": "save_preference",
+          "args": dict(second_start["content"]["args"]),
+          "tool_origin": "LOCAL",
+      },
+  )
+  rows.insert(rows.index(first_done), error)
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+
+  assert [
+      (row["start_ms"], row["end_ms"], row["status"])
+      for row in trace["timeline"]
+      if row["label"] == "save_preference"
+  ] == [
+      (1500.0, 1530.0, "success"),
+      (1510.0, 1520.0, "error"),
+      (1515.0, 1580.0, "success"),
+  ]
+
+
+def test_an_error_with_empty_arguments_closes_the_call_without_any(fixture):
+  # An explicit empty argument object still names a call: the one started
+  # with no arguments, not the oldest open call.
+  rows = _overlapping_saves(fixture)
+  second_start = _row_where(rows, "save_preference", "TOOL_STARTING", "seat")
+  first_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "diet")
+  second_done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "seat")
+  second_start["content"]["args"] = {}
+  second_done.update(
+      event_type="TOOL_ERROR",
+      timestamp=_at(2026, 9, 28, 17, 0, 1, 520000),
+      status="ERROR",
+      error_message="ValueError: no key",
+      content={"tool": "save_preference", "args": {}, "tool_origin": "LOCAL"},
+  )
+  rows.remove(second_done)
+  rows.insert(rows.index(first_done), second_done)
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+
+  assert [
+      (row["start_ms"], row["end_ms"], row["status"])
+      for row in trace["timeline"]
+      if row["label"] == "save_preference"
+  ] == [(1500.0, 1530.0, "success"), (1510.0, 1520.0, "error")]
+
+
+def test_a_completion_after_the_open_calls_are_drained_stands_alone(fixture):
+  # A second completion for a tool whose one open call already closed has
+  # nothing left to pair with: it is shown as a call of its own.
+  rows = _overlapping_saves(fixture)
+  start = _row_where(rows, "save_preference", "TOOL_STARTING", "seat")
+  rows.remove(start)
+  export = export_memory.build_user_export(_memory(rows))
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+
+  assert [
+      (row["start_ms"], row["end_ms"], row["status"])
+      for row in trace["timeline"]
+      if row["label"] == "save_preference"
+  ] == [(1500.0, 1530.0, "success"), (1580.0, 1580.0, "success")]
+  assert [
+      call["arguments"].get("key") for call in trace["steps"][0]["tool_calls"]
+  ] == ["diet", None]
+
+
+def _tool_rows(*rows):
+  """Tool rows without span ids for ``pair_tool_rows``.
+
+  Each row is ``(event_type, args)`` or ``(event_type, args, tool)``; an
+  ``args`` of ``None`` leaves the key out of the content.
+  """
+  spans = []
+  for event_type, args, *tool in rows:
+    content = {"tool": tool[0] if tool else "save_preference"}
+    if args is not None:
+      content["args"] = args
+    spans.append(
+        SimpleNamespace(event_type=event_type, span_id=None, content=content)
+    )
+  return spans
+
+
+A, B, C = {"k": "A"}, {"k": "B"}, {"k": "C"}
+
+
+def test_an_error_match_never_starves_an_earlier_completion():
+  # Call 0 completes (row 2) while call 1 is still open, so the group stays
+  # open. The error naming A must take the later A start (row 3), not row
+  # 0, or the completion is left with no start and row 3 looks pending.
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_STARTING", B),
+          ("TOOL_COMPLETED", None),
+          ("TOOL_STARTING", A),
+          ("TOOL_ERROR", A),
+          ("TOOL_ERROR", B),
+      )
+  )
+  assert pairs == {2: 0, 4: 3, 5: 1}
+
+
+def test_completions_close_the_calls_an_early_error_leaves_in_order():
+  # C fails first and names itself; the two plain completions then close
+  # A and B in order, not swapped.
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_STARTING", B),
+          ("TOOL_STARTING", C),
+          ("TOOL_ERROR", C),
+          ("TOOL_COMPLETED", None),
+          ("TOOL_COMPLETED", None),
+      )
+  )
+  assert pairs == {3: 2, 4: 0, 5: 1}
+
+
+def test_completions_close_the_calls_a_late_error_leaves_in_order():
+  # A fails last and names itself; the earlier completions close B and C.
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_STARTING", B),
+          ("TOOL_STARTING", C),
+          ("TOOL_COMPLETED", None),
+          ("TOOL_COMPLETED", None),
+          ("TOOL_ERROR", A),
+      )
+  )
+  assert pairs == {3: 1, 4: 2, 5: 0}
+
+
+def test_a_cut_off_group_closes_the_oldest_call_left():
+  # The rows stop after C's error and one completion: that completion
+  # closes A, and B is the call still pending.
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_STARTING", B),
+          ("TOOL_STARTING", C),
+          ("TOOL_ERROR", C),
+          ("TOOL_COMPLETED", None),
+      )
+  )
+  assert pairs == {3: 2, 4: 0}
+
+
+def test_overlapping_calls_of_two_tools_pair_by_tool_name():
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A, "search"),
+          ("TOOL_STARTING", B, "save"),
+          ("TOOL_COMPLETED", None, "save"),
+          ("TOOL_COMPLETED", None, "search"),
+      )
+  )
+  assert pairs == {2: 1, 3: 0}
+
+
+def test_a_retry_that_fails_with_the_same_arguments_closes_the_retry():
+  # The first call ends before the retry starts, so each closes its own.
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_COMPLETED", None),
+          ("TOOL_STARTING", A),
+          ("TOOL_ERROR", A),
+      )
+  )
+  assert pairs == {1: 0, 3: 2}
+
+
+def test_a_call_still_running_at_the_end_stays_pending():
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_STARTING", B),
+          ("TOOL_COMPLETED", None),
+      )
+  )
+  # The oldest call takes the completion; row 1 is left pending.
+  assert pairs == {2: 0}
+
+
+def test_an_error_never_closes_a_call_that_starts_after_it():
+  # The error names B, but B only starts after it, so it closes an earlier
+  # call and B's start goes to a later completion.
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", A),
+          ("TOOL_STARTING", A),
+          ("TOOL_ERROR", B),
+          ("TOOL_STARTING", B),
+          ("TOOL_COMPLETED", None),
+          ("TOOL_COMPLETED", None),
+      )
+  )
+  assert pairs == {2: 0, 4: 1, 5: 3}
+
+
+def _best_pairing_score(spans):
+  """(pairs, argument matches) of the best pairing, by trying them all."""
+  starts = [i for i, s in enumerate(spans) if s.event_type == "TOOL_STARTING"]
+  ends = [i for i, s in enumerate(spans) if s.event_type != "TOOL_STARTING"]
+
+  def search(j, used):
+    if j == len(ends):
+      return (0, 0)
+    end = ends[j]
+    best = search(j + 1, used)
+    for start in starts:
+      if start < end and start not in used:
+        pairs, matches = search(j + 1, used | {start})
+        same = memory_layers._same_args(
+            spans[end].content.get("args"), spans[start]
+        )
+        best = max(best, (pairs + 1, matches + same))
+    return best
+
+  return search(0, frozenset())
+
+
+def _one_overlapping_group(spans):
+  """Whether every end row but the last arrives with more calls open."""
+  open_calls = 0
+  for index, span in enumerate(spans):
+    if span.event_type == "TOOL_STARTING":
+      open_calls += 1
+      continue
+    open_calls -= 1
+    if open_calls < 0 or (open_calls == 0 and index < len(spans) - 1):
+      return False
+  return True
+
+
+def test_tool_rows_pair_as_well_as_any_pairing_could():
+  # Random overlapping calls of one tool without span ids: pair_tool_rows
+  # must close only earlier calls, each at most once, and reach the most
+  # pairs and then the most argument matches that any pairing reaches.
+  rng = random.Random(1027)
+  choices = [
+      ("TOOL_STARTING", A),
+      ("TOOL_STARTING", B),
+      ("TOOL_STARTING", {}),
+      ("TOOL_STARTING", None),
+      ("TOOL_COMPLETED", None),
+      ("TOOL_ERROR", A),
+      ("TOOL_ERROR", B),
+      ("TOOL_ERROR", {}),
+  ]
+  checked = 0
+  while checked < 2000:
+    spans = _tool_rows(*(rng.choice(choices) for _ in range(rng.randint(1, 9))))
+    if not _one_overlapping_group(spans):
+      continue
+    checked += 1
+    pairs = memory_layers.pair_tool_rows(spans)
+    ends = [i for i, s in enumerate(spans) if s.event_type != "TOOL_STARTING"]
+    assert sorted(pairs) == ends
+    closed = [start for start in pairs.values() if start is not None]
+    assert len(closed) == len(set(closed))
+    assert all(start < end for end, start in pairs.items() if start is not None)
+    matches = sum(
+        memory_layers._same_args(spans[end].content.get("args"), spans[start])
+        for end, start in pairs.items()
+        if start is not None
+    )
+    assert (len(closed), matches) == _best_pairing_score(spans), spans
+    # Completions without arguments close starts in the order they arrive.
+    plain = [
+        start
+        for end, start in sorted(pairs.items())
+        if start is not None and "args" not in spans[end].content
+    ]
+    assert plain == sorted(plain), spans
+
+
+def _turns(*turns, tie=(), latency=False):
+  """Rows of model turns, each a model response then its tool rows.
+
+  Every turn is a list of ``(event_type, key)`` tool rows of
+  save_preference without span ids, 10 ms apart. A row index in ``tie``
+  gets the next row's timestamp and swaps places with it, the way
+  BigQuery orders an end row before a start logged at the same instant.
+  With ``latency``, each end row logs the time since its own call began.
+  """
+  spans, began, clock = [], {}, 0
+  for turn in turns:
+    clock += 100
+    spans.append(
+        SimpleNamespace(
+            event_type="LLM_RESPONSE",
+            span_id="llm",
+            agent="planner",
+            content={},
+            timestamp=_at(2026, 1, 1) + timedelta(milliseconds=clock),
+            latency_ms=None,
+        )
+    )
+    for event_type, key in turn:
+      clock += 10
+      at = _at(2026, 1, 1) + timedelta(milliseconds=clock)
+      content = {"tool": "save_preference"}
+      if event_type != "TOOL_COMPLETED":
+        content["args"] = {"key": key}
+      if event_type == "TOOL_STARTING":
+        began[key] = at
+      spans.append(
+          SimpleNamespace(
+              event_type=event_type,
+              span_id=None,
+              agent="planner",
+              content=content,
+              timestamp=at,
+              latency_ms=(
+                  (at - began[key]).total_seconds() * 1000
+                  if latency and event_type != "TOOL_STARTING"
+                  else None
+              ),
+          )
+      )
+  for index in tie:
+    spans[index].timestamp = spans[index + 1].timestamp
+    spans[index], spans[index + 1] = spans[index + 1], spans[index]
+  return spans
+
+
+def _three_sequential_saves(fixture):
+  """inv-101 with save_preference rows that carry no span id.
+
+  diet and seat run one after the other in the first turn; a third call,
+  home, runs in the second turn before search_flights.
+  """
+  rows = copy.deepcopy(fixture.rows)
+  for row in rows:
+    if row["span_id"] in ("sp-101-tool-1", "sp-101-tool-2"):
+      row["span_id"] = None
+  for event_type, at, content in (
+      (
+          "TOOL_STARTING",
+          _at(2026, 9, 28, 17, 0, 2, 500000),
+          {"tool": "save_preference", "args": {"key": "home", "value": "SFO"}},
+      ),
+      (
+          "TOOL_COMPLETED",
+          _at(2026, 9, 28, 17, 0, 2, 530000),
+          {
+              "tool": "save_preference",
+              "result": {"status": "saved", "key": "home"},
+          },
+      ),
+  ):
+    row = copy.deepcopy(_row_where(rows, "save_preference", event_type, "seat"))
+    row.update(timestamp=at, content=content)
+    rows.append(row)
+  return rows
+
+
+def _saves(export):
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+  return [
+      (call["arguments"].get("key"), call["status"], call["result"])
+      for step in trace["steps"]
+      for call in step["tool_calls"]
+      if call["tool_name"] == "save_preference"
+  ]
+
+
+def _saved(key):
+  return json.dumps({"status": "saved", "key": key})
+
+
+def test_an_end_row_sorted_before_its_tied_start_still_pairs(fixture):
+  # diet's start and end share a timestamp, so BigQuery's ordering puts
+  # the end row first. It still closes diet, and seat and home pair as
+  # they would without the tie.
+  rows = _three_sequential_saves(fixture)
+  start = _row_where(rows, "save_preference", "TOOL_STARTING", "diet")
+  done = _row_where(rows, "save_preference", "TOOL_COMPLETED", "diet")
+  done["timestamp"] = start["timestamp"]
+  export = export_memory.build_user_export(_memory(rows))
+  assert _saves(export) == [
+      ("diet", "success", _saved("diet")),
+      ("seat", "success", _saved("seat")),
+      ("home", "success", _saved("home")),
+  ]
+  trace = next(t for t in export["traces"] if t["trace_id"] == "inv-101")
+  assert [
+      (row["start_ms"], row["end_ms"], row["status"], row["detail"])
+      for row in trace["timeline"]
+      if row["label"] == "save_preference"
+  ] == [
+      (1500.0, 1500.0, "success", _saved("diet")),
+      (1550.0, 1580.0, "success", _saved("seat")),
+      (2500.0, 2530.0, "success", _saved("home")),
+  ]
+
+
+def test_a_call_missing_its_end_row_does_not_shift_later_calls(fixture):
+  # diet's end row was never logged: diet stays pending, and seat (same
+  # turn, found by its latency) and home (next turn) keep their own
+  # results.
+  rows = _three_sequential_saves(fixture)
+  rows.remove(_row_where(rows, "save_preference", "TOOL_COMPLETED", "diet"))
+  assert _saves(export_memory.build_user_export(_memory(rows))) == [
+      ("diet", "pending", None),
+      ("seat", "success", _saved("seat")),
+      ("home", "success", _saved("home")),
+  ]
+
+
+def test_different_tools_on_one_span_never_pair_with_each_other():
+  def rows(*events):
+    return [
+        SimpleNamespace(
+            event_type=event_type,
+            span_id="ambient",
+            content={"tool": tool},
+        )
+        for event_type, tool in events
+    ]
+
+  started = [
+      ("TOOL_STARTING", "find_restaurants"),
+      ("TOOL_STARTING", "save_preference"),
+      ("TOOL_COMPLETED", "save_preference"),
+  ]
+  # Cut off while find_restaurants runs: it stays pending.
+  assert memory_layers.pair_tool_rows(rows(*started)) == {2: 1}
+  # Once it completes, each tool keeps its own call.
+  assert memory_layers.pair_tool_rows(
+      rows(*started, ("TOOL_COMPLETED", "find_restaurants"))
+  ) == {2: 1, 3: 0}
+
+
+def test_a_row_without_a_tool_name_pairs_by_span_id_alone():
+  spans = [
+      SimpleNamespace(event_type="TOOL_STARTING", span_id="s1", content={}),
+      SimpleNamespace(
+          event_type="TOOL_COMPLETED", span_id="s1", content={"tool": "x"}
+      ),
+  ]
+  assert memory_layers.pair_tool_rows(spans) == {1: 0}
+
+
+def test_arguments_match_as_json_so_true_is_not_one():
+  pairs = memory_layers.pair_tool_rows(
+      _tool_rows(
+          ("TOOL_STARTING", {"k": 1}),
+          ("TOOL_STARTING", {"k": True}),
+          ("TOOL_ERROR", {"k": True}),
+          ("TOOL_COMPLETED", None),
+      )
+  )
+  assert pairs == {2: 1, 3: 0}
+
+
+def test_a_start_tied_with_an_earlier_end_row_still_pairs_with_it():
+  # k1's end row sorts before its start (same timestamp), then k2 and k3
+  # run one after another.
+  spans = _turns(
+      [
+          ("TOOL_STARTING", "k1"),
+          ("TOOL_COMPLETED", "k1"),
+          ("TOOL_STARTING", "k2"),
+          ("TOOL_COMPLETED", "k2"),
+          ("TOOL_STARTING", "k3"),
+          ("TOOL_COMPLETED", "k3"),
+      ],
+      tie=[1],
+  )
+  assert [s.event_type for s in spans[1:3]] == [
+      "TOOL_COMPLETED",
+      "TOOL_STARTING",
+  ]
+  assert memory_layers.pair_tool_rows(spans) == {1: 2, 4: 3, 6: 5}
+
+
+def test_a_lost_end_row_does_not_shift_the_calls_of_later_turns():
+  # k1's end row was never logged. Later calls are in
+  # later model turns and pair as if k1 were not there.
+  spans = _turns(
+      [("TOOL_STARTING", "k1")],
+      [("TOOL_STARTING", "k2"), ("TOOL_COMPLETED", "k2")],
+      [("TOOL_STARTING", "k3"), ("TOOL_COMPLETED", "k3")],
+  )
+  assert memory_layers.pair_tool_rows(spans) == {4: 3, 7: 6}
+
+
+def test_a_lost_end_row_inside_one_turn_uses_latency_when_logged():
+  # Two calls of one turn, the first never ends. With latency_ms the end
+  # row finds its own start; without it, the end row can't be told from
+  # a completion of the first call, so the earliest start takes it.
+  turn = [
+      ("TOOL_STARTING", "k1"),
+      ("TOOL_STARTING", "k2"),
+      ("TOOL_COMPLETED", "k2"),
+  ]
+  assert memory_layers.pair_tool_rows(_turns(turn, latency=True)) == {3: 2}
+  assert memory_layers.pair_tool_rows(_turns(turn)) == {3: 1}
+
+
+def test_a_long_run_after_a_lost_end_row_stays_fast():
+  # 600 calls of one tool, one after another in one turn, after a call
+  # whose end row is missing: one open group the whole way. It must not
+  # run the cubic solver, and latency keeps each pair right.
+  calls = [("TOOL_STARTING", "lost")]
+  for n in range(600):
+    calls += [("TOOL_STARTING", n), ("TOOL_COMPLETED", n)]
+  spans = _turns(calls, latency=True)
+  began = time.perf_counter()
+  pairs = memory_layers.pair_tool_rows(spans)
+  assert time.perf_counter() - began < 5
+  assert pairs == {2 + 2 * n + 1: 2 + 2 * n for n in range(600)}
+
+
+def test_turns_pair_on_their_own_with_lost_end_rows_and_ties():
+  # Random turns of up to three save_preference calls without span ids,
+  # run one after another or overlapping, some end rows lost and some
+  # tied with the next start. Every end row closes a call of its own
+  # turn, and a turn with every end row logged pairs exactly as it does
+  # alone.
+  rng = random.Random(16)
+  total_ties = 0
+  for _ in range(500):
+    turns, complete = [], []
+    for t in range(rng.randint(1, 4)):
+      keys = [f"t{t}c{c}" for c in range(rng.randint(1, 3))]
+      ends = {k for k in keys if rng.random() > 0.2}
+      rows, waiting, started = [], list(keys), []
+      while waiting or started:
+        ready = waiting[:1] + started
+        key = rng.choice(ready)
+        if key in waiting:
+          waiting.remove(key)
+          rows.append(("TOOL_STARTING", key))
+          if key in ends:
+            started.append(key)
+        else:
+          started.remove(key)
+          rows.append((rng.choice(["TOOL_COMPLETED", "TOOL_ERROR"]), key))
+      turns.append(rows)
+      complete.append(len(ends) == len(keys))
+    ties = []
+    spans = _turns(*turns)
+    for index in range(len(spans) - 1):
+      # _turns swaps the pair, so the end row sorts before the start
+      # logged at the same instant, the way BigQuery orders a tie.
+      if (
+          spans[index].event_type == "TOOL_STARTING"
+          and spans[index + 1].event_type in ("TOOL_COMPLETED", "TOOL_ERROR")
+          and rng.random() < 0.5
+          and (not ties or ties[-1] < index - 1)
+      ):
+        ties.append(index)
+    total_ties += len(ties)
+    spans = _turns(*turns, tie=ties)
+    pairs = memory_layers.pair_tool_rows(spans)
+    turn_of, t = {}, -1
+    for index, span in enumerate(spans):
+      if span.event_type == "LLM_RESPONSE":
+        t += 1
+      turn_of[index] = t
+    for end, start in pairs.items():
+      assert start is not None, spans
+      assert turn_of[start] == turn_of[end], spans
+    for t, rows in enumerate(turns):
+      if not complete[t]:
+        continue
+      first = next(i for i in turn_of if turn_of[i] == t)
+      ours = {
+          end - first: (start - first if start is not None else None)
+          for end, start in pairs.items()
+          if turn_of[end] == t
+      }
+      tied_here = [i - first for i in ties if turn_of[i] == t]
+      alone = memory_layers.pair_tool_rows(_turns(rows, tie=tied_here))
+      assert ours == alone, spans
+  assert total_ties > 0
+
+
+def _timed(*rows):
+  """Tool rows for ``pair_tool_rows`` with a timestamp in milliseconds.
+
+  Each row is ``(event_type, ms)`` plus keyword-style extras in a dict:
+  ``args``, ``latency`` (logged ``latency_ms``), ``agent`` (default
+  planner), ``tool`` (default save_preference) and ``span`` (span id).
+  """
+  spans = []
+  for event_type, ms, *extra in rows:
+    extra = extra[0] if extra else {}
+    content = {"tool": extra.get("tool", "save_preference")}
+    if "args" in extra:
+      content["args"] = extra["args"]
+    spans.append(
+        SimpleNamespace(
+            event_type=event_type,
+            span_id=extra.get("span"),
+            agent=extra.get("agent", "planner"),
+            content=content,
+            timestamp=_at(2026, 1, 1) + timedelta(microseconds=ms * 1000),
+            latency_ms=extra.get("latency"),
+        )
+    )
+  return spans
+
+
+def test_whole_millisecond_latency_finds_starts_under_a_millisecond_apart():
+  # Two calls start 0.6 ms apart. Each end row logs its latency rounded
+  # down to a whole millisecond, so the start time it implies lands a
+  # little late: the first end row's is nearer the second start.
+  spans = _timed(
+      ("LLM_RESPONSE", 0),
+      ("TOOL_STARTING", 1.0, {"args": {"k": 1}}),
+      ("TOOL_STARTING", 1.6, {"args": {"k": 2}}),
+      ("TOOL_COMPLETED", 11.9, {"latency": 10}),
+      ("TOOL_COMPLETED", 22.0, {"latency": 20}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {3: 1, 4: 2}
+
+
+def test_whole_millisecond_latencies_pair_every_call_within_its_window():
+  # Random overlapping calls of one tool, some starting under a
+  # millisecond apart, each end row logging its latency rounded down.
+  # Every call pairs, and every pair fits the latency its end row logged.
+  rng = random.Random(7)
+  for _ in range(500):
+    events, clock = [], 1.0
+    for call in range(rng.randint(2, 5)):
+      clock += rng.choice([0.3, 0.5, 0.6, 2, 10])
+      ended = clock + rng.uniform(1, 40)
+      events.append((clock, 0, call, None))
+      events.append((ended, 1, call, int(ended - clock)))
+    events.sort()
+    spans = _timed(
+        ("LLM_RESPONSE", 0),
+        *(
+            (
+                ("TOOL_STARTING", at)
+                if latency is None
+                else ("TOOL_COMPLETED", at, {"latency": latency})
+            )
+            for at, _, _, latency in events
+        ),
+    )
+    pairs = memory_layers.pair_tool_rows(spans)
+    assert None not in pairs.values(), events
+    for end, start in pairs.items():
+      began = spans[end].timestamp - timedelta(
+          milliseconds=spans[end].latency_ms
+      )
+      gap = (began - spans[start].timestamp).total_seconds() * 1000
+      assert -0.1 <= gap <= 1.25, events
+
+
+@pytest.mark.parametrize(
+    "latency",
+    [float("nan"), float("inf"), -1, 10**400],
+    ids=["nan", "inf", "negative", "huge"],
+)
+def test_an_unusable_latency_is_ignored(latency):
+  # A NaN latency among valid ones leaves the valid rows paired by theirs.
+  spans = _timed(
+      ("TOOL_STARTING", 10.0),
+      ("TOOL_STARTING", 10.8),
+      ("TOOL_STARTING", 15.0),
+      ("TOOL_COMPLETED", 21.0, {"latency": 10}),
+      ("TOOL_COMPLETED", 22.0, {"latency": latency}),
+      ("TOOL_COMPLETED", 25.1, {"latency": 15}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {3: 1, 4: 2, 5: 0}
+  # Alone, such a row pairs as if it logged no latency: in order.
+  spans = _timed(
+      ("TOOL_STARTING", 1),
+      ("TOOL_STARTING", 2),
+      ("TOOL_COMPLETED", 10, {"latency": latency}),
+      ("TOOL_COMPLETED", 11),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 0, 3: 1}
+
+
+def test_an_error_leaves_the_start_a_sibling_latency_fits():
+  # Two calls with the same arguments; the second fails. The error's
+  # latency fits both starts, the completion's only the first.
+  spans = _timed(
+      ("TOOL_STARTING", 1.1, {"args": {"k": 1}}),
+      ("TOOL_STARTING", 1.6, {"args": {"k": 1}}),
+      ("TOOL_ERROR", 7.9, {"args": {"k": 1}, "latency": 6}),
+      ("TOOL_COMPLETED", 27.4, {"latency": 26}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 1, 3: 0}
+  # Same when the error logs no latency.
+  spans = _timed(
+      ("TOOL_STARTING", 1, {"args": {"k": 1}}),
+      ("TOOL_STARTING", 11, {"args": {"k": 1}}),
+      ("TOOL_ERROR", 20, {"args": {"k": 1}}),
+      ("TOOL_COMPLETED", 31, {"latency": 30}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 1, 3: 0}
+
+
+def test_another_agents_model_call_leaves_a_group_open():
+  # agent_a's two calls overlap and end after agent_b's model call; they
+  # still pair as one group, so the error keeps its own arguments.
+  a, b = {"agent": "agent_a"}, {"agent": "agent_b"}
+  spans = _timed(
+      ("TOOL_STARTING", 1, {**a, "args": A}),
+      ("TOOL_STARTING", 2, {**a, "args": B}),
+      ("LLM_REQUEST", 3, b),
+      ("TOOL_COMPLETED", 4, a),
+      ("TOOL_ERROR", 5, {**a, "args": A}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {3: 1, 4: 0}
+
+
+def test_a_latency_claim_never_leaves_an_earlier_completion_without_a_call():
+  # A large group: an untimed completion can only take the first two
+  # starts, and two later end rows' latencies point at those same two.
+  # One latency claim gives way so every end row still pairs.
+  pad = memory_layers._SOLVER_LIMIT - 1
+  spans = _timed(
+      ("TOOL_STARTING", 1),
+      ("TOOL_STARTING", 2),
+      ("TOOL_COMPLETED", 3),
+      *(("TOOL_STARTING", 4 + n) for n in range(pad)),
+      ("TOOL_STARTING", 4 + pad),
+      ("TOOL_COMPLETED", 20, {"latency": 19}),
+      ("TOOL_COMPLETED", 21, {"latency": 19}),
+      *(("TOOL_COMPLETED", 30 + n) for n in range(pad)),
+  )
+  pairs = memory_layers.pair_tool_rows(spans)
+  assert None not in pairs.values()
+  assert pairs[2] == 1 and pairs[3 + pad + 1] == 0
+
+
+def test_shifting_every_timestamp_keeps_the_pairs():
+  # Two calls start 0.3 ms apart; their whole-millisecond latencies imply
+  # the same start time. The pairs keep the order of the rows however
+  # far every timestamp is shifted.
+  for shift in range(0, 5000, 7):
+    at = shift / 100
+    spans = _timed(
+        ("TOOL_STARTING", 1.0 + at, {"tool": "run_sql"}),
+        ("TOOL_STARTING", 1.3 + at, {"tool": "run_sql"}),
+        ("TOOL_COMPLETED", 31.5 + at, {"tool": "run_sql", "latency": 30}),
+        ("TOOL_COMPLETED", 46.5 + at, {"tool": "run_sql", "latency": 45}),
+    )
+    assert memory_layers.pair_tool_rows(spans) == {2: 0, 3: 1}, shift
+
+
+def test_a_tie_never_reaches_past_the_agents_next_model_call():
+  # The last end row of a turn, the next model call and the next turn's
+  # start share a timestamp. The start belongs to the next turn.
+  spans = _timed(
+      ("TOOL_STARTING", 1),
+      ("TOOL_STARTING", 2),
+      ("TOOL_COMPLETED", 5),
+      ("LLM_REQUEST", 5),
+      ("TOOL_STARTING", 5),
+      ("TOOL_COMPLETED", 6),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 0, 5: 4}
+
+
+def test_a_row_without_an_agent_pairs_with_one_that_has_it():
+  spans = _timed(
+      ("TOOL_STARTING", 1, {"agent": "agent_a"}),
+      ("TOOL_COMPLETED", 2, {"agent": None}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {1: 0}
+
+
+def test_an_end_row_without_latency_leaves_the_start_another_row_logs():
+  # The second call ends first and logs no latency; the first call's end
+  # row logs a latency that points at the first start, so it keeps it.
+  spans = _timed(
+      ("LLM_RESPONSE", 0),
+      ("TOOL_STARTING", 1),
+      ("TOOL_STARTING", 5),
+      ("TOOL_COMPLETED", 10),
+      ("TOOL_COMPLETED", 30, {"latency": 29}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {3: 2, 4: 1}
+
+
+def test_an_error_with_repeated_arguments_follows_its_latency():
+  # Three overlapping calls, the first and last with the same arguments;
+  # the last one fails. Its latency names the last start, not the first.
+  spans = _timed(
+      ("LLM_RESPONSE", 0),
+      ("TOOL_STARTING", 10, {"args": {"k": 0}}),
+      ("TOOL_STARTING", 20, {"args": {"k": 1}}),
+      ("TOOL_STARTING", 30, {"args": {"k": 0}}),
+      ("TOOL_COMPLETED", 40, {"latency": 30}),
+      ("TOOL_COMPLETED", 50, {"latency": 30}),
+      ("TOOL_ERROR", 60, {"args": {"k": 0}, "latency": 30}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {4: 1, 5: 2, 6: 3}
+
+
+def test_agents_calling_one_tool_without_span_ids_keep_their_own_calls():
+  a, b = {"agent": "agent_a"}, {"agent": "agent_b"}
+  # agent_a's call never ends; agent_b runs two calls in two turns.
+  spans = _timed(
+      ("TOOL_STARTING", 1, a),
+      ("TOOL_STARTING", 2, b),
+      ("TOOL_COMPLETED", 3, b),
+      ("LLM_REQUEST", 4, b),
+      ("TOOL_STARTING", 5, b),
+      ("TOOL_COMPLETED", 6, b),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 1, 5: 4}
+  # Both agents run the tool at once; agent_b's end row closes its own.
+  both = _timed(
+      ("TOOL_STARTING", 1, a),
+      ("TOOL_STARTING", 2, b),
+      ("TOOL_COMPLETED", 3, b),
+  )
+  assert memory_layers.pair_tool_rows(both) == {2: 1}
+  both += _timed(("TOOL_COMPLETED", 4, a))
+  assert memory_layers.pair_tool_rows(both) == {2: 1, 3: 0}
+
+
+def test_a_tied_start_naming_the_tool_pairs_with_an_unnamed_end_row():
+  spans = _timed(
+      ("TOOL_COMPLETED", 1, {"span": "s1", "tool": None}),
+      ("TOOL_STARTING", 1, {"span": "s1", "tool": "search"}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {0: 1}
+
+
+def test_an_empty_tool_name_counts_as_no_tool_name():
+  spans = _timed(
+      ("TOOL_STARTING", 1, {"span": "s1", "tool": ""}),
+      ("TOOL_COMPLETED", 2, {"span": "s1", "tool": "search"}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {1: 0}
+
+
+def test_a_late_end_row_takes_a_start_an_earlier_turn_left():
+  # Both calls of the first turn lose their end rows there; they arrive
+  # in the next turn. The error finds its call by its arguments, and the
+  # completion takes the call left.
+  spans = _turns(
+      [("TOOL_STARTING", "k1"), ("TOOL_STARTING", "k2")],
+      [("TOOL_ERROR", "k2"), ("TOOL_COMPLETED", "k1")],
+  )
+  assert memory_layers.pair_tool_rows(spans) == {4: 2, 5: 1}
+
+
+def test_a_late_end_row_prefers_a_start_of_its_own_tool():
+  # On one span, an unnamed call and a search call are both left open at
+  # the turn's end. A late search end row takes the search call.
+  spans = _timed(
+      ("TOOL_STARTING", 1, {"span": "s1", "tool": None}),
+      ("TOOL_STARTING", 2, {"span": "s1", "tool": "search"}),
+      ("LLM_RESPONSE", 3),
+      ("TOOL_COMPLETED", 4, {"span": "s1", "tool": "search"}),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {3: 1}
+
+
+def test_a_large_group_still_pairs_an_error_by_its_only_matching_arguments():
+  # More overlapping calls than the solver takes: the error row still
+  # closes the one call with its arguments, the rest pair in order.
+  size = memory_layers._SOLVER_LIMIT + 2
+  rows = [("TOOL_STARTING", {"k": n}) for n in range(size)]
+  rows += [("TOOL_ERROR", {"k": 5})]
+  rows += [("TOOL_COMPLETED", None)] * (size - 1)
+  pairs = memory_layers.pair_tool_rows(_tool_rows(*rows))
+  assert pairs[size] == 5
+  assert [pairs[size + 1 + n] for n in range(size - 1)] == [
+      n for n in range(size) if n != 5
+  ]
 
 
 def test_trace_timeline_places_model_turns_and_tool_calls(ana):
@@ -406,6 +1432,22 @@ def _fragment(row, text, at):
   for key in TERMINAL_MARKERS:
     chunk["attributes"].pop(key)
   return chunk
+
+
+def _row_where(rows, tool, event_type, key):
+  """The inv-101 row of a tool call, found by the key it saves."""
+  return next(
+      r
+      for r in rows
+      if r["invocation_id"] == "inv-101"
+      and r["event_type"] == event_type
+      and r["content"].get("tool") == tool
+      and key
+      in (
+          r["content"].get("args", {}).get("key"),
+          (r["content"].get("result") or {}).get("key"),
+      )
+  )
 
 
 def _at(*args):
