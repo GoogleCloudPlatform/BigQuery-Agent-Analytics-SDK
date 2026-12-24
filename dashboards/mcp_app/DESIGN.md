@@ -256,7 +256,7 @@ single CSP-safe file and the chart set is small and bespoke.
   user-picked range back to the server default (invalid explicit `range` values
   are ignored).
 
-## 7. Testing strategy (`tests/`, `npm test` — 209 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 235 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,
@@ -266,9 +266,10 @@ single CSP-safe file and the chart set is small and bespoke.
 - **CA & mock & span tests** (`ca.test.mjs`, `mock.test.mjs`, `spans.test.mjs`):
   fail-closed SQL scope grammar, `withScope` strict enforcement, mock domain
   round-tripping, and trace waterfall span reconstruction.
-- **UI & DOM smoke tests** (`ui.test.mjs`): UTC-invariant `bucketLabel` across
+- **UI, mounted DOM & bundle tests** (`ui.test.mjs`, `mcp-app-mounted.test.mjs`, `bundle.test.mjs`): UTC-invariant `bucketLabel` across
   timezones, CSV formula neutralization, MCP `isError` trace-list error
-  propagation, and headless DOM smoke tests over `src/ui.ts` charts/tables/tiles.
+  propagation, headless DOM smoke/mounted behavioral tests over `src/ui.ts` and
+  `src/mcp-app.ts`, and singlefile ES module syntax verification of `dist/mcp-app.html`.
 - **Integration tests** (`server.test.mjs`): spawn the real server on ephemeral
   ports (`PORT=0`) with awaited teardown — HTTP + MCP JSON-RPC surfaces, invalid
   arguments, constant-time bearer/cookie auth, `/auth/login` throttling,

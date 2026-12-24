@@ -248,7 +248,7 @@ export interface TraceListRow {
   trace_id: string;
   start_ts: string;
   last_ts: string;
-  duration_ms: number;
+  duration_ms?: number | null;
   events: number;
   error_events: number;
   agents: string | null;

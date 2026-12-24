@@ -50,14 +50,14 @@ import {
   niceMax,
   renderAskExchangeCard,
   resolveHashAgentUpdate,
-  resolveStandaloneQueryHours,
-  resolveStandaloneTracesHours,
-  shouldDeferStandaloneTracesFetch,
+  resolveStandaloneTimeRange,
+  setAgentSelectOptions,
   sparkline,
   stackedColumns,
   table,
   tile,
   tileRow,
+  timeRangeArgument,
   toCSV,
   toolResultError,
   validateTraceListRows,
@@ -156,7 +156,11 @@ class FakeNode {
   }
   remove() {
     if (this.parentElement) {
-      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      const parent = this.parentElement;
+      parent.children = parent.children.filter((c) => c !== this);
+      if (parent.tagName === "select" && parent.value === this.value) {
+        parent.value = parent.options[0]?.value ?? "";
+      }
       this.parentElement = null;
     }
   }
@@ -303,6 +307,38 @@ test("numeric formatters and niceMax handle boundaries cleanly", () => {
   assert.equal(niceMax(73), 100);
 });
 
+test("unresolved Explore range omits time_range_hours until the scope is known (#980)", () => {
+  const unresolved = resolveStandaloneTimeRange(false, false, 168);
+  assert.equal(unresolved, null, "the display preset is not authoritative after the initial dashboard 503");
+  assert.deepEqual(timeRangeArgument(unresolved), {});
+
+  assert.deepEqual(timeRangeArgument(resolveStandaloneTimeRange(true, false, 24)), { time_range_hours: 24 });
+  assert.deepEqual(timeRangeArgument(resolveStandaloneTimeRange(false, true, 72)), { time_range_hours: 72 });
+});
+
+test("pending Traces agent is selectable before dashboard data and reconciled afterward (#980)", () => {
+  withFakeDom(() => {
+    const select = document.createElement("select");
+    setAgentSelectOptions(select, [], "share-link-agent");
+    assert.equal(select.value, "share-link-agent");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "share-link-agent"]);
+
+    setAgentSelectOptions(select, ["coder", "reviewer"], "coder");
+    assert.equal(select.value, "coder");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "coder", "reviewer"]);
+    assert.ok(!select.children.some((option) => option.value === "share-link-agent"));
+
+    // A valid scoped agent absent from the unfiltered list remains visible.
+    setAgentSelectOptions(select, ["coder"], "scoped-agent");
+    assert.equal(select.value, "scoped-agent");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "coder", "scoped-agent"]);
+
+    setAgentSelectOptions(select, ["a"], "");
+    assert.equal(select.value, "");
+    assert.deepEqual(select.children.map((option) => option.value), ["", "a"]);
+  });
+});
+
 // ---- Traces tab MCP error handling (#636)
 
 test("extractTraceListRows surfaces MCP isError and malformed results instead of [] (#636)", () => {
@@ -350,7 +386,6 @@ test("extractTraceListRows surfaces MCP isError and malformed results instead of
     { ...validBase, duration_ms: "bad" },
     { ...validBase, duration_ms: Number.NaN },
     { ...validBase, duration_ms: Number.POSITIVE_INFINITY },
-    { ...validBase, duration_ms: undefined },
     { ...validBase, events: "2" },
     { ...validBase, events: Number.NaN },
     { ...validBase, error_events: null },
@@ -366,12 +401,17 @@ test("extractTraceListRows surfaces MCP isError and malformed results instead of
   }
   const ok = extractTraceListRows({
     structuredContent: {
-      data: [validBase, { ...validBase, trace_id: "t2", duration_ms: 0, events: 1, error_events: 0, agents: null }],
+      data: [
+        validBase,
+        { ...validBase, trace_id: "t2", duration_ms: 0, events: 1, error_events: 0, agents: null },
+        { trace_id: "t3", start_ts: "2026-08-06T00:00:00Z", events: 1, error_events: 0 },
+      ],
     },
   });
-  assert.equal(ok.length, 2);
+  assert.equal(ok.length, 3);
   assert.equal(ok[0].trace_id, "t1");
   assert.equal(ok[1].agents, null, "agents: null must remain valid on trace rows");
+  assert.equal(ok[2].duration_ms, undefined, "nullable/omitted duration_ms remains valid (rendered as —)");
   assert.deepEqual(extractTraceListRows({ structuredContent: { data: [] } }), []);
 });
 
@@ -402,7 +442,6 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
     authPromptNote: "",
     pendingAgent: "coder",
     authEpoch: 0,
-    dashboardLoadStatus: "pending",
   };
   const pushed1 = state.pendingAgent;
   state.pendingAgent = undefined;
@@ -412,7 +451,6 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   assert.equal(state.authRequired, true);
   assert.equal(state.authPromptNote, o1.note);
   assert.equal(state.pendingAgent, "coder", "initial #agent must survive a 429 on first load");
-  assert.equal(state.dashboardLoadStatus, "pending", "auth gate keeps initial dashboard load pending until sign-in");
 
   // Wait past Retry-After, then an authenticated GET /api/dashboard returns 200:
   const pushed2 = state.pendingAgent;
@@ -436,15 +474,13 @@ test("standalone 429 recovers on subsequent 200, keeps loaded data on shared-IP 
   assert.equal(state.authRequired, true);
   assert.equal(state.pendingAgent, "billing", "pending agent must survive a 401 before sign-in");
 
-  // 4. Non-auth 500 error leaves authRequired untouched, marks dashboardLoadStatus failed, and preserves pending agent.
+  // 4. Non-auth 500 error leaves authRequired untouched and preserves pending agent.
   applyStandaloneDashboardSuccess(state);
   state.pendingAgent = undefined;
-  state.dashboardLoadStatus = "pending";
   const o4 = applyStandaloneDashboardFailure(state, 500, "BigQuery timeout", null, false, "analyst", state.authEpoch);
   assert.equal(o4.action, "error");
   assert.equal(state.authRequired, false);
   assert.equal(state.pendingAgent, "analyst");
-  assert.equal(state.dashboardLoadStatus, "failed");
 
   // 5. /api/traces 429 classification mirrors dashboard behavior (login when no data, banner when loaded).
   assert.equal(classifyStandaloneAuthFailure(429, throttleMsg, "15", false).action, "login");
@@ -458,7 +494,6 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
     authPromptNote: "",
     pendingAgent: undefined,
     authEpoch: 0,
-    dashboardLoadStatus: "loaded",
   };
   applyStandaloneDashboardFailure(specific, 500, "tool error", null, true, "old_agent");
   assert.equal(specific.pendingAgent, "old_agent");
@@ -472,7 +507,6 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
     authPromptNote: "",
     pendingAgent: undefined,
     authEpoch: 0,
-    dashboardLoadStatus: "loaded",
   };
   applyStandaloneDashboardFailure(allAgents, 500, "tool error", null, true, "");
   assert.equal(allAgents.pendingAgent, "");
@@ -485,13 +519,11 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
     authPromptNote: "Sign in",
     pendingAgent: "coder",
     authEpoch: 0,
-    dashboardLoadStatus: "pending",
   };
-  applyStandaloneLoginSuccess(loginState, false);
+  applyStandaloneLoginSuccess(loginState);
   assert.equal(loginState.authRequired, false);
   assert.equal(loginState.authPromptNote, "");
   assert.equal(loginState.authEpoch, 1);
-  assert.equal(loginState.dashboardLoadStatus, "pending");
   assert.equal(loginState.pendingAgent, "coder", "standalone login must preserve #agent=... for post-login refresh");
 
   // 4. Delayed pre-login 401 AND shared-IP 429 (from authEpoch 0) must both be treated as stale after login (authEpoch 1).
@@ -518,7 +550,6 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
     authPromptNote: "",
     pendingAgent: undefined,
     authEpoch: 1,
-    dashboardLoadStatus: "loaded",
   };
   const staleWithAgent = applyStandaloneDashboardFailure(staleAgentState, 401, "Unauthorized", null, true, "zeta", 0);
   assert.equal(staleWithAgent.action, "stale");
@@ -531,7 +562,6 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
     authPromptNote: "",
     pendingAgent: "newer_agent",
     authEpoch: 0,
-    dashboardLoadStatus: "loaded",
   };
   applyStandaloneDashboardFailure(newerSpecific, 500, "stale error", null, true, "old_agent");
   assert.equal(newerSpecific.pendingAgent, "newer_agent");
@@ -540,53 +570,12 @@ test("authoritative dashboard push clears stale pendingAgent and authEpoch suppr
     authPromptNote: "",
     pendingAgent: "",
     authEpoch: 0,
-    dashboardLoadStatus: "loaded",
   };
   applyStandaloneDashboardFailure(newerAll, 500, "stale error", null, true, "old_agent");
   assert.equal(newerAll.pendingAgent, "");
 });
 
-test("traces deferral, default hours omission, and hash agent resolution handle pending & failed initial loads (#636)", () => {
-  // Defer ONLY while initial standalone HTTP /api/dashboard is still pending with no explicit range.
-  assert.equal(
-    shouldDeferStandaloneTracesFetch({
-      embedded: false,
-      isHttp: true,
-      hasLoadedData: false,
-      rangeTouched: false,
-      dashboardLoadStatus: "pending",
-    }),
-    true,
-  );
-  assert.equal(
-    shouldDeferStandaloneTracesFetch({
-      embedded: false,
-      isHttp: true,
-      hasLoadedData: false,
-      rangeTouched: false,
-      dashboardLoadStatus: "failed",
-    }),
-    false,
-    "once initial dashboard load fails with a non-auth error, /api/traces must stop deferring",
-  );
-  assert.equal(
-    resolveStandaloneQueryHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false, currentHours: 168 }),
-    null,
-    "omits time_range_hours so server applies BQAA_DEFAULT_HOURS instead of guessing 168h",
-  );
-  assert.equal(
-    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: false, currentHours: 168 }),
-    null,
-  );
-  assert.equal(
-    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: false, rangeTouched: true, currentHours: 24 }),
-    24,
-  );
-  assert.equal(
-    resolveStandaloneTracesHours({ embedded: false, isHttp: true, hasLoadedData: true, rangeTouched: false, currentHours: 6 }),
-    6,
-  );
-
+test("hash agent resolution handles pending, unknown, and cleared #agent= transitions (#636)", () => {
   // Hash navigation while Sign-in is open: moving from #agent=coder to a fragment without agent clears pendingAgent.
   assert.deepEqual(resolveHashAgentUpdate("", "coder", [""]), {
     changed: true,
@@ -681,12 +670,15 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
     return n;
   };
   const rangeEl = reg("f-range", "select");
+  const defaultOpt = new FakeNode("option", "Server default");
+  defaultOpt.value = "server-default";
+  rangeEl.appendChild(defaultOpt);
   for (const val of ["24", "72", "168", "720", "2160"]) {
     const o = new FakeNode("option", val);
     o.value = val;
     rangeEl.appendChild(o);
   }
-  rangeEl.value = "168";
+  rangeEl.value = "server-default";
   const agentEl = reg("f-agent", "select");
   const allOpt = new FakeNode("option", "All agents");
   allOpt.value = "";
@@ -888,18 +880,17 @@ test("behavioral: failed initial /api/dashboard (503) unblocks Traces, trace dri
   });
   try {
     await flushMicrotasks();
-    // While initial /api/dashboard is still pending, /api/traces MUST be deferred.
-    assert.deepEqual(calls, ["api/dashboard?"]);
-    assert.match(app.viewEl.textContent, /Loading traces/);
+    // Traces loads in parallel omitting time_range_hours (so server applies BQAA_DEFAULT_HOURS).
+    const traceListCalls = calls.filter((u) => u.startsWith("api/traces"));
+    assert.equal(traceListCalls.length, 1);
+    assert.ok(!traceListCalls[0].includes("time_range_hours="), `expected omitted time_range_hours, got ${traceListCalls[0]}`);
+    assert.match(app.viewEl.textContent, /trace-503-ok/);
 
     // Initial /api/dashboard fails with a non-auth 503:
     dashDeferred.resolve(makeResponse(503, { error: "Server busy" }));
     await flushMicrotasks();
 
-    // Traces tab immediately runs /api/traces WITHOUT time_range_hours (server uses BQAA_DEFAULT_HOURS) and renders rows.
-    const traceListCalls = calls.filter((u) => u.startsWith("api/traces"));
-    assert.equal(traceListCalls.length, 1);
-    assert.ok(!traceListCalls[0].includes("time_range_hours="), `expected omitted time_range_hours, got ${traceListCalls[0]}`);
+    assert.equal(calls.filter((u) => u.startsWith("api/traces")).length, 1);
     assert.match(app.viewEl.textContent, /trace-503-ok/);
     assert.match(app.statusEl.textContent, /Load failed: Server busy/);
 
@@ -937,16 +928,16 @@ test("behavioral: failed initial /api/dashboard (503) unblocks Traces, trace dri
     await flushMicrotasks();
     assert.equal(askBodies.length, 1);
     assert.equal("time_range_hours" in askBodies[0], false, "Ask must omit time_range_hours after failed initial dashboard load");
-    assert.match(app.viewEl.textContent, /\(default window\)/);
+    assert.match(app.viewEl.textContent, /\(server default\)/);
   } finally {
     app.cleanup();
   }
 });
 
-test("behavioral: signing in on #view=traces with BQAA_DEFAULT_HOURS=6 defers traces until default range arrives (#636)", async () => {
+test("behavioral: signing in on #view=traces with BQAA_DEFAULT_HOURS=6 omits time_range_hours and restamps once 6h arrives (#636)", async () => {
   const calls = [];
   const postLoginDash = makeDeferred();
-  let dashCount = 0;
+  let authed = false;
   const end = new Date("2026-12-21T12:00:00Z");
   const start6h = new Date(end.getTime() - 6 * 3_600_000);
   const dash6h = mockDashboard(start6h, end, "hour", null);
@@ -957,20 +948,25 @@ test("behavioral: signing in on #view=traces with BQAA_DEFAULT_HOURS=6 defers tr
       const u = String(url);
       calls.push(u);
       if (u.startsWith("api/dashboard")) {
-        dashCount++;
-        if (dashCount === 1) return makeResponse(401, { error: "Unauthorized" });
+        if (!authed) return makeResponse(401, { error: "Unauthorized" });
         return postLoginDash.promise;
       }
-      if (u === "auth/login") return makeResponse(204, undefined);
-      if (u.startsWith("api/traces")) return makeResponse(200, { data: [] });
+      if (u === "auth/login") {
+        authed = true;
+        return makeResponse(204, undefined);
+      }
+      if (u.startsWith("api/traces")) {
+        if (!authed) return makeResponse(401, { error: "Unauthorized" });
+        return makeResponse(200, { data: [] });
+      }
       throw new Error(`unexpected fetch: ${u}`);
     },
   });
   try {
     await flushMicrotasks();
-    assert.deepEqual(calls, ["api/dashboard?"]);
     assert.match(app.viewEl.textContent, /Sign in/);
 
+    const callsBeforeLogin = calls.length;
     // Enter token and submit login:
     const input = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
     const btn = walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in");
@@ -980,20 +976,24 @@ test("behavioral: signing in on #view=traces with BQAA_DEFAULT_HOURS=6 defers tr
     btn.click();
     await flushMicrotasks();
 
-    // Sign-in form is torn down & input wiped immediately, while /api/traces stays deferred until dashboard returns 6h.
+    // Sign-in form is torn down & input wiped immediately; post-login /api/traces omits time_range_hours (never 168h).
     assert.equal(input.value, "", "plaintext token input must be cleared immediately on login");
     assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
-    assert.equal(
-      calls.filter((u) => u.startsWith("api/traces")).length,
-      0,
-      "must not fire 168h /api/traces before dashboard supplies BQAA_DEFAULT_HOURS",
+    const postLoginTraces = calls.slice(callsBeforeLogin).filter((u) => u.startsWith("api/traces"));
+    assert.deepEqual(
+      postLoginTraces,
+      ["api/traces?"],
+      "post-login /api/traces must omit time_range_hours instead of forcing 168h",
     );
 
-    // Dashboard returns 6h window -> single /api/traces?time_range_hours=6 request fires.
+    // Dashboard returns 6h window -> server-default trace list is re-stamped (no duplicate refetch).
     postLoginDash.resolve(makeResponse(200, { data: dash6h }));
     await flushMicrotasks();
-    const traceCalls = calls.filter((u) => u.startsWith("api/traces"));
-    assert.deepEqual(traceCalls, ["api/traces?time_range_hours=6"]);
+    assert.deepEqual(
+      calls.slice(callsBeforeLogin).filter((u) => u.startsWith("api/traces")),
+      ["api/traces?"],
+    );
+    assert.equal(app.rangeEl.value, "6");
   } finally {
     app.cleanup();
   }
@@ -1751,7 +1751,7 @@ test("behavioral: shared Traces URL after 503 keeps Server default and omits ran
     });
     try {
       await flushMicrotasks();
-      assert.equal(app.rangeEl.value, "", "selector must show Server default instead of 168h preset before window is known");
+      assert.equal(app.rangeEl.value, "server-default", "selector must show Server default instead of 168h preset before window is known");
       assert.equal(app.rangeEl.options[0].textContent, "Server default");
 
       const tracesTab = walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Traces");
@@ -1761,7 +1761,7 @@ test("behavioral: shared Traces URL after 503 keeps Server default and omits ran
 
       const traceCalls = calls.filter((u) => u.startsWith("api/traces"));
       assert.deepEqual(traceCalls, ["api/traces?"]);
-      assert.equal(app.rangeEl.value, "");
+      assert.equal(app.rangeEl.value, "server-default");
       assert.equal(app.location.hash, "#view=traces", "shared Traces URL after 503 must omit range=168");
       sharedHash = app.location.hash;
     } finally {
@@ -1790,18 +1790,19 @@ test("behavioral: shared Traces URL after 503 keeps Server default and omits ran
     });
     try {
       await flushMicrotasks();
-      assert.deepEqual(calls, ["api/dashboard?"], "reopened URL must still omit time_range_hours instead of forcing 168h");
-      assert.equal(app.rangeEl.value, "");
+      assert.ok(calls.includes("api/dashboard?"), "reopened URL must still omit time_range_hours instead of forcing 168h");
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?"]);
+      assert.equal(app.rangeEl.value, "server-default");
 
       dashDeferred.resolve(makeResponse(200, { data: dash6h }));
       await flushMicrotasks();
       assert.deepEqual(
         calls.filter((u) => u.startsWith("api/traces")),
-        ["api/traces?time_range_hours=6"],
-        "reopened URL must load the server's 6h default window",
+        ["api/traces?"],
+        "loaded server-default trace list must be re-stamped to 6h without refetching",
       );
-      assert.equal(app.rangeEl.value, "");
-      assert.equal(app.rangeEl.options[0].textContent, "Server default (6 h)");
+      assert.equal(app.rangeEl.value, "6");
+      assert.equal(app.rangeEl.options.find((o) => o.value === "6")?.textContent, "Last 6 h");
       assert.equal(app.location.hash, "#view=traces", "non-preset server default must remain omitted from URL hash");
 
       // Explicitly picking a preset replaces Server default and writes range=72 to the hash.
@@ -1809,7 +1810,7 @@ test("behavioral: shared Traces URL after 503 keeps Server default and omits ran
       app.rangeEl.dispatchEvent({ type: "change" });
       await new Promise((r) => setTimeout(r, 320));
       assert.ok(calls.includes("api/dashboard?time_range_hours=72"));
-      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "Server default option must clear once a preset is chosen");
+      assert.ok(!app.rangeEl.options.some((o) => o.value === "server-default"), "Server default option must clear once a preset is chosen");
       assert.match(app.location.hash, /range=72/);
     } finally {
       app.cleanup();
@@ -2219,23 +2220,23 @@ test("behavioral: omitting range on hashchange resets to Server default and hand
 
       app.navigateHash("#view=traces");
       await flushMicrotasks();
-      assert.equal(app.rangeEl.value, "", "omitted range on hashchange must reset selector to Server default");
+      assert.equal(app.rangeEl.value, "server-default", "omitted range on hashchange must reset selector to Server default");
       assert.equal(app.rangeEl.options[0].textContent, "Server default");
-      assert.equal(
-        calls.filter((u) => u.startsWith("api/traces")).length,
-        0,
-        "traces must defer until server default dashboard window arrives instead of guessing 72h or 168h",
+      assert.deepEqual(
+        calls.filter((u) => u.startsWith("api/traces")),
+        ["api/traces?"],
+        "traces must omit time_range_hours instead of guessing 72h or 168h",
       );
 
       await new Promise((r) => setTimeout(r, 320));
       assert.ok(calls.includes("api/dashboard?"), "replacement dashboard fetch must omit time_range_hours");
-      assert.equal(calls.filter((u) => u.startsWith("api/traces")).length, 0);
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?"]);
 
       defaultDash.resolve(makeResponse(200, { data: dash6h }));
       await flushMicrotasks();
-      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?time_range_hours=6"]);
-      assert.equal(app.rangeEl.value, "");
-      assert.equal(app.rangeEl.options[0].textContent, "Server default (6 h)");
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?"]);
+      assert.equal(app.rangeEl.value, "6");
+      assert.equal(app.rangeEl.options.find((o) => o.value === "6")?.textContent, "Last 6 h");
 
       // Navigating between views while already on the 6h server default must not trigger a redundant dashboard reload
       const dashCountBefore = calls.filter((u) => u.startsWith("api/dashboard")).length;
@@ -2270,7 +2271,7 @@ test("behavioral: omitting range on hashchange resets to Server default and hand
         ["api/traces?"],
         "after 503 on server-default reset, /api/traces must unblock omitting time_range_hours",
       );
-      assert.equal(app.rangeEl.value, "");
+      assert.equal(app.rangeEl.value, "server-default");
     } finally {
       app.cleanup();
     }
@@ -2308,19 +2309,20 @@ test("behavioral: omitting range on hashchange resets to Server default and hand
       app.navigateHash("#view=traces");
       await flushMicrotasks();
       assert.equal(calls.length, callsBefore, "gated omitted-range hashchange must not fire unauthenticated fetch");
-      assert.equal(app.rangeEl.value, "");
+      assert.equal(app.rangeEl.value, "server-default");
 
       const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
       pw.value = "s3cret";
       pw.dispatchEvent({ type: "input" });
       walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in").click();
       await flushMicrotasks();
-      assert.equal(calls.at(-1), "api/dashboard?", "post-login refresh after gated omitted-range hashchange must omit time_range_hours");
-      assert.equal(calls.filter((u) => u.startsWith("api/traces")).length, 0);
+      assert.ok(calls.includes("api/dashboard?"), "post-login refresh after gated omitted-range hashchange must omit time_range_hours");
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?"]);
 
       postLoginDash.resolve(makeResponse(200, { data: dash6h }));
       await flushMicrotasks();
-      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?time_range_hours=6"]);
+      assert.deepEqual(calls.filter((u) => u.startsWith("api/traces")), ["api/traces?"]);
+      assert.equal(app.rangeEl.value, "6");
     } finally {
       app.cleanup();
     }
@@ -2427,9 +2429,9 @@ test("behavioral: clearServerDefaultOption runs immediately on hash preset, drop
     });
     try {
       await flushMicrotasks();
-      assert.ok(app.rangeEl.options.some((o) => o.value === ""));
+      assert.ok(app.rangeEl.options.some((o) => o.value === "server-default"));
       app.navigateHash("#view=overview&range=72");
-      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "hashchange preset must clear Server default immediately");
+      assert.ok(!app.rangeEl.options.some((o) => o.value === "server-default"), "hashchange preset must clear Server default immediately");
       assert.equal(app.rangeEl.value, "72");
     } finally {
       app.cleanup();
@@ -2444,7 +2446,7 @@ test("behavioral: clearServerDefaultOption runs immediately on hash preset, drop
     });
     try {
       await flushMicrotasks();
-      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "preset setData must clear Server default");
+      assert.ok(!app.rangeEl.options.some((o) => o.value === "server-default"), "preset setData must clear Server default");
       assert.equal(app.rangeEl.value, "24");
     } finally {
       app.cleanup();
@@ -2459,10 +2461,10 @@ test("behavioral: clearServerDefaultOption runs immediately on hash preset, drop
     });
     try {
       await flushMicrotasks();
-      assert.ok(app.rangeEl.options.some((o) => o.value === ""));
+      assert.ok(app.rangeEl.options.some((o) => o.value === "server-default"));
       app.rangeEl.value = "72";
       app.rangeEl.dispatchEvent({ type: "change" });
-      assert.ok(!app.rangeEl.options.some((o) => o.value === ""), "dropdown preset pick must clear Server default immediately");
+      assert.ok(!app.rangeEl.options.some((o) => o.value === "server-default"), "dropdown preset pick must clear Server default immediately");
       assert.equal(app.rangeEl.value, "72");
     } finally {
       app.cleanup();
@@ -2485,11 +2487,11 @@ test("behavioral: Explore omits time_range_hours for Estimate, Run, and Copy wid
         widgetCalls.push(u);
         if (u.includes("dry_run=1")) {
           return makeResponse(200, {
-            data: { spec: widgetSpec, window: { start: dash72h.meta.start, end: dash72h.meta.end }, rows: [], dry_run: true, estimated_bytes: 5_000_000, source: "mock" },
+            data: { spec: widgetSpec, rows: [], dry_run: true, estimated_bytes: 5_000_000, source: "mock" },
           });
         }
         return makeResponse(200, {
-          data: { spec: widgetSpec, window: { start: dash72h.meta.start, end: dash72h.meta.end }, rows: [{ dim: "coder", value: 7 }], bytes_processed: 5_000_000, source: "mock" },
+          data: { spec: widgetSpec, rows: [{ dim: "coder", value: 7 }], bytes_processed: 5_000_000, source: "mock" },
         });
       }
       throw new Error(`unexpected fetch: ${u}`);
@@ -2502,21 +2504,22 @@ test("behavioral: Explore omits time_range_hours for Estimate, Run, and Copy wid
     // In-tab hash navigation to #view=explore (omitted range) while replacement /api/dashboard returns 503
     app.navigateHash("#view=explore");
     await new Promise((r) => setTimeout(r, 320));
-    assert.equal(app.rangeEl.value, "", "selector must display Server default");
+    assert.equal(app.rangeEl.value, "server-default", "selector must display Server default");
+
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Copy widget JSON").click();
+    await flushMicrotasks();
+    const copied = JSON.parse(app.getClipboard());
+    assert.equal("time_range_hours" in copied, false, "Copy widget JSON must omit time_range_hours while Server default is unknown");
 
     walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Estimate scan").click();
     await flushMicrotasks();
     walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query").click();
-    await flushMicrotasks();
-    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Copy widget JSON").click();
     await flushMicrotasks();
 
     assert.equal(widgetCalls.length, 2);
     for (const u of widgetCalls) {
       assert.ok(!u.includes("time_range_hours="), `Explore /api/widget must omit time_range_hours on Server default, got ${u}`);
     }
-    const copied = JSON.parse(app.getClipboard());
-    assert.equal("time_range_hours" in copied, false, "Copy widget JSON must omit time_range_hours while Server default is unknown");
   } finally {
     app.cleanup();
   }
@@ -2704,19 +2707,32 @@ test("behavioral: Traces labels requested window (Server default & 168h) and sco
   }
 });
 
-test("behavioral: rapid Traces dropdown changes coalesce /api/traces under the 250ms debounce (#636)", async () => {
+test("behavioral: rapid Traces dropdown changes abort superseded /api/traces requests and settle on the final scope (#636)", async () => {
   const end = new Date("2026-12-21T12:00:00Z");
   const dash24h = { ...mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null), agentsList: ["alpha", "beta"] };
   const traceCalls = [];
+  const abortedUrls = [];
+  const finalRow = {
+    trace_id: "trace-final-168-beta",
+    start_ts: "2026-12-21T10:00:00Z",
+    last_ts: "2026-12-21T10:00:01Z",
+    duration_ms: 1000,
+    events: 2,
+    error_events: 0,
+    agents: "beta",
+  };
   const app = bootStandaloneApp({
     hash: "#view=traces&range=24",
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, opts) => {
       const u = String(url);
       if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
       if (u.startsWith("api/dashboard")) return makeResponse(503, { error: "Server busy" });
       if (u.startsWith("api/traces")) {
         traceCalls.push(u);
-        return makeResponse(200, { data: [] });
+        if (u === "api/traces?time_range_hours=24") return makeResponse(200, { data: [] });
+        if (u === "api/traces?time_range_hours=168&agent=beta") return makeResponse(200, { data: [finalRow] });
+        opts?.signal?.addEventListener("abort", () => abortedUrls.push(u), { once: true });
+        return new Promise(() => {});
       }
       throw new Error(`unexpected fetch: ${u}`);
     },
@@ -2725,7 +2741,6 @@ test("behavioral: rapid Traces dropdown changes coalesce /api/traces under the 2
     await flushMicrotasks();
     assert.deepEqual(traceCalls, ["api/traces?time_range_hours=24"]);
 
-    // Rapid clicks across range & agent within 250ms must not fire intermediate /api/traces requests
     app.rangeEl.value = "72";
     app.rangeEl.dispatchEvent({ type: "change" });
     app.rangeEl.value = "168";
@@ -2735,14 +2750,19 @@ test("behavioral: rapid Traces dropdown changes coalesce /api/traces under the 2
     app.agentEl.value = "beta";
     app.agentEl.dispatchEvent({ type: "change" });
     await flushMicrotasks();
-    assert.equal(traceCalls.length, 1, "rapid dropdown changes must coalesce instead of firing immediate /api/traces calls");
     assert.equal(app.location.hash, "#view=traces&range=168&agent=beta");
-
-    await new Promise((r) => setTimeout(r, 320));
     assert.deepEqual(
-      traceCalls,
-      ["api/traces?time_range_hours=24", "api/traces?time_range_hours=168&agent=beta"],
-      "exactly one coalesced /api/traces request must fire for the final dropdown scope",
+      abortedUrls,
+      [
+        "api/traces?time_range_hours=72",
+        "api/traces?time_range_hours=168",
+        "api/traces?time_range_hours=168&agent=alpha",
+      ],
+      "superseded intermediate /api/traces requests must be aborted",
+    );
+    assert.ok(
+      walk(app.viewEl).some((n) => n.tagName === "button" && n.title === "trace-final-168-beta"),
+      "final scope trace rows must render cleanly",
     );
   } finally {
     app.cleanup();
@@ -2972,7 +2992,7 @@ test("behavioral: explicit empty #range= on hashchange keeps current window like
     // Truly omitted range still resets a user-picked range to Server default
     app.navigateHash("#view=traces");
     await flushMicrotasks();
-    assert.equal(app.rangeEl.value, "", "omitted range must still reset a user-picked range to Server default");
+    assert.equal(app.rangeEl.value, "server-default", "omitted range must still reset a user-picked range to Server default");
   } finally {
     app.cleanup();
   }

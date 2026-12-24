@@ -125,8 +125,7 @@ export function validateTraceListRows(rows: unknown): TraceListRow[] {
     if (
       typeof r.trace_id !== "string" ||
       typeof r.start_ts !== "string" ||
-      typeof r.duration_ms !== "number" ||
-      !Number.isFinite(r.duration_ms) ||
+      (r.duration_ms != null && (typeof r.duration_ms !== "number" || !Number.isFinite(r.duration_ms))) ||
       typeof r.events !== "number" ||
       !Number.isFinite(r.events) ||
       typeof r.error_events !== "number" ||
@@ -172,55 +171,12 @@ export interface StandaloneAuthOutcome {
   note: string;
 }
 
-export type DashboardLoadStatus = "pending" | "loaded" | "failed";
-
 export interface StandaloneAuthState {
   authRequired: boolean;
   authPromptNote: string;
   pendingAgent: string | undefined;
   authEpoch: number;
-  dashboardLoadStatus: DashboardLoadStatus;
 }
-
-// #636: Defer initial standalone HTTP /api/traces fetch ONLY while the initial
-// /api/dashboard request is still pending and no explicit range was chosen.
-// Once the first dashboard request fails with a non-auth error (e.g. 503/500),
-// stop deferring so /api/traces can run using the server's configured default
-// window (omitting time_range_hours) instead of staying stuck on "Loading…".
-export function shouldDeferStandaloneTracesFetch(opts: {
-  embedded: boolean;
-  isHttp: boolean;
-  hasLoadedData: boolean;
-  rangeTouched: boolean;
-  dashboardLoadStatus: DashboardLoadStatus;
-}): boolean {
-  return (
-    !opts.embedded &&
-    opts.isHttp &&
-    !opts.hasLoadedData &&
-    !opts.rangeTouched &&
-    opts.dashboardLoadStatus === "pending"
-  );
-}
-
-// Omit time_range_hours on standalone HTTP /api/traces, /api/trace, and /api/ask
-// when no explicit range was picked and no dashboard has loaded yet, so the
-// server applies its configured BQAA_DEFAULT_HOURS instead of guessing the HTML
-// preset (168h).
-export function resolveStandaloneQueryHours(opts: {
-  embedded: boolean;
-  isHttp: boolean;
-  hasLoadedData: boolean;
-  rangeTouched: boolean;
-  currentHours: number;
-}): number | null {
-  if (!opts.embedded && opts.isHttp && !opts.hasLoadedData && !opts.rangeTouched) {
-    return null;
-  }
-  return opts.currentHours;
-}
-
-export const resolveStandaloneTracesHours = resolveStandaloneQueryHours;
 
 export interface HashAgentResolution {
   changed: boolean;
@@ -279,11 +235,10 @@ export function classifyStandaloneAuthFailure(
 // Advances authEpoch on explicit POST /auth/login success so any delayed
 // pre-login 401/429 can never replace the signed-in session or paint a stale
 // Retry-After banner, while preserving pendingAgent for the post-login refresh.
-export function applyStandaloneLoginSuccess(state: StandaloneAuthState, hasLoadedData = false): void {
+export function applyStandaloneLoginSuccess(state: StandaloneAuthState): void {
   state.authRequired = false;
   state.authPromptNote = "";
   state.authEpoch++;
-  if (!hasLoadedData) state.dashboardLoadStatus = "pending";
 }
 
 // Clears the standalone login gate while preserving pendingAgent (used when a
@@ -301,7 +256,6 @@ export function applyAuthoritativeDashboardData(state: StandaloneAuthState): voi
   state.authRequired = false;
   state.authPromptNote = "";
   state.pendingAgent = undefined;
-  state.dashboardLoadStatus = "loaded";
 }
 
 export function applyStandaloneDashboardFailure(
@@ -326,8 +280,6 @@ export function applyStandaloneDashboardFailure(
     const preserveNote = state.authRequired && outcome.note === "" && state.authPromptNote !== "";
     state.authRequired = true;
     if (!preserveNote) state.authPromptNote = outcome.note;
-  } else if (!hasLoadedData || state.dashboardLoadStatus === "pending") {
-    state.dashboardLoadStatus = "failed";
   }
   return outcome;
 }
@@ -343,6 +295,39 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   if (cls) n.className = cls;
   if (text != null) n.textContent = text;
   return n;
+}
+
+// Keep agent selector construction in one place so a share-link agent can be
+// shown before dashboard data arrives, then cleanly replaced by the server's
+// authoritative option list. A selected value outside `agents` is temporary.
+export function setAgentSelectOptions(select: HTMLSelectElement, agents: string[], selected: string): void {
+  select.replaceChildren();
+  const all = el("option", undefined, "All agents");
+  all.value = "";
+  select.appendChild(all);
+  for (const agent of agents) {
+    const option = el("option", undefined, agent);
+    option.value = agent;
+    select.appendChild(option);
+  }
+  if (selected && !agents.includes(selected)) {
+    const pending = el("option", undefined, selected) as HTMLOptionElement;
+    pending.value = selected;
+    pending.dataset.pendingAgent = "1";
+    select.appendChild(pending);
+  }
+  select.value = selected;
+}
+
+// Query arguments deliberately omit an unresolved standalone window so the
+// HTTP endpoint, rather than the UI's display preset, applies its configured
+// default.
+export function timeRangeArgument(hours: number | null): { time_range_hours?: number } {
+  return hours == null ? {} : { time_range_hours: hours };
+}
+
+export function resolveStandaloneTimeRange(rangeTouched: boolean, hasData: boolean, hours: number): number | null {
+  return rangeTouched || hasData ? hours : null;
 }
 
 const NS = "http://www.w3.org/2000/svg";
@@ -1090,4 +1075,3 @@ export function renderAskExchangeCard(ex: AskResult, onFollowup: (question: stri
   }
   return card;
 }
-
