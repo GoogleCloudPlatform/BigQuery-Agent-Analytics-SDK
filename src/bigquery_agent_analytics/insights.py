@@ -46,11 +46,18 @@ from typing import Any, Optional
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._genai_reply import generate_config
+from ._genai_reply import reply_text
 from .evaluators import _parse_json_from_text
 from .evaluators import DEFAULT_ENDPOINT
 from .event_semantics import ERROR_SQL_PREDICATE
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
+
+# Output cap for the direct Gemini API fallbacks (facets, analysis,
+# executive summary). Gemini 3.x thinking tokens count against it, so the
+# calls also ask for a low thinking level.
+_API_MAX_OUTPUT_TOKENS = 2048
 
 
 # ------------------------------------------------------------------ #
@@ -1110,13 +1117,18 @@ async def extract_facets_via_api(
         response = await client.aio.models.generate_content(
             model=model,
             contents=full_prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=1024,
-            ),
+            config=generate_config(types, _API_MAX_OUTPUT_TOKENS, model),
         )
-        facet = parse_facet_response(sid, response.text.strip())
-        facets.append(facet)
+        reply = reply_text(
+            response,
+            f"Facet extraction for {sid}",
+            _API_MAX_OUTPUT_TOKENS,
+            logger,
+        )
+        if reply is None:
+          facets.append(SessionFacet(session_id=sid))
+          continue
+        facets.append(parse_facet_response(sid, reply))
       except Exception as e:
         logger.warning("Facet extraction failed for %s: %s", sid, e)
         facets.append(SessionFacet(session_id=sid))
@@ -1172,15 +1184,17 @@ async def run_analysis_prompt(
     response = await client.aio.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.3,
-            max_output_tokens=2048,
-        ),
+        config=generate_config(types, _API_MAX_OUTPUT_TOKENS, model),
     )
-    return AnalysisSection(
-        title=title,
-        content=response.text.strip(),
+    reply = reply_text(
+        response, f"Analysis prompt {title}", _API_MAX_OUTPUT_TOKENS, logger
     )
+    if reply is None:
+      return AnalysisSection(
+          title=title,
+          content="Analysis unavailable (the model returned no text).",
+      )
+    return AnalysisSection(title=title, content=reply)
 
   except ImportError:
     logger.warning("google-genai not installed.")
@@ -1231,12 +1245,14 @@ async def generate_executive_summary(
     response = await client.aio.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.3,
-            max_output_tokens=1024,
-        ),
+        config=generate_config(types, _API_MAX_OUTPUT_TOKENS, model),
     )
-    return response.text.strip()
+    reply = reply_text(
+        response, "Executive summary", _API_MAX_OUTPUT_TOKENS, logger
+    )
+    if reply is None:
+      return "Executive summary unavailable (the model returned no text)."
+    return reply
 
   except ImportError:
     return "Executive summary unavailable (genai not installed)."

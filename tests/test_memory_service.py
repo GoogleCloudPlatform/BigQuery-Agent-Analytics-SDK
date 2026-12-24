@@ -949,3 +949,14 @@ class TestLLMModel:
     assert summary is None
     assert "Context summary: the prompt was blocked" in caplog.text
     assert "SAFETY" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_reply_warnings_stay_on_the_memory_service_logger(self, caplog):
+    client = self._fake_genai("partial summ", types.FinishReason.MAX_TOKENS)
+    with caplog.at_level(logging.WARNING):
+      with patch("google.genai.Client", return_value=client):
+        await ContextManager().summarize_old_context(
+            self._episodes(), preserve_recent=1
+        )
+    assert [r.name for r in caplog.records] == [memory_service.logger.name]
+    assert "the reply hit max_output_tokens=2048" in caplog.text
