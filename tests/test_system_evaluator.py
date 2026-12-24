@@ -1013,3 +1013,227 @@ class TestCodeEvaluatorAlias:
   def test_prebuilt_isinstance(self):
     evaluator = CodeEvaluator.latency()
     assert isinstance(evaluator, CodeEvaluator)
+
+
+class TestSystemEvaluatorHardening:
+  """Regression tests for issue #961 (non-finite scores, validation, telemetry)."""
+
+  @pytest.mark.parametrize(
+      "bad_score",
+      [float("nan"), float("inf"), float("-inf"), True, False, "bad", None],
+  )
+  def test_non_finite_and_invalid_metric_scores_fail_closed(self, bad_score):
+    evaluator = SystemEvaluator(name="hardening").add_metric(
+        "m", lambda _s: bad_score, threshold=0.5
+    )
+    score = evaluator.evaluate_session({"session_id": "s1"})
+    assert score.scores["m"] == 0.0
+    assert score.passed is False
+    assert score.details["metric_m"]["passed"] is False
+
+  @pytest.mark.parametrize(
+      "bad_score",
+      [float("nan"), float("inf"), float("-inf"), True],
+  )
+  def test_non_finite_score_fails_even_at_zero_threshold(self, bad_score):
+    evaluator = SystemEvaluator(name="zero_thresh").add_metric(
+        "m", lambda _s: bad_score, threshold=0.0
+    )
+    score = evaluator.evaluate_session({"session_id": "s1"})
+    assert score.scores["m"] == 0.0
+    assert score.passed is False
+
+  @pytest.mark.parametrize(
+      "bad_threshold",
+      [
+          -0.1,
+          1.1,
+          float("nan"),
+          float("inf"),
+          float("-inf"),
+          True,
+          False,
+          "0.5",
+      ],
+  )
+  def test_add_metric_rejects_invalid_threshold(self, bad_threshold):
+    evaluator = SystemEvaluator(name="test")
+    with pytest.raises(ValueError, match="threshold"):
+      evaluator.add_metric("m", lambda _s: 0.5, threshold=bad_threshold)
+
+  @pytest.mark.parametrize(
+      "bad_budget",
+      [float("nan"), float("inf"), float("-inf"), True, "100"],
+  )
+  def test_add_metric_rejects_invalid_budget(self, bad_budget):
+    evaluator = SystemEvaluator(name="test")
+    with pytest.raises(ValueError, match="budget"):
+      evaluator.add_metric("m", lambda _s: 0.5, budget=bad_budget)
+
+  @pytest.mark.parametrize(
+      "bad_value",
+      [-1, -0.01, float("nan"), float("inf"), float("-inf"), True, "5000"],
+  )
+  def test_prebuilt_non_negative_float_budgets_reject_invalid(self, bad_value):
+    with pytest.raises(ValueError, match="threshold_ms"):
+      SystemEvaluator.latency(threshold_ms=bad_value)
+    with pytest.raises(ValueError, match="threshold_ms"):
+      SystemEvaluator.ttft(threshold_ms=bad_value)
+    with pytest.raises(ValueError, match="max_cost_usd"):
+      SystemEvaluator.cost_per_session(max_cost_usd=bad_value)
+    with pytest.raises(ValueError, match="input_cost_per_1k"):
+      SystemEvaluator.cost_per_session(input_cost_per_1k=bad_value)
+    with pytest.raises(ValueError, match="output_cost_per_1k"):
+      SystemEvaluator.cost_per_session(output_cost_per_1k=bad_value)
+
+  @pytest.mark.parametrize(
+      "bad_int",
+      [-1, 1.5, float("nan"), float("inf"), True, False, "10"],
+  )
+  def test_prebuilt_integer_budgets_reject_invalid(self, bad_int):
+    with pytest.raises(ValueError, match="max_turns"):
+      SystemEvaluator.turn_count(max_turns=bad_int)
+    with pytest.raises(ValueError, match="max_tokens"):
+      SystemEvaluator.token_efficiency(max_tokens=bad_int)
+
+  @pytest.mark.parametrize(
+      "bad_rate",
+      [-0.1, 1.1, 100, float("nan"), float("inf"), True, False, "0.1"],
+  )
+  def test_error_rate_rejects_invalid_max_error_rate(self, bad_rate):
+    with pytest.raises(ValueError, match="max_error_rate"):
+      SystemEvaluator.error_rate(max_error_rate=bad_rate)
+
+  @pytest.mark.parametrize(
+      "kwargs,match",
+      [
+          ({"min_hit_rate": True}, "min_hit_rate"),
+          ({"min_hit_rate": float("nan")}, "min_hit_rate"),
+          ({"min_hit_rate": "nan"}, "min_hit_rate"),
+          ({"min_hit_rate": float("inf")}, "min_hit_rate"),
+          ({"cold_start_rate": False}, "cold_start_rate"),
+          ({"cold_start_rate": float("nan")}, "cold_start_rate"),
+          ({"cold_start_rate": "bad"}, "cold_start_rate"),
+          ({"warm_rate": True}, "warm_rate"),
+          ({"warm_rate": float("inf")}, "warm_rate"),
+      ],
+  )
+  def test_context_cache_hit_rate_rejects_invalid_params(self, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+      SystemEvaluator.context_cache_hit_rate(**kwargs)
+
+  @pytest.mark.parametrize(
+      "bad_obs",
+      [float("nan"), float("inf"), float("-inf"), True],
+  )
+  def test_prebuilt_gates_fail_closed_on_non_finite_observations(self, bad_obs):
+    lat = SystemEvaluator.latency(threshold_ms=5000).evaluate_session(
+        {"session_id": "s1", "avg_latency_ms": bad_obs}
+    )
+    assert lat.scores["latency"] == 0.0
+    assert lat.passed is False
+    if not isinstance(bad_obs, bool):
+      assert lat.details["metric_latency"]["observed"] is None
+
+    turns = SystemEvaluator.turn_count(max_turns=10).evaluate_session(
+        {"session_id": "s1", "turn_count": bad_obs}
+    )
+    assert turns.scores["turn_count"] == 0.0
+    assert turns.passed is False
+
+    toks = SystemEvaluator.token_efficiency(max_tokens=50000).evaluate_session(
+        {"session_id": "s1", "total_tokens": bad_obs}
+    )
+    assert toks.scores["token_efficiency"] == 0.0
+    assert toks.passed is False
+
+    ttft = SystemEvaluator.ttft(threshold_ms=1000).evaluate_session(
+        {"session_id": "s1", "avg_ttft_ms": bad_obs}
+    )
+    assert ttft.scores["ttft"] == 0.0
+    assert ttft.passed is False
+
+    err1 = SystemEvaluator.error_rate(max_error_rate=0.1).evaluate_session(
+        {"session_id": "s1", "tool_calls": 10, "tool_errors": bad_obs}
+    )
+    assert err1.scores["error_rate"] == 0.0
+    assert err1.passed is False
+    assert err1.details["metric_error_rate"]["observed"] is None
+
+    err2 = SystemEvaluator.error_rate(max_error_rate=0.1).evaluate_session(
+        {"session_id": "s1", "tool_calls": bad_obs, "tool_errors": 5}
+    )
+    assert err2.scores["error_rate"] == 0.0
+    assert err2.passed is False
+    assert err2.details["metric_error_rate"]["observed"] is None
+
+    cost = SystemEvaluator.cost_per_session(max_cost_usd=1.0).evaluate_session(
+        {"session_id": "s1", "input_tokens": bad_obs, "output_tokens": 0}
+    )
+    assert cost.scores["cost"] == 0.0
+    assert cost.passed is False
+    assert cost.details["metric_cost"]["observed"] is None
+
+  @pytest.mark.parametrize(
+      "summary",
+      [
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": float("nan"),
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": "nan",
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": float("nan"),
+              "cached_tokens": 0,
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": float("inf"),
+              "cached_tokens": float("inf"),
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": float("inf"),
+              "cache_telemetry_events": 1,
+          },
+      ],
+  )
+  def test_context_cache_hit_rate_fails_closed_on_non_finite_telemetry(
+      self, summary
+  ):
+    for min_rate in (0.5, 0.0):
+      ev = SystemEvaluator.context_cache_hit_rate(min_hit_rate=min_rate)
+      score = ev.evaluate_session(summary)
+      assert score.scores["context_cache_hit_rate"] == 0.0
+      assert score.passed is False
+      detail = score.details["metric_context_cache_hit_rate"]
+      assert detail["observed"] is None
+      assert detail["cache_state"] == "cold_start"
+      assert isinstance(detail["cached_tokens"], int)
+      assert isinstance(detail["input_tokens"], int)
+      assert isinstance(detail["cache_telemetry_events"], int)
+
+  def test_context_cache_hit_rate_nan_telemetry_events_keeps_details(self):
+    ev = SystemEvaluator.context_cache_hit_rate(min_hit_rate=0.5)
+    score = ev.evaluate_session(
+        {
+            "session_id": "s1",
+            "input_tokens": 1000,
+            "cached_tokens": 950,
+            "cache_telemetry_events": float("nan"),
+        }
+    )
+    detail = score.details["metric_context_cache_hit_rate"]
+    assert detail["cache_telemetry_events"] == 0
+    assert detail["cache_state"] == "no_cache_telemetry"

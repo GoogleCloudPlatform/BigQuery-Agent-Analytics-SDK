@@ -399,6 +399,71 @@ class TestClientEvaluate:
     with pytest.raises(TypeError, match="Unsupported"):
       client.evaluate(evaluator="not_an_evaluator")
 
+  def test_evaluate_code_evaluator_stamps_custom_dataset_table(self):
+    """Issue #961: report.dataset reflects the evaluated table, not _table_ref."""
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "avg_latency_ms": 1200.0,
+            }
+        )
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="agent_events",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client.evaluate(
+        dataset="staging_events",
+        evaluator=SystemEvaluator.latency(threshold_ms=5000),
+    )
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "`proj.ds.staging_events`" in sql
+    assert report.dataset.startswith("proj.ds.staging_events WHERE ")
+
+  def test_build_report_skips_non_finite_scores_in_aggregate(self):
+    """Issue #961: non-finite scores do not poison aggregate_scores."""
+    from bigquery_agent_analytics.client import _build_report
+    from bigquery_agent_analytics.evaluators import SessionScore
+
+    report = _build_report(
+        evaluator_name="test_eval",
+        dataset="proj.ds.agent_events WHERE TRUE",
+        session_scores=[
+            SessionScore(
+                session_id="s1",
+                scores={"m": 1.0, "only_nan": float("nan")},
+                passed=True,
+            ),
+            SessionScore(
+                session_id="s2",
+                scores={"m": float("nan")},
+                passed=False,
+            ),
+            SessionScore(
+                session_id="s3",
+                scores={"m": float("inf")},
+                passed=False,
+            ),
+            SessionScore(
+                session_id="s4",
+                scores={"m": 0.5},
+                passed=True,
+            ),
+        ],
+    )
+
+    assert report.aggregate_scores == {"m": pytest.approx(0.75)}
+    assert "only_nan" not in report.aggregate_scores
+
   @patch("google.genai.Client")
   def test_llm_judge_tries_ai_generate_with_vertex_endpoint_url(
       self, mock_genai
