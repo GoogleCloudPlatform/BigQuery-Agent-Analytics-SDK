@@ -45,10 +45,11 @@ error detection, and alerting in real time.
    (the SQL header shows the full `CREATE MODEL` statement). The global
    endpoint may process the error text outside the dataset's region, so check
    your data-residency requirements first. Events whose classification call
-   fails or returns a NULL, blank, or invalid/non-JSON result (for example a
-   quota error or blocked reply) are not written to `error_analysis`; they stay
-   in `agent_events`, which remains the system of record, so an empty
-   `error_analysis` window can also mean the classifier was failing.
+   fails or returns a NULL, blank, invalid/non-JSON, non-object, or incomplete
+   result (for example a quota error or blocked reply) are not written to
+   `error_analysis`; they stay in `agent_events`, which remains the system of
+   record, so an empty `error_analysis` window can also mean the classifier was
+   failing.
 3. Run with the continuous flag:
 
 ```bash
@@ -70,7 +71,13 @@ timestamp (both `realtime_error_analysis.sql` and `session_scoring.sql` mention
 the expression in comments), and verify that exactly one executable occurrence
 was replaced. Google's published auto-retry sample looks for
 `- INTERVAL 10 MINUTE`; these templates use `- INTERVAL 1 SECOND`, so update
-that match before applying the sample to them.
+that match before applying the sample to them. An adapted script must also
+replace the sample's restart start-timestamp calculation with the failed job's
+`continuous_query_info.output_watermark`, queried below, rather than derive it
+from the failed job's end time. Match and replace the start argument in either
+its default `CURRENT_TIMESTAMP() - INTERVAL 1 SECOND` form or an earlier manual
+resume `TIMESTAMP '...'` form. The end time can skip unprocessed appends or
+replay rows.
 
 Use the
 `INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark` field as the
