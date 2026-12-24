@@ -357,12 +357,17 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
-  cached = _bottleneck_cache.get(_report_cache_key(quality_report_path))
+  # Read the report once: the cache key and the classification both come
+  # from these bytes, so a rewrite mid-classification can't store this
+  # verdict under the new report's key.
+  with open(quality_report_path, "rb") as f:
+    data = f.read()
+  cache_key = _report_cache_key(quality_report_path, data)
+  cached = _bottleneck_cache.get(cache_key)
   if cached is not None:
     return {**cached, "note": "cached (already classified this report)"}
 
-  with open(quality_report_path) as f:
-    report = json.load(f)
+  report = json.loads(data)
 
   client = genai.Client(
       vertexai=True,
@@ -402,7 +407,7 @@ def _classify_and_cache(
     # Cache so coevolve (and repeat tool calls) reuse this instead of
     # re-classifying the same report (~5 min of LLM calls, observed
     # running twice per loop before this).
-    _bottleneck_cache[_report_cache_key(quality_report_path)] = out
+    _bottleneck_cache[cache_key] = out
     return out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
@@ -464,20 +469,25 @@ def _round_release(key: str) -> None:
 _bottleneck_cache: dict = {}  # report key -> classification (once per report)
 
 
-def _report_cache_key(quality_report_path: str) -> str:
+def _report_cache_key(
+    quality_report_path: str, data: bytes | None = None
+) -> str:
   """The ``_bottleneck_cache`` key for a quality report.
 
-  The report's absolute path plus a digest of its content, so a report
-  rewritten in place (the same path reused across runs in one process)
-  is classified again instead of reusing the previous report's result.
+  The report's resolved path (symlinks followed, like the skill-dir
+  guards) plus a digest of its content, so a report rewritten in place
+  (the same path reused across runs in one process) is classified again
+  instead of reusing the previous report's result. Pass ``data`` when the
+  report's bytes were already read, to key on exactly those bytes.
   """
-  path = os.path.abspath(quality_report_path)
-  try:
-    with open(path, "rb") as f:
-      digest = hashlib.sha256(f.read()).hexdigest()
-  except OSError:
-    return path
-  return f"{path}#{digest}"
+  path = os.path.realpath(quality_report_path)
+  if data is None:
+    try:
+      with open(path, "rb") as f:
+        data = f.read()
+    except OSError:
+      return path
+  return f"{path}#{hashlib.sha256(data).hexdigest()}"
 
 
 def run_coevolution(
