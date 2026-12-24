@@ -1,5 +1,7 @@
 SELECT timestamp, event_type, agent, status
 FROM `my-project.analytics.agent_events`
+-- A named experiment includes all its labels and excludes shared NULL rows.
+-- Use get_trace_by_selector() to resolve an individual labeled run.
 WHERE timestamp >= @start_time AND timestamp < @end_time
   AND session_id = @session_id
   AND user_id IS NOT DISTINCT FROM @user_id

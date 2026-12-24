@@ -35,8 +35,10 @@ For coding-agent traces, use the tracing plugin's own schema.
   [`ERROR_SQL_PREDICATE`](../../src/bigquery_agent_analytics/event_semantics.py)
   to include status and message signals and ignore missing-value markers.
 - [Token usage by model](queries/tokens_by_model.sql) counts response-bearing
-  calls by `(trace_id, span_id)`. It excludes rows missing either ID. For
-  streams with cumulative usage, take one total per call. Check the producer
+  calls by `(trace_id, span_id)`. It excludes rows missing either ID. Prefer
+  the response's `model_version`, then its `model`, then the matching request's
+  `model` within the time window. Otherwise report `(unknown)`.
+  For streams with cumulative usage, take one total per call. Check the producer
   before using this for deltas. Prefer explicit totals, which can include
   thinking tokens. Fall back to input plus output only when both are known.
   Report missing counts alongside known usage. See [SDK token accounting](../../SDK.md#pre-built-evaluators).
@@ -44,9 +46,12 @@ For coding-agent traces, use the tracing plugin's own schema.
   `@session_id`, `@user_id`, `@root_agent_name` and `@experiment_id`.
   Bind a typed NULL for a known absent dimension. If a value is unknown,
   resolve it first. Count sessions by grouping on all four dimensions.
-  For repeated labeled runs, [resolve the exact scope](../../SDK.md#resolve-a-session-safely)
-  before interpreting a timeline.
-- For evaluation scores, filter `categorical_results_latest` on `created_at`
-  with the same time bounds. Check the source table in the view definition.
+  A named experiment combines all its labeled runs and omits shared events
+  with a NULL `experiment_id`. For a single labeled run, pass the
+  [exact selector](../../SDK.md#resolve-a-session-safely) to `get_trace_by_selector()`.
+- For evaluation scores, filter `categorical_results_latest` on the evaluation's
+  `created_at` with the same time bounds. The view ranks results before this
+  filter, so a later re-evaluation can move a score out of an earlier window.
+  Check the source table in the view definition.
   It normally reads `categorical_results`, while `quality_report.py --persist`
   writes `quality_eval_results`. See [dashboard views](../../SDK.md#step-3-create-dashboard-views).

@@ -136,6 +136,43 @@ def test_streaming_usage_and_missing_counts(events):
   assert run("tokens_by_model") == [("alpha", 3, 1, 12), ("beta", 1, 1, None)]
 
 
+def test_model_fallback_uses_only_matching_requests_in_the_window(events):
+  add, run = events
+  add(
+      "LLM_REQUEST",
+      attributes={
+          "model": "alpha",
+          "usage_metadata": {"total_token_count": 99},
+      },
+      content={"usage": {"total": 99}},
+  )
+  for total in (3, 7):
+    add("LLM_RESPONSE", content={"usage": {"total": total}})
+  add("LLM_REQUEST", trace="other", attributes={"model": "beta"})
+  add("LLM_RESPONSE", trace="other")
+  add("LLM_REQUEST", span="early", at=9, attributes={"model": "alpha"})
+  add("LLM_RESPONSE", span="early", content={"usage": {"total": 2}})
+  add("LLM_REQUEST", span="unfinished", attributes={"model": "beta"})
+  assert run("tokens_by_model") == [
+      ("(unknown)", 1, 0, 2),
+      ("alpha", 1, 0, 7),
+      ("beta", 1, 1, None),
+  ]
+
+
+def test_response_model_takes_precedence_over_request(events):
+  add, run = events
+  add("LLM_REQUEST", attributes={"model": "requested"})
+  add("LLM_RESPONSE", attributes={"model": "actual"})
+  add("LLM_REQUEST", span="b", attributes={"model": "requested"})
+  add(
+      "LLM_RESPONSE",
+      span="b",
+      attributes={"model_version": "v1", "model": "actual"},
+  )
+  assert run("tokens_by_model") == [("actual", 1, 1, None), ("v1", 1, 1, None)]
+
+
 @pytest.mark.parametrize(
     "attributes,content",
     [
