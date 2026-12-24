@@ -194,13 +194,17 @@ period_rows AS (
   SELECT
     timestamp,
     is_match,
-    TO_JSON_STRING(
-      STRUCT(
-        session_id,
-        user_id,
-        root_agent_name,
-        experiment
-      )
+    IF(
+      is_match,
+      TO_JSON_STRING(
+        STRUCT(
+          session_id,
+          user_id,
+          root_agent_name,
+          experiment
+        )
+      ),
+      NULL
     ) AS identity_json
   FROM decoded_period_rows
 )
@@ -208,12 +212,10 @@ SELECT
   MIN(timestamp) AS oldest_event_time,
   MIN(IF(is_match, timestamp, NULL)) AS first_seen,
   MAX(IF(is_match, timestamp, NULL)) AS last_seen,
-  COUNT(
-    DISTINCT IF(is_match, identity_json, NULL)
-  ) AS session_count,
+  COUNT(DISTINCT identity_json) AS session_count,
   ARRAY_AGG(
-    DISTINCT IF(is_match, identity_json, NULL) IGNORE NULLS
-    ORDER BY IF(is_match, identity_json, NULL)
+    DISTINCT identity_json IGNORE NULLS
+    ORDER BY identity_json
     LIMIT 3
   ) AS example_sessions
 FROM period_rows
@@ -935,7 +937,7 @@ class Client:
     Every assignment, the constructor's included, checks that first, so a
     value such as a backtick that closes the quoted path, a dot that names
     another dataset, a quote, a backslash or a line break raises
-    ``ValueError`` and the client keeps its current table. Drift and deep
+    ``ValueError`` and the client keeps its current table. Drift, deep
     analysis and error history still refuse a wildcard events table.
     """
     return self._table_id
@@ -1123,6 +1125,15 @@ class Client:
       if token in expected_datasets:
         return True
     return False
+
+  def _error_history_error(self, error: Exception) -> Exception:
+    """Adds configured-table guidance to source-table NotFound errors."""
+    if isinstance(
+        error, gcp_exceptions.NotFound
+    ) and self._not_found_names_source(error, self.table_id):
+      table_ref = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+      return EventsTableNotFoundError(table_ref, self.location, error)
+    return error
 
   def _detect_table(self) -> str:
     """Auto-detects the events table name.
@@ -1417,7 +1428,11 @@ class Client:
             ),
         )
       return _error_history_failure(
-          period_start, period_end, None, effective_limit, exc
+          period_start,
+          period_end,
+          None,
+          effective_limit,
+          self._error_history_error(exc),
       )
 
     billed_bytes = max(bytes_estimate, _BIGQUERY_MINIMUM_BYTES_BILLED_PER_TABLE)
@@ -1467,7 +1482,11 @@ class Client:
             ),
         )
       return _error_history_failure(
-          period_start, period_end, bytes_estimate, effective_limit, exc
+          period_start,
+          period_end,
+          bytes_estimate,
+          effective_limit,
+          self._error_history_error(exc),
       )
     if not rows:
       return _error_history_failure(
