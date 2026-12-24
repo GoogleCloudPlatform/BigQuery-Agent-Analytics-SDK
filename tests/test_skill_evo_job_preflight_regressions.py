@@ -302,3 +302,41 @@ def test_bottleneck_classifies_engine_parroted_failures(
   assert len(result.skill_failures) == 1
   classifier.assert_called_once()
   assert classifier.call_args.args[2] is parroted
+
+
+@pytest.mark.parametrize(
+    "malformed", [["support"], {"name": "support"}, 3, None, ""]
+)
+def test_bottleneck_skips_an_agent_named_with_a_non_string(
+    monkeypatch, malformed
+):
+  # Two of three replies name their agent with a list, an object, a
+  # number, null or an empty string. They must not raise or outvote the
+  # one readable reply.
+  sessions = [
+      {
+          "question": f"question {i}",
+          "metrics": {"response_usefulness": {"category": "meaningful"}},
+          "sub_trajectories": [{"outcome": "parroted"}],
+      }
+      for i in range(3)
+  ]
+  replies = iter([malformed, malformed, "support"])
+  classifier = Mock(
+      side_effect=lambda *args, **kwargs: {
+          "classification": "SKILL_FAILURE",
+          "agent_responsible": next(replies),
+          "confidence": 1.0,
+      }
+  )
+  monkeypatch.setattr(bottleneck, "classify_failure", classifier)
+  monkeypatch.setenv("BOTTLENECK_WORKERS", "1")
+
+  result = bottleneck.detect_bottleneck(
+      {"sessions": sessions},
+      client=object(),
+      agents={"support": {"label": "Support"}, "billing": {"label": "Billing"}},
+  )
+
+  assert len(result.skill_failures) == 3
+  assert result.recommendation == "support"
