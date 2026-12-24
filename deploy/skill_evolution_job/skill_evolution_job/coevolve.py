@@ -197,7 +197,7 @@ def coevolve(
   logger.info("Bottleneck: %s", bottleneck.summary)
 
   if bottleneck.recommendation == "none":
-    logger.info("No failures to address. Skipping evolution.")
+    logger.info("No skill bottleneck detected. Skipping evolution.")
     result.elapsed_seconds = time.time() - t0
     return result
 
