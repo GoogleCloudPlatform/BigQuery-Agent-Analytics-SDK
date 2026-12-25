@@ -27,6 +27,7 @@ became SQL.
 """
 
 import asyncio
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -267,6 +268,7 @@ class TestConnectionLiterals:
       self, send, then, valid, connection_id
   ):
     sql = _sent_sql(send, connection_id)
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", sql)
     value, end = _token_after(sql, "connection_id => ")
     assert value == connection_id.strip()
     assert sql[end:].startswith(then)
@@ -274,6 +276,7 @@ class TestConnectionLiterals:
   def test_valid_connection_renders_unchanged(self, send, then, valid):
     sql = _sent_sql(send, valid)
     assert f"connection_id => '{valid}'{then}" in sql
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", sql)
 
 
 @pytest.mark.parametrize(
