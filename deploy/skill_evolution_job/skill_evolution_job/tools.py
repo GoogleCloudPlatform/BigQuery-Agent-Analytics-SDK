@@ -881,9 +881,34 @@ def upload_run_to_gcs(
   """
   from . import gcs_utils
 
-  return gcs_utils.upload_dir_to_gcs(
+  result = gcs_utils.upload_dir_to_gcs(
       run_dir, bucket_name=bucket_name, prefix=prefix
   )
+  if result.get("status") == "success":
+    _uploaded_handoffs[os.path.realpath(run_dir)] = handoff.read(run_dir)
+  return result
+
+
+_uploaded_handoffs: dict = {}  # run folder -> handoff.json bytes it uploaded
+
+
+def upload_run_at_exit(run_dir: str) -> None:
+  """Upload the run folder when the agent has not. Never raises.
+
+  An agent told to stop early, on ``none`` for example, skips its own
+  upload step. Does nothing when GCS_UPLOAD is off, or when the agent
+  already uploaded the folder with the current handoff.json.
+  """
+  try:
+    key = os.path.realpath(run_dir)
+    current = handoff.read(run_dir)
+    if key in _uploaded_handoffs and _uploaded_handoffs[key] == current:
+      return
+    result = upload_run_to_gcs(run_dir)
+    if result.get("error"):
+      logger.error("Run folder not uploaded: %s", result["error"])
+  except Exception as e:  # noqa: BLE001 - must not hide the run's result
+    logger.error("Run folder not uploaded: %s", e)
 
 
 def download_from_gcs(gcs_uri: str, local_path: str) -> dict:

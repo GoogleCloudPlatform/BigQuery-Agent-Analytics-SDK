@@ -26,9 +26,12 @@ file only, never into the logs, a tool's answer or GitHub.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextlib import suppress
+from contextvars import ContextVar
 import json
 import logging
 import os
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +55,10 @@ _SESSION_FIELDS = (
     "scope_signature",
 )
 
-_job_run_dir: str | None = None
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+# Per asyncio context, so concurrent runs keep their own folder.
+_job_run_dir: ContextVar[str | None] = ContextVar("job_run_dir", default=None)
 
 
 @contextmanager
@@ -61,19 +67,18 @@ def job_run_dir(run_dir: str):
 
   The orchestrating agent may leave the folder out or pass another one.
   """
-  global _job_run_dir
-  previous = _job_run_dir
-  _job_run_dir = run_dir
+  token = _job_run_dir.set(run_dir)
   try:
     yield
   finally:
-    _job_run_dir = previous
+    _job_run_dir.reset(token)
 
 
 def _report_ref(report_key: str | None) -> dict:
   """Report name and digest from a ``tools._report_cache_key`` key."""
-  path, _, digest = (report_key or "").rpartition("#")
-  if len(digest) != 64:  # The report was not readable: the key is its path.
+  path, separator, digest = (report_key or "").rpartition("#")
+  if not separator or not _SHA256.fullmatch(digest):
+    # The report was not readable: the key is its path.
     path, digest = report_key or "", None
   return {
       "report": os.path.basename(path) or None,
@@ -140,7 +145,7 @@ def from_result(result, report_key: str | None = None) -> dict:
         f"{len(unreadable)} of {len(classified)} classifier replies could"
         " not be read"
     )
-    if len(unreadable) == len(classified):
+    if not failures and len(unreadable) == len(classified):
       status = SKIPPED
   return {
       "status": status,
@@ -159,7 +164,7 @@ def _keep_earlier(path: str, content: dict) -> None:
   A second round classifies a new report into the same run folder.
   """
   try:
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
       earlier = json.load(f)
   except (OSError, ValueError):
     return
@@ -167,10 +172,19 @@ def _keep_earlier(path: str, content: dict) -> None:
     return
   if earlier.get("classified_failures") is None:
     return  # Never classified, so it names no session.
-  digest = str(earlier.get("report_sha256") or "earlier")[:12]
-  os.replace(
-      path, os.path.join(os.path.dirname(path), f"handoff_{digest}.json")
-  )
+  # The digest becomes a file name, so don't trust what is on disk.
+  digest = str(earlier.get("report_sha256"))
+  name = digest[:12] if _SHA256.fullmatch(digest) else "earlier"
+  os.replace(path, os.path.join(os.path.dirname(path), f"handoff_{name}.json"))
+
+
+def read(run_dir: str) -> bytes | None:
+  """The file's bytes, or None when there is no readable file."""
+  try:
+    with open(os.path.join(run_dir, FILE_NAME), "rb") as f:
+      return f.read()
+  except OSError:
+    return None
 
 
 def write(run_dir: str | None, content: dict) -> str | None:
@@ -179,19 +193,23 @@ def write(run_dir: str | None, content: dict) -> str | None:
   Returns its path, or None when there is no run folder or the write
   failed. Neither stops the job.
   """
-  folder = _job_run_dir or run_dir
+  folder = _job_run_dir.get() or run_dir
   if not folder:
     logger.warning("No run folder given, so %s was not written", FILE_NAME)
     return None
   path = os.path.join(folder, FILE_NAME)
+  staged = f"{path}.tmp"
   try:
     os.makedirs(folder, exist_ok=True)
+    # Write the new file in full before touching the earlier one.
+    with open(staged, "w", encoding="utf-8") as f:
+      json.dump(content, f, indent=2, allow_nan=False)
     _keep_earlier(path, content)
-    with open(f"{path}.tmp", "w") as f:
-      json.dump(content, f, indent=2)
-    os.replace(f"{path}.tmp", path)
-  except OSError as e:
+    os.replace(staged, path)
+  except (OSError, TypeError, ValueError) as e:
     logger.error("Could not write %s: %s", path, e)
+    with suppress(OSError):
+      os.unlink(staged)  # Or it would be uploaded with the run folder.
     return None
   logger.info(
       "Saved %s: %s, %d failure(s)",

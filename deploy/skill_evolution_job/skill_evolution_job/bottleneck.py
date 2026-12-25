@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from dataclasses import field
 import json
 import logging
+import math
 
 from google import genai
 from google.genai import types
@@ -145,6 +146,14 @@ class BottleneckResult:
     return len(self.skill_failures) / max(self.classified_count, 1) * 100
 
 
+def _finite(text: str) -> float:
+  """Parse a JSON number. NaN and Infinity are not valid JSON."""
+  value = float(text)
+  if not math.isfinite(value):
+    raise ValueError("number is not finite")
+  return value
+
+
 def classify_failure(
     client: genai.Client,
     model_id: str,
@@ -214,8 +223,13 @@ def classify_failure(
       _time.sleep(delay)
 
   try:
-    return json.loads(response.text.strip())
-  except (json.JSONDecodeError, AttributeError):
+    reply = json.loads(
+        response.text.strip(), parse_constant=_finite, parse_float=_finite
+    )
+    if isinstance(reply, dict):
+      reply.pop("unreadable", None)  # Ours to set below, not the model's.
+    return reply
+  except (ValueError, AttributeError):
     return {
         "classification": "SKILL_FAILURE",
         "confidence": 0.3,

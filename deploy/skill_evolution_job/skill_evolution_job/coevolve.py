@@ -149,6 +149,19 @@ def coevolve(
     data = f.read()
   report = json.loads(data)
 
+  # Settle the output folder first: the handoff file goes there too.
+  score_hook = None
+  if select_by_score:
+    score_hook, reason = hooks.get_hook("score")
+    if score_hook is not None and not output_dir:
+      output_dir = tempfile.mkdtemp(prefix="skill_coevolution_")
+      logger.info("Scoring artifacts will be saved to %s", output_dir)
+    elif score_hook is None:
+      logger.info(
+          "Scoring candidates by size, not by measured rate: %s", reason
+      )
+  result.output_dir = output_dir
+
   client = evolve_module._vertex_client()
 
   logger.info("Step 1: Detecting bottleneck...")
@@ -260,18 +273,6 @@ def coevolve(
       len(agents_to_evolve),
       agents_to_evolve,
   )
-
-  score_hook = None
-  if select_by_score:
-    score_hook, reason = hooks.get_hook("score")
-    if score_hook is not None and not output_dir:
-      output_dir = tempfile.mkdtemp(prefix="skill_coevolution_")
-      logger.info("Scoring artifacts will be saved to %s", output_dir)
-    elif score_hook is None:
-      logger.info(
-          "Scoring candidates by size, not by measured rate: %s", reason
-      )
-  result.output_dir = output_dir
 
   def _make_score_fn(skill_dir):
     """Score a candidate skill on the eval set; returns meaningful_rate."""

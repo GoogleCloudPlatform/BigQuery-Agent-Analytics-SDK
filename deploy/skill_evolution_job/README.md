@@ -100,7 +100,7 @@ Omit `--github-repo` / `--gh-secret` and pass only `--gcs-bucket`. The job
 still builds the quality report and runs evolution, but publishes nothing:
 each run's artifacts (report, evolved skill, per-candidate scores,
 consolidation trace) are uploaded to
-`gs://<bucket>/skill_evolution_runs/<timestamp>/` for you to review and
+`gs://<bucket>/skill-evolution-runs/<run folder>/` for you to review and
 apply manually. In this mode the registry must be reachable some other way —
 either bake it into a custom image or point `AGENT_REGISTRY` at an absolute
 path mounted into the container.
@@ -257,7 +257,7 @@ the run folder:
 | `status` | Meaning |
 |----------|---------|
 | `found` | `failures` lists every tool and architecture failure in the report |
-| `none_found` | The failures were classified and none was a tool or architecture failure |
+| `none_found` | No readable reply named a tool or architecture failure. Check `unreadable_replies` too: those sessions could be one |
 | `skipped` | There is no classification: a target agent was set (`--mode <agent>`), the classifier wasn't called, it failed, or none of its replies could be read. `reason` says which |
 
 - A reply that can't be read still counts as a skill failure for the
@@ -269,8 +269,11 @@ the run folder:
   `handoff_<start of report_sha256>.json`.
 - The type and evidence are the classifier's and nobody has checked them.
   Evidence can repeat what a user said, so treat the file like the quality
-  report: it can hold customer data, and it is uploaded with the run folder
-  when `GCS_UPLOAD=true`. It isn't posted to GitHub.
+  report: it can hold customer data. It isn't posted to GitHub.
+- With `GCS_UPLOAD=true` the job uploads the run folder when the agent ends
+  without having done so, for example because it stopped on `none`. A run
+  that stops before the agent starts (too few sessions, quality gate, report
+  error) uploads nothing; its file only says `skipped`.
 
 ## Environment reference
 

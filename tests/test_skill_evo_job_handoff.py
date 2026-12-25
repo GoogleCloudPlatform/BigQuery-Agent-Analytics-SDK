@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -39,10 +40,13 @@ from skill_evolution_job import coevolve
 from skill_evolution_job import config
 from skill_evolution_job import engine
 from skill_evolution_job import evolve
+from skill_evolution_job import gcs_utils
+from skill_evolution_job import handoff
 from skill_evolution_job import hooks
 from skill_evolution_job import main as job_main
 from skill_evolution_job import registry
 from skill_evolution_job import tools
+from skill_evolution_job.bottleneck import BottleneckResult
 
 _COUNT_KEYS = {
     "recommendation",
@@ -86,6 +90,9 @@ def job(tmp_path, monkeypatch):
       "GH_TOKEN",
       "GITHUB_TOKEN",
       "QUALITY_THRESHOLD",
+      "GCS_UPLOAD",
+      "EVOLUTION_GCS_BUCKET",
+      "GCS_BUCKET",
   ):
     monkeypatch.delenv(name, raising=False)
   # run_evolution_agent sets this one itself; have it restored afterwards.
@@ -96,6 +103,7 @@ def job(tmp_path, monkeypatch):
   engine.reset_cache()
   monkeypatch.setattr(tools, "_rounds_run", {})
   monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  monkeypatch.setattr(job_main.tempfile, "tempdir", str(tmp_path / "tmp"))
   monkeypatch.setattr(hooks, "get_hook", lambda name: (None, "test"))
   agents = {}
   for name in ("router", "support"):
@@ -338,14 +346,19 @@ def test_coevolve_without_the_shared_cache_still_writes_it(
 
 
 def _fake_agent(monkeypatch, actions=lambda: None):
-  """Replace the ADK agent with one that only performs ``actions``."""
+  """Replace the ADK agent with one that only performs ``actions``.
+
+  Returns the list its prompts are added to.
+  """
+  prompts = []
 
   class FakeRunner:
 
     def __init__(self, **_):
       pass
 
-    async def run_async(self, **_):
+    async def run_async(self, *, new_message, **_):
+      prompts.append(new_message.parts[0].text)
       actions()
       yield SimpleNamespace(
           author="assistant",
@@ -364,6 +377,7 @@ def _fake_agent(monkeypatch, actions=lambda: None):
   monkeypatch.setitem(
       sys.modules, "skill_evolution_job.agent", SimpleNamespace(app=object())
   )
+  return prompts
 
 
 @pytest.mark.parametrize("with_run_dir", [True, False])
@@ -467,7 +481,15 @@ def test_the_jobs_run_folder_wins_over_the_agents(job, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "unreadable", ["not json", "[]", '{"classification": "?"}']
+    "unreadable",
+    [
+        "not json",
+        "[]",
+        '{"classification": "?"}',
+        '{"classification": "TOOL_FAILURE", "confidence": NaN}',
+        '{"classification": "TOOL_FAILURE", "confidence": -Infinity}',
+        '{"classification": "TOOL_FAILURE", "confidence": 1e999}',
+    ],
 )
 def test_unreadable_reply_is_named(job, tmp_path, unreadable):
   job.replies = {
@@ -500,6 +522,32 @@ def test_no_readable_reply_is_not_none_found(job, tmp_path):
   assert content["status"] == "skipped"
   assert content["reason"] == "2 of 2 classifier replies could not be read"
   assert len(content["unreadable_replies"]) == 2
+
+
+@pytest.mark.parametrize("label", ["TOOL_FAILURE", "ARCHITECTURE_FAILURE"])
+def test_a_model_field_named_unreadable_changes_nothing(job, tmp_path, label):
+  reply = {**json.loads(_reply(label)), "unreadable": True}
+  job.replies = {"reply-0": json.dumps(reply)}
+  report = _write_report(
+      tmp_path / "report.json", [_session(0, session_id="s0")]
+  )
+  tools.detect_bottleneck_tool(report, run_dir=str(tmp_path))
+  content = _read(tmp_path)
+  assert content["status"] == "found"
+  assert content["reason"] is None
+  assert [row["session_id"] for row in content["failures"]] == ["s0"]
+  assert content["unreadable_replies"] == []
+
+
+def test_a_named_failure_is_never_skipped():
+  entry = {
+      "position": 0,
+      "session": {"session_id": "s0"},
+      "readable": False,
+      "classification": {"classification": "TOOL_FAILURE"},
+  }
+  result = BottleneckResult(total_failures=1, tool_failures=[entry])
+  assert handoff.from_result(result)["status"] == "found"
 
 
 @pytest.mark.parametrize("tool", ["detect", "coevolve"])
@@ -627,3 +675,386 @@ def test_no_run_folder_is_logged(job, tmp_path, caplog):
   assert answer["tool_failures"] == 2
   assert "handoff.json was not written" in caplog.text
   assert not list(tmp_path.rglob("handoff*"))
+
+
+# ---------------------------------------------------------------------------
+# Upload when the run ends
+# ---------------------------------------------------------------------------
+
+
+class _FakeBucket:
+  """Stands in for google.cloud.storage and records what was uploaded."""
+
+  def __init__(self):
+    self.clients = 0
+    self.names = []
+    self.contents = {}
+    self.failures = 0
+
+  def Client(self):
+    self.clients += 1
+    return self
+
+  def bucket(self, name):
+    return self
+
+  def blob(self, name):
+    def upload_from_filename(path):
+      if self.failures:
+        self.failures -= 1
+        raise RuntimeError("bucket unavailable")
+      self.names.append(name)
+      self.contents[name] = Path(path).read_text()
+
+    return SimpleNamespace(upload_from_filename=upload_from_filename)
+
+
+@pytest.fixture
+def bucket(monkeypatch):
+  import google.cloud
+
+  fake = _FakeBucket()
+  monkeypatch.setattr(google.cloud, "storage", fake, raising=False)
+  monkeypatch.setitem(sys.modules, "google.cloud.storage", fake)
+  monkeypatch.setenv("GCS_UPLOAD", "true")
+  monkeypatch.setenv("EVOLUTION_GCS_BUCKET", "runs")
+  return fake
+
+
+_BLOB = "skill-evolution-runs/run/handoff.json"
+
+
+def _only_tool_failures(model, tmp_path):
+  model.replies = {"reply-0": _reply("TOOL_FAILURE")}
+  return _write_report(tmp_path / "report.json", [_session(0, session_id="s0")])
+
+
+def _run_issue(run_dir):
+  return asyncio.run(
+      job_main.run_evolution_agent(from_issue=7, run_dir=str(run_dir))
+  )
+
+
+def test_issue_run_that_stops_on_none_uploads_the_file(
+    job, bucket, tmp_path, monkeypatch
+):
+  report = _only_tool_failures(job, tmp_path)
+
+  def stop_on_none():
+    answer = tools.detect_bottleneck_tool(report)
+    assert answer["recommendation"] == "none"
+
+  _fake_agent(monkeypatch, stop_on_none)
+  assert _run_issue(tmp_path / "run") == "done"
+
+  assert bucket.names == [_BLOB]
+  uploaded = json.loads(bucket.contents[_BLOB])
+  assert uploaded["status"] == "found"
+  assert uploaded["failures"][0]["session_id"] == "s0"
+
+
+def test_nothing_is_uploaded_when_upload_is_off(
+    job, bucket, tmp_path, monkeypatch
+):
+  monkeypatch.setenv("GCS_UPLOAD", "false")
+  report = _only_tool_failures(job, tmp_path)
+  _fake_agent(monkeypatch, lambda: tools.detect_bottleneck_tool(report))
+  assert _run_issue(tmp_path / "run") == "done"
+  assert bucket.clients == 0
+
+
+@pytest.mark.parametrize("first_try_fails", [False, True])
+def test_the_agents_own_upload_is_not_repeated(
+    job, bucket, tmp_path, monkeypatch, first_try_fails
+):
+  report = _only_tool_failures(job, tmp_path)
+  run_dir = tmp_path / "run"
+  bucket.failures = int(first_try_fails)
+
+  def classify_and_upload():
+    tools.detect_bottleneck_tool(report)
+    result = tools.upload_run_to_gcs(f"{run_dir}/")
+    assert result["status"] == ("error" if first_try_fails else "success")
+
+  _fake_agent(monkeypatch, classify_and_upload)
+  _run_issue(run_dir)
+
+  assert bucket.names == [_BLOB]
+  assert bucket.clients == (2 if first_try_fails else 1)
+
+
+def test_a_file_changed_after_the_agents_upload_goes_up_again(
+    job, bucket, tmp_path, monkeypatch
+):
+  report = _only_tool_failures(job, tmp_path)
+
+  def upload_too_early():
+    tools.upload_run_to_gcs(str(tmp_path / "run"))
+    tools.detect_bottleneck_tool(report)
+
+  _fake_agent(monkeypatch, upload_too_early)
+  _run_issue(tmp_path / "run")
+  assert json.loads(bucket.contents[_BLOB])["status"] == "found"
+
+
+def test_a_failed_upload_keeps_the_runs_result(
+    job, bucket, tmp_path, monkeypatch, caplog
+):
+  report = _only_tool_failures(job, tmp_path)
+  bucket.failures = 1
+  _fake_agent(monkeypatch, lambda: tools.detect_bottleneck_tool(report))
+  assert _run_issue(tmp_path / "run") == "done"
+  assert "Run folder not uploaded" in caplog.text
+
+  def broken(*args, **kwargs):
+    raise ValueError("unexpected")
+
+  monkeypatch.setattr(tools, "upload_run_to_gcs", broken)
+  assert _run_issue(tmp_path / "run") == "done"
+
+
+def test_an_agent_crash_still_uploads_and_still_raises(
+    job, bucket, tmp_path, monkeypatch
+):
+  report = _only_tool_failures(job, tmp_path)
+
+  def classify_then_crash():
+    tools.detect_bottleneck_tool(report)
+    raise RuntimeError("agent crashed")
+
+  _fake_agent(monkeypatch, classify_then_crash)
+  with pytest.raises(RuntimeError, match="agent crashed"):
+    _run_issue(tmp_path / "run")
+  assert json.loads(bucket.contents[_BLOB])["status"] == "found"
+
+
+# ---------------------------------------------------------------------------
+# Run folders
+# ---------------------------------------------------------------------------
+
+
+def test_default_run_folder_is_private(job, tmp_path, monkeypatch):
+  report = _ten_failures(job, tmp_path)
+  _fake_agent(monkeypatch)
+  asyncio.run(job_main.run_evolution_agent(report_path=report))
+  (folder,) = (tmp_path / "tmp" / "skill_evolution_runs").iterdir()
+  assert _read(folder)["status"] == "skipped"
+  assert folder.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("ending", ["NOTHING TO DO", "ERROR"])
+def test_early_exit_does_not_leave_an_earlier_runs_file(
+    job, tmp_path, monkeypatch, ending
+):
+  tools.detect_bottleneck_tool(
+      _ten_failures(job, tmp_path), run_dir=str(tmp_path / "run")
+  )
+  before = _read(tmp_path / "run")
+
+  def report(run_dir):
+    if ending == "ERROR":
+      raise job_main.QualityReportError("no access")
+    return None, 3
+
+  monkeypatch.setenv("QUALITY_SOURCE", "bigquery")
+  monkeypatch.setattr(job_main, "_bigquery_quality_report", report)
+  result = asyncio.run(
+      job_main.run_evolution_agent(run_dir=str(tmp_path / "run"))
+  )
+
+  assert result.startswith(ending)
+  assert _read(tmp_path / "run")["status"] == "skipped"
+  kept = tmp_path / "run" / f"handoff_{before['report_sha256'][:12]}.json"
+  assert json.loads(kept.read_text()) == before
+
+
+def test_concurrent_runs_keep_their_own_folder(tmp_path):
+  async def run(name):
+    with handoff.job_run_dir(str(tmp_path / name)):
+      await asyncio.sleep(0)  # Let the other run set its folder.
+      handoff.write(None, handoff.skipped(name))
+
+  async def both():
+    await asyncio.gather(run("a"), run("b"))
+
+  asyncio.run(both())
+  assert _read(tmp_path / "a")["reason"] == "a"
+  assert _read(tmp_path / "b")["reason"] == "b"
+
+
+def test_the_run_folder_is_let_go_after_the_run(tmp_path):
+  with handoff.job_run_dir(str(tmp_path / "job")):
+    pass
+  handoff.write(str(tmp_path / "later"), handoff.skipped("later"))
+  assert _read(tmp_path / "later")["reason"] == "later"
+  assert not (tmp_path / "job").exists()
+
+
+@pytest.mark.parametrize("mode", ["auto", "coevolve", "support"])
+def test_the_prompt_names_the_folder_the_job_made(
+    job, tmp_path, monkeypatch, mode
+):
+  report = _ten_failures(job, tmp_path)
+  prompts = _fake_agent(monkeypatch)
+  asyncio.run(job_main.run_evolution_agent(report_path=report, mode=mode))
+  (folder,) = (tmp_path / "tmp" / "skill_evolution_runs").iterdir()
+  assert f'run_dir="{folder}"' in prompts[0]
+  assert _read(folder)["status"] == "skipped"
+
+
+def test_quality_report_path_keeps_the_run_dir(job, tmp_path, monkeypatch):
+  report = _ten_failures(job, tmp_path)
+  run_dir = tmp_path / "run"
+  for name in ("ISSUE_NUMBER", "FULL_LOOP"):
+    monkeypatch.delenv(name, raising=False)
+  monkeypatch.setenv("QUALITY_REPORT_PATH", report)
+  monkeypatch.setattr(sys, "argv", ["job", "--run-dir", str(run_dir)])
+  prompts = _fake_agent(monkeypatch)
+  job_main.main()
+  assert f"Run directory: {run_dir}\n" in prompts[0]
+  assert _read(run_dir)["report"] == "v0_quality_report.json"
+  assert not (tmp_path / "tmp").exists()
+
+
+@pytest.mark.parametrize("source", ["--report", "--batch"])
+def test_a_downloaded_report_shares_the_run_folder(
+    job, tmp_path, monkeypatch, source
+):
+  report = Path(_ten_failures(job, tmp_path)).read_bytes()
+  uri = "gs://runs/quality_report.json"
+  folders = []
+
+  def new_folder(suffix):
+    # The real names only differ from one second to the next.
+    folders.append(tmp_path / f"folder{len(folders)}")
+    folders[-1].mkdir()
+    return str(folders[-1])
+
+  def download(gcs_uri, local_path):
+    assert gcs_uri == uri
+    Path(local_path).write_bytes(report)
+    return {"status": "success"}
+
+  monkeypatch.setattr(job_main, "_default_run_dir", new_folder)
+  monkeypatch.setattr(gcs_utils, "download_from_gcs", download)
+  if source == "--batch":
+    issue = {
+        "number": 7,
+        "createdAt": "2026-01-01",
+        "body": f"| Quality report | `{uri}` |",
+    }
+    monkeypatch.setenv("GITHUB_REPO", "o/r")
+    monkeypatch.setenv("EVOLUTION_MIN_OPEN_ISSUES", "1")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps([issue]), stderr=""
+        ),
+    )
+  argv = ["job", source] + ([uri] if source == "--report" else [])
+  monkeypatch.setattr(sys, "argv", argv)
+  prompts = _fake_agent(monkeypatch)
+
+  job_main.main()
+
+  (folder,) = folders
+  assert (folder / "quality_report.json").read_bytes() == report
+  assert _read(folder)["report"] == "quality_report.json"
+  assert str(folder) in prompts[0]
+
+
+def test_coevolve_with_a_score_hook_saves_the_file_with_its_artifacts(
+    job, tmp_path, monkeypatch
+):
+  report = _only_tool_failures(job, tmp_path)
+  (tmp_path / "tmp").mkdir()
+  monkeypatch.setattr(hooks, "get_hook", lambda name: (object(), "test"))
+  result = coevolve.coevolve(report)
+  assert result.bottleneck_recommendation == "none"
+  assert _read(result.output_dir)["status"] == "found"
+
+
+# ---------------------------------------------------------------------------
+# Damaged input and failed writes
+# ---------------------------------------------------------------------------
+
+
+def test_unreadable_report_with_a_64_character_path():
+  path = "/" + "d" * 51 + "/report.json"
+  assert len(path) == 64
+  for key in (path, f"/reports/report.json#{'z' * 64}"):
+    content = handoff.skipped(handoff.NOT_RUN, key)
+    assert content["report_sha256"] is None
+    assert content["report"].startswith("report.json")
+
+
+@pytest.mark.parametrize("digest", ["a/b" + "c" * 61, "../../x", None, 5])
+def test_malformed_digest_on_disk_cannot_block_the_new_file(tmp_path, digest):
+  earlier = {"classified_failures": 1, "report_sha256": digest}
+  (tmp_path / "handoff.json").write_text(json.dumps(earlier))
+  assert handoff.write(str(tmp_path), handoff.skipped("new"))
+  assert _read(tmp_path)["reason"] == "new"
+  kept = tmp_path / "handoff_earlier.json"
+  assert json.loads(kept.read_text()) == earlier
+
+
+@pytest.mark.parametrize("damaged", [b"{not json", b"\xff\xfe", b"[]"])
+def test_damaged_earlier_file_is_replaced(tmp_path, damaged):
+  (tmp_path / "handoff.json").write_bytes(damaged)
+  assert handoff.write(str(tmp_path), handoff.skipped("new"))
+  assert _read(tmp_path)["reason"] == "new"
+
+
+def test_earlier_file_is_read_as_utf8_in_any_locale(tmp_path):
+  earlier = {"classified_failures": 1, "evidence": "größer"}
+  (tmp_path / "handoff.json").write_text(
+      json.dumps(earlier, ensure_ascii=False), encoding="utf-8"
+  )
+  code = (
+      "import sys; from skill_evolution_job import handoff;"
+      " handoff.write(sys.argv[1], handoff.skipped('new'))"
+  )
+  env = {
+      **os.environ,
+      "PYTHONPATH": _JOB_DIR,
+      "LC_ALL": "C",
+      "PYTHONUTF8": "0",
+      "PYTHONCOERCECLOCALE": "0",
+  }
+  subprocess.run(
+      [sys.executable, "-c", code, str(tmp_path)], env=env, check=True
+  )
+  kept = tmp_path / "handoff_earlier.json"
+  assert json.loads(kept.read_text(encoding="utf-8")) == earlier
+
+
+def test_a_failed_write_leaves_the_old_file_whole(
+    job, tmp_path, monkeypatch, caplog
+):
+  # An earlier classification, so a new one would move it aside.
+  old = {**handoff.skipped("old"), "classified_failures": 1}
+  handoff.write(str(tmp_path), old)
+
+  def disk_full(content, f, **kwargs):
+    f.write('{"status": "fou')
+    raise OSError("disk full")
+
+  report = _ten_failures(job, tmp_path)
+  monkeypatch.setattr(handoff.json, "dump", disk_full)
+  answer = tools.detect_bottleneck_tool(report, run_dir=str(tmp_path))
+  assert answer["tool_failures"] == 2  # The job goes on.
+  assert _read(tmp_path) == old
+  assert [p.name for p in tmp_path.glob("handoff*")] == ["handoff.json"]
+  assert "Could not write" in caplog.text
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), object()])
+def test_content_that_is_not_json_is_not_written(tmp_path, caplog, value):
+  old = {**handoff.skipped("old"), "classified_failures": 1}
+  handoff.write(str(tmp_path), old)
+  new = {**handoff.skipped("new"), "failures": [{"confidence": value}]}
+  assert handoff.write(str(tmp_path), new) is None
+  assert _read(tmp_path) == old
+  assert [p.name for p in tmp_path.iterdir()] == ["handoff.json"]
+  assert "Could not write" in caplog.text
