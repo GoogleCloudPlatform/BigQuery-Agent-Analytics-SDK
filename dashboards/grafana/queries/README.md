@@ -147,7 +147,7 @@ files carry only a one- or two-line header. Read it before editing any of them.
 | -------------------------------- | ----------------------------------------- |
 | `overview_sessions.sql`          | Sessions (Overview)                       |
 | `overview_events.sql`            | Events (Overview)                         |
-| `overview_error_rate.sql`        | Error rate (Overview)                     |
+| `overview_error_rate.sql`        | Event error rate (Overview)               |
 | `overview_avg_llm_latency.sql`   | Avg LLM latency (Overview)                |
 | `events_over_time.sql`           | Events over time (Overview)               |
 | `errors_over_time.sql`           | Errors over time (Overview)               |
