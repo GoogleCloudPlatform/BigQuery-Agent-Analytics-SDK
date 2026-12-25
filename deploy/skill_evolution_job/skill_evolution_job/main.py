@@ -45,6 +45,7 @@ import time
 import uuid
 
 from . import config
+from . import handoff
 from . import hooks
 from . import registry
 
@@ -335,6 +336,13 @@ async def run_evolution_agent(
           f"QUALITY GATE: V0 meaningful rate {v0_rate:.1f}% meets the"
           f" threshold ({threshold:.0f}%) — nothing to evolve, stopping."
       )
+      handoff.write(
+          run_dir,
+          handoff.skipped(
+              "the quality gate was met, so the classifier was not used",
+              tools._report_cache_key(report_path),
+          ),
+      )
       logger.info(msg)
       return msg
 
@@ -454,19 +462,32 @@ async def run_evolution_agent(
   user_id = f"skill_evolution_{uuid.uuid4().hex[:8]}"
   session_id = f"evolution_{uuid.uuid4().hex[:8]}"
 
+  target_set = mode not in ("auto", "coevolve") or bool(
+      os.getenv("EVOLUTION_TARGET_AGENTS", "").strip()
+  )
   response_parts = []
-  async for event in runner.run_async(
-      user_id=user_id,
-      session_id=session_id,
-      new_message=types.Content(
-          role="user",
-          parts=[types.Part.from_text(text=prompt)],
-      ),
-  ):
-    if event.author != "user" and event.content and not event.partial:
-      for part in event.content.parts:
-        if part.text:
-          response_parts.append(part.text)
+  with handoff.job_run_dir(run_dir or _default_run_dir("evolution")):
+    # Say "skipped" up front; a classification replaces it. The agent may
+    # stop early, and --mode <agent> never calls the classifier's tool.
+    handoff.write(
+        run_dir,
+        handoff.skipped(
+            handoff.TARGET_SET if target_set else handoff.NOT_RUN,
+            tools._report_cache_key(report_path) if report_path else None,
+        ),
+    )
+    async for event in runner.run_async(
+        user_id=user_id,
+        session_id=session_id,
+        new_message=types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=prompt)],
+        ),
+    ):
+      if event.author != "user" and event.content and not event.partial:
+        for part in event.content.parts:
+          if part.text:
+            response_parts.append(part.text)
 
   return "\n".join(response_parts)
 

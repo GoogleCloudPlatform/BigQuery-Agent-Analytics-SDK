@@ -91,7 +91,9 @@ hook to generate evaluation sessions, if you configured one).
   by category, and the run's artifact location in GCS.
 - Full run artifacts in `gs://<bucket>/skill_evolution_runs/<timestamp>/`:
   the report, every candidate, per-candidate scores, and the consolidation
-  trace — enough to audit why each rule made it in.
+  trace — enough to audit why each rule made it in. `handoff.json` names the
+  sessions that failed because of a tool or the architecture, which a skill
+  edit can't fix.
 
 Review it like any teammate's PR. If the diff looks wrong, close it — the
 next run starts from the unmerged incumbent, so rejecting a PR costs

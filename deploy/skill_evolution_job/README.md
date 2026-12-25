@@ -223,6 +223,55 @@ Useful knobs: `--rounds`, `--candidates`, `--min-failures`, `--run-dir`,
 `--trace-labels K=V`, `--quality-source bigquery|synthetic`,
 `--agent-registry PATH`.
 
+## Failures a skill edit can't fix (`handoff.json`)
+
+The bottleneck classifier puts some failures down to a tool or to the
+architecture. The job doesn't fix those. It names them in `handoff.json` in
+the run folder:
+
+```json
+{
+  "status": "found",
+  "reason": null,
+  "report": "v0_quality_report.json",
+  "report_sha256": "9f2c...",
+  "total_failures": 10,
+  "classified_failures": 10,
+  "failures": [
+    {
+      "session_id": "s-17",
+      "user_id": "u-4",
+      "root_agent_name": "support",
+      "experiment_id": null,
+      "custom_labels": {},
+      "scope_signature": "...",
+      "failure_type": "TOOL_FAILURE",
+      "evidence": "The order lookup returned another customer's order.",
+      "confidence": 0.9
+    }
+  ],
+  "unreadable_replies": []
+}
+```
+
+| `status` | Meaning |
+|----------|---------|
+| `found` | `failures` lists every tool and architecture failure in the report |
+| `none_found` | The failures were classified and none was a tool or architecture failure |
+| `skipped` | There is no classification: a target agent was set (`--mode <agent>`), the classifier wasn't called, it failed, or none of its replies could be read. `reason` says which |
+
+- A reply that can't be read still counts as a skill failure for the
+  recommendation. `unreadable_replies` names those sessions, because they
+  could have been something else.
+- Session fields are copied from the quality report. A field that an older
+  report lacks is left out.
+- When a second round classifies a new report, the earlier file is kept as
+  `handoff_<start of report_sha256>.json`.
+- The type and evidence are the classifier's and nobody has checked them.
+  Evidence can repeat what a user said, so treat the file like the quality
+  report: it can hold customer data, and it is uploaded with the run folder
+  when `GCS_UPLOAD=true`. It isn't posted to GitHub.
+
 ## Environment reference
 
 Set by `deploy.sh` (override with `gcloud run jobs update --update-env-vars`):
