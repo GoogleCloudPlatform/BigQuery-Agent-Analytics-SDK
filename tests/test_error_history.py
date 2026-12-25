@@ -138,12 +138,13 @@ def _aggregate_row(**overrides):
   return row
 
 
-def _client(fake):
+def _client(fake, **kwargs):
   return Client(
       project_id="project",
       dataset_id="dataset",
       verify_schema=False,
       bq_client=fake,
+      **kwargs,
   )
 
 
@@ -211,37 +212,32 @@ def _sqlite_error_history_query():
       "MAX(CASE WHEN is_match THEN timestamp END)",
   )
   replace(
-      "TO_JSON_STRING(\n"
-      "      STRUCT(\n"
-      "        session_id,\n"
-      "        user_id,\n"
-      "        root_agent_name,\n"
-      "        experiment\n"
-      "      )\n"
+      "IF(\n"
+      "      is_match,\n"
+      "      TO_JSON_STRING(\n"
+      "        STRUCT(\n"
+      "          session_id,\n"
+      "          user_id,\n"
+      "          root_agent_name,\n"
+      "          experiment\n"
+      "        )\n"
+      "      ),\n"
+      "      NULL\n"
       "    ) AS identity_json",
-      "json_object(\n"
+      "CASE WHEN is_match THEN json_object(\n"
       "      'session_id', session_id,\n"
       "      'user_id', user_id,\n"
       "      'root_agent_name', root_agent_name,\n"
       "      'experiment', experiment\n"
-      "    ) AS identity_json",
-  )
-  replace(
-      "COUNT(\n"
-      "    DISTINCT IF(is_match, identity_json, NULL)\n"
-      "  ) AS session_count",
-      "COUNT(DISTINCT CASE WHEN is_match THEN identity_json END) "
-      "AS session_count",
+      "    ) END AS identity_json",
   )
   replace(
       "  ARRAY_AGG(\n"
-      "    DISTINCT IF(is_match, identity_json, NULL) IGNORE NULLS\n"
-      "    ORDER BY IF(is_match, identity_json, NULL)\n"
+      "    DISTINCT identity_json IGNORE NULLS\n"
+      "    ORDER BY identity_json\n"
       "    LIMIT 3\n"
       "  ) AS example_sessions",
-      "  array_agg_3(\n"
-      "    CASE WHEN is_match THEN identity_json END\n"
-      "  ) AS example_sessions",
+      "  array_agg_3(identity_json) AS example_sessions",
   )
   replace("`..events`", "events")
   for name, expected in (("text", 1), ("tool", 2), ("start", 1), ("end", 1)):
@@ -478,7 +474,15 @@ def test_distinct_aggregates_do_not_take_struct_arguments():
       re.DOTALL,
   )
   assert all(not direct_distinct_struct.search(value) for value in arguments)
-  assert compact_query.count("DISTINCTIF(is_match,identity_json,NULL)") == 2
+  guarded_identity = (
+      "IF(is_match,TO_JSON_STRING(STRUCT(session_id,user_id,"
+      "root_agent_name,experiment)),NULL)ASidentity_json"
+  )
+  assert compact_query.count("TO_JSON_STRING(STRUCT(") == 1
+  assert compact_query.count(guarded_identity) == 1
+  assert "COUNT(DISTINCTidentity_json)" in compact_query
+  assert "ARRAY_AGG(DISTINCTidentity_jsonIGNORENULLS" in compact_query
+  assert "DISTINCTIF(is_match,identity_json,NULL)" not in compact_query
 
 
 def test_executable_translation_counts_full_null_safe_session_identity():
@@ -488,10 +492,11 @@ def test_executable_translation_counts_full_null_safe_session_identity():
       root_agent=None,
       experiment=None,
       error_message="needle",
+      session_id="shared-session",
   ):
     return {
         "timestamp": timestamp,
-        "session_id": "shared-session",
+        "session_id": session_id,
         "user_id": user_id,
         "content": "{}",
         "attributes": json.dumps(
@@ -522,11 +527,22 @@ def test_executable_translation_counts_full_null_safe_session_identity():
           "attributes": "{}",
           "error_message": "needle",
       },
+      row(
+          _LAST + timedelta(seconds=4),
+          "non-match-user",
+          error_message="haystack",
+          session_id="non-match-session",
+      ),
   ]
 
   result = _execute_error_history(rows, "needle", None, _START, _END)
 
   assert result["session_count"] == 5
+  assert len(result["example_sessions"]) == 3
+  assert all(
+      json.loads(value)["session_id"] != "non-match-session"
+      for value in result["example_sessions"]
+  )
 
 
 def test_all_null_identity_is_counted_and_returned_as_an_example():
@@ -964,6 +980,50 @@ def test_dry_run_failure_is_a_distinct_result_and_stops():
   assert result.error == "dry run broke"
   assert result.bytes_estimate is None
   assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure_name", "expected_calls"),
+    [("dry_error", 1), ("real_error", 2)],
+)
+def test_source_table_not_found_names_configuration(
+    failure_name, expected_calls
+):
+  error = gcp_exceptions.NotFound(
+      "Not found: Table project:dataset.agent_events was not found in "
+      "location US"
+  )
+  fake = _FakeBigQueryClient(**{failure_name: error})
+
+  result = _client(fake, location="US").error_history(
+      "needle", start=_START, end=_END
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  for message in (result.summary, result.error):
+    assert "project.dataset.agent_events" in message
+    assert "location=US" in message
+    assert "table_id=" in message
+  assert len(fake.calls) == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("failure_name", "expected_calls"),
+    [("dry_error", 1), ("real_error", 2)],
+)
+def test_non_table_not_found_keeps_raw_message(failure_name, expected_calls):
+  error = gcp_exceptions.NotFound("Not found: Job project:US.job123")
+  fake = _FakeBigQueryClient(**{failure_name: error})
+
+  result = _client(fake, location="US").error_history(
+      "needle", start=_START, end=_END
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert "Not found: Job project:US.job123" in result.error
+  assert "table_id=" not in result.error
+  assert "location=" not in result.error
+  assert len(fake.calls) == expected_calls
 
 
 def test_missing_dry_run_estimate_stops_as_a_failed_query():

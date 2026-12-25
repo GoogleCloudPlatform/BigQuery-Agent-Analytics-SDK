@@ -150,12 +150,15 @@ FROM
       }''' AS model_params
     )
   ) AS classified
--- A failed call returns an error in status and no result, and a blocked
--- or cut-off reply can succeed with a NULL, blank, or invalid/non-JSON result;
--- skip those instead of storing a row with NULL category, severity and action
--- (TRIM of a NULL result is NULL, so this also drops NULL results).
+-- A failed call returns an error in status and no result. Skip NULL, blank,
+-- invalid/non-JSON, non-object, or incomplete replies instead of storing NULL
+-- category, severity, or action fields. JSON_TYPE returns 'null' for JSON null
+-- and NULL for a parse failure. TRIM also drops SQL NULL results.
 -- Skipped errors stay in agent_events, which remains the system of record.
 WHERE
   classified.status = ''
   AND TRIM(classified.result) <> ''
-  AND SAFE.PARSE_JSON(classified.result) IS NOT NULL;
+  AND JSON_TYPE(SAFE.PARSE_JSON(classified.result)) = 'object'
+  AND JSON_VALUE(classified.result, '$.category') IS NOT NULL
+  AND JSON_VALUE(classified.result, '$.severity') IS NOT NULL
+  AND JSON_VALUE(classified.result, '$.action') IS NOT NULL;

@@ -42,6 +42,7 @@ Requires the optional ``bigframes`` dependency::
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import copy
 from typing import Any, Optional
 
 from ._defaults import DEFAULT_ENDPOINT
@@ -143,7 +144,9 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self.table_id = table_id
     self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = (connection_id or "").strip() or None
-    self.model_params = dict(model_params) if model_params is not None else None
+    self.model_params = (
+        copy.deepcopy(dict(model_params)) if model_params is not None else None
+    )
     self._session = None
     self._session_location = None
     self._session_forwarded_options = None
@@ -355,7 +358,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     conditions = []
     if session_ids is not None:
       if isinstance(session_ids, (str, bytes)):
-        raise ValueError("session_ids must be a sequence of strings")
+        raise ValueError("session_ids must be a non-string iterable of strings")
       session_ids = list(session_ids)
       if not session_ids:
         conditions.append("FALSE")

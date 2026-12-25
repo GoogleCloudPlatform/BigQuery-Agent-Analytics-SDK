@@ -178,12 +178,16 @@ count separately. Example identities expose those attributes as decoded Python
 values. With no `start`, the search begins at `1970-01-01T00:00:00Z`; `end`
 defaults to the current UTC time. Naive `start` and `end` values are
 interpreted as UTC rather than the machine's local timezone. The period is
-half open: `start` is included and `end` is excluded.
+half open: `start` is included and `end` is excluded. A period whose `start`
+is not earlier than its `end` returns `query_failed` rather than raising
+`ValueError`; other invalid arguments still raise `ValueError`.
 
 There are five explicit statuses: `match_found`, plus four distinct outcomes
 that must not be conflated: `no_match`, `empty_period`, `scan_over_limit`, and
 `query_failed`. A no-match summary names the oldest event searched, so it does
-not imply coverage before retained data begins.
+not imply coverage before retained data begins. A missing events table also
+returns `query_failed`; its summary names the table and location and points to
+the `table_id=` and `location=` arguments.
 
 The method first submits a BigQuery dry run with the query cache disabled. It
 rounds the estimate up to a whole MiB, as BigQuery does when enforcing
