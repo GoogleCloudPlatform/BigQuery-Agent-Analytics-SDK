@@ -1008,6 +1008,80 @@ def test_source_table_not_found_names_configuration(
 
 
 @pytest.mark.parametrize(
+    (
+        "error_message",
+        "location",
+        "table_id",
+        "expected_location",
+        "expected_table",
+        "unexpected_table",
+    ),
+    [
+        pytest.param(
+            "Not found: Dataset project:dataset was not found in location US",
+            "US",
+            "agent_events",
+            "location=US",
+            "project.dataset.agent_events",
+            None,
+            id="dataset",
+        ),
+        pytest.param(
+            "Not found: Table project:dataset.agent_events was not found",
+            None,
+            "agent_events",
+            "location=client default",
+            "project.dataset.agent_events",
+            None,
+            id="client-default-location",
+        ),
+        pytest.param(
+            "Not found: Table project:dataset.other_events was not found "
+            "in location US",
+            "US",
+            "other_events",
+            "location=US",
+            "project.dataset.other_events",
+            "agent_events",
+            id="non-default-table",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("failure_name", "expected_calls", "expected_estimate"),
+    [("dry_error", 1, None), ("real_error", 2, _MIB)],
+)
+def test_error_history_source_not_found_guidance(
+    error_message,
+    location,
+    table_id,
+    expected_location,
+    expected_table,
+    unexpected_table,
+    failure_name,
+    expected_calls,
+    expected_estimate,
+):
+  error = gcp_exceptions.NotFound(error_message)
+  fake = _FakeBigQueryClient(**{failure_name: error})
+
+  result = _client(fake, location=location, table_id=table_id).error_history(
+      "needle", start=_START, end=_END
+  )
+
+  assert result.status is client_module.ErrorHistoryStatus.QUERY_FAILED
+  assert result.bytes_estimate == expected_estimate
+  for message in (result.summary, result.error):
+    assert expected_table in message
+    assert expected_location in message
+    assert "table_id=" in message
+    assert "location=" in message
+    if unexpected_table is not None:
+      assert unexpected_table not in message
+  assert len(fake.calls) == expected_calls
+
+
+@pytest.mark.parametrize(
     ("failure_name", "expected_calls"),
     [("dry_error", 1), ("real_error", 2)],
 )

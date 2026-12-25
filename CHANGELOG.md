@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Retained-history error lookup (#1018, #1029, #1037, #1038)** —
+  `Client.error_history()` finds an exact error-message substring, optionally
+  for one tool, with full session identity and dry-run cost guardrails. A
+  missing configured source table or its dataset returns `query_failed`; the
+  summary and error name the table and location and direct callers to
+  matching `table_id=` and `location=` arguments.
+
 - **`gm import-dataplex-glossary` entry links (#612)** — opt-in
   `--include-links` imports a glossary's `synonym` and `related` entry
   links and `--include-definitions` its `definition` links, with one
