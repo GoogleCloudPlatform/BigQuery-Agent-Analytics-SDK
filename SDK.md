@@ -1705,7 +1705,10 @@ dedicated session while preserving the other
 cannot be combined or merged with frames from the default BigFrames session,
 even when both use the same location). Changing `location` or any forwarded
 BigFrames option replaces the dedicated session; frames created before and
-after that rebuild also cannot be combined or merged.
+after that rebuild also cannot be combined or merged. Setting `location` back
+to `None` uses the default session without discarding the cached dedicated
+session. Restoring that explicit location reuses the cached session only if
+the location and forwarded BigFrames options are unchanged.
 
 ---
 
