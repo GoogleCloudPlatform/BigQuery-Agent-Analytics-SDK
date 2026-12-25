@@ -276,6 +276,23 @@ class TestConnectionLiterals:
     assert f"connection_id => '{valid}'{then}" in sql
 
 
+@pytest.mark.parametrize(
+    "connection_id",
+    ["", "   ", "\t\n"],
+    ids=["empty", "spaces", "whitespace"],
+)
+def test_embedding_search_blank_connection_is_omitted(connection_id):
+  bq = MagicMock()
+  bq.query.return_value.result.return_value = []
+  search = _search_client(bq, connection_id=connection_id)
+
+  assert search.connection_id is None
+
+  asyncio.run(search.build_embeddings_index())
+  [call] = bq.query.call_args_list
+  assert "connection_id =>" not in call.args[0]
+
+
 def test_batch_evaluator_audit_payload_renders_escaped():
   sql = _sent_sql(
       _evaluate_with_endpoint, _ENDPOINT_PAYLOADS["quote_adds_argument"]
