@@ -54,7 +54,9 @@ _COLUMNS = (
     "user_id",
     "session_id",
     "invocation_id",
+    "trace_id",
     "span_id",
+    "is_truncated",
     "content",
     "attributes",
 )
@@ -103,9 +105,15 @@ def _safe_float(value):
 
 
 def _safe_int(value):
-  if value is None or not math.isfinite(value):
-    return None
-  result = int(Decimal(value).to_integral_value(rounding=ROUND_HALF_UP))
+  if isinstance(value, str):
+    try:
+      result = int(value)
+    except ValueError:
+      return None
+  else:
+    if value is None or not math.isfinite(value):
+      return None
+    result = int(Decimal(value).to_integral_value(rounding=ROUND_HALF_UP))
   return result if -(2**63) <= result < 2**63 else None
 
 

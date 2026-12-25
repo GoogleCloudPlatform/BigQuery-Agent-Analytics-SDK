@@ -1892,7 +1892,8 @@ bq-agent-sdk views create compaction_windows \
 
 The cross-event registry includes `compaction_windows` (#216),
 `agent_transfer_chains` (#213), `branch_fanout` (#214), `scope_cardinality`
-(#217), `workflow_invocations` (#212) and `long_running_tool_durations` (#215).
+(#217), `workflow_invocations` (#212), `long_running_tool_durations` (#215)
+and `session_coverage` (#1016).
 Both `create_all_views()` and `views create-all` deploy them after the
 per-event views, in that order.
 Existing per-event SQL is unchanged. The first five views key rows on the full
@@ -2022,6 +2023,24 @@ be present and nonempty. Both events must have `pause_kind = 'tool'`.
 
 Like the other aggregate views, this view cannot supply a partition filter
 on the source `timestamp` for tables with `require_partition_filter`.
+
+`adk_session_coverage` reports how much of each session's logged model usage
+has the fields needed for pricing. It groups by `session_id`, `user_id`,
+`root_agent_name`, `app_name` and `experiment_id`, keeping missing dimensions.
+`first_event_at`, `last_event_at` and `truncated_events` cover all event types.
+
+Each response-bearing `(trace_id, span_id)` counts once in `llm_responses`.
+A response missing either ID counts separately. `responses_with_model`
+accepts a nonblank model name or version on the request or response.
+`responses_with_tokens` requires both input and output counts on response
+rows, including zero. `complete_responses` meets both conditions.
+`coverage_ratio` is the fraction of logged responses that are complete,
+or NULL when none were logged. It cannot tell whether a price exists or
+whether the producer omitted events.
+
+The view reads the whole events table. Queries fail when the source requires
+a partition filter on `timestamp`. Denying either `attributes` or `content`
+skips the view during deployment.
 
 A registry entry maps a view key to `(view_suffix, query_sql)`. `query_sql` is
 the full `SELECT` body, rendered with `str.format` (double any literal braces)
