@@ -57,6 +57,9 @@ Two reasons, both about keeping things simple:
   `` `YOUR_PROJECT_ID.YOUR_DATASET_ID.<table>` ``; replace both before importing.
 - **`HAVING COUNT(*) > 0` on scalar stats.** Without it, an empty range reports a
   confident `0` instead of "No matching data".
+- **Token usage shapes.** As in the interactive build, token sums read
+  `content.usage` and fall back to `attributes.usage_metadata`, under the
+  direct logger's key names and then the Gemini API's `*_token_count`.
 - **Missing telemetry.** Token sums degrade to `0` via `IFNULL`; latency
   aggregates stay `NULL` so charts show gaps rather than a fake 0 ms.
 
@@ -75,7 +78,7 @@ by message text.
 | ------------------------------ | ------------------------------- | ------------------------------------------------------------------------- |
 | `overview_sessions.sql`        | Sessions (Overview)             | `COUNT(DISTINCT session_id)`.                                             |
 | `overview_events.sql`          | Events (Overview)               | Raw `agent_events` row count.                                             |
-| `overview_error_rate.sql`      | Error rate (Overview)           | `SAFE_DIVIDE`, so a zero denominator yields `NULL`, not an error.         |
+| `overview_error_rate.sql`      | Event error rate (Overview)     | `SAFE_DIVIDE`, so a zero denominator yields `NULL`, not an error.         |
 | `overview_avg_llm_latency.sql` | Avg LLM latency (Overview)      | Scalar companion to the percentiles panel.                                |
 | `events_over_time.sql`         | Events over time (Overview)     | One series per `event_type`.                                              |
 | `errors_over_time.sql`         | Errors over time (Overview)     | Same error predicate, one series per `event_type`.                        |
@@ -87,8 +90,8 @@ by message text.
 | `estimated_cost.sql`           | Estimated cost (FinOps)         | Rates are inlined USD-per-1M literals; edit to match your models.         |
 | `total_tokens.sql`             | Total tokens (FinOps)           | Provider-reported `usage.total`, so it can exceed prompt + completion.    |
 | `llm_calls_total.sql`          | LLM calls (FinOps)              | Distinct `trace_id`/`span_id`, so streaming chunks count as one call.     |
-| `tool_usage.sql`               | Tool invocations by tool        | Uses `adk_tool_starts` so failed invocations still count.                 |
-| `tool_latency.sql`             | Tool latency (Tools)            | No `IFNULL`, so averages are not skewed.                                  |
+| `tool_usage.sql`               | Tool invocations by tool        | `adk_tool_starts`, so failed invocations count; no name → `unknown`.      |
+| `tool_latency.sql`             | Tool latency (Tools)            | Latency has no `IFNULL`, so averages hold; no name → `unknown`.           |
 | `tool_errors.sql`              | Tool errors (Tools)             | `UNION ALL` keeps both records when one failure logs two events.          |
 | `recent_sessions.sql`          | Recent sessions (Sessions)      | Session rollup over the raw table; capped at 250.                         |
 

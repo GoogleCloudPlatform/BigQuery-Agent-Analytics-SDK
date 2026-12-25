@@ -2,7 +2,8 @@
 
 A community dashboard for the agent events that the open-source
 [BigQuery Agent Analytics SDK](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK)
-(Apache-2.0) writes to BigQuery.
+(Apache-2.0) writes to BigQuery. This is not an officially supported Google
+product.
 
 It shows:
 
@@ -48,8 +49,8 @@ bq-agent-sdk views create-all --project-id YOUR_PROJECT \
 
 ## Import
 
-1. In Grafana, open **Dashboards**, then **New**, then **Import**, and enter
-   this dashboard's ID.
+1. In Grafana, open **Dashboards**, then **New**, then **Import**, enter
+   `26278`, and click **Load**.
 2. Pick your BigQuery data source.
 3. Fill in the six constants. You can change them later under **Dashboard
    settings**, then **Variables**.
