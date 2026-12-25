@@ -230,12 +230,14 @@ def _publish(host):
   return tools.create_evolution_pr(str(host["run"]), version="v1", agent="b")
 
 
-@pytest.mark.parametrize("summary", [False, True])
+@pytest.mark.parametrize(
+    "issue, summary", [(42, False), (42, True), (None, True)]
+)
 def test_issue_link_matches_preview_and_publication(
-    publication_repo, monkeypatch, summary
+    publication_repo, monkeypatch, issue, summary
 ):
   host = publication_repo(selected_requires=0)
-  kwargs = dict(agent="b", issue_number=42)
+  kwargs = dict(agent="b", issue_number=issue)
   if summary:
     kwargs["close_issue_on_merge"] = True
 
@@ -245,7 +247,11 @@ def test_issue_link_matches_preview_and_publication(
   assert not host["pushes"] and not host["prs"]
   body = preview["body_preview"]
   assert body in Path(preview["preview_path"]).read_text()
-  if summary:
+  if issue is None:
+    assert "Fixes #" not in body
+    assert "Refs #" not in body
+    assert "Keep this issue open" not in body
+  elif summary:
     assert body.endswith("Fixes #42")
     assert "Keep this issue open" not in body
   else:
