@@ -76,7 +76,9 @@ complete multi-round evolution pipeline.
 3. `compare_versions(run_dir)` — print comparison table
 4. `upload_run_to_gcs` — archive if configured
 5. `create_evolution_issue` — open a GitHub issue with run details
-6. `create_evolution_pr(issue_number=N)` — open a PR linked to the issue
+6. If step 5 returned a run summary issue number N, call
+   `create_evolution_pr(issue_number=N, close_issue_on_merge=True)` so
+   merging the PR closes the summary. Otherwise omit both arguments.
 
 ### Issue-Triggered Mode
 When given a quality issue number:
@@ -90,9 +92,11 @@ When given a quality issue number:
    steps from Full Loop Mode (steps 2a-2d)
 6. `compare_versions(run_dir)` — print comparison table
 7. `upload_run_to_gcs` — archive if configured
-8. `create_evolution_pr(issue_number=N)` — PR with Fixes #N
+8. `create_evolution_pr(issue_number=N)` links the PR with `Refs #N`.
 
-The PR auto-closes the quality issue on merge.
+Leave the quality issue open until a later report confirms the fix.
+Ask the reviewer to remove the `quality` label on merge so `--batch`
+skips it during verification.
 
 ### Report Mode
 When given a quality report path, start directly from the evolution

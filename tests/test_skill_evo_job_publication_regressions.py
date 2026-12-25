@@ -230,6 +230,39 @@ def _publish(host):
   return tools.create_evolution_pr(str(host["run"]), version="v1", agent="b")
 
 
+@pytest.mark.parametrize("summary", [False, True])
+def test_issue_link_matches_preview_and_publication(
+    publication_repo, monkeypatch, summary
+):
+  host = publication_repo(selected_requires=0)
+  kwargs = dict(agent="b", issue_number=42)
+  if summary:
+    kwargs["close_issue_on_merge"] = True
+
+  monkeypatch.setenv("EVOLUTION_PUBLISH", "false")
+  preview = tools.create_evolution_pr(str(host["run"]), **kwargs)
+  assert preview["status"] == "dry_run"
+  assert not host["pushes"] and not host["prs"]
+  body = preview["body_preview"]
+  assert body in Path(preview["preview_path"]).read_text()
+  if summary:
+    assert body.endswith("Fixes #42")
+    assert "Keep this issue open" not in body
+  else:
+    assert "Fixes #42" not in body
+    assert body.endswith(
+        "Refs #42\n\nKeep this issue open until a later quality report no"
+        " longer shows the failure. When you merge, remove the `quality`"
+        " label so `--batch` doesn't count it again."
+    )
+
+  monkeypatch.setenv("EVOLUTION_PUBLISH", "true")
+  result = tools.create_evolution_pr(str(host["run"]), **kwargs)
+  assert result["status"] == "success", result
+  (cmd,) = host["prs"]
+  assert cmd[cmd.index("--body") + 1] == body
+
+
 def test_publication_gate_rejects_standalone_coevolution_dependency(
     publication_repo,
 ):
