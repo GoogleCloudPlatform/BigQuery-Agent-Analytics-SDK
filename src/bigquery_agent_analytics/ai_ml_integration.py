@@ -424,7 +424,10 @@ class BigQueryAIClient:
         texts: List of texts to embed.
 
     Returns:
-        List of EmbeddingResult objects.
+        List of EmbeddingResult objects. Legacy results carry
+        ``metadata["status"]``: an empty string on success, or the
+        ``ML.GENERATE_EMBEDDING`` status on failure. ``AI.EMBED`` results
+        have empty metadata.
     """
     if not texts:
       return []
@@ -471,14 +474,15 @@ class BigQueryAIClient:
       )
 
       embeddings = []
+      failed_count = 0
+      first_failed_status = ""
       for row in results:
         embedding_data = row.get("embedding")
         status = (row.get("status") or "").strip() if is_legacy else ""
         if status:
-          logger.warning(
-              "ML.GENERATE_EMBEDDING status: %s",
-              escape_log_text(status),
-          )
+          failed_count += 1
+          if not first_failed_status:
+            first_failed_status = status
         embedding_values = []
         if embedding_data:
           if isinstance(embedding_data, (list, tuple)):
@@ -492,6 +496,15 @@ class BigQueryAIClient:
                 embedding=embedding_values,
                 metadata={"status": status} if is_legacy else {},
             )
+        )
+
+      if failed_count:
+        logger.warning(
+            "ML.GENERATE_EMBEDDING failed for %d of %d row(s); first "
+            "status: %s",
+            failed_count,
+            len(results),
+            escape_log_text(first_failed_status),
         )
 
       return embeddings
@@ -582,14 +595,22 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     e.invocation_id,
     e.event_type,
     COALESCE(
-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+      IF(
+        TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+        NULL,
+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+      ),
       JSON_EXTRACT_SCALAR(e.content, '$.response')
     ) as content,
     e.timestamp,
     e.user_id,
     AI.EMBED(
       COALESCE(
-        JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+        IF(
+          TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+          NULL,
+          JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+        ),
         JSON_EXTRACT_SCALAR(e.content, '$.response')
       ),
       endpoint => '{endpoint}'{connection_arg}
@@ -599,11 +620,19 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
     'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
   )
     AND COALESCE(
-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+      IF(
+        TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+        NULL,
+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+      ),
       JSON_EXTRACT_SCALAR(e.content, '$.response')
     ) IS NOT NULL
     AND TRIM(COALESCE(
-      JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+      IF(
+        TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+        NULL,
+        JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+      ),
       JSON_EXTRACT_SCALAR(e.content, '$.response')
     )) != ''
     AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
@@ -629,7 +658,11 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         e.invocation_id,
         e.event_type,
         COALESCE(
-          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          IF(
+            TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+            NULL,
+            JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+          ),
           JSON_EXTRACT_SCALAR(e.content, '$.response')
         ) as content,
         e.timestamp,
@@ -639,11 +672,19 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
         'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
       )
         AND COALESCE(
-          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          IF(
+            TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+            NULL,
+            JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+          ),
           JSON_EXTRACT_SCALAR(e.content, '$.response')
         ) IS NOT NULL
         AND TRIM(COALESCE(
-          JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),
+          IF(
+            TRIM(JSON_EXTRACT_SCALAR(e.content, '$.text_summary')) = '',
+            NULL,
+            JSON_EXTRACT_SCALAR(e.content, '$.text_summary')
+          ),
           JSON_EXTRACT_SCALAR(e.content, '$.response')
         )) != ''
         AND e.timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
