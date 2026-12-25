@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Embedding fallback and legacy failure reporting** — embedding indexes now
+  fall back to response text when summaries are blank, and legacy embedding
+  failures emit one summary warning while retaining per-row status metadata.
 - **`gm import-dataplex-glossary` fails on malformed entry-link pages
   (#833)** — A `LookupEntryLinks` page whose `entry_links` is present but
   falsy and not a collection (`None`, `0`, `""`) was read as an empty
