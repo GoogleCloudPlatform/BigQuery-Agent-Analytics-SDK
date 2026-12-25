@@ -19,6 +19,8 @@ from datetime import timezone
 from decimal import Decimal
 import json
 import logging
+import re
+import sqlite3
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -471,8 +473,10 @@ class TestBigQueryAIClient:
     assert results[0].embedding == [0.1, 0.2, 0.3]
 
   @pytest.mark.asyncio
-  async def test_legacy_embedding_status_is_reported(self, mock_client, caplog):
-    """Legacy per-row failures are retained and logged."""
+  async def test_legacy_embedding_failures_are_summarized(
+      self, mock_client, caplog
+  ):
+    """Legacy per-row failures are retained and summarized once."""
     mock_client.query.return_value.result.return_value = [
         {
             "content": "Success",
@@ -480,9 +484,14 @@ class TestBigQueryAIClient:
             "status": "  ",
         },
         {
-            "content": "Text",
+            "content": "First failure",
             "embedding": None,
             "status": " quota exceeded\n##[warning] ",
+        },
+        {
+            "content": "Second failure",
+            "embedding": None,
+            "status": "internal error",
         },
     ]
     client = BigQueryAIClient(
@@ -493,7 +502,9 @@ class TestBigQueryAIClient:
     )
 
     with caplog.at_level(logging.WARNING):
-      results = await client.generate_embeddings(["Text"])
+      results = await client.generate_embeddings(
+          ["Success", "First failure", "Second failure"]
+      )
 
     query = mock_client.query.call_args.args[0]
     assert "ml_generate_embedding_status as status" in query.lower()
@@ -501,8 +512,38 @@ class TestBigQueryAIClient:
     assert results[0].metadata == {"status": ""}
     assert results[1].embedding == []
     assert results[1].metadata == {"status": "quota exceeded\n##[warning]"}
-    assert "quota exceeded\\n##\\x5bwarning]" in caplog.text
+    warnings = [
+        record for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "2 of 3 row(s)" in warnings[0].message
+    assert "quota exceeded\\n##\\x5bwarning]" in warnings[0].message
     assert "quota exceeded\n##[warning]" not in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_legacy_embedding_successes_do_not_warn(
+      self, mock_client, caplog
+  ):
+    """Successful and whitespace-status legacy rows emit no warning."""
+    mock_client.query.return_value.result.return_value = [
+        {"content": "One", "embedding": [0.1], "status": ""},
+        {"content": "Two", "embedding": [0.2], "status": "  \n"},
+    ]
+    client = BigQueryAIClient(
+        project_id="p",
+        dataset_id="d",
+        client=mock_client,
+        embedding_model="p.d.embedding_model",
+    )
+
+    with caplog.at_level(logging.WARNING):
+      results = await client.generate_embeddings(["One", "Two"])
+
+    assert [result.metadata for result in results] == [
+        {"status": ""},
+        {"status": ""},
+    ]
+    assert not caplog.records
 
   @pytest.mark.asyncio
   async def test_generate_embeddings_uses_connection(self, mock_client):
@@ -895,16 +936,22 @@ class TestEmbeddingSearchClient:
 
     class UnexpectedSummaryRows:
 
-      def __iter__(self):
-        raise AssertionError("AI.EMBED has no summary rows")
+      def __init__(self):
+        self.iteration_attempts = 0
 
+      def __iter__(self):
+        self.iteration_attempts += 1
+        return iter(())
+
+    summary_rows = UnexpectedSummaryRows()
     mock_query_job = MagicMock()
-    mock_query_job.result.return_value = UnexpectedSummaryRows()
+    mock_query_job.result.return_value = summary_rows
     mock_client.query.return_value = mock_query_job
 
     success = await search_client.build_embeddings_index(since_days=30)
 
     assert success is True
+    assert summary_rows.iteration_attempts == 0
     mock_client.query.assert_called_once()
 
   @pytest.mark.asyncio
@@ -1105,7 +1152,7 @@ class TestEmbeddingSearchClient:
   async def test_build_embeddings_index_falls_back_to_response_text(
       self, mock_client, embedding_model
   ):
-    """Response-only events are stored and embedded with their response."""
+    """Shipped fallback expressions preserve and select the right text."""
     kwargs = {"embedding_model": embedding_model} if embedding_model else {}
     client = EmbeddingSearchClient(
         project_id="test-project",
@@ -1117,19 +1164,76 @@ class TestEmbeddingSearchClient:
 
     assert await client.build_embeddings_index() is True
 
-    sql = " ".join(mock_client.query.call_args.args[0].split())
-    summary = "JSON_EXTRACT_SCALAR(e.content, '$.text_summary')"
-    fallback = (
-        "COALESCE( JSON_EXTRACT_SCALAR(e.content, '$.text_summary'),"
-        " JSON_EXTRACT_SCALAR(e.content, '$.response') )"
+    shipped_sql = mock_client.query.call_args.args[0]
+    expressions = []
+    offset = 0
+    while True:
+      start = shipped_sql.find("COALESCE(", offset)
+      if start < 0:
+        break
+      depth = 0
+      for end in range(start, len(shipped_sql)):
+        if shipped_sql[end] == "(":
+          depth += 1
+        elif shipped_sql[end] == ")":
+          depth -= 1
+          if depth == 0:
+            expression = shipped_sql[start : end + 1]
+            if "$.text_summary" in expression and "$.response" in expression:
+              expressions.append(expression)
+            offset = end + 1
+            break
+
+    expected_count = 3 if embedding_model else 4
+    assert len(expressions) == expected_count
+    assert (
+        len({" ".join(expression.split()) for expression in expressions}) == 1
     )
-    # The row filter, the stored content and the embedded text all read
-    # the same value, so a row the filter keeps never embeds NULL.
-    assert f"{fallback} as content" in sql
-    assert sql.count(summary) == sql.count(fallback)
-    assert f"TRIM({fallback}) != ''" in sql
+    sql = " ".join(shipped_sql.split())
+    fb = " ".join(expressions[0].split())
+    summary = "JSON_EXTRACT_SCALAR(e.content, '$.text_summary')"
+    assert f"{fb} as content" in sql
+    assert f"{fb} IS NOT NULL" in sql
+    assert f"TRIM({fb}) != ''" in sql
+    assert sql.count(summary) == 2 * len(expressions)
     if embedding_model is None:
-      assert f"AI.EMBED( {fallback}," in sql
+      assert f"AI.EMBED( {fb}," in sql
+
+    sqlite_expression = expressions[0]
+    sqlite_expression, summary_replacements = re.subn(
+        r"JSON_EXTRACT_SCALAR\(e\.content, '\$\.text_summary'\)",
+        "json_extract(content, '$.text_summary')",
+        sqlite_expression,
+    )
+    sqlite_expression, response_replacements = re.subn(
+        r"JSON_EXTRACT_SCALAR\(e\.content, '\$\.response'\)",
+        "json_extract(content, '$.response')",
+        sqlite_expression,
+    )
+    sqlite_expression, if_replacements = re.subn(
+        r"\bIF\(", "IIF(", sqlite_expression
+    )
+    assert (summary_replacements, response_replacements, if_replacements) == (
+        2,
+        1,
+        1,
+    )
+
+    connection = sqlite3.connect(":memory:")
+    rows = [
+        ('{"text_summary": "   ", "response": "response text"}',),
+        ('{"text_summary": "  summary text  ", "response": "ignored"}',),
+        ('{"text_summary": " ", "response": "  "}',),
+    ]
+    connection.execute("CREATE TABLE events (content TEXT)")
+    connection.executemany("INSERT INTO events VALUES (?)", rows)
+    selected = connection.execute(
+        f"SELECT {sqlite_expression} FROM events "
+        f"WHERE {sqlite_expression} IS NOT NULL "
+        f"AND TRIM({sqlite_expression}) != ''"
+    ).fetchall()
+
+    assert selected == [("response text",), ("  summary text  ",)]
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
