@@ -105,7 +105,7 @@ nothing.
   (or `EVOLUTION_MODE=coevolve`) evolves them in registry order,
   re-measuring between agents; `--mode auto` (the default) first
   classifies which agent owns the failures and evolves only that one.
-- **Issue-driven** — `--batch` consumes open `[quality]` GitHub issues
+- **Issue-driven** — `--batch` consumes open issues labelled `quality`
   (e.g. filed by your monitoring) instead of running its own report;
   `--from-issue N` targets one.
 - **Local first** — the whole loop runs on a laptop against a local

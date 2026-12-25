@@ -1708,6 +1708,7 @@ def create_evolution_pr(
     output_file: str | None = None,
     issue_number: int | None = None,
     session_ids: list[str] | None = None,
+    close_issue_on_merge: bool = False,
 ) -> dict:
   """Create a GitHub PR with the evolved skill.
 
@@ -1732,10 +1733,11 @@ def create_evolution_pr(
       dry_run: If True, preview branch/title/body without creating.
       output_file: If set, write the evolved skill to this path and
           skip PR creation entirely.
-      issue_number: If set, append 'Fixes #N' to the PR body to
-          auto-close the linked issue on merge.
+      issue_number: Reference this issue in the PR and its preview.
       session_ids: Failing session IDs from the quality issue, included
           in the PR body for traceability.
+      close_issue_on_merge: Use only for a run summary created by
+          create_evolution_issue. Keep quality issues open for verification.
 
   Returns:
       Dict with status, PR URL, and metrics.
@@ -1830,10 +1832,21 @@ def create_evolution_pr(
         f"-> {metrics['evolved_meaningful']}%)"
     )
 
+  body = _default_pr_body(
+      agent, version, metrics, evolved_size, run_dir, session_ids
+  )
+  if issue_number:
+    if close_issue_on_merge:
+      body += f"\n\nFixes #{issue_number}"
+    else:
+      body += (
+          f"\n\nRefs #{issue_number}\n\n"
+          "Keep this issue open until a later quality report no longer shows"
+          " the failure. When you merge, remove the `quality` label so"
+          " `--batch` doesn't count it again."
+      )
+
   if dry_run:
-    body = _default_pr_body(
-        agent, version, metrics, evolved_size, run_dir, session_ids
-    )
     result = {
         "status": "dry_run",
         "title": title,
@@ -1959,14 +1972,6 @@ def create_evolution_pr(
           "status": "error",
           "error": f"Push failed: {_mask_tokens(r.stderr)}",
       }
-
-    body = _default_pr_body(
-        agent, version, metrics, evolved_size, run_dir, session_ids
-    )
-
-    # --- Link to issue if provided ---
-    if issue_number:
-      body += f"\n\nFixes #{issue_number}"
 
     # --- Create PR via gh CLI ---
     r = subprocess.run(

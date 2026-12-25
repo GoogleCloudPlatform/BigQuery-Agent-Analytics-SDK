@@ -206,8 +206,18 @@ defaults, and `gcloud run jobs execute --args` reaches every CLI mode:
 | `--report path.json --mode <agent>` | Evolve one agent from an existing report (no BigQuery) |
 | `--mode coevolve` | Multi-agent co-evolution in registry order |
 | `--mode auto` (default) | Classify which agent owns the current failures, then evolve it |
-| `--batch` | Process open `[quality]` GitHub issues (requires `GITHUB_REPO`; `EVOLUTION_MIN_OPEN_ISSUES` gates the run) |
+| `--batch` | Process open issues labelled `quality` (requires `GITHUB_REPO`; `EVOLUTION_MIN_OPEN_ISSUES` gates the run) |
 | `--from-issue N` | Evolve from one specific quality issue |
+
+With `--from-issue N`, the PR and its local preview use `Refs #N`.
+On merge, remove the `quality` label to take the issue out of the batch
+queue. Keep the issue open until a later quality report shows the failure
+is gone. If it persists, reapply the `quality` label to put the issue back
+in the queue. The job does not change labels.
+
+Only the job's own run summary should close on merge. For that issue,
+`create_evolution_pr(issue_number=N, close_issue_on_merge=True)` includes
+`Fixes #N` in both the PR and the preview.
 
 Useful knobs: `--rounds`, `--candidates`, `--min-failures`, `--run-dir`,
 `--trace-labels K=V`, `--quality-source bigquery|synthetic`,
