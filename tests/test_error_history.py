@@ -1074,8 +1074,7 @@ def test_error_history_source_not_found_guidance(
   for message in (result.summary, result.error):
     assert expected_table in message
     assert expected_location in message
-    assert "table_id=" in message
-    assert "location=" in message
+    assert "table_id= and location=" in message
     if unexpected_table is not None:
       assert unexpected_table not in message
   assert len(fake.calls) == expected_calls

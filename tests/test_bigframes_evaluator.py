@@ -103,7 +103,13 @@ class TestBigFramesEvaluatorInit:
     assert isinstance(ev.model_params, dict)
 
   def test_normalizes_nested_model_params_mapping(self):
-    model_params = {"generationConfig": MappingProxyType({"temperature": 0})}
+    model_params = {
+        "generationConfig": MappingProxyType({"temperature": 0}),
+        "safetySettings": [
+            MappingProxyType({"category": "HARM_CATEGORY_HATE_SPEECH"})
+        ],
+        "tools": (MappingProxyType({"googleSearch": True}),),
+    }
 
     ev = BigFramesEvaluator(
         project_id="proj",
@@ -111,8 +117,28 @@ class TestBigFramesEvaluatorInit:
         model_params=model_params,
     )
 
-    assert ev.model_params == {"generationConfig": {"temperature": 0}}
-    assert isinstance(ev.model_params["generationConfig"], dict)
+    assert ev.model_params == {
+        "generationConfig": {"temperature": 0},
+        "safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH"}],
+        "tools": ({"googleSearch": True},),
+    }
+    assert type(ev.model_params["generationConfig"]) is dict
+    assert (
+        ev.model_params["generationConfig"]
+        is not model_params["generationConfig"]
+    )
+
+    safety_settings = ev.model_params["safetySettings"]
+    assert type(safety_settings) is list
+    assert type(safety_settings[0]) is dict
+    assert safety_settings is not model_params["safetySettings"]
+    assert safety_settings[0] is not model_params["safetySettings"][0]
+
+    tools = ev.model_params["tools"]
+    assert type(tools) is tuple
+    assert type(tools[0]) is dict
+    assert tools is not model_params["tools"]
+    assert tools[0] is not model_params["tools"][0]
 
   @pytest.mark.parametrize(
       ("argument", "value"),
