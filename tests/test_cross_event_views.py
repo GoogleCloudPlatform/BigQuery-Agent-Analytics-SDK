@@ -539,7 +539,11 @@ class TestSessionCoverage:
           dict(
               event,
               event_type="LLM_REQUEST",
-              attributes={"model": "m", "input_tokens": 99},
+              attributes={
+                  "model": "m",
+                  "input_tokens": 99,
+                  "output_tokens": 99,
+              },
           )
       )
       events.append(dict(event, event_type="LLM_RESPONSE"))
@@ -610,19 +614,31 @@ class TestSessionCoverage:
         ),
         dict(response, trace_id="t", attributes=counts),
         dict(response, trace_id="other", attributes={"model": "m"}),
+        dict(response, trace_id="", attributes={"model_version": " "}),
+        dict(response, trace_id="", attributes=counts),
     ]
     (row,) = execute_cross_event_view(vm, "session_coverage", events)
-    assert row["llm_responses"] == 6
+    assert row["llm_responses"] == 8
     assert row["responses_with_model"] == 3
-    assert row["responses_with_tokens"] == 4
+    assert row["responses_with_tokens"] == 5
     assert row["complete_responses"] == 1
+
+  @pytest.mark.parametrize("tokens", ["1_000", "１２", "١٠"])
+  def test_invalid_token_counts(self, vm, tokens):
+    event = dict(
+        session_id="s",
+        event_type="LLM_RESPONSE",
+        attributes={"input_tokens": tokens, "output_tokens": 3},
+    )
+    (row,) = execute_cross_event_view(vm, "session_coverage", [event])
+    assert row["responses_with_tokens"] == 0
 
   def test_partial_identities_and_no_responses(self, vm):
     event = dict(
         session_id="s", event_type="LLM_REQUEST", trace_id="t", span_id="a"
     )
     events = [
-        event,
+        dict(event, attributes={"model": "m"}),
         dict(event, user_id="u"),
         dict(event, user_id="v"),
         dict(event, attributes={"root_agent_name": "a"}),
@@ -632,7 +648,9 @@ class TestSessionCoverage:
     rows = execute_cross_event_view(vm, "session_coverage", events)
     assert len(rows) == 6
     assert all(
-        row["llm_responses"] == 0 and row["coverage_ratio"] is None
+        row["llm_responses"] == 0
+        and row["responses_with_model"] == 0
+        and row["coverage_ratio"] is None
         for row in rows
     )
 

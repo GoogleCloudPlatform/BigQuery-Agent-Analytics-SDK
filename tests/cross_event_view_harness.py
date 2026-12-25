@@ -106,6 +106,8 @@ def _safe_float(value):
 
 def _safe_int(value):
   if isinstance(value, str):
+    if not re.fullmatch(r"\s*[+-]?[0-9]+\s*", value):
+      return None
     try:
       result = int(value)
     except ValueError:
