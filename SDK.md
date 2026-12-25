@@ -187,7 +187,9 @@ that must not be conflated: `no_match`, `empty_period`, `scan_over_limit`, and
 `query_failed`. A no-match summary names the oldest event searched, so it does
 not imply coverage before retained data begins. A missing events table also
 returns `query_failed`; its summary names the table and location and points to
-the `table_id=` and `location=` arguments.
+the `table_id=` and `location=` arguments. If no location was passed to
+`Client()`, the summary reports `location=client default` alongside the
+underlying BigQuery error, even if an injected `bq_client` has its own location.
 
 The method first submits a BigQuery dry run with the query cache disabled. It
 rounds the estimate up to a whole MiB, as BigQuery does when enforcing
