@@ -71,9 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Embedding fallback and legacy failure reporting** — embedding indexes now
-  fall back to response text when summaries are blank, and legacy embedding
-  failures emit one summary warning while retaining per-row status metadata.
+- **Embedding fallback and legacy failure reporting (#1032)** — embedding
+  indexes now fall back to response text when summaries are blank, and legacy
+  embedding failures emit one summary warning while retaining per-row status
+  metadata.
 - **`gm import-dataplex-glossary` fails on malformed entry-link pages
   (#833)** — A `LookupEntryLinks` page whose `entry_links` is present but
   falsy and not a collection (`None`, `0`, `""`) was read as an empty
@@ -125,10 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#976)** — legacy semantic grouping now retains
   `ml_generate_text_status`, and `QuestionDistribution.summary()` reports
   questions excluded after inference failures. Legacy embedding generation
-  logs each `ml_generate_embedding_status` and exposes it in
-  `EmbeddingResult.metadata`. Index rebuilds skip blank source text, retain
-  successful embeddings when only some rows fail, warn with failed and total
-  row counts, and fail closed when every non-empty row fails.
+  emits one summary warning with failed and total row counts while preserving
+  each row's `ml_generate_embedding_status` in `EmbeddingResult.metadata`.
+  Index rebuilds skip blank source text, retain successful embeddings when only
+  some rows fail, warn with failed and total row counts, and fail closed when
+  every non-empty row fails.
 
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default
