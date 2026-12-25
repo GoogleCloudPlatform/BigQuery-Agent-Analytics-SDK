@@ -17,8 +17,8 @@
 dashboards/grafana/gallery/GALLERY_README.md is the text pasted into the
 listing's README on grafana.com. grafana.com stores &, < and > as HTML escapes
 and then shows those escapes literally inside code spans, so the file avoids
-the three characters. These tests also check how the intro presents the
-dashboard and keep the constants, tested versions and query counts in step
+the three characters. These tests also pin the intro and its standard
+disclaimer and keep the constants, tested versions and query counts in step
 with the export.
 """
 
@@ -52,13 +52,37 @@ def test_readme_avoids_characters_grafana_com_escapes():
 
 def test_readme_introduces_a_community_dashboard():
   intro = README_WORDS.split(" It shows:")[0]
-  # Calling it a community dashboard up front is how the listing says it is
-  # not an official Google product, so it needs no separate disclaimer.
+  # The intro says who the dashboard is for; the disclaimer test below says
+  # who does not stand behind it.
   assert "A community dashboard for the agent events" in intro
   # The first listing paired "Published by Google." with "Google does not
   # endorse it"; the experiment name stays out of public copy too.
   for phrase in ("published by", "endorse", "efficiency trial"):
     assert phrase not in README_WORDS.lower()
+
+
+def test_readme_carries_the_standard_disclaimer():
+  # Google's open source publishing guidelines ask for this sentence verbatim,
+  # and the repository README carries it too (#661 item 1).
+  disclaimer = "This is not an officially supported Google product."
+  assert disclaimer in README_WORDS
+  assert disclaimer in (ROOT / "README.md").read_text(encoding="utf-8")
+
+
+LISTING_ID = "26278"
+
+
+def test_docs_point_at_the_grafana_com_listing():
+  # The published listing's ID never changes; #566 asked for it in the listing
+  # README's import step and in the three READMEs that introduce the dashboard.
+  assert f"enter `{LISTING_ID}`" in README_WORDS
+  url = f"https://grafana.com/grafana/dashboards/{LISTING_ID}/"
+  for path in (
+      "dashboards/grafana/README.md",
+      "dashboards/README.md",
+      "README.md",
+  ):
+    assert url in (ROOT / path).read_text(encoding="utf-8"), path
 
 
 def test_readme_constants_match_the_gallery_inputs():

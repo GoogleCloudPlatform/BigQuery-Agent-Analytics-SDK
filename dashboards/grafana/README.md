@@ -160,10 +160,13 @@ systemctl restart grafana-server
 
 ### 5. Import the dashboard
 
-1. **Dashboards → New → Import**, upload `bqaa-dashboard.json`.
+1. **Dashboards → New → Import**, then upload `bqaa-dashboard.json`, or enter
+   `26278` to load the same dashboard from its
+   [grafana.com listing](https://grafana.com/grafana/dashboards/26278/).
 2. Select your BigQuery data source if prompted.
-3. **Dashboard Settings → Variables**: set the hidden `project`, `dataset`,
-   `table`, and `view_prefix` constants. Defaults are `agent_events` and `adk_`.
+3. Set the hidden `project`, `dataset`, `table`, and `view_prefix` constants.
+   An import by ID asks for them on the import screen; after an upload, use
+   **Dashboard Settings → Variables**. Defaults are `agent_events` and `adk_`.
 4. While you are there, set the two rates that drive the **Estimated cost**
    panel — see [Cost variables](#cost-variables). They ship as placeholders.
 
@@ -414,7 +417,9 @@ for the grafana.com dashboard gallery. Its `__inputs` make the import screen
 ask for the data source and the six constants. Regenerate it in the same change
 as any edit to `bqaa-dashboard.json`;
 [`tests/test_grafana_gallery_export.py`](../../tests/test_grafana_gallery_export.py)
-fails when the two drift apart.
+fails when the two drift apart. It is published as
+[grafana.com dashboard 26278](https://grafana.com/grafana/dashboards/26278/); upload each regenerated export there as a
+new revision.
 
 [`gallery/GALLERY_README.md`](gallery/GALLERY_README.md) is the listing text
 on grafana.com. Edit it here, and paste it into the listing's README with each
