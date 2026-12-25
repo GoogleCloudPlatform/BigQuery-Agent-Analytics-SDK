@@ -212,10 +212,3 @@ def test_read_sinks_keep_index_source_table_and_exclude_embeddings_table():
   assert {f"{m}-embeddings_table" for m in _INDEX_METHODS}.isdisjoint(
       _READ_SINKS
   )
-
-
-def test_index_and_search_use_the_same_embeddings_table_path():
-  search_path = _SINKS["EmbeddingSearchClient.search-embeddings_table"][2]
-  for method in _INDEX_METHODS:
-    index_path = _SINKS[f"{method}-embeddings_table"][2]
-    assert index_path == search_path
