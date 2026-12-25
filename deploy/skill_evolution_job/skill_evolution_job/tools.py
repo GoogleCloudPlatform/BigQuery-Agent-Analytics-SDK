@@ -380,14 +380,14 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
 
   try:
     return _classify_and_cache(
-        quality_report_path, report, client, cfg.evolution_model_id
+        cache_key, report, client, cfg.evolution_model_id
     )
   except Exception as e:
     return {"error": str(e)}
 
 
 def _classify_and_cache(
-    quality_report_path: str, report: dict, client, model_id: str
+    cache_key: str, report: dict, client, model_id: str
 ) -> dict:
   """Share the same counts and decision whichever tool classifies first."""
   from . import bottleneck as bottleneck_mod

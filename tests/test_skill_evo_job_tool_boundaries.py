@@ -220,6 +220,33 @@ def test_coevolution_reclassifies_a_replaced_report(
   assert classifier.call_count == 2
 
 
+def test_coevolution_caches_only_the_report_it_classified(
+    job, unbound_coevolution
+):
+  _, report = job
+  classifier, generation = unbound_coevolution
+
+  def replace_report(*args, **kwargs):
+    report.write_text(json.dumps({"summary": {"meaningful_rate": 50}}))
+    return {"classification": "TOOL_FAILURE"}
+
+  classifier.side_effect = replace_report
+  assert (
+      tools.run_coevolution(str(report))["bottleneck_recommendation"] == "none"
+  )
+  generation.assert_not_called()
+
+  classifier.side_effect = None
+  classifier.return_value = {
+      "classification": "SKILL_FAILURE",
+      "agent_responsible": "allowed",
+  }
+  assert (
+      tools.detect_bottleneck_tool(str(report))["recommendation"] == "allowed"
+  )
+  assert classifier.call_count == 2
+
+
 def test_missing_coevolution_report_does_not_consume_a_round(job):
   _, report = job
   result = tools.run_coevolution(str(report.with_name("missing.json")))

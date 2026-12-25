@@ -144,8 +144,9 @@ def coevolve(
   result = CoevolutionResult()
 
   # Step 1: Load report and detect bottleneck
-  with open(report_path) as f:
-    report = json.load(f)
+  with open(report_path, "rb") as f:
+    data = f.read()
+  report = json.loads(data)
 
   client = evolve_module._vertex_client()
 
@@ -155,9 +156,9 @@ def coevolve(
   try:
     from . import tools
 
-    _precomputed = tools._bottleneck_cache.get(
-        tools._report_cache_key(report_path)
-    )
+    # Use the same snapshot for lookup and storage even if the file changes.
+    cache_key = tools._report_cache_key(report_path, data)
+    _precomputed = tools._bottleneck_cache.get(cache_key)
   except Exception:  # noqa: BLE001
     tools = None
   if _bound_targets:
@@ -197,7 +198,7 @@ def coevolve(
     bottleneck = detect_bottleneck(report, client, model_id)
   else:
     bottleneck = SimpleNamespace(
-        **tools._classify_and_cache(report_path, report, client, model_id)
+        **tools._classify_and_cache(cache_key, report, client, model_id)
     )
   result.bottleneck_recommendation = bottleneck.recommendation
   result.bottleneck_summary = bottleneck.summary
