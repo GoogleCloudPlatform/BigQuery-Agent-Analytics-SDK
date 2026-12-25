@@ -455,15 +455,21 @@ def _assert_realtime_error_analysis(sql):
   assert len(args) >= 2, "AI.GENERATE_TEXT needs a model and a prompt query"
   _assert_generate_text_options(args[2:])
   # A failed call leaves result empty and the error in status; a truncated
-  # response can be non-empty but invalid JSON.
+  # response can be non-empty, invalid JSON, or omit required fields.
   assert re.match(
       r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
       r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''"
-      r"\s+AND\s+SAFE\.PARSE_JSON\s*\(\s*classified\.result\s*\)"
-      r"\s+IS\s+NOT\s+NULL\s*;",
+      r"\s+AND\s+JSON_TYPE\s*\(\s*SAFE\.PARSE_JSON\s*\(\s*"
+      r"classified\.result\s*\)\s*\)\s*=\s*'object'"
+      r"\s+AND\s+JSON_VALUE\s*\(\s*classified\.result\s*,\s*"
+      r"'\$\.category'\s*\)\s+IS\s+NOT\s+NULL"
+      r"\s+AND\s+JSON_VALUE\s*\(\s*classified\.result\s*,\s*"
+      r"'\$\.severity'\s*\)\s+IS\s+NOT\s+NULL"
+      r"\s+AND\s+JSON_VALUE\s*\(\s*classified\.result\s*,\s*"
+      r"'\$\.action'\s*\)\s+IS\s+NOT\s+NULL\s*;",
       code[close + 1 :],
       re.IGNORECASE,
-  ), "skip failed, blank, or invalid-JSON generated results"
+  ), "skip failed, malformed, non-object, or incomplete generated results"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")
@@ -492,6 +498,60 @@ def _assert_realtime_error_analysis(sql):
   assert "ml_generate_text_llm_result" not in code.lower()
   for key in ("$.category", "$.severity", "$.action"):
     assert key in code
+
+
+def _realtime_output_where(sql):
+  code = _without_full_line_comments(sql)
+  call = re.search(r"\bAI\.GENERATE_TEXT\s*\(", code)
+  assert call, "expected an AI.GENERATE_TEXT call"
+  close = _matching_paren(code, call.end() - 1)
+  match = re.fullmatch(
+      r"\s*AS\s+classified\s+WHERE\s+(?P<where>.*?)\s*;\s*",
+      code[close + 1 :],
+      re.IGNORECASE | re.DOTALL,
+  )
+  assert match, "expected an outer WHERE on the classified rows"
+  return match.group("where")
+
+
+def _safe_parse_json(value):
+  try:
+    json.loads(value)
+  except (TypeError, ValueError):
+    return None
+  return value
+
+
+def _json_type(value):
+  if value is None:
+    return None
+  parsed = json.loads(value)
+  if parsed is None:
+    return "null"
+  if isinstance(parsed, dict):
+    return "object"
+  if isinstance(parsed, list):
+    return "array"
+  if isinstance(parsed, bool):
+    return "boolean"
+  if isinstance(parsed, str):
+    return "string"
+  return "number"
+
+
+def _json_value(value, path):
+  try:
+    parsed = json.loads(value)
+  except (TypeError, ValueError):
+    return None
+  result = (
+      parsed.get(path.removeprefix("$.")) if isinstance(parsed, dict) else None
+  )
+  if result is None or isinstance(result, (dict, list)):
+    return None
+  if isinstance(result, bool):
+    return str(result).lower()
+  return str(result)
 
 
 def _assert_generate_text_options(extra_args):
@@ -607,14 +667,76 @@ def test_resume_docs_target_only_appends_start_timestamp():
   assert "use `- INTERVAL 1 SECOND`" in readme
 
 
-def test_realtime_error_analysis_rejects_invalid_json_results():
+def test_retry_docs_use_watermark_for_default_or_manual_resume_start():
+  path = _ROOT / "deploy" / "continuous_queries" / "README.md"
+  paragraphs = _read_required(path).split("\n\n")
+  retry_paragraphs = [
+      paragraph
+      for paragraph in paragraphs
+      if "Automated retry scripts" in paragraph
+  ]
+  assert len(retry_paragraphs) == 1
+  paragraph = " ".join(retry_paragraphs[0].split())
+  assert "continuous_query_info.output_watermark" in paragraph
+  assert "CURRENT_TIMESTAMP() - INTERVAL 1 SECOND" in paragraph
+  assert "manual resume `TIMESTAMP '...'`" in paragraph
+  assert "failed job's end time" in paragraph
+  assert "skip unprocessed appends or replay rows" in paragraph
+
+
+@pytest.mark.parametrize(
+    "guard",
+    (
+        (
+            r"JSON_TYPE\(SAFE\.PARSE_JSON\(classified\.result\)\)\s*"
+            r"=\s*'object'"
+        ),
+        r"JSON_VALUE\(classified\.result,\s*'\$\.category'\)\s+"
+        r"IS\s+NOT\s+NULL",
+        r"JSON_VALUE\(classified\.result,\s*'\$\.severity'\)\s+"
+        r"IS\s+NOT\s+NULL",
+        r"JSON_VALUE\(classified\.result,\s*'\$\.action'\)\s+"
+        r"IS\s+NOT\s+NULL",
+    ),
+    ids=("object", "category", "severity", "action"),
+)
+def test_realtime_error_analysis_requires_object_with_schema_fields(guard):
   path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
   code = _without_full_line_comments(_read_required(path))
-  assert re.search(
-      r"SAFE\.PARSE_JSON\(\s*classified\.result\s*\)\s+IS\s+NOT\s+NULL",
-      code,
-      re.IGNORECASE,
+  assert re.search(guard, code, re.IGNORECASE)
+
+
+def test_realtime_error_analysis_result_guard_executes_as_documented():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  where = _realtime_output_where(_read_required(path)).replace(
+      "SAFE.PARSE_JSON", "SAFE_PARSE_JSON"
   )
+  connection = _sqlite_connection()
+  connection.create_function("SAFE_PARSE_JSON", 1, _safe_parse_json)
+  connection.create_function("JSON_TYPE", 1, _json_type)
+  connection.create_function("JSON_VALUE", 2, _json_value)
+  statement = (
+      "WITH classified(status, result) AS (VALUES (?, ?)) "
+      f"SELECT COUNT(*) FROM classified WHERE {where}"
+  )
+  accepted = '{"category":"timeout","severity":"high","action":"retry"}'
+  rejected = (
+      None,
+      "",
+      "not json",
+      "null",
+      "[]",
+      '"scalar"',
+      "{}",
+      '{"severity":"high","action":"retry"}',
+      '{"category":"timeout","action":"retry"}',
+      '{"category":"timeout","severity":"high"}',
+      '{"category":null,"severity":"high","action":"retry"}',
+  )
+  assert connection.execute(statement, ("", accepted)).fetchone()[0] == 1
+  for result in rejected:
+    assert connection.execute(statement, ("", result)).fetchone()[0] == 0
+  assert connection.execute(statement, ("error", accepted)).fetchone()[0] == 0
 
 
 def _extract_udf_blocks(sql):

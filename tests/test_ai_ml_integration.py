@@ -14,6 +14,7 @@
 
 """Tests for BigQuery AI/ML integration."""
 
+import contextlib
 from datetime import datetime
 from datetime import timezone
 from decimal import Decimal
@@ -512,6 +513,8 @@ class TestBigQueryAIClient:
     assert results[0].metadata == {"status": ""}
     assert results[1].embedding == []
     assert results[1].metadata == {"status": "quota exceeded\n##[warning]"}
+    assert results[2].embedding == []
+    assert results[2].metadata == {"status": "internal error"}
     warnings = [
         record for record in caplog.records if record.levelno == logging.WARNING
     ]
@@ -1183,6 +1186,8 @@ class TestEmbeddingSearchClient:
               expressions.append(expression)
             offset = end + 1
             break
+      else:
+        pytest.fail("Unbalanced COALESCE expression in shipped SQL")
 
     expected_count = 3 if embedding_model else 4
     assert len(expressions) == expected_count
@@ -1219,21 +1224,26 @@ class TestEmbeddingSearchClient:
         1,
     )
 
-    connection = sqlite3.connect(":memory:")
     rows = [
         ('{"text_summary": "   ", "response": "response text"}',),
         ('{"text_summary": "  summary text  ", "response": "ignored"}',),
+        ('{"response": "response only"}',),
         ('{"text_summary": " ", "response": "  "}',),
     ]
-    connection.execute("CREATE TABLE events (content TEXT)")
-    connection.executemany("INSERT INTO events VALUES (?)", rows)
-    selected = connection.execute(
-        f"SELECT {sqlite_expression} FROM events "
-        f"WHERE {sqlite_expression} IS NOT NULL "
-        f"AND TRIM({sqlite_expression}) != ''"
-    ).fetchall()
+    with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+      connection.execute("CREATE TABLE events (content TEXT)")
+      connection.executemany("INSERT INTO events VALUES (?)", rows)
+      selected = connection.execute(
+          f"SELECT {sqlite_expression} FROM events "
+          f"WHERE {sqlite_expression} IS NOT NULL "
+          f"AND TRIM({sqlite_expression}) != ''"
+      ).fetchall()
 
-    assert selected == [("response text",), ("  summary text  ",)]
+    assert selected == [
+        ("response text",),
+        ("  summary text  ",),
+        ("response only",),
+    ]
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("embedding_model", [None, "proj.ds.embedding_model"])
