@@ -341,8 +341,6 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   """
   from google import genai
 
-  from . import bottleneck as bottleneck_mod
-
   cfg = config.get_config()
   target_env = (cfg.evolution_target_agents or "").strip()
   if target_env:
@@ -381,11 +379,21 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   )
 
   try:
-    # Same model as run_coevolution's classification, which reuses this
-    # cached result.
-    result = bottleneck_mod.detect_bottleneck(
-        report, client, cfg.evolution_model_id
+    return _classify_and_cache(
+        cache_key, report, client, cfg.evolution_model_id
     )
+  except Exception as e:
+    return {"error": str(e)}
+
+
+def _classify_and_cache(
+    cache_key: str, report: dict, client, model_id: str
+) -> dict:
+  """Share the same counts and decision whichever tool classifies first."""
+  from . import bottleneck as bottleneck_mod
+
+  try:
+    result = bottleneck_mod.detect_bottleneck(report, client, model_id)
     out = {
         "recommendation": result.recommendation,
         "confidence": result.confidence,
@@ -403,7 +411,7 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
     return out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
-    return {"error": str(e)}
+    raise
 
 
 # ---------------------------------------------------------------------------
@@ -509,10 +517,6 @@ def run_coevolution(
 
   model_id = model_id or config.get_config().evolution_model_id
 
-  refused = _round_guard("run_coevolution")
-  if refused:
-    return refused
-
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
@@ -520,6 +524,10 @@ def run_coevolution(
     reg = registry.get_registry()
   except registry.RegistryError as exc:
     return {"status": "error", "error": str(exc)}
+
+  refused = _round_guard("run_coevolution")
+  if refused:
+    return refused
 
   try:
     result = coevolve_mod.coevolve(
@@ -530,6 +538,8 @@ def run_coevolution(
         agentic=agentic,
         select_by_score=True,
     )
+    if result.bottleneck_recommendation == "none":
+      _round_release("run_coevolution")
 
     deployed = {}
     for agent_name, agent_result in result.evolved_agents.items():
