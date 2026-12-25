@@ -176,6 +176,55 @@ export interface StandaloneAuthState {
   authPromptNote: string;
   pendingAgent: string | undefined;
   authEpoch: number;
+  authThrottleUntilMs?: number;
+  authThrottleBaseMsg?: string;
+}
+
+export function recordAuthThrottle(
+  state: StandaloneAuthState,
+  detail: string,
+  retryAfter: string | null,
+  now = Date.now(),
+): void {
+  const sec = parseRetryAfterSec(retryAfter);
+  if (sec == null) return;
+  const until = now + sec * 1000;
+  if (until > (state.authThrottleUntilMs ?? 0)) {
+    state.authThrottleUntilMs = until;
+    state.authThrottleBaseMsg = detail;
+  }
+}
+
+export function clearAuthThrottle(state: StandaloneAuthState): void {
+  state.authThrottleUntilMs = 0;
+  state.authThrottleBaseMsg = "";
+}
+
+export function activeAuthThrottleNote(state: StandaloneAuthState, now = Date.now()): string {
+  const until = state.authThrottleUntilMs ?? 0;
+  if (until <= now) return "";
+  const remSec = Math.max(1, Math.ceil((until - now) / 1000));
+  return authFailureNote(429, state.authThrottleBaseMsg, String(remSec));
+}
+
+export function resolveAuthPromptNote(state: StandaloneAuthState, now = Date.now()): string {
+  const active = activeAuthThrottleNote(state, now);
+  if (active) {
+    if (!state.authPromptNote || isAuthThrottleMessage(state.authPromptNote)) {
+      return active;
+    }
+    return state.authPromptNote;
+  }
+  if (
+    state.authPromptNote &&
+    isAuthThrottleMessage(state.authPromptNote) &&
+    (state.authThrottleUntilMs ?? 0) > 0
+  ) {
+    state.authPromptNote = "";
+    clearAuthThrottle(state);
+    return "";
+  }
+  return state.authPromptNote;
 }
 
 export interface HashAgentResolution {
@@ -238,6 +287,7 @@ export function classifyStandaloneAuthFailure(
 export function applyStandaloneLoginSuccess(state: StandaloneAuthState): void {
   state.authRequired = false;
   state.authPromptNote = "";
+  clearAuthThrottle(state);
   state.authEpoch++;
 }
 
@@ -247,6 +297,7 @@ export function applyStandaloneDashboardSuccess(state: StandaloneAuthState): voi
   if (state.authRequired) state.authEpoch++;
   state.authRequired = false;
   state.authPromptNote = "";
+  clearAuthThrottle(state);
 }
 
 // Clears both the login gate and any superseded pendingAgent when an
@@ -255,6 +306,7 @@ export function applyAuthoritativeDashboardData(state: StandaloneAuthState): voi
   if (state.authRequired) state.authEpoch++;
   state.authRequired = false;
   state.authPromptNote = "";
+  clearAuthThrottle(state);
   state.pendingAgent = undefined;
 }
 
@@ -266,6 +318,7 @@ export function applyStandaloneDashboardFailure(
   hasLoadedData: boolean,
   pushedAgent: string | undefined,
   requestAuthEpoch: number = state.authEpoch,
+  now = Date.now(),
 ): StandaloneAuthOutcome {
   const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
   if (pushedAgent !== undefined && state.pendingAgent === undefined) {
@@ -274,12 +327,19 @@ export function applyStandaloneDashboardFailure(
   if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
     return { action: "stale", note: "" };
   }
+  if (status === 429 && isAuthThrottleMessage(detail)) {
+    recordAuthThrottle(state, detail, retryAfter, now);
+  }
   if (outcome.action === "login") {
-    // Preserve an active Retry-After throttle notice when a concurrent 401
-    // arrives with no guidance of its own.
-    const preserveNote = state.authRequired && outcome.note === "" && state.authPromptNote !== "";
+    // Recompute any active Retry-After countdown from the deadline and drop it
+    // once expired so concurrent or later 401s never preserve stale guidance.
+    const currentNote = resolveAuthPromptNote(state, now);
+    const liveThrottle = activeAuthThrottleNote(state, now);
+    const preserveNote = state.authRequired && outcome.note === "" && currentNote !== "";
     state.authRequired = true;
-    if (!preserveNote) state.authPromptNote = outcome.note;
+    const nextNote =
+      isAuthThrottleMessage(outcome.note) && liveThrottle ? liveThrottle : outcome.note;
+    state.authPromptNote = preserveNote ? currentNote : nextNote || liveThrottle;
   }
   return outcome;
 }

@@ -25,6 +25,7 @@ import { buildSync as esbuildSync } from "esbuild";
 import { withScope } from "../src/ca.js";
 import { mockDashboard } from "../src/mock.js";
 import {
+  activeAuthThrottleNote,
   applyAuthoritativeDashboardData,
   applyStandaloneDashboardFailure,
   applyStandaloneDashboardSuccess,
@@ -48,7 +49,9 @@ import {
   isAuthThrottleMessage,
   lineChart,
   niceMax,
+  recordAuthThrottle,
   renderAskExchangeCard,
+  resolveAuthPromptNote,
   resolveHashAgentUpdate,
   resolveStandaloneTimeRange,
   setAgentSelectOptions,
@@ -659,7 +662,7 @@ function makeDeferred() {
   return { promise, resolve, reject };
 }
 
-function bootStandaloneApp({ hash = "", fetchImpl }) {
+function bootStandaloneApp({ hash = "", fetchImpl, getNow }) {
   const bodyEl = new FakeNode("body");
   const byId = new Map();
   const reg = (id, tag) => {
@@ -786,6 +789,15 @@ function bootStandaloneApp({ hash = "", fetchImpl }) {
       clearTimeout(t);
     },
     requestAnimationFrame: (fn) => fn(0),
+    ...(getNow
+      ? {
+          Date: class FakeDate extends Date {
+            static now() {
+              return getNow();
+            }
+          },
+        }
+      : {}),
     console,
   });
 
@@ -2993,6 +3005,183 @@ test("behavioral: explicit empty #range= on hashchange keeps current window like
     app.navigateHash("#view=traces");
     await flushMicrotasks();
     assert.equal(app.rangeEl.value, "server-default", "omitted range must still reset a user-picked range to Server default");
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("resolveAuthPromptNote recomputes Retry-After from deadline and drops expired throttle text (#636)", () => {
+  const t0 = 1_700_000_000_000;
+  const throttleMsg = "Too many failed authentication attempts — retry shortly.";
+  const state = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: undefined,
+    authEpoch: 0,
+  };
+  applyStandaloneDashboardFailure(state, 429, throttleMsg, "45", false, undefined, 0, t0);
+  assert.equal(state.authRequired, true);
+  assert.equal(state.authPromptNote, "Too many failed authentication attempts — retry in 45s.");
+  assert.equal(activeAuthThrottleNote(state, t0 + 25_000), "Too many failed authentication attempts — retry in 20s.");
+  assert.equal(resolveAuthPromptNote(state, t0 + 25_000), "Too many failed authentication attempts — retry in 20s.");
+
+  // Concurrent 401 while throttle is still active updates countdown instead of freezing at 45s.
+  applyStandaloneDashboardFailure(state, 401, "Unauthorized", null, false, undefined, 0, t0 + 25_000);
+  assert.equal(state.authPromptNote, "Too many failed authentication attempts — retry in 20s.");
+
+  // Once the deadline expires, both resolveAuthPromptNote and a later 401 drop the stale countdown.
+  assert.equal(resolveAuthPromptNote(state, t0 + 46_000), "");
+  assert.equal(state.authPromptNote, "");
+
+  // Re-record throttle and verify a later 401 after expiry clears it directly inside applyStandaloneDashboardFailure.
+  recordAuthThrottle(state, throttleMsg, "10", t0);
+  state.authPromptNote = "Too many failed authentication attempts — retry in 10s.";
+  applyStandaloneDashboardFailure(state, 401, "Unauthorized", null, false, undefined, 0, t0 + 11_000);
+  assert.equal(state.authPromptNote, "", "later 401 after throttle expiry must not preserve expired retry countdown");
+
+  // Non-throttle errors (e.g. Invalid token) remain preserved.
+  state.authPromptNote = "Invalid token — try again.";
+  assert.equal(resolveAuthPromptNote(state, t0 + 12_000), "Invalid token — try again.");
+});
+
+test("behavioral: view-only hash navigation after Explore Estimate/Run learns BQAA_DEFAULT_HOURS=6 keeps Explore result and in-flight Ask (#636)", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const start6h = new Date(end.getTime() - 6 * 3_600_000);
+  const window6h = { start: start6h.toISOString(), end: end.toISOString() };
+  const widgetSpec = { v: 1, measure: "events", dimension: "agent", granularity: "hour", filters: {} };
+  const dashCalls = [];
+  const traceCalls = [];
+  const askDeferred = makeDeferred();
+
+  const app = bootStandaloneApp({
+    hash: "#view=explore",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard")) {
+        dashCalls.push(u);
+        return makeResponse(503, { error: "temporarily unavailable" });
+      }
+      if (u.startsWith("api/widget?") && u.includes("dry_run=1")) {
+        return makeResponse(200, {
+          data: { spec: widgetSpec, window: window6h, rows: [], dry_run: true, estimated_bytes: 4_200_000, source: "mock" },
+        });
+      }
+      if (u.startsWith("api/widget?")) {
+        return makeResponse(200, {
+          data: { spec: widgetSpec, window: window6h, rows: [{ dim: "alpha-6h", value: 9 }], bytes_processed: 4_200_000, source: "mock" },
+        });
+      }
+      if (u.startsWith("api/traces")) {
+        traceCalls.push(u);
+        return makeResponse(200, { data: [] });
+      }
+      if (u === "api/ask") return askDeferred.promise;
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.deepEqual(dashCalls, ["api/dashboard?"]);
+    assert.equal(app.rangeEl.value, "server-default");
+
+    // Estimate and Run learn BQAA_DEFAULT_HOURS=6 from the server response (not an explicit user range pick).
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Estimate scan").click();
+    await flushMicrotasks();
+    assert.equal(app.rangeEl.value, "6");
+
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query").click();
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /alpha-6h/);
+
+    // Switch to Ask and start an in-flight question.
+    app.navigateHash("#view=ask");
+    await flushMicrotasks();
+    const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+    askInput.value = "top errors?";
+    askInput.dispatchEvent({ type: "input" });
+    walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /Analyzing…/);
+
+    // Follow view-only hash links (#view=traces -> #view=explore -> #view=ask) while Ask is in flight.
+    app.navigateHash("#view=traces");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.deepEqual(dashCalls, ["api/dashboard?"], "view-only hash navigation after server-learned window must not refetch dashboard");
+    assert.deepEqual(traceCalls, ["api/traces?time_range_hours=6"], "Traces must keep the learned 6h window");
+
+    app.navigateHash("#view=explore");
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /alpha-6h/, "view-only hash navigation must not discard Explore results");
+
+    app.navigateHash("#view=ask");
+    await flushMicrotasks();
+    assert.ok(!app.viewEl.textContent.includes("Analysis cancelled"), "view-only hash navigation must not cancel an in-flight Ask");
+    askDeferred.resolve(
+      makeResponse(200, {
+        data: { question: "top errors?", answer: "No failures in 6h.", steps: [], sql: null, schema: [], rows: [], followups: [] },
+      }),
+    );
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /No failures in 6h/);
+
+    // Contrast: an explicit user range pick followed by an omitted-range hash STILL resets to Server default.
+    app.rangeEl.value = "72";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(app.rangeEl.value, "72");
+    app.navigateHash("#view=traces");
+    await flushMicrotasks();
+    assert.equal(app.rangeEl.value, "server-default", "explicit user range choice must still reset on omitted-range hash navigation");
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: expired Retry-After throttle guidance drops on re-render and later 401; dashboard 401 clears stale Traces header (#636)", async () => {
+  let now = 1_700_000_000_000;
+  const throttleBody = { error: "Too many failed authentication attempts — retry shortly." };
+  let dashCount = 0;
+  const tracesLate401 = makeDeferred();
+
+  const app = bootStandaloneApp({
+    hash: "#view=traces",
+    getNow: () => now,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard")) {
+        dashCount++;
+        if (dashCount === 1) return makeResponse(429, throttleBody, { "retry-after": "30" });
+        return makeResponse(401, { error: "Unauthorized" });
+      }
+      if (u.startsWith("api/traces")) return tracesLate401.promise;
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.match(app.viewEl.textContent, /retry in 30s/);
+    assert.ok(
+      !app.scopeEl.textContent.includes("Traces:"),
+      "opening Sign-in from dashboard auth failure must clear stale Traces scope header",
+    );
+
+    // 10s later: re-render recomputes remaining countdown (20s).
+    now += 10_000;
+    app.triggerResize();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.match(app.viewEl.textContent, /retry in 20s/);
+
+    // 25s later (past 30s deadline): re-render drops stale countdown guidance completely.
+    now += 25_000;
+    app.triggerResize();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(!app.viewEl.textContent.includes("retry in"), "expired Retry-After text must not stay frozen after deadline");
+
+    // A later 401 after expiry must also leave the prompt note clean (no resurrected countdown).
+    tracesLate401.resolve(makeResponse(401, { error: "Unauthorized" }));
+    await flushMicrotasks();
+    assert.ok(!app.viewEl.textContent.includes("retry in"), "later 401 after throttle expiry must not resurrect expired countdown");
+    assert.ok(!app.scopeEl.textContent.includes("Traces:"));
   } finally {
     app.cleanup();
   }

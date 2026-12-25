@@ -60,7 +60,7 @@ async function loginWithToken(
   });
   if (res.ok) return { ok: true };
   const body: any = await res.json().catch(() => null);
-  const retryAfter = res.headers.get("retry-after");
+  const retryAfter = res.headers?.get?.("retry-after") ?? null;
   const rawError = typeof body?.error === "string" ? body.error : "";
   return {
     ok: false,
@@ -84,7 +84,8 @@ class HttpError extends Error {
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
   bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
-  authFailureNote, isAuthThrottleMessage, parseRetryAfterSec,
+  authFailureNote, isAuthThrottleMessage,
+  recordAuthThrottle, clearAuthThrottle, activeAuthThrottleNote, resolveAuthPromptNote,
   classifyStandaloneAuthFailure, applyStandaloneLoginSuccess,
   applyStandaloneDashboardSuccess, applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
   canOpenLoginPromptForEpoch, resolveHashAgentUpdate,
@@ -815,7 +816,7 @@ function windowScopeText(hours: number): string {
 }
 
 function hasKnownWindow(): boolean {
-  return data != null && rangeEl.value !== SERVER_DEFAULT_VALUE;
+  return (data != null || serverWindowLearned) && rangeEl.value !== SERVER_DEFAULT_VALUE;
 }
 
 function isPresetRange(val: string): boolean {
@@ -875,7 +876,7 @@ function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
   const agent = currentAgent();
   const previousHours = currentHours();
   selectRangeHours(hours);
-  if (!embedded) rangeTouched = true;
+  if (!embedded) serverWindowLearned = true;
   if (unresolvedServerDefault) restampServerDefaultTraces(agent, hours, agent);
   else if (hours !== previousHours) invalidateTrace();
 }
@@ -969,7 +970,7 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     for (const [k, v] of Object.entries(args)) q.set(k, k === "dry_run" ? "1" : String(v));
     const res = await fetch(`api/widget?${q}`, { headers: authHeaders(), signal: abort.signal });
     const body: any = await res.json().catch(() => null);
-    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
     return body.data as WidgetResult;
   }
   const mockHours = hours ?? currentHours();
@@ -1336,7 +1337,7 @@ async function submitQuestion(question: string): Promise<void> {
         signal: abort.signal,
       });
       const body: any = await res.json().catch(() => null);
-      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
+      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
       result = body.data as AskResult;
     } else {
       await new Promise((r) => setTimeout(r, 600));
@@ -1529,17 +1530,14 @@ async function fetchTracesList(force = false, staleRetried = false): Promise<voi
       });
       const res = await fetch(`api/traces?${q}`, { headers: authHeaders(), signal: abort.signal });
       const body: any = await res.json().catch(() => null);
-      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
+      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
       rows = validateTraceListRows(body?.data);
     } else {
       rows = mockTracesList(currentHours(), tracesState.errorsOnly, agent);
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
     const wasGated = authState.authRequired;
-    if (wasGated) {
-      loginDraft = "";
-      clearAuthThrottleDeadline();
-    }
+    if (wasGated) loginDraft = "";
     applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = request.key;
@@ -1791,30 +1789,6 @@ const authState: StandaloneAuthState = {
 };
 setAgentSelectOptions(agentEl, [], authState.pendingAgent ?? "");
 
-let authThrottleUntilMs = 0;
-let authThrottleBaseMsg = "";
-
-function recordAuthThrottleDeadline(detail: string, retryAfter: string | null): void {
-  const sec = parseRetryAfterSec(retryAfter);
-  if (sec == null) return;
-  const until = Date.now() + sec * 1000;
-  if (until > authThrottleUntilMs) {
-    authThrottleUntilMs = until;
-    authThrottleBaseMsg = detail;
-  }
-}
-
-function clearAuthThrottleDeadline(): void {
-  authThrottleUntilMs = 0;
-  authThrottleBaseMsg = "";
-}
-
-function activeAuthThrottleNote(now = Date.now()): string {
-  if (authThrottleUntilMs <= now) return "";
-  const remSec = Math.max(1, Math.ceil((authThrottleUntilMs - now) / 1000));
-  return authFailureNote(429, authThrottleBaseMsg, String(remSec));
-}
-
 function handleStandaloneSecondaryAuthError(
   e: unknown,
   reqEpoch: number,
@@ -1828,7 +1802,7 @@ function handleStandaloneSecondaryAuthError(
     return { loginOpened: false, stale: true, message: "" };
   }
   if (status === 429 && isAuthThrottleMessage(detail)) {
-    recordAuthThrottleDeadline(detail, retryAfter);
+    recordAuthThrottle(authState, detail, retryAfter);
   }
   if (outcome.action === "login") {
     renderLoginPrompt(outcome.note);
@@ -1908,6 +1882,7 @@ window.addEventListener("hashchange", () => {
   } else if (!embedded && location.protocol.startsWith("http") && rangeTouched) {
     ensureServerDefaultOption();
     rangeTouched = false;
+    serverWindowLearned = false;
     effectiveHours = null;
     scopeChanged = true;
   }
@@ -2066,9 +2041,9 @@ function setData(d: DashboardData): void {
   const dataAgent = d.meta.agent ?? "";
   const previousHours = currentHours();
   if (authState.authRequired) loginDraft = "";
-  clearAuthThrottleDeadline();
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
+  if (!embedded) serverWindowLearned = true;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = dashboardWindowHours(d);
   // Reflect the data's actual window in the range control, adding an option
@@ -2151,7 +2126,7 @@ async function fetchStandalone(
     } catch {
       throw new Error(`HTTP ${res.status}: response was not JSON`);
     }
-    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
     if (!body?.data?.overview) throw new Error("malformed dashboard payload");
     return body.data as DashboardData;
   }
@@ -2170,20 +2145,15 @@ let loginPromptGen = 0;
 
 function renderLoginPrompt(initialNote?: string): void {
   const gen = ++loginPromptGen;
-  const wasRequired = authState.authRequired;
   authState.authRequired = true;
-  const fallbackThrottle = activeAuthThrottleNote();
-  if (initialNote !== undefined) {
-    if (initialNote !== "") {
-      authState.authPromptNote = initialNote;
-    } else if (!wasRequired) {
-      authState.authPromptNote = fallbackThrottle;
-    } else if (!authState.authPromptNote && fallbackThrottle) {
-      authState.authPromptNote = fallbackThrottle;
-    }
-  } else if (!authState.authPromptNote && fallbackThrottle) {
-    authState.authPromptNote = fallbackThrottle;
+  const liveThrottle = activeAuthThrottleNote(authState);
+  if (initialNote !== undefined && initialNote !== "") {
+    authState.authPromptNote =
+      isAuthThrottleMessage(initialNote) && liveThrottle ? liveThrottle : initialNote;
+  } else {
+    authState.authPromptNote = resolveAuthPromptNote(authState);
   }
+  renderScopeHeader();
   statusEl.textContent = "";
   statusEl.classList.remove("error");
   mainEl.classList.remove("loading");
@@ -2217,7 +2187,7 @@ function renderLoginPrompt(initialNote?: string): void {
         loginInflight = false;
         loginDraft = "";
         input.value = "";
-        clearAuthThrottleDeadline();
+        clearAuthThrottle(authState);
         if (!authState.authRequired) {
           // Even if an earlier 200 already closed Sign-in (and may have launched
           // a pre-cookie refresh), advance authEpoch so any stale pre-cookie 401
@@ -2234,7 +2204,7 @@ function renderLoginPrompt(initialNote?: string): void {
         loginInflight = false;
         if (!authState.authRequired) return;
         if (res.status === 429 && isAuthThrottleMessage(res.rawError ?? "")) {
-          recordAuthThrottleDeadline(res.rawError ?? "", res.retryAfter ?? null);
+          recordAuthThrottle(authState, res.rawError ?? "", res.retryAfter ?? null);
         }
         authState.authPromptNote = res.error ?? "Invalid token — try again.";
         if (gen === loginPromptGen) {
@@ -2261,6 +2231,7 @@ function renderLoginPrompt(initialNote?: string): void {
 }
 
 let rangeTouched = false;
+let serverWindowLearned = false;
 
 // Only the most recent refresh may publish results: a slow older request must
 // never overwrite newer filters (monotonic sequence + abort for HTTP).
@@ -2347,9 +2318,6 @@ async function refresh(staleRetried = false): Promise<void> {
         }
         return;
       }
-      if (status === 429 && isAuthThrottleMessage(detail)) {
-        recordAuthThrottleDeadline(detail, retryAfter);
-      }
       if (outcome.action === "login") {
         renderLoginPrompt(outcome.note);
         return;
@@ -2404,7 +2372,7 @@ async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ even
     const q = new URLSearchParams({ trace_id: traceId, ...(hours == null ? {} : { time_range_hours: String(hours) }) });
     const res = await fetch(`api/trace?${q}`, { headers: authHeaders(), signal });
     const body: any = await res.json().catch(() => null);
-    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers.get("retry-after"));
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
     return { events: body?.data ?? [], truncated: !!body?.truncated };
   }
   return { events: mockTrace(traceId, currentHours()), truncated: false }; // r15 residual: preview honors the active window
@@ -2820,6 +2788,7 @@ rangeEl.addEventListener("change", () => {
   const serverDefaultSelected = rangeEl.value === SERVER_DEFAULT_VALUE;
   const selectedOption = [...rangeEl.options].find((o) => o.value === rangeEl.value);
   rangeTouched = !serverDefaultSelected;
+  if (serverDefaultSelected) serverWindowLearned = false;
   effectiveHours = selectedOption?.dataset?.dynamic ? Number(rangeEl.value) : null;
   if (!serverDefaultSelected) clearServerDefaultOption();
   invalidateTrace();
