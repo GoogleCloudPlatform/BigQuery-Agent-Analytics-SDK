@@ -244,9 +244,11 @@ async def run_evolution_agent(
         "   - If it starts with gs://, call download_from_gcs to get it"
         " locally\n"
         "   - If it's a local path, use it directly\n"
-        "4. snapshot_skills('initial', run_dir)\n"
-        "5. count_failures on the quality report\n"
-        "6. If enough failures: detect_bottleneck_tool, run_evolution\n"
+        "4. count_failures on the quality report. Stop if too few.\n"
+        "5. Call detect_bottleneck_tool. On 'none', report the reason"
+        " and stop without snapshots, edits, scoring or a PR.\n"
+        "6. snapshot_skills('initial', run_dir), then run_evolution"
+        " or run_coevolution for 'both'\n"
         '7. score_candidate on the winner — a {"skipped": ...} result'
         " means no host scoring hook is configured: rely on the engine's"
         " internal candidate selection instead\n"
@@ -254,7 +256,7 @@ async def run_evolution_agent(
         "9. compare_versions(run_dir)\n"
         "10. upload_run_to_gcs if configured\n"
         f"11. create_evolution_pr(issue_number={from_issue}) — "
-        f"PR with Fixes #{from_issue}\n\n"
+        f"reference #{from_issue} and leave the quality issue open\n\n"
         "IMPORTANT: Use the quality report from the issue — it contains"
         " real production data.\n\n"
         "Do NOT restore skills — the evolved skill stays deployed.\n"
@@ -359,7 +361,9 @@ async def run_evolution_agent(
         "   f. If failures drop below threshold, stop — no more rounds\n"
         "3. compare_versions(run_dir) for the final table\n"
         "4. upload_run_to_gcs if configured\n"
-        "5. If the evolution produced a winner: create_evolution_pr\n"
+        "5. If the evolution produced a winner: create_evolution_pr."
+        " Only if create_evolution_issue returned a run summary number N,"
+        " pass issue_number=N and close_issue_on_merge=True.\n"
         "Do NOT restore skills — the evolved skill stays deployed.\n"
         "Report the results."
     )
@@ -602,8 +606,8 @@ Examples:
       type=int,
       metavar="N",
       help=(
-          "GitHub issue number to process (parse issue, evolve, create PR"
-          " with Fixes #N)"
+          "Evolve from quality issue N and reference it in the PR."
+          " Leave it open for verification after merge."
       ),
   )
   parser.add_argument("--report", help="Path to quality report JSON file")

@@ -48,13 +48,16 @@ import asyncio
 from collections.abc import Mapping
 import concurrent.futures
 import copy
+from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
+from enum import Enum
 import json
 import logging
 import re
 import time
 from typing import Any, Optional
+import urllib.parse
 
 from google.api_core import exceptions as gcp_exceptions
 from google.cloud import bigquery
@@ -165,6 +168,64 @@ FROM `{project}.{dataset}.{table}`
 WHERE trace_id = @trace_id
 ORDER BY timestamp ASC
 """
+
+_ERROR_HISTORY_QUERY = """\
+WITH decoded_period_rows AS (
+  SELECT
+    timestamp,
+    session_id,
+    user_id,
+    NULLIF(
+        TO_JSON_STRING(JSON_QUERY(attributes, '$.root_agent_name')), 'null'
+    ) AS root_agent_name,
+    NULLIF(
+        TO_JSON_STRING(JSON_QUERY(attributes, '$.experiment_id')), 'null'
+    ) AS experiment,
+    STRPOS(error_message, @text) > 0
+      AND (
+        @tool IS NULL
+        OR JSON_VALUE(content, '$.tool') = @tool
+      ) AS is_match
+  FROM `{project}.{dataset}.{table}`
+  WHERE timestamp >= @start
+    AND timestamp < @end
+),
+period_rows AS (
+  SELECT
+    timestamp,
+    is_match,
+    IF(
+      is_match,
+      TO_JSON_STRING(
+        STRUCT(
+          session_id,
+          user_id,
+          root_agent_name,
+          experiment
+        )
+      ),
+      NULL
+    ) AS identity_json
+  FROM decoded_period_rows
+)
+SELECT
+  MIN(timestamp) AS oldest_event_time,
+  MIN(IF(is_match, timestamp, NULL)) AS first_seen,
+  MAX(IF(is_match, timestamp, NULL)) AS last_seen,
+  COUNT(DISTINCT identity_json) AS session_count,
+  ARRAY_AGG(
+    DISTINCT identity_json IGNORE NULLS
+    ORDER BY identity_json
+    LIMIT 3
+  ) AS example_sessions
+FROM period_rows
+"""
+
+_ERROR_HISTORY_EARLIEST = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_ERROR_HISTORY_MAX_BYTES = 1_000_000_000
+_BIGQUERY_MIB = 1_048_576
+# BigQuery bills at least 10 MiB per table referenced by an on-demand query.
+_BIGQUERY_MINIMUM_BYTES_BILLED_PER_TABLE = 10_485_760
 
 # Issue #359 (U2): candidate sessions are anchored to their complete
 # intrinsic identity, and the outer row fetch joins NULL-safely on
@@ -459,6 +520,85 @@ WHERE e.session_id = @session_id
 # outside U2.
 
 
+def _error_history_time(
+    name: str, value: Optional[datetime]
+) -> Optional[datetime]:
+  """Normalizes one bound to UTC, interpreting naive values as UTC."""
+  if value is None:
+    return None
+  if not isinstance(value, datetime):
+    raise ValueError(f"{name} must be a datetime or None")
+  if value.utcoffset() is None:
+    return value.replace(tzinfo=timezone.utc)
+  return value.astimezone(timezone.utc)
+
+
+def _error_history_session(value: Any) -> ErrorHistorySession:
+  """Decodes canonical JSON identity values for the public value object."""
+
+  try:
+    identity = json.loads(value)
+  except (TypeError, ValueError):
+    identity = {}
+  if not isinstance(identity, Mapping):
+    identity = {}
+
+  def decode(name: str) -> Any:
+    encoded = identity.get(name)
+    if encoded is None:
+      return None
+    try:
+      return json.loads(encoded)
+    except (TypeError, ValueError):
+      return None
+
+  return ErrorHistorySession(
+      session_id=identity.get("session_id"),
+      user_id=identity.get("user_id"),
+      root_agent=decode("root_agent_name"),
+      experiment=decode("experiment"),
+  )
+
+
+def _is_bytes_billed_limit_error(error: Exception) -> bool:
+  """Whether a real BigQuery job failed specifically on its byte cap."""
+  if not isinstance(error, gcp_exceptions.GoogleAPICallError):
+    return False
+  if "bytesBilledLimitExceeded" in str(error):
+    return True
+  errors = getattr(error, "errors", ()) or ()
+  return any(
+      isinstance(item, Mapping)
+      and item.get("reason") == "bytesBilledLimitExceeded"
+      for item in errors
+  )
+
+
+def _error_history_failure(
+    start: datetime,
+    end: datetime,
+    bytes_estimate: Optional[int],
+    max_bytes_billed: int,
+    error: Exception,
+) -> ErrorHistoryResult:
+  """Builds the explicit query-failure outcome."""
+  message = str(error)
+  return ErrorHistoryResult(
+      status=ErrorHistoryStatus.QUERY_FAILED,
+      first_seen=None,
+      last_seen=None,
+      session_count=0,
+      example_sessions=(),
+      start=start,
+      end=end,
+      oldest_event_time=None,
+      bytes_estimate=bytes_estimate,
+      max_bytes_billed=max_bytes_billed,
+      summary=f"Error history query failed: {message}",
+      error=message,
+  )
+
+
 def _run_sync(coro):
   """Runs a coroutine from synchronous code.
 
@@ -631,6 +771,44 @@ class EventsTableNotFoundError(gcp_exceptions.NotFound):
     )
 
 
+class ErrorHistoryStatus(str, Enum):
+  """Outcome of an :meth:`Client.error_history` lookup."""
+
+  MATCH_FOUND = "match_found"
+  NO_MATCH = "no_match"
+  EMPTY_PERIOD = "empty_period"
+  SCAN_OVER_LIMIT = "scan_over_limit"
+  QUERY_FAILED = "query_failed"
+
+
+@dataclass(frozen=True)
+class ErrorHistorySession:
+  """One matching identity, with JSON attributes decoded to Python values."""
+
+  session_id: Optional[str]
+  user_id: Optional[str]
+  root_agent: Any
+  experiment: Any
+
+
+@dataclass(frozen=True)
+class ErrorHistoryResult:
+  """Bounded, cost-aware result from an error history lookup."""
+
+  status: ErrorHistoryStatus
+  first_seen: Optional[datetime]
+  last_seen: Optional[datetime]
+  session_count: int
+  example_sessions: tuple[ErrorHistorySession, ...]
+  start: datetime
+  end: datetime
+  oldest_event_time: Optional[datetime]
+  bytes_estimate: Optional[int]
+  max_bytes_billed: int
+  summary: str
+  error: Optional[str] = None
+
+
 class Client:
   """BigQuery Agent Analytics SDK client.
 
@@ -657,8 +835,10 @@ class Client:
       verify_schema: Whether to verify the table schema on init.
       endpoint: AI.GENERATE endpoint (default gemini-3.8-flash): a
           model name or a full Vertex AI ``https://`` endpoint URL.
-          Direct Gemini API calls use the model name at the end of
-          the URL's path. Pass a fully-qualified BQ ML model reference
+          The direct Gemini API calls of categorical evaluation and
+          insights use the model name at the end of the URL's path
+          (the LLM judge's API fallback uses the evaluator's own
+          model). Pass a fully-qualified BQ ML model reference
           (``project.dataset.model``) to use legacy
           ``ML.GENERATE_TEXT`` instead.
       connection_id: Optional BigQuery connection resource ID
@@ -757,8 +937,8 @@ class Client:
     Every assignment, the constructor's included, checks that first, so a
     value such as a backtick that closes the quoted path, a dot that names
     another dataset, a quote, a backslash or a line break raises
-    ``ValueError`` and the client keeps its current table. Drift and deep
-    analysis still refuse a wildcard events table.
+    ``ValueError`` and the client keeps its current table. Drift, deep
+    analysis and error history still refuse a wildcard events table.
     """
     return self._table_id
 
@@ -946,6 +1126,15 @@ class Client:
         return True
     return False
 
+  def _error_history_error(self, error: Exception) -> Exception:
+    """Adds configured-table guidance to source-table NotFound errors."""
+    if isinstance(
+        error, gcp_exceptions.NotFound
+    ) and self._not_found_names_source(error, self.table_id):
+      table_ref = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+      return EventsTableNotFoundError(table_ref, self.location, error)
+    return error
+
   def _detect_table(self) -> str:
     """Auto-detects the events table name.
 
@@ -1111,6 +1300,244 @@ class Client:
       )
 
     return report
+
+  # -------------------------------------------------------------- #
+  # Error History                                                    #
+  # -------------------------------------------------------------- #
+
+  def error_history(
+      self,
+      text: str,
+      tool: Optional[str] = None,
+      start: Optional[datetime] = None,
+      end: Optional[datetime] = None,
+      max_bytes_billed: Optional[int] = None,
+  ) -> ErrorHistoryResult:
+    """Looks up an exact error-message substring across retained history.
+
+    ``%``, ``_`` and ``\\`` are ordinary characters, not wildcards. A
+    dry run estimates the scan before execution; a scan above
+    ``max_bytes_billed`` is returned without running the real query.
+
+    Args:
+        text: Non-empty substring to find in ``error_message``.
+        tool: Optional exact ``content.tool`` value.
+        start: Inclusive period start. Naive values are interpreted as UTC.
+            Defaults to 1970-01-01 UTC.
+        end: Exclusive period end. Naive values are interpreted as UTC.
+            Defaults to the current UTC time.
+        max_bytes_billed: Optional positive per-query byte limit. Defaults to
+            1 GB. A lower client-wide default still applies.
+
+    Returns:
+        A frozen result whose status distinguishes matches, no match, an
+        empty period, a scan over the limit, and a failed query.
+
+    Raises:
+        ValueError: If an argument other than period order is invalid, or the
+            events table is a wildcard read. Wildcards are refused before the
+            dry run because their per-table billing floor cannot be checked.
+    """
+    _validate_table_name(self.table_id, "events table (dataset or table_id)")
+    if not isinstance(text, str) or not text.strip():
+      raise ValueError("text must be a non-empty string")
+    if tool is not None and not isinstance(tool, str):
+      raise ValueError("tool must be a string or None")
+    if max_bytes_billed is not None and (
+        isinstance(max_bytes_billed, bool)
+        or not isinstance(max_bytes_billed, int)
+        or max_bytes_billed <= 0
+    ):
+      raise ValueError("max_bytes_billed must be a positive integer")
+
+    effective_limit = (
+        _ERROR_HISTORY_MAX_BYTES
+        if max_bytes_billed is None
+        else max_bytes_billed
+    )
+    period_start = (
+        _error_history_time("start", start) or _ERROR_HISTORY_EARLIEST
+    )
+    period_end = _error_history_time("end", end) or datetime.now(timezone.utc)
+    if period_start >= period_end:
+      return _error_history_failure(
+          period_start,
+          period_end,
+          None,
+          effective_limit,
+          ValueError("start must be earlier than end"),
+      )
+
+    try:
+      bq_client = self.bq_client
+    except Exception as exc:
+      return _error_history_failure(
+          period_start, period_end, None, effective_limit, exc
+      )
+    default_config = getattr(bq_client, "default_query_job_config", None)
+    if default_config is None:
+      default_config = getattr(bq_client, "_default_query_job_config", None)
+    if not isinstance(default_config, bigquery.QueryJobConfig):
+      default_config = None
+    client_limit = getattr(default_config, "maximum_bytes_billed", None)
+    if isinstance(client_limit, int) and not isinstance(client_limit, bool):
+      effective_limit = min(effective_limit, client_limit)
+
+    query = _ERROR_HISTORY_QUERY.format(
+        project=self.project_id,
+        dataset=self.dataset_id,
+        table=self.table_id,
+    )
+    params = [
+        bigquery.ScalarQueryParameter("text", "STRING", text),
+        bigquery.ScalarQueryParameter("tool", "STRING", tool),
+        bigquery.ScalarQueryParameter("start", "TIMESTAMP", period_start),
+        bigquery.ScalarQueryParameter("end", "TIMESTAMP", period_end),
+    ]
+    dry_config = bigquery.QueryJobConfig(
+        query_parameters=params,
+        dry_run=True,
+        use_query_cache=False,
+    )
+    dry_config = with_sdk_labels(dry_config, feature="trace-read")
+    try:
+      dry_job = bq_client.query(query, job_config=dry_config)
+      raw_estimate = dry_job.total_bytes_processed
+      if raw_estimate is None:
+        raise RuntimeError("Dry run did not report total bytes processed.")
+      raw_estimate = int(raw_estimate)
+      bytes_estimate = (
+          (raw_estimate + _BIGQUERY_MIB - 1) // _BIGQUERY_MIB
+      ) * _BIGQUERY_MIB
+    except Exception as exc:
+      if _is_bytes_billed_limit_error(exc):
+        return ErrorHistoryResult(
+            status=ErrorHistoryStatus.SCAN_OVER_LIMIT,
+            first_seen=None,
+            last_seen=None,
+            session_count=0,
+            example_sessions=(),
+            start=period_start,
+            end=period_end,
+            oldest_event_time=None,
+            bytes_estimate=None,
+            max_bytes_billed=effective_limit,
+            summary=(
+                "BigQuery stopped the dry run because it exceeded the "
+                f"{effective_limit} byte limit."
+            ),
+        )
+      return _error_history_failure(
+          period_start,
+          period_end,
+          None,
+          effective_limit,
+          self._error_history_error(exc),
+      )
+
+    billed_bytes = max(bytes_estimate, _BIGQUERY_MINIMUM_BYTES_BILLED_PER_TABLE)
+    if billed_bytes > effective_limit:
+      return ErrorHistoryResult(
+          status=ErrorHistoryStatus.SCAN_OVER_LIMIT,
+          first_seen=None,
+          last_seen=None,
+          session_count=0,
+          example_sessions=(),
+          start=period_start,
+          end=period_end,
+          oldest_event_time=None,
+          bytes_estimate=bytes_estimate,
+          max_bytes_billed=effective_limit,
+          summary=(
+              f"Search would bill at least {billed_bytes} bytes, above the "
+              f"{effective_limit} byte limit."
+          ),
+      )
+
+    real_config = bigquery.QueryJobConfig(
+        query_parameters=params,
+        dry_run=False,
+        use_query_cache=False,
+    )
+    real_config.maximum_bytes_billed = effective_limit
+    real_config = with_sdk_labels(real_config, feature="trace-read")
+    try:
+      rows = list(bq_client.query(query, job_config=real_config).result())
+    except Exception as exc:
+      if _is_bytes_billed_limit_error(exc):
+        return ErrorHistoryResult(
+            status=ErrorHistoryStatus.SCAN_OVER_LIMIT,
+            first_seen=None,
+            last_seen=None,
+            session_count=0,
+            example_sessions=(),
+            start=period_start,
+            end=period_end,
+            oldest_event_time=None,
+            bytes_estimate=bytes_estimate,
+            max_bytes_billed=effective_limit,
+            summary=(
+                "BigQuery stopped the search because it exceeded the "
+                f"{effective_limit} byte limit."
+            ),
+        )
+      return _error_history_failure(
+          period_start,
+          period_end,
+          bytes_estimate,
+          effective_limit,
+          self._error_history_error(exc),
+      )
+    if not rows:
+      return _error_history_failure(
+          period_start,
+          period_end,
+          bytes_estimate,
+          effective_limit,
+          RuntimeError("Query returned no aggregate row."),
+      )
+    row = rows[0]
+    oldest = row.get("oldest_event_time")
+    first_seen = row.get("first_seen")
+    last_seen = row.get("last_seen")
+    session_count = int(row.get("session_count") or 0)
+    examples = tuple(
+        _error_history_session(value)
+        for value in (row.get("example_sessions") or ())
+    )
+    if oldest is None:
+      status = ErrorHistoryStatus.EMPTY_PERIOD
+      summary = (
+          "No events in the searched period from "
+          f"{period_start.isoformat()} to {period_end.isoformat()}."
+      )
+    elif session_count == 0:
+      status = ErrorHistoryStatus.NO_MATCH
+      summary = (
+          "No matching error in retained events for the searched window "
+          f"from {period_start.isoformat()} to {period_end.isoformat()}; "
+          f"the oldest event searched was {oldest.isoformat()}."
+      )
+    else:
+      status = ErrorHistoryStatus.MATCH_FOUND
+      noun = "session" if session_count == 1 else "sessions"
+      summary = (
+          f"Found matching errors in {session_count} {noun}, first seen "
+          f"{first_seen.isoformat()} and last seen {last_seen.isoformat()}."
+      )
+    return ErrorHistoryResult(
+        status=status,
+        first_seen=first_seen,
+        last_seen=last_seen,
+        session_count=session_count,
+        example_sessions=examples,
+        start=period_start,
+        end=period_end,
+        oldest_event_time=oldest,
+        bytes_estimate=bytes_estimate,
+        max_bytes_billed=effective_limit,
+        summary=summary,
+    )
 
   # -------------------------------------------------------------- #
   # HITL Analytics                                                   #
@@ -4010,7 +4437,6 @@ class Client:
           f" {type(self.endpoint).__name__}."
       )
     model = text_model or self.endpoint
-    api_model = self._insights_api_model(text_model)
 
     where, params = filt.to_sql_conditions()
 
@@ -4025,6 +4451,8 @@ class Client:
     if not metadata_list:
       return InsightsReport(config=cfg)
 
+    # After the early return, so an empty run logs no model warning.
+    api_model = self._insights_api_model(text_model)
     session_ids = [m.session_id for m in metadata_list]
 
     # Step 2: Extract facets
@@ -4087,8 +4515,12 @@ class Client:
     the Gemini API takes only a name. A full URL names the model at the
     end of its path; its query and fragment name nothing. A BigQuery ML
     model reference names no Gemini API model, so it is skipped, and
-    ``DEFAULT_ENDPOINT`` is used only when no value names one.
+    ``DEFAULT_ENDPOINT`` is used only when no value names one. When a URL
+    had no ``/models/`` path and a later value or ``DEFAULT_ENDPOINT`` is
+    used instead, a warning is logged with the URL's scheme, host, port
+    and path only.
     """
+    unnamed_url = None
     for value in values:
       if not isinstance(value, str) or not value:
         continue
@@ -4099,10 +4531,53 @@ class Client:
         _, found, rest = path.rpartition("/models/")
         name = re.split(r"[:/]", rest, maxsplit=1)[0] if found else ""
         if name:
-          return name
+          return cls._warn_unnamed_url(unnamed_url, name)
+        unnamed_url = unnamed_url or value
       elif not cls._is_legacy_model_ref(value):
-        return value
-    return DEFAULT_ENDPOINT
+        return cls._warn_unnamed_url(unnamed_url, value)
+    return cls._warn_unnamed_url(unnamed_url, DEFAULT_ENDPOINT)
+
+  @staticmethod
+  def _warn_unnamed_url(unnamed_url: Optional[str], model: str) -> str:
+    """Logs that ``unnamed_url`` named no model and returns ``model``.
+
+    The URL can carry an API key in its query or credentials before its
+    host, so only its scheme, host, port and path are logged.
+    """
+    if unnamed_url is not None:
+      logger.warning(
+          "Endpoint URL %s names no model in its path; direct Gemini"
+          " API calls use %s instead.",
+          escape_log_text(Client._loggable_url(unnamed_url)),
+          escape_log_text(model),
+      )
+    return model
+
+  @staticmethod
+  def _loggable_url(url: str) -> str:
+    """The scheme, host, port and path of ``url``, safe to log.
+
+    Credentials before the host, the query and the fragment are left
+    out. A URL that doesn't parse, or one with an "@" after its host
+    (an unencoded "/", "?" or "#" in credentials ends the host early,
+    so credentials could be read as the path), is logged as a fixed
+    placeholder so no part of it can leak.
+    """
+    placeholder = "(URL omitted)"
+    try:
+      parts = urllib.parse.urlsplit(url)
+    except ValueError:
+      return placeholder
+    if not parts.hostname or "@" in (parts.path + parts.query + parts.fragment):
+      return placeholder
+    host = parts.hostname
+    if ":" in host:
+      host = f"[{host}]"
+    try:
+      port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+      port = ""
+    return f"{parts.scheme}://{host}{port}{parts.path}"
 
   async def _fetch_session_metadata(
       self,

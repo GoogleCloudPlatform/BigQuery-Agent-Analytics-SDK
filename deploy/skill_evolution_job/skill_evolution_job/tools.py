@@ -341,8 +341,6 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   """
   from google import genai
 
-  from . import bottleneck as bottleneck_mod
-
   cfg = config.get_config()
   target_env = (cfg.evolution_target_agents or "").strip()
   if target_env:
@@ -359,12 +357,17 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
-  cached = _bottleneck_cache.get(_report_cache_key(quality_report_path))
+  # Read the report once: the cache key and the classification both come
+  # from these bytes, so a rewrite mid-classification can't store this
+  # verdict under the new report's key.
+  with open(quality_report_path, "rb") as f:
+    data = f.read()
+  cache_key = _report_cache_key(quality_report_path, data)
+  cached = _bottleneck_cache.get(cache_key)
   if cached is not None:
     return {**cached, "note": "cached (already classified this report)"}
 
-  with open(quality_report_path) as f:
-    report = json.load(f)
+  report = json.loads(data)
 
   client = genai.Client(
       vertexai=True,
@@ -376,11 +379,21 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   )
 
   try:
-    # Same model as run_coevolution's classification, which reuses this
-    # cached result.
-    result = bottleneck_mod.detect_bottleneck(
-        report, client, cfg.evolution_model_id
+    return _classify_and_cache(
+        cache_key, report, client, cfg.evolution_model_id
     )
+  except Exception as e:
+    return {"error": str(e)}
+
+
+def _classify_and_cache(
+    cache_key: str, report: dict, client, model_id: str
+) -> dict:
+  """Share the same counts and decision whichever tool classifies first."""
+  from . import bottleneck as bottleneck_mod
+
+  try:
+    result = bottleneck_mod.detect_bottleneck(report, client, model_id)
     out = {
         "recommendation": result.recommendation,
         "confidence": result.confidence,
@@ -394,11 +407,11 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
     # Cache so coevolve (and repeat tool calls) reuse this instead of
     # re-classifying the same report (~5 min of LLM calls, observed
     # running twice per loop before this).
-    _bottleneck_cache[_report_cache_key(quality_report_path)] = out
+    _bottleneck_cache[cache_key] = out
     return out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
-    return {"error": str(e)}
+    raise
 
 
 # ---------------------------------------------------------------------------
@@ -456,20 +469,25 @@ def _round_release(key: str) -> None:
 _bottleneck_cache: dict = {}  # report key -> classification (once per report)
 
 
-def _report_cache_key(quality_report_path: str) -> str:
+def _report_cache_key(
+    quality_report_path: str, data: bytes | None = None
+) -> str:
   """The ``_bottleneck_cache`` key for a quality report.
 
-  The report's absolute path plus a digest of its content, so a report
-  rewritten in place (the same path reused across runs in one process)
-  is classified again instead of reusing the previous report's result.
+  The report's resolved path (symlinks followed, like the skill-dir
+  guards) plus a digest of its content, so a report rewritten in place
+  (the same path reused across runs in one process) is classified again
+  instead of reusing the previous report's result. Pass ``data`` when the
+  report's bytes were already read, to key on exactly those bytes.
   """
-  path = os.path.abspath(quality_report_path)
-  try:
-    with open(path, "rb") as f:
-      digest = hashlib.sha256(f.read()).hexdigest()
-  except OSError:
-    return path
-  return f"{path}#{digest}"
+  path = os.path.realpath(quality_report_path)
+  if data is None:
+    try:
+      with open(path, "rb") as f:
+        data = f.read()
+    except OSError:
+      return path
+  return f"{path}#{hashlib.sha256(data).hexdigest()}"
 
 
 def run_coevolution(
@@ -499,10 +517,6 @@ def run_coevolution(
 
   model_id = model_id or config.get_config().evolution_model_id
 
-  refused = _round_guard("run_coevolution")
-  if refused:
-    return refused
-
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
@@ -510,6 +524,10 @@ def run_coevolution(
     reg = registry.get_registry()
   except registry.RegistryError as exc:
     return {"status": "error", "error": str(exc)}
+
+  refused = _round_guard("run_coevolution")
+  if refused:
+    return refused
 
   try:
     result = coevolve_mod.coevolve(
@@ -520,6 +538,8 @@ def run_coevolution(
         agentic=agentic,
         select_by_score=True,
     )
+    if result.bottleneck_recommendation == "none":
+      _round_release("run_coevolution")
 
     deployed = {}
     for agent_name, agent_result in result.evolved_agents.items():
@@ -1688,6 +1708,7 @@ def create_evolution_pr(
     output_file: str | None = None,
     issue_number: int | None = None,
     session_ids: list[str] | None = None,
+    close_issue_on_merge: bool = False,
 ) -> dict:
   """Create a GitHub PR with the evolved skill.
 
@@ -1712,10 +1733,11 @@ def create_evolution_pr(
       dry_run: If True, preview branch/title/body without creating.
       output_file: If set, write the evolved skill to this path and
           skip PR creation entirely.
-      issue_number: If set, append 'Fixes #N' to the PR body to
-          auto-close the linked issue on merge.
+      issue_number: Reference this issue in the PR and its preview.
       session_ids: Failing session IDs from the quality issue, included
           in the PR body for traceability.
+      close_issue_on_merge: Use only for a run summary created by
+          create_evolution_issue. Keep quality issues open for verification.
 
   Returns:
       Dict with status, PR URL, and metrics.
@@ -1810,10 +1832,21 @@ def create_evolution_pr(
         f"-> {metrics['evolved_meaningful']}%)"
     )
 
+  body = _default_pr_body(
+      agent, version, metrics, evolved_size, run_dir, session_ids
+  )
+  if issue_number:
+    if close_issue_on_merge:
+      body += f"\n\nFixes #{issue_number}"
+    else:
+      body += (
+          f"\n\nRefs #{issue_number}\n\n"
+          "Keep this issue open until a later quality report no longer shows"
+          " the failure. When you merge, remove the `quality` label so"
+          " `--batch` doesn't count it again."
+      )
+
   if dry_run:
-    body = _default_pr_body(
-        agent, version, metrics, evolved_size, run_dir, session_ids
-    )
     result = {
         "status": "dry_run",
         "title": title,
@@ -1939,14 +1972,6 @@ def create_evolution_pr(
           "status": "error",
           "error": f"Push failed: {_mask_tokens(r.stderr)}",
       }
-
-    body = _default_pr_body(
-        agent, version, metrics, evolved_size, run_dir, session_ids
-    )
-
-    # --- Link to issue if provided ---
-    if issue_number:
-      body += f"\n\nFixes #{issue_number}"
 
     # --- Create PR via gh CLI ---
     r = subprocess.run(

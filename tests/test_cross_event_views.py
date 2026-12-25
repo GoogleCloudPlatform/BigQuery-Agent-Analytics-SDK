@@ -485,9 +485,11 @@ class TestWorkflowFixtureContract:
     assert state_delta["attributes"]["state_delta"] == {"score": 0.98}
 
 
-@pytest.mark.parametrize("view_key", sorted(_CROSS_EVENT_VIEW_DEFS))
+@pytest.mark.parametrize(
+    "view_key", sorted(set(_CROSS_EVENT_VIEW_DEFS) - {"session_coverage"})
+)
 class TestCrossEventViewsOnWorkflowFixture:
-  """Every registered cross-event view runs on the fixture (#218, #219)."""
+  """The workflow views require a complete ADK identity (#218, #219)."""
 
   def test_rows_have_full_telemetry_identity(self, vm, view_key):
     rows = execute_cross_event_view(vm, view_key, fixture_events())
@@ -517,6 +519,151 @@ class TestCrossEventViewsOnWorkflowFixture:
       if clear_ids:
         event.update(user_id=None, session_id=None, invocation_id=None)
     assert execute_cross_event_view(vm, view_key, events) == []
+
+
+class TestSessionCoverage:
+
+  def test_legacy_workflow_rows_are_retained(self, vm):
+    rows = execute_cross_event_view(vm, "session_coverage", fixture_events())
+    legacy = next(row for row in rows if row["user_id"] == "user-legacy")
+    assert legacy["app_name"] is None
+    assert legacy["llm_responses"] == 0
+    assert legacy["coverage_ratio"] is None
+
+  def test_streams_and_token_sources(self, vm):
+    common = dict(session_id="s", user_id="u", trace_id="t", timestamp="12:00")
+    events = []
+    for span in range(10):
+      event = dict(common, span_id=str(span))
+      events.append(
+          dict(
+              event,
+              event_type="LLM_REQUEST",
+              attributes={
+                  "model": "m",
+                  "input_tokens": 99,
+                  "output_tokens": 99,
+              },
+          )
+      )
+      events.append(dict(event, event_type="LLM_RESPONSE"))
+    # Extra chunks supply counts, including zero and a split pair.
+    for span, payload in [
+        (0, {"content": {"usage": {"prompt": 0, "completion": 0}}}),
+        (
+            1,
+            {
+                "attributes": {
+                    "usage_metadata": {
+                        "prompt_tokens": 5,
+                        "completion_tokens": 1,
+                    }
+                }
+            },
+        ),
+        (
+            2,
+            {
+                "attributes": {
+                    "usage_metadata": {
+                        "prompt_token_count": 6,
+                        "candidates_token_count": 2,
+                    }
+                }
+            },
+        ),
+        (3, {"attributes": {"input_tokens": 0}}),
+        (3, {"attributes": {"output_tokens": 3}}),
+        (4, {"attributes": {"input_tokens": "bad", "output_tokens": 1}}),
+    ]:
+      events.append(
+          dict(common, event_type="LLM_RESPONSE", span_id=str(span), **payload)
+      )
+    events.append(
+        dict(
+            common,
+            event_type="TOOL_COMPLETED",
+            is_truncated=True,
+            timestamp="12:10",
+        )
+    )
+    (row,) = execute_cross_event_view(vm, "session_coverage", events)
+    assert row["llm_responses"] == row["responses_with_model"] == 10
+    assert row["responses_with_tokens"] == row["complete_responses"] == 4
+    assert row["coverage_ratio"] == pytest.approx(0.4)
+    assert row["truncated_events"] == 1
+    assert (row["first_event_at"], row["last_event_at"]) == ("12:00", "12:10")
+
+  def test_unkeyed_responses_stay_separate(self, vm):
+    response = dict(event_type="LLM_RESPONSE", session_id="s", span_id="same")
+    counts = {"input_tokens": 1, "output_tokens": 0}
+    events = [
+        dict(response, attributes={"model_version": "v1"}),
+        dict(response, attributes=counts),
+        dict(
+            response,
+            trace_id="t",
+            span_id="",
+            attributes={**counts, "model": " "},
+        ),
+        dict(
+            response,
+            trace_id="t",
+            span_id="",
+            attributes={**counts, "model": "m"},
+        ),
+        dict(response, trace_id="t", attributes=counts),
+        dict(response, trace_id="other", attributes={"model": "m"}),
+        dict(response, trace_id="", attributes={"model_version": " "}),
+        dict(response, trace_id="", attributes=counts),
+    ]
+    (row,) = execute_cross_event_view(vm, "session_coverage", events)
+    assert row["llm_responses"] == 8
+    assert row["responses_with_model"] == 3
+    assert row["responses_with_tokens"] == 5
+    assert row["complete_responses"] == 1
+
+  @pytest.mark.parametrize("tokens", ["1_000", "１２", "١٠"])
+  def test_invalid_token_counts(self, vm, tokens):
+    event = dict(
+        session_id="s",
+        event_type="LLM_RESPONSE",
+        attributes={"input_tokens": tokens, "output_tokens": 3},
+    )
+    (row,) = execute_cross_event_view(vm, "session_coverage", [event])
+    assert row["responses_with_tokens"] == 0
+
+  def test_partial_identities_and_no_responses(self, vm):
+    event = dict(
+        session_id="s", event_type="LLM_REQUEST", trace_id="t", span_id="a"
+    )
+    events = [
+        dict(event, attributes={"model": "m"}),
+        dict(event, user_id="u"),
+        dict(event, user_id="v"),
+        dict(event, attributes={"root_agent_name": "a"}),
+        dict(event, attributes={"adk": {"app_name": "app"}}),
+        dict(event, attributes={"experiment_id": "trial"}),
+    ]
+    rows = execute_cross_event_view(vm, "session_coverage", events)
+    assert len(rows) == 6
+    assert all(
+        row["llm_responses"] == 0
+        and row["responses_with_model"] == 0
+        and row["coverage_ratio"] is None
+        for row in rows
+    )
+
+  @pytest.mark.parametrize("column", ["attributes", "content"])
+  def test_missing_payload_skips_view(self, column):
+    vm = ViewManager(
+        project_id=PROJECT, dataset_id=DATASET, denied_columns=[column]
+    )
+    plan = next(
+        p for p in vm.plan_all_views() if p["key"] == "session_coverage"
+    )
+    assert plan["denied_columns"] == [column]
+    assert plan["sql"] is None
 
 
 def _set_identity(event, field, value):

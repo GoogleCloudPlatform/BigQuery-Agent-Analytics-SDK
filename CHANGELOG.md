@@ -71,6 +71,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Embedding fallback and legacy failure reporting (#1032)** — embedding
+  indexes now fall back to response text when summaries are blank, and legacy
+  embedding failures emit one summary warning while retaining per-row status
+  metadata.
+- **`gm import-dataplex-glossary` fails on malformed entry-link pages
+  (#833)** — A `LookupEntryLinks` page whose `entry_links` is present but
+  falsy and not a collection (`None`, `0`, `""`) was read as an empty
+  page, and a `next_page_token` that is set but isn't a string (bytes, a
+  number) was read as the last page, so the import could exit 0 with the
+  links read so far. Both now fail the import as unreadable pages. Real
+  SDK responses are read as before; a custom `catalog_client` that
+  returns `entry_links=None` for a page with no links should return `[]`.
+
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
   validated, non-error classifications for configured metrics into
@@ -108,6 +121,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   averages, even if another criterion failed its threshold. Strict mode
   counts these errors separately from `parse_errors`. Both `evaluate` and
   `evalbench-score` exit 1 with `--exit-code` if any session was unevaluated.
+
+- **Legacy inference failures are visible without discarding successful rows
+  (#976)** — legacy semantic grouping now retains
+  `ml_generate_text_status`, and `QuestionDistribution.summary()` reports
+  questions excluded after inference failures. Legacy embedding generation
+  emits one summary warning with failed and total row counts while preserving
+  each row's `ml_generate_embedding_status` in `EmbeddingResult.metadata`.
+  Index rebuilds skip blank source text, retain successful embeddings when only
+  some rows fail, warn with failed and total row counts, and fail closed when
+  every non-empty row fails.
 
 - **`evaluate_categorical` honors an explicitly selected default model
   (#981)** — When `config.endpoint` is explicitly set to the default

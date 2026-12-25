@@ -231,13 +231,19 @@ def _find_dominant_agent(classifications: list[dict], failure_type: str) -> str:
   # A malformed reply can name the agent with a list, an object, a
   # number or null, or leave it empty; those are skipped (a list would
   # also make Counter raise TypeError).
-  agents = [
-      agent
+  named = [
+      c.get("classification", {}).get("agent_responsible", "")
       for c in classifications
       if c.get("classification", {}).get("classification") == failure_type
-      for agent in [c.get("classification", {}).get("agent_responsible", "")]
-      if isinstance(agent, str) and agent
   ]
+  agents = [agent for agent in named if isinstance(agent, str) and agent]
+  if len(agents) < len(named):
+    logger.warning(
+        "Skipped %d of %d %s replies with an unreadable agent name",
+        len(named) - len(agents),
+        len(named),
+        failure_type,
+    )
   if not agents:
     return ""
   return Counter(agents).most_common(1)[0][0]

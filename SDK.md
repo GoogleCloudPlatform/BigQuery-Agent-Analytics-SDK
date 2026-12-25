@@ -147,6 +147,69 @@ for trace in traces:
           f"final: {(trace.final_response or '')[:60]}...")
 ```
 
+### Look Up an Error Across Retained History
+
+Use `error_history()` to check whether the exact text in an error message has
+appeared before. The search treats `%`, `_`, and `\` literally. An optional
+tool name is matched exactly against `content.tool`.
+
+```python
+from bigquery_agent_analytics import ErrorHistoryStatus
+
+history = client.error_history(
+    "legacy_crm_db",
+    tool="lookup_order_history",
+    max_bytes_billed=1_000_000_000,
+)
+
+if history.status is ErrorHistoryStatus.MATCH_FOUND:
+    print(history.first_seen, history.last_seen, history.session_count)
+    for session in history.example_sessions:
+        print(session.session_id, session.user_id)
+else:
+    print(history.summary)
+```
+
+The result includes the searched period, the oldest event in that period, the
+dry-run byte estimate, and up to three distinct session identities. Sessions
+are distinct by session ID, user, root agent, and experiment. Root-agent and
+experiment JSON types remain distinct: for example, experiment `1` and `"1"`
+count separately. Example identities expose those attributes as decoded Python
+values. With no `start`, the search begins at `1970-01-01T00:00:00Z`; `end`
+defaults to the current UTC time. Naive `start` and `end` values are
+interpreted as UTC rather than the machine's local timezone. The period is
+half open: `start` is included and `end` is excluded. A period whose `start`
+is not earlier than its `end` returns `query_failed` rather than raising
+`ValueError`; other invalid arguments still raise `ValueError`.
+
+There are five explicit statuses: `match_found`, plus four distinct outcomes
+that must not be conflated: `no_match`, `empty_period`, `scan_over_limit`, and
+`query_failed`. A no-match summary names the oldest event searched, so it does
+not imply coverage before retained data begins. A missing events table also
+returns `query_failed`; its summary names the table and location and points to
+the `table_id=` and `location=` arguments.
+
+The method first submits a BigQuery dry run with the query cache disabled. It
+rounds the estimate up to a whole MiB, as BigQuery does when enforcing
+`maximum_bytes_billed`, and reports that rounded value as `bytes_estimate`.
+If the greater of the rounded estimate and BigQuery's 10 MiB minimum on-demand
+charge for the events table exceeds `max_bytes_billed`, it returns
+`scan_over_limit` without running the query. An unavailable dry-run estimate
+returns `query_failed` without risking a real query. Otherwise, the real query
+uses the effective limit as `maximum_bytes_billed`. The method default is 1
+GB. If the BigQuery client has a lower
+`default_query_job_config.maximum_bytes_billed`, that client-wide limit caps
+both a caller-provided value and the method default. The result's
+`max_bytes_billed` reports the effective limit. The execution request
+explicitly sets `dry_run=False`, overriding a client default of `dry_run=True`.
+
+Three limits apply. The lookup does not detect gaps inside the retained data.
+Tables partitioned by ingestion time are not supported when they require a
+partition filter; the fixed lower bound filters the event `timestamp` column,
+not `_PARTITIONTIME` or `_PARTITIONDATE`. Wildcard events tables are not
+supported because their per-physical-table billing floor cannot be checked
+before the job.
+
 ### Filter by Session IDs
 
 ```python
@@ -1642,7 +1705,10 @@ dedicated session while preserving the other
 cannot be combined or merged with frames from the default BigFrames session,
 even when both use the same location). Changing `location` or any forwarded
 BigFrames option replaces the dedicated session; frames created before and
-after that rebuild also cannot be combined or merged.
+after that rebuild also cannot be combined or merged. Setting `location` back
+to `None` uses the default session without discarding the cached dedicated
+session. Restoring that explicit location reuses the cached session only if
+the location and forwarded BigFrames options are unchanged.
 
 ---
 
@@ -1833,7 +1899,8 @@ bq-agent-sdk views create compaction_windows \
 
 The cross-event registry includes `compaction_windows` (#216),
 `agent_transfer_chains` (#213), `branch_fanout` (#214), `scope_cardinality`
-(#217), `workflow_invocations` (#212) and `long_running_tool_durations` (#215).
+(#217), `workflow_invocations` (#212), `long_running_tool_durations` (#215)
+and `session_coverage` (#1016).
 Both `create_all_views()` and `views create-all` deploy them after the
 per-event views, in that order.
 Existing per-event SQL is unchanged. The first five views key rows on the full
@@ -1963,6 +2030,24 @@ be present and nonempty. Both events must have `pause_kind = 'tool'`.
 
 Like the other aggregate views, this view cannot supply a partition filter
 on the source `timestamp` for tables with `require_partition_filter`.
+
+`adk_session_coverage` reports how much of each session's logged model usage
+has the fields needed for pricing. It groups by `session_id`, `user_id`,
+`root_agent_name`, `app_name` and `experiment_id`, keeping missing dimensions.
+`first_event_at`, `last_event_at` and `truncated_events` cover all event types.
+
+Each response-bearing `(trace_id, span_id)` counts once in `llm_responses`.
+A response missing either ID counts separately. `responses_with_model`
+accepts a nonblank model name or version on the request or response.
+`responses_with_tokens` requires both input and output counts on response
+rows, including zero. `complete_responses` meets both conditions.
+`coverage_ratio` is the fraction of logged responses that are complete,
+or NULL when none were logged. It cannot tell whether a price exists or
+whether the producer omitted events.
+
+The view reads the whole events table. Queries fail when the source requires
+a partition filter on `timestamp`. Denying either `attributes` or `content`
+skips the view during deployment.
 
 A registry entry maps a view key to `(view_suffix, query_sql)`. `query_sql` is
 the full `SELECT` body, rendered with `str.format` (double any literal braces)

@@ -80,8 +80,14 @@ class TestBigFramesEvaluatorInit:
         model_params=model_params,
         location=" asia-south1 ",
     )
-    assert ev.model_params == model_params
+    model_params["generationConfig"]["temperature"] = 1
+
+    assert ev.model_params == {"generationConfig": {"temperature": 0}}
     assert ev.model_params is not model_params
+    assert (
+        ev.model_params["generationConfig"]
+        is not model_params["generationConfig"]
+    )
     assert ev.location == "asia-south1"
 
   def test_accepts_non_dict_model_params_mapping(self):
@@ -95,6 +101,18 @@ class TestBigFramesEvaluatorInit:
 
     assert ev.model_params == dict(model_params)
     assert isinstance(ev.model_params, dict)
+
+  def test_normalizes_nested_model_params_mapping(self):
+    model_params = {"generationConfig": MappingProxyType({"temperature": 0})}
+
+    ev = BigFramesEvaluator(
+        project_id="proj",
+        dataset_id="ds",
+        model_params=model_params,
+    )
+
+    assert ev.model_params == {"generationConfig": {"temperature": 0}}
+    assert isinstance(ev.model_params["generationConfig"], dict)
 
   @pytest.mark.parametrize(
       ("argument", "value"),
@@ -443,7 +461,7 @@ class TestBigFramesEvaluatorEvaluate:
             "score": [8, 9],
             "justification": ["good", "great"],
             "full_response": ["{}", "{}"],
-            "status": ["", ""],
+            "status": ["", "INVALID_ARGUMENT: malformed response"],
         }
     )
 
@@ -488,7 +506,10 @@ class TestBigFramesEvaluatorEvaluate:
       ]
       assert out["session_id"] == ["s1", "s2"]
       assert out["score"] == [8, 9]
-      assert out["status"] == ["", ""]
+      assert out["status"] == [
+          "",
+          "INVALID_ARGUMENT: malformed response",
+      ]
 
   def test_evaluate_query_filters_days_and_uses_content_fallbacks(self):
     modules, mock_bpd, mock_bbq = _install_mock_bigframes()
@@ -582,6 +603,7 @@ class TestBigFramesEvaluatorEvaluate:
           model_params=model_params,
           location="US",
       )
+      model_params["generationConfig"]["temperature"] = 1
       getattr(ev, method_name)()
 
     modules["bigframes"].BigQueryOptions.assert_called_once()
@@ -597,9 +619,66 @@ class TestBigFramesEvaluatorEvaluate:
     mock_session.read_gbq.assert_called_once()
     mock_bpd.read_gbq.assert_not_called()
     assert ev._session is mock_session
-    assert mock_bbq.ai.generate.call_args.kwargs["model_params"] == model_params
+    expected_model_params = {"generationConfig": {"temperature": 0}}
+    assert ev.model_params == expected_model_params
+    assert (
+        mock_bbq.ai.generate.call_args.kwargs["model_params"]
+        == expected_model_params
+    )
     for name, value in original_options.items():
       assert getattr(mock_bpd.options.bigquery, name) is value
+
+  @pytest.mark.parametrize(
+      ("method_name", "input_column"),
+      [
+          ("evaluate_sessions", "trace_text"),
+          ("extract_facets", "transcript"),
+      ],
+  )
+  def test_model_params_are_isolated_from_generate_mutation(
+      self, method_name, input_column
+  ):
+    modules, mock_bpd, mock_bbq = _install_mock_bigframes()
+    mock_df = _FakeDataFrame(
+        {
+            "session_id": ["s1"],
+            input_column: _FakeTextSeries(["trace"]),
+        }
+    )
+    mock_bpd.read_gbq.return_value = mock_df
+    received_params = []
+    received_temperatures = []
+
+    def mutate_model_params(*args, **kwargs):
+      model_params = kwargs["model_params"]
+      received_params.append(model_params)
+      received_temperatures.append(
+          model_params["generationConfig"]["temperature"]
+      )
+      model_params["generationConfig"]["temperature"] = 1
+      return _FakeStructSeries(_generated_fields())
+
+    mock_bbq.ai.generate.side_effect = mutate_model_params
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(
+          project_id="proj",
+          dataset_id="ds",
+          model_params={"generationConfig": {"temperature": 0}},
+      )
+      getattr(ev, method_name)()
+      getattr(ev, method_name)()
+
+    expected = {"generationConfig": {"temperature": 0}}
+    assert ev.model_params == expected
+    assert received_params[0] is not ev.model_params
+    assert received_params[1] is not ev.model_params
+    assert received_params[0] is not received_params[1]
+    assert received_temperatures == [0, 0]
+    assert received_params == [
+        {"generationConfig": {"temperature": 1}},
+        {"generationConfig": {"temperature": 1}},
+    ]
 
   def test_reuses_session_for_same_location(self):
     modules, mock_bpd, _ = _install_mock_bigframes()
@@ -691,6 +770,23 @@ class TestBigFramesEvaluatorEvaluate:
     assert second_override == {"bqclient": "https://two.example"}
     assert first_override is not caller_override
     assert second_override is not caller_override
+    assert modules["bigframes"].Session.call_count == 2
+
+  def test_rebuilds_session_when_requests_transport_adapters_mutates(self):
+    modules, mock_bpd, _ = _install_mock_bigframes()
+    caller_adapters = ["adapter-one"]
+    mock_bpd.options.bigquery.requests_transport_adapters = caller_adapters
+
+    with patch.dict(sys.modules, modules):
+      ev = BigFramesEvaluator(project_id="proj", dataset_id="ds", location="US")
+      ev._read_gbq("SELECT 1", modules["bigframes"], mock_bpd)
+      caller_adapters[0] = "adapter-two"
+      ev._read_gbq("SELECT 2", modules["bigframes"], mock_bpd)
+
+    assert modules["bigframes"].BigQueryOptions.call_count == 2
+    calls = modules["bigframes"].BigQueryOptions.call_args_list
+    assert calls[0].kwargs["requests_transport_adapters"] == ("adapter-one",)
+    assert calls[1].kwargs["requests_transport_adapters"] == ("adapter-two",)
     assert modules["bigframes"].Session.call_count == 2
 
   def test_explicit_location_does_not_mutate_locked_default_options(self):
@@ -793,7 +889,7 @@ class TestBigFramesEvaluatorFacets:
         "key_topics": [["sql"], ["python"]],
         "summary": ["done", "partial"],
         "full_response": ["{}", "{}"],
-        "status": ["", ""],
+        "status": ["", "INVALID_ARGUMENT: malformed response"],
     }
     mock_result = _FakeStructSeries(facet_fields)
 
@@ -845,7 +941,10 @@ class TestBigFramesEvaluatorFacets:
           "status",
       ]
       assert "full_response" not in out.columns
-      assert out["status"] == ["", ""]
+      assert out["status"] == [
+          "",
+          "INVALID_ARGUMENT: malformed response",
+      ]
       assert out["session_id"] == ["s1", "s2"]
 
   def test_extract_facets_no_session_ids(self):
@@ -973,12 +1072,18 @@ class TestBigFramesEvaluatorFacets:
     assert "session_id IN ('s1', 's2')" in query
     assert "LIMIT" not in query
 
-  @pytest.mark.parametrize("session_ids", ["session-1", b"session-1"])
+  @pytest.mark.parametrize(
+      "session_ids",
+      ["session-1", b"session-1", bytearray(b"session-1"), bytearray()],
+  )
   def test_extract_facets_rejects_bare_string_session_ids(self, session_ids):
     modules, _, _ = _install_mock_bigframes()
     with patch.dict(sys.modules, modules):
       ev = BigFramesEvaluator(project_id="proj", dataset_id="ds")
-      with pytest.raises(ValueError, match="session_ids"):
+      with pytest.raises(
+          ValueError,
+          match="^session_ids must be a non-string iterable of strings$",
+      ):
         ev.extract_facets(session_ids=session_ids)
 
   @pytest.mark.parametrize("session_ids", [[], ()])
