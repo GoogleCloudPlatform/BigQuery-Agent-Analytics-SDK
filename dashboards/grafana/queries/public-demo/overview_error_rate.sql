@@ -1,4 +1,4 @@
--- Panel: Error rate stat (Overview row).
+-- Panel: Event error rate stat (Overview row).
 -- Public-demo build; conventions shared by every file here are in README.md.
 SELECT
   SAFE_DIVIDE(
