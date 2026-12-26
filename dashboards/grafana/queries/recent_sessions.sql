@@ -13,9 +13,10 @@
 -- Consequently the per-session rollup columns below cover every event the
 -- session has in the window, including events the Agent / User / Event Type
 -- filters excluded, so they will not sum to the Overview stats.
--- session_id IS NOT NULL matches var_session_id.sql: events written without a
--- session would otherwise collapse into one NULL row that names no session and
--- that the Session dropdown cannot select for the trace panel below.
+-- session_id IS NOT NULL keeps events written without a session from
+-- collapsing into one NULL row that names no session. Unlike var_session_id.sql
+-- it does not drop session_id = '': a blank-ID session can still be listed
+-- while Session is All, but the dropdown cannot select it for the trace panel.
 -- The LIMIT caps the table at the 250 most recently active sessions in the
 -- window. Truncated older sessions are reachable by narrowing the dashboard's
 -- time range, the same escape hatch var_session_id.sql documents.

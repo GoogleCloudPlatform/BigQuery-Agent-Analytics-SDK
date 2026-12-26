@@ -265,10 +265,17 @@ The SDK never records a price, so the **Estimated cost** panel derives dollars
 from token counts. Two hidden constants supply the rates, both in **USD per
 1,000,000 tokens** — the unit model price lists publish:
 
-| Variable                     | Label                            | Default | Applies to                |
-| ---------------------------- | -------------------------------- | ------- | ------------------------- |
-| `price_per_1m_input_tokens`  | Input price (USD per 1M tokens)  | `1.25`  | `usage_prompt_tokens`     |
-| `price_per_1m_output_tokens` | Output price (USD per 1M tokens) | `5.00`  | `usage_completion_tokens` |
+| Variable                     | Label                            | Default | Applies to           |
+| ---------------------------- | -------------------------------- | ------- | -------------------- |
+| `price_per_1m_input_tokens`  | Input price (USD per 1M tokens)  | `1.25`  | Prompt token sum     |
+| `price_per_1m_output_tokens` | Output price (USD per 1M tokens) | `5.00`  | Completion token sum |
+
+For each row and token type, the sums use the first non-NULL count. They start
+with `usage_prompt_tokens` and `usage_completion_tokens`, respectively, and
+fall back to `attributes.usage_metadata`. The fallback checks the direct
+logger's `prompt_tokens` and `completion_tokens` before Gemini's
+`prompt_token_count` and `candidates_token_count`. Each sum defaults to `0`
+if all counts are NULL.
 
 Both defaults are **placeholders**. Change them in **Dashboard Settings →
 Variables**, not in [`llm_calls_total.sql`](queries/llm_calls_total.sql), which
