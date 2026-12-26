@@ -1974,6 +1974,30 @@ def test_glossary_list_pager_rejects_an_empty_single_use_pager_token():
   )
 
 
+@pytest.mark.parametrize("token", ["", "p2"], ids=["no_token", "token"])
+def test_glossary_list_pager_with_empty_restartable_pages(token):
+  pager = _ItemIterablePager([_category("customer")], [])
+  pager.next_page_token = token
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: pager
+
+  if token:
+    with pytest.raises(DataplexImportError) as info:
+      import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+    assert str(info.value) == (
+        "Dataplex ListGlossaryCategories pager ended with a non-empty next "
+        "page token; refusing to emit a partial ontology."
+    )
+  else:
+    ontology = load_ontology_from_string(
+        import_dataplex_glossary(_GLOSSARY, glossary_client=client)[0]
+    )
+    assert [e.name for e in ontology.entities] == [
+        "category_customer",
+        "term_churn",
+    ]
+
+
 def test_glossary_list_pager_rejects_a_delegated_final_token():
   class Page:
 
@@ -4483,35 +4507,71 @@ def test_non_string_page_tokens_fail_the_import(wrap, token):
   )
 
 
-@pytest.mark.parametrize("page_count", [1, 2], ids=["one_page", "two_pages"])
-def test_pager_ending_with_a_next_page_token_fails_the_import(page_count):
-  token = "unfollowed-token"
+@pytest.mark.parametrize(
+    "first_page_size, token",
+    [
+        (0, "unfollowed-token"),
+        (5, "unfollowed-token"),
+        (10, "unfollowed-token"),
+        (5, "   "),
+    ],
+    ids=["one_page", "two_pages", "empty_final_page", "whitespace_token"],
+)
+def test_pager_ending_with_a_next_page_token_fails_the_import(
+    first_page_size, token
+):
   links = _definitions("churn", 10)
-  pages = [FakeLinksResponse(links, token)]
-  if page_count == 2:
-    pages = [
-        FakeLinksResponse(links[:5], "page-2"),
-        FakeLinksResponse(links[5:], token),
-    ]
+  pages = [FakeLinksResponse(links[first_page_size:], token)]
+  if first_page_size:
+    pages.insert(0, FakeLinksResponse(links[:first_page_size], "page-2"))
   catalog = _ListCatalogClient(
       lambda request: _PagesPager(pages)
       if request["entry"] == _term_entry("churn")
       else _PagesPager([FakeLinksResponse()])
   )
 
-  with pytest.raises(
-      DataplexImportError, match="pager ended with a non-empty next page token"
-  ) as info:
+  with pytest.raises(DataplexImportError) as info:
     import_dataplex_glossary(
+        _GLOSSARY,
+        include_definitions=True,
+        max_links_per_term=10,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+
+  assert str(info.value) == (
+      f"{_lookup_failure('churn')} pager ended with a non-empty next page "
+      "token; refusing to emit a partial ontology."
+  )
+
+
+@pytest.mark.parametrize("token", ["", "p2"], ids=["no_token", "token"])
+def test_entry_link_pager_without_pages_checks_its_token(token):
+  pager = _PagesPager([])
+  pager.next_page_token = token
+  catalog = _ListCatalogClient(
+      lambda request: pager
+      if request["entry"] == _term_entry("churn")
+      else _PagesPager([FakeLinksResponse()])
+  )
+
+  def run():
+    return import_dataplex_glossary(
         _GLOSSARY,
         include_definitions=True,
         glossary_client=_links_glossary_client(),
         catalog_client=catalog,
     )
 
-  assert str(info.value).startswith(_lookup_failure("churn"))
-  assert "refusing to emit a partial ontology" in str(info.value)
-  assert token not in str(info.value)
+  if not token:
+    run()
+    return
+  with pytest.raises(DataplexImportError) as info:
+    run()
+  assert str(info.value) == (
+      f"{_lookup_failure('churn')} pager ended with a non-empty next page "
+      "token; refusing to emit a partial ontology."
+  )
 
 
 def test_entry_link_read_limit_stops_before_pager_exhaustion():
