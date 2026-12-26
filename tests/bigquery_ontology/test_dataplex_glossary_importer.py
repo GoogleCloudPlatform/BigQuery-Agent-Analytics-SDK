@@ -3607,15 +3607,26 @@ def test_bare_term_resource_names_are_link_ends_too():
   )
 
 
-def test_a_term_entry_outside_the_dataplex_group_is_another_entry():
+@pytest.mark.parametrize(
+    ("kind", "annotation"),
+    [
+        (_SYNONYM, "skos:exactMatch"),
+        (_DEFINITION, "dataplex:defined_assets"),
+    ],
+)
+def test_a_term_entry_outside_the_dataplex_group_is_another_entry(
+    kind, annotation
+):
   entry = (
       f"{_LOCATION_NAME}/entryGroups/custom/entries/{_term_name('clv-2024')}"
   )
-  link = _link("s", _SYNONYM, _ref("ltv"), FakeEntryReference(entry))
-  ontology = load_ontology_from_string(_map_links([link])[0])
+  link = _link("custom", kind, _ref("ltv"), FakeEntryReference(entry))
+  yaml_text, summary = _map_links([link])
+  ontology = load_ontology_from_string(yaml_text)
 
-  assert _entity(ontology, "term_ltv").annotations["skos:exactMatch"] == entry
+  assert _entity(ontology, "term_ltv").annotations[annotation] == entry
   assert "skos:altLabel" not in _entity(ontology, "term_ltv").annotations
+  assert "Entry links skipped" not in summary
 
 
 @pytest.mark.parametrize(
@@ -3715,8 +3726,9 @@ def test_unusable_links_are_skipped_and_counted(link):
 
   assert yaml_text == _map_links([])[0]
   assert _summary_line(summary, "Entry links skipped") == (
-      "Entry links skipped (type not requested or not supported, no imported "
-      "term at either end, or not two distinct entries): 1"
+      "Entry links skipped (missing name, type not requested or not supported, "
+      "no imported term at either end, not two distinct entries, or definition "
+      "between two glossary terms): 1"
   )
   assert _summary_line(summary, "Entry links imported") == (
       "Entry links imported: 0 synonym, 0 related, 0 definition"

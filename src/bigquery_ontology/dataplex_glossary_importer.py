@@ -924,7 +924,9 @@ def _map_entry_links(
   or by number (see :func:`_canonical_link_type`). A link of a kind outside
   ``kinds``, a nameless link, or one without exactly two distinct entry
   references or without an imported term at either end is skipped and
-  counted. Returns the ``skos_exactMatch`` and ``skos_related`` edges.
+  counted. A ``definition`` between two glossary terms is also skipped,
+  even if only one term was imported. Returns the ``skos_exactMatch`` and
+  ``skos_related`` edges.
   """
   links: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
   for record in entry_links:
@@ -963,18 +965,17 @@ def _map_entry_links(
           (_LINK_RELATIONSHIPS[kind], low.entity_name, high.entity_name)
       )
       if kind == _SYNONYM:
-        for term, other in ((low, high), (high, low)):
-          if other.display_name and other.display_name != term.display_name:
-            term.add_link_annotation(_ALT_LABEL, other.display_name)
-    elif first.term is None and second.term is None:
-      summary.skipped_links += 1
-      continue
+        for term, synonym in ((low, high), (high, low)):
+          if synonym.display_name and synonym.display_name != term.display_name:
+            term.add_link_annotation(_ALT_LABEL, synonym.display_name)
     else:
-      term, other = (
-          (first.term, second)
-          if first.term is not None
-          else (second.term, first)
-      )
+      if first.term is not None:
+        term, other = first.term, second
+      elif second.term is not None:
+        term, other = second.term, first
+      else:
+        summary.skipped_links += 1
+        continue
       if other.masked:
         term.add_link_annotation(_REDACTED_LINKS, name)
         summary.redacted_links += 1
@@ -1201,8 +1202,9 @@ def _format_summary(summary: _Summary) -> str:
     )
   if summary.skipped_links:
     lines.append(
-        "Entry links skipped (type not requested or not supported, no "
-        "imported term at either end, or not two distinct entries): "
+        "Entry links skipped (missing name, type not requested or not "
+        "supported, no imported term at either end, not two distinct "
+        "entries, or definition between two glossary terms): "
         f"{summary.skipped_links}"
     )
   lines.append(
