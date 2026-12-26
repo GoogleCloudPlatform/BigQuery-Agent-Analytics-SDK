@@ -81,7 +81,8 @@ project; a returned link type naming that project by its number,
   catalog entry name.
 * A ``definition`` link keeps the data asset at its other end (the
   catalog entry name, plus ``#<path>`` for a column or other path) in the
-  term's ``dataplex:defined_assets``.
+  term's ``dataplex:defined_assets``. A definition between two glossary
+  terms is skipped even if only one term is part of this import.
 * The service masks an end the caller may not read as ``*``. Such a link
   is not imported: its resource name goes to the term's
   ``dataplex:redacted_entry_links`` and it is counted in the summary.
@@ -822,6 +823,8 @@ class _LinkEnd:
   label: str = ""
   # The service masked the end because the caller may not read it.
   masked: bool = False
+  # The end names a glossary term that was not imported.
+  unimported_term: bool = False
 
 
 def _entry_references(link: Any) -> tuple[tuple[str, str], ...] | None:
@@ -882,7 +885,10 @@ def _resolve_link_end(
     elif _unpaired_other_form(match, glossary, projects):
       summary.unpaired_project_link_ends += 1
   label = term_name or name
-  return _LinkEnd(label=f"{label}#{path}" if path else label)
+  return _LinkEnd(
+      label=f"{label}#{path}" if path else label,
+      unimported_term=term_name is not None,
+  )
 
 
 def _canonical_link_type(link_type: str) -> str:
@@ -971,6 +977,9 @@ def _map_entry_links(
       if other.masked:
         term.add_link_annotation(_REDACTED_LINKS, name)
         summary.redacted_links += 1
+        continue
+      if kind == _DEFINITION and other.unimported_term:
+        summary.skipped_links += 1
         continue
       term.add_link_annotation(_LINK_ANNOTATIONS[kind], other.label)
       if kind != _DEFINITION:
