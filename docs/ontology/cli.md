@@ -332,8 +332,11 @@ as before.
   reading them all. Such a term fails the import (`import-api-error`)
   instead of being cut short, because which links a truncated lookup
   returns depends on the service's order; raise the limit to import it.
-  A failed lookup fails the import too, as does one that returns the
-  same page token twice.
+  A failed lookup fails the import too. A response-page token fails
+  the lookup if set to a non-string value or if it repeats. When the
+  pager runs out of pages, a non-empty string token on the final page
+  fails the lookup. If the pager yielded no pages, the check instead
+  rejects only a non-empty string token on the pager itself.
 - `LookupEntryLinks` finds only the links stored in the location it is
   asked about. A `definition` link is stored in its data asset's
   location, and a `synonym` or `related` link in the location of the
