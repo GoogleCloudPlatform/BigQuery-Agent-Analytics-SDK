@@ -187,7 +187,10 @@ export function recordAuthThrottle(
   now = Date.now(),
 ): void {
   const sec = parseRetryAfterSec(retryAfter);
-  if (sec == null) return;
+  if (sec == null) {
+    if ((state.authThrottleUntilMs ?? 0) <= now) clearAuthThrottle(state);
+    return;
+  }
   const until = now + sec * 1000;
   if (until > (state.authThrottleUntilMs ?? 0)) {
     state.authThrottleUntilMs = until;
@@ -207,6 +210,8 @@ export function activeAuthThrottleNote(state: StandaloneAuthState, now = Date.no
   return authFailureNote(429, state.authThrottleBaseMsg, String(remSec));
 }
 
+// Recomputes active throttle countdown guidance and clears expired throttle
+// deadline state (plus any frozen throttle note) as a side effect.
 export function resolveAuthPromptNote(state: StandaloneAuthState, now = Date.now()): string {
   const active = activeAuthThrottleNote(state, now);
   if (active) {
@@ -215,14 +220,11 @@ export function resolveAuthPromptNote(state: StandaloneAuthState, now = Date.now
     }
     return state.authPromptNote;
   }
-  if (
-    state.authPromptNote &&
-    isAuthThrottleMessage(state.authPromptNote) &&
-    (state.authThrottleUntilMs ?? 0) > 0
-  ) {
-    state.authPromptNote = "";
+  if ((state.authThrottleUntilMs ?? 0) > 0) {
+    if (state.authPromptNote && isAuthThrottleMessage(state.authPromptNote)) {
+      state.authPromptNote = "";
+    }
     clearAuthThrottle(state);
-    return "";
   }
   return state.authPromptNote;
 }

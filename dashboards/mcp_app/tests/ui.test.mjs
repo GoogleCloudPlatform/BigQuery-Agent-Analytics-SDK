@@ -3042,6 +3042,49 @@ test("resolveAuthPromptNote recomputes Retry-After from deadline and drops expir
   // Non-throttle errors (e.g. Invalid token) remain preserved.
   state.authPromptNote = "Invalid token — try again.";
   assert.equal(resolveAuthPromptNote(state, t0 + 12_000), "Invalid token — try again.");
+
+  // Expired banner deadline (empty authPromptNote) must be cleared so a later untimed 429 login note is not wiped.
+  const bannerState = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: undefined,
+    authEpoch: 1,
+  };
+  const b1 = applyStandaloneDashboardFailure(bannerState, 429, "Too many failed authentication attempts.", "10", true, undefined, 1, 1000);
+  assert.equal(b1.action, "banner");
+  assert.equal(bannerState.authPromptNote, "");
+  assert.equal(bannerState.authThrottleUntilMs, 11_000);
+
+  const b2 = applyStandaloneDashboardFailure(bannerState, 429, "Too many failed authentication attempts.", null, false, undefined, 1, 20_000);
+  assert.equal(b2.action, "login");
+  assert.equal(bannerState.authThrottleUntilMs, 0, "untimed 429 after expiry must clear expired deadline");
+  assert.equal(bannerState.authPromptNote, "Too many failed authentication attempts. Retry shortly.");
+  assert.equal(
+    resolveAuthPromptNote(bannerState, 20_000),
+    "Too many failed authentication attempts. Retry shortly.",
+    "rendering Sign-in must not wipe a new untimed 429 notice because of a prior expired banner deadline",
+  );
+
+  // resolveAuthPromptNote also clears an expired deadline directly when authPromptNote is empty.
+  recordAuthThrottle(bannerState, throttleMsg, "5", 30_000);
+  bannerState.authPromptNote = "";
+  assert.equal(resolveAuthPromptNote(bannerState, 40_000), "");
+  assert.equal(bannerState.authThrottleUntilMs, 0);
+
+  // Authoritative dashboard data clears an unexpired throttle deadline so a subsequent 401 does not resurrect it.
+  const clearState = {
+    authRequired: false,
+    authPromptNote: "",
+    pendingAgent: undefined,
+    authEpoch: 0,
+  };
+  applyStandaloneDashboardFailure(clearState, 429, throttleMsg, "45", true, undefined, 0, t0);
+  assert.equal(activeAuthThrottleNote(clearState, t0 + 1000), "Too many failed authentication attempts — retry in 44s.");
+  applyAuthoritativeDashboardData(clearState);
+  assert.equal(clearState.authThrottleUntilMs, 0);
+  assert.equal(activeAuthThrottleNote(clearState, t0 + 1000), "");
+  applyStandaloneDashboardFailure(clearState, 401, "Unauthorized", null, true, undefined, clearState.authEpoch, t0 + 2000);
+  assert.equal(clearState.authPromptNote, "", "post-recovery 401 must not resurrect a throttle cleared by authoritative dashboard data");
 });
 
 test("behavioral: view-only hash navigation after Explore Estimate/Run learns BQAA_DEFAULT_HOURS=6 keeps Explore result and in-flight Ask (#636)", async () => {
@@ -3124,6 +3167,15 @@ test("behavioral: view-only hash navigation after Explore Estimate/Run learns BQ
     await flushMicrotasks();
     assert.match(app.viewEl.textContent, /No failures in 6h/);
 
+    // Switching agent after a server-learned window (without explicit range pick) keeps omitting time_range_hours on /api/dashboard.
+    app.navigateHash("#view=explore&agent=coder");
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(
+      dashCalls.at(-1),
+      "api/dashboard?agent=coder",
+      "switching agent after a server-learned window must omit time_range_hours on /api/dashboard",
+    );
+
     // Contrast: an explicit user range pick followed by an omitted-range hash STILL resets to Server default.
     app.rangeEl.value = "72";
     app.rangeEl.dispatchEvent({ type: "change" });
@@ -3184,6 +3236,107 @@ test("behavioral: expired Retry-After throttle guidance drops on re-render and l
     assert.ok(!app.scopeEl.textContent.includes("Traces:"));
   } finally {
     app.cleanup();
+  }
+});
+
+test("behavioral: login 429 and secondary Ask/Traces 429 record throttle deadlines that recompute, expire, and clear on recovery (#636)", async () => {
+  const throttleBody = { error: "Too many failed authentication attempts — retry shortly." };
+
+  // Part A: POST /auth/login 429 records deadline so resize recomputes remaining seconds and drops on expiry.
+  {
+    let now = 1_700_000_000_000;
+    const app = bootStandaloneApp({
+      hash: "#view=overview&range=24",
+      getNow: () => now,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith("api/dashboard")) return makeResponse(401, { error: "Unauthorized" });
+        if (u === "auth/login") return makeResponse(429, throttleBody, { "retry-after": "30" });
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+      pw.value = "bad";
+      pw.dispatchEvent({ type: "input" });
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Sign in").click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /retry in 30s/);
+
+      now += 10_000;
+      app.triggerResize();
+      await new Promise((r) => setTimeout(r, 200));
+      assert.match(app.viewEl.textContent, /retry in 20s/, "login 429 must record throttle deadline so re-render recomputes countdown");
+
+      now += 25_000;
+      app.triggerResize();
+      await new Promise((r) => setTimeout(r, 200));
+      assert.ok(!app.viewEl.textContent.includes("retry in"), "expired login 429 countdown must drop on re-render");
+    } finally {
+      app.cleanup();
+    }
+  }
+
+  // Part B: Secondary Ask 429 records deadline for a subsequent 401; authoritative dashboard 200 clears unexpired deadline.
+  {
+    let now = 1_700_000_000_000;
+    const end = new Date("2026-12-21T12:00:00Z");
+    const dash24h = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+    const dash72h = mockDashboard(new Date(end.getTime() - 72 * 3_600_000), end, "hour", null);
+    let tracesCalls = 0;
+    let dash72Calls = 0;
+
+    const app = bootStandaloneApp({
+      hash: "#view=ask&range=24",
+      getNow: () => now,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "api/dashboard?time_range_hours=24") return makeResponse(200, { data: dash24h });
+        if (u === "api/ask") return makeResponse(429, throttleBody, { "retry-after": "40" });
+        if (u === "api/traces?time_range_hours=24") {
+          tracesCalls++;
+          return makeResponse(401, { error: "Unauthorized" });
+        }
+        if (u === "api/dashboard?time_range_hours=72") {
+          dash72Calls++;
+          return dash72Calls === 1 ? makeResponse(200, { data: dash72h }) : makeResponse(401, { error: "Unauthorized" });
+        }
+        if (u === "api/traces?time_range_hours=72") return makeResponse(200, { data: [] });
+        throw new Error(`unexpected fetch: ${u}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      const askInput = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+      askInput.value = "errors?";
+      askInput.dispatchEvent({ type: "input" });
+      walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+      await flushMicrotasks();
+      assert.match(app.viewEl.textContent, /retry in 40s/);
+
+      // 10s later, secondary Traces 401 opens Sign-in and carries the remaining 30s deadline recorded from Ask 429.
+      now += 10_000;
+      walk(app.tabsEl).find((n) => n.tagName === "button" && n.textContent === "Traces").click();
+      await flushMicrotasks();
+      assert.equal(tracesCalls, 1);
+      assert.match(app.viewEl.textContent, /this dashboard requires an access token/);
+      assert.match(app.viewEl.textContent, /retry in 30s/, "Sign-in must carry unexpired Retry-After deadline recorded by secondary Ask 429");
+
+      // Authoritative dashboard 200 clears the unexpired deadline; a 401 1s later must NOT resurrect retry in 29s.
+      app.rangeEl.value = "72";
+      app.rangeEl.dispatchEvent({ type: "change" });
+      await new Promise((r) => setTimeout(r, 320));
+      assert.ok(!app.viewEl.textContent.includes("this dashboard requires an access token"));
+
+      now += 1_000;
+      app.rangeEl.dispatchEvent({ type: "change" });
+      await new Promise((r) => setTimeout(r, 320));
+      assert.match(app.viewEl.textContent, /this dashboard requires an access token/);
+      assert.ok(!app.viewEl.textContent.includes("retry in"), "authoritative dashboard 200 must clear unexpired throttle deadline");
+    } finally {
+      app.cleanup();
+    }
   }
 });
 
