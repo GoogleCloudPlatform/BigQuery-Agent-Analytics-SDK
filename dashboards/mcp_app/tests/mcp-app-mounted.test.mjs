@@ -170,7 +170,7 @@ function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:
     option.value = value;
     required.get("f-range").appendChild(option);
   }
-  required.get("f-range").value = embedded ? "168" : "server-default";
+  required.get("f-range").value = "server-default";
   const all = new NodeElement("option", "All agents");
   all.value = "";
   required.get("f-agent").appendChild(all);
@@ -990,6 +990,17 @@ test("embedded widget expires when the range duration changes", async (t) => {
 
   assert.equal(range.value, "72");
   assert.equal(view.textContent.includes("Window: last 24 h"), false);
+});
+
+test("embedded startup removes Server default", async (t) => {
+  const env = await mount({ hash: "", embedded: true });
+  t.after(env.restore);
+
+  const range = env.required.get("f-range");
+  assert.equal(range.value, "168");
+  assert.deepEqual(range.options.map((option) => option.value), [
+    "24", "72", "168", "720", "2160",
+  ]);
 });
 
 test("mounted embedded host push clears pending agent and adopts the host agent", async (t) => {
