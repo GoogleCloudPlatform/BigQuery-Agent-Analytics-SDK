@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`match_golden_qa` skips golden entries without a question (#1069)** — a
+  `golden_qa` entry with no `question` key raised `KeyError`, and one whose
+  question was empty, whitespace-only or not a string was sent to the
+  embedding call. Such entries are now skipped with a warning, session
+  questions use the same check, and the match still reports the right
+  golden entry.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
