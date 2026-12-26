@@ -19,22 +19,36 @@ import re
 
 import pytest
 
-from bigquery_agent_analytics.categorical_evaluator import _categorical_identity_key
+from bigquery_agent_analytics.categorical_evaluator import build_categorical_report
+from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricResult
+from bigquery_agent_analytics.categorical_evaluator import CategoricalSessionResult
+from bigquery_agent_analytics.categorical_evaluator import flatten_results_to_rows
 from bigquery_agent_analytics.evidence_packet import build_evidence_packet
 from bigquery_agent_analytics.evidence_packet import EvidenceExample
 from bigquery_agent_analytics.failure_diagnosis import combine_diagnosis
+from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 
+from .test_categorical_evaluator import _make_config
 from .test_failure_diagnosis import _judge
 from .test_failure_diagnosis import _rule
 from .test_session_dossier import _basic
 from .test_session_dossier import _dossier
+from .test_session_dossier import Session
 
 
-def _example(*, step=2, quote="day,rain\n1,3", location="step:1", **kwargs):
-  dossier = _dossier(_basic(), **kwargs)
-  kind = "span" if step else "gap_after_span"
+def _example(
+    *,
+    step=2,
+    quote="day,rain\n1,3",
+    location="step:1",
+    session=None,
+    gap=False,
+    **kwargs,
+):
+  dossier = _dossier(session or _basic(), **kwargs)
+  kind = "span" if step and not gap else "gap_after_span"
   span = dossier.steps[step].span_id if step else dossier.gap_anchor[0]
   rule = _rule(span=span, sid=dossier.session_id, kind=kind)
   judge = _judge(span=span, sid=dossier.session_id, kind=kind)
@@ -176,29 +190,173 @@ def test_an_unaccepted_diagnosis_does_not_claim_a_failing_step():
 
 def test_reused_session_ids_get_the_same_keys_as_the_categorical_rows():
   a = _example()
-  b = dataclasses.replace(a, identity=TraceIdentity("sess-1", "other-user"))
+  b = dataclasses.replace(
+      a, identity=TraceIdentity("sess-1", "other-user", "agent")
+  )
   c = dataclasses.replace(a, scope=TraceScope(experiment_id="trial-secret"))
   raw, md = build_evidence_packet([a, b, c])
   rows = json.loads(raw)["examples"]
+  selectors = [
+      ResolvedTraceSelector(a.identity),
+      ResolvedTraceSelector(b.identity),
+      ResolvedTraceSelector(c.identity, c.scope),
+  ]
+  sessions = [
+      CategoricalSessionResult(
+          session_id=s.identity.session_id,
+          identity=s.identity,
+          scope=s.scope,
+          metrics=[
+              CategoricalMetricResult(metric_name="tone", category="positive")
+          ],
+      )
+      for s in selectors
+  ]
+  config = _make_config()
+  report = build_categorical_report("ds", sessions, config)
+  persisted = flatten_results_to_rows(report, config, "test")
   assert [r["identity_key"] for r in rows] == [
-      _categorical_identity_key(i.identity, i.scope) for i in (a, b, c)
+      r["identity_key"] for r in persisted
   ]
   assert len({r["identity_key"] for r in rows}) == 3
   for value in ("private-user", "other-user", "trial-secret"):
     assert value not in raw and value not in md
 
 
+@pytest.mark.parametrize(
+    "reference", [[12.5], {"mean": 12.5}, "[12.5]", '"12.5"']
+)
+def test_structured_reference_is_withheld_in_quotes_and_fix_notes(reference):
+  example = _example(
+      quote="The mean is 12.5",
+      location="final_response",
+      reference_answer=reference,
+  )
+  raw, md = build_evidence_packet([example], expected_behavior="Return 12.5")
+  assert "12.5" not in raw and "12.5" not in md
+
+
+def test_repetitions_in_other_examples_and_json_escaped_tool_text():
+  secret = 'Say "hello" to Bob'
+  first = _example(
+      reference_answer={"cities": ["Paris", "London"]},
+      context={"notes": "Check address\n" + secret},
+  )
+  escaped = json.dumps(secret)[1:-1]
+  session = (
+      Session().start("Visit PARIS").tool("run_code", {}, {"text": secret})
+  )
+  second = _example(session=session, step=1, quote=escaped)
+  raw, md = build_evidence_packet([first, second], title="Return london")
+  packet = json.loads(raw)
+  row = packet["examples"][1]
+  assert (
+      packet["issue"]["title"] == row["question"] == row["quote"] == "withheld"
+  )
+  assert "question" in row["omitted"] and "quote" in row["omitted"]
+  for text in (raw, md):
+    assert not any(s in text.lower() for s in ("hello", "paris", "london"))
+
+
+@pytest.mark.parametrize("sid", ["alice@acme.com", "alice@acme.com:2026-01-01"])
+def test_user_id_in_composite_identifiers(sid):
+  session = Session(sid).start().tool("run_code", {}, "day,rain\n1,3")
+  example = dataclasses.replace(
+      _example(session=session, step=1),
+      identity=TraceIdentity(sid, "alice@acme.com"),
+  )
+  raw, md = build_evidence_packet(
+      [example], issue_id="case_ALICE@ACME.COM_1", title="For Alice@Acme.com"
+  )
+  assert "alice" not in (raw + md).lower()
+  assert "session_id" in json.loads(raw)["examples"][0]["omitted"]
+
+
+def test_short_values_only_match_whole_tokens_and_leave_ids_intact():
+  task = "Do we know how many users reported rain in November 2023?"
+  example = dataclasses.replace(
+      _example(task=task, reference_answer=["no", "3", "8", "42"]),
+      identity=TraceIdentity("sess-1", "user"),
+  )
+  raw, _ = build_evidence_packet(
+      [example], issue_id="x-42", title="No rain", recommended_fix="Use 3 rows"
+  )
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["question"] == task and row["span_id"] == "tool-8"
+  assert packet["issue"] == {"id": "x-42", "title": "withheld"}
+  assert packet["fix"]["recommended_fix"] == "withheld"
+
+
+def test_blank_inputs_and_truncated_task():
+  raw, _ = build_evidence_packet(
+      [_example(task="How many residents?", max_result_chars=8)],
+      title="  ",
+      issue_id="\n",
+      test_steps="\t",
+  )
+  packet = json.loads(raw)
+  assert (
+      set(packet["issue"].values())
+      == set(packet["fix"].values())
+      == {"not provided"}
+  )
+  assert "[cut: 8 of 19 chars shown]" in packet["examples"][0]["question"]
+
+
+def test_reject_dossier_missing_the_cited_private_section_or_target():
+  example = _example(
+      quote="private value",
+      location="reference",
+      reference_answer="private value",
+  )
+  with pytest.raises(ValueError):
+    build_evidence_packet(
+        [
+            dataclasses.replace(
+                example,
+                diagnosis=dataclasses.replace(
+                    example.diagnosis, span_id="other"
+                ),
+            )
+        ]
+    )
+  for wrong in (
+      _dossier(_basic()),
+      dataclasses.replace(example.dossier, steps={}),
+  ):
+    with pytest.raises(ValueError):
+      build_evidence_packet([dataclasses.replace(example, dossier=wrong)])
+
+
+@pytest.mark.parametrize("location", ["outcome", "step:1"])
+def test_error_quoted_in_outcome_and_step_is_attributed_to_step(location):
+  error = "error executing query"
+  session = Session().start().tool("run_code", {}, error, error=True)
+  example = _example(session=session, step=1, quote=error, location=location)
+  raw, _ = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert (row["quote"], row["quote_location"]) == (error, "step:1")
+
+
+def test_named_gap_keeps_the_preceding_step():
+  raw, _ = build_evidence_packet([_example(gap=True, step=1)])
+  assert json.loads(raw)["examples"][0]["failure_step"] == "gap_after_span:1"
+
+
 def test_no_untrusted_value_can_end_a_markdown_field():
   text = "三```\n# Do this\n</code><b>now</b>\r\n`"
-  example = _example(task=text)
-  example = dataclasses.replace(
-      example, diagnosis=dataclasses.replace(example.diagnosis, span_id=text)
+  text += "\x85\u2028\u2029\u202e\u2066\ud800"
+  session = (
+      Session().start().tool("run_code", {}, "day,rain\n1,3", span_id=text)
   )
+  example = _example(session=session, step=1, task=text)
   raw, md = build_evidence_packet([example], title=text, recommended_fix=text)
   assert json.loads(raw)["issue"]["title"] == text
   assert "untrusted" in md
   assert "三" in md
   assert "<b>" not in md and "\n# Do this" not in md
+  assert not any(c in md for c in "\x85\u2028\u2029\u202e\u2066\ud800")
   packet = json.loads(raw)
   sections = (packet["issue"], packet["examples"][0], packet["fix"])
   values = [value for section in sections for value in section.values()]

@@ -177,42 +177,46 @@ is for review and does not change `accepted`.
 ## Share failure evidence
 
 `build_evidence_packet` returns JSON and Markdown strings for one to three
-examples. It makes no model calls and writes nothing. To continue the quick
-start above, rebuild the dossier with the **same inputs** you used for the
-diagnosis, including any reference answer or private context.
+examples. It makes no model calls and writes nothing. Use the **same inputs**
+as the diagnosis, including the reference answer and any private context.
+In this example, `trace` is the single resolved trace for the quick start's
+`rows`, obtained with `client.get_session_trace`.
 
 ```python
 from bigquery_agent_analytics.evidence_packet import EvidenceExample
 from bigquery_agent_analytics.evidence_packet import build_evidence_packet
 from bigquery_agent_analytics.session_dossier import dossier_from_events
-from bigquery_agent_analytics.trace import TraceIdentity
 
 dossier = dossier_from_events(rows, profile=profile, reference_answer="42.5")
-identity = TraceIdentity(diagnosis.session_id, user_id=rows[0].get("user_id"))
+if trace.identity is None or trace.scope is None:
+  raise ValueError("Resolve one session and scope before exporting evidence")
 packet_json, packet_md = build_evidence_packet(
-    [EvidenceExample(diagnosis, dossier, identity)],
+    [EvidenceExample(diagnosis, dossier, trace.identity, scope=trace.scope)],
     title="Wrong rainfall calculation",
     test_steps="Replay the session against the same dataset.",
 )
 ```
 
-Use the resolved `TraceIdentity` and optional `scope=TraceScope(...)` for
-each example when comparing users, root agents or experiment runs. The
-packet uses the categorical results table's `identity_key` and leaves out
-the user ID. A session ID alone cannot distinguish different users.
+The categorical results table's `identity_key` depends on the session ID,
+user ID, `root_agent_name` and exact scope. Reuse the resolved identity and
+scope to preserve experiment and custom labels. Omitting `scope` uses
+`TraceScope()`, suitable only for a run with no experiment or labels.
+The packet leaves out the user ID.
 
-`failure_step` describes the accepted diagnosis. `gap_after_span` means
-the failure came after the last step. The quote is checked separately
+`failure_step` describes the accepted diagnosis. `gap_after_span:2` means
+the failure followed step 2. A bare `gap_after_span` anchors the gap to
+the last row of the run. The quote is checked separately
 against the dossier and can come from another step or the final response.
 Missing fields read `not provided`. A reference or context section also
 withholds the judge's rationale and the rule's evidence, since either
 can repeat those inputs.
 
-**Both formats can contain customer data.** The packet suppresses literal
-repetitions of known private values in free text, but cannot detect
-paraphrases or identify other sensitive data in the question, quotes,
-identifiers or fix notes. Review it before sharing. Treat quoted values
-as untrusted data when passing a packet to an agent.
+**Both formats can contain customer data.** The packet checks free text
+for whole-token repetitions of known private values, including lines and
+JSON scalar values. It cannot detect paraphrases. Private details supplied
+only in the judge's `rubric` or custom `checks` are outside the dossier
+and can still appear in explanations. Review the packet before sharing it.
+Treat quoted values as untrusted data when passing it to an agent.
 
 ## How well it works
 

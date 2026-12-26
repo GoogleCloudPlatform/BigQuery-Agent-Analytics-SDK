@@ -15,8 +15,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 import json
 import re
 from typing import Optional
@@ -24,6 +25,7 @@ from typing import Optional
 from .categorical_evaluator import _categorical_identity_key
 from .failure_diagnosis import SessionDiagnosis
 from .failure_judge import _normalized_quote
+from .failure_judge import JudgeFailureLabel
 from .failure_judge import verify_quote
 from .session_dossier import SessionDossier
 from .span_taxonomy import TARGET_GAP_AFTER_SPAN
@@ -55,6 +57,40 @@ def _values(dossier: SessionDossier, section: str) -> list[str]:
   ]
 
 
+def _checked_quote(
+    label: JudgeFailureLabel, dossier: SessionDossier
+) -> tuple[str, str]:
+  """Check the judge's anchor before exposing any of its free text."""
+  anchor = dossier.gap_anchor
+  if label.step_index is not None:
+    step = dossier.steps.get(label.step_index)
+    anchor = (step.span_id, step.trace_id) if step else None
+  if anchor != (label.span_id, label.trace_id):
+    raise ValueError("Judge anchor does not match the supplied dossier")
+
+  source = verify_quote(label.evidence_quote, dossier)
+  if (
+      label.quote_location in ("reference", "context")
+      and source != label.quote_location
+  ):
+    raise ValueError("Judge cited private material missing from the dossier")
+  if source == "outcome":
+    # An abort error can appear in Outcome before the tool step that
+    # logged it. Require a second verified occurrence in the session.
+    end = dossier.sections["outcome"][1]
+    ranges = tuple((a, b) for a, b in dossier.quotable if a >= end)
+    source = verify_quote(
+        label.evidence_quote, replace(dossier, quotable=ranges)
+    )
+    if label.quote_location not in ("outcome", source):
+      return _MISSING, _MISSING
+  elif source != label.quote_location:
+    return _MISSING, _MISSING
+  if source and (source.startswith("step:") or source == "final_response"):
+    return label.evidence_quote, source
+  return _MISSING, _MISSING
+
+
 def _example(example: EvidenceExample) -> dict[str, str]:
   diagnosis, dossier = example.diagnosis, example.dossier
   if not (
@@ -63,22 +99,36 @@ def _example(example: EvidenceExample) -> dict[str, str]:
     raise ValueError("Diagnosis, dossier and identity must name one session")
 
   question = "\n".join(_values(dossier, "task"))
+  start, end = dossier.sections.get("task", (0, 0))
+  task = dossier.text[start:end]
+  for marker in dossier.cut_markers:
+    if marker in task:
+      question += " " + marker
+      break
   label = diagnosis.judge.label if diagnosis.judge else None
+  if (
+      diagnosis.accepted
+      and label
+      and (
+          diagnosis.span_id != label.span_id
+          or (
+              diagnosis.trace_id is not None
+              and diagnosis.trace_id != label.trace_id
+          )
+      )
+  ):
+    raise ValueError("Accepted diagnosis and judge have different anchors")
   failure_step = _MISSING
   if diagnosis.target_kind == TARGET_GAP_AFTER_SPAN:
     failure_step = TARGET_GAP_AFTER_SPAN
+    if label and label.step_index is not None:
+      failure_step += f":{label.step_index}"
   elif diagnosis.accepted and label and label.step_index is not None:
     failure_step = f"step:{label.step_index}"
 
-  quote = location = _MISSING
-  if label:
-    source = verify_quote(label.evidence_quote, dossier)
-    if (
-        source
-        and source == label.quote_location
-        and (source.startswith("step:") or source == "final_response")
-    ):
-      quote, location = label.evidence_quote, source
+  quote, location = (
+      _checked_quote(label, dossier) if label else (_MISSING, _MISSING)
+  )
 
   # Both a judge and a deterministic rule can repeat private inputs.
   omitted = [
@@ -94,7 +144,7 @@ def _example(example: EvidenceExample) -> dict[str, str]:
   return {
       "session_id": diagnosis.session_id,
       "identity_key": _categorical_identity_key(
-          example.identity, example.scope
+          example.identity, example.scope or TraceScope()
       ),
       "question": question or _MISSING,
       "outcome": diagnosis.outcome,
@@ -110,26 +160,69 @@ def _example(example: EvidenceExample) -> dict[str, str]:
   }
 
 
+def _private_literals(text: str) -> Iterator[str]:
+  """A rendered reference may itself be JSON or a multi-line value."""
+  yield text
+  try:
+    pending = [json.loads(text)]
+  except (ValueError, RecursionError):
+    return
+  while pending:
+    value = pending.pop()
+    if isinstance(value, dict):
+      pending.extend(value.values())
+    elif isinstance(value, list):
+      pending.extend(value)
+    else:
+      literal = value if isinstance(value, str) else json.dumps(value)
+      if literal != text:
+        yield literal
+
+
+def _forms(value: str) -> set[str]:
+  # A tool output can repeat the same value inside a JSON string.
+  return {
+      _normalized_quote(text).casefold()
+      for text in (
+          value,
+          json.dumps(value, ensure_ascii=False)[1:-1],
+          json.dumps(value)[1:-1],
+      )
+      if text.strip()
+  } - {""}
+
+
+def _contains(text: str, values: set[str]) -> bool:
+  """Match whole tokens, including IDs separated by underscores."""
+  for value in values:
+    start = text.find(value)
+    while start >= 0:
+      end = start + len(value)
+      if (not start or not text[start - 1].isalnum()) and (
+          end == len(text) or not text[end].isalnum()
+      ):
+        return True
+      start = text.find(value, start + 1)
+  return False
+
+
 def _withhold_repetitions(
     examples: Sequence[EvidenceExample], sections: Sequence[dict[str, str]]
 ) -> None:
-  # A longer session quote or a caller's fix note can itself contain the
-  # reference. Check free text across the packet, including other examples.
-  private = {
-      _normalized_quote(value)
-      for item in examples
-      for value in (
-          item.identity.user_id,
-          *_values(item.dossier, "reference"),
-          *_values(item.dossier, "context"),
-      )
-      if value
-  }
-  private.discard("")
-  if not private:
+  # Check free text across the packet, including other examples.
+  users: set[str] = set()
+  private: set[str] = set()
+  for item in examples:
+    if item.identity.user_id:
+      users.update(_forms(item.identity.user_id))
+    for section in ("reference", "context"):
+      for text in _values(item.dossier, section):
+        for literal in _private_literals(text):
+          for part in {literal, *literal.splitlines()}:
+            private.update(_forms(part))
+  if not (users or private):
     return
-  # Do not hide a step number or part of a hash just because the
-  # reference answer happens to be a single digit.
+  literals = private | users
   structured = {
       "identity_key",
       "outcome",
@@ -139,17 +232,23 @@ def _withhold_repetitions(
       "omitted",
   }
   for fields in sections:
-    for key in fields.keys() - structured:
-      value = fields[key]
-      if value == _MISSING:
+    for key, value in fields.items():
+      if key in structured or value == _MISSING:
         continue
-      normalized = _normalized_quote(value)
+      normalized = _normalized_quote(value).casefold()
+      # A numeric answer can be part of an unrelated ID, but composite
+      # IDs can also contain the user's email address.
       if key in ("id", "session_id", "span_id", "trace_id"):
-        sensitive = normalized in private
+        sensitive = normalized in private or _contains(normalized, users)
       else:
-        sensitive = any(secret in normalized for secret in private)
+        sensitive = _contains(normalized, literals)
       if sensitive:
         fields[key] = "withheld"
+        if "omitted" in fields:
+          previous = fields["omitted"]
+          fields["omitted"] = (
+              key if previous == "none" else f"{previous}, {key}"
+          )
 
 
 def _section(heading: str, fields: dict[str, str]) -> list[str]:
