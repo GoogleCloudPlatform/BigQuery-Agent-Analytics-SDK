@@ -951,6 +951,47 @@ test("mounted hash navigation exposes an unseen agent and scopes traces during a
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
+test("embedded widget expires when the range duration changes", async (t) => {
+  const env = await mount({ hash: "#view=explore", embedded: true });
+  t.after(env.restore);
+
+  const start = "2026-12-21T00:00:00Z";
+  const end = "2026-12-22T00:00:00Z";
+  const sameDuration = mockDashboard(
+    new Date("2026-12-21T01:00:00Z"), new Date("2026-12-22T01:00:00Z"), "hour",
+  );
+  sameDuration.meta.bytes_processed = 42_000;
+  globalThis.__callServerTool = async () => ({
+    structuredContent: { data: sameDuration },
+  });
+
+  const app = globalThis.__mountedApp;
+  app.ontoolresult({
+    structuredContent: {
+      data: {
+        spec: { v: 1, measure: "events", dimension: "time" },
+        rows: [],
+        window: { start, end },
+      },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const view = env.required.get("view");
+  const range = env.required.get("f-range");
+  assert.equal(range.value, "24");
+  assert.match(env.required.get("foot-note").textContent, /42 KB scanned/);
+  assert.ok(view.textContent.includes("Window: last 24 h"));
+
+  const newWindow = mockDashboard(
+    new Date("2026-12-19T00:00:00Z"), new Date(end), "hour",
+  );
+  app.ontoolresult({ structuredContent: { data: newWindow } });
+
+  assert.equal(range.value, "72");
+  assert.equal(view.textContent.includes("Window: last 24 h"), false);
+});
+
 test("mounted embedded host push clears pending agent and adopts the host agent", async (t) => {
   const env = await mount({
     hash: "#view=traces&agent=stale-agent",
