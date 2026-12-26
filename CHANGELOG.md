@@ -78,6 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`EvalValidator` flags non-finite thresholds (#1071)** —
+  `check_threshold_consistency` only looked for thresholds of exactly 0.0 or
+  1.0, so a `NaN` or infinite threshold (which `EvalTaskDef` accepts) passed
+  validation even though no score can be compared against it. It is now
+  reported with severity `error`.
 - **`--format table` keeps columns aligned with long keys (#1070)** — table
   columns were capped at 40 characters, but a header longer than that was
   printed in full, so the header line ran wider than the separator and the
