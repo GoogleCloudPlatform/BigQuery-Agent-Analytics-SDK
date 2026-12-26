@@ -2,6 +2,8 @@
 
 import io
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
@@ -99,22 +101,102 @@ def grafana_llm_sql():
 
 
 @pytest.mark.parametrize(
-    ("original", "replacement"),
+    ("pattern", "replacement"),
     [
-        ("/ 1e6", ""),
-        ("${price_per_1m_input_tokens}", "${price_per_1m_output_tokens}"),
+        (r"/\s*1e6(?=\s*\*\s*\$\{price_per_1m_input_tokens\})", ""),
+        (r"\$\{price_per_1m_input_tokens\}", "${price_per_1m_output_tokens}"),
+        (r"/\s*1e6(?=\s*\*\s*\$\{price_per_1m_output_tokens\})", ""),
+        (r"\$\{price_per_1m_output_tokens\}", "${price_per_1m_input_tokens}"),
     ],
-    ids=["missing-input-divisor", "output-price-for-input"],
+    ids=[
+        "missing-input-divisor",
+        "output-price-for-input",
+        "missing-output-divisor",
+        "input-price-for-output",
+    ],
 )
-def test_grafana_cost_formula_drift(grafana_llm_sql, original, replacement):
+def test_grafana_cost_formula_drift(grafana_llm_sql, pattern, replacement):
   filename = "llm_calls_total.sql"
   normalize = check_streamlit_queries_sync.normalize_query
   streamlit_sql = check_streamlit_queries_sync.get_streamlit_query(filename)
   expected = normalize(streamlit_sql, filename)
   assert normalize(grafana_llm_sql, filename) == expected
-  assert original in grafana_llm_sql
-  mutated_sql = grafana_llm_sql.replace(original, replacement, 1)
+  mutated_sql, replacements = re.subn(pattern, replacement, grafana_llm_sql)
+  assert replacements == 1
   assert normalize(mutated_sql, filename) != expected
+
+
+@pytest.fixture
+def grafana_queries_dir(tmp_path):
+  queries_dir = tmp_path / "queries"
+  shutil.copytree(check_streamlit_queries_sync.QUERIES_DIRECTORY, queries_dir)
+  return queries_dir
+
+
+@pytest.mark.parametrize(
+    "python_flags", [[], ["-O"]], ids=["normal", "optimized"]
+)
+@pytest.mark.parametrize("count", [0, 2], ids=["missing", "duplicate"])
+def test_grafana_cost_projection_count(
+    grafana_llm_sql, grafana_queries_dir, count, python_flags
+):
+  filename = "llm_calls_total.sql"
+  mutated_sql, replacements = re.subn(
+      r",\s*IFNULL\(SUM\(COALESCE\(usage_prompt_tokens\b"
+      r".*?\bAS\s+estimated_cost_usd\b(?=\s*,)",
+      lambda match: match[0] * count,
+      grafana_llm_sql,
+      flags=re.DOTALL,
+  )
+  assert replacements == 1
+  (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
+  result = subprocess.run(
+      [
+          sys.executable,
+          *python_flags,
+          "-c",
+          """
+from pathlib import Path
+import sys
+
+import check_streamlit_queries_sync as checker
+
+checker.QUERIES_DIRECTORY = Path(sys.argv[1])
+checker.main()
+""",
+          str(grafana_queries_dir),
+      ],
+      cwd=SCRIPTS_DIR,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+
+  assert result.returncode == 1, result.stderr
+  assert (
+      f"Grafana query {filename} expected exactly one matching "
+      f"estimated_cost_usd projection, found {count}"
+  ) in result.stderr
+
+
+def test_grafana_cost_projection_with_line_comments(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys
+):
+  filename = "llm_calls_total.sql"
+  before = "  IFNULL(SUM(COALESCE(usage_prompt_tokens,"
+  after = "    AS estimated_cost_usd,\n"
+  assert before in grafana_llm_sql and after in grafana_llm_sql
+  commented_sql = grafana_llm_sql.replace(before, "-- /*\n" + before, 1)
+  commented_sql = commented_sql.replace(after, after + "-- */\n", 1)
+  (grafana_queries_dir / filename).write_text(commented_sql, encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  assert exc_info.value.code == 0, capsys.readouterr().err
 
 
 TOKEN_SUMS = {
