@@ -223,7 +223,7 @@ function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:
 }
 
 function response(status, body) {
-  return { ok: status >= 200 && status < 300, status, async json() { return body; } };
+  return { ok: status >= 200 && status < 300, status, headers: new Headers(), async json() { return body; } };
 }
 
 function deferred() {
@@ -291,6 +291,12 @@ test("mounted Explore remains usable after dashboard 503 and a range change", as
 
   const initialRun = findButton(env.required.get("view"), "Run query");
   assert.ok(initialRun, "Explore controls render during the initial 503");
+  assert.equal(env.required.get("status-note").classList.contains("error"), true);
+  assert.match(
+    env.required.get("status-note").textContent,
+    /temporarily unavailable/,
+    "503 error banner must surface the server error message rather than a header TypeError",
+  );
   initialRun.click();
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.ok(
