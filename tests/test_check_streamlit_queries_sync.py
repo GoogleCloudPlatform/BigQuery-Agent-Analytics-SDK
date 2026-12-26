@@ -60,6 +60,63 @@ def test_baseline_check():
   assert expected_msg in cli_res.stdout
 
 
+def test_optional_dependency_stubs_do_not_leak():
+  result = subprocess.run(
+      [
+          sys.executable,
+          "-c",
+          """
+import sys
+
+missing = {"streamlit", "plotly"}
+
+class BlockOptionalDependencies:
+  def find_spec(self, fullname, path=None, target=None):
+    if fullname in missing:
+      raise ModuleNotFoundError(fullname, name=fullname)
+
+sys.meta_path.insert(0, BlockOptionalDependencies())
+import check_streamlit_queries_sync
+
+assert missing.isdisjoint(sys.modules), missing.intersection(sys.modules)
+""",
+      ],
+      cwd=SCRIPTS_DIR,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture
+def grafana_llm_sql():
+  path = check_streamlit_queries_sync.QUERIES_DIRECTORY / "llm_calls_total.sql"
+  assert path.is_file()
+  sql = path.read_text(encoding="utf-8")
+  assert sql.strip(), f"No SQL read from {path}"
+  return sql
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("/ 1e6", ""),
+        ("${price_per_1m_input_tokens}", "${price_per_1m_output_tokens}"),
+    ],
+    ids=["missing-input-divisor", "output-price-for-input"],
+)
+def test_grafana_cost_formula_drift(grafana_llm_sql, original, replacement):
+  filename = "llm_calls_total.sql"
+  normalize = check_streamlit_queries_sync.normalize_query
+  streamlit_sql = check_streamlit_queries_sync.get_streamlit_query(filename)
+  expected = normalize(streamlit_sql, filename)
+  assert normalize(grafana_llm_sql, filename) == expected
+  assert original in grafana_llm_sql
+  mutated_sql = grafana_llm_sql.replace(original, replacement, 1)
+  assert normalize(mutated_sql, filename) != expected
+
+
 TOKEN_SUMS = {
     kind: (
         f"IFNULL(SUM(COALESCE(usage_{kind}_tokens,\n"
@@ -404,7 +461,7 @@ def test_timestamp_bounds_validation_and_quote_tolerance():
       )
 
 
-def test_framework_adaptations_and_required_columns():
+def test_framework_adaptations_and_required_columns(grafana_llm_sql):
   """Verifies file-scoped IFNULL stripping and required token columns."""
   window = check_streamlit_queries_sync.DEFAULT_WINDOW
 
@@ -471,9 +528,6 @@ def test_framework_adaptations_and_required_columns():
           "llm_calls_total.sql", bad_sql, window
       )
 
-  grafana_llm = (
-      check_streamlit_queries_sync.QUERIES_DIRECTORY / "llm_calls_total.sql"
-  ).read_text(encoding="utf-8")
   whitespace_variant_sql = (
       "SELECT\n"
       "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
@@ -510,5 +564,5 @@ def test_framework_adaptations_and_required_columns():
   assert check_streamlit_queries_sync.normalize_query(
       whitespace_variant_sql, "llm_calls_total.sql", window
   ) == check_streamlit_queries_sync.normalize_query(
-      grafana_llm, "llm_calls_total.sql", window
+      grafana_llm_sql, "llm_calls_total.sql", window
   )
