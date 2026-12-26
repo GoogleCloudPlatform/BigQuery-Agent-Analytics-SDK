@@ -95,6 +95,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   embedding call. Such entries are now skipped with a warning, session
   questions use the same check, and the match still reports the right
   golden entry.
+- **Failure judge request sizing (#1065)** — requests get an error reply
+  without being sent if a BigQuery helper raises `AttributeError` or
+  `TypeError` while building the request body for sizing.
+- **Session dossier quote boundaries (#1066)** — when `text` exactly matches
+  `text_summary`, the dossier aligns it with `content_parts` to preserve
+  separate quote ranges for each text part.
+- **Failure judge sizing diagnostics** — sizing error replies include the
+  exception class and installed BigQuery client version.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
