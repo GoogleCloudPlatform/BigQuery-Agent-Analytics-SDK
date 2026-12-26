@@ -41,6 +41,7 @@ import time
 
 from . import config
 from . import engine
+from . import handoff
 from . import hooks
 from . import registry
 from . import scoring
@@ -326,7 +327,9 @@ def run_evolution(
 # ---------------------------------------------------------------------------
 
 
-def detect_bottleneck_tool(quality_report_path: str) -> dict:
+def detect_bottleneck_tool(
+    quality_report_path: str, run_dir: str | None = None
+) -> dict:
   """Detect which agent is the primary quality bottleneck.
 
   Classifies failures as routing, skill, tool, or architecture issues.
@@ -334,6 +337,8 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
 
   Args:
       quality_report_path: Path to quality report JSON file.
+      run_dir: Run directory for artifacts. handoff.json, saved there,
+          names the sessions with a tool or architecture failure.
 
   Returns:
       Dict with recommendation (agent name, both, or none),
@@ -346,6 +351,12 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   if target_env:
     # Target bound (--mode <agent>): classification would spend
     # ~5 min of LLM calls concluding what was already decided.
+    handoff.write(
+        run_dir,
+        handoff.skipped(
+            handoff.TARGET_SET, _report_cache_key(quality_report_path)
+        ),
+    )
     return {
         "recommendation": target_env,
         "note": (
@@ -365,6 +376,7 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   cache_key = _report_cache_key(quality_report_path, data)
   cached = _bottleneck_cache.get(cache_key)
   if cached is not None:
+    handoff.write(run_dir, _handoff_cache[cache_key])
     return {**cached, "note": "cached (already classified this report)"}
 
   report = json.loads(data)
@@ -380,16 +392,24 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
 
   try:
     return _classify_and_cache(
-        cache_key, report, client, cfg.evolution_model_id
+        cache_key, report, client, cfg.evolution_model_id, run_dir
     )
   except Exception as e:
     return {"error": str(e)}
 
 
 def _classify_and_cache(
-    cache_key: str, report: dict, client, model_id: str
+    cache_key: str,
+    report: dict,
+    client,
+    model_id: str,
+    run_dir: str | None = None,
 ) -> dict:
-  """Share the same counts and decision whichever tool classifies first."""
+  """Share the same counts and decision whichever tool classifies first.
+
+  The sessions behind the counts go to ``handoff.json``, not into the
+  returned dict: the orchestrating agent reads that one.
+  """
   from . import bottleneck as bottleneck_mod
 
   try:
@@ -407,11 +427,19 @@ def _classify_and_cache(
     # Cache so coevolve (and repeat tool calls) reuse this instead of
     # re-classifying the same report (~5 min of LLM calls, observed
     # running twice per loop before this).
+    _handoff_cache[cache_key] = handoff.from_result(result, cache_key)
     _bottleneck_cache[cache_key] = out
-    return out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
+    handoff.write(
+        run_dir,
+        handoff.skipped(
+            f"the classification failed ({type(e).__name__})", cache_key
+        ),
+    )
     raise
+  handoff.write(run_dir, _handoff_cache[cache_key])
+  return out
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +495,7 @@ def _round_release(key: str) -> None:
 
 
 _bottleneck_cache: dict = {}  # report key -> classification (once per report)
+_handoff_cache: dict = {}  # report key -> handoff.json content, set with it
 
 
 def _report_cache_key(
@@ -852,9 +881,34 @@ def upload_run_to_gcs(
   """
   from . import gcs_utils
 
-  return gcs_utils.upload_dir_to_gcs(
+  result = gcs_utils.upload_dir_to_gcs(
       run_dir, bucket_name=bucket_name, prefix=prefix
   )
+  if result.get("status") == "success":
+    _uploaded_handoffs[os.path.realpath(run_dir)] = handoff.read(run_dir)
+  return result
+
+
+_uploaded_handoffs: dict = {}  # run folder -> handoff.json bytes it uploaded
+
+
+def upload_run_at_exit(run_dir: str) -> None:
+  """Upload the run folder when the agent has not. Never raises.
+
+  An agent told to stop early, on ``none`` for example, skips its own
+  upload step. Does nothing when GCS_UPLOAD is off, or when the agent
+  already uploaded the folder with the current handoff.json.
+  """
+  try:
+    key = os.path.realpath(run_dir)
+    current = handoff.read(run_dir)
+    if key in _uploaded_handoffs and _uploaded_handoffs[key] == current:
+      return
+    result = upload_run_to_gcs(run_dir)
+    if result.get("error"):
+      logger.error("Run folder not uploaded: %s", result["error"])
+  except Exception as e:  # noqa: BLE001 - must not hide the run's result
+    logger.error("Run folder not uploaded: %s", e)
 
 
 def download_from_gcs(gcs_uri: str, local_path: str) -> dict:
