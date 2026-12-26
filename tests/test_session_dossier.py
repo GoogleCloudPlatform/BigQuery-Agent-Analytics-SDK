@@ -894,6 +894,16 @@ class TestPR775Review:
               {"text_summary": "A | Be...[TRUNCATED]"},
               {"content_parts": [_text("A"), _IMAGE, _text("Beta")]},
           ),
+          (
+              "A | B",
+              {"text_summary": "A"},
+              {"content_parts": [_text("A"), _IMAGE, _text("B")]},
+          ),
+          (
+              "A | B",
+              {"text_summary": "a | b"},
+              {"content_parts": [_text("A"), _IMAGE, _text("B")]},
+          ),
           ("A | B", {}, {"content_parts": [_text("A"), _IMAGE, _text("B")]}),
           (
               "A | B",
@@ -905,6 +915,8 @@ class TestPR775Review:
       ids=[
           "different-text",
           "cut-summary",
+          "prefix-summary",
+          "different-case-summary",
           "text-only",
           "unaligned-summary",
           "no-parts",
