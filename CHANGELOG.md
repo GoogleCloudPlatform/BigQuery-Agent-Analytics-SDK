@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`--format table` keeps columns aligned with long keys (#1070)** — table
+  columns were capped at 40 characters, but a header longer than that was
+  printed in full, so the header line ran wider than the separator and the
+  rows, and later columns no longer lined up. A long header now widens its
+  column. Values still don't widen a column past 40 characters, and each
+  value is cut to its column width.
 - **`match_golden_qa` skips golden entries without a question (#1069)** — a
   `golden_qa` entry with no `question` key raised `KeyError`, and one whose
   question was empty, whitespace-only or not a string was sent to the
