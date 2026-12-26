@@ -101,7 +101,7 @@ diffs SQL text, so keep the restatements few.
 
 |             File              |                        Panel (dashboard row)                      |
 | ----------------------------- | ----------------------------------------------------------------- |
-| `overview_totals.sql`         | Sessions / Events / Error rate / Avg LLM latency stats (Overview) |
+| `overview_totals.sql`         | Sessions / Events / Event error rate / Avg LLM latency (Overview) |
 | `events_over_time.sql`        | Events over time (Overview)                                       |
 | `errors_over_time.sql`        | Errors over time (Overview)                                       |
 | `events_by_agent.sql`         | Events by agent (Overview)                                        |
