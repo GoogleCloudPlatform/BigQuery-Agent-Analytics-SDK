@@ -91,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SDK responses are read as before; a custom `catalog_client` that
   returns `entry_links=None` for a page with no links should return `[]`.
 
+- **`gm import-dataplex-glossary` fails on prematurely exhausted
+  entry-link pagers (#833)** — A `LookupEntryLinks` pager that ends with a
+  non-empty `next_page_token` now fails the import with the term and
+  lookup location instead of emitting a partial ontology.
+
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
   validated, non-error classifications for configured metrics into
