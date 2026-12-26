@@ -17,7 +17,7 @@ MCP client. Upstream design discussion:
   is the optional Ask path: questions, schema context, and query results flow
   through Google's Gemini Data Analytics service (still inside Google Cloud's
   processing boundary, but beyond BigQuery itself); strict BigQuery-only
-  deployments disable it with `BQAA_CA_DISABLED=1`. Plus dry-run cost
+  deployments disable it with `BQAA_CA_DISABLED=1` (or `true`). Plus dry-run cost
   previews, evidence-cited root cause, and a conversational layer that works
   without any AI host.
 
@@ -134,9 +134,13 @@ shareable (eventually with the Looker block, per #396).
   - `sessions` aggregates whole sessions (model as a `STRING_AGG` label) and
     exposes `trace_ids` for drill-down.
   - `hitl` pairs both event spellings (`HITL_*_REQUEST` →
-    `HITL_*_REQUEST_COMPLETED` and ADK v1's `HITL_*_COMPLETED`) 1-to-1
-    chronologically per `(session_id, invocation_id, request_type)` with
-    `completion_time >= request_time`.
+    `HITL_*_REQUEST_COMPLETED` and ADK v1's `HITL_*_COMPLETED`) 1-to-1 FIFO
+    chronologically across concurrent agents sharing
+    `(session_id, invocation_id, request_type)` with
+    `completion_time >= request_time` over the full window first, then filters
+    post-pairing on the requesting agent (`WHERE r.agent = @agent`) when an
+    agent filter is active so per-agent counts and wait times match between All
+    Agents and single-agent views.
 - **Widget contract** (versioned, `v: 1`): 17 whitelisted measures × 7
   dimensions × 4 parameterized filters. Specs select SQL fragments **by key**;
   user/model input only ever binds as query parameters (`@f_agent`, …) — never
@@ -185,9 +189,9 @@ POST https://geminidataanalytics.googleapis.com/v1beta/projects/{p}/locations/gl
   Scope is instructed in the prompt and structurally verified on every
   data-bearing generated SQL query (`verifyScope` / `withScope`); by default
   unverified answers are annotated with `scope.verified = false` and a warning,
-  while `BQAA_CA_STRICT_SCOPE=1` withholds unverified prose, analysis steps,
+  while `BQAA_CA_STRICT_SCOPE=1` (or `true`) withholds unverified prose, analysis steps,
   SQL, query provenance, follow-ups, and rows outright.
-  `BQAA_CA_DISABLED=1` turns the Ask path off entirely.
+  `BQAA_CA_DISABLED=1` (or `true`) turns the Ask path off entirely.
 - **Three doors, one brain**: MCP tool `ask_data`, HTTP `POST /api/ask`
   (webapp Ask tab), and mock mode (`mockAsk`) for tests/preview.
 
@@ -205,7 +209,7 @@ per-tool failure-rate analysis with LAX_STRING extraction, self-written).
 | Runaway work | Global cap of 20 concurrent BigQuery jobs (fail-fast), 3 concurrent Ask requests; one absolute deadline (`BQAA_QUERY_TIMEOUT_MS`, default 90 s) covers the whole query lifecycle — client/ADC setup, job creation, polling, metadata — with **awaited, bounded job cancellation** before the slot is released. Dry runs go through the same admission and deadline. Client disconnects propagate as aborts that cancel per-request jobs. |
 | Caching | 60 s bounded LRU (50 entries) with promise coalescing; **degraded (partial-failure) results are evicted immediately** so recovery is fast; failures are never cached. |
 | Partial failure | Sections run under `Promise.allSettled`; healthy panels render, failed ones surface per-panel (`meta.section_errors`), in dependent KPIs as explicit "unavailable" states (never authoritative zeros), and in the model-facing summary. |
-| Injection | SQL identifiers validated by regex at startup; all values bind as parameters; widget measures/dimensions/filters are whitelist-keyed; CSV cells neutralize spreadsheet formulas; DOM writes use `textContent`; MCP text summaries strip bidi/zero-width/C0/C1 control characters, collapse line breaks, and cap producer-controlled strings. |
+| Injection | SQL identifiers validated by regex at startup; all values bind as parameters; widget measures/dimensions/filters are whitelist-keyed; CSV cells neutralize spreadsheet formulas; DOM writes use `textContent`; MCP text summaries strip invisible Unicode format characters (`\p{Cf}` — bidi overrides, zero-width/word joiners, tag chars), collapse line/paragraph breaks and control characters (`\p{Zl}`, `\p{Zp}`, `\p{Cc}`), and truncate producer-controlled strings on code-point boundaries without splitting surrogate pairs. |
 | AuthN | Optional `BQAA_AUTH_TOKEN` (verified with constant-time SHA-256 `crypto.timingSafeEqual`): MCP clients send `Authorization: Bearer` (case-insensitive RFC 7235 scheme); browsers exchange the token once at `POST /auth/login` for an HttpOnly `SameSite=Strict` cookie. Both `POST /auth/login` and Bearer/cookie auth share bounded per-IP failure throttling (`429` + `Retry-After`) without cross-IP lockout. Tokens are **never accepted in URLs** (MCP auth spec). |
 | Origin policy | Trust is never derived from the requester-controlled `Host` header, and Express proxy trust is bounded by `BQAA_TRUST_PROXY` (default `1` hop). Allowed origins are: the `BQAA_ALLOWED_ORIGINS` allowlist, the operator-configured `BQAA_CANONICAL_ORIGIN` (the service's own URL), and loopback origins **only when the server binds a loopback address** (local development). CORS reflects only those. |
 | Health | `/healthz` liveness; `/api/health` readiness proves BigQuery access via a cached zero-cost dry run (503 on failure). Readiness is deliberately unauthenticated (for load balancers) but **redacted** — backend detail is logged, never returned. |
@@ -246,9 +250,13 @@ single CSP-safe file and the chart set is small and bespoke.
   - responsive containment: `viewBox` + `max-width` guards, `ResizeObserver`
     re-measure, internally-scrolling tab row and tables — zero document
     overflow verified at 320/375/768 px.
-- **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets).
+- **Shareable URLs**: `#view=…&range=…&agent=…` (state, not secrets); in
+  standalone HTTP mode `range` is omitted until a preset range is loaded or
+  explicitly selected, and an omitted `range` on `hashchange` resets a
+  user-picked range back to the server default (invalid explicit `range` values
+  are ignored).
 
-## 7. Testing strategy (`tests/`, `npm test` — 173 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 239 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,
@@ -258,9 +266,10 @@ single CSP-safe file and the chart set is small and bespoke.
 - **CA & mock & span tests** (`ca.test.mjs`, `mock.test.mjs`, `spans.test.mjs`):
   fail-closed SQL scope grammar, `withScope` strict enforcement, mock domain
   round-tripping, and trace waterfall span reconstruction.
-- **UI & DOM smoke tests** (`ui.test.mjs`): UTC-invariant `bucketLabel` across
+- **UI, mounted DOM & bundle tests** (`ui.test.mjs`, `mcp-app-mounted.test.mjs`, `bundle.test.mjs`): UTC-invariant `bucketLabel` across
   timezones, CSV formula neutralization, MCP `isError` trace-list error
-  propagation, and headless DOM smoke tests over `src/ui.ts` charts/tables/tiles.
+  propagation, headless DOM smoke/mounted behavioral tests over `src/ui.ts` and
+  `src/mcp-app.ts`, and singlefile ES module syntax verification of `dist/mcp-app.html`.
 - **Integration tests** (`server.test.mjs`): spawn the real server on ephemeral
   ports (`PORT=0`) with awaited teardown — HTTP + MCP JSON-RPC surfaces, invalid
   arguments, constant-time bearer/cookie auth, `/auth/login` throttling,

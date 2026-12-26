@@ -20,6 +20,7 @@ import { test } from "node:test";
 import {
   buildDashboardSql,
   buildTraceSql,
+  compareSlowestTool,
   MODEL_EXPR,
   PROMPT_TOK_EXPR,
   COMPLETION_TOK_EXPR,
@@ -428,12 +429,16 @@ test("capped sections compute window totals before LIMIT 30 (#636)", () => {
   assert.match(sections.tools, /SUM\(total_calls\) OVER \(\) AS _window_total_calls/);
   assert.match(sections.tools, /SUM\(failures\) OVER \(\) AS _window_total_failures/);
   assert.match(sections.tools, /COUNT\(\*\) OVER \(\) AS _window_total_groups/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC\) AS _window_slowest_tool/);
+  const toolTieSql =
+    "CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE\\(tool_name, ''\\) ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE\\(tool_origin, ''\\) ASC";
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_name\\) OVER \\(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, ${toolTieSql}\\) AS _window_slowest_tool`));
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_origin\\) OVER \\(ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, ${toolTieSql}\\) AS _window_slowest_tool_origin`));
   assert.match(sections.tools, /MAX\(p95_latency_ms\) OVER \(\) AS _window_slowest_p95_ms/);
   assert.match(sections.tools, /SAFE_DIVIDE\(COUNTIF\(failed\), COUNT\(\*\)\) AS fail_rate_ratio/);
-  assert.match(sections.tools, /FIRST_VALUE\(tool_name\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC\) AS _window_worst_tool/);
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_name\\) OVER \\(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, ${toolTieSql}\\) AS _window_worst_tool`));
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(tool_origin\\) OVER \\(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, ${toolTieSql}\\) AS _window_worst_tool_origin`));
   assert.match(sections.tools, /ROUND\(MAX\(fail_rate_ratio\) OVER \(\) \* 100, 2\) AS _window_worst_fail_rate_pct/);
-  assert.match(sections.tools, /FIRST_VALUE\(total_calls\) OVER \(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC\) AS _window_worst_tool_calls/);
+  assert.match(sections.tools, new RegExp(`FIRST_VALUE\\(total_calls\\) OVER \\(ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, ${toolTieSql}\\) AS _window_worst_tool_calls`));
   assert.match(sections.latency, /SUM\(calls\) OVER \(\) AS _window_total_calls/);
   assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_total_ms\) OVER \(\), SUM\(latency_samples\) OVER \(\)\), 0\) AS _window_avg_total_ms/);
   assert.match(sections.latency, /ROUND\(SAFE_DIVIDE\(SUM\(sum_ttft_ms\) OVER \(\), SUM\(ttft_samples\) OVER \(\)\), 0\) AS _window_avg_ttft_ms/);
@@ -788,9 +793,212 @@ test("tool failure-rate ranking uses unrounded ratio so ties at 2 decimals never
     const rows = db.prepare(outerSelect).all();
     assert.equal(rows[0].tool_name, "busy_tool");
     assert.equal(rows[0]._window_worst_tool, "quiet_tool");
+    assert.equal(rows[0]._window_worst_tool_origin, "builtin");
     assert.equal(rows[0]._window_worst_tool_calls, 3000);
     assert.equal(rows[0]._window_worst_fail_rate_pct, 0.03);
   } finally {
     db.close();
   }
+});
+
+test("tool window totals disambiguate identical tool names across origins (#636)", () => {
+  // Same tool_name ("search") across builtin vs mcp origins:
+  // builtin is high-volume/fast/healthy; mcp is quiet/slow/failing.
+  const fallback = extractToolStats([
+    {
+      tool_name: "search",
+      tool_origin: "builtin",
+      total_calls: 500,
+      failures: 0,
+      fail_rate_pct: 0,
+      avg_latency_ms: 40,
+      p95_latency_ms: 80,
+    },
+    {
+      tool_name: "search",
+      tool_origin: "mcp",
+      total_calls: 5,
+      failures: 4,
+      fail_rate_pct: 80,
+      avg_latency_ms: 1200,
+      p95_latency_ms: 3500,
+    },
+  ]);
+  assert.equal(fallback.totals.slowest_tool, "search");
+  assert.equal(fallback.totals.slowest_tool_origin, "mcp");
+  assert.equal(fallback.totals.worst_tool, "search");
+  assert.equal(fallback.totals.worst_tool_origin, "mcp");
+
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE grouped (
+        tool_name TEXT,
+        tool_origin TEXT,
+        total_calls INTEGER,
+        failures INTEGER,
+        fail_rate_ratio REAL,
+        fail_rate_pct REAL,
+        avg_latency_ms REAL,
+        p95_latency_ms REAL
+      );
+      INSERT INTO grouped VALUES
+        ('search', 'builtin', 500, 0, 0.0, 0.0, 40, 80),
+        ('search', 'mcp', 5, 4, 0.8, 80.0, 1200, 3500);
+    `);
+    const toolsSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).tools;
+    const outerSelect = toolsSql.slice(toolsSql.lastIndexOf("\n    SELECT\n"));
+    const rows = db.prepare(outerSelect).all();
+    const extracted = extractToolStats(rows);
+    assert.equal(extracted.totals.slowest_tool, "search");
+    assert.equal(extracted.totals.slowest_tool_origin, "mcp");
+    assert.equal(extracted.totals.worst_tool, "search");
+    assert.equal(extracted.totals.worst_tool_origin, "mcp");
+    assert.ok(!Object.keys(extracted.rows[0]).some((k) => k.startsWith("_window_")));
+  } finally {
+    db.close();
+  }
+});
+
+test("JS fallback tool tiebreaks match SQL UTF-8 code-point order on mixed-case and underscore ties (#636)", () => {
+  // Under ICU/en-US localeCompare(), "search" sorts before "Search"; BigQuery
+  // UTF-8 ORDER BY (and SQLite BINARY) orders ASCII code points: 'S' (83) < '_' (95) < 's' (115).
+  const tiedNames = [
+    { tool_name: "search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "_search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "Search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackNames = extractToolStats(tiedNames);
+
+  const tiedOrigins = [
+    { tool_name: "fetch", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "fetch", tool_origin: "_mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "fetch", tool_origin: "MCP", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackOrigins = extractToolStats(tiedOrigins);
+
+  const toolsSql = buildAllSections({ table: "`p.d.t`", granularity: "day", agentFilter: false }).tools;
+  const outerSelect = toolsSql.slice(toolsSql.lastIndexOf("\n    SELECT\n"));
+  const runSql = (rows) => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE grouped (
+          tool_name TEXT, tool_origin TEXT, total_calls INTEGER, failures INTEGER,
+          fail_rate_ratio REAL, fail_rate_pct REAL, avg_latency_ms REAL, p95_latency_ms REAL
+        );
+      `);
+      const ins = db.prepare("INSERT INTO grouped VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      for (const r of rows) {
+        ins.run(r.tool_name, r.tool_origin, r.total_calls, r.failures, r.failures / r.total_calls, r.fail_rate_pct, r.avg_latency_ms, r.p95_latency_ms);
+      }
+      return extractToolStats(db.prepare(outerSelect).all()).totals;
+    } finally {
+      db.close();
+    }
+  };
+
+  const sqlNames = runSql(tiedNames);
+  assert.equal(fallbackNames.totals.slowest_tool, "Search");
+  assert.equal(fallbackNames.totals.worst_tool, "Search");
+  assert.equal(fallbackNames.totals.slowest_tool, sqlNames.slowest_tool);
+  assert.equal(fallbackNames.totals.worst_tool, sqlNames.worst_tool);
+
+  const sqlOrigins = runSql(tiedOrigins);
+  assert.equal(fallbackOrigins.totals.slowest_tool_origin, "MCP");
+  assert.equal(fallbackOrigins.totals.worst_tool_origin, "MCP");
+  assert.equal(fallbackOrigins.totals.slowest_tool_origin, sqlOrigins.slowest_tool_origin);
+  assert.equal(fallbackOrigins.totals.worst_tool_origin, sqlOrigins.worst_tool_origin);
+
+  // Non-BMP vs high-BMP tie: UTF-16 `<` puts "\u{1F600}x" (0xD83D) before "\uFF5Ex" (0xFF5E),
+  // whereas UTF-8 code-point order (BigQuery & SQLite BINARY) puts "\uFF5Ex" (U+FF5E) first.
+  const tiedUnicode = [
+    { tool_name: "\u{1F600}x", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "\uFF5Ex", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackUnicode = extractToolStats(tiedUnicode);
+  const sqlUnicode = runSql(tiedUnicode);
+  assert.equal(fallbackUnicode.totals.slowest_tool, "\uFF5Ex");
+  assert.equal(fallbackUnicode.totals.worst_tool, "\uFF5Ex");
+  assert.equal(fallbackUnicode.totals.slowest_tool, sqlUnicode.slowest_tool);
+  assert.equal(fallbackUnicode.totals.worst_tool, sqlUnicode.worst_tool);
+
+  // Prefix tie: shorter prefix "search" must sort before "search_docs".
+  const tiedPrefix = [
+    { tool_name: "search_docs", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+    { tool_name: "search", tool_origin: "mcp", total_calls: 10, failures: 2, fail_rate_pct: 20, avg_latency_ms: 100, p95_latency_ms: 250 },
+  ];
+  const fallbackPrefix = extractToolStats(tiedPrefix);
+  const sqlPrefix = runSql(tiedPrefix);
+  assert.equal(fallbackPrefix.totals.slowest_tool, "search");
+  assert.equal(fallbackPrefix.totals.worst_tool, "search");
+  assert.equal(fallbackPrefix.totals.slowest_tool, sqlPrefix.slowest_tool);
+  assert.equal(fallbackPrefix.totals.worst_tool, sqlPrefix.worst_tool);
+
+  // NULL vs '' tool_origin tie must be deterministic ('' before NULL) regardless of input order.
+  for (const order of [
+    [null, ""],
+    ["", null],
+  ]) {
+    const tiedNullOrigin = order.map((tool_origin) => ({
+      tool_name: "search",
+      tool_origin,
+      total_calls: 10,
+      failures: 2,
+      fail_rate_pct: 20,
+      avg_latency_ms: 100,
+      p95_latency_ms: 250,
+    }));
+    const fbNull = extractToolStats(tiedNullOrigin);
+    const sqlNull = runSql(tiedNullOrigin);
+    assert.equal(fbNull.totals.slowest_tool_origin, "");
+    assert.equal(fbNull.totals.worst_tool_origin, "");
+    assert.equal(sqlNull.slowest_tool_origin, "");
+    assert.equal(sqlNull.worst_tool_origin, "");
+    assert.equal([...tiedNullOrigin].sort(compareSlowestTool)[0].tool_origin, "");
+  }
+
+  // Shared compareSlowestTool used by legacy renderTools fallback matches SQL/extractToolStats tiebreaks.
+  assert.equal([...tiedNames].sort(compareSlowestTool)[0].tool_name, "Search");
+  assert.equal([...tiedOrigins].sort(compareSlowestTool)[0].tool_origin, "MCP");
+  assert.equal([...tiedUnicode].sort(compareSlowestTool)[0].tool_name, "\uFF5Ex");
+  assert.equal([...tiedPrefix].sort(compareSlowestTool)[0].tool_name, "search");
+});
+
+test("HITL SQL handles NULL-agent requests, same-timestamp pairs, and cross-invocation isolation (#636)", () => {
+  const ts = (sec) => new Date(Date.parse("2026-08-06T00:00:00Z") + sec * 1000).toISOString();
+
+  const events = [
+    // 1. NULL-agent request paired with completion in inv-null
+    { session_id: "s1", invocation_id: "inv-null", agent: null, event_type: "HITL_CONFIRMATION_REQUEST", timestamp: ts(10) },
+    { session_id: "s1", invocation_id: "inv-null", agent: null, event_type: "HITL_CONFIRMATION_COMPLETED", timestamp: ts(18) },
+    // 2. Same-timestamp request and completion in inv-same -> wait 0s (request sorts before completion)
+    { session_id: "s1", invocation_id: "inv-same", agent: "alpha", event_type: "HITL_INPUT_COMPLETED", timestamp: ts(20) },
+    { session_id: "s1", invocation_id: "inv-same", agent: "alpha", event_type: "HITL_INPUT_REQUEST", timestamp: ts(20) },
+    // 3. Cross-invocation isolation in the same session: inv-A unanswered, inv-B answered
+    { session_id: "s1", invocation_id: "inv-A", agent: "beta", event_type: "HITL_CREDENTIAL_REQUEST", timestamp: ts(30) },
+    { session_id: "s1", invocation_id: "inv-B", agent: "gamma", event_type: "HITL_CREDENTIAL_REQUEST", timestamp: ts(35) },
+    { session_id: "s1", invocation_id: "inv-B", agent: "gamma", event_type: "HITL_CREDENTIAL_COMPLETED", timestamp: ts(37) },
+  ];
+
+  const all = runHitlSqlAgainstRows(events);
+  const byKey = Object.fromEntries(all.map((r) => [`${r.agent ?? "NULL"}:${r.request_type}`, r]));
+  assert.equal(byKey["NULL:CONFIRMATION"].total_requests, 1);
+  assert.equal(byKey["NULL:CONFIRMATION"].completed, 1);
+  assert.equal(byKey["NULL:CONFIRMATION"].avg_wait_sec, 8);
+  assert.equal(byKey["alpha:INPUT"].total_requests, 1);
+  assert.equal(byKey["alpha:INPUT"].completed, 1);
+  assert.equal(byKey["alpha:INPUT"].avg_wait_sec, 0);
+  assert.equal(byKey["beta:CREDENTIAL"].total_requests, 1);
+  assert.equal(byKey["beta:CREDENTIAL"].completed, 0, "inv-B completion must never leak into inv-A");
+  assert.equal(byKey["gamma:CREDENTIAL"].total_requests, 1);
+  assert.equal(byKey["gamma:CREDENTIAL"].completed, 1);
+  assert.equal(byKey["gamma:CREDENTIAL"].avg_wait_sec, 2);
+
+  // Filtering to a named agent excludes NULL-agent requests without altering alpha's wait.
+  const alphaOnly = runHitlSqlAgainstRows(events, { agent: "alpha" });
+  assert.equal(alphaOnly.length, 1);
+  assert.equal(alphaOnly[0].agent, "alpha");
+  assert.equal(alphaOnly[0].completed, 1);
+  assert.equal(alphaOnly[0].avg_wait_sec, 0);
 });

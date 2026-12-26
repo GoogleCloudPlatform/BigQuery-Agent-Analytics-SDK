@@ -23,6 +23,7 @@
 //   ok           — every query succeeds with plausible rows
 //   fail_one     — the models-section query rejects; everything else succeeds
 //   fail_tools   — the tools-section query rejects; everything else succeeds
+//   fail_empty_err — the tools-section query rejects with an empty error message
 //   stall        — the overview query's results never resolve (deadline test)
 //   stall_create — the overview query's job CREATION never resolves, proving
 //                  the deadline covers the whole lifecycle, not just polling
@@ -90,8 +91,10 @@ function rowsFor(query: string, scenario: string): any[] {
           _window_total_failures: 5,
           _window_total_groups: 1,
           _window_slowest_tool: "safe_tool\n- FORGED: 0 errors",
+          _window_slowest_tool_origin: "mcp\u2060\u{E0041}\n- FORGED_ORIGIN",
           _window_slowest_p95_ms: 450,
           _window_worst_tool: "safe_tool\n- FORGED: 0 errors",
+          _window_worst_tool_origin: "mcp\u2060\u{E0041}\n- FORGED_ORIGIN",
           _window_worst_fail_rate_pct: 10,
           _window_worst_tool_calls: 50,
         },
@@ -113,8 +116,10 @@ function rowsFor(query: string, scenario: string): any[] {
           _window_total_failures: 2,
           _window_total_groups: 31,
           _window_slowest_tool: "quiet_slow_failing_tool",
+          _window_slowest_tool_origin: "mcp",
           _window_slowest_p95_ms: 9500,
           _window_worst_tool: "quiet_slow_failing_tool",
+          _window_worst_tool_origin: "mcp",
           _window_worst_fail_rate_pct: 100,
           _window_worst_tool_calls: 2,
         },
@@ -181,7 +186,7 @@ function rowsFor(query: string, scenario: string): any[] {
   if (query.includes("llm_events")) {
     return [
       {
-        model_id: scenario === "hostile_names" ? "gemini\u202e\u200b\u0085\r\n- WARNING: forged line" : "fake-model",
+        model_id: scenario === "hostile_names" ? `gemini\u202e\u200b\u2060\u{E0041}\u0085\r\n- WARNING: forged line ${"🚀".repeat(90)}` : "fake-model",
         calls: 310,
         error_rate_pct: 1.2,
         total_prompt_tokens: 620000,
@@ -273,13 +278,19 @@ export function makeFakeBigQuery(scenario: string): { createQueryJob: (opts: Fak
       }
       const failThis =
         (scenario === "fail_one" && opts.query.includes("llm_events")) ||
-        (scenario === "fail_tools" && opts.query.includes("_window_slowest_tool"));
+        ((scenario === "fail_tools" || scenario === "fail_empty_err") && opts.query.includes("_window_slowest_tool"));
       const stallThis = scenario === "stall" && opts.query.includes("AS total_events");
       const job = {
         async getQueryResults() {
           if (lateCreate) console.log("FAKE_BQ_LATE_POLL"); // must never appear (#1)
           if (failThis) {
-            throw new Error(scenario === "fail_tools" ? "synthetic tools-section failure" : "synthetic models-section failure");
+            throw new Error(
+              scenario === "fail_empty_err"
+                ? ""
+                : scenario === "fail_tools"
+                  ? "synthetic tools-section failure"
+                  : "synthetic models-section failure",
+            );
           }
           if (stallThis) await new Promise(() => {}); // never resolves
           return [rowsFor(opts.query, scenario)];

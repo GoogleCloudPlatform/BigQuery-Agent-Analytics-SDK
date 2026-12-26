@@ -22,7 +22,7 @@
 import "./styles.css";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mockAsk, mockDashboard, mockTrace, mockTracesList, mockWidget } from "./mock.js";
-import { errorMessage, isErrorEvent, WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
+import { compareSlowestTool, errorMessage, isErrorEvent, WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
 import { buildSpans } from "./spans.js";
 import type {
   AskResult,
@@ -50,7 +50,9 @@ function authHeaders(): Record<string, string> {
   return {}; // the HttpOnly cookie rides along automatically
 }
 
-async function loginWithToken(token: string): Promise<{ ok: boolean; error?: string }> {
+async function loginWithToken(
+  token: string,
+): Promise<{ ok: boolean; error?: string; status?: number; retryAfter?: string | null; rawError?: string }> {
   const res = await fetch("auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -58,25 +60,42 @@ async function loginWithToken(token: string): Promise<{ ok: boolean; error?: str
   });
   if (res.ok) return { ok: true };
   const body: any = await res.json().catch(() => null);
+  const retryAfter = res.headers?.get?.("retry-after") ?? null;
+  const rawError = typeof body?.error === "string" ? body.error : "";
   return {
     ok: false,
-    error: body?.error ?? (res.status === 429 ? "Too many failed attempts — retry shortly." : "Invalid token — try again."),
+    status: res.status,
+    retryAfter,
+    rawError,
+    error: authFailureNote(res.status, body?.error, retryAfter),
   };
 }
 
-function isUnauthorized(message: string): boolean {
-  return /unauthorized|401/i.test(message);
+class HttpError extends Error {
+  status: number;
+  retryAfter: string | null;
+  constructor(message: string, status: number, retryAfter: string | null = null) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
 }
 
 import {
   fmtInt, fmtCompact, fmtMs, fmtPct, fmtUSD, widgetValueFmt, toCSV, csvButton,
-  bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows, renderAskExchangeCard,
+  bucketLabel, delegationSubtitle, toolResultError, validateTraceListRows, extractTraceListRows,
+  authFailureNote, isAuthThrottleMessage,
+  recordAuthThrottle, clearAuthThrottle, activeAuthThrottleNote, resolveAuthPromptNote,
+  classifyStandaloneAuthFailure, applyStandaloneLoginSuccess,
+  applyStandaloneDashboardSuccess, applyAuthoritativeDashboardData, applyStandaloneDashboardFailure,
+  canOpenLoginPromptForEpoch, resolveHashAgentUpdate,
+  renderAskExchangeCard,
   el, svgEl, showTooltip, hideTooltip, lineChart, stackedColumns,
   hBars, emptyNote, table, sparkline, deltaChip, tile, unavailableTile,
   sectionsFailed, tileRow, statefulDetails, dataTable, chartCard,
   setViewKeyProvider, setAgentSelectOptions, timeRangeArgument, resolveStandaloneTimeRange,
 } from "./ui.js";
-import type { HBarRow, Col, ChartData } from "./ui.js";
+import type { HBarRow, Col, ChartData, StandaloneAuthState } from "./ui.js";
 // ---------------------------------------------------------------- views (primitives live in ui.ts)
 
 // ---------------------------------------------------------------- views
@@ -373,9 +392,12 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
   const failures = tt ? tt.failures : rows.reduce((a, r) => a + r.failures, 0);
   const slowest = tt
     ? tt.slowest_p95_ms != null
-      ? { tool_name: tt.slowest_tool, p95_latency_ms: tt.slowest_p95_ms }
+      ? { tool_name: tt.slowest_tool, tool_origin: tt.slowest_tool_origin ?? null, p95_latency_ms: tt.slowest_p95_ms }
       : undefined
-    : [...rows].sort((a, b) => (b.p95_latency_ms ?? 0) - (a.p95_latency_ms ?? 0))[0];
+    : [...rows].filter((r) => r.p95_latency_ms != null).sort(compareSlowestTool)[0];
+  const slowestLabel = slowest
+    ? `${slowest.tool_name ?? "?"}${slowest.tool_origin ? ` (${slowest.tool_origin})` : ""}`
+    : undefined;
   const toolsErr = sectionsFailed(d, "tools");
   main.appendChild(
     toolsErr
@@ -383,7 +405,7 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
       : tileRow(
           tile("Tool calls", fmtCompact(calls)),
           tile("Failures", fmtCompact(failures), calls ? `${((failures / calls) * 100).toFixed(2)}% of calls` : undefined),
-          tile("Slowest tool p95", fmtMs(slowest?.p95_latency_ms), slowest?.tool_name ?? undefined),
+          tile("Slowest tool p95", fmtMs(slowest?.p95_latency_ms), slowestLabel),
         ),
   );
 
@@ -783,16 +805,44 @@ function exploreSpecChanged(): void {
 // render_widget push or a non-preset host window) — queries must follow it.
 let effectiveHours: number | null = null;
 
+const SERVER_DEFAULT_VALUE = "server-default";
+
 function currentHours(): number {
-  return effectiveHours ?? (rangeEl.value === "server-default" ? 168 : Number(rangeEl.value));
+  return effectiveHours ?? (rangeEl.value === SERVER_DEFAULT_VALUE ? 168 : Number(rangeEl.value) || 168);
 }
 
 function windowScopeText(hours: number): string {
   return `last ${hours % 24 === 0 && hours >= 48 ? `${hours / 24} days` : `${hours} h`}`;
 }
 
+function hasKnownWindow(): boolean {
+  return (data != null || serverWindowLearned) && rangeEl.value !== SERVER_DEFAULT_VALUE;
+}
+
+function isPresetRange(val: string): boolean {
+  return val !== SERVER_DEFAULT_VALUE && [...rangeEl.options].some((o) => o.value === val && !o.dataset?.dynamic);
+}
+
+function ensureServerDefaultOption(): void {
+  let opt = [...rangeEl.options].find((o) => o.value === SERVER_DEFAULT_VALUE);
+  if (!opt) {
+    opt = el("option", undefined, "Server default") as HTMLOptionElement;
+    opt.value = SERVER_DEFAULT_VALUE;
+    if (rangeEl.firstChild && typeof rangeEl.insertBefore === "function") {
+      rangeEl.insertBefore(opt, rangeEl.firstChild);
+    } else {
+      rangeEl.appendChild(opt);
+    }
+  }
+  rangeEl.value = SERVER_DEFAULT_VALUE;
+}
+
+function clearServerDefaultOption(): void {
+  [...rangeEl.options].find((o) => o.value === SERVER_DEFAULT_VALUE)?.remove();
+}
+
 function selectRangeHours(hours: number): void {
-  [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+  clearServerDefaultOption();
   let option = [...rangeEl.options].find((o) => o.value === String(hours));
   if (!option) {
     option = document.createElement("option");
@@ -811,22 +861,22 @@ function selectRangeHours(hours: number): void {
 // dashboard makes the window authoritative.
 function standaloneQueryHours(): number | null {
   if (effectiveHours != null) return effectiveHours;
-  return resolveStandaloneTimeRange(rangeTouched, data != null, currentHours());
+  return resolveStandaloneTimeRange(rangeTouched, hasKnownWindow(), currentHours());
 }
 
 function currentQueryHours(): number | null {
-  return embedded ? currentHours() : standaloneQueryHours();
+  return embedded || !location.protocol.startsWith("http") ? currentHours() : standaloneQueryHours();
 }
 
 function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
   if (!window?.start || !window?.end) return;
   const hours = Math.round((Date.parse(window.end) - Date.parse(window.start)) / 3_600_000);
   if (!Number.isInteger(hours) || hours <= 0) return;
-  const unresolvedServerDefault = !embedded && data == null && !rangeTouched && effectiveHours == null;
+  const unresolvedServerDefault = !embedded && rangeEl.value === SERVER_DEFAULT_VALUE && !rangeTouched && effectiveHours == null;
   const agent = currentAgent();
   const previousHours = currentHours();
   selectRangeHours(hours);
-  if (!embedded) rangeTouched = true;
+  if (!embedded) serverWindowLearned = true;
   if (unresolvedServerDefault) restampServerDefaultTraces(agent, hours, agent);
   else if (hours !== previousHours) invalidateTrace();
 }
@@ -841,7 +891,7 @@ function adoptWidgetWindow(window: WidgetResult["window"] | undefined): void {
 let inflightAgent: string | undefined;
 
 function currentAgent(): string {
-  if (pendingAgent !== undefined) return pendingAgent; // queued, newest intent
+  if (authState.pendingAgent !== undefined) return authState.pendingAgent; // queued, newest intent
   if (inflightAgent !== undefined) return inflightAgent; // running refresh's scope
   return agentEl.value; // published, authoritative
 }
@@ -869,7 +919,7 @@ function dispatchWidgetAction(action: () => Promise<void>): void {
 }
 
 async function runWidget(dryRun: boolean): Promise<WidgetResult> {
-  const hours = embedded ? currentHours() : standaloneQueryHours();
+  const hours = currentQueryHours();
   exploreWindowHours = hours;
   const s = explore.spec;
   const args: Record<string, unknown> = {
@@ -920,7 +970,7 @@ async function runWidget(dryRun: boolean): Promise<WidgetResult> {
     for (const [k, v] of Object.entries(args)) q.set(k, k === "dry_run" ? "1" : String(v));
     const res = await fetch(`api/widget?${q}`, { headers: authHeaders(), signal: abort.signal });
     const body: any = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
     return body.data as WidgetResult;
   }
   const mockHours = hours ?? currentHours();
@@ -1057,6 +1107,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
   const estimateBtn = el("button", "trace-close", "Estimate scan");
   estimateBtn.addEventListener("click", () => dispatchWidgetAction(async () => {
     const op = ++exploreOpSeq;
+    const reqEpoch = authState.authEpoch;
     explore.note = "Estimating…";
     renderView();
     try {
@@ -1070,14 +1121,23 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       syncHash();
       explore.note = "";
     } catch (e) {
-      if (op !== exploreOpSeq) return;
-      explore.note = `Estimate failed: ${e instanceof Error ? e.message : String(e)}`;
+      if (op !== exploreOpSeq || (e instanceof DOMException && e.name === "AbortError")) return;
+      const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.stale) {
+        explore.note = "Session updated — click Estimate scan to retry.";
+      } else if (handled.loginOpened) {
+        explore.note = "";
+        return;
+      } else {
+        explore.note = `Estimate failed: ${handled.message}`;
+      }
     }
     renderView();
   }));
   const runBtn = el("button", "run-btn", "Run query");
   runBtn.addEventListener("click", () => dispatchWidgetAction(async () => {
     const op = ++exploreOpSeq;
+    const reqEpoch = authState.authEpoch;
     explore.note = "Running…";
     renderView();
     try {
@@ -1091,8 +1151,16 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
       syncHash();
       explore.note = "";
     } catch (e) {
-      if (op !== exploreOpSeq) return;
-      explore.note = `Query failed: ${e instanceof Error ? e.message : String(e)}`;
+      if (op !== exploreOpSeq || (e instanceof DOMException && e.name === "AbortError")) return;
+      const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.stale) {
+        explore.note = "Session updated — click Run query to retry.";
+      } else if (handled.loginOpened) {
+        explore.note = "";
+        return;
+      } else {
+        explore.note = `Query failed: ${handled.message}`;
+      }
     }
     renderView();
   }));
@@ -1103,7 +1171,7 @@ function renderExplore(d: DashboardData | null, main: HTMLElement): void {
     const args = {
       measure: s.measure,
       dimension: s.dimension,
-      ...timeRangeArgument(embedded ? currentHours() : standaloneQueryHours()),
+      ...timeRangeArgument(currentQueryHours()),
       ...(s.granularity ? { granularity: s.granularity } : {}),
       ...(s.filters?.agent ? { agent: s.filters.agent } : {}),
       ...(s.filters?.model ? { model: s.filters.model } : {}),
@@ -1224,6 +1292,7 @@ async function submitQuestion(question: string): Promise<void> {
   // #5: the answer must match the filters on screen; stale completions are dropped
   const gen = askGen;
   const op = ++askOp;
+  const reqEpoch = authState.authEpoch;
   const abort = new AbortController();
   askAbort = abort;
   const activeAgent = currentAgent(); // #1(r24): pending share-link agent included
@@ -1268,7 +1337,7 @@ async function submitQuestion(question: string): Promise<void> {
         signal: abort.signal,
       });
       const body: any = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
       result = body.data as AskResult;
     } else {
       await new Promise((r) => setTimeout(r, 600));
@@ -1288,7 +1357,14 @@ async function submitQuestion(question: string): Promise<void> {
     }
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") return; // cancelled by a scope change
-    if (gen === askGen) askState.note = `Ask failed: ${e instanceof Error ? e.message : String(e)}`;
+    if (gen === askGen) {
+      const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+      if (handled.stale) {
+        askState.note = "Session updated — retry your question.";
+      } else {
+        askState.note = handled.loginOpened ? "" : `Ask failed: ${handled.message}`;
+      }
+    }
   } finally {
     // #5(r6): only this operation may clear pending — a stale finally must
     // never clobber a newer question's state
@@ -1376,12 +1452,12 @@ function traceListKey(hours: number | "server-default", agent: string, errorsOnl
 }
 
 function tracesKey(): string {
-  return traceListKey(currentQueryHours() ?? "server-default", currentAgent(), tracesState.errorsOnly);
+  return traceListKey(currentQueryHours() ?? SERVER_DEFAULT_VALUE, currentAgent(), tracesState.errorsOnly);
 }
 
 function restampServerDefaultTraces(previousAgent: string, hours: number, nextAgent: string): void {
   if (previousAgent !== nextAgent) return;
-  const previousKey = traceListKey("server-default", previousAgent, tracesState.errorsOnly);
+  const previousKey = traceListKey(SERVER_DEFAULT_VALUE, previousAgent, tracesState.errorsOnly);
   const nextKey = traceListKey(hours, nextAgent, tracesState.errorsOnly);
   if (
     tracesState.key === previousKey &&
@@ -1391,7 +1467,7 @@ function restampServerDefaultTraces(previousAgent: string, hours: number, nextAg
   if (tracesRequest?.key === previousKey) tracesRequest.key = nextKey;
 }
 
-async function fetchTracesList(force = false): Promise<void> {
+async function fetchTracesList(force = false, staleRetried = false): Promise<void> {
   const key = tracesKey();
   if (tracesState.loading || (tracesState.rows && tracesState.key === key)) return;
   // #1(r13): a failure for the CURRENT scope is terminal — no automatic
@@ -1400,6 +1476,8 @@ async function fetchTracesList(force = false): Promise<void> {
   if (!force && tracesState.error && tracesState.key === key) return;
   if (embedded && embeddedTracesBusy) return; // the settle path re-checks the key
   const gen = ++tracesGen;
+  const reqEpoch = authState.authEpoch;
+  let retryAfterStale = false;
   const request = { key };
   tracesRequest = request;
   tracesState.loading = true;
@@ -1452,23 +1530,48 @@ async function fetchTracesList(force = false): Promise<void> {
       });
       const res = await fetch(`api/traces?${q}`, { headers: authHeaders(), signal: abort.signal });
       const body: any = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+      if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
       rows = validateTraceListRows(body?.data);
     } else {
       rows = mockTracesList(currentHours(), tracesState.errorsOnly, agent);
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
+    const wasGated = authState.authRequired;
+    if (wasGated) loginDraft = "";
+    applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = request.key;
+    if (wasGated && !embedded && inflightAgent === undefined) void refresh();
   } catch (e) {
     if (gen !== tracesGen || (e instanceof DOMException && e.name === "AbortError")) return;
-    tracesState.error = e instanceof Error ? e.message : String(e);
+    const handled = handleStandaloneSecondaryAuthError(e, reqEpoch);
+    if (handled.stale) {
+      if (!staleRetried) {
+        tracesState.error = null;
+        retryAfterStale = true;
+      } else {
+        tracesState.error = "Session updated — click Retry to reload traces.";
+        tracesState.rows = null;
+        tracesState.key = request.key;
+      }
+      return;
+    }
+    if (handled.loginOpened) {
+      tracesState.error = null;
+      return;
+    }
+    tracesState.error = handled.message;
     tracesState.rows = null;
     tracesState.key = request.key; // #1(r13): the error ANSWERS this key — it must not refetch itself
   } finally {
     if (tracesRequest === request) tracesRequest = null;
     if (gen === tracesGen) {
       tracesState.loading = false;
+      if (retryAfterStale && currentView === "traces") {
+        void fetchTracesList(true, true);
+        renderView();
+        return;
+      }
       renderView();
       // an embedded fetch cannot be cancelled — refetch ONLY when the scope
       // moved while this request ran (#1-r13: never on a same-scope failure)
@@ -1477,10 +1580,31 @@ async function fetchTracesList(force = false): Promise<void> {
   }
 }
 
+function formatWindowLabel(hours: number | null): string {
+  if (hours == null) return "Server default";
+  return windowScopeText(hours);
+}
+
+function dashboardWindowHours(d: DashboardData): number {
+  return Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+}
+
+function dashboardScopeStale(): boolean {
+  if (!data) return false;
+  const dataHours = dashboardWindowHours(data);
+  const dataAgent = data.meta.agent ?? "";
+  return currentQueryHours() !== dataHours || currentAgent() !== dataAgent;
+}
+
 function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
+  const reqHours = currentQueryHours();
+  const reqAgent = currentAgent();
+  const tracesScope = reqAgent
+    ? `${formatWindowLabel(reqHours)} · agent: ${reqAgent}`
+    : formatWindowLabel(reqHours);
   const { card, body } = chartCard(
     "Trace explorer",
-    "recent traces in this scope, newest first — click one to open its waterfall, then click spans to expand",
+    `${tracesScope} — recent traces, newest first · click one to open its waterfall, then click spans to expand`,
     [],
   );
   card.classList.add("span-full");
@@ -1655,11 +1779,63 @@ let data: DashboardData | null = null;
 const initialView = VIEWS.find((v) => v.id === HASH_STATE.view)?.id;
 let currentView: (typeof VIEWS)[number]["id"] = initialView ?? "overview";
 const embedded = window.parent !== window;
-if (embedded && rangeEl.value === "server-default") rangeEl.value = "168";
-// agent filter arriving via a share link, applied on the first fetch
-let pendingAgent: string | undefined =
-  HASH_STATE.agent && HASH_STATE.agent.length <= 200 ? HASH_STATE.agent : undefined;
-setAgentSelectOptions(agentEl, [], pendingAgent ?? "");
+if (embedded && rangeEl.value === SERVER_DEFAULT_VALUE) rangeEl.value = "168";
+// Token sign-in & pending share-link/host agent state (#17, #636).
+const authState: StandaloneAuthState = {
+  authRequired: false,
+  authPromptNote: "",
+  pendingAgent: HASH_STATE.agent && HASH_STATE.agent.length <= 200 ? HASH_STATE.agent : undefined,
+  authEpoch: 0,
+};
+setAgentSelectOptions(agentEl, [], authState.pendingAgent ?? "");
+
+function handleStandaloneSecondaryAuthError(
+  e: unknown,
+  reqEpoch: number,
+): { loginOpened: boolean; stale: boolean; message: string } {
+  const detail = e instanceof Error ? e.message : String(e);
+  if (embedded) return { loginOpened: false, stale: false, message: detail };
+  const status = e instanceof HttpError ? e.status : null;
+  const retryAfter = e instanceof HttpError ? e.retryAfter : null;
+  const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, data != null);
+  if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(authState, reqEpoch)) {
+    return { loginOpened: false, stale: true, message: "" };
+  }
+  if (status === 429 && isAuthThrottleMessage(detail)) {
+    recordAuthThrottle(authState, detail, retryAfter);
+  }
+  if (outcome.action === "login") {
+    renderLoginPrompt(outcome.note);
+    return { loginOpened: true, stale: false, message: "" };
+  }
+  if (outcome.action === "banner") {
+    return { loginOpened: false, stale: false, message: authFailureNote(429, detail, retryAfter) };
+  }
+  return { loginOpened: false, stale: false, message: detail };
+}
+
+function resetStandaloneInflightAfterLogin(): void {
+  clearTimeout(refreshDebounce);
+  tracesGen++;
+  tracesAbort?.abort();
+  tracesRequest = null;
+  tracesState.loading = false;
+  tracesState.error = null;
+  tracesState.key = "";
+  exploreOpSeq++;
+  widgetAbort?.abort();
+  if (explore.note === "Estimating…" || explore.note === "Running…") explore.note = "";
+  askGen++;
+  askAbort?.abort();
+  if (askState.pending) askState.pending = null;
+  traceGen++;
+  traceAbort?.abort();
+  if (traceCard && !traceCard.events && !traceCard.error) traceCard = null;
+}
+
+function knownAgentOptions(): string[] {
+  return [...agentEl.options].filter((o) => !o.dataset?.pendingAgent).map((o) => o.value);
+}
 
 let syncingHash = false;
 function syncHash(): void {
@@ -1669,8 +1845,11 @@ function syncHash(): void {
   // Before the first dashboard response, do not turn the unresolved server
   // default into an explicit share-link scope. Non-preset effective windows
   // are also omitted because a fresh page cannot reconstruct that option.
-  if ((rangeTouched || data != null) && effectiveHours == null) q.set("range", String(currentHours()));
-  if (agentEl.value) q.set("agent", agentEl.value);
+  const shareRange =
+    standaloneQueryHours() != null && effectiveHours == null && isPresetRange(rangeEl.value) ? rangeEl.value : "";
+  if (shareRange) q.set("range", shareRange);
+  const activeAgent = currentAgent();
+  if (activeAgent) q.set("agent", activeAgent);
   syncingHash = true;
   history.replaceState(null, "", `#${q}`);
   syncingHash = false;
@@ -1689,43 +1868,54 @@ window.addEventListener("hashchange", () => {
     traceFocus = false;
     currentView = view;
   }
-  if (state.range && state.range !== "server-default" && [...rangeEl.options].some((o) => o.value === state.range)) {
-    const unresolvedPlaceholder = data == null && !rangeTouched;
-    [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
-    if (state.range !== String(currentHours()) || unresolvedPlaceholder) {
-      rangeEl.value = state.range;
-      rangeTouched = true;
-      effectiveHours = null;
-      scopeChanged = true;
+  if (Object.prototype.hasOwnProperty.call(state, "range")) {
+    if (state.range && state.range !== SERVER_DEFAULT_VALUE && isPresetRange(state.range)) {
+      const unresolvedPlaceholder = rangeEl.value === SERVER_DEFAULT_VALUE && !rangeTouched;
+      clearServerDefaultOption();
+      if (state.range !== String(currentHours()) || unresolvedPlaceholder || effectiveHours != null) {
+        rangeEl.value = state.range;
+        rangeTouched = true;
+        effectiveHours = null;
+        scopeChanged = true;
+      }
     }
+  } else if (!embedded && location.protocol.startsWith("http") && rangeTouched) {
+    ensureServerDefaultOption();
+    rangeTouched = false;
+    serverWindowLearned = false;
+    effectiveHours = null;
+    scopeChanged = true;
   }
-  const agent = state.agent ?? "";
-  let pendingHashAgent: string | undefined;
-  if (agent !== agentEl.value) {
-    if (agent === "" || [...agentEl.options].some((o) => o.value === agent)) {
-      agentEl.value = agent;
-      scopeChanged = true;
-    } else if (agent.length <= 200) {
-      // #1(r23): the agent may only exist in the TARGET range — the current
-      // range's option list cannot veto it. Carry it as the pending scope;
-      // the refresh queries with it and setData adopts meta.agent
-      // authoritatively (adding the option if needed) or shows the empty
-      // window that agent truly has.
-      pendingHashAgent = agent;
-      scopeChanged = true;
+  const agentUpd = resolveHashAgentUpdate(
+    state.agent ?? "",
+    currentAgent(),
+    knownAgentOptions(),
+  );
+  if (agentUpd.changed) {
+    setAgentSelectOptions(agentEl, data?.agentsList ?? [], agentUpd.selectValue ?? agentUpd.pendingAgent ?? "");
+    scopeChanged = true;
+  }
+  if (authState.authRequired) {
+    if (scopeChanged) {
+      clearTimeout(refreshDebounce);
+      refreshSeq++;
+      inflightAbort?.abort();
+      inflightAgent = undefined;
+      invalidateTrace();
+      exploreSpecChanged();
     }
-  }
-  if (pendingHashAgent !== undefined) {
-    setAgentSelectOptions(agentEl, data?.agentsList ?? [], pendingHashAgent);
+    if (agentUpd.changed || agentUpd.pendingAgent !== undefined) authState.pendingAgent = agentUpd.pendingAgent;
+    renderTabs();
+    renderView();
+    return;
   }
   if (scopeChanged) {
     invalidateTrace();
     scheduleRefresh();
     // AFTER scheduleRefresh: it clears pendingAgent (local-beats-host-push),
-    // but a hash navigation IS the newest local intent
-    if (pendingHashAgent !== undefined) {
-      pendingAgent = pendingHashAgent;
-    }
+    // but a hash navigation IS the newest local intent (including preserving
+    // an unchanged unknown #agent=... across a range change before load).
+    if (agentUpd.pendingAgent !== undefined) authState.pendingAgent = agentUpd.pendingAgent;
     syncHash();
   }
   renderTabs();
@@ -1770,15 +1960,58 @@ function updateScopeNotice(): void {
   scopeEl.appendChild(warn);
 }
 
+function renderScopeHeader(): void {
+  scopeEl.replaceChildren();
+  if (data) {
+    scopeEl.appendChild(el("span", "pill", data.meta.source === "mock" ? "sample data" : data.meta.source));
+    updateScopeNotice();
+    const dataHours = dashboardWindowHours(data);
+    const dataAgent = data.meta.agent ?? "";
+    if (dashboardScopeStale()) {
+      const cachedLabel = `cached dashboard panels: ${formatWindowLabel(dataHours)}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
+      if (currentView === "traces" && !authState.authRequired) {
+        const reqLabel = formatWindowLabel(currentQueryHours());
+        const reqAgent = currentAgent();
+        const tracesPart = reqAgent ? `Traces: ${reqLabel} (${reqAgent})` : `Traces: ${reqLabel}`;
+        scopeEl.appendChild(document.createTextNode(`${tracesPart} · ${cachedLabel}`));
+      } else {
+        scopeEl.appendChild(document.createTextNode(cachedLabel));
+      }
+    } else {
+      scopeEl.appendChild(document.createTextNode(`${formatWindowLabel(dataHours)} · by ${data.meta.granularity}`));
+    }
+    // data-freshness indicator from the newest event in the window
+    if (data.overview.last_event_ts) {
+      const ageMs = Date.now() - Date.parse(data.overview.last_event_ts);
+      const ageH = ageMs / 3_600_000;
+      const badge =
+        ageH < 2
+          ? el("span", "fresh good", "live")
+          : ageH < 48
+            ? el("span", "fresh ok", `updated ${Math.round(ageH)}h ago`)
+            : el("span", "fresh stale", `data ${Math.round(ageH / 24)}d old`);
+      badge.title = `newest event: ${data.overview.last_event_ts}`;
+      scopeEl.appendChild(badge);
+    }
+  } else {
+    updateScopeNotice();
+    if (currentView === "traces" && !authState.authRequired) {
+      const reqLabel = formatWindowLabel(currentQueryHours());
+      const reqAgent = currentAgent();
+      scopeEl.appendChild(document.createTextNode(reqAgent ? `Traces: ${reqLabel} (${reqAgent})` : `Traces: ${reqLabel}`));
+    }
+  }
+}
+
 // render_trace asked for the SPAN VIEW, not the dashboard: while focused,
 // only the waterfall card renders. Tabs and Close exit focus.
 let traceFocus = false;
 
 function renderView(): void {
   hideTooltip();
-  updateScopeNotice();
+  renderScopeHeader();
   mainEl.replaceChildren();
-  if (authRequired) {
+  if (authState.authRequired) {
     renderLoginPrompt(); // #17: survives resize-triggered re-renders
     return;
   }
@@ -1803,13 +2036,16 @@ function renderView(): void {
 }
 
 function setData(d: DashboardData): void {
-  const unresolvedServerDefault = !embedded && data == null && !rangeTouched && effectiveHours == null;
+  const unresolvedServerDefault = !embedded && rangeEl.value === SERVER_DEFAULT_VALUE && !rangeTouched && effectiveHours == null;
   const previousAgent = currentAgent();
   const dataAgent = d.meta.agent ?? "";
   const previousHours = currentHours();
+  if (authState.authRequired) loginDraft = "";
+  applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
+  if (!embedded) serverWindowLearned = true;
   inflightAgent = undefined; // the published meta.agent is authoritative now
-  const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+  const hours = dashboardWindowHours(d);
   // Reflect the data's actual window in the range control, adding an option
   // when the server returns a window outside the built-in presets.
   selectRangeHours(hours);
@@ -1820,27 +2056,6 @@ function setData(d: DashboardData): void {
     exploreWindowHours != null &&
     exploreWindowHours !== nextHours
   ) exploreSpecChanged();
-  scopeEl.replaceChildren();
-  scopeEl.appendChild(el("span", "pill", d.meta.source === "mock" ? "sample data" : d.meta.source));
-  updateScopeNotice(); // #7(r11): recomputed here AND on every Explore change
-  scopeEl.appendChild(
-    document.createTextNode(
-      `${windowScopeText(hours)} · by ${d.meta.granularity}`,
-    ),
-  );
-  // data-freshness indicator from the newest event in the window
-  if (d.overview.last_event_ts) {
-    const ageMs = Date.now() - Date.parse(d.overview.last_event_ts);
-    const ageH = ageMs / 3_600_000;
-    const badge =
-      ageH < 2
-        ? el("span", "fresh good", "live")
-        : ageH < 48
-          ? el("span", "fresh ok", `updated ${Math.round(ageH)}h ago`)
-          : el("span", "fresh stale", `data ${Math.round(ageH / 24)}d old`);
-    badge.title = `newest event: ${d.overview.last_event_ts}`;
-    scopeEl.appendChild(badge);
-  }
   const bytes = d.meta.bytes_processed;
   const fmtBytes =
     bytes == null
@@ -1911,7 +2126,7 @@ async function fetchStandalone(
     } catch {
       throw new Error(`HTTP ${res.status}: response was not JSON`);
     }
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
     if (!body?.data?.overview) throw new Error("malformed dashboard payload");
     return body.data as DashboardData;
   }
@@ -1924,11 +2139,21 @@ async function fetchStandalone(
 // Token sign-in for protected servers: the token is exchanged for an HttpOnly
 // cookie via POST /auth/login and never appears in a URL. The prompt is app
 // STATE (#17) — a resize/re-render rebuilds it instead of erasing it.
-let authRequired = false;
 let loginDraft = ""; // #15: a half-typed token survives resize re-renders
+let loginInflight = false;
+let loginPromptGen = 0;
 
-function renderLoginPrompt(): void {
-  authRequired = true;
+function renderLoginPrompt(initialNote?: string): void {
+  const gen = ++loginPromptGen;
+  authState.authRequired = true;
+  const liveThrottle = activeAuthThrottleNote(authState);
+  if (initialNote !== undefined && initialNote !== "") {
+    authState.authPromptNote =
+      isAuthThrottleMessage(initialNote) && liveThrottle ? liveThrottle : initialNote;
+  } else {
+    authState.authPromptNote = resolveAuthPromptNote(authState);
+  }
+  renderScopeHeader();
   statusEl.textContent = "";
   statusEl.classList.remove("error");
   mainEl.classList.remove("loading");
@@ -1944,17 +2169,53 @@ function renderLoginPrompt(): void {
     loginDraft = input.value;
   });
   const btn = el("button", "run-btn", "Sign in");
-  const note = el("div", "sub", "");
+  btn.disabled = loginInflight;
+  const note = el("div", "sub", authState.authPromptNote);
   const submit = async (): Promise<void> => {
+    if (loginInflight || btn.disabled) return;
+    loginInflight = true;
     btn.disabled = true;
-    const res = await loginWithToken(input.value).catch(() => ({ ok: false, error: "Sign-in request failed — try again." }));
-    if (res.ok) {
-      authRequired = false;
-      loginDraft = "";
-      void refresh();
-    } else {
-      btn.disabled = false;
-      note.textContent = res.error ?? "Invalid token — try again.";
+    try {
+      const res = await loginWithToken(input.value).catch(() => ({
+        ok: false as const,
+        error: "Sign-in request failed — try again.",
+        status: undefined,
+        retryAfter: null,
+        rawError: "",
+      }));
+      if (res.ok) {
+        loginInflight = false;
+        loginDraft = "";
+        input.value = "";
+        clearAuthThrottle(authState);
+        if (!authState.authRequired) {
+          // Even if an earlier 200 already closed Sign-in (and may have launched
+          // a pre-cookie refresh), advance authEpoch so any stale pre-cookie 401
+          // retries with the new session instead of reopening Sign-in.
+          authState.authEpoch++;
+          authState.authPromptNote = "";
+          return;
+        }
+        applyStandaloneLoginSuccess(authState);
+        resetStandaloneInflightAfterLogin();
+        renderView();
+        void refresh();
+      } else {
+        loginInflight = false;
+        if (!authState.authRequired) return;
+        if (res.status === 429 && isAuthThrottleMessage(res.rawError ?? "")) {
+          recordAuthThrottle(authState, res.rawError ?? "", res.retryAfter ?? null);
+        }
+        authState.authPromptNote = res.error ?? "Invalid token — try again.";
+        if (gen === loginPromptGen) {
+          btn.disabled = false;
+          note.textContent = authState.authPromptNote;
+        } else {
+          renderView();
+        }
+      }
+    } finally {
+      loginInflight = false;
     }
   };
   btn.addEventListener("click", () => void submit());
@@ -1970,6 +2231,7 @@ function renderLoginPrompt(): void {
 }
 
 let rangeTouched = false;
+let serverWindowLearned = false;
 
 // Only the most recent refresh may publish results: a slow older request must
 // never overwrite newer filters (monotonic sequence + abort for HTTP).
@@ -1981,22 +2243,32 @@ let inflightAbort: AbortController | null = null;
 let embeddedRefreshBusy = false;
 let embeddedRefreshQueued = false;
 
-async function refresh(): Promise<void> {
+async function refresh(staleRetried = false): Promise<void> {
   if (embedded && embeddedRefreshBusy) {
     embeddedRefreshQueued = true; // controls/pendingAgent stay untouched for the rerun
     refreshSeq++; // #5(r7): the in-flight refresh must not publish or reset controls
     return;
   }
   const seq = ++refreshSeq;
+  const reqEpoch = authState.authEpoch;
   inflightAbort?.abort();
   const abort = new AbortController();
   inflightAbort = abort;
 
   const hours = currentHours(); // #18: honor a non-preset effective window
   // #6(r5): a pushed scope is authoritative — "" is the explicit all-agents
-  // sentinel and must CLEAR a previously selected agent, not defer to it
-  const pushed = pendingAgent;
-  pendingAgent = undefined;
+  // sentinel and must CLEAR a previously selected agent, not defer to it.
+  // If a replacement refresh aborts an earlier in-flight refresh (e.g., signing
+  // in while the initial #agent=... load is still pending), carry inflightAgent
+  // forward so the filter is not silently dropped when agentEl is still empty.
+  const isPendingOpt = [...agentEl.options].some((o) => o.value === agentEl.value && o.dataset?.pendingAgent);
+  const pushed =
+    authState.pendingAgent !== undefined
+      ? authState.pendingAgent
+      : inflightAgent !== undefined && (inflightAgent !== agentEl.value || isPendingOpt)
+        ? inflightAgent
+        : undefined;
+  authState.pendingAgent = undefined;
   const agent = pushed !== undefined ? pushed || undefined : agentEl.value || undefined;
   inflightAgent = agent ?? ""; // #1(r24): the consumed scope stays visible to currentAgent()
   mainEl.classList.add("loading");
@@ -2029,17 +2301,54 @@ async function refresh(): Promise<void> {
     setData(d);
   } catch (e) {
     if (seq !== refreshSeq || (e instanceof DOMException && e.name === "AbortError")) return;
+    inflightAgent = undefined;
     const detail = e instanceof Error ? e.message : String(e);
-    if (!embedded && isUnauthorized(detail)) {
-      renderLoginPrompt();
-      return;
+    if (!embedded) {
+      const status = e instanceof HttpError ? e.status : null;
+      const retryAfter = e instanceof HttpError ? e.retryAfter : null;
+      const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, data != null, pushed, reqEpoch);
+      if (outcome.action === "stale") {
+        if (!staleRetried) {
+          void refresh(true);
+        } else {
+          statusEl.textContent = data
+            ? "Session updated — change range or reload to refresh."
+            : "Session updated — reload to retry.";
+          statusEl.classList.remove("error");
+        }
+        return;
+      }
+      if (outcome.action === "login") {
+        renderLoginPrompt(outcome.note);
+        return;
+      }
+      if (outcome.action === "banner") {
+        statusEl.textContent = outcome.note;
+        statusEl.classList.add("error");
+        if (!hasKnownWindow() && currentView === "traces") {
+          renderView();
+        } else {
+          renderScopeHeader();
+        }
+        return;
+      }
+      if (!hasKnownWindow() && currentView === "traces") {
+        renderView();
+      } else {
+        renderScopeHeader();
+      }
+    } else if (pushed !== undefined && authState.pendingAgent === undefined) {
+      authState.pendingAgent = pushed;
     }
     statusEl.textContent = data
-      ? `Refresh failed: ${detail} — showing previously loaded data`
+      ? `Refresh failed: ${detail} — cached dashboard panels show previously loaded data`
       : `Load failed: ${detail}`;
     statusEl.classList.add("error");
   } finally {
-    if (seq === refreshSeq) mainEl.classList.remove("loading");
+    if (seq === refreshSeq) {
+      mainEl.classList.remove("loading");
+      inflightAgent = undefined;
+    }
   }
 }
 
@@ -2063,7 +2372,7 @@ async function fetchTrace(traceId: string, signal?: AbortSignal): Promise<{ even
     const q = new URLSearchParams({ trace_id: traceId, ...(hours == null ? {} : { time_range_hours: String(hours) }) });
     const res = await fetch(`api/trace?${q}`, { headers: authHeaders(), signal });
     const body: any = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw new HttpError(body?.error ?? `HTTP ${res.status}`, res.status, res.headers?.get?.("retry-after") ?? null);
     return { events: body?.data ?? [], truncated: !!body?.truncated };
   }
   return { events: mockTrace(traceId, currentHours()), truncated: false }; // r15 residual: preview honors the active window
@@ -2338,16 +2647,18 @@ let embeddedTraceQueued: string | null = null;
 // and clears the queue, and a captured dequeue must recheck before starting
 let traceIntentEpoch = 0;
 
-async function showTrace(traceId: string): Promise<void> {
+async function showTrace(traceId: string, staleRetried = false): Promise<void> {
   if (embedded && embeddedTraceBusy) {
     embeddedTraceQueued = traceId;
     return;
   }
   const gen = ++traceGen;
+  const reqEpoch = authState.authEpoch;
+  const targetView = staleRetried && traceCard?.traceId === traceId ? traceCard.view : currentView;
   traceAbort?.abort();
   const abort = new AbortController();
   traceAbort = abort;
-  traceCard = { traceId, view: currentView, events: null, truncated: false, error: null };
+  traceCard = { traceId, view: targetView, events: null, truncated: false, error: null };
   renderView();
   document.getElementById("trace-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   focusTraceCard(); // #3(r22): the clicked list button was just replaced
@@ -2359,7 +2670,19 @@ async function showTrace(traceId: string): Promise<void> {
   } catch (err) {
     if (gen !== traceGen || traceCard?.traceId !== traceId) return;
     if (err instanceof DOMException && err.name === "AbortError") return;
-    traceCard = { ...traceCard, error: err instanceof Error ? err.message : String(err) };
+    const handled = handleStandaloneSecondaryAuthError(err, reqEpoch);
+    if (handled.stale) {
+      if (!staleRetried) {
+        void showTrace(traceId, true);
+        return;
+      }
+      traceCard = { ...traceCard, error: "Session updated — click the trace again to retry." };
+    } else if (handled.loginOpened) {
+      traceCard = null;
+      return;
+    } else {
+      traceCard = { ...traceCard, error: handled.message };
+    }
   } finally {
     if (embedded) {
       if (embeddedTraceQueued) {
@@ -2380,7 +2703,7 @@ async function showTrace(traceId: string): Promise<void> {
   }
   const restoreFocus = snapshotFocusForTrace(); // #4(r23): decide BEFORE replacing the DOM
   renderView();
-  restoreFocus();
+  if (!authState.authRequired) restoreFocus();
 }
 
 // #4(r23): the loaded trace render must not STEAL focus — it may claim it
@@ -2438,17 +2761,21 @@ function invalidateTrace(): void {
 // and can never reset the controls before the queued rerun reads them.
 let refreshDebounce: ReturnType<typeof setTimeout> | undefined;
 function scheduleRefresh({ preserveTransientAgent = false }: { preserveTransientAgent?: boolean } = {}): void {
-  const transientAgent = preserveTransientAgent ? pendingAgent ?? inflightAgent : undefined;
+  const isPendingOpt = [...agentEl.options].some((o) => o.value === agentEl.value && o.dataset?.pendingAgent);
+  const transientAgent = preserveTransientAgent
+    ? authState.pendingAgent ?? inflightAgent ?? (isPendingOpt && agentEl.value ? agentEl.value : undefined)
+    : undefined;
   refreshSeq++; // stale publication is dead from this instant
   inflightAbort?.abort(); // standalone work stops before the debounce, too
   // #3(r8): a LOCAL choice outranks any queued host push. A range change is
   // different: it keeps the active agent while moving that scope to a new
   // window, including while the dashboard request that supplied it is in flight.
-  pendingAgent = transientAgent;
+  authState.pendingAgent = transientAgent;
   inflightAgent = undefined; // #1(r24): and outranks the superseded refresh's scope
   exploreSpecChanged(); // #15(r9): Explore results computed under the old scope are stale
   tracesGen++; // the trace-explorer list belongs to the old scope too
   tracesAbort?.abort();
+  tracesRequest = null;
   tracesState.rows = null;
   tracesState.loading = false;
   tracesState.error = null; // #1(r13): a stale error must not block the new scope
@@ -2458,22 +2785,23 @@ function scheduleRefresh({ preserveTransientAgent = false }: { preserveTransient
 }
 
 rangeEl.addEventListener("change", () => {
-  const serverDefaultSelected = rangeEl.value === "server-default";
+  const serverDefaultSelected = rangeEl.value === SERVER_DEFAULT_VALUE;
+  const selectedOption = [...rangeEl.options].find((o) => o.value === rangeEl.value);
   rangeTouched = !serverDefaultSelected;
-  effectiveHours = null; // a user-selected preset or unresolved default wins
-  if (!serverDefaultSelected) {
-    [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
-  }
+  if (serverDefaultSelected) serverWindowLearned = false;
+  effectiveHours = selectedOption?.dataset?.dynamic ? Number(rangeEl.value) : null;
+  if (!serverDefaultSelected) clearServerDefaultOption();
   invalidateTrace();
   scheduleRefresh({ preserveTransientAgent: true });
   syncHash();
-  renderView();
+  if (!authState.authRequired) renderView();
 });
 agentEl.addEventListener("change", () => {
   invalidateTrace();
   scheduleRefresh();
+  setAgentSelectOptions(agentEl, data?.agentsList ?? [], agentEl.value);
   syncHash();
-  renderView();
+  if (!authState.authRequired) renderView();
 });
 
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2496,14 +2824,14 @@ new ResizeObserver(() => {
 }).observe(mainEl);
 
 // share-link state: restore the time range before the first fetch
-if (
-  HASH_STATE.range &&
-  HASH_STATE.range !== "server-default" &&
-  [...rangeEl.options].some((o) => o.value === HASH_STATE.range)
-) {
+if (HASH_STATE.range && HASH_STATE.range !== SERVER_DEFAULT_VALUE && isPresetRange(HASH_STATE.range)) {
   rangeEl.value = HASH_STATE.range;
   rangeTouched = true;
-  [...rangeEl.options].find((o) => o.value === "server-default")?.remove();
+  clearServerDefaultOption();
+} else if (!embedded && location.protocol.startsWith("http")) {
+  // Until the user picks a preset or the server supplies BQAA_DEFAULT_HOURS,
+  // show "Server default" instead of misreporting the 168h HTML preset.
+  ensureServerDefaultOption();
 }
 
 renderTabs();
@@ -2536,7 +2864,7 @@ if (embedded) {
       // promote the pushed scope so curated tabs match the widget; an absent
       // agent filter means ALL agents and must clear any previous selection
       const widgetAgent = payload.spec.filters?.agent ?? "";
-      pendingAgent = widgetAgent;
+      authState.pendingAgent = widgetAgent;
       setAgentSelectOptions(agentEl, data?.agentsList ?? [], widgetAgent);
       currentView = "explore";
       renderTabs();
@@ -2585,7 +2913,7 @@ if (embedded) {
       // The host push is newer than a queued share-link/widget scope. Clear
       // that transient intent before setData adopts meta.agent and exposes it
       // in the selector (including agents absent from agentsList).
-      pendingAgent = undefined;
+      authState.pendingAgent = undefined;
       setData(d);
     }
   };
