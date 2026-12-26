@@ -270,17 +270,13 @@ from token counts. Two hidden constants supply the rates, both in **USD per
 | `price_per_1m_input_tokens`  | Input price (USD per 1M tokens)  | `1.25`  | Prompt token sum     |
 | `price_per_1m_output_tokens` | Output price (USD per 1M tokens) | `5.00`  | Completion token sum |
 
-For each row and token type, the sums use the first non-NULL count. They start
-with `usage_prompt_tokens` and `usage_completion_tokens`, respectively, and
-fall back to `attributes.usage_metadata`. The fallback checks the direct
-logger's `prompt_tokens` and `completion_tokens` before Gemini's
-`prompt_token_count` and `candidates_token_count`. Each sum defaults to `0`
-if all counts are NULL.
+See [Reading the panels](#reading-the-panels) for the token fallback order.
+Each sum defaults to `0` if all counts are NULL.
 
-Both defaults are **placeholders**. Change them in **Dashboard Settings →
-Variables**, not in [`llm_calls_total.sql`](queries/llm_calls_total.sql), which
-computes the estimate. They are a single blended rate per direction, so a
-dashboard spanning several models with different prices reports an
+Both price defaults are **placeholders**. Change them in **Dashboard Settings
+→ Variables**, not in [`llm_calls_total.sql`](queries/llm_calls_total.sql),
+which computes the estimate. They are a single blended rate per direction, so
+a dashboard spanning several models with different prices reports an
 approximation — token counts remain the exact signal. **Estimated cost** shows
 four decimals, so small test spend is visible.
 
