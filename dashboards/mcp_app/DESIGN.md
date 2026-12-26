@@ -231,8 +231,9 @@ single CSP-safe file and the chart set is small and bespoke.
   export; legends whenever ≥2 series. Chart colors come from a
   CVD-validated palette; series identity is never color-alone.
 - **Views** (9): Overview, Ask, Latency, Tokens, Tools, Cost (client-side
-  price book in `localStorage` × exact token sums), Agents (HITL +
-  delegation), Traces (recent trace explorer + expandable span waterfall),
+  price book in `localStorage` × exact token sums; `src/prices.ts` decides
+  when a model has no price, and its cost is then unknown, never $0), Agents
+  (HITL + delegation), Traces (recent trace explorer + expandable span waterfall),
   Explore (widget builder with dry-run estimate). Trace
   drill-down renders a **waterfall** (`src/spans.ts` reconstructs spans from
   start/complete event pairs with completion-only latency fallback and
@@ -256,7 +257,7 @@ single CSP-safe file and the chart set is small and bespoke.
   user-picked range back to the server default (invalid explicit `range` values
   are ignored).
 
-## 7. Testing strategy (`tests/`, `npm test` — 239 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 259 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,
@@ -266,6 +267,8 @@ single CSP-safe file and the chart set is small and bespoke.
 - **CA & mock & span tests** (`ca.test.mjs`, `mock.test.mjs`, `spans.test.mjs`):
   fail-closed SQL scope grammar, `withScope` strict enforcement, mock domain
   round-tripping, and trace waterfall span reconstruction.
+- **Price book tests** (`prices.test.mjs`): empty vs 0 vs invalid entries, old
+  saved prices, and rows without a model name.
 - **UI, mounted DOM & bundle tests** (`ui.test.mjs`, `mcp-app-mounted.test.mjs`, `bundle.test.mjs`): UTC-invariant `bucketLabel` across
   timezones, CSV formula neutralization, MCP `isError` trace-list error
   propagation, headless DOM smoke/mounted behavioral tests over `src/ui.ts` and
