@@ -35,6 +35,7 @@ import textwrap
 import threading
 import types
 
+import click
 import pytest
 import typer
 from typer.testing import CliRunner
@@ -2733,12 +2734,12 @@ def test_import_dataplex_glossary_help_explains_link_option_validation():
   result = _RUNNER.invoke(
       app,
       ["import-dataplex-glossary", "--help"],
-      env={"COLUMNS": "200"},
+      env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"},
       terminal_width=200,
   )
 
   assert result.exit_code == 0
-  help_text = " ".join(result.output.replace("│", " ").split())
+  help_text = " ".join(click.unstyle(result.output).replace("│", " ").split())
   lookup_scope = (
       "Affects only lookups made with --include-links or "
       "--include-definitions."

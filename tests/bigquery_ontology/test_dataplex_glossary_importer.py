@@ -5509,8 +5509,13 @@ def test_cli_without_link_flags_builds_no_catalog_client(monkeypatch):
   assert result.stderr == summary + "\n"
 
 
+@pytest.mark.parametrize(
+    "flags", [["--include-links"], []], ids=["with_links", "without_links"]
+)
 @pytest.mark.parametrize("value", ["0", "-3"])
-def test_cli_rejects_a_non_positive_max_links_per_term(monkeypatch, value):
+def test_cli_rejects_a_non_positive_max_links_per_term(
+    monkeypatch, flags, value
+):
   def _unexpected():
     raise AssertionError("no client may be built for invalid arguments")
 
@@ -5522,7 +5527,7 @@ def test_cli_rejects_a_non_positive_max_links_per_term(monkeypatch, value):
       [
           "import-dataplex-glossary",
           _GLOSSARY,
-          "--include-links",
+          *flags,
           f"--max-links-per-term={value}",
           "--json",
       ],
