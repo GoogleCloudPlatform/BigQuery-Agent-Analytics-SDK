@@ -967,6 +967,10 @@ def classify_endpoint(endpoint: str) -> str:
   )
 
 
+class _RequestSizingError(RuntimeError):
+  """The BigQuery client could not build a request body for sizing."""
+
+
 class BigQueryJudgeBackend:
   """Runs the judge in BigQuery, so trace text stays in the project.
 
@@ -977,7 +981,9 @@ class BigQueryJudgeBackend:
   adds its ``default_query_job_config`` (and, for a
   ``LabeledBigQueryClient``, the SDK labels). A batch over the cap is
   split over several queries; a single request over it is not sent and
-  gets an error reply.
+  gets an error reply. If the request size cannot be computed with the
+  installed BigQuery client, the affected requests also get error
+  replies without being sent.
 
   * A Gemini endpoint (the default, ``gemini-3.8-flash``; also a Vertex
     AI ``https://`` URL or a ``projects/...`` resource name) runs
@@ -1118,7 +1124,10 @@ class BigQueryJudgeBackend:
     if len({r.key for r in requests}) != len(requests):
       raise ValueError("request keys must be unique within a batch")
     replies: dict[str, JudgeReply] = {}
-    chunks, oversized = self._chunks(requests)
+    try:
+      chunks, oversized = self._chunks(requests)
+    except _RequestSizingError as exc:
+      return [JudgeReply(r.key, None, error=str(exc)) for r in requests]
     for request, size in oversized:
       replies[request.key] = self._not_sent(request, size)
     for chunk in chunks:
@@ -1128,7 +1137,11 @@ class BigQueryJudgeBackend:
   def request_bytes(self, system: str) -> int:
     """The bytes of a query's request body other than its prompts: each
     prompt adds its element of the prompts array, and two elements are
-    two bytes apart."""
+    two bytes apart.
+
+    Raises:
+      RuntimeError: the installed BigQuery client cannot size the body.
+    """
     probe = JudgeRequest("", system, "", {})
     return self._body_bytes(self._job_config([probe])) - self._element_bytes(
         probe
@@ -1182,7 +1195,10 @@ class BigQueryJudgeBackend:
     still over the cap is split, and a request over it alone is not
     sent."""
     config = self._job_config(chunk)
-    size = self._body_bytes(config)
+    try:
+      size = self._body_bytes(config)
+    except _RequestSizingError as exc:
+      return {r.key: JudgeReply(r.key, None, error=str(exc)) for r in chunk}
     if size <= self._max_request_bytes:
       return self._run(chunk, config)
     if len(chunk) == 1:
@@ -1255,19 +1271,28 @@ class BigQueryJudgeBackend:
       # google-cloud-bigquery before 3.10 has no public property, but
       # client.query still merges this one.
       default = getattr(self._bq, "_default_query_job_config", None)
-    if isinstance(default, bigquery.QueryJobConfig):
-      config = config._fill_from_default(default)
     project = getattr(self._bq, "project", None)
     location = getattr(self._bq, "location", None)
-    reference = bigquery_job._JobReference(
-        _SIZING_JOB_ID,
-        project=project if isinstance(project, str) else "",
-        location=location if isinstance(location, str) and location else None,
-    )
-    job = bigquery_job.QueryJob(
-        reference, self.query(), client=None, job_config=config
-    )
-    return _json_size(job.to_api_repr())
+    location = location if isinstance(location, str) and location else None
+    query = self.query()
+    try:
+      if isinstance(default, bigquery.QueryJobConfig):
+        config = config._fill_from_default(default)
+      reference = bigquery_job._JobReference(
+          _SIZING_JOB_ID,
+          project=project if isinstance(project, str) else "",
+          location=location,
+      )
+      job = bigquery_job.QueryJob(
+          reference, query, client=None, job_config=config
+      )
+      body = job.to_api_repr()
+    except (AttributeError, TypeError) as exc:
+      raise _RequestSizingError(
+          "the request size could not be computed with this "
+          "google-cloud-bigquery version; it was not sent"
+      ) from exc
+    return _json_size(body)
 
   def _run(
       self, chunk: Sequence[JudgeRequest], config: Any
