@@ -1882,6 +1882,186 @@ def test_item_pages_are_read_once_without_losing_items(
 
 
 @pytest.mark.parametrize(
+    "items_field, operation, token",
+    [
+        ("categories", "ListGlossaryCategories", "unfollowed"),
+        ("terms", "ListGlossaryTerms", "   "),
+    ],
+    ids=["categories", "terms_whitespace"],
+)
+def test_glossary_list_pager_rejects_a_set_final_token(
+    items_field, operation, token
+):
+  client = FakeGlossaryClient(
+      categories=[_category("customer")], terms=[_term("churn")]
+  )
+  page = types.SimpleNamespace(next_page_token=token, **{items_field: []})
+  pager = FakePager([page], items_field)
+  setattr(client, f"list_glossary_{items_field}", lambda **kw: pager)
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      f"Dataplex {operation} pager ended with a non-empty next "
+      "page token; refusing to emit a partial ontology."
+  )
+
+
+@pytest.mark.parametrize(
+    "raw_page",
+    [
+        types.SimpleNamespace(next_page_token="more"),
+        {"nextPageToken": "more"},
+        {"next_page_token": "more"},
+        {"nextPageToken": "", "next_page_token": "more"},
+    ],
+    ids=["object", "mapping_camel", "mapping_snake", "mapping_empty_camel"],
+)
+def test_glossary_list_pager_rejects_a_set_raw_page_token(raw_page):
+  page = types.SimpleNamespace(
+      categories=[_category("customer")], raw_page=raw_page
+  )
+  pager = FakePager([page], "categories")
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: pager
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      "Dataplex ListGlossaryCategories pager ended with a non-empty next "
+      "page token; refusing to emit a partial ontology."
+  )
+
+
+def test_glossary_list_pager_rejects_a_token_on_the_pager():
+  page = FakePage(categories=[_category("customer")])
+  pager = FakePager([page], "categories")
+  pager.next_page_token = "p2"
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: pager
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      "Dataplex ListGlossaryCategories pager ended with a non-empty next "
+      "page token; refusing to emit a partial ontology."
+  )
+
+
+def test_glossary_list_pager_rejects_an_empty_single_use_pager_token():
+  class Pager:
+    categories = ()
+    next_page_token = "p2"
+
+    def __init__(self):
+      self.pages = iter(())
+
+    def __iter__(self):
+      return iter(())
+
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: Pager()
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      "Dataplex ListGlossaryCategories pager ended with a non-empty next "
+      "page token; refusing to emit a partial ontology."
+  )
+
+
+def test_glossary_list_pager_rejects_a_delegated_final_token():
+  class Page:
+
+    def __init__(self, response):
+      self.response = response
+
+    def __getattr__(self, name):
+      return getattr(self.response, name)
+
+  page = Page(
+      types.SimpleNamespace(
+          categories=[_category("customer")], next_page_token="p2"
+      )
+  )
+  pager = FakePager([page], "categories")
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: pager
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      "Dataplex ListGlossaryCategories pager ended with a non-empty next "
+      "page token; refusing to emit a partial ontology."
+  )
+
+
+def test_glossary_list_pager_accepts_an_unset_raw_page_slot():
+  class Page:
+    __slots__ = ("categories", "raw_page")
+
+  page = Page()
+  page.categories = [_category("customer")]
+  pager = FakePager([page], "categories")
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: pager
+
+  ontology = load_ontology_from_string(
+      import_dataplex_glossary(_GLOSSARY, glossary_client=client)[0]
+  )
+
+  assert [e.name for e in ontology.entities] == [
+      "category_customer",
+      "term_churn",
+  ]
+
+
+@pytest.mark.parametrize(
+    "final_fields",
+    [
+        {"next_page_token": ""},
+        {"next_page_token": None},
+        {},
+        {"next_page_token": 7},
+        {"raw_page": {"nextPageToken": "", "next_page_token": None}},
+        {"raw_page": types.SimpleNamespace(next_page_token="")},
+    ],
+    ids=[
+        "empty",
+        "none",
+        "missing",
+        "non_string_ignored",
+        "raw_mapping_unset",
+        "raw_object_empty",
+    ],
+)
+def test_glossary_list_pager_accepts_an_unset_final_token(final_fields):
+  pages = [
+      types.SimpleNamespace(
+          categories=[_category("customer")], next_page_token="more"
+      ),
+      types.SimpleNamespace(categories=[_category("party")], **final_fields),
+  ]
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: FakePager(pages, "categories")
+
+  ontology = load_ontology_from_string(
+      import_dataplex_glossary(_GLOSSARY, glossary_client=client)[0]
+  )
+
+  assert [e.name for e in ontology.entities] == [
+      "category_customer",
+      "category_party",
+      "term_churn",
+  ]
+
+
+@pytest.mark.parametrize(
     "pages",
     [
         [[_category("customer")], _category("party")],
@@ -1942,6 +2122,33 @@ def test_api_core_page_iterators_are_read_once():
       "category_party",
       "term_churn",
   ]
+
+
+def test_glossary_list_pager_rejects_a_set_grpc_iterator_token():
+  page_iterator = pytest.importorskip("google.api_core.page_iterator")
+  response = types.SimpleNamespace(
+      categories=[_category("customer")], next_page_token="more"
+  )
+  method = mock.Mock(return_value=response)
+  request = types.SimpleNamespace(page_token="")
+  pager = page_iterator.GRPCIterator(
+      client=None,
+      method=method,
+      request=request,
+      items_field="categories",
+      max_results=1,
+  )
+  client = FakeGlossaryClient(terms=[_term("churn")])
+  client.list_glossary_categories = lambda **kw: pager
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+
+  assert str(info.value) == (
+      "Dataplex ListGlossaryCategories pager ended with a non-empty next "
+      "page token; refusing to emit a partial ontology."
+  )
+  method.assert_called_once_with(request)
 
 
 @pytest.mark.parametrize(

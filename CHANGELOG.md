@@ -96,6 +96,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-empty `next_page_token` now fails the import with the term and
   lookup location instead of emitting a partial ontology.
 
+- **`gm import-dataplex-glossary` fails on prematurely exhausted
+  list pagers** — A category or term response pager whose pages end with
+  a non-empty page token now fails the import instead of emitting a
+  partial ontology.
+
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
   validated, non-error classifications for configured metrics into

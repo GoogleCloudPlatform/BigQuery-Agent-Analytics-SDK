@@ -265,8 +265,9 @@ gm import-dataplex-glossary <glossary> [--ontology-name <name>]
   project or that project under its other form (ID or number). Only
   then does it list every category and term (all pages) under the
   glossary's canonical resource name. A list page that reports any
-  unreachable location (even a blank entry), or a response page without
-  its `categories` or `terms` field, fails the import
+  unreachable location (even a blank entry), a response page without
+  its `categories` or `terms` field, or a category or term response
+  pager whose pages end with a non-empty page token fails the import
   (`import-api-error`) instead of producing a partial ontology.
 - The glossary becomes the concept scheme: the root `ontology`, named
   after the glossary ID unless `--ontology-name` is given, with
@@ -412,8 +413,9 @@ project, location or glossary, or a `GetGlossary` response without a
 resource name or naming another glossary (`import-validation`); a
 Dataplex API, transport, credential, response-decoding or client
 construction failure, a list page with unreachable locations or without
-its items, an unreadable entry-link lookup, or a term with more than
-`--max-links-per-term` entry links in one location
+its items, a category or term response pager whose pages end with a
+non-empty page token, an unreadable entry-link lookup, or a term with
+more than `--max-links-per-term` entry links in one location
 (`import-api-error`); and an unwritable `-o` path or stdout
 (`cli-output-error`). Exit 3 is an unexpected error, including one
 raised while writing the output; with `--json` it is reported as a
