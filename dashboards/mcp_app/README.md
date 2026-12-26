@@ -19,7 +19,7 @@ and get nine views:
 | **Latency** | p95 by agent × model bars; avg / TTFT / p50 / p95 / p99 table |
 | **Tokens** | prompt vs completion stacked columns; model comparison; top sessions by tokens with trace drill-down |
 | **Tools** | succeeded/failed calls per tool; failure-rate and latency table |
-| **Cost** | editable per-model price book × exact token sums; cost over time and by model |
+| **Cost** | editable per-model price book × exact token sums; cost over time and by model. A model without both prices reads "no price set" and stays out of the totals, which then say how many models they cover; cost over time needs a price for every model. In the price book, empty means not set and 0 means free |
 | **Agents** | HITL requests/completions/wait times; agent delegation map |
 | **Traces** | trace explorer: recent traces (errors-only toggle) with click-through to an expandable span waterfall |
 | **Explore** | custom widget builder (measure × dimension × filters) with dry-run scan estimates |
@@ -189,6 +189,7 @@ server.ts        MCP server: tools + ui:// resource + auth/origin/budget guards
 src/queries.ts   SQL contract (pure builders — unit-testable, shareable)
 mcp-app.html     UI shell (design system in src/styles.css)
 src/mcp-app.ts   Charts (inline SVG), tooltips, filters, drill-down, host bridge
+src/prices.ts    Price book rules of the Cost view (pure)
 src/mock.ts      Deterministic sample data (server mock mode + file:// preview)
 src/types.ts     Shared payload types
 tests/           Contract + integration tests (`npm test`)

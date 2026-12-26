@@ -146,7 +146,7 @@ class NodeElement {
   scrollIntoView() {}
 }
 
-function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:" }) {
+function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:", storage }) {
   const body = new NodeElement("body");
   const required = new Map();
   for (const id of ["view", "tabs", "scope-note", "status-note", "f-range", "f-agent", "pulse-wrap", "pulse", "foot-note", "tooltip"]) {
@@ -214,6 +214,10 @@ function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:
     ResizeObserver: class { observe() {} },
     CSS: { escape: (value) => String(value) },
   });
+  if (storage) {
+    // defined, not assigned: newer Node versions ship their own localStorage
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: storage });
+  }
   const clipboardWrites = [];
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
@@ -245,6 +249,7 @@ const GLOBAL_KEYS = [
   "ResizeObserver",
   "CSS",
   "navigator",
+  "localStorage",
   "__mountedApp",
   "__callServerTool",
 ];
@@ -946,6 +951,47 @@ test("mounted hash navigation exposes an unseen agent and scopes traces during a
   await new Promise((resolve) => setTimeout(resolve, 300));
 });
 
+test("embedded widget expires when the range duration changes", async (t) => {
+  const env = await mount({ hash: "#view=explore", embedded: true });
+  t.after(env.restore);
+
+  const start = "2026-12-21T00:00:00Z";
+  const end = "2026-12-22T00:00:00Z";
+  const sameDuration = mockDashboard(
+    new Date("2026-12-21T01:00:00Z"), new Date("2026-12-22T01:00:00Z"), "hour",
+  );
+  sameDuration.meta.bytes_processed = 42_000;
+  globalThis.__callServerTool = async () => ({
+    structuredContent: { data: sameDuration },
+  });
+
+  const app = globalThis.__mountedApp;
+  app.ontoolresult({
+    structuredContent: {
+      data: {
+        spec: { v: 1, measure: "events", dimension: "time" },
+        rows: [],
+        window: { start, end },
+      },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const view = env.required.get("view");
+  const range = env.required.get("f-range");
+  assert.equal(range.value, "24");
+  assert.match(env.required.get("foot-note").textContent, /42 KB scanned/);
+  assert.ok(view.textContent.includes("Window: last 24 h"));
+
+  const newWindow = mockDashboard(
+    new Date("2026-12-19T00:00:00Z"), new Date(end), "hour",
+  );
+  app.ontoolresult({ structuredContent: { data: newWindow } });
+
+  assert.equal(range.value, "72");
+  assert.equal(view.textContent.includes("Window: last 24 h"), false);
+});
+
 test("mounted embedded host push clears pending agent and adopts the host agent", async (t) => {
   const env = await mount({
     hash: "#view=traces&agent=stale-agent",
@@ -1031,4 +1077,369 @@ test("mounted embedded widget agent remains visible and clearable after metrics 
   assert.ok(clearedTraceCall);
   assert.equal("agent" in clearedTraceCall.arguments, false);
   await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+// ---------------------------------------------------------------- cost view (#1015)
+
+const DAY_1 = "2026-12-20T00:00:00Z";
+const DAY_2 = "2026-12-21T00:00:00Z";
+const PRICED = "gemini-2.5-flash"; // built-in: $0.30 in, $2.50 out
+const UNPRICED = "gemini-2.0-flash-001"; // what `bqaa seed-events` writes
+const M = 1_000_000;
+
+function memoryStorage(book) {
+  const items = new Map(book === undefined ? [] : [["bqaa-price-book", typeof book === "string" ? book : JSON.stringify(book)]]);
+  return {
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => { items.set(key, String(value)); },
+    book: () => JSON.parse(items.get("bqaa-price-book")),
+  };
+}
+
+// models: [model_id, prompt tokens, completion tokens]; 40% of each model's
+// tokens fall on the first day and 60% on the second.
+function costDashboard(models, { sessions = 5 } = {}) {
+  const base = mockDashboard(new Date(DAY_1), new Date("2026-12-22T00:00:00Z"), "day");
+  return {
+    ...base,
+    overview: { ...base.overview, sessions },
+    timeseries: [DAY_1, DAY_2].map((ts, i) => ({ ...base.timeseries[i], ts })),
+    modelComparison: models.map(([model_id, prompt, completion]) => ({
+      ...base.modelComparison[0],
+      model_id,
+      calls: 10,
+      total_prompt_tokens: prompt,
+      total_completion_tokens: completion,
+    })),
+    costBuckets: [[DAY_1, 0.4], [DAY_2, 0.6]].flatMap(([ts, share]) =>
+      models
+        .filter(([, prompt, completion]) => prompt || completion)
+        .map(([model_id, prompt, completion]) => ({
+          ts,
+          model_id: model_id ?? "(unknown)",
+          prompt_tokens: prompt * share,
+          completion_tokens: completion * share,
+        })),
+    ),
+  };
+}
+
+// Tests that reload mount several pages. Hooks run in the order they were
+// added, so only the globals from before the first page are put back.
+const restoredTests = new WeakSet();
+
+async function mountCost(t, dashboard, storage) {
+  if (!restoredTests.has(t)) {
+    restoredTests.add(t);
+    const saved = saveGlobals();
+    t.after(() => restoreGlobals(saved));
+  }
+  const env = await mount({
+    hash: "#view=cost",
+    storage,
+    fetchImpl: async () => response(200, { data: dashboard }),
+  });
+  const view = env.required.get("view");
+  return {
+    text: () => view.textContent,
+    tiles: () => Object.fromEntries(view.querySelectorAll(".tile").map((tile) => [
+      tile.querySelector(".label").textContent,
+      [tile.querySelector(".value").textContent, tile.querySelector(".detail")?.textContent ?? ""],
+    ])),
+    costs: () => Object.fromEntries(
+      card(view, "Cost by model").querySelectorAll("tr").slice(1).map((row) => [row.children[0].textContent, row.children[4].textContent]),
+    ),
+    trend: () => card(view, "Estimated cost over time"),
+    editor: () => card(view, "Price book"),
+    prices: () => Object.fromEntries(view.querySelectorAll(".price-model").map(({ textContent: model }) => [
+      model,
+      ["prompt", "completion"].map((kind) => priceInput(view, model, kind).value),
+    ])),
+    apply: (edits) => {
+      for (const [model, values] of Object.entries(edits)) {
+        ["prompt", "completion"].forEach((kind, i) => { priceInput(view, model, kind).value = values[i]; });
+      }
+      findButton(view, "Apply prices").click();
+    },
+    csvButton: (filename) => view.querySelector(`button[aria-label="Download ${filename} as CSV"]`),
+    csv: (filename) => readCSV(view.querySelector(`button[aria-label="Download ${filename} as CSV"]`)),
+  };
+}
+
+function card(view, title) {
+  return view.querySelectorAll(".card").find((node) => node.querySelector("h2")?.textContent === title);
+}
+
+function priceInput(view, model, kind) {
+  return view.querySelector(`input[aria-label="${model} ${kind} price per 1M tokens"]`);
+}
+
+async function readCSV(button) {
+  const { createObjectURL } = URL;
+  const { setTimeout: realSetTimeout } = globalThis;
+  let blob;
+  URL.createObjectURL = (value) => { blob = value; return "blob:test"; };
+  globalThis.setTimeout = () => 0; // the button revokes the URL five seconds later
+  try {
+    button.click();
+  } finally {
+    URL.createObjectURL = createObjectURL;
+    globalThis.setTimeout = realSetTimeout;
+  }
+  return (await blob.text()).split("\n");
+}
+
+const MODEL_CSV_HEAD = "Model,Calls,Prompt tokens,Completion tokens,$/1M in,$/1M out,Est. cost";
+
+test("mounted Cost says how many models its totals cover when one has no price (#1015)", async (t) => {
+  // flash: 10M x $0.30 + 1M x $2.50 = $5.50; the other 110M tokens have no price
+  const cost = await mountCost(t, costDashboard([[PRICED, 10 * M, M], [UNPRICED, 100 * M, 10 * M]]), memoryStorage());
+
+  assert.deepEqual(cost.tiles(), {
+    "Est. total cost": ["$5.50", "1 of 2 models priced"],
+    "Prompt cost": ["$3.00", "1 of 2 models priced"],
+    "Completion cost": ["$2.50", "1 of 2 models priced"],
+    "Cost / session": ["$1.10", "5 sessions · 1 of 2 models priced"],
+  });
+  assert.deepEqual(cost.costs(), { [PRICED]: "$5.50", [UNPRICED]: "no price set" });
+  assert.deepEqual(await cost.csv("cost-by-model.csv"), [
+    MODEL_CSV_HEAD,
+    `${PRICED},10,10000000,1000000,0.3,2.5,5.5000`,
+    `${UNPRICED},10,100000000,10000000,,,`,
+  ]);
+
+  assert.equal(cost.trend().querySelector("svg"), null, "a chart that leaves out a model would be too low");
+  assert.equal(cost.trend().querySelector("details"), null);
+  assert.equal(cost.csvButton("cost-over-time.csv"), null);
+  assert.match(cost.trend().textContent, /No price set for: gemini-2\.0-flash-001\./);
+  assert.doesNotMatch(cost.trend().textContent, /Query failed/);
+  assert.match(cost.editor().textContent, /No price set for: gemini-2\.0-flash-001 — left out of the totals/);
+  assert.equal(priceInput(cost.editor(), UNPRICED, "prompt").placeholder, "not set");
+});
+
+test("mounted Cost shows no amount at all when no model has a price (#1015)", async (t) => {
+  const cost = await mountCost(t, costDashboard([[UNPRICED, 100 * M, 10 * M]]), memoryStorage());
+
+  assert.deepEqual(cost.tiles(), {
+    "Est. total cost": ["—", "no price set"],
+    "Prompt cost": ["—", "no price set"],
+    "Completion cost": ["—", "no price set"],
+    "Cost / session": ["—", "5 sessions · no price set"],
+  });
+  assert.deepEqual(cost.costs(), { [UNPRICED]: "no price set" });
+  assert.deepEqual(await cost.csv("cost-by-model.csv"), [MODEL_CSV_HEAD, `${UNPRICED},10,100000000,10000000,,,`]);
+  assert.doesNotMatch(cost.text(), /\$0/);
+});
+
+test("mounted Cost brings the chart back once every model is priced (#1015)", async (t) => {
+  const cost = await mountCost(t, costDashboard([[PRICED, 10 * M, M], [UNPRICED, 100 * M, 10 * M]]), memoryStorage());
+  cost.apply({ [UNPRICED]: ["0.1", "0.4"] });
+
+  // + 100M x $0.10 + 10M x $0.40 = $14.00
+  assert.deepEqual(cost.tiles(), {
+    "Est. total cost": ["$19.50", "editable price book below"],
+    "Prompt cost": ["$13.00", ""],
+    "Completion cost": ["$6.50", ""],
+    "Cost / session": ["$3.90", "5 sessions"],
+  });
+  assert.deepEqual(cost.costs(), { [PRICED]: "$5.50", [UNPRICED]: "$14.00" });
+  assert.ok(cost.trend().querySelector("svg"));
+  assert.deepEqual(await cost.csv("cost-over-time.csv"), ["Bucket,Est. cost", "Dec 20 UTC,7.8000", "Dec 21 UTC,11.7000"]);
+  assert.doesNotMatch(cost.text(), /no price set for|models priced|no model name/i);
+});
+
+test("mounted Cost keeps a model unpriced while one of its prices is missing (#1015)", async (t) => {
+  const storage = memoryStorage();
+  const data = costDashboard([[PRICED, 10 * M, M], [UNPRICED, 100 * M, 10 * M]]);
+  const cost = await mountCost(t, data, storage);
+  for (const values of [["0.1", ""], ["", "0.4"], ["0", ""]]) {
+    cost.apply({ [UNPRICED]: values });
+    assert.deepEqual(cost.tiles()["Est. total cost"], ["$5.50", "1 of 2 models priced"]);
+    assert.equal(cost.costs()[UNPRICED], "no price set");
+    assert.equal(cost.trend().querySelector("svg"), null);
+
+    const reloaded = await mountCost(t, data, storage);
+    assert.deepEqual(reloaded.prices()[UNPRICED], values, "the price that was entered is kept");
+    assert.equal(reloaded.costs()[UNPRICED], "no price set");
+  }
+});
+
+test("mounted Cost keeps empty, 0 and a cleared built-in price apart after a reload (#1015)", async (t) => {
+  const storage = memoryStorage();
+  const data = costDashboard([["gemini-2.5-pro", M, M], [PRICED, 10 * M, M], ["free-model", 5 * M, M], [UNPRICED, M, M]]);
+  const cost = await mountCost(t, data, storage);
+  cost.apply({ [PRICED]: ["", ""], "free-model": ["0", "0"] });
+
+  for (const page of [cost, await mountCost(t, data, storage)]) {
+    assert.deepEqual(page.prices(), {
+      "gemini-2.5-pro": ["1.25", "10"],
+      [PRICED]: ["", ""],
+      "free-model": ["0", "0"],
+      [UNPRICED]: ["", ""],
+    });
+    assert.deepEqual(page.costs(), {
+      "gemini-2.5-pro": "$11.25",
+      [PRICED]: "no price set",
+      "free-model": "$0.0000",
+      [UNPRICED]: "no price set",
+    });
+    assert.deepEqual(page.tiles()["Est. total cost"], ["$11.25", "2 of 4 models priced"]);
+    assert.doesNotMatch(page.editor().textContent, /Saved earlier as 0/);
+  }
+
+  // clearing and pricing again still works on the reloaded page
+  const again = await mountCost(t, data, storage);
+  again.apply({ [PRICED]: ["0.3", "2.5"] });
+  assert.equal((await mountCost(t, data, storage)).costs()[PRICED], "$5.50");
+});
+
+test("mounted Cost never saves an entry that is not a price as 0 (#1015)", async (t) => {
+  const data = costDashboard([[PRICED, 10 * M, M]]);
+  for (const bad of ["-1", "abc", " ", "Infinity"]) {
+    const storage = memoryStorage();
+    const cost = await mountCost(t, data, storage);
+    cost.apply({ [PRICED]: [bad, "2.5"] });
+    assert.deepEqual(storage.book(), { [PRICED]: { in: null, out: 2.5 } }, JSON.stringify(bad));
+    assert.equal(cost.costs()[PRICED], "no price set");
+  }
+});
+
+test("mounted Cost leaves models that are not shown untouched when prices are applied (#1015)", async (t) => {
+  const hidden = {
+    "old-zero": { in: 0, out: 0 },
+    "free-model": { in: 0, out: 0, free: true },
+    "half-priced": { in: 2, out: null },
+    "gemini-2.5-pro": { in: null, out: null },
+  };
+  const storage = memoryStorage({ ...hidden, [UNPRICED]: { in: 9, out: 9 } });
+  const filtered = await mountCost(t, costDashboard([[UNPRICED, 100 * M, 10 * M]]), storage);
+  filtered.apply({ [UNPRICED]: ["0.1", "0.4"] });
+  assert.deepEqual(storage.book(), { ...hidden, [UNPRICED]: { in: 0.1, out: 0.4 } }, "and no built-in price is written for flash");
+
+  const all = await mountCost(t, costDashboard([["old-zero", M, M], ["free-model", M, M], ["half-priced", M, M], ["gemini-2.5-pro", M, M]]), storage);
+  assert.deepEqual(all.costs(), {
+    "old-zero": "no price set",
+    "free-model": "$0.0000",
+    "half-priced": "no price set",
+    "gemini-2.5-pro": "no price set",
+  });
+});
+
+test("mounted Cost keeps old saved prices, except 0 and 0, which it asks for again (#1015)", async (t) => {
+  // exactly what the previous version saved: every model on screen, 0 for "never entered"
+  const storage = memoryStorage({
+    [PRICED]: { in: 0, out: 0 },
+    "own-price": { in: 2, out: 4 },
+    "free-prompts": { in: 0, out: 4 },
+    [UNPRICED]: { in: 0, out: 0 },
+  });
+  const data = costDashboard([[PRICED, M, M], ["own-price", M, M], ["free-prompts", M, M], [UNPRICED, M, M]]);
+  const cost = await mountCost(t, data, storage);
+  assert.deepEqual(cost.costs(), {
+    [PRICED]: "no price set",
+    "own-price": "$6.00",
+    "free-prompts": "$4.00",
+    [UNPRICED]: "no price set",
+  });
+  assert.deepEqual(cost.prices()[UNPRICED], ["", ""]);
+  assert.match(
+    cost.editor().textContent,
+    /now read as not set: gemini-2\.5-flash, gemini-2\.0-flash-001 — if a model is free, enter its 0 once more/,
+  );
+
+  cost.apply({ [UNPRICED]: ["0", "0"] });
+  const reloaded = await mountCost(t, data, storage);
+  assert.equal(reloaded.costs()[UNPRICED], "$0.0000");
+  assert.deepEqual(reloaded.tiles()["Est. total cost"], ["$10.00", "3 of 4 models priced"]);
+});
+
+test("mounted Cost needs no price for a model without tokens (#1015)", async (t) => {
+  const cost = await mountCost(t, costDashboard([[PRICED, 10 * M, M], ["only-errors", 0, 0]]), memoryStorage());
+  assert.deepEqual(cost.tiles()["Est. total cost"], ["$5.50", "editable price book below"]);
+  assert.deepEqual(cost.tiles()["Cost / session"], ["$1.10", "5 sessions"]);
+  assert.deepEqual(cost.costs(), { [PRICED]: "$5.50", "only-errors": "$0.0000" });
+  assert.ok(cost.trend().querySelector("svg"));
+  assert.doesNotMatch(cost.editor().textContent, /No price set for/);
+});
+
+test("mounted Cost always counts tokens without a model name as unpriced (#1015)", async (t) => {
+  // the server reports them as "(unknown)"; a price saved for that name by the
+  // previous version must not apply either
+  const storage = memoryStorage({ "(unknown)": { in: 5, out: 5 }, "": { in: 5, out: 5 } });
+  for (const [modelId, label] of [["(unknown)", "(unknown)"], [null, "?"], ["", "?"]]) {
+    const cost = await mountCost(t, costDashboard([[PRICED, 10 * M, M], [modelId, M, M]]), storage);
+    assert.deepEqual(cost.tiles()["Est. total cost"], ["$5.50", "1 of 2 models priced"]);
+    assert.equal(cost.costs()[label], "no price set");
+    assert.equal((await cost.csv("cost-by-model.csv"))[2], `${label},10,1000000,1000000,,,`);
+    assert.deepEqual(Object.keys(cost.prices()), [PRICED], "nothing to enter a price for");
+    assert.match(cost.trend().textContent, /Some tokens have no model name and can't be priced\./);
+    assert.match(cost.editor().textContent, /Tokens with no model name can't be priced/);
+    assert.doesNotMatch(cost.text(), /No price set for/);
+  }
+});
+
+test("mounted Cost hides the chart for an unpriced model only the cost series knows (#1015)", async (t) => {
+  // the two sections are separate queries, so events arriving in between can differ
+  const data = costDashboard([[PRICED, 10 * M, M]]);
+  data.costBuckets.push({ ts: DAY_2, model_id: "late-model", prompt_tokens: M, completion_tokens: 0 });
+  const cost = await mountCost(t, data, memoryStorage());
+  assert.equal(cost.trend().querySelector("svg"), null);
+  assert.equal(cost.csvButton("cost-over-time.csv"), null);
+  assert.match(cost.trend().textContent, /No price set for: late-model\./);
+});
+
+test("mounted Cost reports failed and truncated sections before missing prices (#1015)", async (t) => {
+  const failed = (names) => (data) => { data.meta = { ...data.meta, section_errors: names }; };
+  const cases = [
+    [failed({ models: "models timed out" }), /Query failed: models timed out/, true],
+    [(data) => { data.models_truncated = true; }, /Query failed: model breakdown truncated/, true],
+    [failed({ cost_buckets: "buckets timed out" }), /Query failed: buckets timed out/, false],
+    [(data) => { data.cost_buckets_truncated = true; }, /Query failed: cost series exceeds/, false],
+  ];
+  for (const [change, message, tilesFail] of cases) {
+    const data = costDashboard([[PRICED, 10 * M, M], [UNPRICED, M, M]]);
+    change(data);
+    const cost = await mountCost(t, data, memoryStorage());
+    assert.match(cost.trend().textContent, message);
+    assert.doesNotMatch(cost.trend().textContent, /No price set for/);
+    assert.deepEqual(
+      cost.tiles()["Est. total cost"],
+      tilesFail ? ["—", "unavailable — query failed"] : ["$5.50", "1 of 2 models priced"],
+    );
+  }
+});
+
+test("mounted Cost falls back to the built-in prices when the saved book is unreadable (#1015)", async (t) => {
+  const data = costDashboard([[PRICED, 10 * M, M], ["constructor", M, M]]);
+  for (const book of ["{broken", "null", "[1,2]", '"text"', "7", `{"${PRICED}":null}`, undefined]) {
+    const storage = memoryStorage(book);
+    const cost = await mountCost(t, data, storage);
+    assert.deepEqual(cost.costs(), { [PRICED]: "$5.50", constructor: "no price set" }, String(book));
+    cost.apply({ constructor: ["1", "1"] });
+    assert.equal((await mountCost(t, data, storage)).costs().constructor, "$2.00");
+  }
+});
+
+test("mounted Cost applies prices until the reload when storage is blocked (#1015)", async (t) => {
+  const deny = () => { throw new Error("denied"); };
+  const data = costDashboard([[PRICED, 10 * M, M], [UNPRICED, 100 * M, 10 * M]]);
+  // blocked altogether, and readable but full
+  for (const storage of [{ getItem: deny, setItem: deny }, { getItem: () => null, setItem: deny }]) {
+    const cost = await mountCost(t, data, storage);
+    assert.deepEqual(cost.costs(), { [PRICED]: "$5.50", [UNPRICED]: "no price set" });
+    assert.doesNotMatch(cost.editor().textContent, /could not be stored/);
+
+    cost.apply({ [UNPRICED]: ["0.1", "0.4"] });
+    assert.deepEqual(cost.tiles()["Est. total cost"], ["$19.50", "editable price book below"]);
+    assert.match(cost.editor().textContent, /could not be stored — they are lost when the page is reloaded/);
+    assert.equal((await mountCost(t, data, storage)).costs()[UNPRICED], "no price set");
+  }
+});
+
+test("mounted Cost treats model names as text in notes and CSV cells (#1015)", async (t) => {
+  const name = '=<img src=x>,"quoted"';
+  const cost = await mountCost(t, costDashboard([[name, M, M]]), memoryStorage());
+  assert.ok(cost.trend().textContent.includes(`No price set for: ${name}.`));
+  assert.equal(cost.trend().querySelector("img"), null);
+  assert.equal((await cost.csv("cost-by-model.csv"))[1], `"'=<img src=x>,""quoted""",10,1000000,1000000,,,`);
 });
