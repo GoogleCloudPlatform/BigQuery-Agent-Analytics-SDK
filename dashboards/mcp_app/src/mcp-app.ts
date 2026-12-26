@@ -1848,7 +1848,7 @@ let data: DashboardData | null = null;
 const initialView = VIEWS.find((v) => v.id === HASH_STATE.view)?.id;
 let currentView: (typeof VIEWS)[number]["id"] = initialView ?? "overview";
 const embedded = window.parent !== window;
-if (embedded && rangeEl.value === SERVER_DEFAULT_VALUE) rangeEl.value = "168";
+if (embedded) selectRangeHours(currentHours());
 // Token sign-in & pending share-link/host agent state (#17, #636).
 const authState: StandaloneAuthState = {
   authRequired: false,
