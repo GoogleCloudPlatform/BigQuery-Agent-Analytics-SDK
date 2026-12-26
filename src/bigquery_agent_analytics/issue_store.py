@@ -43,11 +43,19 @@ from google.cloud import bigquery
 
 from ._telemetry import with_sdk_labels
 from .categorical_evaluator import _categorical_identity_key
+from .client import _NO_ATTESTATION
+from .client import _parse_tag_payload
+from .client import _validated_attributes_object
+from .client import _validated_identity_attr
 from .client import Client
 from .evalbench import _parse_timestamp
 from .evalbench import _usable_text
 from .failure_diagnosis import OUTCOME_EXCLUDED
+from .failure_diagnosis import PRIVATE_SECTIONS
+from .failure_diagnosis import REFERENCE_RULES
 from .failure_diagnosis import SessionDiagnosis
+from .feedback import _validate_dataset_id
+from .feedback import _validate_project_id
 from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import RULE_CATEGORY_NAMES
 from .rule_taxonomy import SessionFacts
@@ -75,11 +83,8 @@ TOOL_UNKNOWN = "unknown"
 # (``disagreed``, ``engine_only``, ``judge_only`` or ``none``) instead.
 WAITING_ANCHORS_DISAGREE = "anchors_disagree"
 WAITING_ROOT_AGENT_UNKNOWN = "root_agent_unknown"
+WAITING_RULE_UNKNOWN = "rule_unknown"
 WAITING_TOOL_UNKNOWN = "tool_unknown"
-
-# These built-in rules only fire on a reference answer.
-_REFERENCE_RULES = frozenset({"FIN-IN-ANSWER", "FIN-SEEN-NOT-REPORTED"})
-_PRIVATE_SECTIONS = frozenset({"reference", "context"})
 
 _SDK_FEATURE = "issue-store"
 # BigQuery recommends at most 500 rows per streaming insert request.
@@ -137,7 +142,7 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issues` (
 # leaves the issue. Two writers can both insert a new issue, so the view
 # also keeps one row per issue ID.
 _SUMMARY_VIEW_SQL = """\
-CREATE OR REPLACE VIEW `{project}.{dataset}.agent_issues_summary` AS
+CREATE VIEW IF NOT EXISTS `{project}.{dataset}.agent_issues_summary` AS
 WITH ranked_evidence AS (
   SELECT
     identity_key,
@@ -244,7 +249,10 @@ class MatchingFields:
       value = getattr(self, name)
       if name == "tool" and value is None:
         continue
-      if not isinstance(value, str) or _usable_text(value) is None:
+      # The rules read a tool logged as "none" as no name. An agent or a
+      # rule may be called that.
+      usable = _usable_text(value) if name == "tool" else _is_name(value)
+      if not isinstance(value, str) or not usable:
         hint = "; pass None for no tool" if name == "tool" else ""
         raise ValueError(f"{name} must be a non-blank name{hint}")
     if self.failure_category not in RULE_CATEGORY_NAMES:
@@ -271,6 +279,7 @@ class DiagnosedSession:
       right for a run with no experiment and no labels.
     context_applied: whether the rules or the judge were given a reference
       answer or any private context. If so, no evidence text is stored.
+      False does not override a diagnosis that says it was.
     diagnosed_at: when the diagnosis was made, with a time zone. Defaults to
       the time ``record_diagnoses`` is called. Set it when recording older
       diagnoses, because a session's newest one counts.
@@ -312,7 +321,8 @@ def record_diagnoses(
     How each diagnosis was stored, in the order given.
 
   Raises:
-    TypeError: an identity, scope or ``context_applied`` has the wrong type.
+    TypeError: an identity, scope, ``context_applied`` or ``diagnosed_at``
+      has the wrong type.
     ValueError: the diagnosis, rows, identity and scope do not describe one
       session, no row has a timestamp, ``diagnosed_at`` has no time zone, or
       two diagnoses of one session have the same time.
@@ -335,7 +345,7 @@ def record_diagnoses(
   if not rows:
     return ()
 
-  _run(client, _EVIDENCE_DDL)
+  _create_objects(client)
   table = f"{client.project_id}.{client.dataset_id}.{EVIDENCE_TABLE}"
   for start in range(0, len(rows), _INSERT_BATCH_ROWS):
     batch = rows[start : start + _INSERT_BATCH_ROWS]
@@ -364,7 +374,8 @@ def create_issue(
   same ID is returned. By default both are built from ``fields``
   alone, never from evidence text. Text passed in is stored as given.
 
-  Also creates the tables and replaces the view ``agent_issues_summary``.
+  Two calls at the same moment can each store a row for one new issue. The
+  view shows the first of them.
   """
   if type(fields) is not MatchingFields:
     raise TypeError("fields must be MatchingFields")
@@ -384,8 +395,7 @@ def create_issue(
         f" rules and the judge both label {fields.failure_category}, by rule"
         f" {fields.rule_id}, {where}. A shared symptom, not a proven cause."
     )
-  for sql in (_EVIDENCE_DDL, _ISSUES_DDL, _SUMMARY_VIEW_SQL):
-    _run(client, sql)
+  _create_objects(client)
   values = {
       "issue_id": issue_id,
       "root_agent_name": fields.root_agent_name,
@@ -411,12 +421,20 @@ def create_issue(
   return issue_id
 
 
+def _create_objects(client: Client) -> None:
+  """Create the tables and the view that do not exist yet."""
+  for sql in (_EVIDENCE_DDL, _ISSUES_DDL, _SUMMARY_VIEW_SQL):
+    _run(client, sql)
+
+
 def _run(
     client: Client,
     template: str,
     parameters: Sequence[bigquery.ScalarQueryParameter] = (),
 ) -> Any:
-  """Run one statement. ``Client`` has checked both names it formats in."""
+  """Run one statement, after checking both names it formats in."""
+  _validate_project_id(client.project_id)
+  _validate_dataset_id(client.dataset_id)
   job = client.bq_client.query(
       template.format(project=client.project_id, dataset=client.dataset_id),
       job_config=with_sdk_labels(
@@ -430,8 +448,12 @@ def _run(
 
 def _hash(value: Any) -> str:
   """A versioned hash, in the form ``identity_key`` has."""
-  canonical = json.dumps(value, separators=(",", ":"))
+  canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
   return "v1:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_name(value: Any) -> bool:
+  return isinstance(value, str) and bool(value.strip())
 
 
 def _issue_id(fields: MatchingFields) -> str:
@@ -450,11 +472,17 @@ def _evidence_row(
     )
   if not isinstance(session.context_applied, bool):
     raise TypeError("context_applied must be True or False")
-  diagnosed_at = session.diagnosed_at or now
+  diagnosed_at = now if session.diagnosed_at is None else session.diagnosed_at
+  if not isinstance(diagnosed_at, datetime):
+    raise TypeError("diagnosed_at must be a datetime or None")
   if diagnosed_at.utcoffset() is None:
     raise ValueError("diagnosed_at must have a time zone")
+  if diagnosis.session_id != identity.session_id:
+    raise ValueError("diagnosis and identity must name one session")
+  # Checked on the rows as given: collect_session_facts drops repeated event
+  # IDs, and with them a row of someone else.
+  _check_rows(session.session_events, identity, scope)
   facts = collect_session_facts(session.session_events)
-  _check_one_session(diagnosis, facts, identity, scope)
 
   tool_status, tool, anchor = None, None, None
   if diagnosis.accepted and diagnosis.anchors_agree is True:
@@ -475,8 +503,9 @@ def _evidence_row(
   # The caller's word can only add to what the diagnosis itself shows.
   context_applied = (
       session.context_applied
-      or (engine is not None and engine.rule_id in _REFERENCE_RULES)
-      or (label is not None and label.quote_location in _PRIVATE_SECTIONS)
+      or bool(diagnosis.context_applied)
+      or (engine is not None and engine.rule_id in REFERENCE_RULES)
+      or (label is not None and label.quote_location in PRIVATE_SECTIONS)
   )
   show_rule = engine is not None and not context_applied
   show_judge = label is not None and not context_applied
@@ -521,37 +550,45 @@ def _evidence_row(
   return row, RecordedDiagnosis(row["identity_key"], status, reason, fields)
 
 
-def _check_one_session(
-    diagnosis: SessionDiagnosis,
-    facts: SessionFacts,
+def _check_rows(
+    rows: Sequence[Mapping[str, Any]],
     identity: TraceIdentity,
     scope: TraceScope,
 ) -> None:
-  """Refuse a diagnosis stored under someone else's identity.
+  """Refuse rows that the trace resolver would give to another trace.
 
-  A session ID can be reused, so rows that name another user, root agent,
-  experiment or label set are refused too. Rows that name none are shared.
+  A session ID can be reused, so the user, root agent, experiment and labels
+  are compared too, with the resolver's own parsing. A null or empty value is
+  a value. A field the row does not have was not selected and says nothing.
   """
-  if not diagnosis.session_id == facts.session_id == identity.session_id:
-    raise ValueError(
-        "diagnosis, session_events and identity must name one session"
+  for row in rows:
+    attributes = _validated_attributes_object(
+        row.get("attributes"),
+        sql_type=row.get("attributes_type", _NO_ATTESTATION),
     )
-  for row, span in zip(facts.rows, facts.spans):
-    attributes = span.attributes
     found = {
-        "user_id": (_usable_text(row.get("user_id")), identity.user_id),
-        "root_agent_name": (
-            _usable_text(attributes.get("root_agent_name")),
-            identity.root_agent_name,
-        ),
-        "experiment_id": (
-            _usable_text(attributes.get("experiment_id")),
-            scope.experiment_id,
-        ),
-        "custom_tags": (attributes.get("custom_tags"), scope.labels_dict),
+        name: (_validated_identity_attr(name, source[name]), expected)
+        for name, source, expected in (
+            ("session_id", row, identity.session_id),
+            ("user_id", row, identity.user_id),
+            ("root_agent_name", attributes, identity.root_agent_name),
+        )
+        if name in source
     }
+    experiment = _validated_identity_attr(
+        "experiment_id", attributes.get("experiment_id")
+    )
+    tags = _parse_tag_payload(
+        attributes.get("custom_tags"), source="attributes"
+    )
+    # Rows with no experiment and no tags are shared by every scope of the
+    # identity, and untagged rows by every scope of their experiment.
+    if experiment is not None or tags is not None:
+      found["experiment_id"] = (experiment, scope.experiment_id)
+    if tags is not None:
+      found["custom_tags"] = (tags, scope.labels_dict)
     for name, (logged, expected) in found.items():
-      if logged and logged != expected:
+      if logged != expected:
         raise ValueError(
             f"a session_events row has another {name} than the identity and"
             " scope given (values redacted); pass the resolved trace's rows"
@@ -607,8 +644,10 @@ def _match_status(
     return MATCH_WAITING, diagnosis.outcome
   if diagnosis.anchors_agree is not True:
     return MATCH_WAITING, WAITING_ANCHORS_DISAGREE
-  if _usable_text(identity.root_agent_name) is None:
+  if not _is_name(identity.root_agent_name):
     return MATCH_WAITING, WAITING_ROOT_AGENT_UNKNOWN
+  if diagnosis.engine is None or not _is_name(diagnosis.engine.rule_id):
+    return MATCH_WAITING, WAITING_RULE_UNKNOWN
   if tool_status == TOOL_UNKNOWN:
     return MATCH_WAITING, WAITING_TOOL_UNKNOWN
   return MATCH_MATCHABLE, None

@@ -15,9 +15,8 @@
 """Tests for the issue store. No credentials and no network.
 
 ``FakeBigQuery`` runs the module's own statements in SQLite, the view
-included. Only the column types and ``CREATE OR REPLACE VIEW`` are
-rewritten, so the join, the ranking and the counts run as SQL, not as a
-Python copy of them.
+included. Only the column types are rewritten, so the join, the ranking and
+the counts run as SQL, not as a Python copy of them.
 """
 
 from __future__ import annotations
@@ -93,10 +92,6 @@ class FakeBigQuery:
           ("BOOL", "INTEGER"),
       ):
         sql = re.sub(rf"\b{name}\b", stored, sql)
-    elif sql.startswith("CREATE OR REPLACE VIEW"):
-      name = re.search(r"`[^`]+`", sql)[0]
-      self.db.execute(f"DROP VIEW IF EXISTS {name}")
-      sql = sql.replace("CREATE OR REPLACE VIEW", "CREATE VIEW", 1)
     cursor = self.db.execute(sql, parameters)
     return SimpleNamespace(
         result=lambda: None, num_dml_affected_rows=cursor.rowcount
@@ -250,6 +245,39 @@ class TestAcceptanceCriteria:
     create_issue(client, FETCH)
     assert _summary(bq)[0]["session_count"] == 2
 
+  def test_a_run_without_an_experiment_cannot_replace_another_runs(
+      self, bq, client
+  ):
+    named = TraceScope("exp-a", {"run": "v1"})
+    unnamed = TraceScope(None, {"run": "v1"})
+    ours = _session(scope=named, diagnosed_at=DAY_1)
+    record_diagnoses(client, [ours])
+    rows = [
+        {**r, "attributes": {"custom_tags": {"run": "v1"}}}
+        for r in _failed_call(tool="search")
+    ]
+    later = DAY_1 + timedelta(hours=1)
+    theirs = _session(
+        rows=list(ours.session_events) + _shift(rows, later),
+        diagnosis=diagnose_failed_session(_shift(rows, later), _judge()),
+        scope=named,
+        diagnosed_at=later,
+    )
+    with pytest.raises(ValueError, match="another experiment_id"):
+      record_diagnoses(client, [theirs])
+    record_diagnoses(
+        client,
+        [
+            dataclasses.replace(
+                theirs, session_events=_shift(rows, later), scope=unnamed
+            )
+        ],
+    )
+    create_issue(client, FETCH)
+    create_issue(client, dataclasses.replace(FETCH, tool="search"))
+    counts = {i["tool"]: i["session_count"] for i in _summary(bq)}
+    assert counts == {"fetch": 1, "search": 1}
+
   def test_anchors_that_disagree_stay_waiting(self, bq, client):
     rows = _shift(
         Session("s1")
@@ -383,7 +411,7 @@ class TestSummaryView:
         return clock[0]
 
     monkeypatch.setattr(issue_store, "datetime", Clock)
-    matching = _session(diagnosed_at=DAY_1)
+    matching = _session(diagnosed_at=Clock.fromisoformat(DAY_1.isoformat()))
     waiting = dataclasses.replace(
         matching, diagnosis=combine_diagnosis([matching.diagnosis.engine], None)
     )
@@ -505,6 +533,30 @@ class TestWhatMatches:
     ]
     assert {r["tool_status"] for r in rows} == {None}
 
+  def test_an_agent_or_rule_called_none_is_a_name(self, bq, client):
+    base = _session(root="none")
+    engine = dataclasses.replace(base.diagnosis.engine, rule_id="null")
+    session = dataclasses.replace(
+        base, diagnosis=combine_diagnosis([engine], base.diagnosis.judge)
+    )
+    (recorded,) = record_diagnoses(client, [session])
+    assert recorded.fields == MatchingFields(
+        "none", "tool blockers", "null", "fetch"
+    )
+    create_issue(client, recorded.fields)
+    assert _summary(bq)[0]["session_count"] == 1
+
+  def test_a_blank_rule_id_waits_and_the_batch_goes_on(self, bq, client):
+    base = _session("s1")
+    engine = dataclasses.replace(base.diagnosis.engine, rule_id="   ")
+    blank = dataclasses.replace(
+        base, diagnosis=combine_diagnosis([engine], base.diagnosis.judge)
+    )
+    recorded = record_diagnoses(client, [blank, _session("s2")])
+    assert [r.match_status for r in recorded] == ["waiting", "matchable"]
+    assert recorded[0].match_reason == "rule_unknown"
+    assert len(_evidence(bq)) == 2
+
   def test_an_excluded_session_is_not_waiting(self, client):
     rows = _shift(_failed_call(), DAY_1)
     diagnosis = diagnose_failed_session(
@@ -580,6 +632,39 @@ class TestEvidenceRow:
       assert row["rule_evidence"] is row["rationale"] is row["quote"] is None
 
   @pytest.mark.parametrize(
+      "given", [{"reference_answer": "42.5"}, {"context": {"rubric": "42.5"}}]
+  )
+  def test_text_is_left_out_when_the_diagnosis_used_private_input(
+      self, bq, client, given
+  ):
+    # The rule that fired and the quote show nothing; the rationale does.
+    rows = _shift(_failed_call(), DAY_1)
+    judge = _judge(rationale="It should have answered 42.5.")
+    diagnosis = diagnose_failed_session(rows, judge, **given)
+    assert diagnosis.engine.rule_id == "TB-UNRECOVERED"
+    assert diagnosis.judge.label.quote_location not in ("reference", "context")
+    record_diagnoses(client, [_session(rows=rows, diagnosis=diagnosis)])
+    (row,) = _evidence(bq)
+    assert row["match_status"] == "matchable"
+    assert row["context_applied"]
+    assert "42.5" not in json.dumps(row)
+
+  def test_a_secondary_reference_rule_leaves_the_text_out(self, bq, client):
+    base = _session()
+    second = dataclasses.replace(
+        base.diagnosis.engine,
+        rule_id="FIN-SEEN-NOT-REPORTED",
+        failure_category="finalization",
+    )
+    diagnosis = combine_diagnosis(
+        [base.diagnosis.engine, second], base.diagnosis.judge
+    )
+    assert diagnosis.engine.rule_id == "TB-UNRECOVERED"
+    record_diagnoses(client, [dataclasses.replace(base, diagnosis=diagnosis)])
+    (row,) = _evidence(bq)
+    assert row["context_applied"] and row["rationale"] is None
+
+  @pytest.mark.parametrize(
       "logged",
       [
           "2026-03-01T14:00:00+02:00",
@@ -629,6 +714,103 @@ class TestRefusals:
       )
     assert not bq.queries and not bq.inserts
 
+  @pytest.mark.parametrize("as_text", [False, True])
+  @pytest.mark.parametrize(
+      "row, attributes",
+      [
+          ({"user_id": None}, {}),
+          ({"user_id": ""}, {}),
+          ({"user_id": "none"}, {}),
+          ({"user_id": 7}, {}),
+          ({"session_id": None}, {}),
+          ({}, {"root_agent_name": None}),
+          ({}, {"root_agent_name": ""}),
+          ({}, {"root_agent_name": "none"}),
+          ({}, {"experiment_id": ""}),
+          ({}, {"experiment_id": "none"}),
+          ({}, {"experiment_id": 1}),
+          # Tags without an experiment are a scope of their own.
+          ({}, {"custom_tags": {"run": "v1"}}),
+          ({}, {"experiment_id": None, "custom_tags": {"run": "v1"}}),
+          ({}, {"experiment_id": "exp-1", "custom_tags": []}),
+          ({}, {"experiment_id": "exp-1", "custom_tags": ""}),
+          ({}, {"experiment_id": "exp-1", "custom_tags": 0}),
+          ({}, {"experiment_id": "exp-1", "custom_tags": False}),
+      ],
+  )
+  def test_one_row_of_another_trace(self, bq, client, row, attributes, as_text):
+    session = _session(scope=TraceScope("exp-1", {"run": "v1"}))
+    rows = list(session.session_events)
+    rows[1] = {
+        **rows[1],
+        **row,
+        "attributes": json.dumps(attributes) if as_text else attributes,
+    }
+    with pytest.raises(ValueError) as refused:
+      record_diagnoses(
+          client, [dataclasses.replace(session, session_events=rows)]
+      )
+    assert "v1" not in str(refused.value)
+    assert not bq.queries and not bq.inserts
+
+  @pytest.mark.parametrize("attributes", ["[1, 2]", '"text"', "{", [1]])
+  def test_attributes_that_are_not_an_object(self, client, attributes):
+    rows = list(_session().session_events)
+    rows[0] = {**rows[0], "attributes": attributes}
+    with pytest.raises(ValueError, match="must be a JSON object"):
+      record_diagnoses(
+          client, [_session(rows=rows, diagnosis=_session().diagnosis)]
+      )
+
+  def test_a_json_string_bigquery_reports_as_a_string(self, client):
+    rows = list(_session().session_events)
+    rows[0] = {**rows[0], "attributes": "{}", "attributes_type": "string"}
+    with pytest.raises(ValueError, match="must be a JSON object"):
+      record_diagnoses(client, [_session(rows=rows)])
+
+  @pytest.mark.parametrize("last", [True, False])
+  def test_a_foreign_row_with_a_repeated_event_id(self, client, last):
+    session = _session()
+    rows = [
+        {**r, "event_id": f"e{i}"} for i, r in enumerate(session.session_events)
+    ]
+    foreign = {**rows[1], "user_id": "bob"}
+    rows = rows + [foreign] if last else [foreign] + rows
+    with pytest.raises(ValueError, match="another user_id"):
+      record_diagnoses(
+          client, [dataclasses.replace(session, session_events=rows)]
+      )
+
+  def test_rows_shared_by_every_run_pass(self, client):
+    session = _session(scope=TraceScope("exp-1", {"run": "v1"}))
+    shared = [
+        {},
+        None,
+        {"experiment_id": None},
+        {"experiment_id": None, "custom_tags": None},
+        {"custom_tags": {}},
+        {"experiment_id": "exp-1"},
+    ]
+    for attributes in shared:
+      rows = [
+          {**r, "user_id": "alice", "attributes": attributes}
+          for r in session.session_events
+      ]
+      (recorded,) = record_diagnoses(
+          client, [dataclasses.replace(session, session_events=rows)]
+      )
+      assert recorded.match_status == "matchable"
+
+  def test_a_trace_without_a_user_or_agent_takes_its_own_rows(self, client):
+    rows = [
+        {**r, "user_id": None, "attributes": {"root_agent_name": None}}
+        for r in _session().session_events
+    ]
+    (recorded,) = record_diagnoses(
+        client, [_session(rows=rows, user=None, root=None)]
+    )
+    assert recorded.match_reason == "root_agent_unknown"
+
   def test_rows_of_the_same_identity_and_run_pass(self, client):
     attributes = {
         "root_agent_name": "support",
@@ -656,6 +838,9 @@ class TestRefusals:
       record_diagnoses(client, [dataclasses.replace(_session(), **change)])
 
   def test_times_that_cannot_be_ordered(self, client):
+    for value in (0, "", "2026-03-01"):
+      with pytest.raises(TypeError, match="diagnosed_at"):
+        record_diagnoses(client, [_session(diagnosed_at=value)])
     with pytest.raises(ValueError, match="time zone"):
       record_diagnoses(client, [_session(diagnosed_at=datetime(2026, 3, 1))])
     with pytest.raises(ValueError, match="same time"):
@@ -708,7 +893,7 @@ class TestStatements:
       assert sql.startswith(
           (
               "CREATE TABLE IF NOT EXISTS `test-project.analytics.",
-              "CREATE OR REPLACE VIEW `test-project.analytics.agent_issues_",
+              "CREATE VIEW IF NOT EXISTS `test-project.analytics.agent_issues_",
               "INSERT INTO `test-project.analytics.agent_issues` ",
           )
       )
@@ -727,6 +912,22 @@ class TestStatements:
     # BigQuery drops the repeat at best effort. Stored twice, it counts once.
     create_issue(client, FETCH)
     assert _summary(bq)[0]["session_count"] == 1
+
+  def test_recording_creates_the_view_too(self, bq, client):
+    record_diagnoses(client, [_session()])
+    assert _summary(bq) == []
+
+  def test_names_that_are_not_ids_are_never_sent(self, bq):
+    for names in ({"project_id": "p`; x"}, {"dataset_id": "d.t` --"}):
+      wrapper = SimpleNamespace(
+          **{"project_id": "test-project", "dataset_id": "analytics", **names},
+          bq_client=bq,
+      )
+      with pytest.raises(ValueError, match="_id must be one"):
+        create_issue(wrapper, FETCH)
+      with pytest.raises(ValueError, match="_id must be one"):
+        record_diagnoses(wrapper, [_session()])
+    assert not bq.queries and not bq.inserts
 
   def test_jobs_carry_the_sdk_label(self, bq, client):
     create_issue(client, FETCH)

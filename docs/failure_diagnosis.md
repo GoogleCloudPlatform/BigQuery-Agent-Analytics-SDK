@@ -43,7 +43,8 @@ if diagnosis.same_family:
 `label_failed_session_rules` takes them. For many sessions, build the
 dossiers with `dossier_from_events` and call `judge_failed_sessions`
 once; the backend sends them as one batch. Then call `combine_diagnosis`
-per session.
+per session, with `context_applied=True` if you passed a reference answer
+or private context.
 
 ## Backends
 
@@ -248,7 +249,9 @@ from bigquery_agent_analytics.issue_store import create_issue
 from bigquery_agent_analytics.issue_store import DiagnosedSession
 from bigquery_agent_analytics.issue_store import record_diagnoses
 
-# `trace` is the resolved trace of the quick start's `rows`.
+# The resolved trace of the quick start's `rows`. `get_session_trace` and
+# `get_trace_by_selector` set `identity` and `scope`; `get_trace` does not.
+trace = client.get_session_trace(diagnosis.session_id)
 (recorded,) = record_diagnoses(client, [
     DiagnosedSession(
         diagnosis,
@@ -272,8 +275,9 @@ before treating them as one problem.
 - **What can match.** Only a diagnosis that is `accepted` with
   `anchors_agree` true. The others are stored with `match_status`
   `waiting` and a `match_reason`: the outcome, `anchors_disagree`,
-  `root_agent_unknown` or `tool_unknown`. Sessions the judge excluded are
-  `excluded`. Few failures match at first; custom `checks` raise that.
+  `root_agent_unknown`, `rule_unknown` or `tool_unknown`. Sessions the judge
+  excluded are `excluded`. Few failures match at first; custom `checks`
+  raise that.
 - **The tool.** `tool_status` is `tool` when the failure is on a tool call,
   and `tool` holds its name. It is `none` when the step is not a tool call,
   and for every `gap_after_span` diagnosis, since a gap blames no step. It
@@ -281,8 +285,12 @@ before treating them as one problem.
   the call has no tool name, or calls of different tools share its span.
 - **Which session counts.** `identity_key` is the key of
   `categorical_results`: session ID, user, root agent and scope. Pass the
-  resolved trace's identity and scope. Rows that name another user, root
-  agent, experiment or label set are refused.
+  resolved trace's identity and scope. The rows are checked by the rules
+  that resolved the trace, and the call is refused if one belongs to
+  another. A null or empty user or root agent is a value of its own; only a
+  field the rows don't have is not compared. Rows with neither an experiment
+  nor tags are shared by all runs of the identity. Rows with tags but no
+  experiment belong to a run without an experiment.
 - **Which diagnosis counts.** The one with the latest `diagnosed_at`, then
   the one stored last. If the newest one is waiting or excluded, the
   session leaves its issue. `diagnosed_at` defaults to the time of the
@@ -294,10 +302,15 @@ before treating them as one problem.
 - **Issues.** The ID is a hash of the four fields. The view matches issues
   with evidence, so a new issue also covers failures recorded before it.
   Creating an issue again writes nothing and returns the same ID; its
-  title and definition stay as they were.
+  title and definition stay as they were. Two calls at the same moment can
+  each store a row for one new issue. The view shows only the first.
+- **Tables and view.** Both functions create them when they are missing and
+  never change them. Drop the view to get a newer SDK version's definition.
 - **Text.** With `context_applied=True` the rule's evidence and the judge's
   rationale and quote are not stored, because they can repeat the reference
-  answer or private context. Set it as well when `task`, `rubric` or
-  `checks` hold private details. Otherwise these columns can hold customer
-  data. Default titles and definitions use only the matching fields; text
-  you pass to `create_issue` is stored as given.
+  answer or private context. `diagnose_failed_session` notes on the
+  diagnosis that it was given either, and `False` does not override that.
+  Set it when you call `combine_diagnosis` yourself, and as well when
+  `task`, `rubric` or `checks` hold private details. Otherwise these
+  columns can hold customer data. Default titles and definitions use only
+  the matching fields; text you pass to `create_issue` is stored as given.
