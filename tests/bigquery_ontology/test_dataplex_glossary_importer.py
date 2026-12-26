@@ -3472,6 +3472,24 @@ def test_masked_link_ends_are_reported_not_imported(masked):
             "term-to-term-definition", _DEFINITION, _ref("churn"), _ref("ltv")
         ),
         _link(
+            "cross-glossary-definition",
+            _DEFINITION,
+            _ref("churn"),
+            _ref("ltv", _OTHER_GLOSSARY),
+        ),
+        _link(
+            "external-term-with-path",
+            _DEFINITION,
+            FakeEntryReference(_term_name("ltv", _OTHER_GLOSSARY), "field"),
+            _ref("churn"),
+        ),
+        _link(
+            "missing-term-definition",
+            _DEFINITION,
+            _ref("deleted-term"),
+            _ref("churn"),
+        ),
+        _link(
             "hidden-ends",
             _RELATED,
             FakeEntryReference("*"),
