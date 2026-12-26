@@ -1721,11 +1721,13 @@ class TestIssue609:
     def incompatible(*args, **kwargs):
       raise TypeError("incompatible sizing helper")
 
+    cause_name = "TypeError"
     if helper == "_fill_from_default":
       owner = next(
           cls for cls in bigquery.QueryJobConfig.__mro__ if helper in vars(cls)
       )
       monkeypatch.delattr(owner, helper)
+      cause_name = "AttributeError"
     elif helper == "_JobReference":
       monkeypatch.setattr(bigquery_job, helper, incompatible)
     else:
@@ -1740,7 +1742,44 @@ class TestIssue609:
       assert result.reason == (
           "the request size could not be computed with this "
           "google-cloud-bigquery version; it was not sent"
+          f" ({cause_name}; google-cloud-bigquery {bigquery.__version__})"
       )
+
+  @pytest.mark.parametrize("error_type", [AttributeError, TypeError])
+  def test_request_bytes_chains_sizing_helper_failure(
+      self, monkeypatch, error_type
+  ):
+    from google.cloud.bigquery import job as bigquery_job
+
+    original = error_type("incompatible sizing helper")
+
+    def incompatible(job):
+      raise original
+
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    with pytest.raises(RuntimeError) as caught:
+      backend.request_bytes("system prompt")
+    assert type(caught.value) is fj._RequestSizingError
+    assert caught.value.__cause__ is original
+    assert http.bodies == []
+
+  def test_sizing_helper_value_error_propagates_unchanged(self, monkeypatch):
+    from google.cloud.bigquery import job as bigquery_job
+
+    original = ValueError("unexpected sizing helper failure")
+
+    def unexpected(job):
+      raise original
+
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", unexpected)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    with pytest.raises(ValueError) as caught:
+      backend.complete([fj.JudgeRequest("s", "system prompt", "prompt", {})])
+    assert caught.value is original
+    assert http.bodies == []
 
   def test_batches_split_by_the_body_sent(self):
     dossiers = [_named_dossier(k, k * 3000) for k in "abc"]
