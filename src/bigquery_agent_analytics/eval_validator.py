@@ -33,6 +33,7 @@ Example usage::
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from .eval_suite import EvalSuite
 from .eval_suite import EvalTaskDef
@@ -161,7 +162,7 @@ class EvalValidator:
   def check_threshold_consistency(
       tasks: list[EvalTaskDef],
   ) -> list[ValidationWarning]:
-    """Flags tasks with thresholds at exactly 0.0 or 1.0.
+    """Flags thresholds at exactly 0.0 or 1.0, or not a finite number.
 
     Args:
         tasks: List of task definitions to check.
@@ -172,7 +173,20 @@ class EvalValidator:
     warnings: list[ValidationWarning] = []
     for task in tasks:
       for metric, threshold in task.thresholds.items():
-        if threshold == 0.0:
+        if not math.isfinite(threshold):
+          warnings.append(
+              ValidationWarning(
+                  task_id=task.task_id,
+                  check_name="threshold_consistency",
+                  message=(
+                      f"Threshold for '{metric}' is {threshold}, not a"
+                      " finite number. Scores can't be compared"
+                      " against it."
+                  ),
+                  severity="error",
+              )
+          )
+        elif threshold == 0.0:
           warnings.append(
               ValidationWarning(
                   task_id=task.task_id,
