@@ -787,7 +787,7 @@ const explore: ExploreState = {
 // #8: only the most recent Estimate/Run may publish into explore state — a
 // slow older response must never overwrite a newer selection's results.
 let exploreOpSeq = 0;
-// The window sent by the current/last Explore operation. null is the
+// The window used by the current Explore operation or host push. null is the
 // unresolved standalone default; undefined means no scoped operation exists.
 let exploreWindowHours: number | null | undefined;
 
@@ -2861,6 +2861,7 @@ if (embedded) {
         const h = Math.round((Date.parse(payload.window.end) - Date.parse(payload.window.start)) / 3_600_000);
         selectRangeHours(h);
       }
+      exploreWindowHours = currentHours();
       // promote the pushed scope so curated tabs match the widget; an absent
       // agent filter means ALL agents and must clear any previous selection
       const widgetAgent = payload.spec.filters?.agent ?? "";
