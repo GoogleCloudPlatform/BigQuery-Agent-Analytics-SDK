@@ -981,9 +981,9 @@ class BigQueryJudgeBackend:
   adds its ``default_query_job_config`` (and, for a
   ``LabeledBigQueryClient``, the SDK labels). A batch over the cap is
   split over several queries; a single request over it is not sent and
-  gets an error reply. If the request size cannot be computed with the
-  installed BigQuery client, the affected requests also get error
-  replies without being sent.
+  gets an error reply. If a BigQuery job-construction or serialization
+  helper raises ``AttributeError`` or ``TypeError`` during sizing, the
+  affected requests also get error replies without being sent.
 
   * A Gemini endpoint (the default, ``gemini-3.8-flash``; also a Vertex
     AI ``https://`` URL or a ``projects/...`` resource name) runs
@@ -1288,9 +1288,11 @@ class BigQueryJudgeBackend:
       )
       body = job.to_api_repr()
     except (AttributeError, TypeError) as exc:
+      version = getattr(bigquery, "__version__", "unknown")
       raise _RequestSizingError(
           "the request size could not be computed with this "
           "google-cloud-bigquery version; it was not sent"
+          f" ({type(exc).__name__}; google-cloud-bigquery {version})"
       ) from exc
     return _json_size(body)
 
