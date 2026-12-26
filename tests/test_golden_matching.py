@@ -165,6 +165,47 @@ class TestMatchGoldenQA:
     assert match_golden_qa({}, [{"question": "q"}]) == ({}, {})
     assert match_golden_qa({"s": "q"}, []) == ({}, {})
 
+  @pytest.mark.parametrize(
+      "blank",
+      [
+          {"expected_answer": "no question"},
+          {"question": ""},
+          {"question": None},
+          {"question": "   "},
+          {"question": 123},
+      ],
+  )
+  def test_golden_entries_without_a_question_are_skipped(
+      self, monkeypatch, caplog, blank
+  ):
+    # The blank entry is never embedded (the fake has no "" or None key),
+    # and the match still points at the right entry after it is dropped.
+    self._fake_embeddings(
+        monkeypatch,
+        {"golden pto": [1.0, 0.0], "how much pto do I get": [1.0, 0.0]},
+    )
+    golden = [blank, {"question": "golden pto", "expected_answer": "20 days"}]
+    with caplog.at_level("WARNING", logger=golden_matching.__name__):
+      ctx, meta = match_golden_qa({"s1": "how much pto do I get"}, golden)
+    assert "20 days" in ctx["s1"]
+    assert meta["s1"]["golden_question"] == "golden pto"
+    assert "skipped 1 golden entries without a question" in caplog.text
+
+  @pytest.mark.parametrize("blank", ["   ", 123])
+  def test_blank_or_non_string_session_questions_are_skipped(
+      self, monkeypatch, blank
+  ):
+    self._fake_embeddings(
+        monkeypatch, {"golden": [1.0, 0.0], "question": [1.0, 0.0]}
+    )
+    golden = [{"question": "golden", "expected_answer": "A"}]
+    ctx, meta = match_golden_qa({"bad": blank, "ok": "question"}, golden)
+    assert "ok" in ctx and "bad" not in meta
+
+  def test_only_blank_golden_entries_return_empty(self, monkeypatch):
+    self._fake_embeddings(monkeypatch, {"q": [1.0, 0.0]})
+    assert match_golden_qa({"s": "q"}, [{"question": ""}]) == ({}, {})
+
   def test_keys_are_opaque(self, monkeypatch):
     # Non-string keys (e.g. ResolvedTraceSelector) pass through untouched.
     self._fake_embeddings(

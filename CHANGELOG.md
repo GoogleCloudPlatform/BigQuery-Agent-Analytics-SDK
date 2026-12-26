@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`match_golden_qa` skips golden entries without a question (#1069)** — a
+  `golden_qa` entry with no `question` key raised `KeyError`, and one whose
+  question was empty, whitespace-only or not a string was sent to the
+  embedding call. Such entries are now skipped with a warning, session
+  questions use the same check, and the match still reports the right
+  golden entry.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
@@ -90,6 +96,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   links read so far. Both now fail the import as unreadable pages. Real
   SDK responses are read as before; a custom `catalog_client` that
   returns `entry_links=None` for a page with no links should return `[]`.
+
+- **`gm import-dataplex-glossary` fails on prematurely exhausted
+  entry-link pagers (#833)** — A `LookupEntryLinks` pager that ends with a
+  non-empty `next_page_token` now fails the import with the term and
+  lookup location instead of emitting a partial ontology.
+
+- **`gm import-dataplex-glossary` fails on prematurely exhausted
+  list pagers** — A category or term response pager whose pages end with
+  a non-empty page token now fails the import instead of emitting a
+  partial ontology.
 
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only

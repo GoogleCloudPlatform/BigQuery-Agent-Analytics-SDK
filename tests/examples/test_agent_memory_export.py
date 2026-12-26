@@ -1120,6 +1120,54 @@ def test_a_tie_never_reaches_past_the_agents_next_model_call():
   assert memory_layers.pair_tool_rows(spans) == {2: 0, 5: 4}
 
 
+@pytest.mark.parametrize("latency", [1e306, 10**400], ids=["float", "int"])
+def test_a_latency_too_large_to_convert_is_ignored(latency):
+  span = SimpleNamespace(latency_ms=latency, timestamp=_at(2026, 1, 1))
+  assert memory_layers._began(span) is None
+
+
+def test_a_tie_stops_at_a_model_call_when_the_end_row_has_no_agent():
+  # The last end row of a turn, the next model call and the next turn's
+  # start share a timestamp; the end row logs no agent.
+  a = {"agent": "agent_a"}
+  spans = _timed(
+      ("TOOL_STARTING", 1, a),
+      ("TOOL_STARTING", 2, a),
+      ("TOOL_COMPLETED", 5, {"agent": None}),
+      ("LLM_REQUEST", 5, a),
+      ("TOOL_STARTING", 5, a),
+      ("TOOL_COMPLETED", 6, a),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 0, 5: 4}
+
+
+def test_a_tie_stops_at_a_model_call_without_an_agent():
+  # Same, but the model call (and the calls around it) log no agent while
+  # the end row does.
+  none = {"agent": None}
+  spans = _timed(
+      ("TOOL_STARTING", 1, none),
+      ("TOOL_STARTING", 2, none),
+      ("TOOL_COMPLETED", 5, {"agent": "agent_a"}),
+      ("LLM_REQUEST", 5, none),
+      ("TOOL_STARTING", 5, none),
+      ("TOOL_COMPLETED", 6, none),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {2: 0, 5: 4}
+
+
+def test_a_tie_reaches_past_another_agents_model_call():
+  # agent_a's end row sorts before its own start, with agent_b's model
+  # call logged at the same instant between them. They still pair.
+  a = {"agent": "agent_a"}
+  spans = _timed(
+      ("TOOL_COMPLETED", 5, a),
+      ("LLM_REQUEST", 5, {"agent": "agent_b"}),
+      ("TOOL_STARTING", 5, a),
+  )
+  assert memory_layers.pair_tool_rows(spans) == {0: 2}
+
+
 def test_a_row_without_an_agent_pairs_with_one_that_has_it():
   spans = _timed(
       ("TOOL_STARTING", 1, {"agent": "agent_a"}),

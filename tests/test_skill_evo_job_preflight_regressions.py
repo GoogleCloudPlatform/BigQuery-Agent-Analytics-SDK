@@ -36,7 +36,9 @@ from skill_evolution_job import tools
 
 
 @pytest.fixture(autouse=True)
-def _offline_job(monkeypatch):
+def _offline_job(monkeypatch, tmp_path):
+  # A run without run_dir makes its own folder under the temp directory.
+  monkeypatch.setattr(job_main.tempfile, "tempdir", str(tmp_path))
   # Register restoration even when the original variable is absent: main
   # binds the cap directly in os.environ during every asynchronous run.
   monkeypatch.setenv("EVOLUTION_MAX_ROUNDS", "")

@@ -338,6 +338,7 @@ class TestBigQueryAIClient:
 
     query = mock_client.query.call_args.args[0]
     assert "connection_id => 'us.default_connection'" in query
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", query)
 
   @pytest.mark.asyncio
   async def test_generate_text_connection_override_wins(self, mock_client):
@@ -356,6 +357,7 @@ class TestBigQueryAIClient:
 
     query = mock_client.query.call_args.args[0]
     assert "connection_id => 'us.override_connection'" in query
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", query)
     assert "us.default_connection" not in query
 
   @pytest.mark.asyncio
@@ -405,6 +407,7 @@ class TestBigQueryAIClient:
 
     query = mock_client.query.call_args.args[0]
     assert "connection_id => 'us.default_connection'" in query
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", query)
 
   @pytest.mark.asyncio
   async def test_generate_text_rejects_non_string_connection(
@@ -974,6 +977,7 @@ class TestEmbeddingSearchClient:
 
     query = mock_client.query.call_args.args[0]
     assert "connection_id => 'us.connection\\'--'" in query
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", query)
 
   @pytest.mark.asyncio
   async def test_legacy_index_does_not_add_connection(self, mock_client):

@@ -265,8 +265,9 @@ gm import-dataplex-glossary <glossary> [--ontology-name <name>]
   project or that project under its other form (ID or number). Only
   then does it list every category and term (all pages) under the
   glossary's canonical resource name. A list page that reports any
-  unreachable location (even a blank entry), or a response page without
-  its `categories` or `terms` field, fails the import
+  unreachable location (even a blank entry), a response page without
+  its `categories` or `terms` field, or a category or term response
+  pager whose pages end with a non-empty page token fails the import
   (`import-api-error`) instead of producing a partial ontology.
 - The glossary becomes the concept scheme: the root `ontology`, named
   after the glossary ID unless `--ontology-name` is given, with
@@ -386,8 +387,8 @@ as before.
 | `--ontology-name <name>` | Ontology name (default: the glossary ID). Characters outside `[A-Za-z0-9_]` become `_` and a leading digit gets a `_` prefix; a blank name, or one with no ASCII letter or digit, exits 2 (`cli-usage`). |
 | `--include-links` | Also import `synonym` and `related` entry links (one `LookupEntryLinks` lookup per term in each location searched; needs `google-cloud-dataplex>=2.17.0`). |
 | `--include-definitions` | Also import `definition` entry links as `dataplex:defined_assets` (needs `google-cloud-dataplex>=2.17.0`). |
-| `--max-links-per-term <n>` | Most entry links read per term in each location searched (default 100); a term with more in one location fails the import. Must be a positive integer, else exit 2 (`cli-usage`). Used only with `--include-links` or `--include-definitions`. |
-| `--link-location <location>` | Location to look entry links up in, such as `global`, `us` or `us-central1`; repeatable. Defaults to the glossary's location, which is otherwise searched only if listed. Anything but a lowercase location ID exits 2 (`cli-usage`) before any API call. Used only with `--include-links` or `--include-definitions`. |
+| `--max-links-per-term <n>` | Most entry links read per term in each location searched (default 100); a term with more in one location fails the import. Must be a positive integer, else exit 2 (`cli-usage`). Affects only lookups made with `--include-links` or `--include-definitions`. The value is checked on every run, even without either flag. |
+| `--link-location <location>` | Location to look entry links up in, such as `global`, `us` or `us-central1`; repeatable. Defaults to the glossary's location, which is otherwise searched only if listed. Anything but a lowercase location ID exits 2 (`cli-usage`) before any API call. Affects only lookups made with `--include-links` or `--include-definitions`. The value is checked on every run, even without either flag. |
 | `-o <file>`, `--out <file>` | Write YAML to file instead of stdout. |
 | `--json` | Structured errors (see §3): on failure stderr holds exactly one JSON document. Argument-parsing errors (a missing `<glossary>`, or a missing or malformed option value such as a non-integer `--max-links-per-term`) are reported by the CLI framework in plain text, as for every `gm` command. |
 
@@ -412,8 +413,9 @@ project, location or glossary, or a `GetGlossary` response without a
 resource name or naming another glossary (`import-validation`); a
 Dataplex API, transport, credential, response-decoding or client
 construction failure, a list page with unreachable locations or without
-its items, an unreadable entry-link lookup, or a term with more than
-`--max-links-per-term` entry links in one location
+its items, a category or term response pager whose pages end with a
+non-empty page token, an unreadable entry-link lookup, or a term with
+more than `--max-links-per-term` entry links in one location
 (`import-api-error`); and an unwritable `-o` path or stdout
 (`cli-output-error`). Exit 3 is an unexpected error, including one
 raised while writing the output; with `--json` it is reported as a

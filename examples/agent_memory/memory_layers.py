@@ -739,8 +739,8 @@ def _micros(at: datetime) -> int:
 def _began(span: Span) -> Optional[int]:
   """When an end row's call began (microseconds), from its ``latency_ms``.
 
-  ``None`` when the row logs no latency, or one that is NaN, infinite or
-  negative.
+  ``None`` when the row logs no latency, or one that is NaN, infinite,
+  negative or too large to convert.
   """
   latency = getattr(span, "latency_ms", None)
   ended = getattr(span, "timestamp", None)
@@ -751,7 +751,13 @@ def _began(span: Span) -> Optional[int]:
       or not 0 <= latency < math.inf
   ):
     return None
-  return _micros(ended) - round(latency * 1000)
+  try:
+    micros = latency * 1000.0
+  except OverflowError:
+    return None
+  if not math.isfinite(micros):
+    return None
+  return _micros(ended) - round(micros)
 
 
 # Above this many overlapping calls of one tool, pairing skips the argument
@@ -1069,10 +1075,13 @@ def pair_tool_rows(spans: Sequence[Span]) -> dict[int, Optional[int]]:
           and getattr(spans[later], "timestamp", None) == stamp
       ):
         tied = spans[later]
-        if tied.event_type in _MODEL_EVENTS and getattr(
-            tied, "agent", None
-        ) == getattr(span, "agent", None):
-          break
+        # Stop at the agent's next model call; a row without an agent
+        # could be any agent's.
+        if tied.event_type in _MODEL_EVENTS:
+          tied_agent = getattr(tied, "agent", None)
+          span_agent = getattr(span, "agent", None)
+          if None in (tied_agent, span_agent) or tied_agent == span_agent:
+            break
         tied_key = _tool_key(tied)
         if (
             tied.event_type == "TOOL_STARTING"

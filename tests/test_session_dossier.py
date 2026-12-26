@@ -866,6 +866,74 @@ class TestPR775Review:
     ]
     assert _quoted(plain)[0] == summary
 
+  def test_text_matching_summary_keeps_quote_boundaries(self):
+    summary = "A | B"
+    parts = {"content_parts": [_text("A"), _IMAGE, _text("B")]}
+    summary_only = dossier_from_events(_summary_message(summary, parts).rows)
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {"text": summary, "text_summary": summary},
+        **parts,
+    )
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    assert _quoted(d) == ["A", "B", "r"]
+    assert d.text == summary_only.text
+    assert d.quotable == summary_only.quotable
+
+  @pytest.mark.parametrize(
+      "text, extra, parts",
+      [
+          (
+              "Alternate task text.",
+              {"text_summary": "A | B"},
+              {"content_parts": [_text("A"), _IMAGE, _text("B")]},
+          ),
+          (
+              "A | Beta",
+              {"text_summary": "A | Be...[TRUNCATED]"},
+              {"content_parts": [_text("A"), _IMAGE, _text("Beta")]},
+          ),
+          ("A | B", {}, {"content_parts": [_text("A"), _IMAGE, _text("B")]}),
+          (
+              "A | B",
+              {"text_summary": "A | B"},
+              {"content_parts": [_text("A"), _IMAGE]},
+          ),
+          ("A | B", {"text_summary": "A | B"}, {}),
+      ],
+      ids=[
+          "different-text",
+          "cut-summary",
+          "text-only",
+          "unaligned-summary",
+          "no-parts",
+      ],
+  )
+  def test_text_stays_a_single_quotable_value(self, text, extra, parts):
+    session = Session().add("INVOCATION_STARTING")
+    session.add("USER_MESSAGE_RECEIVED", {"text": text, **extra}, **parts)
+    d = dossier_from_events(session.tool("t", {}, "r").rows)
+    task = d.text[slice(*d.sections["task"])]
+    assert task == f"\n## Task\n```\n{text}\n```\n"
+    assert _quoted(d) == [text, "r"]
+
+  @pytest.mark.parametrize("missing", ["None", "NaN", "pd.NA", "pd.NaT"])
+  def test_text_with_a_missing_summary(self, missing):
+    # Rows loaded through pandas hold missing values that are not None.
+    session = Session().add("INVOCATION_STARTING")
+    session.add(
+        "USER_MESSAGE_RECEIVED",
+        {"text": "A | B"},
+        content_parts=[_text("A"), _IMAGE, _text("B")],
+    )
+    rows = session.tool("t", {}, "r").rows
+    for row in rows:
+      if row["event_type"] == "USER_MESSAGE_RECEIVED":
+        row["content"] = {"text": "A | B", "text_summary": _missing(missing)}
+    d = dossier_from_events(rows)
+    assert _quoted(d) == ["A | B", "r"]
+
   def test_summary_cut_by_the_producer(self):
     parts = {"content_parts": [_text("abcdefghij"), _IMAGE, _text("klmnopq")]}
     for summary, quoted in (

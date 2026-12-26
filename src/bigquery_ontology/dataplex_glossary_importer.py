@@ -29,8 +29,9 @@ deterministic, SKOS-aligned ``ontology.yaml``. The module has two layers:
   ``GetGlossary`` returned the requested glossary (a response without a
   resource name is rejected) before listing anything, and fails instead
   of emitting a partial ontology when a list page reports unreachable
-  locations or can't be read, or a lookup fails, repeats a page token or
-  finds more links than allowed.
+  locations or can't be read, a category or term response pager's pages
+  end with a non-empty page token, or a lookup fails, repeats a page
+  token or finds more links than allowed.
 
 Mapping:
 
@@ -81,7 +82,8 @@ project; a returned link type naming that project by its number,
   catalog entry name.
 * A ``definition`` link keeps the data asset at its other end (the
   catalog entry name, plus ``#<path>`` for a column or other path) in the
-  term's ``dataplex:defined_assets``.
+  term's ``dataplex:defined_assets``. A definition between two glossary
+  terms is skipped even if only one term is part of this import.
 * The service masks an end the caller may not read as ``*``. Such a link
   is not imported: its resource name goes to the term's
   ``dataplex:redacted_entry_links`` and it is counted in the summary.
@@ -822,6 +824,8 @@ class _LinkEnd:
   label: str = ""
   # The service masked the end because the caller may not read it.
   masked: bool = False
+  # The end names a glossary term that was not imported.
+  unimported_term: bool = False
 
 
 def _entry_references(link: Any) -> tuple[tuple[str, str], ...] | None:
@@ -882,7 +886,10 @@ def _resolve_link_end(
     elif _unpaired_other_form(match, glossary, projects):
       summary.unpaired_project_link_ends += 1
   label = term_name or name
-  return _LinkEnd(label=f"{label}#{path}" if path else label)
+  return _LinkEnd(
+      label=f"{label}#{path}" if path else label,
+      unimported_term=term_name is not None,
+  )
 
 
 def _canonical_link_type(link_type: str) -> str:
@@ -917,7 +924,9 @@ def _map_entry_links(
   or by number (see :func:`_canonical_link_type`). A link of a kind outside
   ``kinds``, a nameless link, or one without exactly two distinct entry
   references or without an imported term at either end is skipped and
-  counted. Returns the ``skos_exactMatch`` and ``skos_related`` edges.
+  counted. A ``definition`` between two glossary terms is also skipped,
+  even if only one term was imported. Returns the ``skos_exactMatch`` and
+  ``skos_related`` edges.
   """
   links: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
   for record in entry_links:
@@ -956,21 +965,23 @@ def _map_entry_links(
           (_LINK_RELATIONSHIPS[kind], low.entity_name, high.entity_name)
       )
       if kind == _SYNONYM:
-        for term, other in ((low, high), (high, low)):
-          if other.display_name and other.display_name != term.display_name:
-            term.add_link_annotation(_ALT_LABEL, other.display_name)
-    elif first.term is None and second.term is None:
-      summary.skipped_links += 1
-      continue
+        for term, synonym in ((low, high), (high, low)):
+          if synonym.display_name and synonym.display_name != term.display_name:
+            term.add_link_annotation(_ALT_LABEL, synonym.display_name)
     else:
-      term, other = (
-          (first.term, second)
-          if first.term is not None
-          else (second.term, first)
-      )
+      if first.term is not None:
+        term, other = first.term, second
+      elif second.term is not None:
+        term, other = second.term, first
+      else:
+        summary.skipped_links += 1
+        continue
       if other.masked:
         term.add_link_annotation(_REDACTED_LINKS, name)
         summary.redacted_links += 1
+        continue
+      if kind == _DEFINITION and other.unimported_term:
+        summary.skipped_links += 1
         continue
       term.add_link_annotation(_LINK_ANNOTATIONS[kind], other.label)
       if kind != _DEFINITION:
@@ -1191,8 +1202,9 @@ def _format_summary(summary: _Summary) -> str:
     )
   if summary.skipped_links:
     lines.append(
-        "Entry links skipped (type not requested or not supported, no "
-        "imported term at either end, or not two distinct entries): "
+        "Entry links skipped (missing name, type not requested or not "
+        "supported, no imported term at either end, not two distinct "
+        "entries, or definition between two glossary terms): "
         f"{summary.skipped_links}"
     )
   lines.append(
@@ -1508,6 +1520,38 @@ def _plain_page_items(operation: str, page: Any) -> Iterable[Any]:
   )
 
 
+def _has_list_page_token(page: Any) -> bool:
+  """Check a list page and its raw response for a non-empty string token."""
+  token = _raw_field(page, "next_page_token")
+  if isinstance(token, str) and token:
+    return True
+  raw_page = getattr(page, "raw_page", None)
+  if isinstance(raw_page, Mapping):
+    return any(
+        isinstance(token, str) and token
+        for token in (
+            raw_page.get("nextPageToken"),
+            raw_page.get("next_page_token"),
+        )
+    )
+  token = _raw_field(raw_page, "next_page_token")
+  return isinstance(token, str) and bool(token)
+
+
+def _raise_unfinished_pager(operation: str) -> None:
+  raise DataplexImportError(
+      f"Dataplex {operation} pager ended with a non-empty next page "
+      "token; refusing to emit a partial ontology."
+  )
+
+
+def _check_pager_token(operation: str, pager: Any) -> None:
+  """Fail if the pager itself still holds a non-empty string token."""
+  token = getattr(pager, "next_page_token", None)
+  if isinstance(token, str) and token:
+    _raise_unfinished_pager(operation)
+
+
 def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   """Read every item of a list call, refusing partial results.
 
@@ -1526,14 +1570,15 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
 
   ``pages`` is iterated once. The first page, read to tell the two shapes
   apart, is kept and read with the rest of the same iterator, so no page
-  is lost or read twice even when ``pages`` can be walked only once. Only
-  a restartable ``pages`` with no first page falls back to iterating the
-  result.
+  is lost or read twice even when ``pages`` can be walked only once. When
+  page iteration ends, only non-empty strings count as continuation
+  tokens. Item-iteration fallbacks skip this check.
 
   Raises:
-      DataplexImportError: A page reports unreachable locations, or can't
-          be read: a GAPIC-style result has a page without ``items_attr``,
-          or a plain page is not a collection of items.
+      DataplexImportError: A page reports unreachable locations, a
+          response page lacks ``items_attr``, a plain page is not a
+          collection of items, or page iteration ends with a non-empty
+          string token on the final page, its raw response, or the pager.
   """
   pages_attr = getattr(pager, "pages", _NO_PAGES)
   if pages_attr is _NO_PAGES:
@@ -1555,14 +1600,17 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   single_use = pages is pages_attr
   page = next(pages, _NO_PAGE)
   if page is _NO_PAGE:
-    return [] if single_use else list(pager)
+    if not single_use:
+      return list(pager)
+    _check_pager_token(operation, pager)
+    return []
   plain = (
       not response_like
       and not hasattr(page, items_attr)
       and not hasattr(page, "unreachable_locations")
   )
   items: list[Any] = []
-  while page is not _NO_PAGE:
+  while True:
     # First, so a page that reports unreachable locations always fails as
     # incomplete, whatever else it holds.
     _check_reachable(operation, page)
@@ -1575,7 +1623,13 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
       )
     else:
       items.extend(getattr(page, items_attr) or ())
-    page = next(pages, _NO_PAGE)
+    next_page = next(pages, _NO_PAGE)
+    if next_page is _NO_PAGE:
+      break
+    page = next_page
+  if _has_list_page_token(page):
+    _raise_unfinished_pager(operation)
+  _check_pager_token(operation, pager)
   return items
 
 
@@ -1650,8 +1704,9 @@ def _entry_link_pages(
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
           ``entry_links`` or its ``entry_links`` is not a collection of
-          links, a page token repeats or is set but isn't a string, or the
-          result is not a collection of links.
+          links, a page token repeats or is set but isn't a string, the
+          pager ends with a non-empty token, or the result is not a
+          collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
   tokens: set[str] = set()
@@ -1664,9 +1719,15 @@ def _entry_link_pages(
           "Dataplex LookupEntryLinks returned pages that cannot be "
           "iterated; refusing to emit a partial ontology."
       ) from None
+    token = ""
     for page in pages:
-      _next_page_token(page, tokens)
+      token = _next_page_token(page, tokens)
       yield _page_entry_links(page)
+    if token:
+      raise DataplexImportError(
+          "Dataplex LookupEntryLinks pager ended with a non-empty next "
+          "page token; refusing to emit a partial ontology."
+      )
     return
   if not hasattr(result, "entry_links"):
     yield _plain_page_items("LookupEntryLinks", result)
@@ -1878,8 +1939,9 @@ def import_dataplex_glossary(
           link in the location of the term it was created from, which may
           belong to another glossary. Defaults to the glossary's location
           when ``None`` or empty; when given, the glossary's location is
-          searched only if it is listed. Used only with ``include_links``
-          or ``include_definitions``.
+          searched only if it is listed. Affects only lookups made with
+          ``include_links`` or ``include_definitions`` and is validated on
+          every call.
       glossary_client: Optional ``BusinessGlossaryServiceClient`` or a
           compatible fake. When omitted, one is created from Application
           Default Credentials (requires ``google-cloud-dataplex``).
