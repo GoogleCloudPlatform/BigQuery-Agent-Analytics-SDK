@@ -29,8 +29,9 @@ deterministic, SKOS-aligned ``ontology.yaml``. The module has two layers:
   ``GetGlossary`` returned the requested glossary (a response without a
   resource name is rejected) before listing anything, and fails instead
   of emitting a partial ontology when a list page reports unreachable
-  locations or can't be read, or a lookup fails, repeats a page token or
-  finds more links than allowed.
+  locations or can't be read, a category or term response pager's pages
+  end with a non-empty page token, or a lookup fails, repeats a page
+  token or finds more links than allowed.
 
 Mapping:
 
@@ -1517,6 +1518,38 @@ def _plain_page_items(operation: str, page: Any) -> Iterable[Any]:
   )
 
 
+def _has_list_page_token(page: Any) -> bool:
+  """Check a list page and its raw response for a non-empty string token."""
+  token = _raw_field(page, "next_page_token")
+  if isinstance(token, str) and token:
+    return True
+  raw_page = getattr(page, "raw_page", None)
+  if isinstance(raw_page, Mapping):
+    return any(
+        isinstance(token, str) and token
+        for token in (
+            raw_page.get("nextPageToken"),
+            raw_page.get("next_page_token"),
+        )
+    )
+  token = _raw_field(raw_page, "next_page_token")
+  return isinstance(token, str) and bool(token)
+
+
+def _raise_unfinished_pager(operation: str) -> None:
+  raise DataplexImportError(
+      f"Dataplex {operation} pager ended with a non-empty next page "
+      "token; refusing to emit a partial ontology."
+  )
+
+
+def _check_pager_token(operation: str, pager: Any) -> None:
+  """Fail if the pager itself still holds a non-empty string token."""
+  token = getattr(pager, "next_page_token", None)
+  if isinstance(token, str) and token:
+    _raise_unfinished_pager(operation)
+
+
 def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   """Read every item of a list call, refusing partial results.
 
@@ -1535,14 +1568,15 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
 
   ``pages`` is iterated once. The first page, read to tell the two shapes
   apart, is kept and read with the rest of the same iterator, so no page
-  is lost or read twice even when ``pages`` can be walked only once. Only
-  a restartable ``pages`` with no first page falls back to iterating the
-  result.
+  is lost or read twice even when ``pages`` can be walked only once. When
+  page iteration ends, only non-empty strings count as continuation
+  tokens. Item-iteration fallbacks skip this check.
 
   Raises:
-      DataplexImportError: A page reports unreachable locations, or can't
-          be read: a GAPIC-style result has a page without ``items_attr``,
-          or a plain page is not a collection of items.
+      DataplexImportError: A page reports unreachable locations, a
+          response page lacks ``items_attr``, a plain page is not a
+          collection of items, or page iteration ends with a non-empty
+          string token on the final page, its raw response, or the pager.
   """
   pages_attr = getattr(pager, "pages", _NO_PAGES)
   if pages_attr is _NO_PAGES:
@@ -1564,14 +1598,17 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   single_use = pages is pages_attr
   page = next(pages, _NO_PAGE)
   if page is _NO_PAGE:
-    return [] if single_use else list(pager)
+    if not single_use:
+      return list(pager)
+    _check_pager_token(operation, pager)
+    return []
   plain = (
       not response_like
       and not hasattr(page, items_attr)
       and not hasattr(page, "unreachable_locations")
   )
   items: list[Any] = []
-  while page is not _NO_PAGE:
+  while True:
     # First, so a page that reports unreachable locations always fails as
     # incomplete, whatever else it holds.
     _check_reachable(operation, page)
@@ -1584,7 +1621,13 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
       )
     else:
       items.extend(getattr(page, items_attr) or ())
-    page = next(pages, _NO_PAGE)
+    next_page = next(pages, _NO_PAGE)
+    if next_page is _NO_PAGE:
+      break
+    page = next_page
+  if _has_list_page_token(page):
+    _raise_unfinished_pager(operation)
+  _check_pager_token(operation, pager)
   return items
 
 
