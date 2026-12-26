@@ -559,21 +559,22 @@ def _check_rows(
 
   A session ID can be reused, so the user, root agent, experiment and labels
   are compared too, with the resolver's own parsing. A null or empty value is
-  a value. A field the row does not have was not selected and says nothing.
+  a value, and so is a key that ``attributes`` does not have. Only a column
+  that was not selected, ``user_id`` or ``attributes``, says nothing.
   """
   for row in rows:
     attributes = _validated_attributes_object(
         row.get("attributes"),
         sql_type=row.get("attributes_type", _NO_ATTESTATION),
     )
+    compared = [("session_id", row, identity.session_id)]
+    if "user_id" in row:
+      compared.append(("user_id", row, identity.user_id))
+    if "attributes" in row or "attributes_type" in row:
+      compared.append(("root_agent_name", attributes, identity.root_agent_name))
     found = {
-        name: (_validated_identity_attr(name, source[name]), expected)
-        for name, source, expected in (
-            ("session_id", row, identity.session_id),
-            ("user_id", row, identity.user_id),
-            ("root_agent_name", attributes, identity.root_agent_name),
-        )
-        if name in source
+        name: (_validated_identity_attr(name, source.get(name)), expected)
+        for name, source, expected in compared
     }
     experiment = _validated_identity_attr(
         "experiment_id", attributes.get("experiment_id")

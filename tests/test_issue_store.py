@@ -253,7 +253,13 @@ class TestAcceptanceCriteria:
     ours = _session(scope=named, diagnosed_at=DAY_1)
     record_diagnoses(client, [ours])
     rows = [
-        {**r, "attributes": {"custom_tags": {"run": "v1"}}}
+        {
+            **r,
+            "attributes": {
+                "root_agent_name": "support",
+                "custom_tags": {"run": "v1"},
+            },
+        }
         for r in _failed_call(tool="search")
     ]
     later = DAY_1 + timedelta(hours=1)
@@ -686,7 +692,11 @@ class TestEvidenceRow:
 
   def test_app_name_is_kept(self, bq, client):
     rows = _shift(
-        _failed_call(attributes=json.dumps({"adk": {"app_name": "shop"}})),
+        _failed_call(
+            attributes=json.dumps(
+                {"root_agent_name": "support", "adk": {"app_name": "shop"}}
+            )
+        ),
         DAY_1,
     )
     record_diagnoses(client, [_session(rows=rows), _session("s2")])
@@ -700,8 +710,18 @@ class TestRefusals:
       [
           {"user_id": "bob"},
           {"attributes": {"root_agent_name": "billing"}},
-          {"attributes": {"experiment_id": "exp-2"}},
-          {"attributes": {"custom_tags": {"run": "v2"}}},
+          {
+              "attributes": {
+                  "root_agent_name": "support",
+                  "experiment_id": "exp-2",
+              }
+          },
+          {
+              "attributes": {
+                  "root_agent_name": "support",
+                  "custom_tags": {"run": "v2"},
+              }
+          },
       ],
   )
   def test_rows_of_another_identity_or_run(self, bq, client, fields):
@@ -739,6 +759,7 @@ class TestRefusals:
       ],
   )
   def test_one_row_of_another_trace(self, bq, client, row, attributes, as_text):
+    attributes = {"root_agent_name": "support", **attributes}
     session = _session(scope=TraceScope("exp-1", {"run": "v1"}))
     rows = list(session.session_events)
     rows[1] = {
@@ -751,6 +772,50 @@ class TestRefusals:
           client, [dataclasses.replace(session, session_events=rows)]
       )
     assert "v1" not in str(refused.value)
+    assert not bq.queries and not bq.inserts
+
+  @pytest.mark.parametrize(
+      "fields",
+      [
+          {"attributes": {}},
+          {"attributes": None},
+          {"attributes": "null"},
+          {"attributes_type": None},
+          {
+              "attributes": {
+                  "experiment_id": "exp-1",
+                  "custom_tags": {"run": "v1"},
+              }
+          },
+      ],
+  )
+  def test_a_row_without_a_root_agent_belongs_to_no_named_agent(
+      self, bq, client, fields
+  ):
+    session = _session(scope=TraceScope("exp-1", {"run": "v1"}))
+    rows = list(session.session_events)
+    rows[1] = {**rows[1], **fields}
+    with pytest.raises(ValueError, match="another root_agent_name"):
+      record_diagnoses(
+          client, [dataclasses.replace(session, session_events=rows)]
+      )
+    assert not bq.queries and not bq.inserts
+
+  def test_columns_that_were_not_selected_are_not_compared(self, client):
+    session = _session(scope=TraceScope("exp-1", {"run": "v1"}))
+    for row in session.session_events:
+      assert not {"user_id", "attributes", "attributes_type"} & set(row)
+    (recorded,) = record_diagnoses(client, [session])
+    assert recorded.match_status == "matchable"
+
+  def test_a_row_without_a_session_id_is_refused(self, bq, client):
+    session = _session()
+    rows = list(session.session_events)
+    rows[1] = {k: v for k, v in rows[1].items() if k != "session_id"}
+    with pytest.raises(ValueError, match="another session_id"):
+      record_diagnoses(
+          client, [dataclasses.replace(session, session_events=rows)]
+      )
     assert not bq.queries and not bq.inserts
 
   @pytest.mark.parametrize("attributes", ["[1, 2]", '"text"', "{", [1]])
@@ -785,7 +850,6 @@ class TestRefusals:
     session = _session(scope=TraceScope("exp-1", {"run": "v1"}))
     shared = [
         {},
-        None,
         {"experiment_id": None},
         {"experiment_id": None, "custom_tags": None},
         {"custom_tags": {}},
@@ -793,7 +857,11 @@ class TestRefusals:
     ]
     for attributes in shared:
       rows = [
-          {**r, "user_id": "alice", "attributes": attributes}
+          {
+              **r,
+              "user_id": "alice",
+              "attributes": {"root_agent_name": "support", **attributes},
+          }
           for r in session.session_events
       ]
       (recorded,) = record_diagnoses(
@@ -801,9 +869,12 @@ class TestRefusals:
       )
       assert recorded.match_status == "matchable"
 
-  def test_a_trace_without_a_user_or_agent_takes_its_own_rows(self, client):
+  @pytest.mark.parametrize("attributes", [{"root_agent_name": None}, {}, None])
+  def test_a_trace_without_a_user_or_agent_takes_its_own_rows(
+      self, client, attributes
+  ):
     rows = [
-        {**r, "user_id": None, "attributes": {"root_agent_name": None}}
+        {**r, "user_id": None, "attributes": attributes}
         for r in _session().session_events
     ]
     (recorded,) = record_diagnoses(

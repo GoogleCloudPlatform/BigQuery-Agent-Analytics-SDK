@@ -287,8 +287,10 @@ before treating them as one problem.
   `categorical_results`: session ID, user, root agent and scope. Pass the
   resolved trace's identity and scope. The rows are checked by the rules
   that resolved the trace, and the call is refused if one belongs to
-  another. A null or empty user or root agent is a value of its own; only a
-  field the rows don't have is not compared. Rows with neither an experiment
+  another. A null or empty user or root agent is a value of its own, and
+  `attributes` without a `root_agent_name` means a null one, as in BigQuery.
+  Only a column the rows don't have, `user_id` or `attributes`, is not
+  compared. Rows with neither an experiment
   nor tags are shared by all runs of the identity. Rows with tags but no
   experiment belong to a run without an experiment.
 - **Which diagnosis counts.** The one with the latest `diagnosed_at`, then
