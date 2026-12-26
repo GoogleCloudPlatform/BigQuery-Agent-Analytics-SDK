@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Recurring failures under issue IDs that don't change (#1002)** — the new
+  `issue_store` module keeps `SessionDiagnosis` results in BigQuery.
+  `record_diagnoses()` appends them to `agent_issue_evidence`,
+  `create_issue()` stores an issue in `agent_issues`, and the view
+  `agent_issues_summary` shows its first seen, last seen and number of
+  sessions. Issues and failures match on root agent, failure category, rule
+  ID and tool, which is a shared symptom and not a proven cause. A diagnosis
+  that can't match is kept as waiting, with the reason. Evidence text is left
+  out when a reference answer or private context was used. See
+  `docs/failure_diagnosis.md`.
+
 - **Retained-history error lookup (#1018, #1029, #1037, #1038)** —
   `Client.error_history()` finds an exact error-message substring, optionally
   for one tool, with full session identity and dry-run cost guardrails. A
