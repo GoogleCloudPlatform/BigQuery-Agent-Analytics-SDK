@@ -1894,8 +1894,9 @@ def import_dataplex_glossary(
           link in the location of the term it was created from, which may
           belong to another glossary. Defaults to the glossary's location
           when ``None`` or empty; when given, the glossary's location is
-          searched only if it is listed. Used only with ``include_links``
-          or ``include_definitions``.
+          searched only if it is listed. Affects only lookups made with
+          ``include_links`` or ``include_definitions`` and is validated on
+          every call.
       glossary_client: Optional ``BusinessGlossaryServiceClient`` or a
           compatible fake. When omitted, one is created from Application
           Default Credentials (requires ``google-cloud-dataplex``).
