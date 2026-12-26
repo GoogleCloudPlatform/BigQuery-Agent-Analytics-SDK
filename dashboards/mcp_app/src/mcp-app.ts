@@ -22,6 +22,8 @@
 import "./styles.css";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { mockAsk, mockDashboard, mockTrace, mockTracesList, mockWidget } from "./mock.js";
+import { costOf, hasModelName, isUnconfirmedZero, parsePriceInput, parseSavedPrices, priceOf, toSavedPrice } from "./prices.js";
+import type { ModelCost, ModelPrice, SavedPrices } from "./prices.js";
 import { compareSlowestTool, errorMessage, isErrorEvent, WIDGET_DIMENSIONS, WIDGET_MEASURES } from "./queries.js";
 import { buildSpans } from "./spans.js";
 import type {
@@ -457,25 +459,47 @@ function renderTools(d: DashboardData, main: HTMLElement): void {
 // Cost = tokens × an editable price book. Prices are deliberately user-owned
 // (per-token rates vary by contract/region); defaults are labeled estimates.
 
-interface PriceBook {
-  [model: string]: { in: number; out: number }; // $ per 1M tokens
-}
+// A model without a price has an UNKNOWN cost, never $0 (#1015): prices.ts
+// decides that once for the tiles, the table, the chart and the CSV files.
 
-const DEFAULT_PRICES: PriceBook = {
-  "gemini-2.5-pro": { in: 1.25, out: 10 },
-  "gemini-2.5-flash": { in: 0.3, out: 2.5 },
-};
+const PRICE_BOOK_KEY = "bqaa-price-book";
+const NO_PRICE = "no price set";
 
-function loadPrices(): PriceBook {
+// Hosts can block storage in the iframe. Applied prices then live here until
+// the page is reloaded.
+let unstoredPrices: string | null = null;
+
+function loadSavedPrices(): SavedPrices {
+  if (unstoredPrices != null) return parseSavedPrices(unstoredPrices);
   try {
-    return { ...DEFAULT_PRICES, ...JSON.parse(localStorage.getItem("bqaa-price-book") ?? "{}") };
+    return parseSavedPrices(localStorage.getItem(PRICE_BOOK_KEY));
   } catch {
-    return { ...DEFAULT_PRICES };
+    return parseSavedPrices(null);
   }
 }
 
+function storePrices(book: SavedPrices): void {
+  const json = JSON.stringify(Object.fromEntries(book));
+  try {
+    localStorage.setItem(PRICE_BOOK_KEY, json);
+    unstoredPrices = null;
+  } catch {
+    unstoredPrices = json;
+  }
+}
+
+interface CostRow {
+  modelId: string | null;
+  model: string;
+  calls: number;
+  promptTot: number;
+  completionTot: number;
+  price: ModelPrice;
+  cost: ModelCost | null; // null: used tokens and has no price
+}
+
 function renderCost(d: DashboardData, main: HTMLElement): void {
-  const prices = loadPrices();
+  const saved = loadSavedPrices();
   // #4(r24): a truncated model breakdown cannot price cost truthfully —
   // treat it exactly like a failed models section
   const modelsErr =
@@ -486,17 +510,32 @@ function renderCost(d: DashboardData, main: HTMLElement): void {
   // the chart's export instead of offering a false file
   const costTsErr = sectionsFailed(d, "timeseries", "cost_buckets");
   // exact token sums from the models section — never average × attempts
-  const rows = d.modelComparison.map((m) => {
-    const price = prices[m.model_id ?? ""] ?? { in: 0, out: 0 };
+  const rows: CostRow[] = d.modelComparison.map((m) => {
+    const price = priceOf(saved, m.model_id);
     const promptTot = m.total_prompt_tokens ?? 0;
     const completionTot = m.total_completion_tokens ?? 0;
-    const costIn = (promptTot / 1e6) * price.in;
-    const costOut = (completionTot / 1e6) * price.out;
-    return { model: m.model_id ?? "?", calls: m.calls, promptTot, completionTot, price, costIn, costOut, cost: costIn + costOut };
+    return {
+      modelId: m.model_id,
+      model: m.model_id?.trim() ? m.model_id : "?",
+      calls: m.calls,
+      promptTot,
+      completionTot,
+      price,
+      cost: costOf(price, promptTot, completionTot),
+    };
   });
-  const totalIn = rows.reduce((a, r) => a + r.costIn, 0);
-  const totalOut = rows.reduce((a, r) => a + r.costOut, 0);
+  const totalIn = rows.reduce((a, r) => a + (r.cost?.costIn ?? 0), 0);
+  const totalOut = rows.reduce((a, r) => a + (r.cost?.costOut ?? 0), 0);
   const total = totalIn + totalOut;
+  // Totals cover priced models only and say so. Models without tokens need no
+  // price, so they are on neither side of "3 of 5 models priced".
+  const usedRows = rows.filter((r) => r.promptTot > 0 || r.completionTot > 0);
+  const pricedCount = usedRows.filter((r) => r.cost).length;
+  const nonePriced = usedRows.length > 0 && pricedCount === 0;
+  const coverage =
+    pricedCount === usedRows.length ? undefined : nonePriced ? NO_PRICE : `${pricedCount} of ${usedRows.length} models priced`;
+  const costText = (v: number): string => (nonePriced ? "—" : fmtUSD(v));
+  const sessionsText = `${fmtCompact(d.overview.sessions)} sessions`;
 
   main.appendChild(
     modelsErr
@@ -507,10 +546,14 @@ function renderCost(d: DashboardData, main: HTMLElement): void {
           unavailableTile("Cost / session"),
         )
       : tileRow(
-          tile("Est. total cost", fmtUSD(total), "editable price book below"),
-          tile("Prompt cost", fmtUSD(totalIn)),
-          tile("Completion cost", fmtUSD(totalOut)),
-          tile("Cost / session", d.overview.sessions ? fmtUSD(total / d.overview.sessions) : "—", `${fmtCompact(d.overview.sessions)} sessions`),
+          tile("Est. total cost", costText(total), coverage ?? "editable price book below"),
+          tile("Prompt cost", costText(totalIn), coverage),
+          tile("Completion cost", costText(totalOut), coverage),
+          tile(
+            "Cost / session",
+            d.overview.sessions ? costText(total / d.overview.sessions) : "—",
+            coverage ? `${sessionsText} · ${coverage}` : sessionsText,
+          ),
         ),
   );
 
@@ -518,10 +561,13 @@ function renderCost(d: DashboardData, main: HTMLElement): void {
   // with that bucket's own model mix. Proportional smearing of the window
   // total reversed day-to-day comparisons when the mix shifted.
   const costByTs = new Map<string, number>();
+  // One model without a price makes its buckets too low, so the whole series
+  // is hidden. Both sections count: they come from separate queries.
+  const unpricedIds = new Set<string | null>(rows.filter((r) => !r.cost).map((r) => r.modelId));
   for (const cb of d.costBuckets ?? []) {
-    const price = prices[cb.model_id] ?? { in: 0, out: 0 };
-    const c = (cb.prompt_tokens / 1e6) * price.in + (cb.completion_tokens / 1e6) * price.out;
-    costByTs.set(cb.ts, (costByTs.get(cb.ts) ?? 0) + c);
+    const c = costOf(priceOf(saved, cb.model_id), cb.prompt_tokens, cb.completion_tokens);
+    if (c) costByTs.set(cb.ts, (costByTs.get(cb.ts) ?? 0) + c.cost);
+    else unpricedIds.add(cb.model_id);
   }
   const costSeries = d.timeseries.map((b) => costByTs.get(b.ts) ?? 0);
   // #11: a CSV of zeros computed from failed pricing data would be a false
@@ -531,7 +577,7 @@ function renderCost(d: DashboardData, main: HTMLElement): void {
     "each bucket priced with its own model mix",
     [],
     "full",
-    modelsErr || costTsErr || d.cost_buckets_truncated
+    modelsErr || costTsErr || d.cost_buckets_truncated || unpricedIds.size
       ? undefined
       : {
           filename: "cost-over-time.csv",
@@ -559,6 +605,10 @@ function renderCost(d: DashboardData, main: HTMLElement): void {
     emptyNote(trend.body, "cost series exceeds the transport bound for this window — narrow the time range");
     return renderCostRest(d, main, rows, null);
   }
+  if (unpricedIds.size) {
+    trend.body.appendChild(el("div", "empty", unpricedTrendNote([...unpricedIds])));
+    return renderCostRest(d, main, rows, null);
+  }
   lineChart(
     trend.body,
     d.timeseries,
@@ -583,13 +633,16 @@ function renderCost(d: DashboardData, main: HTMLElement): void {
   renderCostRest(d, main, rows, modelsErr);
 }
 
-function renderCostRest(
-  d: DashboardData,
-  main: HTMLElement,
-  rows: Array<{ model: string; calls: number; promptTot: number; completionTot: number; price: { in: number; out: number }; costIn: number; costOut: number; cost: number }>,
-  modelsErr: string | null,
-): void {
-  const unpriced = rows.filter((r) => r.price.in === 0 && r.price.out === 0 && (r.promptTot > 0 || r.completionTot > 0));
+function unpricedTrendNote(modelIds: Array<string | null>): string {
+  const named = modelIds.filter(hasModelName);
+  return [
+    named.length ? `No price set for: ${named.join(", ")}.` : "",
+    named.length < modelIds.length ? "Some tokens have no model name and can't be priced." : "",
+    "Cost over time needs both prices for every model.",
+  ].filter(Boolean).join(" ");
+}
+
+function renderCostRest(d: DashboardData, main: HTMLElement, rows: CostRow[], modelsErr: string | null): void {
   const byModel = chartCard(
     "Cost by model",
     "estimates — tokens × your price book",
@@ -601,7 +654,7 @@ function renderCostRest(
           filename: "cost-by-model.csv",
           get: () => ({
             head: ["Model", "Calls", "Prompt tokens", "Completion tokens", "$/1M in", "$/1M out", "Est. cost"],
-            rows: rows.map((r) => [r.model, String(r.calls), String(r.promptTot), String(r.completionTot), String(r.price.in), String(r.price.out), r.cost.toFixed(4)]),
+            rows: rows.map((r) => [r.model, String(r.calls), String(r.promptTot), String(r.completionTot), String(r.price.in ?? ""), String(r.price.out ?? ""), r.cost?.cost.toFixed(4) ?? ""]),
           }),
         },
   );
@@ -610,47 +663,63 @@ function renderCostRest(
     { label: "Calls", get: (r) => fmtInt(r.calls) },
     { label: "Prompt", get: (r) => fmtCompact(r.promptTot) },
     { label: "Completion", get: (r) => fmtCompact(r.completionTot) },
-    { label: "Est. cost", get: (r) => fmtUSD(r.cost) },
+    { label: "Est. cost", get: (r) => (r.cost ? fmtUSD(r.cost.cost) : NO_PRICE) },
   ], rows, d.meta.section_errors?.models);
   main.appendChild(byModel.card);
 
-  const editor = chartCard("Price book", "$ per 1M tokens — edit to match your contract; stored locally", [], "half");
+  const editor = chartCard("Price book", "$ per 1M tokens — edit to match your contract; stored locally. Empty means no price set, 0 means free.", [], "half");
   const grid = el("div", "price-grid");
   grid.appendChild(el("span", "price-head", "Model"));
   grid.appendChild(el("span", "price-head", "$/1M prompt"));
   grid.appendChild(el("span", "price-head", "$/1M completion"));
   const inputs: Array<{ model: string; inEl: HTMLInputElement; outEl: HTMLInputElement }> = [];
-  for (const r of rows) {
+  const priceable = rows.filter((r) => hasModelName(r.modelId));
+  for (const r of priceable) {
     grid.appendChild(el("span", "price-model", r.model));
     const inEl = el("input") as HTMLInputElement;
     inEl.type = "number";
     inEl.step = "0.01";
     inEl.min = "0";
-    inEl.value = String(r.price.in);
+    inEl.placeholder = "not set";
+    inEl.value = String(r.price.in ?? "");
     inEl.setAttribute("aria-label", `${r.model} prompt price per 1M tokens`);
     const outEl = el("input") as HTMLInputElement;
     outEl.type = "number";
     outEl.step = "0.01";
     outEl.min = "0";
-    outEl.value = String(r.price.out);
+    outEl.placeholder = "not set";
+    outEl.value = String(r.price.out ?? "");
     outEl.setAttribute("aria-label", `${r.model} completion price per 1M tokens`);
     grid.appendChild(inEl);
     grid.appendChild(outEl);
     inputs.push({ model: r.model, inEl, outEl });
   }
   editor.body.appendChild(grid);
+  const names = (list: CostRow[]): string => list.map((r) => r.model).join(", ");
+  const unpriced = priceable.filter((r) => !r.cost);
   if (unpriced.length) {
-    editor.body.appendChild(el("div", "sub", `No price set for: ${unpriced.map((r) => r.model).join(", ")} — their cost counts as $0.`));
+    editor.body.appendChild(el("div", "sub", `No price set for: ${names(unpriced)} — left out of the totals until both prices are set.`));
+  }
+  if (rows.some((r) => !r.cost && !hasModelName(r.modelId))) {
+    editor.body.appendChild(el("div", "sub", "Tokens with no model name can't be priced — they are left out of the totals."));
+  }
+  const saved = loadSavedPrices();
+  const oldZeros = priceable.filter((r) => isUnconfirmedZero(saved, r.model));
+  if (oldZeros.length) {
+    editor.body.appendChild(el("div", "sub", `Saved earlier as 0 and now read as not set: ${names(oldZeros)} — if a model is free, enter its 0 once more.`));
+  }
+  if (unstoredPrices != null) {
+    editor.body.appendChild(el("div", "sub", "These prices could not be stored — they are lost when the page is reloaded."));
   }
   const save = el("button", "trace-close", "Apply prices");
   save.addEventListener("click", () => {
     // merge visible edits into the existing book — filtered views must not
-    // silently delete prices for models that are not on screen
-    const book: PriceBook = loadPrices();
+    // silently delete or change prices for models that are not on screen
+    const book = loadSavedPrices();
     for (const { model, inEl, outEl } of inputs) {
-      book[model] = { in: Math.max(0, Number(inEl.value) || 0), out: Math.max(0, Number(outEl.value) || 0) };
+      book.set(model, toSavedPrice({ in: parsePriceInput(inEl.value), out: parsePriceInput(outEl.value) }));
     }
-    localStorage.setItem("bqaa-price-book", JSON.stringify(book));
+    storePrices(book);
     renderView();
   });
   editor.body.appendChild(save);
