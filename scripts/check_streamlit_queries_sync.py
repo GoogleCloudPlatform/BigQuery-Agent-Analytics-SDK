@@ -8,8 +8,10 @@ import re
 import sys
 from unittest.mock import MagicMock
 
-# Literal-aware comment stripper, used to count the cost projection without
-# treating `-- /*` as a block comment.
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+  sys.path.insert(0, str(SCRIPTS_DIR))
+
 if __package__:
   from .check_grafana_queries_sync import strip_comments as strip_sql_comments
 else:
@@ -125,7 +127,7 @@ ESTIMATED_COST_COLUMN = (
     + r"\s*/\s*1e6\s*\*\s*\$\{price_per_1m_output_tokens\}"
     + r"\s+AS\s+estimated_cost_usd\b"
 )
-ESTIMATED_COST_PROJECTION = rf"\s*,\s*{ESTIMATED_COST_COLUMN}"
+ESTIMATED_COST_PROJECTION = rf",\s*{ESTIMATED_COST_COLUMN}"
 
 EXEMPT_CANONICAL_QUERIES = {
     "var_agent.sql": "Filter options handled by build_filter_options_sql",
@@ -291,15 +293,6 @@ def assert_streamlit_query(
         f"Streamlit query {filename} expected to contain"
         " IFNULL(tool_name, 'unknown')"
     )
-
-
-def strip_comments(sql: str) -> str:
-  sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-  lines = []
-  for line in sql.splitlines():
-    line = re.split(r"--|#", line, maxsplit=1)[0]
-    lines.append(line)
-  return "\n".join(lines)
 
 
 def normalize_whitespace_and_parens(sql: str) -> str:
@@ -536,7 +529,7 @@ def normalize_query(
 ) -> str:
   if window is None:
     window = DEFAULT_WINDOW
-  sql = strip_comments(sql)
+  sql = strip_sql_comments(sql)
   sql = normalize_params_and_refs(sql)
   assert_timestamp_bounds(sql, window)
   sql = normalize_time_filters(sql)
@@ -640,7 +633,7 @@ def main():
 
     if filename == "llm_calls_total.sql":
       count = len(
-          re.findall(ESTIMATED_COST_PROJECTION, strip_sql_comments(grafana_sql))
+          re.findall(ESTIMATED_COST_COLUMN, strip_sql_comments(grafana_sql))
       )
       if count != 1:
         print(

@@ -62,6 +62,22 @@ def test_baseline_check():
   assert expected_msg in cli_res.stdout
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="PYTHONSAFEPATH requires Python 3.11+"
+)
+def test_streamlit_cli_with_safe_path(monkeypatch):
+  monkeypatch.delenv("PYTHONPATH", raising=False)
+  monkeypatch.setenv("PYTHONSAFEPATH", "1")
+  result = subprocess.run(
+      [sys.executable, "scripts/check_streamlit_queries_sync.py"],
+      cwd=REPOSITORY_ROOT,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
+
+
 def test_optional_dependency_stubs_do_not_leak():
   result = subprocess.run(
       [
@@ -197,6 +213,95 @@ def test_grafana_cost_projection_with_line_comments(
     check_streamlit_queries_sync.main()
 
   assert exc_info.value.code == 0, capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "expected_code", "expected_error"),
+    [
+        (
+            "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
+            "    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls,",
+            "-- /*\n"
+            "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
+            "    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls,\n"
+            "-- */",
+            0,
+            "",
+        ),
+        (
+            "    AS estimated_cost_usd,\n",
+            "    AS estimated_cost_usd,\n-- /*\n"
+            "  0 AS estimated_cost_usd,\n-- */\n",
+            1,
+            "has drifted from Grafana",
+        ),
+    ],
+    ids=["retained-column", "noncanonical-duplicate"],
+)
+def test_grafana_line_comments_with_block_markers(
+    grafana_llm_sql,
+    grafana_queries_dir,
+    monkeypatch,
+    capsys,
+    original,
+    replacement,
+    expected_code,
+    expected_error,
+):
+  filename = "llm_calls_total.sql"
+  assert original in grafana_llm_sql
+  mutated_sql = grafana_llm_sql.replace(original, replacement, 1)
+  (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      grafana_queries_dir.parent,
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  stderr = capsys.readouterr().err
+  assert exc_info.value.code == expected_code, stderr
+  assert expected_error in stderr
+
+
+def test_grafana_duplicate_cost_projection_first_in_select(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys
+):
+  filename = "llm_calls_total.sql"
+  cost_column = re.search(
+      check_streamlit_queries_sync.ESTIMATED_COST_COLUMN,
+      check_streamlit_queries_sync.strip_sql_comments(grafana_llm_sql),
+  )
+  assert cost_column is not None
+  assert "\nSELECT\n" in grafana_llm_sql
+  mutated_sql = grafana_llm_sql.replace(
+      "\nSELECT\n", f"\nSELECT\n  {cost_column[0]},\n", 1
+  )
+  (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      grafana_queries_dir.parent,
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  assert exc_info.value.code == 1
+  assert (
+      f"Grafana query {filename} expected exactly one matching "
+      "estimated_cost_usd projection, found 2"
+  ) in capsys.readouterr().err
 
 
 TOKEN_SUMS = {
