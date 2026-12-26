@@ -8,23 +8,6 @@ import re
 import sys
 from unittest.mock import MagicMock
 
-for mod in [
-    "streamlit",
-    "pandas",
-    "google.cloud",
-    "google.cloud.bigquery",
-    "google.api_core",
-    "google.api_core.exceptions",
-    "google.auth",
-    "google.auth.exceptions",
-    "plotly",
-]:
-  if mod not in sys.modules:
-    try:
-      __import__(mod)
-    except ImportError:
-      sys.modules[mod] = MagicMock()
-
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 STREAMLIT_DIR = REPOSITORY_ROOT / "dashboards" / "streamlit"
 if str(STREAMLIT_DIR) not in sys.path:
@@ -32,8 +15,31 @@ if str(STREAMLIT_DIR) not in sys.path:
 
 import datetime as dt
 
-import models
-import queries
+# The SQL builders can run without the dashboard's optional dependencies.
+stubbed_modules = []
+try:
+  for mod in (
+      "streamlit",
+      "pandas",
+      "google.cloud",
+      "google.cloud.bigquery",
+      "google.api_core",
+      "google.api_core.exceptions",
+      "google.auth",
+      "google.auth.exceptions",
+  ):
+    if mod not in sys.modules:
+      try:
+        __import__(mod)
+      except ImportError:
+        sys.modules[mod] = MagicMock()
+        stubbed_modules.append(mod)
+
+  import models
+  import queries
+finally:
+  for mod in stubbed_modules:
+    del sys.modules[mod]
 
 QUERIES_DIRECTORY = (
     REPOSITORY_ROOT / "dashboards" / "grafana" / "queries"
@@ -67,7 +73,7 @@ QUERY_LIMITS = {
 
 
 def _token_sum_pattern(kind: str, logger_key: str, gemini_key: str) -> str:
-  """Matches one fallback token sum aliased <kind>_tokens, in any spacing."""
+  """Matches one fallback token sum with flexible spacing."""
   cast = (
       r"SAFE_CAST\s*\(\s*JSON_VALUE\s*\(\s*usage_metadata\s*,\s*"
       r"'\$\.{key}'\s*\)\s*AS\s+INT64\s*\)"
@@ -77,7 +83,7 @@ def _token_sum_pattern(kind: str, logger_key: str, gemini_key: str) -> str:
       + cast.format(key=logger_key)
       + r"\s*,\s*"
       + cast.format(key=gemini_key)
-      + rf"\s*\)\s*\)\s*,\s*0\s*\)\s+AS\s+{kind}_tokens\b"
+      + r"\s*\)\s*\)\s*,\s*0\s*\)"
   )
 
 
@@ -106,8 +112,11 @@ LLM_CALLS_TOKEN_COLUMNS = {
 # columns one side has: the two pricing inputs and the SQL-priced cost.
 LLM_CALLS_PRICING_COLUMNS = ("usage_prompt_tokens", "usage_completion_tokens")
 ESTIMATED_COST_COLUMN = (
-    r"IFNULL\s*\(\s*SUM\s*\(\s*COALESCE\s*\(\s*usage_prompt_tokens\b.*?"
-    r"\$\{price_per_1m_output_tokens\}\s+AS\s+estimated_cost_usd\b"
+    LLM_CALLS_TOKEN_COLUMNS["usage_prompt_tokens"][1]
+    + r"\s*/\s*1e6\s*\*\s*\$\{price_per_1m_input_tokens\}\s*\+\s*"
+    + LLM_CALLS_TOKEN_COLUMNS["usage_completion_tokens"][1]
+    + r"\s*/\s*1e6\s*\*\s*\$\{price_per_1m_output_tokens\}"
+    + r"\s+AS\s+estimated_cost_usd\b"
 )
 
 EXEMPT_CANONICAL_QUERIES = {
@@ -261,7 +270,7 @@ def assert_streamlit_query(
 
   if filename == "llm_calls_total.sql":
     for col, (alias, pattern) in LLM_CALLS_TOKEN_COLUMNS.items():
-      assert re.search(pattern, sql), (
+      assert re.search(rf"{pattern}\s+AS\s+{alias}\b", sql), (
           f"Streamlit query {filename} missing required token column {col} as"
           f" {alias}"
       )
@@ -338,14 +347,6 @@ def normalize_params_and_refs(sql: str) -> str:
   sql = sql.replace("ARRAY<STRING>${user_id:json}", "@user_ids")
   sql = sql.replace("ARRAY<STRING>${event_type:json}", "@event_types")
   sql = sql.replace("ARRAY<STRING>${session_id:json}", "@session_ids")
-  sql = sql.replace("ARRAY<STRING>[${agent:sqlstring}]", "@agents")
-  sql = sql.replace("ARRAY<STRING>[${user_id:sqlstring}]", "@user_ids")
-  sql = sql.replace("ARRAY<STRING>[${event_type:sqlstring}]", "@event_types")
-  sql = sql.replace("ARRAY<STRING>[${session_id:sqlstring}]", "@session_ids")
-  sql = sql.replace("${agent:sqlstring}", "@agents")
-  sql = sql.replace("${user_id:sqlstring}", "@user_ids")
-  sql = sql.replace("${event_type:sqlstring}", "@event_types")
-  sql = sql.replace("${session_id:sqlstring}", "@session_ids")
 
   sql = sql.replace(
       "`${project}.${dataset}.${table}`", "`project.dataset.events`"
@@ -371,10 +372,10 @@ def framework_adaptations(sql: str, filename: str) -> str:
     )
 
   if filename == "llm_calls_total.sql":
-    sql = re.sub(rf"\s*,\s*{ESTIMATED_COST_COLUMN}", "", sql, flags=re.DOTALL)
+    sql = re.sub(rf"\s*,\s*{ESTIMATED_COST_COLUMN}", "", sql)
     for column in LLM_CALLS_PRICING_COLUMNS:
-      _, pattern = LLM_CALLS_TOKEN_COLUMNS[column]
-      sql = re.sub(rf"\s*,\s*{pattern}", "", sql)
+      alias, pattern = LLM_CALLS_TOKEN_COLUMNS[column]
+      sql = re.sub(rf"\s*,\s*{pattern}\s+AS\s+{alias}\b", "", sql)
 
   return sql
 
