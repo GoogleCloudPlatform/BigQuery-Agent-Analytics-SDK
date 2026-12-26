@@ -1659,8 +1659,9 @@ def _entry_link_pages(
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
           ``entry_links`` or its ``entry_links`` is not a collection of
-          links, a page token repeats or is set but isn't a string, or the
-          result is not a collection of links.
+          links, a page token repeats or is set but isn't a string, the
+          pager ends with a non-empty token, or the result is not a
+          collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
   tokens: set[str] = set()
@@ -1673,9 +1674,15 @@ def _entry_link_pages(
           "Dataplex LookupEntryLinks returned pages that cannot be "
           "iterated; refusing to emit a partial ontology."
       ) from None
+    token = ""
     for page in pages:
-      _next_page_token(page, tokens)
+      token = _next_page_token(page, tokens)
       yield _page_entry_links(page)
+    if token:
+      raise DataplexImportError(
+          "Dataplex LookupEntryLinks pager ended with a non-empty next "
+          "page token; refusing to emit a partial ontology."
+      )
     return
   if not hasattr(result, "entry_links"):
     yield _plain_page_items("LookupEntryLinks", result)

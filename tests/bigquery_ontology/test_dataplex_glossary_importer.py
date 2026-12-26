@@ -4264,13 +4264,62 @@ def test_non_string_page_tokens_fail_the_import(wrap, token):
   )
 
 
+@pytest.mark.parametrize("page_count", [1, 2], ids=["one_page", "two_pages"])
+def test_pager_ending_with_a_next_page_token_fails_the_import(page_count):
+  token = "unfollowed-token"
+  links = _definitions("churn", 10)
+  pages = [FakeLinksResponse(links, token)]
+  if page_count == 2:
+    pages = [
+        FakeLinksResponse(links[:5], "page-2"),
+        FakeLinksResponse(links[5:], token),
+    ]
+  catalog = _ListCatalogClient(
+      lambda request: _PagesPager(pages)
+      if request["entry"] == _term_entry("churn")
+      else _PagesPager([FakeLinksResponse()])
+  )
+
+  with pytest.raises(
+      DataplexImportError, match="pager ended with a non-empty next page token"
+  ) as info:
+    import_dataplex_glossary(
+        _GLOSSARY,
+        include_definitions=True,
+        glossary_client=_links_glossary_client(),
+        catalog_client=catalog,
+    )
+
+  assert str(info.value).startswith(_lookup_failure("churn"))
+  assert "refusing to emit a partial ontology" in str(info.value)
+  assert token not in str(info.value)
+
+
+def test_entry_link_read_limit_stops_before_pager_exhaustion():
+  links = _definitions("churn", 11)
+  pulls = []
+
+  def pages():
+    pulls.append(1)
+    yield FakeLinksResponse(links[:10], "page-2")
+    pulls.append(2)
+    yield FakeLinksResponse(links[10:])
+
+  catalog = _ListCatalogClient(_PagesPager(pages()))
+  request = _lookup("churn", [_DEFINITION])
+
+  assert importer._read_entry_links(catalog, request, limit=9) == links[:9]
+  assert pulls == [1]
+
+
 @pytest.mark.parametrize(
     "response",
     [
+        FakeLinksResponse(),
         FakeLinksResponse(entry_links=[], next_page_token=None),  # type: ignore[arg-type]
         types.SimpleNamespace(entry_links=[]),
     ],
-    ids=["none", "absent"],
+    ids=["empty", "none", "absent"],
 )
 @pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
 def test_a_page_without_a_token_or_with_none_is_the_last_page(wrap, response):
