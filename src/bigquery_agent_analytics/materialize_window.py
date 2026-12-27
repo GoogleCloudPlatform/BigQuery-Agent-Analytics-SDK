@@ -2140,12 +2140,15 @@ def run_materialize_window(
                     )
                     + ". The checkpoint does not advance past this "
                     "session, so it is retried on subsequent runs "
-                    "while it remains inside lookback_hours. "
-                    "Common causes: dataset write-permission "
-                    "regression on the runtime SA, schema mismatch "
-                    "the binding-validate pre-flight didn't catch, "
-                    "or streaming-buffer pinning blocking a "
-                    "delete-then-insert cycle."
+                    "while it remains inside lookback_hours "
+                    "(backfill runs ignore lookback_hours; re-run "
+                    "the same window). Common causes: dataset "
+                    "write-permission regression on the runtime "
+                    "SA, or schema mismatch the binding-validate "
+                    "pre-flight didn't catch. (Streaming-buffer "
+                    "pinning does not stop inserts; it only "
+                    "reports cleanup_status='delete_failed', "
+                    "which alone is non-fatal.)"
                 ),
             )
         )
