@@ -26,6 +26,11 @@ Only a diagnosis that is ``accepted`` with ``anchors_agree`` true can match.
 The others are stored as ``waiting``, with a reason, or as ``excluded``.
 Sharing these fields means sharing a symptom. It does not prove a shared
 cause. See ``docs/failure_diagnosis.md``.
+
+The issue tables hold only failures. ``record_checked_sessions`` appends one
+row per session that was checked, the clean ones included, to
+``agent_session_checks`` (#1004). The view ``agent_checked_sessions`` shows
+each session once, with its newest result.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ import dataclasses
 from datetime import datetime
 from datetime import timezone
 import hashlib
+from importlib import metadata
 import json
 import logging
 from typing import Any, Optional
@@ -54,6 +60,9 @@ from .failure_diagnosis import OUTCOME_EXCLUDED
 from .failure_diagnosis import PRIVATE_SECTIONS
 from .failure_diagnosis import REFERENCE_RULES
 from .failure_diagnosis import SessionDiagnosis
+from .failure_judge import STATUS_EXCLUDED
+from .failure_judge import STATUS_LABELED
+from .failure_judge import STATUS_UNKNOWN
 from .feedback import _validate_dataset_id
 from .feedback import _validate_project_id
 from .rule_taxonomy import collect_session_facts
@@ -68,6 +77,8 @@ logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 EVIDENCE_TABLE = "agent_issue_evidence"
 ISSUES_TABLE = "agent_issues"
 SUMMARY_VIEW = "agent_issues_summary"
+CHECKS_TABLE = "agent_session_checks"
+CHECKED_SESSIONS_VIEW = "agent_checked_sessions"
 
 MATCH_MATCHABLE = "matchable"
 MATCH_WAITING = "waiting"
@@ -86,6 +97,33 @@ WAITING_ROOT_AGENT_UNKNOWN = "root_agent_unknown"
 WAITING_RULE_UNKNOWN = "rule_unknown"
 WAITING_TOOL_UNKNOWN = "tool_unknown"
 
+# What a check found. Only the caller can say that a session passed.
+RESULT_PASSED = "passed"
+RESULT_FAILED_CLEAR = "failed_clear"
+RESULT_FAILED_UNCLEAR = "failed_unclear"
+RESULT_EXCLUDED = "excluded"
+RESULT_NOT_FINISHED = "not_finished"
+
+_MATCH_RESULTS = {
+    MATCH_MATCHABLE: RESULT_FAILED_CLEAR,
+    MATCH_WAITING: RESULT_FAILED_UNCLEAR,
+    MATCH_EXCLUDED: RESULT_EXCLUDED,
+}
+# With any other status, or without a judge, the check did not finish.
+_FINISHED_STATUSES = frozenset(
+    {STATUS_LABELED, STATUS_UNKNOWN, STATUS_EXCLUDED}
+)
+
+
+def _read_sdk_version() -> Optional[str]:
+  """The release as it is named, not in the form a job label needs."""
+  try:
+    return metadata.version("bigquery-agent-analytics")
+  except metadata.PackageNotFoundError:
+    return None
+
+
+_SDK_VERSION = _read_sdk_version()
 _SDK_FEATURE = "issue-store"
 # BigQuery recommends at most 500 rows per streaming insert request.
 _INSERT_BATCH_ROWS = 500
@@ -213,6 +251,65 @@ GROUP BY
   issues.created_at
 """
 
+_CHECKS_DDL = """\
+CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_session_checks` (
+  check_id STRING,
+  identity_key STRING,
+  session_id STRING,
+  user_id STRING,
+  root_agent_name STRING,
+  app_name STRING,
+  experiment_id STRING,
+  scope_key STRING,
+  session_time TIMESTAMP,
+  checked_at TIMESTAMP,
+  result STRING,
+  judge_status STRING,
+  agent_version STRING,
+  taxonomy_version STRING,
+  rules_version STRING,
+  judge_id STRING,
+  sdk_version STRING,
+  created_at TIMESTAMP
+)
+"""
+
+# The order is the one agent_issues_summary uses for diagnoses.
+_CHECKED_SESSIONS_VIEW_SQL = """\
+CREATE VIEW IF NOT EXISTS `{project}.{dataset}.agent_checked_sessions` AS
+WITH ranked_checks AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY identity_key
+      ORDER BY checked_at DESC, created_at DESC, check_id DESC
+    ) AS check_rank
+  FROM `{project}.{dataset}.agent_session_checks`
+)
+SELECT
+  identity_key,
+  session_id,
+  user_id,
+  root_agent_name,
+  app_name,
+  experiment_id,
+  scope_key,
+  session_time,
+  checked_at,
+  result,
+  judge_status,
+  agent_version,
+  taxonomy_version,
+  rules_version,
+  judge_id,
+  sdk_version
+FROM ranked_checks
+WHERE check_rank = 1
+"""
+
+_ISSUE_OBJECTS = (_EVIDENCE_DDL, _ISSUES_DDL, _SUMMARY_VIEW_SQL)
+_CHECK_OBJECTS = (_CHECKS_DDL, _CHECKED_SESSIONS_VIEW_SQL)
+
 _INSERT_ISSUE_SQL = """\
 INSERT INTO `{project}.{dataset}.agent_issues` (
   issue_id, root_agent_name, failure_category, rule_id, tool_status, tool,
@@ -310,6 +407,49 @@ class RecordedDiagnosis:
   fields: Optional[MatchingFields]
 
 
+@dataclasses.dataclass(frozen=True)
+class CheckedSession:
+  """One session that was checked, whether it failed or not.
+
+  Attributes:
+    session_events: the ``agent_events`` rows that were checked.
+    identity: ``Trace.identity`` of the resolved trace.
+    scope: ``Trace.scope`` of the resolved trace, as in ``DiagnosedSession``.
+    failed: whether the caller's own check found a failure. Leave out a
+      session whose own check did not run.
+    diagnosis: the diagnosis of a failed session. None means that there is
+      none yet, which is stored as ``not_finished`` and never as ``passed``.
+    agent_version: the version of the agent that ran, if known. The SDK does
+      not read one from the rows.
+    rules_version: the caller's name for the version of their own check, and
+      of the ``checks`` and profile passed to the rules.
+    checked_at: when the check ran, with a time zone. Defaults to the time
+      ``record_checked_sessions`` is called. Set it when recording an older
+      check, because a session's newest one counts.
+  """
+
+  session_events: Sequence[Mapping[str, Any]]
+  identity: TraceIdentity
+  scope: TraceScope
+  failed: bool
+  diagnosis: Optional[SessionDiagnosis] = None
+  agent_version: Optional[str] = None
+  rules_version: Optional[str] = None
+  checked_at: Optional[datetime] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class RecordedCheck:
+  """How one check was stored.
+
+  ``result`` is ``passed``, ``failed_clear``, ``failed_unclear``,
+  ``excluded`` or ``not_finished``.
+  """
+
+  identity_key: str
+  result: str
+
+
 def record_diagnoses(
     client: Client, sessions: Sequence[DiagnosedSession]
 ) -> tuple[RecordedDiagnosis, ...]:
@@ -332,33 +472,57 @@ def record_diagnoses(
   """
   now = datetime.now(timezone.utc)
   rows, recorded = [], []
-  seen: set[tuple[str, str]] = set()
   for session in sessions:
     row, result = _evidence_row(session, now)
-    key = (row["identity_key"], row["diagnosed_at"])
-    if key in seen:
-      raise ValueError(
-          "two diagnoses of one session have the same time; set diagnosed_at"
-          " so that the newest one is known"
-      )
-    seen.add(key)
     rows.append(row)
     recorded.append(result)
-  if not rows:
-    return ()
-
-  _create_objects(client)
-  table = f"{client.project_id}.{client.dataset_id}.{EVIDENCE_TABLE}"
-  for start, batch in _insert_batches(rows):
-    errors = client.bq_client.insert_rows_json(
-        table, batch, row_ids=[row["evidence_id"] for row in batch]
-    )
-    if errors:
-      raise RuntimeError(
-          f"insert into {table} failed after {start} of {len(rows)} rows:"
-          f" {errors!r}"
-      )
+  _append_rows(
+      client,
+      _ISSUE_OBJECTS,
+      EVIDENCE_TABLE,
+      rows,
+      "evidence_id",
+      "diagnosed_at",
+  )
   return tuple(recorded)
+
+
+def record_checked_sessions(
+    client: Client, sessions: Sequence[CheckedSession]
+) -> tuple[RecordedCheck, ...]:
+  """Append one ``agent_session_checks`` row per checked session.
+
+  Every input is checked before anything is sent. Checking a session again
+  adds a row but no session: ``agent_checked_sessions`` shows each identity
+  once, with its newest result. That repairs the record after an outage, and
+  a failed call can be repeated.
+
+  A failed session is stored as ``failed_clear`` when ``record_diagnoses``
+  would store its diagnosis as matchable, and as ``failed_unclear`` when the
+  judge finished but the diagnosis would wait. Without a judge, or when it
+  returned an error or an invalid reply, it is ``not_finished``.
+
+  Returns:
+    How each session was stored, in the order given.
+
+  Raises:
+    TypeError: an identity, scope, ``failed`` or ``checked_at`` has the wrong
+      type.
+    ValueError: the diagnosis, rows, identity and scope do not describe one
+      session, a session that did not fail has a diagnosis, a version is
+      not a non-blank text, ``checked_at`` has no time zone, or two checks of one session
+      have the same time.
+    RuntimeError: BigQuery refused rows. Errors of the request itself are
+      raised as the client's own exceptions.
+  """
+  now = datetime.now(timezone.utc)
+  rows = [_check_row(session, now) for session in sessions]
+  _append_rows(
+      client, _CHECK_OBJECTS, CHECKS_TABLE, rows, "check_id", "checked_at"
+  )
+  return tuple(
+      RecordedCheck(row["identity_key"], row["result"]) for row in rows
+  )
 
 
 def create_issue(
@@ -396,7 +560,7 @@ def create_issue(
         f" rules and the judge both label {fields.failure_category}, by rule"
         f" {fields.rule_id}, {where}. A shared symptom, not a proven cause."
     )
-  _create_objects(client)
+  _create_objects(client, _ISSUE_OBJECTS)
   values = {
       "issue_id": issue_id,
       "root_agent_name": fields.root_agent_name,
@@ -422,8 +586,40 @@ def create_issue(
   return issue_id
 
 
-def _insert_batches(
+def _append_rows(
+    client: Client,
+    objects: Sequence[str],
+    table_name: str,
     rows: Sequence[Mapping[str, Any]],
+    id_name: str,
+    time_name: str,
+) -> None:
+  """Create what is missing, then insert the rows in batches.
+
+  Two rows of one session with the same time are refused before that.
+  """
+  if len({(row["identity_key"], row[time_name]) for row in rows}) < len(rows):
+    raise ValueError(
+        f"one session is given twice with the same time; set {time_name} so"
+        " that the newest one is known"
+    )
+  if not rows:
+    return
+  _create_objects(client, objects)
+  table = f"{client.project_id}.{client.dataset_id}.{table_name}"
+  for start, batch in _insert_batches(rows, id_name):
+    errors = client.bq_client.insert_rows_json(
+        table, batch, row_ids=[row[id_name] for row in batch]
+    )
+    if errors:
+      raise RuntimeError(
+          f"insert into {table} failed after {start} of {len(rows)} rows:"
+          f" {errors!r}"
+      )
+
+
+def _insert_batches(
+    rows: Sequence[Mapping[str, Any]], id_name: str
 ) -> Iterator[tuple[int, Sequence[Mapping[str, Any]]]]:
   """Split rows by number and size; yield each batch and its first index.
 
@@ -432,7 +628,7 @@ def _insert_batches(
   start = size = 0
   for index, row in enumerate(rows):
     # What the client sends for one row, and the separator after it.
-    sent = {"json": row, "insertId": row["evidence_id"]}
+    sent = {"json": row, "insertId": row[id_name]}
     row_size = len(json.dumps(sent)) + len(", ")
     if index > start and (
         index - start == _INSERT_BATCH_ROWS
@@ -445,9 +641,9 @@ def _insert_batches(
     yield start, rows[start:]
 
 
-def _create_objects(client: Client) -> None:
+def _create_objects(client: Client, statements: Sequence[str]) -> None:
   """Create the tables and the view that do not exist yet."""
-  for sql in (_EVIDENCE_DDL, _ISSUES_DDL, _SUMMARY_VIEW_SQL):
+  for sql in statements:
     _run(client, sql)
 
 
@@ -484,9 +680,8 @@ def _issue_id(fields: MatchingFields) -> str:
   return _hash(list(dataclasses.astuple(fields)))
 
 
-def _evidence_row(
-    session: DiagnosedSession, now: datetime
-) -> tuple[dict[str, Any], RecordedDiagnosis]:
+def _session_facts(session: DiagnosedSession | CheckedSession) -> SessionFacts:
+  """The facts of the rows, once they are known to be the session's own."""
   diagnosis = session.diagnosis
   identity, scope = session.identity, session.scope
   if type(identity) is not TraceIdentity or type(scope) is not TraceScope:
@@ -494,34 +689,65 @@ def _evidence_row(
         "identity and scope must be the resolved trace's TraceIdentity and"
         " TraceScope"
     )
-  if not isinstance(session.context_applied, bool):
-    raise TypeError("context_applied must be True or False")
-  diagnosed_at = now if session.diagnosed_at is None else session.diagnosed_at
-  if not isinstance(diagnosed_at, datetime):
-    raise TypeError("diagnosed_at must be a datetime or None")
-  if diagnosed_at.utcoffset() is None:
-    raise ValueError("diagnosed_at must have a time zone")
-  if diagnosis.session_id != identity.session_id:
+  if diagnosis is not None and diagnosis.session_id != identity.session_id:
     raise ValueError("diagnosis and identity must name one session")
   # Checked on the rows as given: collect_session_facts drops repeated event
   # IDs, and with them a row of someone else.
   _check_rows(session.session_events, identity, scope)
-  facts = collect_session_facts(session.session_events)
+  return collect_session_facts(session.session_events)
 
-  tool_status, tool, anchor = None, None, None
-  if diagnosis.accepted and diagnosis.anchors_agree is True:
-    tool_status, tool, anchor = _find_tool(diagnosis, facts)
-  status, reason = _match_status(diagnosis, identity, tool_status)
+
+def _identity_columns(
+    session: DiagnosedSession | CheckedSession, facts: SessionFacts
+) -> dict[str, Any]:
+  """The columns that say which session a row is about."""
+  identity, scope = session.identity, session.scope
+  app_names = [
+      name
+      for span in facts.spans
+      if isinstance(adk := span.attributes.get("adk"), Mapping)
+      and (name := _usable_text(adk.get("app_name")))
+  ]
+  return {
+      "identity_key": _categorical_identity_key(identity, scope),
+      "session_id": identity.session_id,
+      "user_id": identity.user_id,
+      "root_agent_name": identity.root_agent_name,
+      "app_name": app_names[-1] if app_names else None,
+      "experiment_id": scope.experiment_id,
+      "scope_key": scope.scope_signature,
+  }
+
+
+def _time_or_now(name: str, value: Any, now: datetime) -> str:
+  if value is None:
+    return _utc(now)
+  if not isinstance(value, datetime):
+    raise TypeError(f"{name} must be a datetime or None")
+  if value.utcoffset() is None:
+    raise ValueError(f"{name} must have a time zone")
+  return _utc(value)
+
+
+def _evidence_row(
+    session: DiagnosedSession, now: datetime
+) -> tuple[dict[str, Any], RecordedDiagnosis]:
+  diagnosis, identity = session.diagnosis, session.identity
+  if not isinstance(session.context_applied, bool):
+    raise TypeError("context_applied must be True or False")
+  diagnosed_at = _time_or_now("diagnosed_at", session.diagnosed_at, now)
+  facts = _session_facts(session)
+  match = _match(diagnosis, identity, facts)
   engine = diagnosis.engine
   judge = diagnosis.judge
   label = judge.label if judge is not None else None
   fields = None
-  if status == MATCH_MATCHABLE:
+  if match.status == MATCH_MATCHABLE:
     fields = MatchingFields(
         identity.root_agent_name,
         diagnosis.failure_category,
         engine.rule_id,
-        tool,
+        match.tool,
     )
 
   # The caller's word can only add to what the diagnosis itself shows.
@@ -533,31 +759,19 @@ def _evidence_row(
   )
   show_rule = engine is not None and not context_applied
   show_judge = label is not None and not context_applied
-  app_names = [
-      name
-      for span in facts.spans
-      if isinstance(adk := span.attributes.get("adk"), Mapping)
-      and (name := _usable_text(adk.get("app_name")))
-  ]
   row = {
-      "identity_key": _categorical_identity_key(identity, scope),
-      "session_id": identity.session_id,
-      "user_id": identity.user_id,
-      "root_agent_name": identity.root_agent_name,
-      "app_name": app_names[-1] if app_names else None,
-      "experiment_id": scope.experiment_id,
-      "scope_key": scope.scope_signature,
-      "failure_time": _utc(_failure_time(facts, anchor)),
-      "diagnosed_at": _utc(diagnosed_at),
+      **_identity_columns(session, facts),
+      "failure_time": _utc(_failure_time(facts, match.anchor)),
+      "diagnosed_at": diagnosed_at,
       "outcome": diagnosis.outcome,
       "accepted": diagnosis.accepted,
       "anchors_agree": diagnosis.anchors_agree,
-      "match_status": status,
-      "match_reason": reason,
+      "match_status": match.status,
+      "match_reason": match.reason,
       "failure_category": diagnosis.failure_category,
       "rule_id": engine.rule_id if engine is not None else None,
-      "tool_status": tool_status,
-      "tool": tool,
+      "tool_status": match.tool_status,
+      "tool": match.tool,
       "span_id": diagnosis.span_id,
       "trace_id": diagnosis.trace_id,
       "context_applied": context_applied,
@@ -571,7 +785,49 @@ def _evidence_row(
   # retried insert, and equal rows are interchangeable in the view.
   row["evidence_id"] = _hash(row)
   row["created_at"] = _utc(now)
-  return row, RecordedDiagnosis(row["identity_key"], status, reason, fields)
+  return row, RecordedDiagnosis(
+      row["identity_key"], match.status, match.reason, fields
+  )
+
+
+def _check_row(session: CheckedSession, now: datetime) -> dict[str, Any]:
+  diagnosis = session.diagnosis
+  if not isinstance(session.failed, bool):
+    raise TypeError("failed must be True or False")
+  if diagnosis is not None and not session.failed:
+    raise ValueError("a session that did not fail has no diagnosis")
+  for name in ("agent_version", "rules_version"):
+    value = getattr(session, name)
+    if value is not None and not _is_name(value):
+      raise ValueError(f"{name} must be non-blank text or None")
+  checked_at = _time_or_now("checked_at", session.checked_at, now)
+  facts = _session_facts(session)
+  judge = diagnosis.judge if diagnosis is not None else None
+  if not session.failed:
+    result = RESULT_PASSED
+  elif judge is None or judge.status not in _FINISHED_STATUSES:
+    result = RESULT_NOT_FINISHED
+  else:
+    result = _MATCH_RESULTS[_match(diagnosis, session.identity, facts).status]
+  session_time = _session_time(facts)
+  row = {
+      **_identity_columns(session, facts),
+      "session_time": _utc(session_time) if session_time else None,
+      "checked_at": checked_at,
+      "result": result,
+      # The judge's reason stays out: it can hold text of the session.
+      "judge_status": judge.status if judge is not None else None,
+      "agent_version": session.agent_version,
+      "taxonomy_version": (
+          diagnosis.taxonomy_version if diagnosis is not None else None
+      ),
+      "rules_version": session.rules_version,
+      "judge_id": judge.judge_id if judge is not None else None,
+      "sdk_version": _SDK_VERSION,
+  }
+  row["check_id"] = _hash(row)
+  row["created_at"] = _utc(now)
+  return row
 
 
 def _check_rows(
@@ -622,6 +878,27 @@ def _check_rows(
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _Match:
+  """Whether a diagnosis can match an issue, and the step it blames."""
+
+  status: str
+  reason: Optional[str]
+  tool_status: Optional[str]
+  tool: Optional[str]
+  anchor: Optional[int]
+
+
+def _match(
+    diagnosis: SessionDiagnosis, identity: TraceIdentity, facts: SessionFacts
+) -> _Match:
+  tool_status, tool, anchor = None, None, None
+  if diagnosis.accepted and diagnosis.anchors_agree is True:
+    tool_status, tool, anchor = _find_tool(diagnosis, facts)
+  status, reason = _match_status(diagnosis, identity, tool_status)
+  return _Match(status, reason, tool_status, tool, anchor)
+
+
 def _find_tool(
     diagnosis: SessionDiagnosis, facts: SessionFacts
 ) -> tuple[str, Optional[str], Optional[int]]:
@@ -641,8 +918,10 @@ def _find_tool(
   if not rows:
     return TOOL_UNKNOWN, None, None
   # The rule says whether the step itself is to blame. The judge's answer can
-  # vary between sessions that fail in the same way.
-  if diagnosis.engine.target_kind == TARGET_GAP_AFTER_SPAN:
+  # vary between sessions that fail in the same way. It is used
+  # only when a diagnosis built by hand has no rule, and that one waits.
+  source = diagnosis if diagnosis.engine is None else diagnosis.engine
+  if source.target_kind == TARGET_GAP_AFTER_SPAN:
     # A gap blames no step, whichever step it is anchored on.
     return TOOL_NONE, None, None
   steps = [s for s in facts.steps if s.row in rows or s.end_row in rows]
@@ -698,6 +977,12 @@ def _failure_time(facts: SessionFacts, anchor: Optional[int]) -> datetime:
   if not run:
     raise ValueError("no session_events row of the run has a timestamp")
   return max(run)
+
+
+def _session_time(facts: SessionFacts) -> Optional[datetime]:
+  """The time of the session's last row, or None when no row has one."""
+  times = [_parse_timestamp(row.get("timestamp")) for row in facts.rows]
+  return max((time for time in times if time is not None), default=None)
 
 
 def _utc(value: datetime) -> str:
