@@ -2101,10 +2101,11 @@ def run_materialize_window(
       # table did. A table whose insert did not land lost its
       # rows; marking such a session ok would advance the
       # checkpoint past it, so the failed table would only be
-      # retried while the session stays inside the lookback
-      # window — after that the loss is permanent and every run
-      # reports success. Fail the session (and stop, like the
-      # zero-rows path above) on insert failures only.
+      # retried while the session stays inside the overlap
+      # window (15 min by default) — after that the loss is
+      # permanent and every run reports success. Fail the
+      # session (and stop, like the zero-rows path above) on
+      # insert failures only.
       # ``cleanup_status == "delete_failed"`` alone is NOT a
       # failure: under streaming-buffer pinning BigQuery refuses
       # DELETE on recently streamed rows while the insert still
