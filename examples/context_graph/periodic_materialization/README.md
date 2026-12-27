@@ -404,7 +404,10 @@ Each entry includes:
 * `run_id`, `state_key`, `window_start`, `window_end`.
 * `sessions_discovered` / `sessions_materialized` /
   `sessions_failed`.
-* `rows_materialized` — per-entity row counts.
+* `rows_materialized` — per-entity row counts for
+  fully-succeeded sessions only. On a partial failure it can
+  disagree with `table_statuses[].rows_inserted`, which also
+  counts rows that landed for the failed session.
 * `table_statuses` — per-table cleanup/insert status. A
   `cleanup_status = "delete_failed"` entry means the BQ
   streaming buffer pinned a table within the ~90-min window —
@@ -761,14 +764,18 @@ that look identical from `rows_materialized` alone:
   legitimately had any content the bound ontology models.
 
 * **`materialization_failed`** — extraction produced rows but
-  every insert returned an error. The `failures[].error_detail`
+  some (or every) insert returned an error; a partial failure
+  fails the session and holds the checkpoint before it, so the
+  failed table is retried while the session remains inside
+  `lookback_hours`. (`cleanup_status="delete_failed"` alone —
+  streaming-buffer pinning — is non-fatal and does not fail the
+  session.) The `failures[].error_detail`
   names the specific tables (e.g.,
   `DecisionExecution: rows_attempted=3, insert_status='insert_failed'`),
   and the aggregate `table_statuses` carries the per-table
   diagnostic at the top level of the report. Diagnose by
-  checking the SA's dataset write perm on the graph dataset,
-  schema drift the binding-validate pre-flight missed, or
-  streaming-buffer pinning.
+  checking the SA's dataset write perm on the graph dataset
+  or schema drift the binding-validate pre-flight missed.
 
 * **`session_orphaned`** *(only when `--max-session-age-hours`
   is set, issue #180)* — a session's first event landed before
