@@ -190,13 +190,19 @@ class LLMAsJudge:
 
     Returns:
         Self for chaining.
+
+    Raises:
+        ValueError: If threshold is not a finite number in [0.0, 1.0].
     """
+    validated_threshold = PerformanceEvaluator._validated_threshold(
+        threshold, "threshold", unit_interval=True
+    )
     self._criteria.append(
         _JudgeCriterion(
             name=name,
             prompt_template=prompt_template,
             score_key=score_key,
-            threshold=threshold,
+            threshold=validated_threshold,
         )
     )
     return self
