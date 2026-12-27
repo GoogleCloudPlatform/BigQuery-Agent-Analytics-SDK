@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   context, which the new `SessionDiagnosis.context_applied` records, or when
   the caller passes `context_applied=True`. See `docs/failure_diagnosis.md`.
 
+- **Compare two groupings of the same sessions (#1011)** —
+  `scripts/compare_groups.py` takes two CSV files, for example a person's
+  groups and the SDK's issues, and prints pairwise precision and recall, the
+  pair counts behind them and the share of sessions in a group. Sessions are
+  matched by `identity_key`. It needs no BigQuery access and calls no model.
+  `scripts/README.md` has the file format and a query that exports the SDK's
+  groups.
+
 - **Retained-history error lookup (#1018, #1029, #1037, #1038)** —
   `Client.error_history()` finds an exact error-message substring, optionally
   for one tool, with full session identity and dry-run cost guardrails. A
