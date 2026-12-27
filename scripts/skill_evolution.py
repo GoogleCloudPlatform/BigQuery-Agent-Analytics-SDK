@@ -533,6 +533,13 @@ ROOT_CAUSE_CATEGORIES = frozenset(
 )
 
 
+def _temperature(model: str, requested: float) -> Optional[float]:
+  """The job's Gemini 3.8 Flash default controls its own sampling."""
+  if model.rsplit("/", 1)[-1] == "gemini-3.8-flash":
+    return None
+  return requested
+
+
 def run_analyst(
     client, model, system_prompt, session, current_skill, tools=None
 ):
@@ -553,7 +560,7 @@ def run_analyst(
       model=model,
       contents=prompt,
       config=types.GenerateContentConfig(
-          system_instruction=system_prompt, temperature=0.3
+          system_instruction=system_prompt, temperature=_temperature(model, 0.3)
       ),
   )
   text = (response.text or "").strip()
@@ -791,7 +798,14 @@ def validate_evolved_skill(evolved: str, current_skill: str) -> list[str]:
 
 
 def run_consolidator(
-    client, model, current_skill, patches, summary, temperature=0.2
+    client,
+    model,
+    current_skill,
+    patches,
+    summary,
+    temperature=0.2,
+    *,
+    guardrail_retry=False,
 ):
   """Merge all patches into one evolved skill (accumulative semantic union)."""
   from google.genai import types
@@ -817,13 +831,21 @@ def run_consolidator(
       "Produce the complete MERGED SKILL.md (base + patches, semantic union, no"
       " section dropped). Output ONLY the file content."
   )
+  # Vary the request even when the model controls sampling. Never feed
+  # rejected output or raw YAML parser errors back into the prompt.
+  if guardrail_retry:
+    prompt += (
+        "\nThe previous merge failed structural checks. Start again from the"
+        " base skill. Preserve its YAML frontmatter and every section heading,"
+        " and apply the patches in place without shortening the document."
+    )
   for temp in (temperature, min(temperature + 0.3, 1.0)):
     response = client.models.generate_content(
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=CONSOLIDATOR_PROMPT,
-            temperature=temp,
+            temperature=_temperature(model, temp),
             max_output_tokens=16384,
         ),
     )
@@ -831,6 +853,10 @@ def run_consolidator(
     if len(result) >= 50:
       return result
     logger.warning("Consolidator returned %d chars; retrying.", len(result))
+    prompt += (
+        "\nThe previous answer was empty or too short. Return the entire"
+        " document, including the unchanged sections, in a single response."
+    )
   return result
 
 
@@ -849,7 +875,7 @@ def run_compaction(client, model, skill, max_chars):
       ),
       config=types.GenerateContentConfig(
           system_instruction=COMPACTION_PROMPT.format(max_chars=max_chars),
-          temperature=0.1,
+          temperature=_temperature(model, 0.1),
       ),
   )
   return strip_code_fences((response.text or "").strip())
@@ -862,7 +888,13 @@ def _consolidate_once(
   evolved = run_consolidator(client, model, current_skill, patches, summary)
   if validate_evolved_skill(evolved, current_skill):
     evolved = run_consolidator(
-        client, model, current_skill, patches, summary, temperature=0.6
+        client,
+        model,
+        current_skill,
+        patches,
+        summary,
+        temperature=0.6,
+        guardrail_retry=True,
     )
     if validate_evolved_skill(evolved, current_skill):
       logger.error("Guardrail issues persist after retry; keeping base skill.")

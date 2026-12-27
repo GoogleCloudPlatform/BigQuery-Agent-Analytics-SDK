@@ -268,6 +268,24 @@ def test_independent_agent_runs_have_separate_round_budgets(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("model", "temperature"),
+    [
+        ("gemini-3.8-flash", None),
+        ("publishers/google/models/gemini-3.8-flash", None),
+        ("gemini-2.5-pro", 0.1),
+    ],
+)
+def test_classifier_sampling_for_default_and_override(model, temperature):
+  client = Mock()
+  generate = client.models.generate_content
+  generate.return_value.text = '{"classification":"SKILL_FAILURE"}'
+  bottleneck.classify_failure(client, model, {}, classifier_prompt="Classify")
+  config = generate.call_args.kwargs["config"]
+  assert config.temperature == temperature
+  assert config.response_mime_type == "application/json"
+
+
+@pytest.mark.parametrize(
     "evidence_key", ["sub_trajectories", "execution_sub_trajectories"]
 )
 @pytest.mark.parametrize("category", ["meaningful", "declined"])
