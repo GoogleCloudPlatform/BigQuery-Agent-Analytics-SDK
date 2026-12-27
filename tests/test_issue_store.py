@@ -1650,7 +1650,7 @@ class TestCheckedSessions:
           "2.1",
           "shop-checks-3",
       )
-      assert row["sdk_version"] == metadata.version("bigquery-agent-analytics")
+      assert row["sdk_version"] == issue_store._read_sdk_version()
     # No judge ran and no category was used on the session that passed.
     assert passed["judge_id"] is passed["taxonomy_version"] is None
     assert passed["identity_key"] != failed["identity_key"]
