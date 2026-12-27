@@ -91,20 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Partial table insert failure no longer reports `ok=true` (#1115,
-  #1117)** — a materialize-window run where some tables inserted and
-  another table's insert failed used to mark the session ok and advance
-  the checkpoint past it, so the failed table's rows were permanently
-  lost once the session left the lookback window, with every run
-  reporting success. Such a session now reports
-  `materialization_failed` (`ok=false`, CLI exit 1) and the checkpoint
-  is held before it, so it is retried on subsequent runs while it
-  remains inside `lookback_hours` (backfill runs ignore
-  `lookback_hours`; re-run the same window). **Operator-visible
-  behavior change:** runs that previously reported `ok=true` despite a
-  partial insert failure will now fail and hold the checkpoint until
-  the insert succeeds. `cleanup_status="delete_failed"` alone (e.g.
-  streaming-buffer pinning) remains non-fatal, as before.
 - **`evaluate --evaluator=llm-judge` checks `--threshold` (#961)** — judge
   scores are on a 0-1 scale, but any threshold was accepted, so
   `--threshold=-1 --exit-code` passed a session scored 1/10 and exited 0,
