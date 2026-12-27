@@ -20,6 +20,7 @@ on:
     paths:
       - "dashboards/grafana/queries/**"
       - "dashboards/streamlit/**"
+      - "scripts/check_grafana_queries_sync.py"
       - "scripts/check_streamlit_queries_sync.py"
       - "tests/test_dashboards_streamlit.py"
       - "tests/test_check_streamlit_queries_sync.py"
@@ -30,6 +31,7 @@ on:
     paths:
       - "dashboards/grafana/queries/**"
       - "dashboards/streamlit/**"
+      - "scripts/check_grafana_queries_sync.py"
       - "scripts/check_streamlit_queries_sync.py"
       - "tests/test_dashboards_streamlit.py"
       - "tests/test_check_streamlit_queries_sync.py"

@@ -251,7 +251,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Error rate stat (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  SAFE_DIVIDE(\n    COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR'),\n    COUNT(*)\n  ) AS error_rate\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
+          "rawSql": "-- Panel: Event error rate stat (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  SAFE_DIVIDE(\n    COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR'),\n    COUNT(*)\n  ) AS error_rate\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
           "format": 1,
           "location": ""
         }

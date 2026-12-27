@@ -623,6 +623,8 @@ gm import-dataplex-glossary \
 
 Without either flag, no lookup is made and the output is the same as without entry-link support. With one, once the categories and terms have been listed and checked, each term is looked up with `LookupEntryLinks` as its catalog entry (`projects/<project>/locations/<location>/entryGroups/@dataplex/entries/<term resource name>`, in the glossary's location), once in each location searched, in resource-name order and then location order, filtered to the requested link types. Pages hold at most 10 links (the API maximum), and at most `--max-links-per-term` links (default 100) are read for one term in one location: the page size is that limit plus one, at most 10, so a term with more links in a location is noticed without reading them all. Such a term fails the import (exit 1, `import-api-error`) instead of being imported with only some of its links, because which links a cut-short lookup returns depends on the service's order; raise the limit to import it. A failed lookup fails the import too, as does one that returns the same page token twice.
 
+[See the import error rules](#error-rule-codes) for pagination failures.
+
 `LookupEntryLinks` finds only the links stored in the location it is asked about. A `definition` link is stored in its data asset's location, and a `synonym` or `related` link in the location of the term it was created from, which may be a term of another glossary. By default only the glossary's location is searched. `--link-location` (repeatable) lists the locations to search instead: each is searched once, in sorted order and in the glossary's project, and the glossary's own location only if it is listed. For example, a `global` glossary whose terms define BigQuery tables in the `us` multi-region needs both locations:
 
 ```bash
@@ -643,7 +645,7 @@ A link stored in a location that is not searched is not found, and nothing in th
 | `definition` linking a data asset to the term | A `dataplex:defined_assets` annotation on the term: the asset's catalog entry name, plus `#<path>` when the link names a column or other path inside it |
 | Any link whose other end you may not read | Not imported. The service masks that end as `*`; the link's resource name is kept in the term's `dataplex:redacted_entry_links` and counted in the summary |
 
-A link end is a term of this import when it names one, as the term's catalog entry or as its term resource name, under the same project rules as parents. The link types are the system types `synonym`, `related` and `definition` of the Google-managed `dataplex-types` project: the lookups filter on that name, and a returned link is read the same when the service names the project by its number, `655216118709`. `skos_exactMatch` and `skos_related` are symmetric, so each linked pair gets one relationship, from the term whose entity name sorts first, and a link returned by more than one lookup (for both of its terms, or in more than one location) is imported once. `OntologyRuntime.related()` reads a `skos_related` relationship from either end, and the concept index gives every `skos:altLabel` an `alt` row (see the next section). A link of a type that was not requested or is not one of those system types, a link without a resource name, without exactly two entry references or without a term of this import at either end, a term linked to itself, and a `definition` link between two terms are skipped and counted in the summary. Two records of one link with different fields fail the import (exit 1, `import-validation`). An annotation that comes from entry links is a string when it holds one value and a sorted list when it holds more, as in `gm import-owl`, so the output stays canonical whatever order the lookups return links in.
+A link end is a term of this import when it names one, as the term's catalog entry or as its term resource name, under the same project rules as parents. The link types are the system types `synonym`, `related` and `definition` of the Google-managed `dataplex-types` project: the lookups filter on that name, and a returned link is read the same when the service names the project by its number, `655216118709`. `skos_exactMatch` and `skos_related` are symmetric, so each linked pair gets one relationship, from the term whose entity name sorts first, and a link returned by more than one lookup (for both of its terms, or in more than one location) is imported once. `OntologyRuntime.related()` reads a `skos_related` relationship from either end, and the concept index gives every `skos:altLabel` an `alt` row (see the next section). A link of a type that was not requested or is not one of those system types, a link without a resource name, without exactly two entry references with nonblank names or without a term of this import at either end, a term linked to itself, and a `definition` link between two terms are skipped and counted in the summary. Two records of one link with different fields fail the import (exit 1, `import-validation`). An annotation that comes from entry links is a string when it holds one value and a sorted list when it holds more, as in `gm import-owl`, so the output stays canonical whatever order the lookups return links in.
 
 For example, take the glossary of the next section with one more term under `metrics`, `ltv` ("Lifetime Value"), a `synonym` link between `clv` and `ltv`, and a `definition` link from the `clv` column of a BigQuery table to `clv`. With both flags, `term_clv` becomes:
 
@@ -1210,9 +1212,21 @@ Writes `table_ddl.sql` and `binding.yaml` to the output directory. Refuses to ov
 | `cli-usage` | Invalid flag or argument value (e.g. bad `--naming`, bad `--format`, malformed glossary resource name, `--max-links-per-term` below 1, a `--link-location` that is not a location ID) |
 | `cli-non-empty-dir` | Scaffold output directory is not empty |
 | `import-validation` | Semantic error during OWL or Dataplex glossary import (e.g. name collision, empty glossary, a record from another glossary or project, a `GetGlossary` response without a resource name, conflicting records for one entry link) |
-| `import-api-error` | Dataplex API, transport, credential, or response-decoding failure during glossary import, a list response with unreachable locations or a page without its items, or an entry-link lookup that can't be read or finds more links for a term in one location than `--max-links-per-term` |
+| `import-api-error` | Dataplex API or response error (see below) |
 | `cli-internal-error` | Unexpected error (exit 3), reported in this form by `gm import-dataplex-glossary --json` |
 | `scaffold-validation` | Scaffold-time validation (e.g. `extends`, endpoint-column collision) |
+
+Dataplex glossary import reports `import-api-error` in these cases.
+
+- An API, transport, credential or response-decoding failure.
+- A list response reports unreachable locations or a page lacks its items.
+  A list pager also fails when it ends with a non-empty string token.
+- An entry-link lookup cannot be read or finds more links for a term in one
+  location than `--max-links-per-term`. A response-page token fails the lookup
+  if set to a non-string value or if it repeats.
+- When an entry-link pager runs out of pages, a non-empty string token on the
+  final page fails the lookup. If the pager yielded no pages, the check
+  instead rejects only a non-empty string token on the pager itself.
 
 ---
 

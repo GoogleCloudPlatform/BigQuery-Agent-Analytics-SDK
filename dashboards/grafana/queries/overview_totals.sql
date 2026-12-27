@@ -1,4 +1,4 @@
--- Panel: Overview stats (Sessions, Events, Error rate, Avg LLM latency).
+-- Panel: Overview stats (Sessions, Events, Event error rate, Avg LLM latency).
 -- One row, four columns; each Grafana stat panel picks one field.
 -- NOTE: The avg_llm_latency_ms subquery performs an extra full scan of llm_responses.
 -- This is an intentional UX decision to provide a top-level scalar metric alongside

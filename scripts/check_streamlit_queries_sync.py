@@ -8,6 +8,15 @@ import re
 import sys
 from unittest.mock import MagicMock
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+  sys.path.insert(0, str(SCRIPTS_DIR))
+
+if __package__:
+  from .check_grafana_queries_sync import strip_comments as strip_sql_comments
+else:
+  from check_grafana_queries_sync import strip_comments as strip_sql_comments
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 STREAMLIT_DIR = REPOSITORY_ROOT / "dashboards" / "streamlit"
 if str(STREAMLIT_DIR) not in sys.path:
@@ -118,6 +127,7 @@ ESTIMATED_COST_COLUMN = (
     + r"\s*/\s*1e6\s*\*\s*\$\{price_per_1m_output_tokens\}"
     + r"\s+AS\s+estimated_cost_usd\b"
 )
+ESTIMATED_COST_PROJECTION = rf",\s*{ESTIMATED_COST_COLUMN}"
 
 EXEMPT_CANONICAL_QUERIES = {
     "var_agent.sql": "Filter options handled by build_filter_options_sql",
@@ -285,15 +295,6 @@ def assert_streamlit_query(
     )
 
 
-def strip_comments(sql: str) -> str:
-  sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-  lines = []
-  for line in sql.splitlines():
-    line = re.split(r"--|#", line, maxsplit=1)[0]
-    lines.append(line)
-  return "\n".join(lines)
-
-
 def normalize_whitespace_and_parens(sql: str) -> str:
   sql = re.sub(r"\s+", " ", sql)
   sql = re.sub(r"\(\s+", "(", sql)
@@ -372,7 +373,7 @@ def framework_adaptations(sql: str, filename: str) -> str:
     )
 
   if filename == "llm_calls_total.sql":
-    sql = re.sub(rf"\s*,\s*{ESTIMATED_COST_COLUMN}", "", sql)
+    sql = re.sub(ESTIMATED_COST_PROJECTION, "", sql)
     for column in LLM_CALLS_PRICING_COLUMNS:
       alias, pattern = LLM_CALLS_TOKEN_COLUMNS[column]
       sql = re.sub(rf"\s*,\s*{pattern}\s+AS\s+{alias}\b", "", sql)
@@ -528,7 +529,7 @@ def normalize_query(
 ) -> str:
   if window is None:
     window = DEFAULT_WINDOW
-  sql = strip_comments(sql)
+  sql = strip_sql_comments(sql)
   sql = normalize_params_and_refs(sql)
   assert_timestamp_bounds(sql, window)
   sql = normalize_time_filters(sql)
@@ -629,6 +630,19 @@ def main():
       )
       errors += 1
       continue
+
+    if filename == "llm_calls_total.sql":
+      count = len(
+          re.findall(ESTIMATED_COST_COLUMN, strip_sql_comments(grafana_sql))
+      )
+      if count != 1:
+        print(
+            f"ERROR: Grafana query {filename} expected exactly one matching "
+            f"estimated_cost_usd projection, found {count}",
+            file=sys.stderr,
+        )
+        errors += 1
+        continue
 
     try:
       norm_grafana = normalize_query(grafana_sql, filename, window)
