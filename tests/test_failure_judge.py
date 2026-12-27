@@ -1769,9 +1769,9 @@ class TestIssue609:
     backend = fj.BigQueryJudgeBackend(_client(http))
     monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
     if version is ...:
-      monkeypatch.delattr(bigquery, "__version__")
+      monkeypatch.delattr(bigquery, "__version__", raising=False)
     else:
-      monkeypatch.setattr(bigquery, "__version__", version)
+      monkeypatch.setattr(bigquery, "__version__", version, raising=False)
 
     (reply,) = backend.complete(
         [fj.JudgeRequest("s", "system prompt", "prompt", {})]
