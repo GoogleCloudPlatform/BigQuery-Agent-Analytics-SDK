@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   embedding call. Such entries are now skipped with a warning, session
   questions use the same check, and the match still reports the right
   golden entry.
+- **`LLMAsJudge` rejects thresholds outside 0-1 (#961)** — judge scores are
+  on a 0-1 scale, but the Python API and the remote function's `judge`
+  operation took any threshold, so `5` or `NaN` could fail a session scored
+  9/10 and `-1` pass one scored 1/10. `LLMAsJudge.add_criterion()` and the
+  pre-built judges now raise `ValueError`, as
+  `PerformanceEvaluator.add_rubric()` does, and the remote function returns
+  it as an `_error` reply.
 - **Failure judge request sizing (#1065)** — requests get an error reply
   without being sent if a BigQuery helper raises `AttributeError` or
   `TypeError` while building the request body for sizing.
