@@ -30,6 +30,7 @@ import re
 import sqlite3
 from types import SimpleNamespace
 
+from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 import pytest
 
@@ -58,6 +59,7 @@ ERROR = "HTTP 503 from upstream"
 ANSWER = "Sorry, I could not fetch the page."
 FETCH = MatchingFields("support", "tool blockers", "TB-UNRECOVERED", "fetch")
 NO_TOOL = dataclasses.replace(FETCH, tool=None)
+GAP = "gap_after_span"
 
 
 def _micros(value):
@@ -204,6 +206,14 @@ def _session(
       context_applied,
       diagnosed_at,
   )
+
+
+def _long_evidence(session_id, length):
+  """A diagnosed session whose rule gave ``length`` accented letters."""
+  session = _session(session_id)
+  engine = dataclasses.replace(session.diagnosis.engine, evidence="é" * length)
+  diagnosis = combine_diagnosis([engine], session.diagnosis.judge)
+  return dataclasses.replace(session, diagnosis=diagnosis)
 
 
 def _change(session, **label):
@@ -474,6 +484,45 @@ class TestWhatMatches:
     )
     (row,) = _evidence(bq)
     assert row["failure_time"] == _micros(rows[-1]["timestamp"])
+
+  def test_the_judges_target_kind_does_not_split_a_failed_call(
+      self, bq, client
+  ):
+    # The rule blames the call. One judge puts the failure in the gap after it.
+    sessions = [_session("s1"), _session("s2", judge=_judge(target_kind=GAP))]
+    kinds = [session.diagnosis.target_kind for session in sessions]
+    assert kinds == ["span", GAP]
+    assert {s.diagnosis.engine.target_kind for s in sessions} == {"span"}
+    recorded = record_diagnoses(client, sessions)
+    assert [r.fields for r in recorded] == [FETCH, FETCH]
+    create_issue(client, FETCH)
+    (issue,) = _summary(bq)
+    assert issue["session_count"] == 2
+    # Both failed when the call ended, not when the run did.
+    assert issue["first_seen"] == issue["last_seen"] == DAY_1
+
+  def test_the_judges_target_kind_does_not_split_a_missing_answer(
+      self, bq, client
+  ):
+    # The rule blames the gap after the call, which itself went well.
+    sessions = []
+    for session_id, kind in (("s1", "span"), ("s2", GAP)):
+      run = Session(session_id).start().tool("fetch", {"url": "x"}, "a page")
+      run.add("AGENT_COMPLETED").add("INVOCATION_COMPLETED")
+      rows = [r for r in run.rows if r["event_type"] != "LLM_RESPONSE"]
+      judge = _judge(
+          primary_category="finalization",
+          target_kind=kind,
+          evidence_quote="What is the mean rainfall?",
+      )
+      sessions.append(_session(session_id, rows=rows, judge=judge))
+    assert {s.diagnosis.engine.target_kind for s in sessions} == {GAP}
+    assert len({s.diagnosis.span_id for s in sessions}) == 1
+    recorded = record_diagnoses(client, sessions)
+    expected = MatchingFields("support", "finalization", "FIN-NO-ANSWER", None)
+    assert [r.fields for r in recorded] == [expected, expected]
+    ended = _micros(sessions[0].session_events[-1]["timestamp"])
+    assert {row["failure_time"] for row in _evidence(bq)} == {ended}
 
   def test_calls_that_share_a_span_leave_the_tool_unknown(self, client):
     rows = _shift(
@@ -1060,6 +1109,81 @@ class TestStatements:
     bq.insert_errors = [{"index": 0, "errors": [{"reason": "invalid"}]}]
     with pytest.raises(RuntimeError, match="after 0 of 1 rows.*invalid"):
       record_diagnoses(client, [_session("s9")])
+
+  def test_a_batch_stays_under_the_request_size(self, bq, client, monkeypatch):
+    """The sizes are those of the request the real client would send."""
+    sizes = []
+
+    def call_api(retry, **request):
+      sizes.append(len(json.dumps(request["data"])))
+      return {}
+
+    real = bigquery.Client("test-project", credentials=AnonymousCredentials())
+    monkeypatch.setattr(real, "_call_api", call_api)
+    # An accent takes six bytes in the request.
+    sessions = [
+        _long_evidence(f"s{i}", length)
+        for i, length in enumerate([900, 900, 6000, 10, 10, 900, 900, 900])
+    ]
+    record_diagnoses(client, sessions)
+    ((_, rows, ids),) = bq.inserts
+    real.insert_rows_json(
+        "test-project.analytics.t", rows[3:7], row_ids=ids[3:7]
+    )
+    # The four rows, each with a separator, without the text around them.
+    fits = sizes[0] - len('{"rows": []}') + len(", ")
+    # The third row is over the limit by itself and is still sent.
+    for limit, expected in ((fits, [2, 1, 4, 1]), (fits - 1, [2, 1, 3, 2])):
+      monkeypatch.setattr(issue_store, "_INSERT_BATCH_BYTES", limit)
+      bq.inserts.clear()
+      record_diagnoses(client, sessions)
+      assert [len(rows) for _, rows, _ in bq.inserts] == expected
+      sent = [row["session_id"] for _, rows, _ in bq.inserts for row in rows]
+      assert sent == [f"s{i}" for i in range(8)]
+      for _, rows, row_ids in bq.inserts:
+        assert row_ids == [row["evidence_id"] for row in rows]
+
+  def test_an_error_counts_the_rows_of_uneven_batches(
+      self, bq, client, monkeypatch
+  ):
+    monkeypatch.setattr(issue_store, "_INSERT_BATCH_BYTES", 12_000)
+    insert = bq.insert_rows_json
+
+    def refuse_the_third(table, rows, row_ids=None):
+      if len(bq.inserts) == 2:
+        bq.insert_errors = [{"index": 0, "errors": [{"reason": "invalid"}]}]
+      return insert(table, rows, row_ids)
+
+    monkeypatch.setattr(bq, "insert_rows_json", refuse_the_third)
+    sessions = [
+        _long_evidence(f"s{i}", length)
+        for i, length in enumerate([6000, 10, 10, 10, 6000, 10])
+    ]
+    with pytest.raises(RuntimeError, match="after 4 of 6 rows.*invalid"):
+      record_diagnoses(client, sessions)
+    assert [len(rows) for _, rows, _ in bq.inserts] == [1, 3, 1]
+
+  def test_500_long_diagnoses_fit_the_limit_of_bigquery(self, bq, client):
+    # 24 KB of evidence each: 12 MB as one request, over the limit of 10 MB.
+    record_diagnoses(
+        client, [_long_evidence(f"s{i}", 4000) for i in range(500)]
+    )
+    sizes = [
+        len(
+            json.dumps(
+                {
+                    "rows": [
+                        {"json": row, "insertId": row_id}
+                        for row, row_id in zip(rows, row_ids)
+                    ]
+                }
+            )
+        )
+        for _, rows, row_ids in bq.inserts
+    ]
+    assert len(sizes) == 2
+    assert max(sizes) < 10_000_000 < sum(sizes)
+    assert len(_evidence(bq)) == 500
 
   def test_nothing_to_record_sends_nothing(self, bq, client):
     assert record_diagnoses(client, []) == ()
