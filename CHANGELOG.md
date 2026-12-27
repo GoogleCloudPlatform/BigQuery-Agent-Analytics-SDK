@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   context, which the new `SessionDiagnosis.context_applied` records, or when
   the caller passes `context_applied=True`. See `docs/failure_diagnosis.md`.
 
+- **Compare two groupings of the same sessions (#1011)** —
+  `scripts/compare_groups.py` takes two CSV files, for example a person's
+  groups and the SDK's issues, and prints pairwise precision and recall, the
+  pair counts behind them and the share of sessions in a group. Sessions are
+  matched by `identity_key`. It needs no BigQuery access and calls no model.
+  `scripts/README.md` has the file format and a query that exports the SDK's
+  groups.
+
 - **Retained-history error lookup (#1018, #1029, #1037, #1038)** —
   `Client.error_history()` finds an exact error-message substring, optionally
   for one tool, with full session identity and dry-run cost guardrails. A
@@ -111,6 +119,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.0, so a `NaN` or infinite threshold (which `EvalTaskDef` accepts) passed
   validation even though no score can be compared against it. It is now
   reported with severity `error`.
+- **Partial table insert failure no longer reports `ok=true` (#1115,
+  #1117)** — a materialize-window run where some tables inserted and
+  another table's insert failed used to mark the session ok and advance
+  the checkpoint past it, so the failed table's rows were permanently
+  lost once the session left the overlap window (15 min by
+  default), with every run reporting success. Such a session now reports
+  `materialization_failed` (`ok=false`, CLI exit 1) and the checkpoint
+  is held before it, so it is retried on subsequent runs while it
+  remains inside `lookback_hours` (backfill runs ignore
+  `lookback_hours`; re-run the same window). **Operator-visible
+  behavior change:** runs that previously reported `ok=true` despite a
+  partial insert failure will now fail and hold the checkpoint until
+  the insert succeeds. `cleanup_status="delete_failed"` alone (e.g.
+  streaming-buffer pinning) remains non-fatal, as before.
 - **`--format table` keeps columns aligned with long keys (#1070)** — table
   columns were capped at 40 characters, but a header longer than that was
   printed in full, so the header line ran wider than the separator and the
