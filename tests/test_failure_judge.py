@@ -1745,6 +1745,43 @@ class TestIssue609:
           f" ({cause_name}; google-cloud-bigquery {bigquery.__version__})"
       )
 
+  @pytest.mark.parametrize(
+      ("version", "expected"),
+      [
+          pytest.param(..., "unknown", id="missing"),
+          pytest.param(None, "unknown", id="none"),
+          pytest.param("", "unknown", id="empty"),
+          pytest.param(" \t", "unknown", id="whitespace"),
+          pytest.param(123, "unknown", id="non-string"),
+          pytest.param(" 3.40.1 ", " 3.40.1 ", id="version-string"),
+      ],
+  )
+  def test_sizing_error_reports_client_version(
+      self, monkeypatch, version, expected
+  ):
+    from google.cloud import bigquery
+    from google.cloud.bigquery import job as bigquery_job
+
+    def incompatible(job):
+      raise TypeError("incompatible sizing helper")
+
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
+    if version is ...:
+      monkeypatch.delattr(bigquery, "__version__")
+    else:
+      monkeypatch.setattr(bigquery, "__version__", version)
+
+    (reply,) = backend.complete(
+        [fj.JudgeRequest("s", "system prompt", "prompt", {})]
+    )
+    assert reply.error == (
+        "the request size could not be computed with this "
+        "google-cloud-bigquery version; it was not sent"
+        f" (TypeError; google-cloud-bigquery {expected})"
+    )
+
   @pytest.mark.parametrize("error_type", [AttributeError, TypeError])
   def test_request_bytes_chains_sizing_helper_failure(
       self, monkeypatch, error_type
