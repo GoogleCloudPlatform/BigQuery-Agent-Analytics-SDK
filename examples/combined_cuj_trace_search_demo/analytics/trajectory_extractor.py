@@ -23102,44 +23102,61 @@ def _scrub_text_at_depth(
 
 
 _PATH_KEY_RE = re.compile(
-    r"\\([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*"
+    r"(?<!\\)(\\+)([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*"
 )
 _PATH_PLAIN_VALUE_RE = re.compile(
     r"(?![\[{(])(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
 )
+_PATH_QUOTE_RE = re.compile(r"(?<!\\)(\\*)([\"']|(?<=\\)u0022)")
 # A quote before a delimiter closes the text around the key, no value starts.
-_PATH_VALUE_OPEN = r"(?!\\+(?:[trn\"]|u0022)|[\s:,;)}\]])"
-_PATH_SINGLE_QUOTED_RE = re.compile(
-    rf"'{_PATH_VALUE_OPEN}(?:[^\"'\\]|\\+(?![\\\"]|u0022)'?)+(?<!\\)(?=')"
+_PATH_OPEN_QUOTE_RE = re.compile(
+    _PATH_QUOTE_RE.pattern + r"(?!\\+(?:[trn\"]|u0022)|[\s:,;)}\]])"
 )
-_PATH_QUOTE_RE = re.compile(r"(?<!\\)(\\*)(\"|(?<=\\)u0022)")
-_PATH_OPEN_QUOTE_RE = re.compile(_PATH_QUOTE_RE.pattern + _PATH_VALUE_OPEN)
 
 
-def _path_value_span(text: str, pos: int) -> tuple[int, int] | None:
-  """Start and end of the value at ``pos``, without its quotes."""
+def _path_value_span(
+    text: str, pos: int, key_run: int
+) -> tuple[int, int] | None:
+  """Start and end of the value at ``pos``, without its quotes.
+
+  ``key_run`` is the number of backslashes before the key.
+  """
   if (m := _PATH_PLAIN_VALUE_RE.match(text, pos)) is not None:
     return m.span()
-  if (m := _PATH_SINGLE_QUOTED_RE.match(text, pos)) is not None:
-    return m.start() + 1, m.end()
   opening = _PATH_OPEN_QUOTE_RE.match(text, pos)
   if opening is None:
     return None
-  # Each level of JSON escaping doubles the backslashes, so a backslash of the
-  # value takes ``step`` of them. An odd number escapes the quote after it. Any
-  # other quote ends the value or the JSON string around it.
+  # Each level of JSON escaping doubles the backslashes, so one backslash of the
+  # value takes ``step`` of them, and an odd number of those escapes a quote.
+  # A double quote shows its level by its own backslashes. A bare single quote
+  # has none, so there the backslashes before the key count: the largest power
+  # of two in their number, as a path may have several (``C:\\\token``).
   run = len(opening.group(1))
-  step = 1 << run.bit_length()
-  end = len(text)
+  single = opening.group(2) == "'"
+  step = key_run & -key_run if single and not run else 1 << run.bit_length()
   for m in _PATH_QUOTE_RE.finditer(text, opening.end()):
-    extra = len(m.group(1)) - run
-    if m.group(2) != opening.group(2):
-      if opening.group(2) == '"' and extra > 0:
-        continue
-    elif extra % (2 * step) == step:
-      continue
-    end = m.start()
-    break
+    extra = len(m.group(1)) % (2 * step)
+    if single:
+      if m.group(2) != "'":
+        return None  # It may end the JSON string around the value.
+      inside = extra != run
+    else:
+      # An escaped quote is one backslash short of ``2 * step``. Written as
+      # \u0022 it is 2, 4, ... short if an inner level wrote it, and ``step``
+      # or ``2 * step`` short if it is plain text of the value.
+      gap = 2 * step - extra
+      inside = (
+          m.group(2) == "'"
+          or gap == 1
+          or (m.group(2) == "u0022" and gap & (gap - 1) == 0)
+      )
+    if not inside:
+      end = m.start()
+      break
+  else:
+    if single:
+      return None
+    end = len(text)
   return (opening.end(), end) if end > opening.end() else None
 
 
@@ -23147,7 +23164,7 @@ def _redact_path_key_values(text: str) -> str:
   out: list[str] = []
   pos = 0
   for key_m in _PATH_KEY_RE.finditer(text):
-    key = key_m.group(1)
+    key = key_m.group(2)
     if (
         key_m.start() < pos
         or not is_sensitive_key(key)
@@ -23155,7 +23172,7 @@ def _redact_path_key_values(text: str) -> str:
         or _normalize_key_name(key[1:]) in _SAFE_DIAGNOSTIC_SCALAR_KEYS
     ):
       continue
-    span = _path_value_span(text, key_m.end())
+    span = _path_value_span(text, key_m.end(), len(key_m.group(1)))
     if span is None:
       continue
     value = text[span[0] : span[1]]

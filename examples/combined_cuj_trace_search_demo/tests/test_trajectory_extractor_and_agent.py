@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import importlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -27338,6 +27339,31 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         (r'"C:\Temp\token=" and "b"', r'"C:\Temp\token=" and "b"'),
         (r'C:\temp\token_count="5"', r'C:\temp\token_count="5"'),
         (r'C:\temp\token_count="a b"', r'C:\temp\token_count="[REDACTED]"'),
+        (r'C:\Temp\token="" next', r'C:\Temp\token="" next'),
+        ('"C:\\\\Temp\\\\token="', '"C:\\\\Temp\\\\token="'),
+        (r"'C:\Temp\token=' and 'b'", r"'C:\Temp\token=' and 'b'"),
+        # The second key is part of the first value.
+        (
+            r'C:\Temp\token="a C:\Temp\token=b c" next',
+            r'C:\Temp\token="[REDACTED]" next',
+        ),
+        # A quote after an escaped backslash closes the value.
+        (r"C:\Temp\token='a b\\' next", r"C:\Temp\token='[REDACTED]\\' next"),
+        (r"C:\Temp\token='a\\' x='b'", r"C:\Temp\token='[REDACTED]\\' x='b'"),
+        (r"C:\\\token='a\\' x='b'", r"C:\\\token='[REDACTED]\\' x='b'"),
+        (r"C:\Temp\token='a\\\' b' x", r"C:\Temp\token='[REDACTED]' x"),
+        (r'C:\Temp\token="a b\\" x="c"', r'C:\Temp\token="[REDACTED]\\" x="c"'),
+        # The quotes have more backslashes than the key.
+        (r"C:\Temp\token=\'a b\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r"C:\Temp\token=\"a b\" x", r"C:\Temp\token=\"[REDACTED]\" x"),
+        (r'C:\Temp\token="a\u0022b c" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="a\\u0022b c" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token=\'a\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r"C:\Temp\token='au0022b c' x", r"C:\Temp\token='[REDACTED]' x"),
+        # A quote before an escape does not open a value.
+        (r'"C:\Temp\token="\nx: "ok"', r'"C:\Temp\token="\nx: "ok"'),
+        (r'"C:\Temp\token="\u0022 x: "ok"', r'"C:\Temp\token="\u0022 x: "ok"'),
+        (r'C:\Temp\token="\"q s" x', r'C:\Temp\token="\"q s" x'),
         # Not masked in part: the double quote may end a JSON string.
         (r"""C:\Temp\token='a"b c'""", r"""C:\Temp\token='a"b c'"""),
         (r"C:\Temp\token='a\'b c", r"C:\Temp\token='a\'b c"),
@@ -27349,14 +27375,33 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertEqual(scrub_sensitive_data([raw]), [expected])
         # The same value inside JSON text, up to three levels deep.
         want: Any = {"p": expected, end: 1}
-        for quote in (r"\"", r"\u0022"):
-          text = json.dumps({"p": raw, end: 1}).replace(r"\"", quote)
-          for depth in range(3):
+        for quotes in itertools.product((r"\"", r"\u0022"), repeat=3):
+          nested: Any = {"p": raw, end: 1}
+          for depth, quote in enumerate(quotes):
+            text = json.dumps(nested).replace(r"\"", quote)
             out: Any = scrub_sensitive_text(text)
             for _ in range(depth):
               out = json.loads(out)["w"]
             self.assertEqual(json.loads(out), want)
-            text = json.dumps({"w": text}).replace(r"\"", quote)
+            nested = {"w": text}
+
+    # Both spellings of a quote in one JSON string.
+    for raw, expected in (
+        (
+            r'{"p": "C:\\Temp\\token=\u0022a\\\"b c\u0022", "q": "x"}',
+            r'{"p": "C:\\Temp\\token=\u0022[REDACTED]\u0022", "q": "x"}',
+        ),
+        (
+            r'{"p": "C:\\Temp\\token=\"a b\\\\\u0022 x=c", "q": "x"}',
+            r'{"p": "C:\\Temp\\token=\"[REDACTED]\\\\\u0022 x=c", "q": "x"}',
+        ),
+        (
+            r'{"w": "{\"p\": \"C:\\\\Temp\\\\token=\\\"a b\\\\\u0022, \"q\": 1}"}',
+            r'{"w": "{\"p\": \"C:\\\\Temp\\\\token=\\\"[REDACTED]\\\\\u0022, \"q\": 1}"}',
+        ),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
 
     # A trailing backslash does not carry the value past its JSON string.
     row = {"p": 'C:\\Temp\\token="hunter 2\\', "q": "x"}
