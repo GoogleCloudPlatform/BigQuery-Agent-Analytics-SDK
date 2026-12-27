@@ -1003,6 +1003,34 @@ test("embedded startup removes Server default", async (t) => {
   ]);
 });
 
+for (const [description, start, end] of [
+  ["a window shorter than 30 minutes", "2026-12-21T00:00:00Z", "2026-12-21T00:29:00Z"],
+  ["unparseable timestamps", "invalid start", "invalid end"],
+]) {
+  test(`embedded widget push preserves the range with ${description}`, async (t) => {
+    const env = await mount({ hash: "#view=explore", embedded: true });
+    t.after(env.restore);
+
+    const range = env.required.get("f-range");
+    assert.equal(range.value, "168");
+    globalThis.__mountedApp.ontoolresult({
+      structuredContent: {
+        data: {
+          spec: { v: 1, measure: "events", dimension: "time" },
+          rows: [],
+          window: { start, end },
+        },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.deepEqual({
+      selected: range.value,
+      invalidOptions: range.options.map((option) => option.value).filter((value) => value === "0" || value === "NaN"),
+    }, { selected: "168", invalidOptions: [] });
+  });
+}
+
 test("mounted embedded host push clears pending agent and adopts the host agent", async (t) => {
   const env = await mount({
     hash: "#view=traces&agent=stale-agent",

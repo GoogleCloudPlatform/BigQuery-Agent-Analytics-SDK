@@ -2928,7 +2928,9 @@ if (embedded) {
       // keep the pushed widget's window as the effective one
       if (payload.window?.start && payload.window?.end) {
         const h = Math.round((Date.parse(payload.window.end) - Date.parse(payload.window.start)) / 3_600_000);
-        selectRangeHours(h);
+        if (Number.isInteger(h) && h > 0) {
+          selectRangeHours(h);
+        }
       }
       exploreWindowHours = currentHours();
       // promote the pushed scope so curated tabs match the widget; an absent
