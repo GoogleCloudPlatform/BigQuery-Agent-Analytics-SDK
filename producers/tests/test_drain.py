@@ -171,7 +171,7 @@ def test_read_envelope_quarantines_non_dict_row(tmp_path):
             "corrupt-json",
             id="huge-int",
             marks=pytest.mark.skipif(
-                sys.get_int_max_str_digits() == 0,
+                getattr(sys, "get_int_max_str_digits", lambda: 0)() == 0,
                 reason="int digit limit disabled (PYTHONINTMAXSTRDIGITS=0)",
             ),
         ),

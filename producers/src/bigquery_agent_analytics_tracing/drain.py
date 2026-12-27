@@ -149,8 +149,7 @@ def _read_envelope(
   """
 
   def _dead_letter(reason: str) -> None:
-    _quarantine(spool, name, reason=reason)
-    if quarantined is not None:
+    if _quarantine(spool, name, reason=reason) and quarantined is not None:
       quarantined.append((name, reason))
 
   try:
@@ -226,14 +225,14 @@ def _group_envelopes(
   return grouped
 
 
-def _quarantine(spool: PrivateDir, name: str, reason: str) -> None:
+def _quarantine(spool: PrivateDir, name: str, reason: str) -> bool:
+  """Move ``name`` to dead-letter/; True only if the move happened."""
   with spool.subdir("dead-letter") as dead:
     try:
       spool.replace(name, f"{Path(name).stem}.{reason}.json", dead)
-    except FileNotFoundError:
-      pass
-    except OSError:
-      pass
+    except (FileNotFoundError, OSError):
+      return False
+  return True
 
 
 # ---------------------------------------------------------------------------
