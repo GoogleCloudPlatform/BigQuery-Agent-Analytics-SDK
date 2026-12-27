@@ -236,6 +236,29 @@ def test_structured_reference_is_withheld_in_quotes_and_fix_notes(reference):
   assert "12.5" not in raw and "12.5" not in md
 
 
+@pytest.mark.parametrize("number", ["1234.50", "1.23450e+03"])
+def test_private_json_amount_keeps_original_and_parsed_spelling(number):
+  quote = f"Approved {number} USD"
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      reference_answer='{"amount": ' + number + "}",
+  )
+  raw, md = build_evidence_packet(
+      [example],
+      title="Audit 1234.501 USD",
+      expected_behavior=f"Approve {number} USD",
+      recommended_fix="Return 1234.5 USD",
+  )
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == "Audit 1234.501 USD"
+  assert packet["examples"][0]["quote"] == "withheld"
+  assert packet["fix"]["expected_behavior"] == "withheld"
+  assert packet["fix"]["recommended_fix"] == "withheld"
+  assert quote not in md and f"Approve {number}" not in md
+
+
 def test_schema_words_and_nested_flags_do_not_hide_diagnostic_text():
   sql = "SELECT mean FROM stats WHERE rain IS NOT NULL AND flag = false"
   example = _example(
@@ -334,6 +357,38 @@ def test_private_values_after_json_escapes(result, reference, user):
   assert row["quote"] == packet["fix"]["expected_behavior"] == "withheld"
   assert "quote" in row["omitted"]
   assert (reference or user).split()[0] not in raw + md
+
+
+@pytest.mark.parametrize(
+    ("body", "reference", "user"),
+    [
+        (r'{"csv":"owner,score\nalice@acme.com,99"}', None, "alice@acme.com"),
+        (r'{"city":"Cities:\tParis"}', "Paris", None),
+        (r'{"city":"Cities:\u005c\u006eParis"}', "Paris", None),
+        (r'{"price":"\u00a342.5"}', "42.5", None),
+        (r'{"owner":"\u0041lice@acme.com"}', None, "alice@acme.com"),
+    ],
+)
+def test_private_value_in_partial_nested_tool_output(body, reference, user):
+  # The whole result exceeds the quote limit. Only part of the encoded
+  # inner object is available to the checker.
+  result = {"padding": "x" * 210, "body": body}
+  fragment = json.dumps(body[1:-1])[1:-1]
+  example = _example(
+      session=Session().start().tool("run_code", {}, result),
+      step=1,
+      quote=fragment,
+      reference_answer=reference,
+  )
+  if user:
+    example = dataclasses.replace(
+        example, identity=TraceIdentity("sess-1", user)
+    )
+  raw, md = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert row["quote_location"] == "step:1"
+  assert row["quote"] == "withheld" and "quote" in row["omitted"]
+  assert json.dumps(fragment) not in md
 
 
 @pytest.mark.parametrize("sid", ["alice@acme.com", "alice@acme.com:2026-01-01"])

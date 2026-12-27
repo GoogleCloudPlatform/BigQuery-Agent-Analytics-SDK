@@ -222,7 +222,8 @@ for repetitions of known private values, including lines, JSON strings,
 numbers and keys containing digits, spaces, non-ASCII characters or
 punctuation other than underscores. Plain schema keys like `mean` and
 nested booleans and nulls are skipped. A top-level boolean answer still
-counts. It checks JSON fragments before and after decoding escapes.
+counts. The check covers both the original and parsed spelling of JSON
+numbers and follows up to two embedded JSON layers even in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
 ASCII letters and digits stay together, so user ID `42` matches `case-42`
 but leaves `a42f` intact. If the producer or the dossier cut a reference

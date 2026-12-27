@@ -35,6 +35,7 @@ from .trace import TraceIdentity
 from .trace import TraceScope
 
 _MISSING = "not provided"
+_EMBEDDED_JSON_DEPTH = 2
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -170,13 +171,23 @@ def _example(example: EvidenceExample) -> dict[str, str]:
   }
 
 
-def _literals(text: str, *, embedded: int = 2) -> Iterator[str]:
+def _literals(
+    text: str, *, embedded: int = _EMBEDDED_JSON_DEPTH
+) -> Iterator[str]:
   """Keep the complete text, plus values in JSON and embedded JSON strings."""
   yield text
+  # A quote can repeat either 1234.50 from the source or 1234.5 after parsing.
+  numbers: set[str] = set()
+
+  def parse_float(token: str) -> float:
+    numbers.add(token)
+    return float(token)
+
   try:
-    pending = [json.loads(text)]
+    pending = [json.loads(text, parse_float=parse_float)]
   except (ValueError, RecursionError):
     return
+  yield from numbers
   while pending:
     value = pending.pop()
     if isinstance(value, dict):
@@ -223,11 +234,16 @@ def _candidate_forms(text: str) -> Iterator[str]:
   for literal in _literals(text):
     if literal != text:
       yield _normalized_quote(literal).casefold()
-    # A fragment need not parse as JSON. Decode just the escape runs so
-    # \nParis has a word boundary and Montr\u00e9al stays intact.
-    if "\\" in literal:
+    # A fragment can cut through an embedded JSON string. Check each
+    # layer up to the same nesting limit as complete JSON documents.
+    for _ in range(_EMBEDDED_JSON_DEPTH + 1):
+      if "\\" not in literal:
+        break
       plain = _JSON_ESCAPES.sub(lambda m: json.loads(f'"{m[0]}"'), literal)
+      if plain == literal:
+        break
       yield _normalized_quote(plain).casefold()
+      literal = plain
 
 
 def _same_token(a: str, b: str, identifier: bool) -> bool:
