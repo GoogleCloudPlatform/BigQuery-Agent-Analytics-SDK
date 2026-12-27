@@ -23101,23 +23101,70 @@ def _scrub_text_at_depth(
   return out
 
 
-_PATH_KEY_VALUE_RE = re.compile(
-    r"(\\([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*)(?![\[{(])"
-    r"(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
+_PATH_KEY_RE = re.compile(
+    r"\\([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*"
 )
+_PATH_PLAIN_VALUE_RE = re.compile(
+    r"(?![\[{(])(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
+)
+# A quote before a delimiter closes the text around the key, no value starts.
+_PATH_VALUE_OPEN = r"(?!\\+(?:[trn\"]|u0022)|[\s:,;)}\]])"
+_PATH_SINGLE_QUOTED_RE = re.compile(
+    rf"'{_PATH_VALUE_OPEN}(?:[^\"'\\]|\\+(?![\\\"]|u0022)'?)+(?<!\\)(?=')"
+)
+_PATH_QUOTE_RE = re.compile(r"(?<!\\)(\\*)(\"|(?<=\\)u0022)")
+_PATH_OPEN_QUOTE_RE = re.compile(_PATH_QUOTE_RE.pattern + _PATH_VALUE_OPEN)
 
 
-def _redact_path_key_value(m: re.Match[str]) -> str:
-  key = m.group(2)
-  value = m.group(0)[len(m.group(1)) :]
-  if (
-      is_sensitive_key(key)
-      and not is_sensitive_key(key[1:])
-      and not _is_numeric_count_scalar(key, value)
-      and not _is_safe_count_bool_or_null_scalar(key, value)
-  ):
-    return m.group(1) + "[REDACTED]"
-  return m.group(0)
+def _path_value_span(text: str, pos: int) -> tuple[int, int] | None:
+  """Start and end of the value at ``pos``, without its quotes."""
+  if (m := _PATH_PLAIN_VALUE_RE.match(text, pos)) is not None:
+    return m.span()
+  if (m := _PATH_SINGLE_QUOTED_RE.match(text, pos)) is not None:
+    return m.start() + 1, m.end()
+  opening = _PATH_OPEN_QUOTE_RE.match(text, pos)
+  if opening is None:
+    return None
+  # Each level of JSON escaping doubles the backslashes, so a backslash of the
+  # value takes ``step`` of them. An odd number escapes the quote after it. Any
+  # other quote ends the value or the JSON string around it.
+  run = len(opening.group(1))
+  step = 1 << run.bit_length()
+  end = len(text)
+  for m in _PATH_QUOTE_RE.finditer(text, opening.end()):
+    extra = len(m.group(1)) - run
+    if m.group(2) != opening.group(2):
+      if opening.group(2) == '"' and extra > 0:
+        continue
+    elif extra % (2 * step) == step:
+      continue
+    end = m.start()
+    break
+  return (opening.end(), end) if end > opening.end() else None
+
+
+def _redact_path_key_values(text: str) -> str:
+  out: list[str] = []
+  pos = 0
+  for key_m in _PATH_KEY_RE.finditer(text):
+    key = key_m.group(1)
+    if (
+        key_m.start() < pos
+        or not is_sensitive_key(key)
+        or is_sensitive_key(key[1:])
+    ):
+      continue
+    span = _path_value_span(text, key_m.end())
+    if span is None:
+      continue
+    value = text[span[0] : span[1]]
+    if _is_numeric_count_scalar(
+        key, value
+    ) or _is_safe_count_bool_or_null_scalar(key, value):
+      continue
+    out.append(text[pos : span[0]] + "[REDACTED]")
+    pos = span[1]
+  return "".join(out) + text[pos:]
 
 
 def _redact_path_keys(value: Any) -> Any:
@@ -23126,7 +23173,7 @@ def _redact_path_keys(value: Any) -> Any:
   Runs on finished output only: inside the scan it could hide a later match.
   """
   if isinstance(value, str):
-    return _PATH_KEY_VALUE_RE.sub(_redact_path_key_value, value)
+    return _redact_path_key_values(value)
   # No comprehensions: before Python 3.12 they halve the nesting depth.
   if isinstance(value, list):
     out_list: list[Any] = []
@@ -23143,6 +23190,9 @@ def _redact_path_keys(value: Any) -> Any:
 
 def scrub_sensitive_text(text: str) -> str:
   """Redacts credential tokens from raw strings while keeping error codes.
+
+  An error code that is itself the value of a secret key
+  (``token: PERMISSION_DENIED``) is redacted like any other value.
 
   Embedded JSON objects/arrays up to 131,072 characters
   (``_MAX_EMBEDDED_JSON_SPAN``) are structurally parsed so key/value scrubbing

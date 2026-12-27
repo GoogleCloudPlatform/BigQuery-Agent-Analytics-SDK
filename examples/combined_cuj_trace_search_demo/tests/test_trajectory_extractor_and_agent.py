@@ -27324,6 +27324,51 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertEqual(out, unit * 10000)
         self.assertLess(dt, 1.0)
 
+  def test_quoted_value_after_windows_path_key_is_redacted(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    cases = (
+        (r'C:\Temp\token="hunter 2" next', r'C:\Temp\token="[REDACTED]" next'),
+        (r"C:\Temp\token='hunter 2' next", r"C:\Temp\token='[REDACTED]' next"),
+        (r'C:\Temp\token: "a\"b, c"; x', r'C:\Temp\token: "[REDACTED]"; x'),
+        (r'C:\Temp\token="it\'s 2" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="hunter 2', r'C:\Temp\token="[REDACTED]'),
+        # The quote closes the path, it does not open a value.
+        (r'"C:\Temp\token=" and "b"', r'"C:\Temp\token=" and "b"'),
+        (r'C:\temp\token_count="5"', r'C:\temp\token_count="5"'),
+        (r'C:\temp\token_count="a b"', r'C:\temp\token_count="[REDACTED]"'),
+        # Not masked in part: the double quote may end a JSON string.
+        (r"""C:\Temp\token='a"b c'""", r"""C:\Temp\token='a"b c'"""),
+        (r"C:\Temp\token='a\'b c", r"C:\Temp\token='a\'b c"),
+    )
+    end = "C:\\Temp\\token="
+    for raw, expected in cases:
+      with self.subTest(raw=raw):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data([raw]), [expected])
+        # The same value inside JSON text, up to three levels deep.
+        want: Any = {"p": expected, end: 1}
+        for quote in (r"\"", r"\u0022"):
+          text = json.dumps({"p": raw, end: 1}).replace(r"\"", quote)
+          for depth in range(3):
+            out: Any = scrub_sensitive_text(text)
+            for _ in range(depth):
+              out = json.loads(out)["w"]
+            self.assertEqual(json.loads(out), want)
+            text = json.dumps({"w": text}).replace(r"\"", quote)
+
+    # A trailing backslash does not carry the value past its JSON string.
+    row = {"p": 'C:\\Temp\\token="hunter 2\\', "q": "x"}
+    out = json.loads(scrub_sensitive_text(json.dumps(row)))
+    self.assertNotIn("hunter", out["p"])
+    self.assertEqual(out["q"], "x")
+
+    for unit in ('\\token="a" ', '\\token="', '\\token=\\"', "\\token='a "):
+      with self.subTest(linear=unit):
+        _, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 5000)
+        self.assertLess(dt, 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()
