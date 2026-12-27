@@ -187,6 +187,9 @@ is for review and does not change `accepted`.
 `build_evidence_packet` returns JSON and Markdown strings for one to three
 examples. It makes no model calls and writes nothing. Use the **same inputs**
 as the diagnosis, including the reference answer and any private context.
+If the diagnosis records private inputs but the dossier has neither section,
+the builder raises `ValueError`. A primary rule that requires a reference
+also needs the reference section.
 In this example, `trace` is the single resolved trace for the quick start's
 `rows`, obtained with `client.get_session_trace`.
 

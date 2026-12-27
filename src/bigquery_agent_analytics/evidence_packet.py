@@ -24,6 +24,8 @@ import string
 from typing import Optional
 
 from .categorical_evaluator import _categorical_identity_key
+from .failure_diagnosis import PRIVATE_SECTIONS
+from .failure_diagnosis import REFERENCE_RULES
 from .failure_diagnosis import SessionDiagnosis
 from .failure_judge import _normalized_quote
 from .failure_judge import JudgeFailureLabel
@@ -85,7 +87,7 @@ def _checked_quote(
 
   source = verify_quote(label.evidence_quote, dossier)
   if (
-      label.quote_location in ("reference", "context")
+      label.quote_location in PRIVATE_SECTIONS
       and source != label.quote_location
   ):
     raise ValueError("Judge cited private material missing from the dossier")
@@ -112,6 +114,16 @@ def _example(example: EvidenceExample) -> dict[str, str]:
       diagnosis.session_id == dossier.session_id == example.identity.session_id
   ):
     raise ValueError("Diagnosis, dossier and identity must name one session")
+  if diagnosis.context_applied and PRIVATE_SECTIONS.isdisjoint(
+      dossier.sections
+  ):
+    raise ValueError("Diagnosis used private inputs missing from the dossier")
+  if (
+      diagnosis.engine is not None
+      and diagnosis.engine.rule_id in REFERENCE_RULES
+      and "reference" not in dossier.sections
+  ):
+    raise ValueError("Rule used a reference answer missing from the dossier")
 
   question = "\n".join(_values(dossier, "task"))
   if marker := _cut_marker(dossier, "task"):

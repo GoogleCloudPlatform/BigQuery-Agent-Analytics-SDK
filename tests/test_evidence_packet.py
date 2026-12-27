@@ -549,6 +549,28 @@ def test_blank_inputs_and_truncated_task():
   assert "[cut: 8 of 19 chars shown]" in packet["examples"][0]["question"]
 
 
+def test_reject_missing_private_inputs_even_for_a_public_tool_quote():
+  example = _example(context={"notes": "Check the column"})
+  diagnosis = combine_diagnosis(
+      [example.diagnosis.engine], example.diagnosis.judge, context_applied=True
+  )
+  example = dataclasses.replace(example, diagnosis=diagnosis)
+  raw, _ = build_evidence_packet([example])
+  assert json.loads(raw)["examples"][0]["rationale"] == "withheld"
+  with pytest.raises(ValueError, match="private"):
+    build_evidence_packet(
+        [dataclasses.replace(example, dossier=_dossier(_basic()))]
+    )
+
+
+def test_reference_rule_requires_the_reference_even_with_context():
+  example = _example(context={"notes": "Check the column"})
+  rule = dataclasses.replace(example.diagnosis.engine, rule_id="FIN-IN-ANSWER")
+  diagnosis = combine_diagnosis([rule], example.diagnosis.judge)
+  with pytest.raises(ValueError, match="reference"):
+    build_evidence_packet([dataclasses.replace(example, diagnosis=diagnosis)])
+
+
 def test_reject_dossier_missing_the_cited_private_section_or_target():
   example = _example(
       quote="private value",
