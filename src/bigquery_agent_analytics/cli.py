@@ -297,6 +297,23 @@ _LLM_JUDGES = {
 }
 
 
+def _check_judge_threshold(threshold: Optional[float]) -> None:
+  """Exit 2 on an LLM-judge ``--threshold`` no 0-1 score can be held to.
+
+  A NaN/inf or out-of-range threshold could otherwise reach the judge
+  and, with ``--exit-code``, green-gate CI or fail every session.
+  """
+  if threshold is not None and not (
+      math.isfinite(threshold) and 0.0 <= threshold <= 1.0
+  ):
+    typer.echo(
+        "Error: --threshold must be a finite value in [0.0, 1.0], got"
+        f" {threshold!r}.",
+        err=True,
+    )
+    raise typer.Exit(code=2)
+
+
 # ------------------------------------------------------------------ #
 # Commands                                                             #
 # ------------------------------------------------------------------ #
@@ -561,6 +578,7 @@ def evaluate(
             err=True,
         )
         raise typer.Exit(code=2)
+      _check_judge_threshold(threshold)
       with_t, without_t = entry
       ev = with_t(threshold) if threshold is not None else without_t()
     elif evaluator == "context_cache_hit_rate":
@@ -2954,17 +2972,7 @@ def evalbench_score(
       raise typer.Exit(code=2)
     # Reject the reserved ADK plugin table before any BigQuery call.
     _validate_destination_table("table_id", table_id)
-    # Judge scores are 0-1; a NaN/inf or out-of-range threshold would
-    # otherwise reach the judge and, with --exit-code, green-gate CI.
-    if threshold is not None and not (
-        math.isfinite(threshold) and 0.0 <= threshold <= 1.0
-    ):
-      typer.echo(
-          "Error: --threshold must be a finite value in [0.0, 1.0], got"
-          f" {threshold!r}.",
-          err=True,
-      )
-      raise typer.Exit(code=2)
+    _check_judge_threshold(threshold)
     with_t, without_t = entry
     judge = with_t(threshold) if threshold is not None else without_t()
 
