@@ -27364,6 +27364,11 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         (r'"C:\Temp\token="\nx: "ok"', r'"C:\Temp\token="\nx: "ok"'),
         (r'"C:\Temp\token="\u0022 x: "ok"', r'"C:\Temp\token="\u0022 x: "ok"'),
         (r'C:\Temp\token="\"q s" x', r'C:\Temp\token="\"q s" x'),
+        (r"C:\Temp\token=\'a\\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        # A single quote with as many backslashes ends the value. One with fewer
+        # may end the string around it, so the value stays.
+        (r"C:\Temp\token='it's 2' x", r"C:\Temp\token='[REDACTED]'s 2' x"),
+        (r"C:\Temp\token=\'it's 2\' x", r"C:\Temp\token=\'it's 2\' x"),
         # Not masked in part: the double quote may end a JSON string.
         (r"""C:\Temp\token='a"b c'""", r"""C:\Temp\token='a"b c'"""),
         (r"C:\Temp\token='a\'b c", r"C:\Temp\token='a\'b c"),
@@ -27409,9 +27414,17 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertNotIn("hunter", out["p"])
     self.assertEqual(out["q"], "x")
 
-    for unit in ('\\token="a" ', '\\token="', '\\token=\\"', "\\token='a "):
-      with self.subTest(linear=unit):
-        _, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 5000)
+    # Values that stay open, each with another number of backslashes.
+    openers = ["\\token=" + "\\" * n + "'a " for n in range(600)]
+    units = ('\\token="a" ', '\\token="', '\\token=\\"', "\\token='a ")
+    for text in (
+        *(unit * 5000 for unit in units),
+        "".join(openers[250:0:-1]) + "'" * 100_000,
+        "".join(openers[300:]) + "x" * 250_000,
+        openers[0] + "\\" * 50_000,
+    ):
+      with self.subTest(linear=text[:12], tail=text[-1]):
+        _, dt = _timed_scrub_median_sec(scrub_sensitive_text, text)
         self.assertLess(dt, 1.0)
 
   def test_diagnostic_key_after_written_out_escape_is_kept(self):

@@ -23115,11 +23115,12 @@ _PATH_OPEN_QUOTE_RE = re.compile(
 
 
 def _path_value_span(
-    text: str, pos: int, key_run: int
+    text: str, pos: int, key_run: int, quotes: list[tuple[int, int, str]]
 ) -> tuple[int, int] | None:
   """Start and end of the value at ``pos``, without its quotes.
 
-  ``key_run`` is the number of backslashes before the key.
+  ``key_run`` is the number of backslashes before the key. ``quotes`` has the
+  start, the backslashes and the kind of every quote in ``text``.
   """
   if (m := _PATH_PLAIN_VALUE_RE.match(text, pos)) is not None:
     return m.span()
@@ -23134,11 +23135,15 @@ def _path_value_span(
   run = len(opening.group(1))
   single = opening.group(2) == "'"
   step = key_run & -key_run if single and not run else 1 << run.bit_length()
-  for m in _PATH_QUOTE_RE.finditer(text, opening.end()):
-    extra = len(m.group(1)) % (2 * step)
+  for i in range(bisect.bisect(quotes, (opening.end(),)), len(quotes)):
+    start, slashes, quote = quotes[i]
+    extra = slashes % (2 * step)
     if single:
-      if m.group(2) != "'":
-        return None  # It may end the JSON string around the value.
+      # Such a quote may end the string around the value. Stopping here also
+      # keeps this linear: the next opening quote with as many backslashes
+      # closes this value, so at most ``slashes + 1`` values pass one quote.
+      if quote != "'" or slashes < run:
+        return None
       inside = extra != run
     else:
       # An escaped quote is one backslash short of ``2 * step``. Written as
@@ -23146,12 +23151,12 @@ def _path_value_span(
       # or ``2 * step`` short if it is plain text of the value.
       gap = 2 * step - extra
       inside = (
-          m.group(2) == "'"
+          quote == "'"
           or gap == 1
-          or (m.group(2) == "u0022" and gap & (gap - 1) == 0)
+          or (quote == "u0022" and gap & (gap - 1) == 0)
       )
     if not inside:
-      end = m.start()
+      end = start
       break
   else:
     if single:
@@ -23163,6 +23168,7 @@ def _path_value_span(
 def _redact_path_key_values(text: str) -> str:
   out: list[str] = []
   pos = 0
+  quotes: list[tuple[int, int, str]] | None = None
   for key_m in _PATH_KEY_RE.finditer(text):
     key = key_m.group(2)
     if (
@@ -23172,7 +23178,12 @@ def _redact_path_key_values(text: str) -> str:
         or _normalize_key_name(key[1:]) in _SAFE_DIAGNOSTIC_SCALAR_KEYS
     ):
       continue
-    span = _path_value_span(text, key_m.end(), len(key_m.group(1)))
+    if quotes is None:
+      quotes = [
+          (m.start(), len(m.group(1)), m.group(2))
+          for m in _PATH_QUOTE_RE.finditer(text)
+      ]
+    span = _path_value_span(text, key_m.end(), len(key_m.group(1)), quotes)
     if span is None:
       continue
     value = text[span[0] : span[1]]
