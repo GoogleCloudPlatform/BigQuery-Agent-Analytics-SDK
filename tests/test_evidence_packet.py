@@ -259,6 +259,35 @@ def test_private_json_amount_keeps_original_and_parsed_spelling(number):
   assert quote not in md and f"Approve {number}" not in md
 
 
+@pytest.mark.parametrize("quote", ['{"amount":1234.50}', "[1.23450e+03]"])
+def test_json_tool_quote_matches_the_parsed_private_number(quote):
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      reference_answer=1234.5,
+  )
+  other = '{"amount":1234.51}'
+  raw, md = build_evidence_packet([example], expected_behavior=other)
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["quote_location"] == "step:1"
+  assert row["quote"] == "withheld"
+  assert json.dumps(quote) not in md
+  assert packet["fix"]["expected_behavior"] == other
+  assert json.dumps(other) in md
+
+
+def test_newline_delimited_json_context_protects_each_record():
+  context = {"rows": '{"city":"Paris"}\n{"amount":1234.50}'}
+  raw, md = build_evidence_packet(
+      [_example(context=context)], title="Visit Paris", test_steps="Pay 1234.5"
+  )
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == packet["fix"]["test_steps"] == "withheld"
+  assert "Paris" not in md and "1234.5" not in md
+
+
 def test_schema_words_and_nested_flags_do_not_hide_diagnostic_text():
   sql = "SELECT mean FROM stats WHERE rain IS NOT NULL AND flag = false"
   example = _example(

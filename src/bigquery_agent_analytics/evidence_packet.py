@@ -198,6 +198,12 @@ def _literals(
   try:
     pending = [json.loads(text, parse_float=parse_float)]
   except (ValueError, RecursionError):
+    # Try complete JSON documents first so pretty-printed arrays and
+    # objects stay intact. A stream can also have one record per line.
+    if "\n" in text:
+      for line in text.split("\n"):
+        if line.strip():
+          yield from _literals(line, embedded=embedded)
     return
   yield from numbers
   while pending:
@@ -240,12 +246,8 @@ def _forms(value: str) -> set[str]:
 
 def _candidate_forms(text: str) -> Iterator[str]:
   """Check the original text, decoded JSON values and partial JSON quotes."""
-  yield _normalized_quote(text).casefold()
-  if "\\" not in text:
-    return
   for literal in _literals(text):
-    if literal != text:
-      yield _normalized_quote(literal).casefold()
+    yield _normalized_quote(literal).casefold()
     # A fragment can cut through an embedded JSON string. Check each
     # layer up to the same nesting limit as complete JSON documents.
     for _ in range(_EMBEDDED_JSON_DEPTH + 1):
