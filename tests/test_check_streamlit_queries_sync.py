@@ -1,6 +1,7 @@
 """Unit and regression tests for scripts/check_streamlit_queries_sync.py."""
 
 import io
+import os
 from pathlib import Path
 import re
 import shutil
@@ -60,6 +61,33 @@ def test_baseline_check():
   )
   assert cli_res.returncode == 0
   assert expected_msg in cli_res.stdout
+
+
+def test_package_import_does_not_add_scripts_dir_to_sys_path():
+  env = os.environ.copy()
+  env.pop("PYTHONPATH", None)
+  env.pop("PYTHONSAFEPATH", None)
+  result = subprocess.run(
+      [
+          sys.executable,
+          "-c",
+          """
+import sys
+
+import scripts.check_streamlit_queries_sync
+
+if sys.argv[1] in sys.path:
+  raise SystemExit(f"scripts/ added to sys.path: {sys.path}")
+""",
+          str(SCRIPTS_DIR),
+      ],
+      cwd=REPOSITORY_ROOT,
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.skipif(
