@@ -258,6 +258,35 @@ def test_repetitions_in_other_examples_and_json_escaped_tool_text():
     assert not any(s in text.lower() for s in ("hello", "paris", "london"))
 
 
+@pytest.mark.parametrize(
+    ("result", "reference", "user"),
+    [
+        ({"stdout": "top city:\nParis\nrows: 3"}, "Paris", None),
+        ({"rows": "id\tcity\n1\tParis"}, "Paris", None),
+        ({"stdout": "customer:\nalice@acme.com\nok"}, None, "alice@acme.com"),
+        (r'{"total": "\u00a342.5 net"}', "42.5", None),
+        ({"rows": "city:\nNew\tYork"}, "New York", None),
+        (r'{"city": "name:\nMontr\u00e9al"}', "Montréal", None),
+    ],
+)
+def test_private_values_after_json_escapes(result, reference, user):
+  session = Session().start().tool("run_code", {}, result)
+  quote = result if isinstance(result, str) else json.dumps(result)
+  example = _example(
+      session=session, step=1, quote=quote, reference_answer=reference
+  )
+  if user:
+    example = dataclasses.replace(
+        example, identity=TraceIdentity("sess-1", user)
+    )
+  raw, md = build_evidence_packet([example], expected_behavior=quote)
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["quote"] == packet["fix"]["expected_behavior"] == "withheld"
+  assert "quote" in row["omitted"]
+  assert (reference or user).split()[0] not in raw + md
+
+
 @pytest.mark.parametrize("sid", ["alice@acme.com", "alice@acme.com:2026-01-01"])
 def test_user_id_in_composite_identifiers(sid):
   session = Session(sid).start().tool("run_code", {}, "day,rain\n1,3")
@@ -270,6 +299,39 @@ def test_user_id_in_composite_identifiers(sid):
   )
   assert "alice" not in (raw + md).lower()
   assert "session_id" in json.loads(raw)["examples"][0]["omitted"]
+
+
+def test_short_user_id_does_not_match_inside_hex_identifiers():
+  session = (
+      Session("a42f")
+      .start()
+      .tool("run_code", {}, "day,rain\n1,3", span_id="f42e")
+  )
+  example = dataclasses.replace(
+      _example(session=session, step=1), identity=TraceIdentity("a42f", "42")
+  )
+  raw, _ = build_evidence_packet([example], issue_id="case-42", title="42mm")
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert (row["session_id"], row["span_id"]) == ("a42f", "f42e")
+  assert packet["issue"] == {"id": "withheld", "title": "withheld"}
+
+
+def test_punctuation_placeholder_does_not_match_dates_or_hyphenated_words():
+  task = "Check year-end figures for 2023-11-01"
+  example = _example(
+      task=task, reference_answer={"city": "Rome", "region": "-"}
+  )
+  raw, _ = build_evidence_packet(
+      [example], title="Region: -", expected_behavior="Return Rome"
+  )
+  packet = json.loads(raw)
+  assert packet["examples"][0]["question"] == task
+  assert (
+      packet["issue"]["title"]
+      == packet["fix"]["expected_behavior"]
+      == "withheld"
+  )
 
 
 def test_short_values_only_match_whole_tokens_and_leave_ids_intact():
@@ -339,6 +401,26 @@ def test_cut_private_value_withholds_free_text_across_examples(private):
   assert row["session_id"] == "sess-1"
   assert packet["issue"]["title"] == "withheld"
   assert "last" not in raw + md
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        {"reference_answer": '{"city":"Paris","notes":"...[TRUNCATED]'},
+        {"context": {"notes": '{"city":"Paris","notes":"...[TRUNCATED]'}},
+    ],
+)
+def test_producer_truncation_also_withholds_other_examples(private):
+  raw, md = build_evidence_packet(
+      [_example(task="Return Paris"), _example(**private)], title="Cities"
+  )
+  packet = json.loads(raw)
+  assert (
+      packet["examples"][0]["question"]
+      == packet["issue"]["title"]
+      == "withheld"
+  )
+  assert "Paris" not in raw + md
 
 
 def test_blank_inputs_and_truncated_task():

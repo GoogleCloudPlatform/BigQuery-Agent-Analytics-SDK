@@ -215,10 +215,12 @@ can repeat those inputs.
 
 **Both formats can contain customer data.** The packet checks free text
 for repetitions of known private values, including lines, JSON keys and
-scalar values. Only adjacent ASCII letters or adjacent ASCII digits count
-as one token, so a reference of `42.5` matches `42.5mm`. If a reference or
-context was cut short, the packet withholds free text across all examples,
-the issue title and fix notes. It still includes identifiers.
+scalar values. It checks JSON fragments before and after decoding escapes.
+In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
+ASCII letters and digits stay together, so user ID `42` matches `case-42`
+but leaves `a42f` intact. If the producer or the dossier cut a reference
+or context short, the packet withholds free text across all examples,
+the issue title and fix notes. It still checks identifiers separately.
 It cannot detect paraphrases. Private details supplied
 only in the judge's `rubric` or custom `checks` are outside the dossier
 and can still appear in explanations. Review the packet before sharing it.
