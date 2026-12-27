@@ -7,6 +7,7 @@ Standalone scripts for the BigQuery Agent Analytics SDK.
 | [quality_report](#quality-report) | LLM-as-a-judge evaluation over agent sessions |
 | [skill_evolution](#skill-evolution) | Turn a scored quality report into an improved, versioned `SKILL.md` |
 | [latency_report](#latency-report) | Timing tree and waterfall for agent traces with A2A stitching |
+| [compare_groups](#compare-groups) | Pairwise precision and recall of two groupings of the same sessions, such as a person's and the SDK's issues |
 | [mutation_testing](../docs/mutation_testing.md) | Report-only mutation testing (mutmut) of the core scoring modules; never gates a merge |
 | [codemender_pre_commit](#codemender-pre-commit-hook) | Opt-in Git pre-commit hook that scans staged changes with CodeMender |
 
@@ -735,6 +736,89 @@ Use `--no-stitch` to disable this behavior.
 ### Sample report output
 
 [Sample latency report](sample_latency_report.md)
+
+---
+
+## Compare Groups
+
+Shows how well failures are grouped into issues, by comparing two files that
+group the same sessions: a person's and the SDK's, or two people's. It needs
+only Python: no BigQuery access and no model.
+
+### Usage
+
+Say a person puts sessions 1 to 3 in one group and 4 and 5 in another. The SDK
+groups 1 with 2 and 3 with 4, and leaves 5 waiting:
+
+```bash
+$ python scripts/compare_groups.py person.csv sdk.csv
+Sessions: 5
+person.csv: 5 in a group (100.0%), pairs: 4
+sdk.csv: 4 in a group (80.0%), pairs: 2
+Pairs in both: 1
+Precision: 50.0% (1 of 2 pairs in sdk.csv)
+Recall: 25.0% (1 of 4 pairs in person.csv)
+```
+
+Precision is low when different problems are merged, recall when one problem is
+split. Swapping the files swaps the two. A score with no pairs to divide by is
+`undefined`. Waiting sessions form no pairs, so read the scores together with
+the share of sessions in a group. Pairs grow with the square of a group's size,
+so one very large group can decide both scores.
+
+### File format
+
+CSV in UTF-8 with a header:
+
+| Column | Holds |
+|--------|-------|
+| `identity_key` | The key of the issue table. A session ID is not enough: two users or two runs can share one |
+| `group` | Any name, the same for sessions that belong together. Blank or left out when the session is waiting; a word such as `null` is a name |
+
+Names are compared exactly, after dropping spaces around them, and only within
+one file. A group of one session forms no pairs but counts as a group. Other
+columns are ignored, so `session_id` or notes can stay. Both files must list the
+same sessions, once each. Otherwise the script says what is wrong and exits
+with 2.
+
+### Export the SDK's groups
+
+This query lists every diagnosed session with its issue ID as the group. Save
+the result as `sdk.csv`:
+
+```sql
+WITH ranked AS (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY identity_key
+      ORDER BY diagnosed_at DESC, created_at DESC, evidence_id DESC
+    ) AS evidence_rank
+  FROM `my-project.agent_analytics.agent_issue_evidence`
+)
+SELECT DISTINCT
+  ranked.identity_key AS identity_key,
+  ranked.session_id AS session_id,
+  COALESCE(issues.issue_id, '') AS `group`
+FROM ranked
+LEFT JOIN `my-project.agent_analytics.agent_issues` AS issues
+  ON ranked.match_status = 'matchable'
+  AND ranked.root_agent_name = issues.root_agent_name
+  AND ranked.failure_category = issues.failure_category
+  AND ranked.rule_id = issues.rule_id
+  AND ranked.tool_status = issues.tool_status
+  AND COALESCE(ranked.tool, '') = COALESCE(issues.tool, '')
+WHERE ranked.evidence_rank = 1
+ORDER BY identity_key
+```
+
+Like `agent_issues_summary`, it uses each session's newest diagnosis. The group
+is blank for a session that is waiting or excluded, and for a failure whose
+issue was not created yet. With `bq query --use_legacy_sql=false --format=csv`,
+also set `--max_rows`, because it returns 100 rows by default.
+
+For the person, copy the file and clear the `group` column, so that they don't
+see the SDK's groups.
 
 ---
 

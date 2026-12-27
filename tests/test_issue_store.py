@@ -25,7 +25,9 @@ import dataclasses
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from importlib import metadata
 import json
+import pathlib
 import re
 import sqlite3
 from types import SimpleNamespace
@@ -43,9 +45,11 @@ from bigquery_agent_analytics.categorical_evaluator import flatten_results_to_ro
 from bigquery_agent_analytics.failure_diagnosis import combine_diagnosis
 from bigquery_agent_analytics.failure_diagnosis import diagnose_failed_session
 from bigquery_agent_analytics.failure_judge import CallableJudgeBackend
+from bigquery_agent_analytics.issue_store import CheckedSession
 from bigquery_agent_analytics.issue_store import create_issue
 from bigquery_agent_analytics.issue_store import DiagnosedSession
 from bigquery_agent_analytics.issue_store import MatchingFields
+from bigquery_agent_analytics.issue_store import record_checked_sessions
 from bigquery_agent_analytics.issue_store import record_diagnoses
 from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
@@ -104,7 +108,13 @@ class FakeBigQuery:
     self.inserts.append((table, rows, row_ids))
     if self.insert_errors:
       return self.insert_errors
-    times = ("failure_time", "diagnosed_at", "created_at")
+    times = (
+        "failure_time",
+        "diagnosed_at",
+        "session_time",
+        "checked_at",
+        "created_at",
+    )
     for row in rows:
       row = {k: _micros(v) if k in times else v for k, v in row.items()}
       names = ", ".join(row)
@@ -125,6 +135,23 @@ def bq():
 @pytest.fixture
 def client(bq):
   return Client("test-project", "analytics", verify_schema=False, bq_client=bq)
+
+
+def _stop_clock(monkeypatch, now):
+  """Makes ``now`` the time of every call to the store."""
+
+  class AnyDatetime(type):
+
+    def __instancecheck__(cls, value):
+      return isinstance(value, datetime)
+
+  class Clock(datetime, metaclass=AnyDatetime):
+
+    @classmethod
+    def now(cls, tz=None):
+      return now
+
+  monkeypatch.setattr(issue_store, "datetime", Clock)
 
 
 def _summary(bq):
@@ -618,6 +645,21 @@ class TestWhatMatches:
     assert [r.match_status for r in recorded] == ["waiting", "matchable"]
     assert recorded[0].match_reason == "rule_unknown"
     assert len(_evidence(bq)) == 2
+
+  @pytest.mark.parametrize("kind", ["span", GAP])
+  def test_an_accepted_diagnosis_without_a_rule_waits(self, bq, client, kind):
+    # Only a diagnosis built by hand can be like this.
+    base = _session("s1")
+    by_hand = dataclasses.replace(base.diagnosis, engine=None, target_kind=kind)
+    assert by_hand.accepted and by_hand.anchors_agree
+    recorded = record_diagnoses(
+        client,
+        [dataclasses.replace(base, diagnosis=by_hand), _session("s2")],
+    )
+    assert [r.match_status for r in recorded] == ["waiting", "matchable"]
+    assert recorded[0].match_reason == "rule_unknown"
+    assert recorded[0].fields is None
+    assert _evidence(bq)[0]["rule_id"] is None
 
   def test_an_excluded_session_is_not_waiting(self, client):
     rows = _shift(_failed_call(), DAY_1)
@@ -1187,4 +1229,606 @@ class TestStatements:
 
   def test_nothing_to_record_sends_nothing(self, bq, client):
     assert record_diagnoses(client, []) == ()
+    assert not bq.queries and not bq.inserts
+
+
+def _outage(system, prompt, schema):
+  raise TimeoutError("the judge is down, prompt: " + prompt)
+
+
+# A judge for each result a failed session can have.
+JUDGES = {
+    "failed_clear": _judge(),
+    "failed_unclear": _judge(primary_category="finalization"),
+    "excluded": _judge(excluded="gold_wrong"),
+    "not_finished": CallableJudgeBackend(_outage, model_id="fake"),
+}
+
+
+def _end_at(rows, ended):
+  """Moves the rows so that the last one is logged at ``ended``."""
+  delta = ended - rows[-1]["timestamp"]
+  return [{**r, "timestamp": r["timestamp"] + delta} for r in rows]
+
+
+def _check(
+    session_id="s1",
+    result="passed",
+    *,
+    ended=DAY_1,
+    user="alice",
+    scope=TraceScope(),
+    checked_at=None,
+    judge=None,
+    **fields,
+):
+  """A checked session. The judge that gives ``result`` really runs."""
+  run = Session(session_id).start()
+  if result == "passed":
+    rows = run.tool("fetch", {"url": "x"}, "a page").answer("42").rows
+  else:
+    rows = run.tool("fetch", {"url": "x"}, ERROR, error=True).answer(ANSWER)
+    rows = rows.rows
+  rows = _end_at(rows, ended)
+  diagnosis = None
+  if result != "passed":
+    diagnosis = diagnose_failed_session(
+        rows, judge or JUDGES[result], exclusions=["gold_wrong"]
+    )
+  return CheckedSession(
+      **{
+          "session_events": rows,
+          "identity": TraceIdentity(session_id, user, "support"),
+          "scope": scope,
+          "failed": result != "passed",
+          "diagnosis": diagnosis,
+          "checked_at": checked_at,
+          **fields,
+      }
+  )
+
+
+def _checked(bq):
+  return bq.rows("agent_checked_sessions")
+
+
+def _count(bq, where="1 = 1", **times):
+  """The number of sessions with each result."""
+  found = bq.db.execute(
+      "SELECT result, COUNT(*) FROM"
+      " `test-project.analytics.agent_checked_sessions`"
+      f" WHERE {where} GROUP BY result",
+      {name: _micros(value) for name, value in times.items()},
+  )
+  return {row[0]: row[1] for row in found}
+
+
+class TestCheckedSessionsAcceptanceCriteria:
+  """The criteria of #1004, in its order. The last is this file."""
+
+  def test_two_overlapping_runs_count_each_session_once(self, bq, client):
+    # s0 to s29, then s15 to s44: 15 sessions are in both runs.
+    for first, day in ((0, 1), (15, 2)):
+      record_checked_sessions(
+          client,
+          [
+              _check(f"s{i}", checked_at=DAY_1 + timedelta(days=day))
+              for i in range(first, first + 30)
+          ],
+      )
+    assert len(bq.rows("agent_session_checks")) == 60
+    assert len({row["session_id"] for row in _checked(bq)}) == 45
+    assert _count(bq) == {"passed": 45}
+
+  def test_sessions_are_counted_before_and_after_a_point_in_time(
+      self, bq, client
+  ):
+    # The fix goes live at noon on 1 March. All were checked a week later.
+    deployed, second = DAY_1, timedelta(seconds=1)
+    checked_at = DAY_1 + timedelta(days=7)
+    record_checked_sessions(
+        client,
+        [
+            _check(
+                "s1",
+                "failed_clear",
+                ended=deployed - 60 * second,
+                checked_at=checked_at,
+            ),
+            _check(
+                "s2",
+                "failed_clear",
+                ended=deployed - second,
+                checked_at=checked_at,
+            ),
+            _check("s3", ended=deployed - second, checked_at=checked_at),
+            _check("s4", ended=deployed, checked_at=checked_at),
+            _check(
+                "s5",
+                "failed_clear",
+                ended=deployed + second,
+                checked_at=checked_at,
+            ),
+            _check("s6", ended=deployed + 60 * second, checked_at=checked_at),
+            _check("s7", ended=deployed + 60 * second, checked_at=checked_at),
+        ],
+    )
+    before = _count(bq, "session_time < :t", t=deployed)
+    after = _count(bq, "session_time >= :t", t=deployed)
+    assert before == {"failed_clear": 2, "passed": 1}
+    assert after == {"failed_clear": 1, "passed": 3}
+
+  def test_a_diagnosis_without_a_judge_is_not_finished(self, bq, client):
+    base = _check("s1", "failed_clear")
+    by_rule = combine_diagnosis([base.diagnosis.engine], None)
+    nothing = combine_diagnosis([], None, session_id="s2")
+    recorded = record_checked_sessions(
+        client,
+        [
+            dataclasses.replace(base, diagnosis=by_rule),
+            _check("s2", "failed_clear", diagnosis=nothing),
+            _check("s3", "failed_clear", diagnosis=None),
+        ],
+    )
+    assert [r.result for r in recorded] == ["not_finished"] * 3
+    assert _count(bq) == {"not_finished": 3}
+    assert {row["judge_status"] for row in _checked(bq)} == {None}
+
+  def test_a_diagnosis_that_waits_is_failed_unclear(self, bq, client):
+    """Each reason to wait, with a judge that finished."""
+    base = _check("s1", "failed_clear")
+    engine, judge = base.diagnosis.engine, base.diagnosis.judge
+    label = dataclasses.replace(judge.label, span_id="span-1")
+    other_step = dataclasses.replace(judge, label=label)
+    blank_rule = dataclasses.replace(engine, rule_id=" ")
+    unknown = _judge(primary_category="unknown", first_error_step=None)
+    cases = {
+        "disagreed": _check("s1", "failed_unclear"),
+        "judge_only": dataclasses.replace(
+            base, diagnosis=combine_diagnosis([], judge)
+        ),
+        "engine_only": _check("s1", "failed_clear", judge=unknown),
+        "none": dataclasses.replace(
+            base,
+            diagnosis=combine_diagnosis(
+                [],
+                _check("s1", "failed_clear", judge=unknown).diagnosis.judge,
+            ),
+        ),
+        "anchors_disagree": dataclasses.replace(
+            base, diagnosis=combine_diagnosis([engine], other_step)
+        ),
+        "rule_unknown": dataclasses.replace(
+            base, diagnosis=combine_diagnosis([blank_rule], judge)
+        ),
+        "tool_unknown": dataclasses.replace(
+            base,
+            session_events=[
+                r for r in base.session_events if r["span_id"] != "tool-5"
+            ],
+        ),
+        "root_agent_unknown": dataclasses.replace(
+            base, identity=TraceIdentity("s1", "alice", None)
+        ),
+    }
+    for reason, session in cases.items():
+      (issue,) = record_diagnoses(
+          client,
+          [
+              DiagnosedSession(
+                  session.diagnosis,
+                  session.session_events,
+                  session.identity,
+                  session.scope,
+                  False,
+              )
+          ],
+      )
+      assert (issue.match_status, issue.match_reason) == ("waiting", reason)
+      (recorded,) = record_checked_sessions(client, [session])
+      assert recorded.result == "failed_unclear", reason
+
+  @pytest.mark.parametrize("later", ["passed", "failed_clear", "excluded"])
+  def test_a_later_check_replaces_a_judge_error(self, bq, client, later):
+    record_checked_sessions(
+        client, [_check("s1", "not_finished", checked_at=DAY_1)]
+    )
+    (row,) = _checked(bq)
+    assert (row["result"], row["judge_status"]) == ("not_finished", "error")
+    again = _check("s1", later, checked_at=DAY_1 + timedelta(hours=1))
+    record_checked_sessions(client, [again])
+    assert _count(bq) == {later: 1}
+    assert len(bq.rows("agent_session_checks")) == 2
+
+  def test_two_users_with_one_session_id_are_two_sessions(self, bq, client):
+    record_checked_sessions(
+        client,
+        [
+            _check("s1", user="alice"),
+            _check("s1", "failed_clear", user="bob"),
+        ],
+    )
+    assert _count(bq) == {"passed": 1, "failed_clear": 1}
+
+
+class TestCheckedSessions:
+
+  def test_each_judge_status_and_its_result(self, bq, client):
+    invalid = CallableJudgeBackend(lambda *_: "not JSON", model_id="fake")
+    unknown = _judge(primary_category="unknown", first_error_step=None)
+    sessions = [
+        _check("s1", "failed_clear"),
+        _check("s2", "failed_clear", judge=unknown),
+        _check("s3", "excluded"),
+        _check("s4", "failed_clear", judge=invalid),
+        _check("s5", "not_finished"),
+        _check("s6"),
+    ]
+    recorded = record_checked_sessions(client, sessions)
+    rows = sorted(_checked(bq), key=lambda row: row["session_id"])
+    assert [(r["judge_status"], r["result"]) for r in rows] == [
+        ("labeled", "failed_clear"),
+        ("unknown", "failed_unclear"),
+        ("excluded", "excluded"),
+        ("invalid", "not_finished"),
+        ("error", "not_finished"),
+        (None, "passed"),
+    ]
+    assert [r.result for r in recorded] == [r["result"] for r in rows]
+    assert [r.identity_key for r in recorded] == [
+        r["identity_key"] for r in rows
+    ]
+
+  def test_a_judge_status_the_store_does_not_know_is_not_finished(self, client):
+    base = _check("s1", "failed_clear")
+    judge = dataclasses.replace(base.diagnosis.judge, status="timed_out")
+    diagnosis = dataclasses.replace(base.diagnosis, judge=judge)
+    (recorded,) = record_checked_sessions(
+        client, [dataclasses.replace(base, diagnosis=diagnosis)]
+    )
+    assert recorded.result == "not_finished"
+
+  def test_an_outage_of_a_whole_run_does_not_look_clean(self, bq, client):
+    hour = timedelta(hours=1)
+    names = ["s1", "s2", "s3"]
+    record_checked_sessions(
+        client, [_check(n, "not_finished", checked_at=DAY_1) for n in names]
+    )
+    assert _count(bq) == {"not_finished": 3}
+    # Recording an older run now does not hide the outage.
+    record_checked_sessions(
+        client, [_check(n, checked_at=DAY_1 - hour) for n in names]
+    )
+    assert _count(bq) == {"not_finished": 3}
+    # Running the check again repairs the record.
+    results = ["failed_clear", "failed_unclear", "passed"]
+    record_checked_sessions(
+        client,
+        [
+            _check(name, result, checked_at=DAY_1 + hour)
+            for name, result in zip(names, results)
+        ],
+    )
+    assert _count(bq) == dict.fromkeys(results, 1)
+
+  def test_an_older_check_does_not_replace_a_newer_result(self, bq, client):
+    newer = _check("s1", "failed_clear", checked_at=DAY_1)
+    older = _check("s1", checked_at=DAY_1 - timedelta(hours=1))
+    record_checked_sessions(client, [newer])
+    record_checked_sessions(client, [older])
+    assert _count(bq) == {"failed_clear": 1}
+
+  @pytest.mark.parametrize("passed_first", [True, False])
+  def test_on_equal_times_the_later_call_counts(
+      self, bq, client, monkeypatch, passed_first
+  ):
+    pair = [
+        _check("s1", "passed", checked_at=DAY_1),
+        _check("s1", "failed_clear", checked_at=DAY_1),
+    ]
+    if not passed_first:
+      pair.reverse()
+    for hours, session in enumerate(pair, 1):
+      _stop_clock(monkeypatch, DAY_1 + timedelta(hours=hours))
+      record_checked_sessions(client, [session])
+    (row,) = _checked(bq)
+    assert row["result"] == ("failed_clear" if passed_first else "passed")
+
+  def test_two_calls_in_one_instant_have_one_order(self, monkeypatch):
+    """Whichever is stored first, the same one counts."""
+    _stop_clock(monkeypatch, DAY_1)
+    pair = [_check("s1"), _check("s1", "failed_clear")]
+    kept = []
+    for sessions in (pair, pair[::-1]):
+      bq = FakeBigQuery()
+      client = Client(
+          "test-project", "analytics", verify_schema=False, bq_client=bq
+      )
+      for session in sessions:
+        record_checked_sessions(client, [session])
+      rows = bq.rows("agent_session_checks")
+      assert len({(r["checked_at"], r["created_at"]) for r in rows}) == 1
+      (row,) = _checked(bq)
+      assert row["result"] == max(rows, key=lambda r: r["check_id"])["result"]
+      kept.append(row)
+    assert kept[0] == kept[1]
+
+  def test_a_session_without_a_time_has_an_unknown_one(self, bq, client):
+    sessions = [_check("s1"), _check("s2", "failed_clear")]
+    for i, session in enumerate(sessions):
+      rows = [{**r, "timestamp": None} for r in session.session_events]
+      sessions[i] = dataclasses.replace(session, session_events=rows)
+    record_checked_sessions(client, sessions + [_check("s3")])
+    assert [r["session_time"] for r in bq.rows("agent_session_checks")] == [
+        None,
+        None,
+        _micros(DAY_1),
+    ]
+    # They are in the total, but on neither side of any date.
+    assert _count(bq) == {"passed": 2, "failed_clear": 1}
+    for t in (_EPOCH, DAY_1, DAY_1 + timedelta(days=9999)):
+      before = _count(bq, "session_time < :t", t=t)
+      after = _count(bq, "session_time >= :t", t=t)
+      assert sum(before.values()) + sum(after.values()) == 1
+
+  def test_the_session_time_is_that_of_the_last_row_with_a_time(
+      self, bq, client
+  ):
+    # The call fails at 12:00:00, and three more rows follow it.
+    failed = _session("s1", failed_at=DAY_1)
+    # A second turn a day later. Its last row has no time.
+    rows = list(_check("s2", ended=DAY_1).session_events)
+    turns = [{**r, "invocation_id": "turn-1"} for r in rows]
+    for i, row in enumerate(_end_at(rows, DAY_1 + timedelta(days=1))):
+      turns.append(
+          {**row, "invocation_id": "turn-2", "event_id": f"second-{i}"}
+      )
+    turns[-1]["timestamp"] = None
+    record_checked_sessions(
+        client,
+        [
+            CheckedSession(
+                failed.session_events,
+                failed.identity,
+                failed.scope,
+                failed=True,
+                diagnosis=failed.diagnosis,
+            ),
+            _check("s2", session_events=turns),
+        ],
+    )
+    second = timedelta(seconds=1)
+    assert [r["session_time"] for r in bq.rows("agent_session_checks")] == [
+        _micros(DAY_1 + 3 * second),
+        _micros(DAY_1 + timedelta(days=1) - second),
+    ]
+
+  def test_a_row_has_the_session_and_the_versions(self, bq, client):
+    scope = TraceScope("exp-1", {"run": "v1"})
+    versions = {"agent_version": "2.1", "rules_version": "shop-checks-3"}
+    attributes = {
+        "root_agent_name": "support",
+        "experiment_id": "exp-1",
+        "custom_tags": {"run": "v1"},
+        "adk": {"app_name": "shop"},
+    }
+    sessions = []
+    for session_id, result in (("s1", "failed_clear"), ("s2", "passed")):
+      session = _check(session_id, result, scope=scope, **versions)
+      rows = [{**r, "attributes": attributes} for r in session.session_events]
+      sessions.append(dataclasses.replace(session, session_events=rows))
+    diagnosed = sessions[0]
+    record_checked_sessions(client, sessions)
+    record_diagnoses(
+        client,
+        [
+            DiagnosedSession(
+                diagnosed.diagnosis,
+                diagnosed.session_events,
+                diagnosed.identity,
+                scope,
+                False,
+            )
+        ],
+    )
+    failed, passed = bq.rows("agent_session_checks")
+    (evidence,) = _evidence(bq)
+    for name in (
+        "identity_key",
+        "session_id",
+        "user_id",
+        "root_agent_name",
+        "app_name",
+        "experiment_id",
+        "scope_key",
+        "judge_id",
+        "taxonomy_version",
+    ):
+      assert failed[name] == evidence[name] is not None
+    for row in (failed, passed):
+      assert (row["agent_version"], row["rules_version"]) == (
+          "2.1",
+          "shop-checks-3",
+      )
+      assert row["sdk_version"] == issue_store._read_sdk_version()
+    # No judge ran and no category was used on the session that passed.
+    assert passed["judge_id"] is passed["taxonomy_version"] is None
+    assert passed["identity_key"] != failed["identity_key"]
+
+  def test_the_sdk_version_is_the_release_or_unknown(self, monkeypatch):
+    def missing(name):
+      raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", lambda name: "1.2.3rc4")
+    assert issue_store._read_sdk_version() == "1.2.3rc4"
+    monkeypatch.setattr(metadata, "version", missing)
+    assert issue_store._read_sdk_version() is None
+
+  def test_versions_that_are_not_given_are_unknown(self, bq, client):
+    record_checked_sessions(client, [_check()])
+    (row,) = _checked(bq)
+    assert row["agent_version"] is row["rules_version"] is None
+
+  def test_no_text_of_the_session_is_stored(self, bq, client):
+    record_checked_sessions(
+        client, [_check(f"s{i}", result) for i, result in enumerate(JUDGES)]
+    )
+    stored = json.dumps(bq.rows("agent_session_checks"))
+    for text in (ERROR, ANSWER, "never read", "the judge is down", "rainfall"):
+      assert text not in stored
+
+  def test_the_query_in_the_guide(self, bq, client):
+    guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
+    (sql,) = [
+        block
+        for block in re.findall(r"```sql\n(.*?)```", guide.read_text(), re.S)
+        if "agent_checked_sessions" in block
+    ]
+    sql = sql.replace("my-project.agent_analytics", "test-project.analytics")
+    record_checked_sessions(
+        client,
+        [
+            _check("s1", ended=DAY_1 - timedelta(seconds=1)),
+            _check("s2", ended=DAY_1),
+            _check("s3", "not_finished", ended=DAY_1),
+        ],
+    )
+    found = bq.db.execute(sql, {"deployed_at": _micros(DAY_1)})
+    assert {tuple(row) for row in found} == {("passed", 1), ("not_finished", 1)}
+
+
+class TestCheckedSessionsAndIssues:
+
+  def test_checks_leave_the_issues_alone(self, bq, client):
+    record_diagnoses(client, [_session("s1", diagnosed_at=DAY_1)])
+    create_issue(client, FETCH)
+    before = _summary(bq)
+    assert before[0]["session_count"] == 1
+    record_checked_sessions(client, [_check("s1"), _check("s2", "excluded")])
+    assert _summary(bq) == before
+
+  def test_each_function_creates_only_its_own_objects(self, bq, client):
+    def created():
+      names = [
+          re.match(r"CREATE \w+ IF NOT EXISTS `[\w-]+\.\w+\.(\w+)`", sql)[1]
+          for sql, _ in bq.queries
+      ]
+      bq.queries.clear()
+      return names
+
+    record_checked_sessions(client, [_check()])
+    assert created() == ["agent_session_checks", "agent_checked_sessions"]
+    record_diagnoses(client, [_session()])
+    assert created() == [
+        "agent_issue_evidence",
+        "agent_issues",
+        "agent_issues_summary",
+    ]
+
+
+class TestCheckedSessionsInserts:
+
+  def test_rows_are_sent_in_batches_with_their_ids(
+      self, bq, client, monkeypatch
+  ):
+    monkeypatch.setattr(issue_store, "_INSERT_BATCH_ROWS", 2)
+    sessions = [_check(f"s{i}", checked_at=DAY_1) for i in range(5)]
+    record_checked_sessions(client, sessions)
+    assert [len(rows) for _, rows, _ in bq.inserts] == [2, 2, 1]
+    for table, rows, row_ids in bq.inserts:
+      assert table == "test-project.analytics.agent_session_checks"
+      assert row_ids == [row["check_id"] for row in rows]
+    ids = [row_id for _, _, row_ids in bq.inserts for row_id in row_ids]
+    assert len(set(ids)) == 5
+    # The same check again has the same IDs, so a retry can be dropped.
+    bq.inserts.clear()
+    record_checked_sessions(client, sessions)
+    assert [i for _, _, row_ids in bq.inserts for i in row_ids] == ids
+    assert _count(bq) == {"passed": 5}
+
+  def test_rows_are_split_by_size_too(self, bq, client, monkeypatch):
+    monkeypatch.setattr(issue_store, "_INSERT_BATCH_BYTES", 1)
+    record_checked_sessions(client, [_check("s1"), _check("s2")])
+    assert [len(rows) for _, rows, _ in bq.inserts] == [1, 1]
+
+  def test_refused_rows_raise(self, bq, client):
+    bq.insert_errors = [{"index": 0, "errors": [{"reason": "invalid"}]}]
+    with pytest.raises(RuntimeError, match="after 0 of 1 rows.*invalid"):
+      record_checked_sessions(client, [_check()])
+
+  def test_nothing_to_record_sends_nothing(self, bq, client):
+    assert record_checked_sessions(client, []) == ()
+    assert not bq.queries and not bq.inserts
+
+
+class TestCheckedSessionsRefusals:
+
+  @pytest.mark.parametrize(
+      "error, match, change",
+      [
+          (TypeError, "failed", {"failed": None}),
+          (TypeError, "failed", {"failed": 0}),
+          (TypeError, "identity", {"identity": None}),
+          (TypeError, "scope", {"scope": None}),
+          (TypeError, "checked_at", {"checked_at": "2026-03-01"}),
+          (ValueError, "time zone", {"checked_at": datetime(2026, 3, 1)}),
+          (ValueError, "agent_version", {"agent_version": " "}),
+          (ValueError, "rules_version", {"rules_version": 3}),
+          (ValueError, "no agent_events rows", {"session_events": []}),
+          (
+              ValueError,
+              "another session_id",
+              {"identity": TraceIdentity("s2", "alice", "support")},
+          ),
+      ],
+  )
+  def test_input_that_is_not_a_check(self, bq, client, error, match, change):
+    session = dataclasses.replace(_check(), **change)
+    with pytest.raises(error, match=match):
+      record_checked_sessions(client, [_check("s0"), session])
+    assert not bq.queries and not bq.inserts
+
+  def test_a_session_that_passed_with_a_diagnosis(self, bq, client):
+    session = dataclasses.replace(_check("s1", "not_finished"), failed=False)
+    with pytest.raises(ValueError, match="did not fail"):
+      record_checked_sessions(client, [session])
+    assert not bq.queries and not bq.inserts
+
+  def test_a_diagnosis_of_another_session(self, bq, client):
+    diagnosis = _check("s2", "failed_clear").diagnosis
+    session = _check("s1", "failed_clear", diagnosis=diagnosis)
+    with pytest.raises(ValueError, match="must name one session"):
+      record_checked_sessions(client, [session])
+    assert not bq.queries and not bq.inserts
+
+  @pytest.mark.parametrize(
+      "name, fields",
+      [
+          ("user_id", {"user_id": "bob"}),
+          ("root_agent_name", {"attributes": {}}),
+          ("root_agent_name", {"attributes": {"root_agent_name": "billing"}}),
+      ],
+  )
+  def test_bigquery_rows_of_another_identity(self, bq, client, name, fields):
+    session = _check()
+    own = {
+        "user_id": "alice",
+        "attributes": {"root_agent_name": "support"},
+    }
+    rows = [{**r, **own} for r in session.session_events]
+    good = [_bigquery_row(r) for r in rows]
+    bad = [_bigquery_row({**rows[0], **fields}), *good[1:]]
+    with pytest.raises(ValueError, match=f"another {name}"):
+      record_checked_sessions(
+          client, [dataclasses.replace(session, session_events=bad)]
+      )
+    assert not bq.queries and not bq.inserts
+    record_checked_sessions(
+        client, [dataclasses.replace(session, session_events=good)]
+    )
+    assert _count(bq) == {"passed": 1}
+
+  def test_one_session_twice_at_one_time(self, bq, client):
+    with pytest.raises(ValueError, match="same time; set checked_at"):
+      record_checked_sessions(client, [_check(), _check("s1", "failed_clear")])
     assert not bq.queries and not bq.inserts

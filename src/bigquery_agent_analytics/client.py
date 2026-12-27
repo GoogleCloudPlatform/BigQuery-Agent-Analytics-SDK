@@ -892,8 +892,6 @@ class Client:
     else:
       self.table_id = table_id
 
-    self._table_ref = f"{project_id}.{dataset_id}.{self.table_id}"
-
     if verify_schema:
       self._verify_schema()
 
@@ -946,6 +944,10 @@ class Client:
   def table_id(self, table_id: str) -> None:
     _validate_source_table(table_id, "table_id")
     self._table_id = table_id
+
+  @property
+  def _table_ref(self) -> str:
+    return f"{self.project_id}.{self.dataset_id}.{self.table_id}"
 
   @property
   def bq_client(self) -> bigquery.Client:
