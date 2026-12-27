@@ -52,6 +52,30 @@ async def test_llm_as_judge_add_criterion():
   assert judge._criteria[0].name == "my_metric"
 
 
+_JUDGE_FACTORIES = [
+    LLMAsJudge.correctness,
+    LLMAsJudge.hallucination,
+    LLMAsJudge.sentiment,
+    lambda threshold: LLMAsJudge().add_criterion("m", "p", "s", threshold),
+]
+
+
+@pytest.mark.parametrize("factory", _JUDGE_FACTORIES)
+@pytest.mark.parametrize(
+    "threshold",
+    [-1, 1.1, 5, float("nan"), float("inf"), float("-inf"), True, "0.5"],
+)
+def test_llm_as_judge_rejects_invalid_threshold(factory, threshold):
+  with pytest.raises(ValueError, match="threshold must be .*finite"):
+    factory(threshold=threshold)
+
+
+@pytest.mark.parametrize("factory", _JUDGE_FACTORIES)
+@pytest.mark.parametrize("threshold", [0, 0.7, 1])
+def test_llm_as_judge_accepts_thresholds_in_range(factory, threshold):
+  assert factory(threshold=threshold)._criteria[0].threshold == threshold
+
+
 @pytest.mark.asyncio
 async def test_llm_as_judge_evaluate_session():
   """Test evaluate_session with mocked genai."""
