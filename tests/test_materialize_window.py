@@ -2278,6 +2278,168 @@ class TestEmptyExtractionNotOk:
     )
     assert result.table_statuses["DecisionExecution"]["rows_attempted"] == 3
 
+  def test_partial_insert_failure_not_ok_checkpoint_not_advanced(
+      self, fixture_paths
+  ):
+    """One table inserts, another reports ``insert_failed``:
+    ``total_rows > 0`` must NOT mark the session ok. Otherwise
+    the checkpoint advances past the session and the failed
+    table's rows are only retried while the session remains in
+    the overlap window — after that they are permanently lost
+    with ``failures=[]``. Expected: session failed with
+    ``materialization_failed``, loop breaks, checkpoint stops
+    at the prior clean session."""
+    ontology_yaml, binding_yaml = fixture_paths
+    now = _dt.datetime(2026, 5, 16, 12, 0, tzinfo=_dt.timezone.utc)
+    ts1 = _dt.datetime(2026, 5, 16, 11, 0, tzinfo=_dt.timezone.utc)
+    ts2 = _dt.datetime(2026, 5, 16, 11, 30, tzinfo=_dt.timezone.utc)
+    ts3 = _dt.datetime(2026, 5, 16, 11, 45, tzinfo=_dt.timezone.utc)
+    discovered = [
+        _FakeBQRow(session_id="s1", completion_timestamp=ts1),
+        _FakeBQRow(session_id="s2", completion_timestamp=ts2),
+        _FakeBQRow(session_id="s3", completion_timestamp=ts3),
+    ]
+    client = _stub_bq_client(discovered)
+
+    # Session 2 partial shape: DecisionExecution inserted 3
+    # rows (so row_counts is non-empty), Candidate attempted 7
+    # and failed — only successful inserts populate row_counts.
+    partial_mat = mock.Mock()
+    partial_mat.row_counts = {"DecisionExecution": 3}
+    partial_mat.table_statuses = {}
+    for table, attempted, inserted, insert_status in (
+        ("DecisionExecution", 3, 3, "inserted"),
+        ("Candidate", 7, 0, "insert_failed"),
+    ):
+      ts = mock.Mock()
+      ts.table_ref = f"p.d.{table}"
+      ts.rows_attempted = attempted
+      ts.rows_inserted = inserted
+      ts.cleanup_status = "deleted"
+      ts.insert_status = insert_status
+      ts.idempotent = True
+      partial_mat.table_statuses[table] = ts
+
+    fake_manager = mock.Mock()
+    fake_manager.spec = mock.Mock()
+    fake_manager.extract_graph = mock.Mock(return_value=mock.Mock())
+
+    fake_materializer_cls = mock.Mock()
+    fake_materializer = fake_materializer_cls.return_value
+    fake_materializer.materialize_with_status = mock.Mock(
+        side_effect=[
+            _fake_mat_result({"DecisionExecution": 1}),
+            partial_mat,
+            _fake_mat_result({"DecisionExecution": 1}),
+        ]
+    )
+
+    with (
+        mock.patch.object(mw, "_build_manager", return_value=fake_manager),
+        mock.patch(
+            "bigquery_agent_analytics.ontology_materializer.OntologyMaterializer",
+            fake_materializer_cls,
+        ),
+    ):
+      result = mw.run_materialize_window(
+          project_id="test-proj",
+          dataset_id="test_ds",
+          ontology_path=str(ontology_yaml),
+          binding_path=str(binding_yaml),
+          lookback_hours=6.0,
+          validate_binding=False,
+          bq_client=client,
+          run_started_at=now,
+      )
+
+    assert not result.ok
+    assert result.sessions_materialized == 1, "only s1 succeeded"
+    assert result.sessions_failed == 1, "s2 failed; s3 never tried"
+    assert result.failures, "partial failure must surface in failures"
+    assert result.failures[0]["session_id"] == "s2"
+    assert result.failures[0]["error_code"] == "materialization_failed"
+    detail = result.failures[0]["error_detail"]
+    assert "Candidate" in detail
+    assert "insert_failed" in detail
+    # Checkpoint stops at s1 — it must not advance past the
+    # partially-failed s2, so s2 is retried on the next run
+    # regardless of the overlap window.
+    assert result.checkpoint_written == ts1
+    assert fake_materializer.materialize_with_status.call_count == 2
+    assert (
+        result.table_statuses["Candidate"]["insert_status"] == "insert_failed"
+    )
+
+  def test_partial_delete_failure_not_ok_checkpoint_not_advanced(
+      self, fixture_paths
+  ):
+    """Insert-side success with ``cleanup_status ==
+    "delete_failed"`` is also not ok: the insert landed on top
+    of undeleted rows, so the session is non-idempotent and
+    must be retried rather than checkpointed past."""
+    ontology_yaml, binding_yaml = fixture_paths
+    now = _dt.datetime(2026, 5, 16, 12, 0, tzinfo=_dt.timezone.utc)
+    ts1 = _dt.datetime(2026, 5, 16, 11, 0, tzinfo=_dt.timezone.utc)
+    discovered = [
+        _FakeBQRow(session_id="s1", completion_timestamp=ts1),
+    ]
+    client = _stub_bq_client(discovered)
+
+    fake_mat = mock.Mock()
+    fake_mat.row_counts = {"DecisionExecution": 3, "Candidate": 2}
+    fake_mat.table_statuses = {}
+    for table, n, cleanup_status, idempotent in (
+        ("DecisionExecution", 3, "delete_failed", False),
+        ("Candidate", 2, "deleted", True),
+    ):
+      ts = mock.Mock()
+      ts.table_ref = f"p.d.{table}"
+      ts.rows_attempted = n
+      ts.rows_inserted = n
+      ts.cleanup_status = cleanup_status
+      ts.insert_status = "inserted"
+      ts.idempotent = idempotent
+      fake_mat.table_statuses[table] = ts
+
+    fake_manager = mock.Mock()
+    fake_manager.spec = mock.Mock()
+    fake_manager.extract_graph = mock.Mock(return_value=mock.Mock())
+
+    fake_materializer_cls = mock.Mock()
+    fake_materializer = fake_materializer_cls.return_value
+    fake_materializer.materialize_with_status = mock.Mock(return_value=fake_mat)
+
+    with (
+        mock.patch.object(mw, "_build_manager", return_value=fake_manager),
+        mock.patch(
+            "bigquery_agent_analytics.ontology_materializer.OntologyMaterializer",
+            fake_materializer_cls,
+        ),
+    ):
+      result = mw.run_materialize_window(
+          project_id="test-proj",
+          dataset_id="test_ds",
+          ontology_path=str(ontology_yaml),
+          binding_path=str(binding_yaml),
+          lookback_hours=6.0,
+          validate_binding=False,
+          bq_client=client,
+          run_started_at=now,
+      )
+
+    assert not result.ok
+    assert result.sessions_materialized == 0
+    assert result.sessions_failed == 1
+    assert result.failures, "delete failure must surface in failures"
+    assert result.failures[0]["session_id"] == "s1"
+    assert result.failures[0]["error_code"] == "materialization_failed"
+    detail = result.failures[0]["error_detail"]
+    assert "DecisionExecution" in detail
+    assert "delete_failed" in detail
+    # No prior checkpoint and no successful session: the
+    # checkpoint must not advance to s1's timestamp.
+    assert result.checkpoint_written is None
+
   def test_empty_window_remains_ok(self, fixture_paths):
     """``sessions_discovered == 0`` (no terminal events in the
     scan window) is a legitimate empty-window heartbeat. The

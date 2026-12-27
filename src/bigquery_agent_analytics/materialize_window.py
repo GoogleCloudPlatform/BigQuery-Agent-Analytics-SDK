@@ -2095,6 +2095,59 @@ def run_materialize_window(
             )
         )
         break
+      # Partial-failure guard. ``total_rows > 0`` only proves
+      # *some* table landed; it does not prove every attempted
+      # table did. A table with ``insert_failed`` lost its rows,
+      # and one with ``delete_failed`` inserted on top of
+      # undeleted rows (non-idempotent duplicates). Marking such
+      # a session ok would advance the checkpoint past it, so
+      # the failed table would only be retried while the session
+      # stays inside the overlap window — after that the loss is
+      # permanent and every run reports success. Fail the session
+      # (and stop, like the zero-rows path above) unless every
+      # attempted table inserted cleanly. Tables with
+      # ``rows_attempted == 0`` attempted nothing and don't
+      # count; ``cleanup_status == "skipped"`` (table did not
+      # exist yet) is a clean cleanup.
+      failed_tables = {
+          name: ts
+          for name, ts in table_statuses_dict.items()
+          if int(ts.get("rows_attempted", 0)) > 0
+          and (
+              ts.get("insert_status") != "inserted"
+              or ts.get("cleanup_status") not in ("deleted", "skipped")
+          )
+      }
+      if failed_tables:
+        session_results.append(
+            SessionResult(
+                session_id=session.session_id,
+                ok=False,
+                completion_timestamp=session.completion_timestamp,
+                rows_materialized=dict(mat.row_counts),
+                table_statuses=table_statuses_dict,
+                error_code="materialization_failed",
+                error_detail=(
+                    "session partially materialized but some tables "
+                    "failed: "
+                    + "; ".join(
+                        f"{name}: "
+                        f"rows_attempted={ts.get('rows_attempted')}, "
+                        f"insert_status={ts.get('insert_status')!r}, "
+                        f"cleanup_status={ts.get('cleanup_status')!r}"
+                        for name, ts in sorted(failed_tables.items())
+                    )
+                    + ". The checkpoint does not advance past this "
+                    "session, so it is retried on the next run. "
+                    "Common causes: dataset write-permission "
+                    "regression on the runtime SA, schema mismatch "
+                    "the binding-validate pre-flight didn't catch, "
+                    "or streaming-buffer pinning blocking a "
+                    "delete-then-insert cycle."
+                ),
+            )
+        )
+        break
       session_results.append(
           SessionResult(
               session_id=session.session_id,
