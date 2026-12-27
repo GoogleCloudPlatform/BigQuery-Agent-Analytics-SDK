@@ -9,12 +9,12 @@ import sys
 from unittest.mock import MagicMock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(SCRIPTS_DIR) not in sys.path:
-  sys.path.insert(0, str(SCRIPTS_DIR))
 
 if __package__:
   from .check_grafana_queries_sync import strip_comments as strip_sql_comments
 else:
+  if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
   from check_grafana_queries_sync import strip_comments as strip_sql_comments
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
