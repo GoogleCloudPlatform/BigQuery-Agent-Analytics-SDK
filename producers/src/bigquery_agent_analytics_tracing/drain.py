@@ -143,16 +143,17 @@ def _read_envelope(spool: PrivateDir, name: str) -> _Envelope | None:
   """
   try:
     fd = spool.open(name, os.O_RDONLY)
-    with os.fdopen(fd, encoding="utf-8") as handle:
-      raw = handle.read()
   except FileNotFoundError:
     return None
   except OSError as exc:  # A symlink, or not a regular file of ours.
     raise _SkippedEnvelope(f"{spool.path / name}: {exc}") from exc
   try:
-    data = json.loads(raw)
-  except json.JSONDecodeError:
-    # Corrupt spool entry — dead-letter and move on.
+    with os.fdopen(fd, encoding="utf-8") as handle:
+      data = json.load(handle)
+  except (ValueError, RecursionError):
+    # Corrupt spool entry — dead-letter and move on. ValueError covers
+    # JSONDecodeError, UnicodeDecodeError (non-UTF-8 bytes), and the
+    # int-max-str-digits limit; RecursionError covers over-deep JSON.
     _quarantine(spool, name, reason="corrupt-json")
     return None
   # Valid JSON, wrong shape: dead-letter like corrupt JSON. Left in
@@ -168,6 +169,13 @@ def _read_envelope(spool: PrivateDir, name: str) -> _Envelope | None:
   ):
     _quarantine(spool, name, reason="invalid-envelope")
     return None
+  # Destination fields become dict keys in _group_envelopes; a non-str
+  # value (e.g. a list) is unhashable and would wedge every respawn.
+  for field in ("project_id", "dataset", "table", "location", "writer_label"):
+    value = (config_dict or {}).get(field)
+    if value is not None and not isinstance(value, str):
+      _quarantine(spool, name, reason="invalid-envelope")
+      return None
   return _Envelope(
       path=spool.path / name,
       config_dict=config_dict or {},

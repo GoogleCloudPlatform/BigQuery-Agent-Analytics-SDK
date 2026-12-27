@@ -153,9 +153,58 @@ def test_read_envelope_quarantines_non_dict_row(tmp_path):
   assert len(dead) == 1
 
 
-def test_drain_once_drains_valid_envelope_behind_poison(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize(
+    "content,reason",
+    [
+        (b"\xff\xfe{}", "corrupt-json"),  # non-UTF-8 bytes
+        (("[" * 10000 + "]" * 10000).encode(), "corrupt-json"),  # over-deep
+        (b'{"config": {}, "row": {"n": ' + b"1" * 5000 + b"}}", "corrupt-json"),
+        (b"null", "invalid-envelope"),
+        (b'"x"', "invalid-envelope"),
+        (b"123", "invalid-envelope"),
+        (
+            json.dumps({"config": {"project_id": ["p"]}, "row": {}}).encode(),
+            "invalid-envelope",
+        ),
+        (
+            json.dumps(
+                {"config": {"writer_label": {"a": 1}}, "row": {}}
+            ).encode(),
+            "invalid-envelope",
+        ),
+    ],
+)
+def test_read_envelope_quarantines_malformed_entries(tmp_path, content, reason):
+  with ensure_private_dir(tmp_path / "spool") as spool:
+    poison = spool.path / "event-poison.json"
+    poison.write_bytes(content)
+
+    result = _read_envelope(spool, "event-poison.json")
+
+  assert result is None
+  assert not poison.exists()
+  dead = list(
+      (tmp_path / "spool" / "dead-letter").glob(f"event-poison.{reason}.json")
+  )
+  assert len(dead) == 1
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["{}", '{"config": null, "row": null}', '{"config": {}, "row": {}}'],
+)
+def test_read_envelope_none_or_omitted_config_row_fallback(tmp_path, content):
+  with ensure_private_dir(tmp_path / "spool") as spool:
+    (spool.path / "event-ok.json").write_text(content)
+
+    envelope = _read_envelope(spool, "event-ok.json")
+
+  assert envelope is not None
+  assert envelope.config_dict == {}
+  assert envelope.row == {}
+
+
+def test_drain_once_drains_valid_envelope_behind_poison(tmp_path, monkeypatch):
   from bigquery_agent_analytics_tracing import drain
 
   spool_dir = tmp_path / "spool"
