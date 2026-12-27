@@ -137,7 +137,7 @@ def _list_pending(spool: PrivateDir) -> list[str]:
 
 
 def _read_envelope(spool: PrivateDir, name: str) -> _Envelope | None:
-  """Parse one envelope; None if it vanished or was corrupt (dead-lettered).
+  """Parse one envelope; None if it vanished or was invalid (dead-lettered).
 
   Raises ``_SkippedEnvelope`` unless it is a regular file that we own.
   """
@@ -155,10 +155,23 @@ def _read_envelope(spool: PrivateDir, name: str) -> _Envelope | None:
     # Corrupt spool entry — dead-letter and move on.
     _quarantine(spool, name, reason="corrupt-json")
     return None
+  # Valid JSON, wrong shape: dead-letter like corrupt JSON. Left in
+  # place it would crash every respawned drainer (oldest first) and
+  # block every valid event behind it.
+  if not isinstance(data, dict):
+    _quarantine(spool, name, reason="invalid-envelope")
+    return None
+  config_dict = data.get("config")
+  row = data.get("row")
+  if (config_dict is not None and not isinstance(config_dict, dict)) or (
+      row is not None and not isinstance(row, dict)
+  ):
+    _quarantine(spool, name, reason="invalid-envelope")
+    return None
   return _Envelope(
       path=spool.path / name,
-      config_dict=data.get("config") or {},
-      row=data.get("row") or {},
+      config_dict=config_dict or {},
+      row=row or {},
   )
 
 

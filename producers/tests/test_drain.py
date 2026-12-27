@@ -102,6 +102,96 @@ def test_read_envelope_quarantines_corrupt_json(tmp_path):
   assert len(dead) == 1
 
 
+def test_read_envelope_quarantines_non_dict_envelope(tmp_path):
+  with ensure_private_dir(tmp_path / "spool") as spool:
+    poison = spool.path / "event-poison.json"
+    poison.write_text("[]")
+
+    result = _read_envelope(spool, "event-poison.json")
+
+  assert result is None
+  assert not poison.exists()
+  dead_letter = tmp_path / "spool" / "dead-letter"
+  dead = list(dead_letter.glob("event-poison.invalid-envelope.json"))
+  assert len(dead) == 1
+
+
+def test_read_envelope_quarantines_non_dict_config(tmp_path):
+  with ensure_private_dir(tmp_path / "spool") as spool:
+    poison = spool.path / "event-poison.json"
+    poison.write_text(
+        json.dumps({"config": ["p"], "row": {"event_type": "STATE_DELTA"}})
+    )
+
+    result = _read_envelope(spool, "event-poison.json")
+
+  assert result is None
+  assert not poison.exists()
+  dead_letter = tmp_path / "spool" / "dead-letter"
+  dead = list(dead_letter.glob("event-poison.invalid-envelope.json"))
+  assert len(dead) == 1
+
+
+def test_read_envelope_quarantines_non_dict_row(tmp_path):
+  with ensure_private_dir(tmp_path / "spool") as spool:
+    poison = spool.path / "event-poison.json"
+    poison.write_text(
+        json.dumps(
+            {
+                "config": {"project_id": "p", "dataset": "d", "table": "t"},
+                "row": ["STATE_DELTA"],
+            }
+        )
+    )
+
+    result = _read_envelope(spool, "event-poison.json")
+
+  assert result is None
+  assert not poison.exists()
+  dead_letter = tmp_path / "spool" / "dead-letter"
+  dead = list(dead_letter.glob("event-poison.invalid-envelope.json"))
+  assert len(dead) == 1
+
+
+def test_drain_once_drains_valid_envelope_behind_poison(
+    tmp_path, monkeypatch
+):
+  from bigquery_agent_analytics_tracing import drain
+
+  spool_dir = tmp_path / "spool"
+  with ensure_private_dir(spool_dir) as spool:
+    (spool.path / "event-0001.json").write_text("[]")
+    _write_envelope(
+        spool.path,
+        "event-0002.json",
+        config={"project_id": "p", "dataset": "d", "table": "t"},
+        row={"event_type": "STATE_DELTA"},
+    )
+
+  written = []
+
+  def _fake_write(**kwargs):
+    written.extend(kwargs["rows"])
+    return True
+
+  monkeypatch.setattr(drain, "_write_batch_insert_rows_json", _fake_write)
+  config = BQAAConfig(
+      project_id="p",
+      dataset="d",
+      spool_dir=str(spool_dir),
+      log_file=str(tmp_path / "bqaa.log"),
+  )
+
+  assert asyncio.run(_drain_once(config, use_storage_api=False)) == 1
+  assert written == [{"event_type": "STATE_DELTA"}]
+  assert not (spool_dir / "event-0001.json").exists()
+  assert not (spool_dir / "event-0002.json").exists()
+  dead = list(
+      (spool_dir / "dead-letter").glob("event-0001.invalid-envelope.json")
+  )
+  assert len(dead) == 1
+
+
 def test_group_envelopes_keys_by_destination_and_writer_label():
   envelopes = [
       _Envelope(
