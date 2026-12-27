@@ -761,7 +761,12 @@ that look identical from `rows_materialized` alone:
   legitimately had any content the bound ontology models.
 
 * **`materialization_failed`** — extraction produced rows but
-  every insert returned an error. The `failures[].error_detail`
+  some (or every) insert returned an error; a partial failure
+  fails the session and holds the checkpoint before it, so the
+  failed table is retried while the session remains inside
+  `lookback_hours`. (`cleanup_status="delete_failed"` alone —
+  streaming-buffer pinning — is non-fatal and does not fail the
+  session.) The `failures[].error_detail`
   names the specific tables (e.g.,
   `DecisionExecution: rows_attempted=3, insert_status='insert_failed'`),
   and the aggregate `table_statuses` carries the per-table
