@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -995,6 +997,54 @@ class TestEndpoints:
     assert backend.max_output_tokens == 8192
 
   @pytest.mark.parametrize(
+      "client_location, kwargs, url_project",
+      [
+          ("asia-south1", {}, "p"),
+          ("asia-south1", {"project": "other"}, "other"),
+          (None, {"location": "asia-south1"}, "p"),
+          ("US", {"location": "asia-south1"}, "p"),
+          ("US", {}, None),
+          (None, {}, None),
+      ],
+  )
+  def test_endpoint_follows_the_bq_client(
+      self, client_location, kwargs, url_project
+  ):
+    bq = _client(_RecordingHttp(), location=client_location)
+    self._check_endpoint(fj.BigQueryJudgeBackend(bq, **kwargs), url_project)
+
+  @pytest.mark.parametrize(
+      "bq, kwargs, url_project",
+      [
+          (mock.MagicMock(), {}, None),
+          (mock.MagicMock(), {"location": "asia-south1"}, None),
+          (SimpleNamespace(project="p", location=123), {}, None),
+          (SimpleNamespace(project=123, location="asia-south1"), {}, None),
+          (SimpleNamespace(project="  ", location="asia-south1"), {}, None),
+          (None, {"location": "asia-south1"}, None),
+          (SimpleNamespace(project=" p ", location=" asia-south1 "), {}, "p"),
+          (None, {"project": " p ", "location": " asia-south1 "}, "p"),
+          (
+              SimpleNamespace(project="p", location="asia-south1"),
+              {"project": "  ", "location": "  "},
+              "p",
+          ),
+      ],
+  )
+  def test_endpoint_reads_only_text_values(self, bq, kwargs, url_project):
+    self._check_endpoint(fj.BigQueryJudgeBackend(bq, **kwargs), url_project)
+
+  @staticmethod
+  def _check_endpoint(backend, url_project):
+    expected = "gemini-3.8-flash"
+    if url_project:
+      expected = (
+          f"https://aiplatform.googleapis.com/v1/projects/{url_project}"
+          "/locations/global/publishers/google/models/gemini-3.8-flash"
+      )
+    assert f"endpoint => '{expected}'" in backend.query()
+
+  @pytest.mark.parametrize(
       "endpoint", ["p.d.m", "my-proj.ds.partner_model", "example.com:proj.ds.m"]
   )
   def test_remote_models(self, endpoint):
@@ -1769,9 +1819,9 @@ class TestIssue609:
     backend = fj.BigQueryJudgeBackend(_client(http))
     monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
     if version is ...:
-      monkeypatch.delattr(bigquery, "__version__")
+      monkeypatch.delattr(bigquery, "__version__", raising=False)
     else:
-      monkeypatch.setattr(bigquery, "__version__", version)
+      monkeypatch.setattr(bigquery, "__version__", version, raising=False)
 
     (reply,) = backend.complete(
         [fj.JudgeRequest("s", "system prompt", "prompt", {})]

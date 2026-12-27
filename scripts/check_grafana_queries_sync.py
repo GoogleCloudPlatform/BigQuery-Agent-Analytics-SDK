@@ -179,10 +179,13 @@ def fail(message: str) -> None:
   print(f"ERROR: {message}", file=sys.stderr)
 
 
-def repository_path(path: Path) -> str:
-  """Render a path relative to the repository root for use in messages."""
+def _path_label(path: Path) -> str:
+  """Use a repository-relative label when possible."""
 
-  return path.relative_to(REPOSITORY_ROOT).as_posix()
+  try:
+    return path.relative_to(REPOSITORY_ROOT).as_posix()
+  except ValueError:
+    return str(path)
 
 
 def lookup(dashboard: dict[str, Any], dotted_key: str) -> Any:
@@ -216,7 +219,6 @@ def check_unmapped_queries(
   Returns the number of unmapped .sql files found.
   """
 
-  directory_label = repository_path(directory)
   try:
     sql_files = {path.name for path in directory.glob("*.sql")}
   except OSError as error:
@@ -227,7 +229,10 @@ def check_unmapped_queries(
   if not unmapped:
     return 0
   border = "  " + "*" * 64
-  title = ("* ERROR: unmapped SQL files in " + directory_label + "/").ljust(63)
+  directory_label = _path_label(directory)
+  if directory.is_relative_to(REPOSITORY_ROOT):
+    directory_label += "/"
+  title = ("* ERROR: unmapped SQL files in " + directory_label).ljust(63)
   body = (
       f"  The .sql file(s) below are missing from {map_names}, so they are\n"
       "  never validated against the dashboard. Do NOT rely on this script to\n"
@@ -260,7 +265,7 @@ def read_canonical_queries(
     try:
       queries[filename] = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
-      fail(f"cannot read canonical query {repository_path(path)}: {error}")
+      fail(f"cannot read canonical query {_path_label(path)}: {error}")
       errors += 1
   return queries, errors
 
@@ -370,7 +375,7 @@ def check_panel_queries(
     errors += check_sql_matches(
         embedded_query,
         canonical_query,
-        repository_path(directory / filename),
+        _path_label(directory / filename),
         f"dashboard panel {panel_id} rawSql",
     )
   return errors
@@ -575,7 +580,7 @@ def check_public_demo_queries(canonical_queries: dict[str, str]) -> int:
 
   errors = 0
   for filename, query in sorted(canonical_queries.items()):
-    label = repository_path(PUBLIC_DEMO_QUERIES_DIRECTORY / filename)
+    label = _path_label(PUBLIC_DEMO_QUERIES_DIRECTORY / filename)
     executable = active_sql(query)
 
     if has_or_bypassing_time_bound(query):
@@ -796,7 +801,7 @@ def check_main_dashboard() -> int:
     errors += check_sql_matches(
         raw_sql,
         canonical_query,
-        repository_path(QUERIES_DIRECTORY / filename),
+        _path_label(QUERIES_DIRECTORY / filename),
         f"dashboard variable {variable_name} query.rawSql",
     )
 

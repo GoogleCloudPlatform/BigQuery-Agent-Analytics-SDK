@@ -339,7 +339,9 @@ before treating them as one problem.
   raise that.
 - **The tool.** `tool_status` is `tool` when the failure is on a tool call,
   and `tool` holds its name. It is `none` when the step is not a tool call,
-  and for every `gap_after_span` diagnosis, since a gap blames no step. It
+  and for a `gap_after_span` failure, since a gap blames no step. When the
+  rules and the judge name the same step but not the same target kind, the
+  rule's counts, so the judge's choice cannot split one failure in two. It
   is `unknown`, which never matches, when the rows do not have the step,
   the call has no tool name, or calls of different tools share its span.
 - **Which session counts.** `identity_key` is the key of
