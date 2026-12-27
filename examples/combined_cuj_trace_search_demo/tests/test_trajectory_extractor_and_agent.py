@@ -27188,6 +27188,43 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertLess(dt_large, 2.0)
     self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
 
+  def test_uppercase_letter_after_backslash_does_not_raise(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    unchanged = (
+        r"C:\Temp\x.log: failed",
+        r"C:\Reports\q3.txt",
+        r"D:\New\run.py",
+        r"\Rightarrow",
+        r'{"path": "C:\\Temp\\x.log", "status": "FAILED"}',
+    )
+    for raw in unchanged:
+      with self.subTest(unchanged=raw):
+        self.assertEqual(scrub_sensitive_text(raw), raw)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": raw})
+
+    redacted = (
+        r"C:\Temp\x.log password=hunter2abc",
+        r"C:\Token=hunter2abc",
+        r"C:\Reports\password=hunter2abc",
+        r'{"path":"C:\\Temp\\x.log","password":"hunter2abc"}',
+        # These never raised; they must stay redacted.
+        r"token\T=hunter2abc",
+        r"\\n\Ttoken=hunter2abc",
+    )
+    for raw in redacted:
+      with self.subTest(redacted=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": expected})
+
+    for unit in ("\\T", "\\N ", "\\R\t", "\\T\\t"):
+      with self.subTest(linear=unit):
+        out, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 10000)
+        self.assertEqual(out, unit * 10000)
+        self.assertLess(dt, 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()
