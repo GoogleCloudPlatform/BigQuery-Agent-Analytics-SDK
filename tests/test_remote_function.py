@@ -436,6 +436,18 @@ class TestJudge:
     with pytest.raises(ValueError, match="bogus"):
       rf.dispatch(client, "judge", {"criterion": "bogus"})
 
+  @pytest.mark.parametrize("threshold", ["5", "-1", "NaN", "Infinity"])
+  def test_invalid_threshold_is_an_error_reply(self, rf, threshold):
+    client = MagicMock()
+
+    (reply,) = rf.process_calls(
+        client, [["judge", f'{{"threshold": {threshold}}}']]
+    )
+
+    assert reply["_error"]["code"] == "ValueError"
+    assert "threshold must be" in reply["_error"]["message"]
+    client.evaluate.assert_not_called()
+
 
 # ------------------------------------------------------------------ #
 # insights operation                                                   #
