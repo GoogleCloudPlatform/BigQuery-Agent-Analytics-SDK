@@ -27369,6 +27369,21 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         _, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 5000)
         self.assertLess(dt, 1.0)
 
+  def test_diagnostic_key_after_written_out_escape_is_kept(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    keys = ("error", "status", "type", "provider")
+    for key in (*(f"credential_{k}" for k in keys), "credentialError"):
+      for esc in (r"\n", r"\t", r"\r"):
+        for value in ("invalid_grant", r"\"not found\""):
+          raw = f'{{"log": "boom{esc}{key}: {value}"}}'
+          with self.subTest(raw=raw):
+            self.assertEqual(scrub_sensitive_text(raw), raw)
+        # A secret in the value is still redacted.
+        raw = f"boom{esc}{key}: token=hunter2"
+        with self.subTest(raw=raw):
+          self.assertNotIn("hunter2", scrub_sensitive_text(raw))
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -23152,6 +23152,7 @@ def _redact_path_key_values(text: str) -> str:
         key_m.start() < pos
         or not is_sensitive_key(key)
         or is_sensitive_key(key[1:])
+        or _normalize_key_name(key[1:]) in _SAFE_DIAGNOSTIC_SCALAR_KEYS
     ):
       continue
     span = _path_value_span(text, key_m.end())
