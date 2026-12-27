@@ -995,6 +995,30 @@ class TestEndpoints:
     assert backend.max_output_tokens == 8192
 
   @pytest.mark.parametrize(
+      "client_location, kwargs, url_project",
+      [
+          ("asia-south1", {}, "p"),
+          ("asia-south1", {"project": "other"}, "other"),
+          (None, {"location": "asia-south1"}, "p"),
+          ("US", {"location": "asia-south1"}, "p"),
+          ("US", {}, None),
+          (None, {}, None),
+      ],
+  )
+  def test_endpoint_follows_the_bq_client(
+      self, client_location, kwargs, url_project
+  ):
+    bq = _client(_RecordingHttp(), location=client_location)
+    sql = fj.BigQueryJudgeBackend(bq, **kwargs).query()
+    expected = "gemini-3.8-flash"
+    if url_project:
+      expected = (
+          f"https://aiplatform.googleapis.com/v1/projects/{url_project}"
+          "/locations/global/publishers/google/models/gemini-3.8-flash"
+      )
+    assert f"endpoint => '{expected}'" in sql
+
+  @pytest.mark.parametrize(
       "endpoint", ["p.d.m", "my-proj.ds.partner_model", "example.com:proj.ds.m"]
   )
   def test_remote_models(self, endpoint):

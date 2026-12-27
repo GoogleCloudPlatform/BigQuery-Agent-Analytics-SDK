@@ -994,6 +994,10 @@ class BigQueryJudgeBackend:
     which can sit over a partner or open model of another family. It runs
     through ``ML.GENERATE_TEXT``, and the reference is the model id.
 
+  ``project`` and ``location`` default to those of ``bq_client``. To run
+  in ``asia-south1``, set ``location`` on ``bq_client``: a short Gemini
+  3.x name is then sent as the global Vertex AI URL it needs there.
+
   ``max_output_tokens`` defaults to 8192 for ``AI.GENERATE`` and 4096,
   the most partner and open models take, for a remote model. The
   settings are read-only, since they are validated once and the route
@@ -1043,6 +1047,8 @@ class BigQueryJudgeBackend:
     self._max_request_bytes = _whole_int(max_request_bytes, "max_request_bytes")
     if self._max_request_bytes < 1:
       raise ValueError("max_request_bytes must be at least 1")
+    project = project or getattr(bq_client, "project", None)
+    location = location or getattr(bq_client, "location", None)
     # What AI.GENERATE is sent; model_id stays the name the caller chose.
     self._sql_endpoint = (
         resolve_ai_generate_endpoint(project, self.endpoint, location)
