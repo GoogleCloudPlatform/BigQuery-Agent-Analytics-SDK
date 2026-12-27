@@ -114,15 +114,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session dossier quote boundaries (#1066)** — when `text` exactly matches
   `text_summary`, the dossier aligns it with `content_parts` to preserve
   separate quote ranges for each text part.
-- **Failure judge sizing diagnostics** — sizing error replies include the
-  exception class and installed BigQuery client version.
-- **Failure judge sizing version fallback** — sizing error replies show
-  `unknown` when the BigQuery client version is missing, blank, or a
-  non-string value.
+- **Failure judge sizing diagnostics (#1087)** — sizing error replies include
+  the exception class and installed BigQuery client version, with `unknown`
+  for blank or non-string versions.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
   metadata.
+- **`gm import-dataplex-glossary` skips entry links with blank reference names
+  (#833, #1085)** — Links with an empty or whitespace-only reference name
+  count as skipped in the import summary.
 - **`gm import-dataplex-glossary` fails on malformed entry-link pages
   (#833)** — A `LookupEntryLinks` page whose `entry_links` is present but
   falsy and not a collection (`None`, `0`, `""`) was read as an empty
