@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -228,11 +229,24 @@ def check_unmapped_queries(
   unmapped = sorted(sql_files - mapped_files)
   if not unmapped:
     return 0
-  border = "  " + "*" * 64
+  width = 64
+  border = "  " + "*" * width
   directory_label = _path_label(directory)
-  if directory.is_relative_to(REPOSITORY_ROOT):
-    directory_label += "/"
-  title = ("* ERROR: unmapped SQL files in " + directory_label).ljust(63)
+  separator = "/" if directory.is_relative_to(REPOSITORY_ROOT) else os.sep
+  if not directory_label.endswith(separator):
+    directory_label += separator
+  title = "ERROR: unmapped SQL files in"
+  content_width = width - 3  # Opening "* " and closing "*".
+  if len(title) + 1 + len(directory_label) <= content_width:
+    header_lines = [f"{title} {directory_label}"]
+  else:
+    header_lines = [title] + [
+        directory_label[start : start + content_width]
+        for start in range(0, len(directory_label), content_width)
+    ]
+  header = "\n".join(
+      f"  * {line.ljust(content_width)}*" for line in header_lines
+  )
   body = (
       f"  The .sql file(s) below are missing from {map_names}, so they are\n"
       "  never validated against the dashboard. Do NOT rely on this script to\n"
@@ -240,7 +254,7 @@ def check_unmapped_queries(
       + "".join(f"    - {name}\n" for name in unmapped)
   )
   print(
-      f"\n{border}\n  {title}*\n{border}\n{body}{border}",
+      f"\n{border}\n{header}\n{border}\n{body}{border}",
       file=sys.stderr,
   )
   return len(unmapped)
