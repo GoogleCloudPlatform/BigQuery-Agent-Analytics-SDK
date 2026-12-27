@@ -1288,7 +1288,9 @@ class BigQueryJudgeBackend:
       )
       body = job.to_api_repr()
     except (AttributeError, TypeError) as exc:
-      version = getattr(bigquery, "__version__", "unknown")
+      version = getattr(bigquery, "__version__", None)
+      if not isinstance(version, str) or not version.strip():
+        version = "unknown"
       raise _RequestSizingError(
           "the request size could not be computed with this "
           "google-cloud-bigquery version; it was not sent"

@@ -348,6 +348,21 @@ class TestModelFamily:
     assert d.same_family is None
 
 
+@pytest.mark.parametrize(
+    "given, expected",
+    [
+        ({}, False),
+        ({"context": {}}, False),
+        ({"reference_answer": "42.5"}, True),
+        ({"reference_answer": 0}, True),
+        ({"context": {"scoring_rule": "exact"}}, True),
+    ],
+)
+def test_private_input_is_noted_on_the_diagnosis(given, expected):
+  rows = _sentence_answer_session().rows
+  assert diagnose_failed_session(rows, **given).context_applied is expected
+
+
 class TestPR607Review:
   """Regressions from the review of #607 (#609 items 13 and 14)."""
 

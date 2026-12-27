@@ -695,6 +695,15 @@ class TestStripMarkdownFences:
 
     assert strip_markdown_fences("```json5\n{}\n```") == "{}"
 
+  @pytest.mark.parametrize(
+      "suffix", ["\n```", "```", "```\nNote:\n```py\nx\n```"]
+  )
+  def test_fence_inside_json_string(self, suffix):
+    from bigquery_agent_analytics.utils import strip_markdown_fences
+
+    body = '{"justification": "It \\"ends\\" with ```print(x)``` as asked."}'
+    assert strip_markdown_fences(f"```json\n{body}{suffix}") == body
+
 
 # ------------------------------------------------------------------ #
 # Parse Row Tests                                                      #

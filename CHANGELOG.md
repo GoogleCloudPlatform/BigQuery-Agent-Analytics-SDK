@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Recurring failures under issue IDs that don't change (#1002)** — the new
+  `issue_store` module keeps `SessionDiagnosis` results in BigQuery.
+  `record_diagnoses()` appends them to `agent_issue_evidence`,
+  `create_issue()` stores an issue in `agent_issues`, and the view
+  `agent_issues_summary` shows its first seen, last seen and number of
+  sessions. Issues and failures match on root agent, failure category, rule
+  ID and tool, which is a shared symptom and not a proven cause. A diagnosis
+  that can't match is kept as waiting, or as excluded when the judge excluded
+  the session, with the reason. Evidence text is left out when
+  `diagnose_failed_session()` was given a reference answer or private
+  context, which the new `SessionDiagnosis.context_applied` records, or when
+  the caller passes `context_applied=True`. See `docs/failure_diagnosis.md`.
+
 - **Retained-history error lookup (#1018, #1029, #1037, #1038)** —
   `Client.error_history()` finds an exact error-message substring, optionally
   for one tool, with full session identity and dry-run cost guardrails. A
@@ -103,6 +116,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separate quote ranges for each text part.
 - **Failure judge sizing diagnostics** — sizing error replies include the
   exception class and installed BigQuery client version.
+- **Failure judge sizing version fallback** — sizing error replies show
+  `unknown` when the BigQuery client version is missing, blank, or a
+  non-string value.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
