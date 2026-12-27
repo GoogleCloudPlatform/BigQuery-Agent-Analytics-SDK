@@ -105,6 +105,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   partial insert failure will now fail and hold the checkpoint until
   the insert succeeds. `cleanup_status="delete_failed"` alone (e.g.
   streaming-buffer pinning) remains non-fatal, as before.
+- **`evaluate --evaluator=llm-judge` checks `--threshold` (#961)** — judge
+  scores are on a 0-1 scale, but any threshold was accepted, so
+  `--threshold=-1 --exit-code` passed a session scored 1/10 and exited 0,
+  and `--threshold=7` failed one scored 9/10. A non-finite value or one
+  outside `[0.0, 1.0]` now exits 2 before any query, as in
+  `evalbench-score`.
 - **`EvalValidator` flags non-finite thresholds (#1071)** —
   `check_threshold_consistency` only looked for thresholds of exactly 0.0 or
   1.0, so a `NaN` or infinite threshold (which `EvalTaskDef` accepts) passed
