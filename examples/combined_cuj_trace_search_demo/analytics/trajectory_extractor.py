@@ -21379,6 +21379,13 @@ def _scrub_sensitive_kv_in_text_impl(
     ):
       scan_idx = match_end
       continue
+    if match.group("bare") is None:
+      # ``re.IGNORECASE`` also matches ``\T``, ``\R`` and ``\N`` (``C:\Temp``).
+      # They are not escapes: rescan from the letter, which may start a key. A
+      # letter on its own is no secret key; skipping it keeps ``\T\T\T`` linear.
+      next_ch = text[start + 2 : start + 3]
+      scan_idx = start + (2 if next_ch == "\\" or next_ch.isspace() else 1)
+      continue
     matched_key, conn_text, val_start, nl_count, match_end = (
         _resolve_bare_or_path_kv(text, match)
     )
