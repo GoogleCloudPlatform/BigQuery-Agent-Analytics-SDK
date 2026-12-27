@@ -20,7 +20,9 @@ by the gated smoke tests, not this file.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -157,7 +159,9 @@ def test_read_envelope_quarantines_non_dict_row(tmp_path):
     "content,reason",
     [
         (b"\xff\xfe{}", "corrupt-json"),  # non-UTF-8 bytes
-        (("[" * 10000 + "]" * 10000).encode(), "corrupt-json"),  # over-deep
+        # Over-deep: 1_000_000 reliably raises RecursionError on
+        # 3.10-3.14 (3.14 C recursion is stack-bounded, so 10_000 parses).
+        (("[" * 1_000_000 + "]" * 1_000_000).encode(), "corrupt-json"),
         (b'{"config": {}, "row": {"n": ' + b"1" * 5000 + b"}}", "corrupt-json"),
         (b"null", "invalid-envelope"),
         (b'"x"', "invalid-envelope"),
@@ -239,6 +243,73 @@ def test_drain_once_drains_valid_envelope_behind_poison(tmp_path, monkeypatch):
       (spool_dir / "dead-letter").glob("event-0001.invalid-envelope.json")
   )
   assert len(dead) == 1
+
+
+def test_drain_once_read_oserror_skips_and_drains_valid_behind(
+    tmp_path, monkeypatch
+):
+  from bigquery_agent_analytics_tracing import drain
+
+  spool_dir = tmp_path / "spool"
+  with ensure_private_dir(spool_dir) as spool:
+    _write_envelope(
+        spool.path,
+        "event-0001.json",
+        config={"project_id": "p", "dataset": "d", "table": "t"},
+        row={"event_type": "UNREADABLE"},
+    )
+    _write_envelope(
+        spool.path,
+        "event-0002.json",
+        config={"project_id": "p", "dataset": "d", "table": "t"},
+        row={"event_type": "STATE_DELTA"},
+    )
+
+  real_fdopen = os.fdopen
+  calls = {"n": 0}
+
+  class _Unreadable:
+
+    def __init__(self, fd):
+      self._fd = fd
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      os.close(self._fd)
+      return False
+
+    def read(self, *args):
+      raise OSError(errno.EIO, "simulated read error")
+
+  def _fdopen(fd, *args, **kwargs):
+    calls["n"] += 1
+    if calls["n"] == 1:
+      return _Unreadable(fd)
+    return real_fdopen(fd, *args, **kwargs)
+
+  monkeypatch.setattr(drain.os, "fdopen", _fdopen)
+
+  written = []
+
+  def _fake_write(**kwargs):
+    written.extend(kwargs["rows"])
+    return True
+
+  monkeypatch.setattr(drain, "_write_batch_insert_rows_json", _fake_write)
+  config = BQAAConfig(
+      project_id="p",
+      dataset="d",
+      spool_dir=str(spool_dir),
+      log_file=str(tmp_path / "bqaa.log"),
+  )
+
+  assert asyncio.run(_drain_once(config, use_storage_api=False)) == 1
+  assert written == [{"event_type": "STATE_DELTA"}]
+  # Skipped, not quarantined/deleted: a later pass can retry it.
+  assert (spool_dir / "event-0001.json").exists()
+  assert not (spool_dir / "event-0002.json").exists()
 
 
 def test_group_envelopes_keys_by_destination_and_writer_label():

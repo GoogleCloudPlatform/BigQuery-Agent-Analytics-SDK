@@ -150,6 +150,8 @@ def _read_envelope(spool: PrivateDir, name: str) -> _Envelope | None:
   try:
     with os.fdopen(fd, encoding="utf-8") as handle:
       data = json.load(handle)
+  except OSError as exc:  # Read error (EIO/ESTALE) on an opened file.
+    raise _SkippedEnvelope(f"{spool.path / name}: {exc}") from exc
   except (ValueError, RecursionError):
     # Corrupt spool entry — dead-letter and move on. ValueError covers
     # JSONDecodeError, UnicodeDecodeError (non-UTF-8 bytes), and the
