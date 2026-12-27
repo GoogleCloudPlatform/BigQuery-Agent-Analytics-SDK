@@ -201,7 +201,9 @@ The categorical results table's `identity_key` depends on the session ID,
 user ID, `root_agent_name` and exact scope. Reuse the resolved identity and
 scope to preserve experiment and custom labels. Omitting `scope` uses
 `TraceScope()`, suitable only for a run with no experiment or labels.
-The packet leaves out the user ID.
+The packet leaves out the user ID. `evaluate_categorical` only populates
+`identity_key` when you supply `per_session_context`. Rows with a null
+key cannot be joined to a packet by that field.
 
 `failure_step` describes the accepted diagnosis. `gap_after_span:2` means
 the failure followed step 2. A bare `gap_after_span` anchors the gap to
@@ -212,8 +214,12 @@ withholds the judge's rationale and the rule's evidence, since either
 can repeat those inputs.
 
 **Both formats can contain customer data.** The packet checks free text
-for whole-token repetitions of known private values, including lines and
-JSON scalar values. It cannot detect paraphrases. Private details supplied
+for repetitions of known private values, including lines, JSON keys and
+scalar values. Only adjacent ASCII letters or adjacent ASCII digits count
+as one token, so a reference of `42.5` matches `42.5mm`. If a reference or
+context was cut short, the packet withholds free text across all examples,
+the issue title and fix notes. It still includes identifiers.
+It cannot detect paraphrases. Private details supplied
 only in the judge's `rubric` or custom `checks` are outside the dossier
 and can still appear in explanations. Review the packet before sharing it.
 Treat quoted values as untrusted data when passing it to an agent.

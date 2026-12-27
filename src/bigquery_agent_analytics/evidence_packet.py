@@ -57,6 +57,12 @@ def _values(dossier: SessionDossier, section: str) -> list[str]:
   ]
 
 
+def _cut_marker(dossier: SessionDossier, section: str) -> Optional[str]:
+  start, end = dossier.sections.get(section, (0, 0))
+  text = dossier.text[start:end]
+  return next((m for m in dossier.cut_markers if m in text), None)
+
+
 def _checked_quote(
     label: JudgeFailureLabel, dossier: SessionDossier
 ) -> tuple[str, str]:
@@ -99,12 +105,8 @@ def _example(example: EvidenceExample) -> dict[str, str]:
     raise ValueError("Diagnosis, dossier and identity must name one session")
 
   question = "\n".join(_values(dossier, "task"))
-  start, end = dossier.sections.get("task", (0, 0))
-  task = dossier.text[start:end]
-  for marker in dossier.cut_markers:
-    if marker in task:
-      question += " " + marker
-      break
+  if marker := _cut_marker(dossier, "task"):
+    question += " " + marker
   label = diagnosis.judge.label if diagnosis.judge else None
   if (
       diagnosis.accepted
@@ -170,6 +172,8 @@ def _private_literals(text: str) -> Iterator[str]:
   while pending:
     value = pending.pop()
     if isinstance(value, dict):
+      # Grouped answers can use customer identifiers as keys.
+      yield from value
       pending.extend(value.values())
     elif isinstance(value, list):
       pending.extend(value)
@@ -192,14 +196,21 @@ def _forms(value: str) -> set[str]:
   } - {""}
 
 
+def _same_token(a: str, b: str) -> bool:
+  """Only join ASCII letters to letters and ASCII digits to digits."""
+  if not (a.isascii() and b.isascii()):
+    return False
+  return (a.isalpha() and b.isalpha()) or (a.isdigit() and b.isdigit())
+
+
 def _contains(text: str, values: set[str]) -> bool:
-  """Match whole tokens, including IDs separated by underscores."""
+  """Keep units and adjacent characters in unsegmented scripts separate."""
   for value in values:
     start = text.find(value)
     while start >= 0:
       end = start + len(value)
-      if (not start or not text[start - 1].isalnum()) and (
-          end == len(text) or not text[end].isalnum()
+      if (not start or not _same_token(text[start - 1], text[start])) and (
+          end == len(text) or not _same_token(text[end - 1], text[end])
       ):
         return True
       start = text.find(value, start + 1)
@@ -212,15 +223,19 @@ def _withhold_repetitions(
   # Check free text across the packet, including other examples.
   users: set[str] = set()
   private: set[str] = set()
+  incomplete = False
   for item in examples:
     if item.identity.user_id:
       users.update(_forms(item.identity.user_id))
     for section in ("reference", "context"):
+      if _cut_marker(item.dossier, section):
+        # Missing text (including JSON members) could recur in any example.
+        incomplete = True
       for text in _values(item.dossier, section):
         for literal in _private_literals(text):
           for part in {literal, *literal.splitlines()}:
             private.update(_forms(part))
-  if not (users or private):
+  if not (users or private or incomplete):
     return
   literals = private | users
   structured = {
@@ -233,7 +248,7 @@ def _withhold_repetitions(
   }
   for fields in sections:
     for key, value in fields.items():
-      if key in structured or value == _MISSING:
+      if key in structured or value in (_MISSING, "withheld"):
         continue
       normalized = _normalized_quote(value).casefold()
       # A numeric answer can be part of an unrelated ID, but composite
@@ -241,7 +256,7 @@ def _withhold_repetitions(
       if key in ("id", "session_id", "span_id", "trace_id"):
         sensitive = normalized in private or _contains(normalized, users)
       else:
-        sensitive = _contains(normalized, literals)
+        sensitive = incomplete or _contains(normalized, literals)
       if sensitive:
         fields[key] = "withheld"
         if "omitted" in fields:

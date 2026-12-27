@@ -288,6 +288,59 @@ def test_short_values_only_match_whole_tokens_and_leave_ids_intact():
   assert packet["fix"]["recommended_fix"] == "withheld"
 
 
+@pytest.mark.parametrize(
+    ("reference", "text"),
+    [
+        ("42.5", "mean=42.5mm"),
+        ("1200", "Total is 1200USD for Q3"),
+        ("東京", "答えは東京です。確認しました"),
+        ("ไทย", "ภาษาไทยครับ"),
+        ("Paris", "Parisian trip to Paris"),
+        ({"alice@acme.com": 912}, "Report for alice@acme.com"),
+    ],
+)
+def test_private_values_in_session_quotes_and_fix_notes(reference, text):
+  session = Session().start().tool("run_code", {}, text)
+  example = _example(
+      session=session, step=1, quote=text, reference_answer=reference
+  )
+  raw, md = build_evidence_packet([example], expected_behavior=text)
+  packet = json.loads(raw)
+  assert packet["examples"][0]["quote"] == "withheld"
+  assert packet["fix"]["expected_behavior"] == "withheld"
+  assert text not in md
+
+
+def test_later_user_id_in_an_earlier_question():
+  first = _example(task="田中太郎さんの雨量は？")
+  second = dataclasses.replace(
+      _example(), identity=TraceIdentity("sess-1", "田中太郎")
+  )
+  raw, md = build_evidence_packet([first, second])
+  row = json.loads(raw)["examples"][0]
+  assert row["question"] == "withheld" and row["omitted"] == "question"
+  assert "田中太郎" not in md
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        {"reference_answer": ["first", "second", "last"]},
+        {"context": {"notes": "A summary that mentions last"}},
+    ],
+)
+def test_cut_private_value_withholds_free_text_across_examples(private):
+  first = _example(task="Return last")
+  second = _example(max_result_chars=16, **private)
+  raw, md = build_evidence_packet([first, second], title="Show last")
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["question"] == row["quote"] == "withheld"
+  assert row["session_id"] == "sess-1"
+  assert packet["issue"]["title"] == "withheld"
+  assert "last" not in raw + md
+
+
 def test_blank_inputs_and_truncated_task():
   raw, _ = build_evidence_packet(
       [_example(task="How many residents?", max_result_chars=8)],
