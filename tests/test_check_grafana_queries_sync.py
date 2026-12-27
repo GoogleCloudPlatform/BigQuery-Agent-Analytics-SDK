@@ -141,6 +141,24 @@ def test_shipped_main_dashboard_copy_passes(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
+def test_query_diff_uses_plain_path_outside_repository(
+    main_dashboard_copy, tmp_path, monkeypatch, capsys
+):
+  _, queries_directory = main_dashboard_copy
+  # Give the checker a sibling root even when --basetemp is in the checkout.
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path / "other_repository")
+  query_path = queries_directory / "overview_totals.sql"
+  query_path.write_text("SELECT 1\n", encoding="utf-8")
+
+  assert check.check_main_dashboard() == 1
+  diff_label = next(
+      line[4:]
+      for line in capsys.readouterr().err.splitlines()
+      if line.startswith("--- ")
+  )
+  assert diff_label == str(query_path)
+
+
 @pytest.mark.parametrize("variable_name", ["agent", "user_id", "session_id"])
 def test_each_variable_needs_its_own_all_branch(
     main_dashboard_copy, variable_name, capsys
