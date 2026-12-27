@@ -146,6 +146,13 @@ DEFAULT_WINDOW = models.Window(
 )
 
 
+def _directory_label(directory: Path) -> str:
+  try:
+    return directory.relative_to(REPOSITORY_ROOT).as_posix()
+  except ValueError:
+    return str(directory)
+
+
 def check_unmapped_canonical_queries(
     directory: Path, mapped_files: set[str]
 ) -> int:
@@ -171,11 +178,7 @@ def check_unmapped_canonical_queries(
   if not unmapped:
     return 0
 
-  try:
-    directory_label = directory.relative_to(REPOSITORY_ROOT).as_posix()
-  except ValueError:
-    directory_label = str(directory)
-
+  directory_label = _directory_label(directory)
   border = "  " + "*" * 64
   title = ("* ERROR: unmapped SQL files in " + directory_label + "/").ljust(63)
   body = (
@@ -663,7 +666,7 @@ def main():
       diff = difflib.unified_diff(
           norm_grafana.splitlines(),
           norm_streamlit.splitlines(),
-          fromfile=f"{QUERIES_DIRECTORY.relative_to(REPOSITORY_ROOT)}/{filename}",
+          fromfile=f"{_directory_label(QUERIES_DIRECTORY)}/{filename}",
           tofile=f"Streamlit ({filename})",
           lineterm="",
       )
