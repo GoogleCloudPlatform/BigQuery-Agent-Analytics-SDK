@@ -1172,6 +1172,52 @@ class TestAllEvaluators:
     )
     assert result.exit_code == 0
 
+  @pytest.mark.parametrize("value", ["-1", "1.1", "7", "nan", "inf", "-inf"])
+  @patch("bigquery_agent_analytics.cli._build_client")
+  def test_llm_judge_rejects_invalid_threshold(self, mock_build, value):
+    """A threshold outside 0-1 must not decide the --exit-code gate."""
+    client = MagicMock()
+    client.evaluate.return_value = _mock_report(10, 10)
+    mock_build.return_value = client
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--evaluator=llm-judge",
+            f"--threshold={value}",
+            "--exit-code",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "Error: --threshold must be a finite value in [0.0, 1.0]" in (
+        result.output
+    )
+    mock_build.assert_not_called()
+
+  @pytest.mark.parametrize("value", ["0.0", "1.0"])
+  @patch("bigquery_agent_analytics.cli._build_client")
+  def test_llm_judge_accepts_boundary_thresholds(self, mock_build, value):
+    client = MagicMock()
+    client.evaluate.return_value = _mock_report(10, 10)
+    mock_build.return_value = client
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--evaluator=llm-judge",
+            f"--threshold={value}",
+        ],
+    )
+    assert result.exit_code == 0
+    judge = client.evaluate.call_args.kwargs["evaluator"]
+    assert [c.threshold for c in judge._criteria] == [float(value)]
+
 
 # ------------------------------------------------------------------ #
 # default thresholds                                                   #
