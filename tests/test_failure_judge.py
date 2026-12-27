@@ -1702,6 +1702,85 @@ class TestIssue609:
     assert sizes == [] and "over max_request_bytes" in result.reason
     assert f"{size} bytes" in result.reason
 
+  @pytest.mark.parametrize("stage", ["batch sizing", "final check"])
+  @pytest.mark.parametrize(
+      "helper", ["_fill_from_default", "_JobReference", "to_api_repr"]
+  )
+  def test_sizing_helper_failure_is_not_sent(self, monkeypatch, stage, helper):
+    from google.cloud import bigquery
+    from google.cloud.bigquery import job as bigquery_job
+
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(
+        _client(http, default_query_job_config=_external_default())
+    )
+    if stage == "final check":
+      size = backend.request_bytes(judge_system_prompt())
+      monkeypatch.setattr(backend, "request_bytes", lambda system: size)
+
+    def incompatible(*args, **kwargs):
+      raise TypeError("incompatible sizing helper")
+
+    cause_name = "TypeError"
+    if helper == "_fill_from_default":
+      owner = next(
+          cls for cls in bigquery.QueryJobConfig.__mro__ if helper in vars(cls)
+      )
+      monkeypatch.delattr(owner, helper)
+      cause_name = "AttributeError"
+    elif helper == "_JobReference":
+      monkeypatch.setattr(bigquery_job, helper, incompatible)
+    else:
+      monkeypatch.setattr(bigquery_job.QueryJob, helper, incompatible)
+
+    dossiers = [_named_dossier(k, k * 3000) for k in "ab"]
+    results = judge_failed_sessions(dossiers, backend, max_attempts=1)
+    assert http.bodies == []
+    assert [result.session_id for result in results] == ["a", "b"]
+    for result in results:
+      assert result.status == "error"
+      assert result.reason == (
+          "the request size could not be computed with this "
+          "google-cloud-bigquery version; it was not sent"
+          f" ({cause_name}; google-cloud-bigquery {bigquery.__version__})"
+      )
+
+  @pytest.mark.parametrize("error_type", [AttributeError, TypeError])
+  def test_request_bytes_chains_sizing_helper_failure(
+      self, monkeypatch, error_type
+  ):
+    from google.cloud.bigquery import job as bigquery_job
+
+    original = error_type("incompatible sizing helper")
+
+    def incompatible(job):
+      raise original
+
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    with pytest.raises(RuntimeError) as caught:
+      backend.request_bytes("system prompt")
+    assert type(caught.value) is fj._RequestSizingError
+    assert caught.value.__cause__ is original
+    assert http.bodies == []
+
+  def test_sizing_helper_value_error_propagates_unchanged(self, monkeypatch):
+    from google.cloud.bigquery import job as bigquery_job
+
+    original = ValueError("unexpected sizing helper failure")
+
+    def unexpected(job):
+      raise original
+
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", unexpected)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    with pytest.raises(ValueError) as caught:
+      backend.complete([fj.JudgeRequest("s", "system prompt", "prompt", {})])
+    assert caught.value is original
+    assert http.bodies == []
+
   def test_batches_split_by_the_body_sent(self):
     dossiers = [_named_dossier(k, k * 3000) for k in "abc"]
 

@@ -69,7 +69,10 @@ the same way on every backend.
     `max_request_bytes`. The body is sized as the client sends it,
     including the client's `default_query_job_config` and the SDK
     labels. A single request over the limit is not sent; it gets an
-    error reply.
+    error reply. If a BigQuery job-construction or serialization helper
+    raises `AttributeError` or `TypeError` during sizing, the affected
+    requests also get an error reply without being sent. The reply includes
+    the exception class name and installed `google-cloud-bigquery` version.
 - **`CallableJudgeBackend`** wraps `fn(system, prompt, output_schema)`
   for a judge outside BigQuery. It returns the text, or
   `(text, model_id)`. The SDK adds no provider dependency.
@@ -98,8 +101,9 @@ the same way on every backend.
   plugin joins the text parts and function response labels with ` | `;
   images and files, including an inline `text/plain` file, are only in
   the parts), the text parts are found in the summary and the labels
-  are outside the ranges; a summary that does not match its parts in
-  exactly one way (code entries, for example) is one value.
+  are outside the ranges. A `text` value that exactly matches `text_summary`
+  is also aligned against `content_parts`. A summary that does not match
+  its parts in exactly one way (code entries, for example) is one value.
 - The task defaults to the user message of the last turn: the run's own
   message, else the last one without an `invocation_id` between the
   previous run and the start of this one, so a message logged without an

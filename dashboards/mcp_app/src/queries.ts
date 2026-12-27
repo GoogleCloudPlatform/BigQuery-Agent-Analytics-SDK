@@ -374,6 +374,54 @@ function stripWindowCols<T extends Record<string, any>>(row: T): T {
   return out as T;
 }
 
+// Code-point string comparison matching BigQuery's UTF-8 ORDER BY (unlike
+// localeCompare, whose ICU collation can invert mixed-case/underscore ties).
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+// Compare nullable strings deterministically: non-null strings ordered by
+// Unicode code point (matching BigQuery UTF-8 ORDER BY), with NULL sorting
+// last so '' and NULL never collide on ties.
+function compareNullableCodePoints(a: string | null | undefined, b: string | null | undefined): number {
+  const aNull = a == null;
+  const bNull = b == null;
+  if (aNull !== bNull) return aNull ? 1 : -1;
+  if (aNull) return 0;
+  return compareCodePoints(a, b!);
+}
+
+export function compareSlowestTool(a: ToolStatRow, b: ToolStatRow): number {
+  return (
+    (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) ||
+    b.total_calls - a.total_calls ||
+    compareNullableCodePoints(a.tool_name, b.tool_name) ||
+    compareNullableCodePoints(a.tool_origin, b.tool_origin)
+  );
+}
+
+export function compareWorstTool(a: ToolStatRow, b: ToolStatRow): number {
+  const rateA = a.total_calls > 0 ? a.failures / a.total_calls : a.fail_rate_pct / 100;
+  const rateB = b.total_calls > 0 ? b.failures / b.total_calls : b.fail_rate_pct / 100;
+  return (
+    rateB - rateA ||
+    b.fail_rate_pct - a.fail_rate_pct ||
+    b.failures - a.failures ||
+    b.total_calls - a.total_calls ||
+    compareNullableCodePoints(a.tool_name, b.tool_name) ||
+    compareNullableCodePoints(a.tool_origin, b.tool_origin)
+  );
+}
+
 // #636: Extract pre-LIMIT window totals carried on row 0 and strip the internal
 // _window_* columns before publishing rows. Falls back to aggregating the rows
 // when given legacy/mock inputs without window columns.
@@ -391,8 +439,10 @@ export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals:
         failures: Number(first._window_total_failures) || 0,
         total_groups: Number(first._window_total_groups) || rows.length,
         slowest_tool: slowestP95 != null ? (first._window_slowest_tool ?? null) : null,
+        slowest_tool_origin: slowestP95 != null ? (first._window_slowest_tool_origin ?? null) : null,
         slowest_p95_ms: slowestP95,
         worst_tool: worstCalls != null ? (first._window_worst_tool ?? null) : null,
+        worst_tool_origin: worstCalls != null ? (first._window_worst_tool_origin ?? null) : null,
         worst_fail_rate_pct: worstRate,
         worst_tool_calls: worstCalls,
       },
@@ -402,11 +452,8 @@ export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals:
   const failures = rows.reduce((a, r) => a + (Number(r.failures) || 0), 0);
   const slowest = [...rows]
     .filter((r) => r.p95_latency_ms != null)
-    .sort((a, b) => (b.p95_latency_ms ?? -Infinity) - (a.p95_latency_ms ?? -Infinity) || b.total_calls - a.total_calls)[0];
-  const rateOf = (r: ToolStatRow): number => (r.total_calls > 0 ? r.failures / r.total_calls : r.fail_rate_pct / 100);
-  const worst = [...rows].sort(
-    (a, b) => rateOf(b) - rateOf(a) || b.fail_rate_pct - a.fail_rate_pct || b.failures - a.failures || b.total_calls - a.total_calls,
-  )[0];
+    .sort(compareSlowestTool)[0];
+  const worst = [...rows].sort(compareWorstTool)[0];
   return {
     rows,
     totals: {
@@ -414,8 +461,10 @@ export function extractToolStats(rawRows: any[]): { rows: ToolStatRow[]; totals:
       failures,
       total_groups: rows.length,
       slowest_tool: slowest?.tool_name ?? null,
+      slowest_tool_origin: slowest?.tool_origin ?? null,
       slowest_p95_ms: slowest?.p95_latency_ms ?? null,
       worst_tool: worst ? (worst.tool_name ?? null) : null,
+      worst_tool_origin: worst ? (worst.tool_origin ?? null) : null,
       worst_fail_rate_pct: worst ? worst.fail_rate_pct : null,
       worst_tool_calls: worst ? worst.total_calls : null,
     },
@@ -627,11 +676,13 @@ export function buildDashboardSql(opts: DashboardSqlOptions): Record<Section, st
       SUM(total_calls) OVER () AS _window_total_calls,
       SUM(failures) OVER () AS _window_total_failures,
       COUNT(*) OVER () AS _window_total_groups,
-      FIRST_VALUE(tool_name) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC) AS _window_slowest_tool,
+      FIRST_VALUE(tool_name) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_slowest_tool,
+      FIRST_VALUE(tool_origin) OVER (ORDER BY p95_latency_ms DESC NULLS LAST, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_slowest_tool_origin,
       MAX(p95_latency_ms) OVER () AS _window_slowest_p95_ms,
-      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC) AS _window_worst_tool,
+      FIRST_VALUE(tool_name) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool,
+      FIRST_VALUE(tool_origin) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool_origin,
       ROUND(MAX(fail_rate_ratio) OVER () * 100, 2) AS _window_worst_fail_rate_pct,
-      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC) AS _window_worst_tool_calls
+      FIRST_VALUE(total_calls) OVER (ORDER BY fail_rate_ratio DESC, failures DESC, total_calls DESC, CASE WHEN tool_name IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_name, '') ASC, CASE WHEN tool_origin IS NULL THEN 1 ELSE 0 END ASC, COALESCE(tool_origin, '') ASC) AS _window_worst_tool_calls
     FROM grouped
     ORDER BY total_calls DESC
     LIMIT 30`,

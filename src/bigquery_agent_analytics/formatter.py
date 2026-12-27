@@ -109,7 +109,10 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
         (len(str(r.get(h, ""))) for r in rows),
         default=0,
     )
-    col_widths[h] = min(max(len(h), max_val), 40)
+    # Values don't widen a column past 40 characters, and each value is cut
+    # to its column width. A longer header widens its column, so the
+    # header, separator and rows stay aligned.
+    col_widths[h] = max(len(h), min(max_val, 40))
 
   header_line = "  ".join(h.ljust(col_widths[h]) for h in headers)
   separator = "  ".join("-" * col_widths[h] for h in headers)

@@ -1235,7 +1235,7 @@ restored_suite = EvalSuite.from_json(open("eval_suite_v2.json").read())
 |-------|-----------------|----------|
 | `check_ambiguity` | Tasks missing both `expected_trajectory` and `expected_response` | warning |
 | `check_balance` | Positive/negative ratio outside 30-70% | warning |
-| `check_threshold_consistency` | Thresholds at exactly 0.0 (always passes) or 1.0 (perfect required) | warning |
+| `check_threshold_consistency` | Thresholds at exactly 0.0 (always passes) or 1.0 (perfect required); a NaN or infinite threshold is an error | warning / error |
 | `check_duplicate_sessions` | Multiple tasks pointing to the same `session_id` | info |
 | `check_saturation` | Tasks at 100% pass rate over recent runs | info |
 

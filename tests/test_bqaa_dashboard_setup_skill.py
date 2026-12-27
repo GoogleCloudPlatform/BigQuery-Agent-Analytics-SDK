@@ -2429,20 +2429,31 @@ def test_doc_accuracy_claims_match_source_contracts():
     ), f"{name} must not blindly default bq mk --dataset location to US"
 
   # 2. MCP App mock fallback triggers on any non-production NODE_ENV and fails
-  #    fast in production when BQAA_PROJECT is unset and BQAA_MOCK !== "1".
+  #    fast in production when BQAA_PROJECT is unset and BQAA_MOCK is not
+  #    explicitly enabled ("1" or "true" via boolEnv).
   mcp_server = (ROOT / "dashboards" / "mcp_app" / "server.ts").read_text(
       encoding="utf-8"
   )
+  assert re.search(
+      r"function boolEnv\(name: string\): boolean\s*\{[^}]*"
+      r'raw === "1" \|\| raw === "true"',
+      mcp_server,
+  ), "Missing boolEnv('1'|'true') helper in dashboards/mcp_app/server.ts"
+  assert re.search(
+      r'^\s*const MOCK_EXPLICIT = boolEnv\("BQAA_MOCK"\);$',
+      mcp_server,
+      re.M,
+  ), "Missing MOCK_EXPLICIT = boolEnv('BQAA_MOCK') in dashboards/mcp_app/server.ts"
   mock_line = re.search(r"^\s*mock:\s*(.+?),\s*$", mcp_server, re.M)
   assert mock_line and re.fullmatch(
-      r'process\.env\.BQAA_MOCK === "1" \|\| \(!process\.env\.BQAA_PROJECT'
+      r"MOCK_EXPLICIT \|\| \(!process\.env\.BQAA_PROJECT"
       r' && process\.env\.NODE_ENV !== "production"\)',
       mock_line.group(1),
   ), f"Unexpected CONFIG.mock rule in dashboards/mcp_app/server.ts: {mock_line}"
   assert re.search(
       r'if\s*\(\s*process\.env\.NODE_ENV === "production"'
       r" && !process\.env\.BQAA_PROJECT"
-      r' && process\.env\.BQAA_MOCK !== "1"\s*\)\s*\{[^}]*process\.exit\(1\)',
+      r" && !MOCK_EXPLICIT\s*\)\s*\{[^}]*process\.exit\(1\)",
       mcp_server,
   ), "Missing production fail-fast process.exit(1) guard in server.ts"
   assert "development mode only" not in skill_text

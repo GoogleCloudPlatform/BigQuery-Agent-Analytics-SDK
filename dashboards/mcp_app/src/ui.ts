@@ -118,7 +118,20 @@ export function toolResultError(result: any): string | null {
 export function validateTraceListRows(rows: unknown): TraceListRow[] {
   if (!Array.isArray(rows)) throw new Error("no trace list in tool result");
   for (const row of rows) {
-    if (!row || typeof row !== "object" || typeof (row as any).trace_id !== "string" || typeof (row as any).start_ts !== "string") {
+    if (!row || typeof row !== "object") {
+      throw new Error("malformed trace row in tool result");
+    }
+    const r = row as Record<string, unknown>;
+    if (
+      typeof r.trace_id !== "string" ||
+      typeof r.start_ts !== "string" ||
+      (r.duration_ms != null && (typeof r.duration_ms !== "number" || !Number.isFinite(r.duration_ms))) ||
+      typeof r.events !== "number" ||
+      !Number.isFinite(r.events) ||
+      typeof r.error_events !== "number" ||
+      !Number.isFinite(r.error_events) ||
+      (r.agents != null && typeof r.agents !== "string")
+    ) {
       throw new Error("malformed trace row in tool result");
     }
   }
@@ -129,6 +142,208 @@ export function extractTraceListRows(result: any): TraceListRow[] {
   const err = toolResultError(result);
   if (err) throw new Error(err);
   return validateTraceListRows(result?.structuredContent?.data);
+}
+
+export function isAuthThrottleMessage(message: string): boolean {
+  return /too many failed (?:authentication|login) attempts/i.test(message);
+}
+
+export function parseRetryAfterSec(retryAfterHeader?: string | null): number | null {
+  const parsed = retryAfterHeader != null ? Number(retryAfterHeader.trim()) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : null;
+}
+
+export function authFailureNote(status: number, bodyError?: string | null, retryAfterHeader?: string | null): string {
+  if (status === 429) {
+    const sec = parseRetryAfterSec(retryAfterHeader);
+    const base = (bodyError ?? "").trim() || "Too many failed authentication attempts.";
+    if (sec != null) {
+      const stem = base.replace(/[\s.—-]*retry shortly[\s.—-]*$/i, "").replace(/[\s.—-]+$/, "");
+      return `${stem || "Too many failed authentication attempts"} — retry in ${sec}s.`;
+    }
+    return /retry/i.test(base) ? base : `${base} Retry shortly.`;
+  }
+  return (bodyError ?? "").trim() || "Invalid token — try again.";
+}
+
+export interface StandaloneAuthOutcome {
+  action: "login" | "banner" | "error" | "stale";
+  note: string;
+}
+
+export interface StandaloneAuthState {
+  authRequired: boolean;
+  authPromptNote: string;
+  pendingAgent: string | undefined;
+  authEpoch: number;
+  authThrottleUntilMs?: number;
+  authThrottleBaseMsg?: string;
+}
+
+export function recordAuthThrottle(
+  state: StandaloneAuthState,
+  detail: string,
+  retryAfter: string | null,
+  now = Date.now(),
+): void {
+  const sec = parseRetryAfterSec(retryAfter);
+  if (sec == null) {
+    if ((state.authThrottleUntilMs ?? 0) <= now) clearAuthThrottle(state);
+    return;
+  }
+  const until = now + sec * 1000;
+  if (until > (state.authThrottleUntilMs ?? 0)) {
+    state.authThrottleUntilMs = until;
+    state.authThrottleBaseMsg = detail;
+  }
+}
+
+export function clearAuthThrottle(state: StandaloneAuthState): void {
+  state.authThrottleUntilMs = 0;
+  state.authThrottleBaseMsg = "";
+}
+
+export function activeAuthThrottleNote(state: StandaloneAuthState, now = Date.now()): string {
+  const until = state.authThrottleUntilMs ?? 0;
+  if (until <= now) return "";
+  const remSec = Math.max(1, Math.ceil((until - now) / 1000));
+  return authFailureNote(429, state.authThrottleBaseMsg, String(remSec));
+}
+
+// Recomputes active throttle countdown guidance and clears expired throttle
+// deadline state (plus any frozen throttle note) as a side effect.
+export function resolveAuthPromptNote(state: StandaloneAuthState, now = Date.now()): string {
+  const active = activeAuthThrottleNote(state, now);
+  if (active) {
+    if (!state.authPromptNote || isAuthThrottleMessage(state.authPromptNote)) {
+      return active;
+    }
+    return state.authPromptNote;
+  }
+  if ((state.authThrottleUntilMs ?? 0) > 0) {
+    if (state.authPromptNote && isAuthThrottleMessage(state.authPromptNote)) {
+      state.authPromptNote = "";
+    }
+    clearAuthThrottle(state);
+  }
+  return state.authPromptNote;
+}
+
+export interface HashAgentResolution {
+  changed: boolean;
+  selectValue?: string;
+  /** Validated destination hash agent to keep after scheduleRefresh() until <select> adopts it. */
+  pendingAgent: string | undefined;
+}
+
+// #636: Compare hash navigation against the active scope (including any
+// pending/in-flight #agent=...), AND preserve a validated unknown destination
+// hash agent even when unchanged so changing another filter (e.g. range)
+// before the first dashboard load finishes never drops `#agent=...`.
+export function resolveHashAgentUpdate(
+  hashAgent: string,
+  activeAgent: string,
+  knownOptions: readonly string[],
+): HashAgentResolution {
+  const validUnknown = hashAgent !== "" && !knownOptions.includes(hashAgent) && hashAgent.length <= 200;
+  if (hashAgent === activeAgent) {
+    return { changed: false, pendingAgent: validUnknown ? hashAgent : undefined };
+  }
+  if (hashAgent === "" || knownOptions.includes(hashAgent)) {
+    return { changed: true, selectValue: hashAgent, pendingAgent: undefined };
+  }
+  if (validUnknown) {
+    return { changed: true, pendingAgent: hashAgent };
+  }
+  return { changed: false, pendingAgent: undefined };
+}
+
+export function canOpenLoginPromptForEpoch(state: StandaloneAuthState, requestAuthEpoch: number): boolean {
+  return requestAuthEpoch === state.authEpoch;
+}
+
+// #636: Shared standalone auth/throttle decision logic so a shared-IP 429 does
+// not wipe an already-loaded dashboard, while initial/stale-cookie 429s prompt
+// with Retry-After guidance and clear cleanly once a subsequent 200 succeeds.
+export function classifyStandaloneAuthFailure(
+  status: number | null,
+  detail: string,
+  retryAfter: string | null,
+  hasLoadedData: boolean,
+): StandaloneAuthOutcome {
+  if (status === 429 && isAuthThrottleMessage(detail)) {
+    const note = authFailureNote(429, detail, retryAfter);
+    return hasLoadedData
+      ? { action: "banner", note: `${note} Cached dashboard panels show previously loaded data.` }
+      : { action: "login", note };
+  }
+  if (status === 401 || (status == null && /\b(?:unauthorized|401)\b/i.test(detail))) {
+    return { action: "login", note: "" };
+  }
+  return { action: "error", note: detail };
+}
+
+// Advances authEpoch on explicit POST /auth/login success so any delayed
+// pre-login 401/429 can never replace the signed-in session or paint a stale
+// Retry-After banner, while preserving pendingAgent for the post-login refresh.
+export function applyStandaloneLoginSuccess(state: StandaloneAuthState): void {
+  state.authRequired = false;
+  state.authPromptNote = "";
+  clearAuthThrottle(state);
+  state.authEpoch++;
+}
+
+// Clears the standalone login gate while preserving pendingAgent (used when a
+// non-dashboard 200 clears an active gate).
+export function applyStandaloneDashboardSuccess(state: StandaloneAuthState): void {
+  if (state.authRequired) state.authEpoch++;
+  state.authRequired = false;
+  state.authPromptNote = "";
+  clearAuthThrottle(state);
+}
+
+// Clears both the login gate and any superseded pendingAgent when an
+// authoritative dashboard payload (host push or completed refresh) is published.
+export function applyAuthoritativeDashboardData(state: StandaloneAuthState): void {
+  if (state.authRequired) state.authEpoch++;
+  state.authRequired = false;
+  state.authPromptNote = "";
+  clearAuthThrottle(state);
+  state.pendingAgent = undefined;
+}
+
+export function applyStandaloneDashboardFailure(
+  state: StandaloneAuthState,
+  status: number | null,
+  detail: string,
+  retryAfter: string | null,
+  hasLoadedData: boolean,
+  pushedAgent: string | undefined,
+  requestAuthEpoch: number = state.authEpoch,
+  now = Date.now(),
+): StandaloneAuthOutcome {
+  const outcome = classifyStandaloneAuthFailure(status, detail, retryAfter, hasLoadedData);
+  if (pushedAgent !== undefined && state.pendingAgent === undefined) {
+    state.pendingAgent = pushedAgent;
+  }
+  if ((outcome.action === "login" || outcome.action === "banner") && !canOpenLoginPromptForEpoch(state, requestAuthEpoch)) {
+    return { action: "stale", note: "" };
+  }
+  if (status === 429 && isAuthThrottleMessage(detail)) {
+    recordAuthThrottle(state, detail, retryAfter, now);
+  }
+  if (outcome.action === "login") {
+    // Recompute any active Retry-After countdown from the deadline and drop it
+    // once expired so concurrent or later 401s never preserve stale guidance.
+    const currentNote = resolveAuthPromptNote(state, now);
+    const liveThrottle = activeAuthThrottleNote(state, now);
+    const preserveNote = state.authRequired && outcome.note === "" && currentNote !== "";
+    state.authRequired = true;
+    const nextNote =
+      isAuthThrottleMessage(outcome.note) && liveThrottle ? liveThrottle : outcome.note;
+    state.authPromptNote = preserveNote ? currentNote : nextNote || liveThrottle;
+  }
+  return outcome;
 }
 
 // ---------------------------------------------------------------- DOM utils
@@ -158,8 +373,9 @@ export function setAgentSelectOptions(select: HTMLSelectElement, agents: string[
     select.appendChild(option);
   }
   if (selected && !agents.includes(selected)) {
-    const pending = el("option", undefined, selected);
+    const pending = el("option", undefined, selected) as HTMLOptionElement;
     pending.value = selected;
+    pending.dataset.pendingAgent = "1";
     select.appendChild(pending);
   }
   select.value = selected;

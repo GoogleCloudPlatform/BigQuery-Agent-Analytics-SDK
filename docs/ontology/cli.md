@@ -265,8 +265,9 @@ gm import-dataplex-glossary <glossary> [--ontology-name <name>]
   project or that project under its other form (ID or number). Only
   then does it list every category and term (all pages) under the
   glossary's canonical resource name. A list page that reports any
-  unreachable location (even a blank entry), or a response page without
-  its `categories` or `terms` field, fails the import
+  unreachable location (even a blank entry), a response page without
+  its `categories` or `terms` field, or a category or term response
+  pager whose pages end with a non-empty page token fails the import
   (`import-api-error`) instead of producing a partial ontology.
 - The glossary becomes the concept scheme: the root `ontology`, named
   after the glossary ID unless `--ontology-name` is given, with
@@ -331,8 +332,11 @@ as before.
   reading them all. Such a term fails the import (`import-api-error`)
   instead of being cut short, because which links a truncated lookup
   returns depends on the service's order; raise the limit to import it.
-  A failed lookup fails the import too, as does one that returns the
-  same page token twice.
+  A failed lookup fails the import too. A response-page token fails
+  the lookup if set to a non-string value or if it repeats. When the
+  pager runs out of pages, a non-empty string token on the final page
+  fails the lookup. If the pager yielded no pages, the check instead
+  rejects only a non-empty string token on the pager itself.
 - `LookupEntryLinks` finds only the links stored in the location it is
   asked about. A `definition` link is stored in its data asset's
   location, and a `synonym` or `related` link in the location of the
@@ -373,9 +377,9 @@ as before.
 - A link of a type that was not requested or is not one of those system
   types, a link without a resource name or without a term of this import
   at either end, a term linked to itself, a `definition` link between two
-  terms, or a link without exactly two entry references is skipped and
-  counted in the summary. Two records of one link with different fields
-  fail the import (`import-validation`).
+  terms, or a link without exactly two entry references with nonblank
+  names is skipped and counted in the summary. Two records of one link
+  with different fields fail the import (`import-validation`).
 - A link-derived annotation is a string when it holds one value and a
   sorted list otherwise, as in `gm import-owl`.
 
@@ -412,8 +416,9 @@ project, location or glossary, or a `GetGlossary` response without a
 resource name or naming another glossary (`import-validation`); a
 Dataplex API, transport, credential, response-decoding or client
 construction failure, a list page with unreachable locations or without
-its items, an unreadable entry-link lookup, or a term with more than
-`--max-links-per-term` entry links in one location
+its items, a category or term response pager whose pages end with a
+non-empty page token, an unreadable entry-link lookup, or a term with
+more than `--max-links-per-term` entry links in one location
 (`import-api-error`); and an unwritable `-o` path or stdout
 (`cli-output-error`). Exit 3 is an unexpected error, including one
 raised while writing the output; with `--json` it is reported as a

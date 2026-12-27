@@ -155,6 +155,18 @@ class TestCheckThresholdConsistency:
     assert len(warnings) == 1
     assert "1.0" in warnings[0].message
 
+  @pytest.mark.parametrize(
+      "threshold", [float("nan"), float("inf"), float("-inf")]
+  )
+  def test_non_finite_threshold_is_an_error(self, threshold):
+    tasks = [_make_task("t1", thresholds={"accuracy": threshold})]
+    warnings = EvalValidator.check_threshold_consistency(tasks)
+    assert len(warnings) == 1
+    assert warnings[0].task_id == "t1"
+    assert warnings[0].check_name == "threshold_consistency"
+    assert warnings[0].severity == "error"
+    assert "not a finite number" in warnings[0].message
+
   def test_normal_threshold(self):
     tasks = [_make_task("t1", thresholds={"accuracy": 0.7})]
     warnings = EvalValidator.check_threshold_consistency(tasks)

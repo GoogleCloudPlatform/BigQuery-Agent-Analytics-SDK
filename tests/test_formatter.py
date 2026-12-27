@@ -146,6 +146,26 @@ class TestFormatTable:
     # Second data row should show value for "b"
     assert "3" in lines[3]
 
+  def test_header_longer_than_value_cap_keeps_columns_aligned(self):
+    long_key = "average_latency_ms_for_successful_tool_calls"  # 44 chars
+    data = [{long_key: 12.5, "agent": "planner"}]
+    lines = format_output(data, "table").split("\n")
+    header, separator, row = lines
+    assert header.startswith(long_key + "  ")
+    assert len(header) == len(separator) == len(row)
+    assert header.index("agent") == row.index("planner")
+
+  def test_long_value_under_a_long_header_is_cut_to_the_header_width(self):
+    long_key = "average_latency_ms_for_successful_tool_calls"  # 44 chars
+    lines = format_output([{long_key: "x" * 60}], "table").split("\n")
+    assert lines[0] == long_key
+    assert lines[1] == "-" * len(long_key)
+    assert lines[2] == "x" * len(long_key)
+
+  def test_long_values_are_still_cut_at_40_characters(self):
+    lines = format_output([{"v": "x" * 60}], "table").split("\n")
+    assert lines[2] == "x" * 40
+
   def test_empty_list(self):
     out = format_output([], "table")
     assert out == "[]"

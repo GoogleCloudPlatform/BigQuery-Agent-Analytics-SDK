@@ -78,6 +78,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`EvalValidator` flags non-finite thresholds (#1071)** —
+  `check_threshold_consistency` only looked for thresholds of exactly 0.0 or
+  1.0, so a `NaN` or infinite threshold (which `EvalTaskDef` accepts) passed
+  validation even though no score can be compared against it. It is now
+  reported with severity `error`.
+- **`--format table` keeps columns aligned with long keys (#1070)** — table
+  columns were capped at 40 characters, but a header longer than that was
+  printed in full, so the header line ran wider than the separator and the
+  rows, and later columns no longer lined up. A long header now widens its
+  column. Values still don't widen a column past 40 characters, and each
+  value is cut to its column width.
+- **`match_golden_qa` skips golden entries without a question (#1069)** — a
+  `golden_qa` entry with no `question` key raised `KeyError`, and one whose
+  question was empty, whitespace-only or not a string was sent to the
+  embedding call. Such entries are now skipped with a warning, session
+  questions use the same check, and the match still reports the right
+  golden entry.
+- **Failure judge request sizing (#1065)** — requests get an error reply
+  without being sent if a BigQuery helper raises `AttributeError` or
+  `TypeError` while building the request body for sizing.
+- **Session dossier quote boundaries (#1066)** — when `text` exactly matches
+  `text_summary`, the dossier aligns it with `content_parts` to preserve
+  separate quote ranges for each text part.
+- **Failure judge sizing diagnostics** — sizing error replies include the
+  exception class and installed BigQuery client version.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
@@ -95,6 +120,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry-link pagers (#833)** — A `LookupEntryLinks` pager that ends with a
   non-empty `next_page_token` now fails the import with the term and
   lookup location instead of emitting a partial ontology.
+
+- **`gm import-dataplex-glossary` fails on prematurely exhausted
+  list pagers** — A category or term response pager whose pages end with
+  a non-empty page token now fails the import instead of emitting a
+  partial ontology.
 
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
