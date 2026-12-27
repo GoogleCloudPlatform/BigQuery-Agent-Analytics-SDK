@@ -206,7 +206,11 @@ def classify_failure(
           contents=prompt,
           config=types.GenerateContentConfig(
               system_instruction=classifier_prompt,
-              temperature=0.1,
+              temperature=(
+                  None
+                  if model_id.rsplit("/", 1)[-1] == "gemini-3.8-flash"
+                  else 0.1
+              ),
               response_mime_type="application/json",
           ),
       )

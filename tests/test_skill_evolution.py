@@ -22,6 +22,8 @@ network calls (the google-genai import is lazy, inside the API functions).
 import json
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 # Make scripts/ importable.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -43,6 +45,65 @@ def _session(category, **extra):
   s = {"metrics": {"response_usefulness": {"category": category}}}
   s.update(extra)
   return s
+
+
+def test_consolidation_retries_change_the_request_without_temperature():
+  import skill_evolution
+
+  base = "---\nname: demo\n---\n## Read\nRead the input.\n## Write\nWrite the output."
+  valid = base + "\nCheck the output."
+  client = Mock()
+  generate = client.models.generate_content
+  generate.side_effect = [
+      SimpleNamespace(text=""),
+      SimpleNamespace(text="Rejected candidate " * 8),
+      SimpleNamespace(text=valid),
+  ]
+  result = skill_evolution._consolidate_once(
+      client, "gemini-3.8-flash", base, ["Add a check"], {}, None
+  )
+  assert result == valid
+  calls = [call.kwargs for call in generate.call_args_list]
+  assert len(calls) == len({c["contents"] for c in calls}) == 3
+  for call in calls:
+    assert call["config"].temperature is None
+    assert base in call["contents"] and "Add a check" in call["contents"]
+    assert "Rejected candidate" not in call["contents"]
+
+
+def test_analyst_and_compaction_sampling_for_default_and_override():
+  import skill_evolution
+
+  for model, expected in [
+      ("publishers/google/models/gemini-3.8-flash", [None, None]),
+      ("gemini-2.5-pro", [0.3, 0.1]),
+  ]:
+    client = Mock()
+    generate = client.models.generate_content
+    generate.return_value.text = "patch"
+    skill_evolution.run_analyst(
+        client, model, "Analyze", _session("unhelpful"), "base"
+    )
+    skill_evolution.run_compaction(client, model, "too long", 5)
+    assert [
+        call.kwargs["config"].temperature for call in generate.call_args_list
+    ] == expected
+
+
+def test_consolidation_preserves_legacy_sampling_and_fallback():
+  import skill_evolution
+
+  client = Mock()
+  generate = client.models.generate_content
+  generate.return_value.text = ""
+  result = skill_evolution._consolidate_once(
+      client, "gemini-2.5-pro", "original", [], {}, None
+  )
+  assert result == "original"
+  assert [
+      round(call.kwargs["config"].temperature, 1)
+      for call in generate.call_args_list
+  ] == [0.2, 0.5, 0.6, 0.9]
 
 
 def test_public_host_contract_exports_stable_surface():
