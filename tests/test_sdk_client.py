@@ -1463,6 +1463,16 @@ class TestDoctor:
     assert isinstance(report["warnings"], list)
     assert "ai_generate" in report
 
+  def test_doctor_reports_current_table_after_reassignment(self):
+    client = Client(
+        "proj", "ds", verify_schema=False, bq_client=_mock_bq_client()
+    )
+    client.project_id = "new-proj"
+    client.dataset_id = "new_ds"
+    client.table_id = "new_events"
+
+    assert client.doctor()["table"] == "new-proj.new_ds.new_events"
+
   def test_doctor_does_not_flag_vertex_endpoint_url_as_legacy(self):
     mock_bq = _mock_bq_client()
     mock_bq.query.return_value.result.return_value = []
