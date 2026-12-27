@@ -27270,14 +27270,43 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out = scrub_sensitive_text("C:\\Temp\\token=" + value)
         self.assertEqual(out, r"C:\Temp\token=[REDACTED]")
 
+    # An allowlisted count key keeps counts only, as in ``C:/Temp/token_count``.
+    for value in ("5", "null", "hunter2abc", "-1", "003", "99999999999"):
+      with self.subTest(count=value):
+        plain = scrub_sensitive_text("C:/Temp/token_count=" + value)
+        out = scrub_sensitive_text("C:\\Temp\\token_count=" + value)
+        self.assertEqual(out, plain.replace("/", "\\"))
+        self.assertEqual("[REDACTED]" in out, value not in ("5", "null"))
+
+    # Some JSON writers escape the equals sign.
+    escaped = r'{"path": "C:\\Temp\\token\u003dhunter2abc"}'
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(escaped)),
+        {"path": r"C:\Temp\token=[REDACTED]"},
+    )
+
+    # The value ends before an escaped newline, a comma and a bracket.
+    for raw in (
+        r"C:\Temp\token=hunter2abc\nstatus=ok",
+        r"C:\Temp\token=hunter2abc, x=1",
+        r"(C:\Temp\token=hunter2abc) x",
+    ):
+      with self.subTest(boundary=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
     # Nested JSON text still parses at every level.
     nested: Any = {"p": r"C:\Temp\token=hunter2abc", "q": 1}
     for _ in range(3):
       nested = {"w": json.dumps(nested)}
-    parsed = json.loads(scrub_sensitive_text(json.dumps(nested)))
-    for _ in range(3):
-      parsed = json.loads(parsed["w"])
-    self.assertEqual(parsed, {"p": r"C:\Temp\token=[REDACTED]", "q": 1})
+    text = json.dumps(nested)
+    # .NET writes a quote inside a JSON string as ``\\u0022``.
+    for raw in (text, text.replace(r"\"", r"\u0022")):
+      with self.subTest(nested=raw):
+        parsed = json.loads(scrub_sensitive_text(raw))
+        for _ in range(3):
+          parsed = json.loads(parsed["w"])
+        self.assertEqual(parsed, {"p": r"C:\Temp\token=[REDACTED]", "q": 1})
 
     # What the scan redacts without this rule must stay redacted.
     for raw in (

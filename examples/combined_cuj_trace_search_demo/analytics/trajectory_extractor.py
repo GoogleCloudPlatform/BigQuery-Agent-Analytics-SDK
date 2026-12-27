@@ -23102,17 +23102,19 @@ def _scrub_text_at_depth(
 
 
 _PATH_KEY_VALUE_RE = re.compile(
-    r"(\\([trn][A-Za-z0-9_-]+)[ \t]*[:=][ \t]*)(?![\[{(])"
-    r"(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']))+"
+    r"(\\([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*)(?![\[{(])"
+    r"(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
 )
 
 
 def _redact_path_key_value(m: re.Match[str]) -> str:
   key = m.group(2)
+  value = m.group(0)[len(m.group(1)) :]
   if (
       is_sensitive_key(key)
       and not is_sensitive_key(key[1:])
-      and _resolve_safe_count_key_spec(key) is None
+      and not _is_numeric_count_scalar(key, value)
+      and not _is_safe_count_bool_or_null_scalar(key, value)
   ):
     return m.group(1) + "[REDACTED]"
   return m.group(0)
