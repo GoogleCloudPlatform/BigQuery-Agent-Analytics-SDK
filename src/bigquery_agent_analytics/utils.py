@@ -35,7 +35,8 @@ def strip_markdown_fences(text: Optional[str]) -> Optional[str]:
   if not text.startswith("```"):
     return text
   text = re.sub(r"^```[a-zA-Z0-9]*\s*\n?", "", text)
-  text = re.sub(r"\n?\s*```[\s\S]*$", "", text)
+  # Cut at the first closing fence, skipping any inside a JSON string.
+  text = re.match(r'(?:"(?:\\.|[^"\\\n])*"|\\.|(?!```)[\s\S])*', text).group()
   return text.strip()
 
 
