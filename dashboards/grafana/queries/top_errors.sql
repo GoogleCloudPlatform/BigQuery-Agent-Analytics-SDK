@@ -1,10 +1,9 @@
 -- Panel: Top error messages (Overview row).
 -- Ranks the distinct error_message strings in the window by how often they
 -- occur, so the loudest failure mode is the first row.
--- Scope: only events carrying a non-NULL error_message. An error event that
--- recorded no message (event_type ending in _ERROR, or UPPER(status) = 'ERROR',
--- with error_message NULL) has no string to group under and is intentionally
--- absent, so these counts are a subset of what Errors over time charts.
+-- Only events with a substantive message are grouped here. Blank and
+-- placeholder messages are excluded, so these counts are a subset of
+-- what Errors over time charts.
 -- No event_type filter: errors arrive as their own event types (LLM_ERROR,
 -- TOOL_ERROR, ...), so honoring a selection like LLM_RESPONSE would report zero
 -- errors when errors did occur — the same exemption errors_over_time.sql makes.
@@ -24,7 +23,7 @@ FROM `${project}.${dataset}.${table}`
 WHERE $__timeFilter(timestamp)
   AND ('___ALL___' IN UNNEST(ARRAY<STRING>${agent:json}) OR agent IN UNNEST(ARRAY<STRING>${agent:json}))
   AND ('___ALL___' IN UNNEST(ARRAY<STRING>${user_id:json}) OR user_id IN UNNEST(ARRAY<STRING>${user_id:json}))
-  AND error_message IS NOT NULL
+  AND COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
   AND ('___ALL___' IN UNNEST(ARRAY<STRING>${session_id:json}) OR session_id IN UNNEST(ARRAY<STRING>${session_id:json}))
 GROUP BY error_message
 HAVING COUNT(*) > 0

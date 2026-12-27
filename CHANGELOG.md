@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboards ignore blank and placeholder error messages (#623)** — the
+  Streamlit and Grafana dashboards counted an `OK` event as an error when its
+  `error_message` was blank or a placeholder such as `null` or `nan`. They now
+  use the same message check as the SDK, so error rates drop where such a
+  message was an event's only error signal, and **Top errors** no longer lists
+  these messages.
 - **`evaluate --evaluator=llm-judge` checks `--threshold` (#961)** — judge
   scores are on a 0-1 scale, but any threshold was accepted, so
   `--threshold=-1 --exit-code` passed a session scored 1/10 and exited 0,
