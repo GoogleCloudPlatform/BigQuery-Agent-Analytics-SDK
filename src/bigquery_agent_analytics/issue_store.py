@@ -30,7 +30,7 @@ cause. See ``docs/failure_diagnosis.md``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
 from datetime import datetime
 from datetime import timezone
@@ -89,6 +89,8 @@ WAITING_TOOL_UNKNOWN = "tool_unknown"
 _SDK_FEATURE = "issue-store"
 # BigQuery recommends at most 500 rows per streaming insert request.
 _INSERT_BATCH_ROWS = 500
+# It refuses a request over 10 MB. The rest is room for the request itself.
+_INSERT_BATCH_BYTES = 9_000_000
 
 _EVIDENCE_DDL = """\
 CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_evidence` (
@@ -347,8 +349,7 @@ def record_diagnoses(
 
   _create_objects(client)
   table = f"{client.project_id}.{client.dataset_id}.{EVIDENCE_TABLE}"
-  for start in range(0, len(rows), _INSERT_BATCH_ROWS):
-    batch = rows[start : start + _INSERT_BATCH_ROWS]
+  for start, batch in _insert_batches(rows):
     errors = client.bq_client.insert_rows_json(
         table, batch, row_ids=[row["evidence_id"] for row in batch]
     )
@@ -419,6 +420,29 @@ def create_issue(
   if job.num_dml_affected_rows == 0:
     logger.info("Issue %s already exists; it was not changed.", issue_id)
   return issue_id
+
+
+def _insert_batches(
+    rows: Sequence[Mapping[str, Any]],
+) -> Iterator[tuple[int, Sequence[Mapping[str, Any]]]]:
+  """Split rows by number and size; yield each batch and its first index.
+
+  A row over the size limit is sent alone, so that BigQuery decides on it.
+  """
+  start = size = 0
+  for index, row in enumerate(rows):
+    # What the client sends for one row, and the separator after it.
+    sent = {"json": row, "insertId": row["evidence_id"]}
+    row_size = len(json.dumps(sent)) + len(", ")
+    if index > start and (
+        index - start == _INSERT_BATCH_ROWS
+        or size + row_size > _INSERT_BATCH_BYTES
+    ):
+      yield start, rows[start:index]
+      start, size = index, 0
+    size += row_size
+  if rows:
+    yield start, rows[start:]
 
 
 def _create_objects(client: Client) -> None:
@@ -601,7 +625,10 @@ def _check_rows(
 def _find_tool(
     diagnosis: SessionDiagnosis, facts: SessionFacts
 ) -> tuple[str, Optional[str], Optional[int]]:
-  """The tool status, tool and row of the step the diagnosis blames."""
+  """The tool status, tool and row of the step the diagnosis blames.
+
+  Only for a diagnosis whose rule and judge agree on the step.
+  """
   rows = {
       i
       for i, span in enumerate(facts.spans)
@@ -613,7 +640,9 @@ def _find_tool(
   }
   if not rows:
     return TOOL_UNKNOWN, None, None
-  if diagnosis.target_kind == TARGET_GAP_AFTER_SPAN:
+  # The rule says whether the step itself is to blame. The judge's answer can
+  # vary between sessions that fail in the same way.
+  if diagnosis.engine.target_kind == TARGET_GAP_AFTER_SPAN:
     # A gap blames no step, whichever step it is anchored on.
     return TOOL_NONE, None, None
   steps = [s for s in facts.steps if s.row in rows or s.end_row in rows]
