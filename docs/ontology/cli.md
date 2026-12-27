@@ -377,9 +377,9 @@ as before.
 - A link of a type that was not requested or is not one of those system
   types, a link without a resource name or without a term of this import
   at either end, a term linked to itself, a `definition` link between two
-  terms, or a link without exactly two entry references is skipped and
-  counted in the summary. Two records of one link with different fields
-  fail the import (`import-validation`).
+  terms, or a link without exactly two entry references with nonblank
+  names is skipped and counted in the summary. Two records of one link
+  with different fields fail the import (`import-validation`).
 - A link-derived annotation is a string when it holds one value and a
   sorted list otherwise, as in `gm import-owl`.
 
