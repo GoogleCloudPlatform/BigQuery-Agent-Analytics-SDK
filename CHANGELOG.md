@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A record of every checked session, clean ones included (#1004)** —
+  `issue_store.record_checked_sessions()` appends one row per checked session
+  to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
+  `excluded` or `not_finished`, with the time of the session and the versions
+  of the check. The view `agent_checked_sessions` counts each session once, by
+  its newest result, so running the check again after a judge outage repairs
+  the record. A failed session without a finished judge is `not_finished`,
+  never `passed`. See `docs/failure_diagnosis.md`.
+
 - **Recurring failures under issue IDs that don't change (#1002)** — the new
   `issue_store` module keeps `SessionDiagnosis` results in BigQuery.
   `record_diagnoses()` appends them to `agent_issue_evidence`,
