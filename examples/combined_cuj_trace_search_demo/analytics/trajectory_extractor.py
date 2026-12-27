@@ -23109,8 +23109,9 @@ _PATH_PLAIN_VALUE_RE = re.compile(
 )
 _PATH_QUOTE_RE = re.compile(r"(?<!\\)(\\*)([\"']|(?<=\\)u0022)")
 # A quote before a delimiter closes the text around the key, no value starts.
+# Group 3 has the backslashes of a written-out delimiter or quote after it.
 _PATH_OPEN_QUOTE_RE = re.compile(
-    _PATH_QUOTE_RE.pattern + r"(?!\\+(?:[trn\"]|u0022)|[\s:,;)}\]])"
+    _PATH_QUOTE_RE.pattern + r"(?![\s:,;)}\]])(?:(?=(\\+)(?:[trn\"]|u0022))|)"
 )
 
 
@@ -23135,6 +23136,8 @@ def _path_value_span(
   run = len(opening.group(1))
   single = opening.group(2) == "'"
   step = key_run & -key_run if single and not run else 1 << run.bit_length()
+  if opening.group(3) and len(opening.group(3)) < 2 * step:
+    return None  # An escaped backslash (2 * step) would start a value.
   for i in range(bisect.bisect(quotes, (opening.end(),)), len(quotes)):
     start, slashes, quote = quotes[i]
     extra = slashes % (2 * step)
@@ -23187,9 +23190,10 @@ def _redact_path_key_values(text: str) -> str:
     if span is None:
       continue
     value = text[span[0] : span[1]]
-    if _is_numeric_count_scalar(
-        key, value
-    ) or _is_safe_count_bool_or_null_scalar(key, value):
+    unquoted = span[0] == key_m.end()
+    if _is_numeric_count_scalar(key, value) or (
+        unquoted and _is_safe_count_bool_or_null_scalar(key, value)
+    ):
       continue
     out.append(text[pos : span[0]] + "[REDACTED]")
     pos = span[1]

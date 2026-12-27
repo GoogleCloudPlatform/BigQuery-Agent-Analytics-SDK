@@ -27339,6 +27339,9 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         (r'"C:\Temp\token=" and "b"', r'"C:\Temp\token=" and "b"'),
         (r'C:\temp\token_count="5"', r'C:\temp\token_count="5"'),
         (r'C:\temp\token_count="a b"', r'C:\temp\token_count="[REDACTED]"'),
+        (r'C:\temp\token_count="null"', r'C:\temp\token_count="[REDACTED]"'),
+        (r"C:\temp\token_count='true'", r"C:\temp\token_count='[REDACTED]'"),
+        (r"C:\temp\token_count=true", r"C:\temp\token_count=true"),
         (r'C:\Temp\token="" next', r'C:\Temp\token="" next'),
         ('"C:\\\\Temp\\\\token="', '"C:\\\\Temp\\\\token="'),
         (r"'C:\Temp\token=' and 'b'", r"'C:\Temp\token=' and 'b'"),
@@ -27363,8 +27366,19 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         # A quote before an escape does not open a value.
         (r'"C:\Temp\token="\nx: "ok"', r'"C:\Temp\token="\nx: "ok"'),
         (r'"C:\Temp\token="\u0022 x: "ok"', r'"C:\Temp\token="\u0022 x: "ok"'),
+        *(
+            (rf'"C:\Temp\token="{end}x: "ok"', rf'"C:\Temp\token="{end}x: "ok"')
+            for end in (",", ";", ")", "}", "]", r"\t", r"\r")
+        ),
         (r'C:\Temp\token="\"q s" x', r'C:\Temp\token="\"q s" x'),
         (r"C:\Temp\token=\'a\\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        # An escaped backslash before the same letters does.
+        (r'C:\Temp\token="\\nas\a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token='\\temp\a b' x", r"C:\Temp\token='[REDACTED]' x"),
+        (r"C:\Temp\token=\'\\\\ra b\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r'C:\Temp\token="\\\"a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="\\u0022a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token='\nas a' x", r"C:\Temp\token='\nas a' x"),
         # A single quote with as many backslashes ends the value. One with fewer
         # may end the string around it, so the value stays.
         (r"C:\Temp\token='it's 2' x", r"C:\Temp\token='[REDACTED]'s 2' x"),
