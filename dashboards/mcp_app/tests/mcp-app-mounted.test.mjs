@@ -983,12 +983,13 @@ test("embedded widget expires when the range duration changes", async (t) => {
   assert.match(env.required.get("foot-note").textContent, /42 KB scanned/);
   assert.ok(view.textContent.includes("Window: last 24 h"));
 
+  // Return to the embedded default so a stale pre-widget duration would keep the widget.
   const newWindow = mockDashboard(
-    new Date("2026-12-19T00:00:00Z"), new Date(end), "hour",
+    new Date("2026-12-15T00:00:00Z"), new Date(end), "hour",
   );
   app.ontoolresult({ structuredContent: { data: newWindow } });
 
-  assert.equal(range.value, "72");
+  assert.equal(range.value, "168");
   assert.equal(view.textContent.includes("Window: last 24 h"), false);
 });
 
