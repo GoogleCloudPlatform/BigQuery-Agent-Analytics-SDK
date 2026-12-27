@@ -236,6 +236,49 @@ def test_structured_reference_is_withheld_in_quotes_and_fix_notes(reference):
   assert "12.5" not in raw and "12.5" not in md
 
 
+def test_schema_words_and_nested_flags_do_not_hide_diagnostic_text():
+  sql = "SELECT mean FROM stats WHERE rain IS NOT NULL AND flag = false"
+  example = _example(
+      session=Session().start().tool("run_code", {}, sql),
+      step=1,
+      quote=sql,
+      reference_answer={"mean": 12.5, "unit": None, "ok": [True, False]},
+  )
+  title = "Wrong mean calculation"
+  fix = "Return true when the mean is valid"
+  raw, _ = build_evidence_packet(
+      [example], title=title, recommended_fix=fix, expected_behavior="Use 12.5"
+  )
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["question"] == "What is the mean rainfall?"
+  assert row["quote"] == sql
+  assert packet["issue"]["title"] == title
+  assert packet["fix"]["recommended_fix"] == fix
+  assert packet["fix"]["expected_behavior"] == "withheld"
+
+
+@pytest.mark.parametrize(
+    ("reference", "detail"),
+    [
+        (True, "Return true"),
+        ({"user42": 10}, "Score for user42"),
+        ({"Ada Lovelace": 10}, "Score for Ada Lovelace"),
+        ({"東京": 10}, "Report for 東京"),
+        ({"payload": '{"secret": "Omega99"}'}, "Target Omega99"),
+        ([json.dumps(["Omega99"])], "Target Omega99"),
+    ],
+)
+def test_boolean_answers_group_keys_and_nested_json_remain_private(
+    reference, detail
+):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=reference)], title=detail
+  )
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert detail not in md
+
+
 def test_repetitions_in_other_examples_and_json_escaped_tool_text():
   secret = 'Say "hello" to Bob'
   first = _example(
@@ -267,6 +310,12 @@ def test_repetitions_in_other_examples_and_json_escaped_tool_text():
         (r'{"total": "\u00a342.5 net"}', "42.5", None),
         ({"rows": "city:\nNew\tYork"}, "New York", None),
         (r'{"city": "name:\nMontr\u00e9al"}', "Montréal", None),
+        ({"rows": "city:\rParis"}, "Paris", None),
+        ({"rows": "total:\x1012.5"}, "12.5", None),
+        (r'{"msg": "\u6771\u4eacis nice"}', "東京", None),
+        (r'{"name": "\u0041lice@acme.com"}', None, "alice@acme.com"),
+        (r'{"msg": "\ud83d\udeb2park"}', "🚲", None),
+        (r'{"path": "C:\\Temp\/\u0041lice"}', r"C:\Temp/Alice", None),
     ],
 )
 def test_private_values_after_json_escapes(result, reference, user):
@@ -399,6 +448,12 @@ def test_cut_private_value_withholds_free_text_across_examples(private):
   row = packet["examples"][0]
   assert row["question"] == row["quote"] == "withheld"
   assert row["session_id"] == "sess-1"
+  for item in packet["examples"]:
+    omitted = item["omitted"].split(", ")
+    assert (
+        omitted.count("judge rationale") == omitted.count("rule evidence") == 1
+    )
+    assert "rationale" not in omitted and "rule_evidence" not in omitted
   assert packet["issue"]["title"] == "withheld"
   assert "last" not in raw + md
 
