@@ -30,6 +30,7 @@ import re
 import sqlite3
 from types import SimpleNamespace
 
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import Client
@@ -144,6 +145,12 @@ def _failed_call(session_id="s1", tool="fetch", **fields):
   for row in session.rows:
     row.update(fields)
   return session.rows
+
+
+def _bigquery_row(row):
+  return bigquery.table.Row(
+      tuple(row.values()), {name: i for i, name in enumerate(row)}
+  )
 
 
 def _judge(**reply):
@@ -719,6 +726,7 @@ class TestRefusals:
           {
               "attributes": {
                   "root_agent_name": "support",
+                  "experiment_id": "exp-1",
                   "custom_tags": {"run": "v2"},
               }
           },
@@ -806,6 +814,45 @@ class TestRefusals:
     for row in session.session_events:
       assert not {"user_id", "attributes", "attributes_type"} & set(row)
     (recorded,) = record_diagnoses(client, [session])
+    assert recorded.match_status == "matchable"
+
+  @pytest.mark.parametrize(
+      "name, fields",
+      [
+          ("session_id", {"session_id": "s2"}),
+          ("user_id", {"user_id": "bob"}),
+          ("root_agent_name", {"attributes": {"root_agent_name": "billing"}}),
+          ("root_agent_name", {"attributes": {}}),
+          ("root_agent_name", {"attributes_type": None}),
+      ],
+  )
+  def test_bigquery_rows_of_another_identity(self, bq, client, name, fields):
+    session = _session()
+    rows = [_bigquery_row(r) for r in session.session_events]
+    rows[1] = _bigquery_row({**session.session_events[1], **fields})
+    with pytest.raises(ValueError, match=f"another {name}"):
+      record_diagnoses(
+          client, [dataclasses.replace(session, session_events=rows)]
+      )
+    assert not bq.queries and not bq.inserts
+
+  @pytest.mark.parametrize(
+      "fields",
+      [
+          {},
+          {
+              "user_id": "alice",
+              "attributes": {"root_agent_name": "support"},
+              "attributes_type": "object",
+          },
+      ],
+  )
+  def test_bigquery_rows_of_the_same_identity_pass(self, client, fields):
+    session = _session()
+    rows = [_bigquery_row({**r, **fields}) for r in session.session_events]
+    (recorded,) = record_diagnoses(
+        client, [dataclasses.replace(session, session_events=rows)]
+    )
     assert recorded.match_status == "matchable"
 
   def test_a_row_without_a_session_id_is_refused(self, bq, client):

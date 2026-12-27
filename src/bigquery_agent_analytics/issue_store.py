@@ -563,6 +563,8 @@ def _check_rows(
   that was not selected, ``user_id`` or ``attributes``, says nothing.
   """
   for row in rows:
+    # `in` on a BigQuery Row looks at its values, not at its columns.
+    row = dict(row)
     attributes = _validated_attributes_object(
         row.get("attributes"),
         sql_type=row.get("attributes_type", _NO_ATTESTATION),
