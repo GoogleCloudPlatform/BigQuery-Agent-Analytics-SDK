@@ -14,6 +14,9 @@ backend calls a model; everything else is offline and deterministic.
 | `failure_judge` | dossiers, a rubric, a backend (BigQuery built in) | a validated `JudgeFailureLabel` per session |
 | `failure_diagnosis` | both | a `SessionDiagnosis`: accepted when both agree |
 
+A fifth module, `issue_store`, stores diagnoses in BigQuery. See
+[Track recurring failures](#track-recurring-failures).
+
 ## Quick start
 
 ```python
@@ -40,7 +43,8 @@ if diagnosis.same_family:
 `label_failed_session_rules` takes them. For many sessions, build the
 dossiers with `dossier_from_events` and call `judge_failed_sessions`
 once; the backend sends them as one batch. Then call `combine_diagnosis`
-per session.
+per session, with `context_applied=True` if you passed a reference answer
+or private context.
 
 ## Backends
 
@@ -227,3 +231,88 @@ both scored:
   after the built-in rules and never replace their primary label; among
   checks, list order is precedence. The notebook's section 5 shows two,
   and a common pitfall.
+
+## Track recurring failures
+
+`issue_store` keeps diagnoses in BigQuery and gives a recurring failure an
+ID that stays the same across runs. It adds two tables and a view to the
+client's dataset:
+
+| Name | Holds |
+| --- | --- |
+| `agent_issue_evidence` | one row per recorded diagnosis; rows are only added |
+| `agent_issues` | one row per issue: ID, matching fields, title, definition |
+| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen` and `session_count` |
+
+```python
+from bigquery_agent_analytics.issue_store import create_issue
+from bigquery_agent_analytics.issue_store import DiagnosedSession
+from bigquery_agent_analytics.issue_store import record_diagnoses
+
+# The resolved trace of the quick start's `rows`. `get_session_trace` and
+# `get_trace_by_selector` set `identity` and `scope`; `get_trace` does not.
+trace = client.get_session_trace(diagnosis.session_id)
+(recorded,) = record_diagnoses(client, [
+    DiagnosedSession(
+        diagnosis,
+        rows,
+        identity=trace.identity,
+        scope=trace.scope,
+        context_applied=True,  # the quick start passes a reference answer
+    )
+])
+if recorded.fields:
+  issue_id = create_issue(client, recorded.fields, title="Fetch gives up")
+else:
+  print(recorded.match_status, recorded.match_reason)
+```
+
+**Four shared fields are a shared symptom, not a proven cause.** An issue
+collects sessions with the same root agent, failure category, rule ID and
+tool. Two different bugs can look alike in all four, so read the sessions
+before treating them as one problem.
+
+- **What can match.** Only a diagnosis that is `accepted` with
+  `anchors_agree` true. The others are stored with `match_status`
+  `waiting` and a `match_reason`: the outcome, `anchors_disagree`,
+  `root_agent_unknown`, `rule_unknown` or `tool_unknown`. Sessions the judge
+  excluded are `excluded`. Few failures match at first; custom `checks`
+  raise that.
+- **The tool.** `tool_status` is `tool` when the failure is on a tool call,
+  and `tool` holds its name. It is `none` when the step is not a tool call,
+  and for every `gap_after_span` diagnosis, since a gap blames no step. It
+  is `unknown`, which never matches, when the rows do not have the step,
+  the call has no tool name, or calls of different tools share its span.
+- **Which session counts.** `identity_key` is the key of
+  `categorical_results`: session ID, user, root agent and scope. Pass the
+  resolved trace's identity and scope. The rows are checked by the rules
+  that resolved the trace, and the call is refused if one belongs to
+  another. A null or empty user or root agent is a value of its own, and
+  `attributes` without a `root_agent_name` means a null one, as in BigQuery.
+  Only a column the rows don't have, `user_id` or `attributes`, is not
+  compared. Rows with neither an experiment
+  nor tags are shared by all runs of the identity. Rows with tags but no
+  experiment belong to a run without an experiment.
+- **Which diagnosis counts.** The one with the latest `diagnosed_at`, then
+  the one stored last. If the newest one is waiting or excluded, the
+  session leaves its issue. `diagnosed_at` defaults to the time of the
+  call, so set it when you record older diagnoses.
+- **Times.** `first_seen` and `last_seen` are failure times, not diagnosis
+  times: when the blamed tool call ended, or the run's last row when no
+  step is blamed. All are stored in UTC, and a row time without a time zone
+  is read as UTC.
+- **Issues.** The ID is a hash of the four fields. The view matches issues
+  with evidence, so a new issue also covers failures recorded before it.
+  Creating an issue again writes nothing and returns the same ID; its
+  title and definition stay as they were. Two calls at the same moment can
+  each store a row for one new issue. The view shows only the first.
+- **Tables and view.** Both functions create them when they are missing and
+  never change them. Drop the view to get a newer SDK version's definition.
+- **Text.** With `context_applied=True` the rule's evidence and the judge's
+  rationale and quote are not stored, because they can repeat the reference
+  answer or private context. `diagnose_failed_session` notes on the
+  diagnosis that it was given either, and `False` does not override that.
+  Set it when you call `combine_diagnosis` yourself, and as well when
+  `task`, `rubric` or `checks` hold private details. Otherwise these
+  columns can hold customer data. Default titles and definitions use only
+  the matching fields; text you pass to `create_issue` is stored as given.

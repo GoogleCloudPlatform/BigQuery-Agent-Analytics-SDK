@@ -98,6 +98,11 @@ MODEL_FAMILIES = (
     ("mistral", ("mistral", "mixtral", "codestral", "ministral")),
     ("xai", ("grok",)),
 )
+# These built-in rules only fire on a reference answer.
+REFERENCE_RULES = frozenset({"FIN-IN-ANSWER", "FIN-SEEN-NOT-REPORTED"})
+# The dossier sections that hold what only the caller knows.
+PRIVATE_SECTIONS = frozenset({"reference", "context"})
+
 _FAMILY_RE = re.compile(
     "|".join(
         rf"(?P<{family}>(?:{'|'.join(prefixes)})(?![a-z]))"
@@ -150,6 +155,9 @@ class SessionDiagnosis:
   is known and the judge's is none of them, and None otherwise (an
   unknown family, no agent model, or no judge). It is a flag for review;
   it does not change ``accepted``.
+
+  ``context_applied`` is True when a reference answer or private context was
+  used, so that the evidence, rationale and quote can repeat it.
   """
 
   session_id: str
@@ -166,6 +174,7 @@ class SessionDiagnosis:
   taxonomy_version: str = TAXONOMY_VERSION
   agent_models: tuple[str, ...] = ()
   same_family: Optional[bool] = None
+  context_applied: bool = False
 
 
 def combine_diagnosis(
@@ -174,12 +183,16 @@ def combine_diagnosis(
     *,
     session_id: Optional[str] = None,
     agent_models: Sequence[str] = (),
+    context_applied: bool = False,
 ) -> SessionDiagnosis:
   """Combine the rules' labels and the judge's result for one session.
 
   ``session_id`` is needed only when neither side has one to give.
   ``agent_models`` (see ``agent_models()``) let the diagnosis flag a judge
-  from the agent's own model family.
+  from the agent's own model family. Set ``context_applied`` when the rules
+  or the judge were given a reference answer or private context; it is also
+  set when a rule that needs a reference answer fired, primary or not, or
+  the judge quoted one of those sections.
 
   Raises:
     ValueError: the labels and the result are about different sessions,
@@ -222,6 +235,15 @@ def combine_diagnosis(
       judge=judge,
       agent_models=tuple(agent_models),
       same_family=_same_family(judge, agent_models),
+      context_applied=(
+          bool(context_applied)
+          or any(label.rule_id in REFERENCE_RULES for label in rule_labels)
+          or (
+              judge is not None
+              and judge.label is not None
+              and judge.label.quote_location in PRIVATE_SECTIONS
+          )
+      ),
   )
   if judge is not None and judge.status == STATUS_EXCLUDED:
     return SessionDiagnosis(outcome=OUTCOME_EXCLUDED, **fields)
@@ -322,4 +344,5 @@ def diagnose_failed_session(
       judge,
       session_id=facts.session_id,
       agent_models=agent_models(facts),
+      context_applied=reference_answer is not None or bool(context),
   )
