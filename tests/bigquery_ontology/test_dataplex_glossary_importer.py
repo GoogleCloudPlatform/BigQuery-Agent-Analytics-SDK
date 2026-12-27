@@ -3659,9 +3659,8 @@ def test_a_term_entry_outside_the_dataplex_group_is_another_entry(
         FakeEntryReference("*"),
         FakeEntryReference("*", "*"),
         FakeEntryReference(f"{_BQ_TABLES}/orders", "*"),
-        FakeEntryReference(""),
     ],
-    ids=["name", "name_and_path", "path", "blank_name"],
+    ids=["name", "name_and_path", "path"],
 )
 def test_masked_link_ends_are_reported_not_imported(masked):
   links = [
@@ -3691,6 +3690,22 @@ def test_masked_link_ends_are_reported_not_imported(masked):
     "link",
     [
         _link("one-end", _SYNONYM, _ref("churn")),
+        _link(
+            "blank-first", _DEFINITION, FakeEntryReference(""), _ref("churn")
+        ),
+        _link("blank-second", _SYNONYM, _ref("churn"), FakeEntryReference("")),
+        _link(
+            "blank-name-masked-path",
+            _DEFINITION,
+            _ref("churn"),
+            FakeEntryReference("", "*"),
+        ),
+        _link(
+            "blank-whitespace",
+            _RELATED,
+            _ref("churn"),
+            FakeEntryReference(" \t "),
+        ),
         _link(
             "three-ends",
             _SYNONYM,
@@ -3749,10 +3764,11 @@ def test_unusable_links_are_skipped_and_counted(link):
   yaml_text, summary = _map_links([link])
 
   assert yaml_text == _map_links([])[0]
+  assert "Entry links not imported because" not in summary
   assert _summary_line(summary, "Entry links skipped") == (
       "Entry links skipped (missing name, type not requested or not supported, "
-      "no imported term at either end, not two distinct entries, or definition "
-      "between two glossary terms): 1"
+      "no imported term at either end, not two distinct named entries, or "
+      "definition between two glossary terms): 1"
   )
   assert _summary_line(summary, "Entry links imported") == (
       "Entry links imported: 0 synonym, 0 related, 0 definition"

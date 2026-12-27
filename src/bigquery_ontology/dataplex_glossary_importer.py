@@ -89,7 +89,7 @@ project; a returned link type naming that project by its number,
   ``dataplex:redacted_entry_links`` and it is counted in the summary.
 * A link of a type that was not requested or is not one of those system
   types, without a term of this import at either end, or without two
-  distinct entry references is skipped and counted in the summary.
+  distinct named entry references is skipped and counted in the summary.
 
 A link-derived annotation is written as a string when it holds one value
 and as a sorted list otherwise, as ``gm import-owl`` writes its SKOS
@@ -879,7 +879,7 @@ def _resolve_link_end(
   ``#<path>`` when it references a path inside the entry.
   """
   name, path = reference
-  if name in ("", _MASKED) or path == _MASKED:
+  if name == _MASKED or path == _MASKED:
     return _LinkEnd(masked=True)
   term_name = _glossary_term_name(name)
   if term_name is not None:
@@ -927,11 +927,11 @@ def _map_entry_links(
   different entry references is an error. A system link type counts as
   the same type whether its project is named by ID (``dataplex-types``)
   or by number (see :func:`_canonical_link_type`). A link of a kind outside
-  ``kinds``, a nameless link, or one without exactly two distinct entry
-  references or without an imported term at either end is skipped and
-  counted. A ``definition`` between two glossary terms is also skipped,
-  even if only one term was imported. Returns the ``skos_exactMatch`` and
-  ``skos_related`` edges.
+  ``kinds``, a nameless link, or one without exactly two distinct named
+  entry references or without an imported term at either end is skipped
+  and counted. A ``definition`` between two glossary terms is also
+  skipped, even if only one term was imported. Returns the
+  ``skos_exactMatch`` and ``skos_related`` edges.
   """
   links: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
   for record in entry_links:
@@ -953,7 +953,11 @@ def _map_entry_links(
   for name in sorted(links):
     link_type, references = links[name]
     kind = _LINK_KINDS.get(link_type)
-    if kind not in kinds or len(references) != 2:
+    if (
+        kind not in kinds
+        or len(references) != 2
+        or any(not entry_name for entry_name, _ in references)
+    ):
       summary.skipped_links += 1
       continue
     first, second = (
@@ -1209,7 +1213,7 @@ def _format_summary(summary: _Summary) -> str:
     lines.append(
         "Entry links skipped (missing name, type not requested or not "
         "supported, no imported term at either end, not two distinct "
-        "entries, or definition between two glossary terms): "
+        "named entries, or definition between two glossary terms): "
         f"{summary.skipped_links}"
     )
   lines.append(
