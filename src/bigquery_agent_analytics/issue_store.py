@@ -641,8 +641,10 @@ def _find_tool(
   if not rows:
     return TOOL_UNKNOWN, None, None
   # The rule says whether the step itself is to blame. The judge's answer can
-  # vary between sessions that fail in the same way.
-  if diagnosis.engine.target_kind == TARGET_GAP_AFTER_SPAN:
+  # vary between sessions that fail in the same way. It is used
+  # only when a diagnosis built by hand has no rule, and that one waits.
+  source = diagnosis if diagnosis.engine is None else diagnosis.engine
+  if source.target_kind == TARGET_GAP_AFTER_SPAN:
     # A gap blames no step, whichever step it is anchored on.
     return TOOL_NONE, None, None
   steps = [s for s in facts.steps if s.row in rows or s.end_row in rows]

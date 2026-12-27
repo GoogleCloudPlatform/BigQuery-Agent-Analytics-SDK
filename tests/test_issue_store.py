@@ -619,6 +619,21 @@ class TestWhatMatches:
     assert recorded[0].match_reason == "rule_unknown"
     assert len(_evidence(bq)) == 2
 
+  @pytest.mark.parametrize("kind", ["span", GAP])
+  def test_an_accepted_diagnosis_without_a_rule_waits(self, bq, client, kind):
+    # Only a diagnosis built by hand can be like this.
+    base = _session("s1")
+    by_hand = dataclasses.replace(base.diagnosis, engine=None, target_kind=kind)
+    assert by_hand.accepted and by_hand.anchors_agree
+    recorded = record_diagnoses(
+        client,
+        [dataclasses.replace(base, diagnosis=by_hand), _session("s2")],
+    )
+    assert [r.match_status for r in recorded] == ["waiting", "matchable"]
+    assert recorded[0].match_reason == "rule_unknown"
+    assert recorded[0].fields is None
+    assert _evidence(bq)[0]["rule_id"] is None
+
   def test_an_excluded_session_is_not_waiting(self, client):
     rows = _shift(_failed_call(), DAY_1)
     diagnosis = diagnose_failed_session(
