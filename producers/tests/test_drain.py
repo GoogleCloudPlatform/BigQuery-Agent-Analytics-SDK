@@ -161,8 +161,20 @@ def test_read_envelope_quarantines_non_dict_row(tmp_path):
         (b"\xff\xfe{}", "corrupt-json"),  # non-UTF-8 bytes
         # Over-deep: 1_000_000 reliably raises RecursionError on
         # 3.10-3.14 (3.14 C recursion is stack-bounded, so 10_000 parses).
-        (("[" * 1_000_000 + "]" * 1_000_000).encode(), "corrupt-json"),
-        (b'{"config": {}, "row": {"n": ' + b"1" * 5000 + b"}}", "corrupt-json"),
+        pytest.param(
+            ("[" * 1_000_000 + "]" * 1_000_000).encode(),
+            "corrupt-json",
+            id="deep-json",
+        ),
+        pytest.param(
+            b'{"config": {}, "row": {"n": ' + b"1" * 5000 + b"}}",
+            "corrupt-json",
+            id="huge-int",
+            marks=pytest.mark.skipif(
+                sys.get_int_max_str_digits() == 0,
+                reason="int digit limit disabled (PYTHONINTMAXSTRDIGITS=0)",
+            ),
+        ),
         (b"null", "invalid-envelope"),
         (b'"x"', "invalid-envelope"),
         (b"123", "invalid-envelope"),
@@ -243,6 +255,8 @@ def test_drain_once_drains_valid_envelope_behind_poison(tmp_path, monkeypatch):
       (spool_dir / "dead-letter").glob("event-0001.invalid-envelope.json")
   )
   assert len(dead) == 1
+  log_text = (tmp_path / "bqaa.log").read_text(encoding="utf-8")
+  assert "quarantined event-0001.json (invalid-envelope)" in log_text
 
 
 def test_drain_once_read_oserror_skips_and_drains_valid_behind(
