@@ -1047,8 +1047,8 @@ class BigQueryJudgeBackend:
     self._max_request_bytes = _whole_int(max_request_bytes, "max_request_bytes")
     if self._max_request_bytes < 1:
       raise ValueError("max_request_bytes must be at least 1")
-    project = project or getattr(bq_client, "project", None)
-    location = location or getattr(bq_client, "location", None)
+    project = _clean(project) or _clean(getattr(bq_client, "project", None))
+    location = _clean(location) or _clean(getattr(bq_client, "location", None))
     # What AI.GENERATE is sent; model_id stays the name the caller chose.
     self._sql_endpoint = (
         resolve_ai_generate_endpoint(project, self.endpoint, location)
