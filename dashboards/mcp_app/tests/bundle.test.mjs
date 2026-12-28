@@ -30,6 +30,14 @@ import { stripPreloadMarkers } from "../vite.config.ts";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bundlePath = path.join(root, "dist", "mcp-app.html");
 
+test("the scope note can wrap at narrow widths", () => {
+  const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8");
+  const narrowScope = css.match(/@media\s*\(max-width:\s*480px\)\s*\{\s*\.scope-note\s*\{([^}]+)\}/)?.[1] ?? "";
+  assert.match(narrowScope, /flex-wrap:\s*wrap;/);
+  assert.match(narrowScope, /white-space:\s*normal;/);
+  assert.match(narrowScope, /overflow:\s*visible;/);
+});
+
 test("stripPreloadMarkers replaces Vite 8 hex-suffixed and bare preload placeholders cleanly", () => {
   const sample =
     'await k4(async()=>({z:e}),__VITE_PRELOAD__77db7e75b2ad8ec256407bb66ed6f610,import.meta.url);' +
