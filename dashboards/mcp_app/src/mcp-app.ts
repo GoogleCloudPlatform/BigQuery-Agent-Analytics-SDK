@@ -2245,6 +2245,7 @@ function renderLoginPrompt(initialNote?: string): void {
   } else {
     authState.authPromptNote = resolveAuthPromptNote(authState);
   }
+  hideTooltip();
   pulseWrapEl.hidden = true;
   footerEl.style.display = "none";
   renderScopeHeader();
