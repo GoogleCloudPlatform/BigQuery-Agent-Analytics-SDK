@@ -66,11 +66,12 @@ Two reasons, both about keeping things simple:
 The shared error predicate is:
 
 ```sql
-ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR'
+COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
+  OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+  OR COALESCE(UPPER(status) = 'ERROR', FALSE)
 ```
 
-`top_errors.sql` keeps only the `error_message IS NOT NULL` arm, since it groups
-by message text.
+`top_errors.sql` groups by message text and excludes blank and placeholder messages.
 
 ## File → panel map
 
@@ -83,7 +84,7 @@ by message text.
 | `events_over_time.sql`         | Events over time (Overview)     | One series per `event_type`.                                              |
 | `errors_over_time.sql`         | Errors over time (Overview)     | Same error predicate, one series per `event_type`.                        |
 | `events_by_agent.sql`          | Events by agent (Overview)      | Raw table, so every event type counts; `agent` is nullable → `unknown`.   |
-| `top_errors.sql`               | Top error messages (Overview)   | Narrowed to non-NULL `error_message`; capped at 50.                       |
+| `top_errors.sql`               | Top error messages (Overview)   | Substantive messages only. Capped at 50.                                |
 | `llm_tokens_over_time.sql`     | Token usage over time (FinOps)  | Typed `adk_llm_responses` view.                                           |
 | `llm_latency_percentiles.sql`  | LLM latency p50 / p95 / TTFT    | `APPROX_QUANTILES`; NULLs preserved.                                      |
 | `tokens_by_model.sql`          | Tokens by model (FinOps)        | `model_version` is response-side; missing → `unknown`.                    |
