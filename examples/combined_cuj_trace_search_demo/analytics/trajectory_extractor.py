@@ -23101,23 +23101,103 @@ def _scrub_text_at_depth(
   return out
 
 
-_PATH_KEY_VALUE_RE = re.compile(
-    r"(\\([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*)(?![\[{(])"
-    r"(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
+_PATH_KEY_RE = re.compile(
+    r"(?<!\\)(\\+)([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*"
+)
+_PATH_PLAIN_VALUE_RE = re.compile(
+    r"(?![\[{(])(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
+)
+_PATH_QUOTE_RE = re.compile(r"(?<!\\)(\\*)([\"']|(?<=\\)u0022)")
+# A quote before a delimiter closes the text around the key, no value starts.
+# Group 3 has the backslashes of a written-out delimiter or quote after it.
+_PATH_OPEN_QUOTE_RE = re.compile(
+    _PATH_QUOTE_RE.pattern + r"(?![\s:,;)}\]])(?:(?=(\\+)(?:[trn\"]|u0022))|)"
 )
 
 
-def _redact_path_key_value(m: re.Match[str]) -> str:
-  key = m.group(2)
-  value = m.group(0)[len(m.group(1)) :]
-  if (
-      is_sensitive_key(key)
-      and not is_sensitive_key(key[1:])
-      and not _is_numeric_count_scalar(key, value)
-      and not _is_safe_count_bool_or_null_scalar(key, value)
-  ):
-    return m.group(1) + "[REDACTED]"
-  return m.group(0)
+def _path_value_span(
+    text: str, pos: int, key_run: int, quotes: list[tuple[int, int, str]]
+) -> tuple[int, int] | None:
+  """Start and end of the value at ``pos``, without its quotes.
+
+  ``key_run`` is the number of backslashes before the key. ``quotes`` has the
+  start, the backslashes and the kind of every quote in ``text``.
+  """
+  if (m := _PATH_PLAIN_VALUE_RE.match(text, pos)) is not None:
+    return m.span()
+  opening = _PATH_OPEN_QUOTE_RE.match(text, pos)
+  if opening is None:
+    return None
+  # Each level of JSON escaping doubles the backslashes, so one backslash of the
+  # value takes ``step`` of them, and an odd number of those escapes a quote.
+  # A double quote shows its level by its own backslashes. A bare single quote
+  # has none, so there the backslashes before the key count: the largest power
+  # of two in their number, as a path may have several (``C:\\\token``).
+  run = len(opening.group(1))
+  single = opening.group(2) == "'"
+  step = key_run & -key_run if single and not run else 1 << run.bit_length()
+  if opening.group(3) and len(opening.group(3)) < 2 * step:
+    return None  # An escaped backslash (2 * step) would start a value.
+  for i in range(bisect.bisect(quotes, (opening.end(),)), len(quotes)):
+    start, slashes, quote = quotes[i]
+    extra = slashes % (2 * step)
+    if single:
+      # Such a quote may end the string around the value. Stopping here also
+      # keeps this linear: the next opening quote with as many backslashes
+      # closes this value, so at most ``slashes + 1`` values pass one quote.
+      if quote != "'" or slashes < run:
+        return None
+      inside = extra != run
+    else:
+      # An escaped quote is one backslash short of ``2 * step``. Written as
+      # \u0022 it is 2, 4, ... short if an inner level wrote it, and ``step``
+      # or ``2 * step`` short if it is plain text of the value.
+      gap = 2 * step - extra
+      inside = (
+          quote == "'"
+          or gap == 1
+          or (quote == "u0022" and gap & (gap - 1) == 0)
+      )
+    if not inside:
+      end = start
+      break
+  else:
+    if single:
+      return None
+    end = len(text)
+  return (opening.end(), end) if end > opening.end() else None
+
+
+def _redact_path_key_values(text: str) -> str:
+  out: list[str] = []
+  pos = 0
+  quotes: list[tuple[int, int, str]] | None = None
+  for key_m in _PATH_KEY_RE.finditer(text):
+    key = key_m.group(2)
+    if (
+        key_m.start() < pos
+        or not is_sensitive_key(key)
+        or is_sensitive_key(key[1:])
+        or _normalize_key_name(key[1:]) in _SAFE_DIAGNOSTIC_SCALAR_KEYS
+    ):
+      continue
+    if quotes is None:
+      quotes = [
+          (m.start(), len(m.group(1)), m.group(2))
+          for m in _PATH_QUOTE_RE.finditer(text)
+      ]
+    span = _path_value_span(text, key_m.end(), len(key_m.group(1)), quotes)
+    if span is None:
+      continue
+    value = text[span[0] : span[1]]
+    unquoted = span[0] == key_m.end()
+    if _is_numeric_count_scalar(key, value) or (
+        unquoted and _is_safe_count_bool_or_null_scalar(key, value)
+    ):
+      continue
+    out.append(text[pos : span[0]] + "[REDACTED]")
+    pos = span[1]
+  return "".join(out) + text[pos:]
 
 
 def _redact_path_keys(value: Any) -> Any:
@@ -23126,7 +23206,7 @@ def _redact_path_keys(value: Any) -> Any:
   Runs on finished output only: inside the scan it could hide a later match.
   """
   if isinstance(value, str):
-    return _PATH_KEY_VALUE_RE.sub(_redact_path_key_value, value)
+    return _redact_path_key_values(value)
   # No comprehensions: before Python 3.12 they halve the nesting depth.
   if isinstance(value, list):
     out_list: list[Any] = []
@@ -23143,6 +23223,9 @@ def _redact_path_keys(value: Any) -> Any:
 
 def scrub_sensitive_text(text: str) -> str:
   """Redacts credential tokens from raw strings while keeping error codes.
+
+  An error code that is itself the value of a secret key
+  (``token: PERMISSION_DENIED``) is redacted like any other value.
 
   Embedded JSON objects/arrays up to 131,072 characters
   (``_MAX_EMBEDDED_JSON_SPAN``) are structurally parsed so key/value scrubbing
