@@ -219,8 +219,8 @@ data held one, instead of **All**. Events with blank values still count under
   choose the sessions listed, and keeps the organization and the time window
   on screen as absolute bounds, so a relative range such as *Last 24 hours* is
   not re-evaluated in the new tab.
-- **Top error messages** only counts errors that carry a message — a subset of
-  **Errors over time**.
+- **Top error messages** excludes blank and placeholder messages, so its counts
+  are a subset of **Errors over time**.
 - **Events by agent** honors **Event Type**; events with no `agent` group under
   `unknown`.
 - **Trace detail** is the heaviest query. Pin a session before widening the

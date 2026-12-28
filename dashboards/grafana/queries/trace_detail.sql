@@ -33,7 +33,7 @@ SELECT
   ) AS model,
   JSON_VALUE(content, '$.tool') AS tool_name,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,
-  error_message,
+  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message,
   trace_id,
   span_id,
   parent_span_id,

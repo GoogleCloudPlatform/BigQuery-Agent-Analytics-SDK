@@ -18,6 +18,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_streamlit_queries_sync
 
+_DISPLAY_ERROR_MESSAGE = (
+    f'IF({check_streamlit_queries_sync.queries.HAS_ERROR_MESSAGE.format(p="")},'
+    " error_message, NULL) AS error_message"
+)
+
 
 def run_check_with_patch(query_filename: str, patched_sql: str):
   original_get_query = check_streamlit_queries_sync.get_streamlit_query
@@ -446,9 +451,9 @@ TOKEN_SUMS = {
         ),
         (
             "tool_errors.sql",
-            "  tool_name,\n  error_message,\n  agent,\n  session_id\n"
+            f"  tool_name,\n  {_DISPLAY_ERROR_MESSAGE},\n  agent,\n  session_id\n"
             "FROM `project.dataset.adk_tool_errors`",
-            "  agent,\n  session_id,\n  tool_name,\n  error_message\n"
+            f"  agent,\n  session_id,\n  tool_name,\n  {_DISPLAY_ERROR_MESSAGE}\n"
             "FROM `project.dataset.adk_tool_errors`",
             "tool_name",
         ),
