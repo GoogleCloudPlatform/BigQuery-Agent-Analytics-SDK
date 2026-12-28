@@ -3308,9 +3308,19 @@ def _load_staging(
       source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
       autodetect=False,
       schema=schema,
+      # Override tolerant client defaults that can drop rows or values.
+      max_bad_records=0,
+      ignore_unknown_values=False,
   )
   job_config = with_sdk_labels(job_config, feature=_IMPORT_FEATURE)
-  client.load_table_from_json(rows, staging_ref, job_config=job_config).result()
+  load_job = client.load_table_from_json(
+      rows, staging_ref, job_config=job_config
+  )
+  load_job.result()
+
+  staged_rows = load_job.output_rows
+  if staged_rows != len(rows):
+    raise RuntimeError(f"staged {staged_rows} of {len(rows)} rows")
 
 
 def _read_source_rows(
