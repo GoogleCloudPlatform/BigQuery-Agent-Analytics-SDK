@@ -33,12 +33,15 @@ from models import Window
 
 _PARAM_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)")
 
-# The canonical error predicate: an event is an error if it carries an
-# error event type, an error message, or an ERROR status.
+# Match the error message arm of the SDK's ERROR_SQL_PREDICATE.
+HAS_ERROR_MESSAGE = (
+    "COALESCE(LOWER(TRIM({p}error_message)) NOT IN "
+    "('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)"
+)
+_ERROR_STATUS = "COALESCE(UPPER({p}status) = 'ERROR', FALSE)"
 _ERROR_PREDICATE = (
-    "ENDS_WITH({p}event_type, '_ERROR')"
-    " OR {p}error_message IS NOT NULL"
-    " OR UPPER({p}status) = 'ERROR'"
+    "COALESCE(ENDS_WITH({p}event_type, '_ERROR'), FALSE)"
+    f" OR {HAS_ERROR_MESSAGE} OR {_ERROR_STATUS}"
 )
 
 # Token counts come from content.usage, which the typed views expose as
@@ -320,8 +323,8 @@ def build_top_errors_sql(
   """Builds the SQL query for the loudest failure modes, ranked by occurrence.
 
   Deliberately narrower than Errors over time: this groups by the message
-  text, so an error that recorded no message has no string to group under
-  and is absent. These counts are a subset of the chart's.
+  text and excludes blank and placeholder messages. Its counts are a subset
+  of the chart's.
 
   Args:
     refs: Validated BigQuery table references.
@@ -341,7 +344,7 @@ SELECT
 FROM {refs.events}
 WHERE {time_bounds(window)}
 {_scope()}
-  AND error_message IS NOT NULL
+  AND {HAS_ERROR_MESSAGE.format(p="")}
 GROUP BY error_message
 HAVING COUNT(*) > 0
 ORDER BY errors DESC
@@ -553,7 +556,7 @@ SELECT
 FROM {refs.view("tool_completions")}
 WHERE {time_bounds(window)}
 {_scope()}
-  AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')
+  AND ({HAS_ERROR_MESSAGE.format(p="")} OR {_ERROR_STATUS.format(p="")})
 ORDER BY timestamp DESC
 LIMIT {int(limit)}
 """.strip()

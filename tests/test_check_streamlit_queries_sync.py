@@ -1,6 +1,7 @@
 """Unit and regression tests for scripts/check_streamlit_queries_sync.py."""
 
 import io
+import os
 from pathlib import Path
 import re
 import shutil
@@ -60,6 +61,33 @@ def test_baseline_check():
   )
   assert cli_res.returncode == 0
   assert expected_msg in cli_res.stdout
+
+
+def test_package_import_does_not_add_scripts_dir_to_sys_path():
+  env = os.environ.copy()
+  env.pop("PYTHONPATH", None)
+  env.pop("PYTHONSAFEPATH", None)
+  result = subprocess.run(
+      [
+          sys.executable,
+          "-c",
+          """
+import sys
+
+import scripts.check_streamlit_queries_sync
+
+if sys.argv[1] in sys.path:
+  raise SystemExit(f"scripts/ added to sys.path: {sys.path}")
+""",
+          str(SCRIPTS_DIR),
+      ],
+      cwd=REPOSITORY_ROOT,
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.skipif(
@@ -147,6 +175,45 @@ def grafana_queries_dir(tmp_path):
   queries_dir = tmp_path / "queries"
   shutil.copytree(check_streamlit_queries_sync.QUERIES_DIRECTORY, queries_dir)
   return queries_dir
+
+
+@pytest.mark.parametrize("outside", [True, False], ids=["outside", "root"])
+def test_grafana_query_drift_diff_path(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys, outside
+):
+  filename = "llm_calls_total.sql"
+  original = "COUNTIF(trace_id IS NULL OR span_id IS NULL)"
+  replacement = "COUNTIF(trace_id IS NULL AND span_id IS NULL)"
+  assert original in grafana_llm_sql
+  query_path = grafana_queries_dir / filename
+  query_path.write_text(
+      grafana_llm_sql.replace(original, replacement, 1), encoding="utf-8"
+  )
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      (
+          grafana_queries_dir.parent / "other_repository"
+          if outside
+          else grafana_queries_dir
+      ),
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  assert exc_info.value.code == 1
+  stderr_lines = capsys.readouterr().err.splitlines()
+  error = f"ERROR: Streamlit query {filename} has drifted from Grafana"
+  assert error in stderr_lines
+  assert f"--- {query_path if outside else filename}" in stderr_lines
+  assert any(
+      line.startswith("-") and replacement in line for line in stderr_lines
+  )
+  assert any(line.startswith("+") and original in line for line in stderr_lines)
 
 
 @pytest.mark.parametrize(
@@ -256,12 +323,6 @@ def test_grafana_line_comments_with_block_markers(
       check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
   )
 
-  monkeypatch.setattr(
-      check_streamlit_queries_sync,
-      "REPOSITORY_ROOT",
-      grafana_queries_dir.parent,
-  )
-
   with pytest.raises(SystemExit) as exc_info:
     check_streamlit_queries_sync.main()
 
@@ -286,12 +347,6 @@ def test_grafana_duplicate_cost_projection_first_in_select(
   (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
   monkeypatch.setattr(
       check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
-  )
-
-  monkeypatch.setattr(
-      check_streamlit_queries_sync,
-      "REPOSITORY_ROOT",
-      grafana_queries_dir.parent,
   )
 
   with pytest.raises(SystemExit) as exc_info:
@@ -415,6 +470,40 @@ def test_query_drift_detected(filename, old, new, expected_token):
   assert expected_token in stderr
   if "missing required token column" not in expected_token:
     assert "has drifted from Grafana" in stderr
+    queries_label = check_streamlit_queries_sync.QUERIES_DIRECTORY.relative_to(
+        REPOSITORY_ROOT
+    ).as_posix()
+    assert f"--- {queries_label}/{filename}" in stderr.splitlines()
+
+
+@pytest.mark.parametrize("outside", [True, False], ids=["outside", "in_repo"])
+def test_unmapped_query_banner(tmp_path, monkeypatch, capsys, outside):
+  directory = tmp_path / "checkout_of_the_sdk" / "grafana" / "queries"
+  directory.mkdir(parents=True)
+  (directory / "unmapped.sql").write_text("SELECT 1", encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      tmp_path / "other_repository" if outside else directory.parents[1],
+  )
+
+  assert (
+      check_streamlit_queries_sync.check_unmapped_canonical_queries(
+          directory, set()
+      )
+      == 1
+  )
+  lines = capsys.readouterr().err.splitlines()
+  border = "  " + "*" * 64
+  header = lines[2 : lines.index(border, 2)]
+  assert all(len(line) == len(border) and line[-1] == "*" for line in header)
+  text = [line[4:-1].rstrip() for line in header]
+  title = "ERROR: unmapped SQL files in"
+  if outside:
+    assert text[0] == title
+    assert "".join(text[1:]) == str(directory) + os.sep
+  else:
+    assert text == [f"{title} grafana/queries/"]
 
 
 def test_unmapped_and_missing_query_guards(tmp_path):

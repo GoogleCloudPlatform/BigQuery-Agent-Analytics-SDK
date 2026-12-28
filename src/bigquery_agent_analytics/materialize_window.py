@@ -46,14 +46,12 @@ Design contract (per #161):
   with ``event_type = @completion_event_type`` in the
   ``[scan_start, scan_end)`` window. Partition pruning falls out
   automatically because the predicate is on the partition column.
-* **Per-session loop with checkpoint advance**: on each session
-  success, the checkpoint moves to that session's completion
-  timestamp. Partial failure leaves a tight high-water mark for
-  the next run.
-* **At-least-once with idempotent retries**: session-level
-  delete-then-insert in the materializer means re-processing a
-  session is safe; the ``--overlap-minutes`` window re-claims
-  late-arriving events.
+* **Per-session loop with checkpoint advance**: a partial insert
+  failure leaves the checkpoint before the failed session. Later
+  sessions can still land before they age out of the scan window.
+* **At-least-once delivery**: staged batch loads keep newly
+  written graph rows eligible for immediate delete-then-insert
+  on retry. The ``--overlap-minutes`` window reclaims late events.
 * **C2 outcome counts** use the runtime-registry names
   (``compiled_unchanged`` / ``compiled_filtered`` /
   ``fallback_for_event``) — operators reading the JSON report
@@ -226,9 +224,9 @@ class StateRow:
   """Row written to the checkpoint state table.
 
   ``last_completion_at`` is the watermark for the next run's
-  ``compute_scan_start`` lower bound. On partial failure it's the
-  MAX completion timestamp among *successfully* materialized
-  sessions — never advancing past a failure.
+  ``compute_scan_start`` lower bound. On partial failure, only
+  successes strictly before the first failed completion can
+  advance the prior watermark.
 
   ``mode`` identifies the orchestrator mode that wrote the row:
   :data:`STATE_MODE_STEADY` for normal cron-driven advances,
@@ -1955,9 +1953,9 @@ def run_materialize_window(
       endpoint=endpoint,
   )
 
-  # Materialize per session so a single-session failure doesn't
-  # cascade. Checkpoint advances after each success; on failure
-  # we stop, record the failure, and exit non-zero.
+  # A partial insert holds the checkpoint but later sessions still
+  # run. An immediate retry must be able to DELETE their rows, which
+  # BigQuery disallows for rows still in the streaming buffer.
   from .ontology_materializer import OntologyMaterializer
 
   materializer = OntologyMaterializer(
@@ -1966,6 +1964,7 @@ def run_materialize_window(
       dataset_id=dataset_id,
       location=location,
       bq_client=client,
+      write_mode="batch_load",
   )
 
   session_results: list[SessionResult] = []
@@ -2036,7 +2035,8 @@ def run_materialize_window(
       #     content.
       #
       #   * **materialization_failed** — the graph HAD rows but
-      #     every insert returned an error. ``table_statuses``
+      #     some (or every) insert returned an error.
+      #     ``table_statuses``
       #     will have entries with ``rows_attempted > 0`` and
       #     ``insert_status == "insert_failed"``. Common cause:
       #     dataset write-perm regression, streaming-buffer
@@ -2049,7 +2049,7 @@ def run_materialize_window(
       total_rows = sum(int(v) for v in (mat.row_counts or {}).values())
       if total_rows == 0:
         any_attempted = any(
-            int(ts.get("rows_attempted", 0)) > 0
+            int(ts.get("rows_attempted") or 0) > 0
             for ts in table_statuses_dict.values()
         )
         any_insert_failed = any(
@@ -2095,6 +2095,65 @@ def run_materialize_window(
             )
         )
         break
+      # Partial-failure guard. ``total_rows > 0`` only proves
+      # *some* table landed; it does not prove every attempted
+      # table did. A table whose insert did not land lost its
+      # rows; marking such a session ok would advance the
+      # checkpoint past it, so the failed table would only be
+      # retried while the session stays inside the overlap
+      # window (15 min by default) — after that the loss is
+      # permanent and every run reports success. Fail the
+      # session on insert failures only.
+      # ``cleanup_status == "delete_failed"`` alone is NOT a
+      # failure: under streaming-buffer pinning BigQuery refuses
+      # DELETE on recently streamed rows while the insert still
+      # lands every row, and the contract (README + live test)
+      # is that an immediate re-run stays ok. It remains
+      # surfaced in ``table_statuses`` for operators. Tables
+      # with ``rows_attempted == 0`` attempted nothing and
+      # don't count.
+      failed_tables = {
+          name: ts
+          for name, ts in table_statuses_dict.items()
+          if int(ts.get("rows_attempted") or 0) > 0
+          and ts.get("insert_status") != "inserted"
+      }
+      if failed_tables:
+        session_results.append(
+            SessionResult(
+                session_id=session.session_id,
+                ok=False,
+                completion_timestamp=session.completion_timestamp,
+                rows_materialized=dict(mat.row_counts),
+                table_statuses=table_statuses_dict,
+                error_code="materialization_failed",
+                error_detail=(
+                    "session partially materialized but some tables "
+                    "failed: "
+                    + "; ".join(
+                        f"{name}: "
+                        f"rows_attempted={ts.get('rows_attempted')}, "
+                        f"insert_status={ts.get('insert_status')!r}, "
+                        f"cleanup_status={ts.get('cleanup_status')!r}"
+                        for name, ts in sorted(failed_tables.items())
+                    )
+                    + ". The checkpoint does not advance past this "
+                    "session, so it is retried on subsequent runs "
+                    "while it remains inside lookback_hours "
+                    "(backfill runs ignore lookback_hours; re-run "
+                    "the same window). Common causes: dataset "
+                    "write-permission regression on the runtime "
+                    "SA, or schema mismatch the binding-validate "
+                    "pre-flight didn't catch. (Streaming-buffer "
+                    "pinning does not stop inserts; it only "
+                    "reports cleanup_status='delete_failed', "
+                    "which alone is non-fatal.)"
+                ),
+            )
+        )
+        # Holding the checkpoint cannot extend the lookback window.
+        # Still try later sessions while they are in range.
+        continue
       session_results.append(
           SessionResult(
               session_id=session.session_id,
@@ -2117,10 +2176,8 @@ def run_materialize_window(
               ),
           )
       )
-      # Conservative stop: don't try to materialize subsequent
-      # sessions. The checkpoint advances only to the highest
-      # successfully-materialized completion timestamp; next run
-      # picks up here.
+      # Exceptions stop the loop. An earlier partial insert still
+      # bounds checkpoint advancement.
       break
 
   last_success_ts = _max_success_completion(session_results)
@@ -2134,7 +2191,7 @@ def run_materialize_window(
   # happened.
   #
   # The written checkpoint is the **maximum** of the prior
-  # watermark and this run's last successful completion. Picking
+  # watermark and the last success before any failure. Picking
   # whichever value is higher prevents two regressions:
   #
   # * **Overlap rewind.** ``--overlap-minutes`` re-scans events
@@ -2442,10 +2499,20 @@ def _build_manager(
 def _max_success_completion(
     session_results: Sequence[SessionResult],
 ) -> Optional[_dt.datetime]:
-  """MAX completion-timestamp among successfully materialized
-  sessions. ``None`` if there are no successes."""
-  ts = [r.completion_timestamp for r in session_results if r.ok]
-  return max(ts) if ts else None
+  """Latest success strictly before the earliest failed completion."""
+  first_failure = min(
+      (r.completion_timestamp for r in session_results if not r.ok),
+      default=None,
+  )
+  return max(
+      (
+          r.completion_timestamp
+          for r in session_results
+          if r.ok
+          and (first_failure is None or r.completion_timestamp < first_failure)
+      ),
+      default=None,
+  )
 
 
 # Precedence for aggregating per-session ``cleanup_status`` and

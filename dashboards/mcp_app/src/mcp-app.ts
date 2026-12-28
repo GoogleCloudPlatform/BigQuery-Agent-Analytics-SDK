@@ -1654,15 +1654,16 @@ function formatWindowLabel(hours: number | null): string {
   return windowScopeText(hours);
 }
 
-function dashboardWindowHours(d: DashboardData): number {
-  return Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+function dashboardWindowHours(d: DashboardData): number | null {
+  const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+  return Number.isInteger(hours) && hours > 0 ? hours : null;
 }
 
 function dashboardScopeStale(): boolean {
   if (!data) return false;
   const dataHours = dashboardWindowHours(data);
   const dataAgent = data.meta.agent ?? "";
-  return currentQueryHours() !== dataHours || currentAgent() !== dataAgent;
+  return dataHours == null || currentQueryHours() !== dataHours || currentAgent() !== dataAgent;
 }
 
 function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
@@ -2037,14 +2038,19 @@ function renderScopeHeader(): void {
     const dataHours = dashboardWindowHours(data);
     const dataAgent = data.meta.agent ?? "";
     if (dashboardScopeStale()) {
-      const cachedLabel = `cached dashboard panels: ${formatWindowLabel(dataHours)}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
+      // an unknown window cannot show whether the panels are cached or just arrived
+      const windowLabel =
+        dataHours == null
+          ? "dashboard panels: unknown window"
+          : `cached dashboard panels: ${formatWindowLabel(dataHours)}`;
+      const panelsLabel = `${windowLabel}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
       if (currentView === "traces" && !authState.authRequired) {
         const reqLabel = formatWindowLabel(currentQueryHours());
         const reqAgent = currentAgent();
         const tracesPart = reqAgent ? `Traces: ${reqLabel} (${reqAgent})` : `Traces: ${reqLabel}`;
-        scopeEl.appendChild(document.createTextNode(`${tracesPart} · ${cachedLabel}`));
+        scopeEl.appendChild(document.createTextNode(`${tracesPart} · ${panelsLabel}`));
       } else {
-        scopeEl.appendChild(document.createTextNode(cachedLabel));
+        scopeEl.appendChild(document.createTextNode(panelsLabel));
       }
     } else {
       scopeEl.appendChild(document.createTextNode(`${formatWindowLabel(dataHours)} · by ${data.meta.granularity}`));
@@ -2112,14 +2118,16 @@ function setData(d: DashboardData): void {
   if (authState.authRequired) loginDraft = "";
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
-  if (!embedded) serverWindowLearned = true;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = dashboardWindowHours(d);
   // Reflect the data's actual window in the range control, adding an option
   // when the server returns a window outside the built-in presets.
-  selectRangeHours(hours);
+  if (hours != null) {
+    selectRangeHours(hours);
+    if (!embedded) serverWindowLearned = true;
+    if (unresolvedServerDefault) restampServerDefaultTraces(previousAgent, hours, dataAgent);
+  }
   const nextHours = currentHours();
-  if (unresolvedServerDefault) restampServerDefaultTraces(previousAgent, nextHours, dataAgent);
   if (
     nextHours !== previousHours &&
     exploreWindowHours != null &&
@@ -2134,10 +2142,12 @@ function setData(d: DashboardData): void {
         : bytes >= 1e6
           ? `${(bytes / 1e6).toFixed(1)} MB`
           : `${Math.round(bytes / 1e3)} KB`;
+  const updatedAt = new Date(d.meta.end);
   footEl.textContent =
-    `BigQuery Agent Analytics · ${fmtCompact(d.overview.total_events)} events in window · updated ${new Date(
-      d.meta.end,
-    ).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` +
+    `BigQuery Agent Analytics · ${fmtCompact(d.overview.total_events)} events in window` +
+    (Number.isNaN(updatedAt.getTime())
+      ? ""
+      : ` · updated ${updatedAt.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`) +
     (fmtBytes ? ` · ${fmtBytes} scanned${d.meta.cache_hit ? " (cached)" : ""}` : "");
   renderPulse(d);
   // #12: the payload's own scope is authoritative — the selector must show

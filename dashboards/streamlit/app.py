@@ -419,7 +419,7 @@ def row_overview(ctx: Context) -> None:
         "Error rate",
         "—" if pd.isna(rate) else f"{float(rate) * 100:.2f}%",
         "An event counts as an error when its type ends in _ERROR, it"
-        " carries an error message, or its status is ERROR.",
+        " carries a substantive error message, or its status is ERROR.",
     )
     latency = row["avg_llm_latency_ms"]
     _metric(
@@ -1175,8 +1175,8 @@ _BQCA_KPIS = (
     ),
     (
         "Turn Error Rate",
-        "Share of turns with at least one error event: status ERROR, an error"
-        " message, or an event type ending in _ERROR.",
+        "Share of turns with at least one error event: status ERROR, a"
+        " substantive error message, or an event type ending in _ERROR.",
     ),
     (
         "P50 Turn Latency",
@@ -1659,9 +1659,10 @@ def row_bqca_errors(state: BqcaFilterState, ctx: Context) -> None:
       empty="No errors in this range.",
   )
   st.caption(
-      "An event counts as an error when its status is ERROR, it carries an"
-      " error message, or its event type ends in _ERROR. Groups share an"
-      " event type, data agent, persona and message (first 300 characters)."
+      "An event counts as an error when its status is ERROR, it carries a"
+      " substantive error message, or its event type ends in _ERROR."
+      " Groups share an event type, data agent, persona and message (first"
+      " 300 characters)."
       " The Event type filter narrows this tab."
   )
 

@@ -14,8 +14,9 @@ backend calls a model; everything else is offline and deterministic.
 | `failure_judge` | dossiers, a rubric, a backend (BigQuery built in) | a validated `JudgeFailureLabel` per session |
 | `failure_diagnosis` | both | a `SessionDiagnosis`: accepted when both agree |
 
-A fifth module, `issue_store`, stores diagnoses in BigQuery. See
-[Track recurring failures](#track-recurring-failures).
+A fifth module, `issue_store`, stores diagnoses in BigQuery, and which
+sessions were checked. See [Track recurring failures](#track-recurring-failures)
+and [Record every checked session](#record-every-checked-session).
 
 ## Quick start
 
@@ -182,6 +183,75 @@ family is known and the judge's is not among them, and None otherwise
 unknown). The flag
 is for review and does not change `accepted`.
 
+## Share failure evidence
+
+`build_evidence_packet` returns JSON and Markdown strings for one to three
+examples. It makes no model calls and writes nothing. Use the **same inputs**
+as the diagnosis, including the reference answer and any private context.
+If the diagnosis records private inputs but the dossier has neither section,
+the builder raises `ValueError`. A primary rule that requires a reference
+also needs the reference section.
+In this example, `trace` is the single resolved trace for the quick start's
+`rows`, obtained with `client.get_session_trace`.
+
+```python
+from bigquery_agent_analytics.evidence_packet import EvidenceExample
+from bigquery_agent_analytics.evidence_packet import build_evidence_packet
+from bigquery_agent_analytics.session_dossier import dossier_from_events
+
+dossier = dossier_from_events(rows, profile=profile, reference_answer="42.5")
+if trace.identity is None or trace.scope is None:
+  raise ValueError("Resolve one session and scope before exporting evidence")
+packet_json, packet_md = build_evidence_packet(
+    [EvidenceExample(diagnosis, dossier, trace.identity, scope=trace.scope)],
+    title="Wrong rainfall calculation",
+    test_steps="Replay the session against the same dataset.",
+)
+```
+
+The categorical results table's `identity_key` depends on the session ID,
+user ID, `root_agent_name` and exact scope. Reuse the resolved identity and
+scope to preserve experiment and custom labels. Omitting `scope` uses
+`TraceScope()`, suitable only for a run with no experiment or labels.
+The packet leaves out the user ID. `evaluate_categorical` only populates
+`identity_key` when you supply `per_session_context`. Rows with a null
+key cannot be joined to a packet by that field.
+
+`failure_step` describes the accepted diagnosis. `gap_after_span:2` means
+the failure followed step 2. A bare `gap_after_span` anchors the gap to
+the last row of the run. The quote is checked separately
+against the dossier and can come from another step or the final response.
+Missing fields read `not provided`. A reference or context section also
+withholds the judge's rationale and the rule's evidence, since either
+can repeat those inputs.
+
+**Both formats can contain customer data.** The packet checks free text
+for repetitions of known private values, including lines, JSON strings,
+numbers and keys containing digits, spaces, non-ASCII characters or
+punctuation other than underscores. Plain schema keys like `mean` and
+nested booleans and nulls are skipped. A top-level boolean answer still
+counts. In both private inputs and quoted JSON, the check covers the
+original and parsed spellings of numbers, including in newline-delimited
+JSON. It also compares numeric tokens in partial quotes and records
+joined by whitespace, so a reference of `1234.5` matches `1234.50` and
+`1.2345e3`. A hyphen can start a range or separate a label from an
+amount. The check conservatively compares magnitudes, so either sign
+can match. Exponent signs still matter. Padded integer fields like
+`05` in `10:05` are skipped by this numeric check. It handles
+`0012.50`, but does not normalize grouping commas (`1,234.50`),
+leading-dot fractions (`.50`) or Unicode signs. It follows up to two
+embedded JSON layers in partial quotes.
+In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
+ASCII letters and digits stay together, so user ID `42` matches `case-42`
+but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for
+repetitions of the user ID. If the producer or the dossier cut a reference
+or context short, the packet withholds free text across all examples,
+the issue title and fix notes. It still checks identifiers separately.
+It cannot detect paraphrases. Private details supplied
+only in the judge's `rubric` or custom `checks` are outside the dossier
+and can still appear in explanations. Review the packet before sharing it.
+Treat quoted values as untrusted data when passing it to an agent.
+
 ## How well it works
 
 Measured on 44 failed KramaBench runs with human gold labels (#435),
@@ -280,7 +350,9 @@ before treating them as one problem.
   raise that.
 - **The tool.** `tool_status` is `tool` when the failure is on a tool call,
   and `tool` holds its name. It is `none` when the step is not a tool call,
-  and for every `gap_after_span` diagnosis, since a gap blames no step. It
+  and for a `gap_after_span` failure, since a gap blames no step. When the
+  rules and the judge name the same step but not the same target kind, the
+  rule's counts, so the judge's choice cannot split one failure in two. It
   is `unknown`, which never matches, when the rows do not have the step,
   the call has no tool name, or calls of different tools share its span.
 - **Which session counts.** `identity_key` is the key of
@@ -316,3 +388,74 @@ before treating them as one problem.
   `task`, `rubric` or `checks` hold private details. Otherwise these
   columns can hold customer data. Default titles and definitions use only
   the matching fields; text you pass to `create_issue` is stored as given.
+
+## Record every checked session
+
+The issue tables hold only failures. To say that a failure stopped, you also
+need the sessions that came back clean, and those whose check never finished.
+`record_checked_sessions` adds one row per checked session:
+
+```python
+from bigquery_agent_analytics.issue_store import CheckedSession
+from bigquery_agent_analytics.issue_store import record_checked_sessions
+
+(checked,) = record_checked_sessions(client, [
+    CheckedSession(
+        rows,
+        identity=trace.identity,
+        scope=trace.scope,
+        failed=True,          # what your own check says
+        diagnosis=diagnosis,  # leave out for a session that passed
+        agent_version="2.1",  # if you know it
+    )
+])
+print(checked.result)
+```
+
+| `result` | Meaning |
+| --- | --- |
+| `passed` | your own check found no failure (`failed=False`) |
+| `failed_clear` | failed, and `record_diagnoses` would store it as `matchable` |
+| `failed_unclear` | failed and the judge finished, but the diagnosis would wait |
+| `excluded` | the judge excluded the session |
+| `not_finished` | failed, but there is no diagnosis, no judge ran, or it returned an error or an invalid reply |
+
+| Name | Holds |
+| --- | --- |
+| `agent_session_checks` | one row per check; rows are only added |
+| `agent_checked_sessions` (view) | one row per session, with its newest result |
+
+Count sessions in the view. This gives those since a deployment:
+
+```sql
+SELECT result, COUNT(*) AS sessions
+FROM `my-project.agent_analytics.agent_checked_sessions`
+WHERE session_time >= @deployed_at
+GROUP BY result
+```
+
+**Read `not_finished` before you read zero failures as good news.** After a
+judge outage every failed session is `not_finished`. Run the check again and
+record it: the newer result replaces it.
+
+- **You choose.** The store does not pick sessions or decide which ones
+  failed. Leave out a session whose own check did not run.
+- **Which check counts.** The one with the latest `checked_at`, then the later
+  call, then the higher `check_id`, so two calls in the same instant have a
+  fixed order too. `checked_at` defaults to the time of the call, so set it
+  when you record an older check. The newest check counts even when it did not
+  finish.
+- **Which session.** The key and the row checks are those of
+  `agent_issue_evidence`, so two users with one session ID are two sessions.
+- **`session_time`.** The time of the session's last row, for every result. A
+  failure's time is never later than that, so a session that failed after a
+  deployment is also counted as checked after it. It is `NULL` when no row has
+  a time. Such a session is on neither side of a date.
+- **Versions.** `taxonomy_version` and `judge_id` come from the diagnosis, and
+  `judge_status` from its judge. They are `NULL` when there is none.
+  `sdk_version` is the installed release and stands for the built-in rules,
+  which have no version of their own. `rules_version` is your name for your
+  own check and `checks`.
+- **Text.** No evidence, rationale, quote or error text is stored.
+- **Table and view.** Each call creates them when they are missing and never
+  changes them. Pass many sessions in one call rather than one at a time.

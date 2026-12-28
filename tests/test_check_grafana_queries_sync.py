@@ -34,7 +34,9 @@ accepted. They are now rejected and stay rejected here:
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+from pathlib import PureWindowsPath
 import shutil
 
 import pytest
@@ -139,6 +141,142 @@ def _sqlstring_branch(variable_name):
 
 def test_shipped_main_dashboard_copy_passes(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
+
+
+def test_query_diff_uses_plain_path_outside_repository(
+    main_dashboard_copy, tmp_path, monkeypatch, capsys
+):
+  _, queries_directory = main_dashboard_copy
+  # Give the checker a sibling root even when --basetemp is in the checkout.
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path / "other_repository")
+  query_path = queries_directory / "overview_totals.sql"
+  query_path.write_text("SELECT 1\n", encoding="utf-8")
+
+  assert check.check_main_dashboard() == 1
+  diff_label = next(
+      line[4:]
+      for line in capsys.readouterr().err.splitlines()
+      if line.startswith("--- ")
+  )
+  assert diff_label == str(query_path)
+
+
+@pytest.fixture(params=[False, True], ids=["in_repo", "outside_repo"])
+def query_directory_label(request, main_dashboard_copy, tmp_path, monkeypatch):
+  _, directory = main_dashboard_copy
+  if request.param:
+    monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path / "other_repository")
+    directory = directory / ("long_directory_" * 5)
+    directory.mkdir()
+    return directory, str(directory), os.sep
+  return directory, "dashboards/grafana/queries", "/"
+
+
+def test_unmapped_query_banner(query_directory_label, capsys):
+  directory, label, separator = query_directory_label
+  mapped_files = {path.name for path in directory.glob("*.sql")}
+  filename = "unmapped.sql"
+  (directory / filename).write_text("SELECT 1\n", encoding="utf-8")
+
+  assert (
+      check.check_unmapped_queries(directory, mapped_files, "PANEL_QUERIES")
+      == 1
+  )
+  lines = capsys.readouterr().err.splitlines()
+  border = "  " + "*" * 64
+  assert lines[1] == lines[-1] == border
+  header_end = lines.index(border, 2)
+  header = lines[2:header_end]
+  assert all(
+      len(line) == len(border)
+      and line.startswith("  * ")
+      and line.endswith("*")
+      for line in header
+  )
+  title = "ERROR: unmapped SQL files in"
+  if label == "dashboards/grafana/queries":
+    assert header == [f"  * {title} {label}/     *"]
+  else:
+    assert header[0][4:-1].rstrip() == title
+    path_lines = [line[4:-1].rstrip() for line in header[1:]]
+    assert "".join(path_lines) == label + separator
+  assert f"    - {filename}" in lines
+
+
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_wrap_path_breaks_after_separators(separator):
+  long_name = "n" * 25
+  names = ["", "home", "someone", "checkout", long_name, "queries"]
+  label = separator.join(names) + separator
+
+  lines = check.wrap_path(label, separator, 20)
+
+  assert lines == [
+      separator.join(["", "home", "someone", ""]),
+      "checkout" + separator,
+      "n" * 20,
+      separator.join(["n" * 5, "queries", ""]),
+  ]
+  assert "".join(lines) == label
+
+
+def test_wrap_path_at_the_line_width():
+  assert check.wrap_path("n" * 19 + "/q/", "/", 20) == ["n" * 19 + "/", "q/"]
+  assert check.wrap_path("n" * 20 + "/q/", "/", 20) == ["n" * 20, "/q/"]
+
+
+def test_unmapped_query_banner_breaks_after_separators(
+    tmp_path, monkeypatch, capsys
+):
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path)
+  label = "".join(f"directory_{i}/" for i in range(12))
+  directory = tmp_path / label
+  directory.mkdir(parents=True)
+  (directory / "unmapped.sql").write_text("SELECT 1\n", encoding="utf-8")
+
+  assert check.check_unmapped_queries(directory, set(), "PANEL_QUERIES") == 1
+
+  lines = capsys.readouterr().err.splitlines()
+  header = lines[2 : lines.index("  " + "*" * 64, 2)]
+  path_lines = [line[4:-1].rstrip() for line in header[1:]]
+  assert len(path_lines) > 2
+  assert all(line.endswith("/") for line in path_lines)
+  assert "".join(path_lines) == label
+
+
+def test_path_label_for_windows_paths():
+  root = PureWindowsPath("C:/work/sdk")
+
+  assert (
+      check.path_label(root / "dashboards" / "top_errors.sql", root)
+      == "dashboards/top_errors.sql"
+  )
+  assert (
+      check.path_label(PureWindowsPath("D:/other/top_errors.sql"), root)
+      == "D:\\other\\top_errors.sql"
+  )
+
+
+def test_missing_canonical_query_label(query_directory_label, capsys):
+  directory, label, separator = query_directory_label
+  filename = "missing.sql"
+
+  assert check.read_canonical_queries(directory, {filename}) == ({}, 1)
+  assert capsys.readouterr().err.startswith(
+      f"ERROR: cannot read canonical query {label}{separator}{filename}: "
+  )
+
+
+def test_public_demo_query_label(query_directory_label, monkeypatch, capsys):
+  directory, label, separator = query_directory_label
+  monkeypatch.setattr(check, "PUBLIC_DEMO_QUERIES_DIRECTORY", directory)
+  filename = "mutant.sql"
+
+  assert check.check_public_demo_queries({filename: "SELECT 1"}) == 1
+  assert capsys.readouterr().err.startswith(
+      f"ERROR: public demo query {label}{separator}{filename} "
+      "must name every table"
+  )
 
 
 @pytest.mark.parametrize("variable_name", ["agent", "user_id", "session_id"])

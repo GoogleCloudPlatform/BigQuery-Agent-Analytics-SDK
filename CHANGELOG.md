@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A record of every checked session, clean ones included (#1004)** —
+  `issue_store.record_checked_sessions()` appends one row per checked session
+  to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
+  `excluded` or `not_finished`, with the time of the session and the versions
+  of the check. The view `agent_checked_sessions` counts each session once, by
+  its newest result, so running the check again after a judge outage repairs
+  the record. A failed session without a finished judge is `not_finished`,
+  never `passed`. See `docs/failure_diagnosis.md`.
+
 - **Recurring failures under issue IDs that don't change (#1002)** — the new
   `issue_store` module keeps `SessionDiagnosis` results in BigQuery.
   `record_diagnoses()` appends them to `agent_issue_evidence`,
@@ -21,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `diagnose_failed_session()` was given a reference answer or private
   context, which the new `SessionDiagnosis.context_applied` records, or when
   the caller passes `context_applied=True`. See `docs/failure_diagnosis.md`.
+
+- **Compare two groupings of the same sessions (#1011)** —
+  `scripts/compare_groups.py` takes two CSV files, for example a person's
+  groups and the SDK's issues, and prints pairwise precision and recall, the
+  pair counts behind them and the share of sessions in a group. Sessions are
+  matched by `identity_key`. It needs no BigQuery access and calls no model.
+  `scripts/README.md` has the file format and a query that exports the SDK's
+  groups.
 
 - **Retained-history error lookup (#1018, #1029, #1037, #1038)** —
   `Client.error_history()` finds an exact error-message substring, optionally
@@ -91,11 +108,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`summarize_old_context(preserve_recent=0)` summarizes every memory
+  (#1143)** — the list was split with `memories[:-preserve_recent]`, which
+  is empty for 0, so nothing was summarized and every memory came back as
+  recent. It now splits at `len(memories) - preserve_recent`.
+- **Dashboards ignore blank and placeholder error messages (#623)** — the
+  Streamlit and Grafana dashboards counted an `OK` event as an error when its
+  `error_message` was blank or a placeholder such as `null` or `nan`. They now
+  use the same message check as the SDK, so error rates drop where such a
+  message was an event's only error signal, and **Top errors** no longer lists
+  these messages.
+- **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
+  spool file that is valid JSON but the wrong shape (a non-object
+  envelope, `config` or `row`, or non-string destination fields), as
+  well as non-UTF-8, over-deep or huge-integer JSON, is now moved to
+  `dead-letter/` with a log line naming the file and reason, instead of
+  crashing the drainer on every respawn and blocking the valid events
+  behind it. Read errors are still skipped and left in place for a
+  later pass.
+- **`evaluate --evaluator=llm-judge` checks `--threshold` (#961)** — judge
+  scores are on a 0-1 scale, but any threshold was accepted, so
+  `--threshold=-1 --exit-code` passed a session scored 1/10 and exited 0,
+  and `--threshold=7` failed one scored 9/10. A non-finite value or one
+  outside `[0.0, 1.0]` now exits 2 before any query, as in
+  `evalbench-score`.
 - **`EvalValidator` flags non-finite thresholds (#1071)** —
   `check_threshold_consistency` only looked for thresholds of exactly 0.0 or
   1.0, so a `NaN` or infinite threshold (which `EvalTaskDef` accepts) passed
   validation even though no score can be compared against it. It is now
   reported with severity `error`.
+- **Continue materializing later sessions after a partial insert (#1120)** —
+  the window job holds the checkpoint before the first failure and
+  still exits non-zero. It uses staged batch loads so an immediate
+  retry can replace graph rows without waiting for the streaming
+  buffer. Budget one load job per populated table per session.
+- **Partial table insert failure no longer reports `ok=true` (#1115,
+  #1117)** — a materialize-window run where some tables inserted and
+  another table's insert failed used to mark the session ok and advance
+  the checkpoint past it, so the failed table's rows were permanently
+  lost once the session left the overlap window (15 min by
+  default), with every run reporting success. Such a session now reports
+  `materialization_failed` (`ok=false`, CLI exit 1) and the checkpoint
+  is held before it, so it is retried on subsequent runs while it
+  remains inside `lookback_hours` (backfill runs ignore
+  `lookback_hours`; re-run the same window). **Operator-visible
+  behavior change:** runs that previously reported `ok=true` despite a
+  partial insert failure will now fail and hold the checkpoint until
+  the insert succeeds. `cleanup_status="delete_failed"` alone (e.g.
+  streaming-buffer pinning) remains non-fatal, as before.
 - **`--format table` keeps columns aligned with long keys (#1070)** — table
   columns were capped at 40 characters, but a header longer than that was
   printed in full, so the header line ran wider than the separator and the
@@ -108,21 +168,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   embedding call. Such entries are now skipped with a warning, session
   questions use the same check, and the match still reports the right
   golden entry.
+- **`LLMAsJudge` rejects thresholds outside 0-1 (#961)** — judge scores are
+  on a 0-1 scale, but the Python API and the remote function's `judge`
+  operation took any threshold, so `5` or `NaN` could fail a session scored
+  9/10 and `-1` pass one scored 1/10. `LLMAsJudge.add_criterion()` and the
+  pre-built judges now raise `ValueError`, as
+  `PerformanceEvaluator.add_rubric()` does, and the remote function returns
+  it as an `_error` reply.
 - **Failure judge request sizing (#1065)** — requests get an error reply
   without being sent if a BigQuery helper raises `AttributeError` or
   `TypeError` while building the request body for sizing.
 - **Session dossier quote boundaries (#1066)** — when `text` exactly matches
   `text_summary`, the dossier aligns it with `content_parts` to preserve
   separate quote ranges for each text part.
-- **Failure judge sizing diagnostics** — sizing error replies include the
-  exception class and installed BigQuery client version.
-- **Failure judge sizing version fallback** — sizing error replies show
-  `unknown` when the BigQuery client version is missing, blank, or a
-  non-string value.
+- **Failure judge sizing diagnostics (#1087)** — sizing error replies include
+  the exception class and installed BigQuery client version, with `unknown`
+  for missing, blank or non-string versions.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
   metadata.
+- **`gm import-dataplex-glossary` skips entry links with blank reference names
+  (#833, #1085)** — Links with an empty or whitespace-only reference name
+  count as skipped in the import summary.
 - **`gm import-dataplex-glossary` fails on malformed entry-link pages
   (#833)** — A `LookupEntryLinks` page whose `entry_links` is present but
   falsy and not a collection (`None`, `0`, `""`) was read as an empty
