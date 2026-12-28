@@ -693,6 +693,7 @@ class OntologyMaterializer:
 
     Steps:
       1. Load rows into a staging table (``table_ref + '_staging_<hex>'``).
+         Any rejected or missing row fails the table before step 2.
       2. DELETE existing rows for *session_ids* from the target table.
       3. INSERT INTO target FROM staging.
       4. DROP staging table.
@@ -721,6 +722,11 @@ class OntologyMaterializer:
           write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
           autodetect=False,
           schema=schema,
+          # Set these explicitly: an unset option is filled in from the
+          # client's ``default_load_job_config``, and a tolerant default
+          # would drop rows or values without failing the job.
+          max_bad_records=0,
+          ignore_unknown_values=False,
       )
       job_config = with_sdk_labels(job_config, feature="ontology-build")
       load_job = self.bq_client.load_table_from_json(
@@ -729,6 +735,13 @@ class OntologyMaterializer:
           job_config=job_config,
       )
       load_job.result()
+
+      # Keep the existing rows unless every new row was staged.
+      staged_rows = load_job.output_rows
+      if staged_rows != len(rows):
+        raise RuntimeError(
+            f"staged {staged_rows} of {len(rows)} rows; target left unchanged"
+        )
 
       # Step 2: Delete existing rows for session_ids from target.
       cleanup_status = self._delete_for_sessions(table_ref, session_ids)
