@@ -1654,8 +1654,13 @@ function formatWindowLabel(hours: number | null): string {
   return windowScopeText(hours);
 }
 
+// A payload can hold null or a number here, which Date would coerce to a date.
+function timestampMs(value: unknown): number {
+  return typeof value === "string" ? Date.parse(value) : Number.NaN;
+}
+
 function dashboardWindowHours(d: DashboardData): number | null {
-  const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+  const hours = Math.round((timestampMs(d.meta.end) - timestampMs(d.meta.start)) / 3_600_000);
   return Number.isInteger(hours) && hours > 0 ? hours : null;
 }
 
@@ -2038,11 +2043,9 @@ function renderScopeHeader(): void {
     const dataHours = dashboardWindowHours(data);
     const dataAgent = data.meta.agent ?? "";
     if (dashboardScopeStale()) {
-      // an unknown window cannot show whether the panels are cached or just arrived
-      const windowLabel =
-        dataHours == null
-          ? "dashboard panels: unknown window"
-          : `cached dashboard panels: ${formatWindowLabel(dataHours)}`;
+      // an unknown window alone cannot show whether the panels are cached or just arrived
+      const cached = !authState.authRequired && (dataHours != null || refreshFailed);
+      const windowLabel = `${cached ? "cached " : ""}dashboard panels: ${dataHours == null ? "unknown window" : formatWindowLabel(dataHours)}`;
       const panelsLabel = `${windowLabel}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
       if (currentView === "traces" && !authState.authRequired) {
         const reqLabel = formatWindowLabel(currentQueryHours());
@@ -2118,6 +2121,7 @@ function setData(d: DashboardData): void {
   if (authState.authRequired) loginDraft = "";
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
+  refreshFailed = false;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = dashboardWindowHours(d);
   // Reflect the data's actual window in the range control, adding an option
@@ -2142,12 +2146,12 @@ function setData(d: DashboardData): void {
         : bytes >= 1e6
           ? `${(bytes / 1e6).toFixed(1)} MB`
           : `${Math.round(bytes / 1e3)} KB`;
-  const updatedAt = new Date(d.meta.end);
+  const updatedMs = timestampMs(d.meta.end);
   footEl.textContent =
     `BigQuery Agent Analytics · ${fmtCompact(d.overview.total_events)} events in window` +
-    (Number.isNaN(updatedAt.getTime())
+    (Number.isNaN(updatedMs)
       ? ""
-      : ` · updated ${updatedAt.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`) +
+      : ` · updated ${new Date(updatedMs).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`) +
     (fmtBytes ? ` · ${fmtBytes} scanned${d.meta.cache_hit ? " (cached)" : ""}` : "");
   renderPulse(d);
   // #12: the payload's own scope is authoritative — the selector must show
@@ -2232,6 +2236,7 @@ function renderLoginPrompt(initialNote?: string): void {
   } else {
     authState.authPromptNote = resolveAuthPromptNote(authState);
   }
+  refreshFailed = false;
   renderScopeHeader();
   statusEl.textContent = "";
   statusEl.classList.remove("error");
@@ -2315,6 +2320,7 @@ let serverWindowLearned = false;
 // Only the most recent refresh may publish results: a slow older request must
 // never overwrite newer filters (monotonic sequence + abort for HTTP).
 let refreshSeq = 0;
+let refreshFailed = false; // the panels on screen are from before a failed refresh
 let inflightAbort: AbortController | null = null;
 // #9: host tool calls cannot be cancelled, so embedded refreshes are
 // single-flight — while one is in flight, newer scopes queue (latest only)
@@ -2382,10 +2388,11 @@ async function refresh(staleRetried = false): Promise<void> {
     if (seq !== refreshSeq || (e instanceof DOMException && e.name === "AbortError")) return;
     inflightAgent = undefined;
     const detail = e instanceof Error ? e.message : String(e);
+    const hasCachedPanels = data != null && !authState.authRequired; // sign-in hides every view
     if (!embedded) {
       const status = e instanceof HttpError ? e.status : null;
       const retryAfter = e instanceof HttpError ? e.retryAfter : null;
-      const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, data != null, pushed, reqEpoch);
+      const outcome = applyStandaloneDashboardFailure(authState, status, detail, retryAfter, hasCachedPanels, pushed, reqEpoch);
       if (outcome.action === "stale") {
         if (!staleRetried) {
           void refresh(true);
@@ -2401,6 +2408,7 @@ async function refresh(staleRetried = false): Promise<void> {
         renderLoginPrompt(outcome.note);
         return;
       }
+      refreshFailed = hasCachedPanels;
       if (outcome.action === "banner") {
         statusEl.textContent = outcome.note;
         statusEl.classList.add("error");
@@ -2416,10 +2424,12 @@ async function refresh(staleRetried = false): Promise<void> {
       } else {
         renderScopeHeader();
       }
-    } else if (pushed !== undefined && authState.pendingAgent === undefined) {
-      authState.pendingAgent = pushed;
+    } else {
+      if (pushed !== undefined && authState.pendingAgent === undefined) authState.pendingAgent = pushed;
+      refreshFailed = hasCachedPanels;
+      if (hasCachedPanels) renderScopeHeader();
     }
-    statusEl.textContent = data
+    statusEl.textContent = hasCachedPanels
       ? `Refresh failed: ${detail} — cached dashboard panels show previously loaded data`
       : `Load failed: ${detail}`;
     statusEl.classList.add("error");
