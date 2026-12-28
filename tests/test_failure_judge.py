@@ -1760,6 +1760,8 @@ class TestIssue609:
     from google.cloud import bigquery
     from google.cloud.bigquery import job as bigquery_job
 
+    version = "3.40.1"
+    monkeypatch.setattr(bigquery, "__version__", version, raising=False)
     http = _RecordingHttp()
     backend = fj.BigQueryJudgeBackend(
         _client(http, default_query_job_config=_external_default())
@@ -1792,7 +1794,7 @@ class TestIssue609:
       assert result.reason == (
           "the request size could not be computed with this "
           "google-cloud-bigquery version; it was not sent"
-          f" ({cause_name}; google-cloud-bigquery {bigquery.__version__})"
+          f" ({cause_name}; google-cloud-bigquery {version})"
       )
 
   @pytest.mark.parametrize(
