@@ -177,8 +177,9 @@ def grafana_queries_dir(tmp_path):
   return queries_dir
 
 
-def test_grafana_query_drift_prints_diff_outside_repository(
-    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys
+@pytest.mark.parametrize("outside", [True, False], ids=["outside", "root"])
+def test_grafana_query_drift_diff_path(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys, outside
 ):
   filename = "llm_calls_total.sql"
   original = "COUNTIF(trace_id IS NULL OR span_id IS NULL)"
@@ -191,6 +192,15 @@ def test_grafana_query_drift_prints_diff_outside_repository(
   monkeypatch.setattr(
       check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
   )
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      (
+          grafana_queries_dir.parent / "other_repository"
+          if outside
+          else grafana_queries_dir
+      ),
+  )
 
   with pytest.raises(SystemExit) as exc_info:
     check_streamlit_queries_sync.main()
@@ -199,7 +209,11 @@ def test_grafana_query_drift_prints_diff_outside_repository(
   stderr_lines = capsys.readouterr().err.splitlines()
   error = f"ERROR: Streamlit query {filename} has drifted from Grafana"
   assert error in stderr_lines
-  assert f"--- {query_path}" in stderr_lines
+  assert f"--- {query_path if outside else filename}" in stderr_lines
+  assert any(
+      line.startswith("-") and replacement in line for line in stderr_lines
+  )
+  assert any(line.startswith("+") and original in line for line in stderr_lines)
 
 
 @pytest.mark.parametrize(
@@ -309,12 +323,6 @@ def test_grafana_line_comments_with_block_markers(
       check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
   )
 
-  monkeypatch.setattr(
-      check_streamlit_queries_sync,
-      "REPOSITORY_ROOT",
-      grafana_queries_dir.parent,
-  )
-
   with pytest.raises(SystemExit) as exc_info:
     check_streamlit_queries_sync.main()
 
@@ -339,12 +347,6 @@ def test_grafana_duplicate_cost_projection_first_in_select(
   (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
   monkeypatch.setattr(
       check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
-  )
-
-  monkeypatch.setattr(
-      check_streamlit_queries_sync,
-      "REPOSITORY_ROOT",
-      grafana_queries_dir.parent,
   )
 
   with pytest.raises(SystemExit) as exc_info:
@@ -468,6 +470,7 @@ def test_query_drift_detected(filename, old, new, expected_token):
   assert expected_token in stderr
   if "missing required token column" not in expected_token:
     assert "has drifted from Grafana" in stderr
+    assert f"--- dashboards/grafana/queries/{filename}" in stderr.splitlines()
 
 
 def test_unmapped_and_missing_query_guards(tmp_path):
