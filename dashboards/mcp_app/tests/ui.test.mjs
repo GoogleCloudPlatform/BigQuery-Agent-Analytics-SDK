@@ -3482,3 +3482,34 @@ test("delegationSubtitle labels chart bar cap and table/CSV cap separately (#636
     "parent → child span relationships (showing top 10 of 45 pairs)",
   );
 });
+
+test("behavioral: first server-default dashboard with an invalid window is labelled unknown, not Server default", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  for (const [meta, hasUpdated] of [
+    [{ start: "invalid start", end: "invalid end" }, false],
+    [{ start: valid.meta.end, end: valid.meta.end }, true],
+    [{ start: valid.meta.end, end: valid.meta.start }, true],
+  ]) {
+    const app = bootStandaloneApp({
+      hash: "#view=overview",
+      fetchImpl: async (url) => {
+        if (String(url) === "api/dashboard?") {
+          return makeResponse(200, { data: { ...valid, meta: { ...valid.meta, ...meta } } });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.equal(app.rangeEl.value, "server-default");
+      assert.match(app.scopeEl.textContent, /dashboard panels: unknown window · by hour/);
+      assert.doesNotMatch(app.scopeEl.textContent, /cached|Server default/);
+      assert.match(app.footEl.textContent, /events in window/);
+      assert.doesNotMatch(app.footEl.textContent, /Invalid Date/);
+      assert.equal(app.footEl.textContent.includes("updated "), hasUpdated);
+    } finally {
+      app.cleanup();
+    }
+  }
+});
