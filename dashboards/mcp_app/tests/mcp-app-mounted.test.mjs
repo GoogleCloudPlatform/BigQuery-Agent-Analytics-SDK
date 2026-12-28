@@ -1529,3 +1529,28 @@ test("mounted Cost treats model names as text in notes and CSV cells (#1015)", a
   assert.equal(cost.trend().querySelector("img"), null);
   assert.equal((await cost.csv("cost-by-model.csv"))[1], `"'=<img src=x>,""quoted""",10,1000000,1000000,,,`);
 });
+
+test("embedded failed refresh labels invalid-window panels cached, matching the status line", async (t) => {
+  const env = await mount({ hash: "#range=72", embedded: true });
+  t.after(env.restore);
+
+  const range = env.required.get("f-range");
+  const scope = env.required.get("scope-note");
+  const valid = mockDashboard(
+    new Date("2026-12-20T00:00:00Z"), new Date("2026-12-22T00:00:00Z"), "hour",
+  );
+  globalThis.__callServerTool = async () => { throw new Error("metrics unavailable"); };
+  globalThis.__mountedApp.ontoolresult({
+    structuredContent: { data: { ...valid, meta: { ...valid.meta, end: "invalid end" } } },
+  });
+  assert.doesNotMatch(scope.textContent, /cached/);
+
+  range.value = "168";
+  range.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.match(
+    env.required.get("status-note").textContent,
+    /cached dashboard panels show previously loaded data/,
+  );
+  assert.match(scope.textContent, /cached dashboard panels: unknown window/);
+});
