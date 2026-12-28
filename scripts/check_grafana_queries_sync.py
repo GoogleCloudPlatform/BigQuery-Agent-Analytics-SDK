@@ -180,13 +180,56 @@ def fail(message: str) -> None:
   print(f"ERROR: {message}", file=sys.stderr)
 
 
-def _path_label(path: Path) -> str:
+def path_label(path: Path, repository_root: Path) -> str:
   """Use a repository-relative label when possible."""
 
   try:
-    return path.relative_to(REPOSITORY_ROOT).as_posix()
+    return path.relative_to(repository_root).as_posix()
   except ValueError:
     return str(path)
+
+
+def _path_label(path: Path) -> str:
+  return path_label(path, REPOSITORY_ROOT)
+
+
+def wrap_path(directory_label: str, separator: str, width: int) -> list[str]:
+  """Split a directory path that ends with a separator into lines.
+
+  Joining the lines gives the path back. A line breaks after a separator,
+  unless a name and its separator together are longer than a whole line.
+  """
+
+  lines = [""]
+  for name in directory_label.split(separator)[:-1]:
+    part = name + separator
+    if lines[-1] and len(lines[-1]) + len(part) > width:
+      lines.append("")
+    while len(part) > width:
+      lines[-1], part = part[:width], part[width:]
+      lines.append("")
+    lines[-1] += part
+  return lines
+
+
+def unmapped_banner_header(
+    directory: Path, repository_root: Path
+) -> tuple[str, str]:
+  """Build the border and header of an unmapped-query banner."""
+
+  width = 64
+  label = path_label(directory, repository_root)
+  separator = "/" if directory.is_relative_to(repository_root) else os.sep
+  if not label.endswith(separator):
+    label += separator
+  title = "ERROR: unmapped SQL files in"
+  content_width = width - 3  # Opening "* " and closing "*".
+  if len(title) + 1 + len(label) <= content_width:
+    lines = [f"{title} {label}"]
+  else:
+    lines = [title, *wrap_path(label, separator, content_width)]
+  header = "\n".join(f"  * {line.ljust(content_width)}*" for line in lines)
+  return "  " + "*" * width, header
 
 
 def lookup(dashboard: dict[str, Any], dotted_key: str) -> Any:
@@ -229,24 +272,7 @@ def check_unmapped_queries(
   unmapped = sorted(sql_files - mapped_files)
   if not unmapped:
     return 0
-  width = 64
-  border = "  " + "*" * width
-  directory_label = _path_label(directory)
-  separator = "/" if directory.is_relative_to(REPOSITORY_ROOT) else os.sep
-  if not directory_label.endswith(separator):
-    directory_label += separator
-  title = "ERROR: unmapped SQL files in"
-  content_width = width - 3  # Opening "* " and closing "*".
-  if len(title) + 1 + len(directory_label) <= content_width:
-    header_lines = [f"{title} {directory_label}"]
-  else:
-    header_lines = [title] + [
-        directory_label[start : start + content_width]
-        for start in range(0, len(directory_label), content_width)
-    ]
-  header = "\n".join(
-      f"  * {line.ljust(content_width)}*" for line in header_lines
-  )
+  border, header = unmapped_banner_header(directory, REPOSITORY_ROOT)
   body = (
       f"  The .sql file(s) below are missing from {map_names}, so they are\n"
       "  never validated against the dashboard. Do NOT rely on this script to\n"
