@@ -137,6 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.0, so a `NaN` or infinite threshold (which `EvalTaskDef` accepts) passed
   validation even though no score can be compared against it. It is now
   reported with severity `error`.
+- **Continue materializing later sessions after a partial insert (#1120)** —
+  the window job holds the checkpoint before the first failure and
+  still exits non-zero. It uses staged batch loads so an immediate
+  retry can replace graph rows without waiting for the streaming
+  buffer. Budget one load job per populated table per session.
 - **Partial table insert failure no longer reports `ok=true` (#1115,
   #1117)** — a materialize-window run where some tables inserted and
   another table's insert failed used to mark the session ok and advance
