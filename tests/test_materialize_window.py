@@ -25,6 +25,7 @@ Live BigQuery integration is covered separately (a follow-up).
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 import pathlib
 import subprocess
@@ -1345,7 +1346,8 @@ class TestWorstStatusAggregation:
     # contaminates the table's overall idempotency claim.
     assert r.table_statuses["Entity"]["idempotent"] is False
 
-  def test_insert_failed_propagates_to_aggregate(self):
+  @pytest.mark.parametrize("first_error", ["first insert failed", ""])
+  def test_insert_failed_propagates_to_aggregate(self, first_error):
     """Insert-side parallel: ``insert_failed`` in one session must
     survive aggregation against ``inserted`` in another."""
     ts = _dt.datetime(2026, 5, 15, 10, tzinfo=_dt.timezone.utc)
@@ -1362,6 +1364,7 @@ class TestWorstStatusAggregation:
                     "rows_inserted": 0,
                     "cleanup_status": "deleted",
                     "insert_status": "insert_failed",
+                    "insert_error": first_error,
                     "idempotent": False,
                 }
             },
@@ -1383,6 +1386,19 @@ class TestWorstStatusAggregation:
             },
         ),
     ]
+    results.append(
+        mw.SessionResult(
+            session_id="c",
+            ok=False,
+            completion_timestamp=ts,
+            table_statuses={
+                "E": {
+                    **results[0].table_statuses["E"],
+                    "insert_error": "later insert failed",
+                }
+            },
+        )
+    )
     r = mw._build_result(
         run_id="r",
         state_key="k",
@@ -1390,7 +1406,7 @@ class TestWorstStatusAggregation:
         scan_end=ts,
         checkpoint_read=None,
         checkpoint_written=ts,
-        sessions_discovered=2,
+        sessions_discovered=3,
         session_results=results,
         compiled_outcomes={
             "compiled_unchanged": 0,
@@ -1401,6 +1417,9 @@ class TestWorstStatusAggregation:
     )
     assert r.table_statuses["E"]["insert_status"] == "insert_failed"
     assert r.table_statuses["E"]["idempotent"] is False
+    assert r.table_statuses["E"]["insert_error"] == (
+        first_error or "later insert failed"
+    )
 
   def test_all_clean_aggregate_remains_clean(self):
     """Sanity check — when nothing failed, the aggregate is clean
@@ -2235,6 +2254,7 @@ class TestEmptyExtractionNotOk:
       ts.insert_status = "insert_failed"
       ts.idempotent = False
       fake_mat.table_statuses[table] = ts
+    fake_mat.table_statuses["DecisionExecution"].insert_error = "load denied"
 
     fake_manager = mock.Mock()
     fake_manager.spec = mock.Mock()
@@ -2275,6 +2295,13 @@ class TestEmptyExtractionNotOk:
     assert "DecisionExecution" in detail
     assert "Candidate" in detail
     assert "insert_failed" in detail
+    assert "insert_error='load denied'" in detail
+    assert detail.count("insert_error=") == 1
+    report = json.loads(json.dumps(result.to_json()))
+    assert report["table_statuses"]["DecisionExecution"]["insert_error"] == (
+        "load denied"
+    )
+    assert report["table_statuses"]["Candidate"]["insert_error"] is None
     # Crucial: failed-session table_statuses must surface in
     # the aggregate report. Without this, an operator seeing
     # ``ok=false`` would have no per-table diagnostic at the
@@ -2374,6 +2401,7 @@ class TestPartialMaterializationFailure:
       ts.insert_status = insert_status
       ts.idempotent = True
       partial_mat.table_statuses[table] = ts
+    partial_mat.table_statuses["Candidate"].insert_error = "invalid schema"
 
     fake_manager = mock.Mock()
     fake_manager.spec = mock.Mock()
@@ -2420,6 +2448,13 @@ class TestPartialMaterializationFailure:
         "DecisionExecution" not in detail
     ), "healthy tables must be omitted from error_detail"
     assert "lookback_hours" in detail
+    assert "insert_error='invalid schema'" in detail
+    report = json.loads(json.dumps(result.to_json()))
+    assert (
+        report["table_statuses"]["Candidate"]["insert_error"]
+        == "invalid schema"
+    )
+    assert report["table_statuses"]["DecisionExecution"]["insert_error"] is None
     # Checkpoint stops at s1 — it must not advance past the
     # partially-failed s2, so s2 is retried on the next run
     # regardless of the overlap window.

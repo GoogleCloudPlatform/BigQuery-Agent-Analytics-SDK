@@ -97,6 +97,7 @@ class TableStatus:
       cleanup_status: One of 'deleted', 'delete_failed', or 'skipped'.
       insert_status: One of 'inserted' or 'insert_failed'.
       idempotent: True only if cleanup succeeded before insert.
+      insert_error: Short reason for an insert failure, or None on success.
   """
 
   table_ref: str
@@ -105,6 +106,7 @@ class TableStatus:
   cleanup_status: str  # 'deleted' | 'delete_failed' | 'skipped'
   insert_status: str  # 'inserted' | 'insert_failed'
   idempotent: bool  # True only if cleanup succeeded before insert
+  insert_error: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -118,6 +120,28 @@ class MaterializationResult:
 
   row_counts: dict[str, int]  # name -> count (backward compat)
   table_statuses: dict[str, TableStatus]  # table_ref -> status
+
+
+def _format_insert_error(error: Exception | list[dict]) -> str:
+  """Return a bounded, single-line insert failure reason."""
+  if isinstance(error, Exception):
+    detail = str(error)
+  else:
+    # One invalid row stops the rest of the request, and BigQuery reports
+    # those rows as "stopped". Prefer the row that caused it.
+    row_errors = [e for row in error for e in row.get("errors") or ()]
+    first = next(
+        (e for e in row_errors if e.get("reason") != "stopped"),
+        row_errors[0] if row_errors else {},
+    )
+    detail = f"{len(error)} row(s) rejected"
+    reason = " ".join(
+        str(first[key]) for key in ("reason", "message") if first.get(key)
+    )
+    if reason:
+      detail = f"{detail}: {reason}"
+  detail = " ".join(detail.split()) or type(error).__name__
+  return detail if len(detail) <= 500 else detail[:497] + "..."
 
 
 # ------------------------------------------------------------------ #
@@ -710,6 +734,7 @@ class OntologyMaterializer:
     staging_ref = f"{table_ref}_staging_{staging_suffix}"
     cleanup_status = "skipped"
     insert_status = "insert_failed"
+    insert_error = None
     rows_inserted = 0
 
     try:
@@ -763,6 +788,7 @@ class OntologyMaterializer:
             e,
         )
         insert_status = "insert_failed"
+        insert_error = _format_insert_error(e)
 
     except Exception as e:
       logger.warning(
@@ -770,6 +796,7 @@ class OntologyMaterializer:
           table_ref,
           e,
       )
+      insert_error = _format_insert_error(e)
 
     # Step 4: Always try to drop the staging table.
     try:
@@ -784,6 +811,7 @@ class OntologyMaterializer:
         cleanup_status=cleanup_status,
         insert_status=insert_status,
         idempotent=cleanup_status in ("deleted", "skipped"),
+        insert_error=insert_error,
     )
 
   def _materialize_impl(
@@ -852,17 +880,20 @@ class OntologyMaterializer:
         # Streaming insert path.
         cleanup_status = self._delete_for_sessions(table_ref, session_ids)
         insert_status = "insert_failed"
+        insert_error = None
         rows_inserted = 0
         try:
           errors = self.bq_client.insert_rows_json(table_ref, rows)
           if errors:
             logger.error("Insert errors for %s: %s", table_ref, errors)
+            insert_error = _format_insert_error(errors)
           else:
             insert_status = "inserted"
             rows_inserted = len(rows)
             inserted_tables.add(table_ref)
         except Exception as e:
           logger.warning("Failed to insert rows for %s: %s", table_ref, e)
+          insert_error = _format_insert_error(e)
         table_statuses[table_ref] = TableStatus(
             table_ref=table_ref,
             rows_attempted=len(rows),
@@ -870,6 +901,7 @@ class OntologyMaterializer:
             cleanup_status=cleanup_status,
             insert_status=insert_status,
             idempotent=cleanup_status in ("deleted", "skipped"),
+            insert_error=insert_error,
         )
 
     # Build row_counts: only include names whose table insert succeeded.

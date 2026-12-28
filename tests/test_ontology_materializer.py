@@ -1206,6 +1206,70 @@ class TestMaterialize:
     # No entries in result because inserts failed.
     assert result == {}
 
+  @pytest.mark.parametrize(
+      "failure, expected",
+      [
+          (
+              [
+                  {
+                      "index": 0,
+                      "errors": [
+                          {"reason": "invalid", "message": "wrong\n type"}
+                      ],
+                  },
+                  {"index": 1, "errors": [{"message": "second row detail"}]},
+              ],
+              "2 row(s) rejected: invalid wrong type",
+          ),
+          (
+              [
+                  {
+                      "index": 0,
+                      "errors": [{"reason": "stopped", "message": ""}],
+                  },
+                  {
+                      "index": 1,
+                      "errors": [{"reason": "invalid", "message": "bad row"}],
+                  },
+              ],
+              "2 row(s) rejected: invalid bad row",
+          ),
+          (
+              RuntimeError("streaming failed\n" + "x" * 600),
+              "streaming failed " + "x" * 480 + "...",
+          ),
+          ([], None),
+      ],
+      ids=["row_errors", "stopped_rows", "exception", "success"],
+  )
+  def test_streaming_insert_error(self, failure, expected):
+    client = _mock_bq_client()
+    if isinstance(failure, Exception):
+      client.insert_rows_json.side_effect = failure
+    else:
+      client.insert_rows_json.return_value = failure
+    mat = OntologyMaterializer(
+        project_id="proj",
+        dataset_id="ds",
+        spec=_simple_spec(),
+        bq_client=client,
+    )
+
+    graph = ExtractedGraph(
+        name="test_graph",
+        nodes=[
+            ExtractedNode(
+                node_id=f"sess1:Alpha:alpha_id={a}", entity_name="Alpha"
+            )
+            for a in ("a1", "a2")
+        ],
+    )
+    result = mat.materialize_with_status(graph, ["sess1"])
+
+    status = result.table_statuses["p.d.alpha_table"]
+    assert status.insert_error == expected
+    assert status.insert_status == ("insert_failed" if failure else "inserted")
+
 
 class TestBatchLoadStaging:
   """The staging load must hold every row before the target is touched."""
@@ -1256,7 +1320,9 @@ class TestBatchLoadStaging:
       return job
 
     with (
-        patch.object(client, "load_table_from_file", side_effect=run_load),
+        patch.object(
+            client, "load_table_from_file", side_effect=run_load
+        ) as load,
         patch.object(client, "get_table", return_value=MagicMock(schema=[])),
         patch.object(client, "query") as query,
         patch.object(client, "delete_table") as delete_table,
@@ -1267,9 +1333,12 @@ class TestBatchLoadStaging:
     assert config.max_bad_records == 0
     assert config.ignore_unknown_values is False
     query.assert_not_called()
-    delete_table.assert_called_once()
+    staging_ref = str(load.call_args.args[1])
+    assert staging_ref.startswith(f"{self._TABLE}_staging_")
+    delete_table.assert_called_once_with(staging_ref, not_found_ok=True)
     assert status.insert_status == "insert_failed"
     assert (status.rows_attempted, status.rows_inserted) == (2, 0)
+    assert "row 2 rejected" in status.insert_error
 
   @pytest.mark.parametrize("staged", [0, 1, 3, None])
   def test_staged_row_count_mismatch_keeps_the_target(self, staged, caplog):
@@ -1280,10 +1349,30 @@ class TestBatchLoadStaging:
     status = self._load(client, [{"alpha_id": "a1"}, {"alpha_id": "a2"}])
 
     client.query.assert_not_called()
-    client.delete_table.assert_called_once()
+    staging_ref = client.load_table_from_json.call_args.args[1]
+    assert staging_ref.startswith(f"{self._TABLE}_staging_")
+    client.delete_table.assert_called_once_with(staging_ref, not_found_ok=True)
     assert status.insert_status == "insert_failed"
     assert (status.rows_attempted, status.rows_inserted) == (2, 0)
     assert f"staged {staged} of 2 rows" in caplog.text
+    assert status.insert_error == (
+        f"staged {staged} of 2 rows; target left unchanged"
+    )
+
+  def test_insert_from_staging_failure_reports_reason(self):
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = 1
+    client.query.side_effect = [
+        MagicMock(),
+        MagicMock(result=MagicMock(side_effect=RuntimeError("insert denied"))),
+    ]
+
+    status = self._load(client, [{"alpha_id": "a1"}])
+
+    assert status.cleanup_status == "deleted"
+    assert status.insert_status == "insert_failed"
+    assert status.insert_error == "insert denied"
 
   def test_complete_staging_load_replaces_the_target_rows(self):
     client = _mock_bq_client()
@@ -1297,3 +1386,4 @@ class TestBatchLoadStaging:
     assert insert_sql.startswith(f"INSERT INTO `{self._TABLE}`")
     assert status.insert_status == "inserted"
     assert status.rows_inserted == 2
+    assert status.insert_error is None

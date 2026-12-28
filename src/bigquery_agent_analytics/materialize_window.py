@@ -2011,6 +2011,7 @@ def run_materialize_window(
       # buffer-pinned delete failures in the right granularity.
       table_statuses_dict: dict[str, dict[str, Any]] = {}
       for tbl_name, ts in (mat.table_statuses or {}).items():
+        insert_error = getattr(ts, "insert_error", None)
         table_statuses_dict[tbl_name] = {
             "table_ref": ts.table_ref,
             "rows_attempted": ts.rows_attempted,
@@ -2018,6 +2019,9 @@ def run_materialize_window(
             "cleanup_status": ts.cleanup_status,
             "insert_status": ts.insert_status,
             "idempotent": ts.idempotent,
+            "insert_error": insert_error
+            if isinstance(insert_error, str)
+            else None,
         }
       # Zero-rows guard. ``row_counts`` only includes tables
       # whose insert SUCCEEDED (per ``ontology_materializer.py``
@@ -2064,6 +2068,11 @@ def run_materialize_window(
                   f"{name}: rows_attempted={ts.get('rows_attempted')}, "
                   f"insert_status={ts.get('insert_status')!r}, "
                   f"cleanup_status={ts.get('cleanup_status')!r}"
+                  + (
+                      f", insert_error={ts['insert_error']!r}"
+                      if ts.get("insert_error")
+                      else ""
+                  )
                   for name, ts in sorted(table_statuses_dict.items())
               )
               + ". Common causes: dataset write-permission "
@@ -2135,6 +2144,11 @@ def run_materialize_window(
                         f"rows_attempted={ts.get('rows_attempted')}, "
                         f"insert_status={ts.get('insert_status')!r}, "
                         f"cleanup_status={ts.get('cleanup_status')!r}"
+                        + (
+                            f", insert_error={ts['insert_error']!r}"
+                            if ts.get("insert_error")
+                            else ""
+                        )
                         for name, ts in sorted(failed_tables.items())
                     )
                     + ". The checkpoint does not advance past this "
@@ -2535,6 +2549,7 @@ def _merge_table_status(
   session contaminates the table's overall idempotency claim.
   ``table_ref`` is copied from whichever side has a non-empty
   value (they should agree; if not, the existing one is kept).
+  ``insert_error`` keeps the first non-empty reason.
   """
   cur_cleanup = existing.get("cleanup_status", "deleted")
   new_cleanup = incoming.get("cleanup_status", "deleted")
@@ -2560,6 +2575,8 @@ def _merge_table_status(
       ),
       "cleanup_status": cleanup,
       "insert_status": insert,
+      "insert_error": existing.get("insert_error")
+      or incoming.get("insert_error"),
       "idempotent": bool(
           existing.get("idempotent", True) and incoming.get("idempotent", True)
       ),
