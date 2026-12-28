@@ -155,6 +155,11 @@ function makeEnvironment({ hash, embedded = false, fetchImpl, protocol = "https:
     body.appendChild(node);
     required.set(id, node);
   }
+  const footer = new NodeElement("footer");
+  const footNote = required.get("foot-note");
+  footNote.remove();
+  footer.appendChild(footNote);
+  body.appendChild(footer);
   const serverDefault = new NodeElement("option", "Server default");
   serverDefault.id = "server-default";
   serverDefault.value = "server-default";
@@ -1553,4 +1558,39 @@ test("embedded failed refresh labels invalid-window panels cached, matching the 
     /cached dashboard panels show previously loaded data/,
   );
   assert.match(scope.textContent, /cached dashboard panels: unknown window/);
+});
+
+test("embedded failed refresh labels same-scope panels cached until fresh data arrives", async (t) => {
+  const env = await mount({ hash: "#range=24", embedded: true });
+  t.after(env.restore);
+
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", "coder");
+  const result = { structuredContent: { data: valid } };
+  const range = env.required.get("f-range");
+  const scope = env.required.get("scope-note");
+  const status = env.required.get("status-note");
+  const args = [];
+  let fail = true;
+  globalThis.__callServerTool = async (request) => {
+    args.push(request.arguments);
+    if (fail) throw new Error("metrics unavailable");
+    return result;
+  };
+  globalThis.__mountedApp.ontoolresult(result);
+  assert.match(scope.textContent, /last 24 h · by hour/);
+  assert.doesNotMatch(scope.textContent, /cached/);
+
+  range.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(args, [{ time_range_hours: 24, agent: "coder" }]);
+  assert.match(status.textContent, /cached dashboard panels show previously loaded data/);
+  assert.match(scope.textContent, /cached dashboard panels: last 24 h/);
+
+  fail = false;
+  range.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.match(scope.textContent, /last 24 h · by hour/);
+  assert.doesNotMatch(scope.textContent, /cached/);
+  assert.equal(status.textContent, "");
 });
