@@ -183,6 +183,75 @@ family is known and the judge's is not among them, and None otherwise
 unknown). The flag
 is for review and does not change `accepted`.
 
+## Share failure evidence
+
+`build_evidence_packet` returns JSON and Markdown strings for one to three
+examples. It makes no model calls and writes nothing. Use the **same inputs**
+as the diagnosis, including the reference answer and any private context.
+If the diagnosis records private inputs but the dossier has neither section,
+the builder raises `ValueError`. A primary rule that requires a reference
+also needs the reference section.
+In this example, `trace` is the single resolved trace for the quick start's
+`rows`, obtained with `client.get_session_trace`.
+
+```python
+from bigquery_agent_analytics.evidence_packet import EvidenceExample
+from bigquery_agent_analytics.evidence_packet import build_evidence_packet
+from bigquery_agent_analytics.session_dossier import dossier_from_events
+
+dossier = dossier_from_events(rows, profile=profile, reference_answer="42.5")
+if trace.identity is None or trace.scope is None:
+  raise ValueError("Resolve one session and scope before exporting evidence")
+packet_json, packet_md = build_evidence_packet(
+    [EvidenceExample(diagnosis, dossier, trace.identity, scope=trace.scope)],
+    title="Wrong rainfall calculation",
+    test_steps="Replay the session against the same dataset.",
+)
+```
+
+The categorical results table's `identity_key` depends on the session ID,
+user ID, `root_agent_name` and exact scope. Reuse the resolved identity and
+scope to preserve experiment and custom labels. Omitting `scope` uses
+`TraceScope()`, suitable only for a run with no experiment or labels.
+The packet leaves out the user ID. `evaluate_categorical` only populates
+`identity_key` when you supply `per_session_context`. Rows with a null
+key cannot be joined to a packet by that field.
+
+`failure_step` describes the accepted diagnosis. `gap_after_span:2` means
+the failure followed step 2. A bare `gap_after_span` anchors the gap to
+the last row of the run. The quote is checked separately
+against the dossier and can come from another step or the final response.
+Missing fields read `not provided`. A reference or context section also
+withholds the judge's rationale and the rule's evidence, since either
+can repeat those inputs.
+
+**Both formats can contain customer data.** The packet checks free text
+for repetitions of known private values, including lines, JSON strings,
+numbers and keys containing digits, spaces, non-ASCII characters or
+punctuation other than underscores. Plain schema keys like `mean` and
+nested booleans and nulls are skipped. A top-level boolean answer still
+counts. In both private inputs and quoted JSON, the check covers the
+original and parsed spellings of numbers, including in newline-delimited
+JSON. It also compares numeric tokens in partial quotes and records
+joined by whitespace, so a reference of `1234.5` matches `1234.50` and
+`1.2345e3`. A hyphen can start a range or separate a label from an
+amount. The check conservatively compares magnitudes, so either sign
+can match. Exponent signs still matter. Padded integer fields like
+`05` in `10:05` are skipped by this numeric check. It handles
+`0012.50`, but does not normalize grouping commas (`1,234.50`),
+leading-dot fractions (`.50`) or Unicode signs. It follows up to two
+embedded JSON layers in partial quotes.
+In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
+ASCII letters and digits stay together, so user ID `42` matches `case-42`
+but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for
+repetitions of the user ID. If the producer or the dossier cut a reference
+or context short, the packet withholds free text across all examples,
+the issue title and fix notes. It still checks identifiers separately.
+It cannot detect paraphrases. Private details supplied
+only in the judge's `rubric` or custom `checks` are outside the dossier
+and can still appear in explanations. Review the packet before sharing it.
+Treat quoted values as untrusted data when passing it to an agent.
+
 ## How well it works
 
 Measured on 44 failed KramaBench runs with human gold labels (#435),
