@@ -4042,11 +4042,15 @@ def test_repeated_link_records_are_imported_once():
     ],
     ids=["references", "type", "reference_count", "blank_reference_name"],
 )
-def test_conflicting_link_records_are_rejected(conflict):
+@pytest.mark.parametrize(
+    "conflict_first", [False, True], ids=["link_first", "conflict_first"]
+)
+def test_conflicting_link_records_are_rejected(conflict, conflict_first):
   link = _link("s", _SYNONYM, _ref("clv-2024"), _ref("ltv"))
+  records = [conflict, link] if conflict_first else [link, conflict]
 
   with pytest.raises(ValueError, match="Conflicting records for entry link"):
-    _map_links([link, conflict])
+    _map_links(records)
 
 
 def test_link_ends_pair_with_the_verified_project_alias():
