@@ -15,6 +15,7 @@
 """Tests for scripts/compare_groups.py. Expected counts are worked out by hand."""
 
 import ast
+import dataclasses
 import importlib.util
 from itertools import combinations
 from pathlib import Path
@@ -26,6 +27,7 @@ import sys
 import pytest
 
 from bigquery_agent_analytics.categorical_evaluator import _categorical_identity_key
+from bigquery_agent_analytics.failure_diagnosis import combine_diagnosis
 from bigquery_agent_analytics.issue_store import create_issue
 from bigquery_agent_analytics.issue_store import record_diagnoses
 from bigquery_agent_analytics.trace import TraceIdentity
@@ -249,6 +251,37 @@ class TestScores:
     assert result.reference_pairs == 4_999_950_000
     assert result.other_pairs == result.shared_pairs == 2_499_950_000
 
+  def test_different_sessions_are_refused_from_python(self):
+    for one, two in (({"1": "a"}, {}), ({"1": "a"}, {"2": "a"})):
+      with pytest.raises(ValueError, match="same session keys"):
+        cg.compare(one, two)
+
+  def test_no_sessions_from_python(self):
+    text = cg.render(cg.compare({}, {}), "one", "two")
+    assert "one: 0 in a group (none), pairs: 0\n" in text
+    assert "Precision: undefined (two has no pairs)\n" in text
+
+  @pytest.mark.parametrize(
+      "grouped, share",
+      [
+          (0, "0.0%"),
+          (1, "<0.1%"),
+          (5, "0.1%"),
+          (9_994, "99.9%"),
+          (9_999, ">99.9%"),
+          (10_000, "100.0%"),
+      ],
+  )
+  def test_only_all_and_none_read_100_and_0_percent(self, grouped, share):
+    groups = {str(i): "a" if i < grouped else "" for i in range(10_000)}
+    text = cg.render(cg.compare(groups, groups), "one", "two")
+    assert f"one: {grouped} in a group ({share}), pairs: " in text
+
+  def test_a_score_just_below_all_is_not_100_percent(self):
+    result = cg.Comparison(10, 10, 10, 10_000, 10_000, 9_999)
+    text = cg.render(result, "one", "two")
+    assert "Precision: >99.9% (9999 of 10000 pairs in two)" in text
+
 
 class TestInput:
 
@@ -271,6 +304,9 @@ class TestInput:
           (b"identity_key,group\n1,a\n  ,a\n", "line 3: blank identity_key"),
           (b"group,identity_key\na,1\na\n", "line 3: blank identity_key"),
           (b"identity_key,group\n1,a,b\n", "line 2: 3 columns, but the"),
+          (b"identity_key,note,group\n1,a\n", "line 2: 2 columns, but the"),
+          (b"note,identity_key,group\na,1\n", "line 2: 2 columns, but the"),
+          (b",\n,,\n", "person.csv: the file is empty"),
           (b'identity_key,group\n1,"a\n2,b\n', "not a valid CSV file"),
           ("identity_key,group\n1,é\n".encode("latin-1"), "not a UTF-8 text"),
           ("identity_key,group\n1,a\n".encode("utf-16"), "not a UTF-8 text"),
@@ -299,6 +335,16 @@ class TestInput:
     )
     assert scores(person.encode(), PERSON) == ("100.0%", "100.0%")
 
+  def test_rows_without_text_are_skipped(self, run, scores):
+    """Some spreadsheets write only commas for a cleared line."""
+    assert scores(PERSON + ",\n , \n", ",\n" + PERSON) == ("100.0%", "100.0%")
+    code, err = run(PERSON + ",\n,b\n", PERSON)
+    assert code == 2 and "line 8: blank identity_key" in err
+
+  def test_cells_after_the_group_may_be_left_out(self, scores):
+    person = b"identity_key,group,note\n1,a\n2,a,slow\n3\n"
+    assert scores(person, "1,a\n2,a\n3,\n") == ("100.0%", "100.0%")
+
   @pytest.mark.parametrize("person", ["1,\n2,\n", "1,  \n2, \n", "1\n2\n"])
   def test_a_blank_or_omitted_group_is_waiting(self, run, person):
     code, out = run(person, "1,a\n2,a\n")
@@ -311,6 +357,16 @@ class TestInput:
 
   def test_names_differ_by_case(self, scores):
     assert scores("1,a\n2,A\n", "1,a\n2,a\n") == ("0.0%", "undefined")
+
+
+def _on_no_tool(session_id):
+  """A failure on a row that is not a tool call: its issue has a NULL tool."""
+  base = _session(session_id, diagnosed_at=DAY_1)
+  span = base.session_events[-1]["span_id"]
+  engine = dataclasses.replace(base.diagnosis.engine, span_id=span)
+  label = dataclasses.replace(base.diagnosis.judge.label, span_id=span)
+  judge = dataclasses.replace(base.diagnosis.judge, label=label)
+  return dataclasses.replace(base, diagnosis=combine_diagnosis([engine], judge))
 
 
 def test_documented_query_exports_the_issues(bq, client, scores):  # noqa: F811
@@ -327,11 +383,14 @@ def test_documented_query_exports_the_issues(bq, client, scores):  # noqa: F811
           _session("s2", user="bob", tool="search", diagnosed_at=DAY_1),
           _session("s3", tool="no_issue_yet", diagnosed_at=DAY_1),
           _session("s4", judge=no_answer, diagnosed_at=DAY_1),
+          _on_no_tool("s5"),
       ],
   )
   assert recorded[4].match_status == "waiting"
+  assert recorded[5].fields.tool is None
   fetch = create_issue(client, recorded[0].fields)
   search = create_issue(client, recorded[2].fields)
+  no_tool = create_issue(client, recorded[5].fields)
   # Two writers can store the same issue twice.
   bq.db.execute(
       "INSERT INTO `test-project.analytics.agent_issues`"
@@ -346,14 +405,14 @@ def test_documented_query_exports_the_issues(bq, client, scores):  # noqa: F811
   rows = [dict(row) for row in bq.db.execute(sql)]
   keys = [r.identity_key for r in recorded]
   assert {r["identity_key"]: r["group"] for r in rows} == dict(
-      zip(keys, ["", fetch, search, "", ""])
+      zip(keys, ["", fetch, search, "", "", no_tool])
   )
   assert [r["identity_key"] for r in rows] == sorted(keys)
   assert list(rows[0]) == ["identity_key", "session_id", "group"]
   counts = {
       r["issue_id"]: r["session_count"] for r in bq.rows("agent_issues_summary")
   }
-  assert counts == {fetch: 1, search: 1}
+  assert counts == {fetch: 1, search: 1, no_tool: 1}
 
   exported = "identity_key,session_id,group\n" + "".join(
       ",".join(row.values()) + "\n" for row in rows
