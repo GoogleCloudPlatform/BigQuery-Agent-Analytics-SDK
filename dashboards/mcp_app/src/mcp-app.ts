@@ -1606,7 +1606,10 @@ async function fetchTracesList(force = false, staleRetried = false): Promise<voi
     }
     if (gen !== tracesGen) return; // superseded by a newer scope
     const wasGated = authState.authRequired;
-    if (wasGated) loginDraft = "";
+    if (wasGated) {
+      loginDraft = "";
+      panelsCached = data != null;
+    }
     applyStandaloneDashboardSuccess(authState);
     tracesState.rows = rows;
     tracesState.key = request.key;
@@ -1767,8 +1770,9 @@ const agentEl = document.getElementById("f-agent") as HTMLSelectElement;
 const pulseWrapEl = document.getElementById("pulse-wrap") as HTMLElement;
 const pulseEl = document.getElementById("pulse") as HTMLElement;
 const footEl = document.getElementById("foot-note") as HTMLElement;
+const footerEl = footEl.parentElement!;
 
-// Signature element: a slim, always-visible pulse of event volume that keeps
+// Signature element: a slim pulse of event volume that keeps
 // fleet context on screen whichever tab is open.
 function renderPulse(d: DashboardData): void {
   pulseEl.replaceChildren();
@@ -2042,9 +2046,10 @@ function renderScopeHeader(): void {
     updateScopeNotice();
     const dataHours = dashboardWindowHours(data);
     const dataAgent = data.meta.agent ?? "";
-    if (dashboardScopeStale()) {
-      // an unknown window alone cannot show whether the panels are cached or just arrived
-      const cached = !authState.authRequired && (dataHours != null || refreshFailed);
+    const stale = dashboardScopeStale();
+    // an unknown window alone cannot show whether the panels are cached or just arrived
+    const cached = !authState.authRequired && (panelsCached || (stale && dataHours != null));
+    if (stale || cached) {
       const windowLabel = `${cached ? "cached " : ""}dashboard panels: ${dataHours == null ? "unknown window" : formatWindowLabel(dataHours)}`;
       const panelsLabel = `${windowLabel}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
       if (currentView === "traces" && !authState.authRequired) {
@@ -2093,6 +2098,10 @@ function renderView(): void {
     renderLoginPrompt(); // #17: survives resize-triggered re-renders
     return;
   }
+  if (footerEl.style.display === "none") {
+    footerEl.style.display = "";
+    if (data && pulseWrapEl.hidden) renderPulse(data);
+  }
   if (traceFocus && traceCard) {
     const back = el("button", "trace-close wf-back", "◂ Full dashboard");
     back.addEventListener("click", () => {
@@ -2121,7 +2130,7 @@ function setData(d: DashboardData): void {
   if (authState.authRequired) loginDraft = "";
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
-  refreshFailed = false;
+  panelsCached = false;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = dashboardWindowHours(d);
   // Reflect the data's actual window in the range control, adding an option
@@ -2236,7 +2245,8 @@ function renderLoginPrompt(initialNote?: string): void {
   } else {
     authState.authPromptNote = resolveAuthPromptNote(authState);
   }
-  refreshFailed = false;
+  pulseWrapEl.hidden = true;
+  footerEl.style.display = "none";
   renderScopeHeader();
   statusEl.textContent = "";
   statusEl.classList.remove("error");
@@ -2282,6 +2292,7 @@ function renderLoginPrompt(initialNote?: string): void {
         }
         applyStandaloneLoginSuccess(authState);
         resetStandaloneInflightAfterLogin();
+        panelsCached = data != null;
         renderView();
         void refresh();
       } else {
@@ -2320,7 +2331,7 @@ let serverWindowLearned = false;
 // Only the most recent refresh may publish results: a slow older request must
 // never overwrite newer filters (monotonic sequence + abort for HTTP).
 let refreshSeq = 0;
-let refreshFailed = false; // the panels on screen are from before a failed refresh
+let panelsCached = false; // retain the cached label after a failed refresh or while reloading after sign-in
 let inflightAbort: AbortController | null = null;
 // #9: host tool calls cannot be cancelled, so embedded refreshes are
 // single-flight — while one is in flight, newer scopes queue (latest only)
@@ -2387,6 +2398,7 @@ async function refresh(staleRetried = false): Promise<void> {
   } catch (e) {
     if (seq !== refreshSeq || (e instanceof DOMException && e.name === "AbortError")) return;
     inflightAgent = undefined;
+    panelsCached = true;
     const detail = e instanceof Error ? e.message : String(e);
     const hasCachedPanels = data != null && !authState.authRequired; // sign-in hides every view
     if (!embedded) {
@@ -2402,13 +2414,13 @@ async function refresh(staleRetried = false): Promise<void> {
             : "Session updated — reload to retry.";
           statusEl.classList.remove("error");
         }
+        renderScopeHeader();
         return;
       }
       if (outcome.action === "login") {
         renderLoginPrompt(outcome.note);
         return;
       }
-      refreshFailed = hasCachedPanels;
       if (outcome.action === "banner") {
         statusEl.textContent = outcome.note;
         statusEl.classList.add("error");
@@ -2426,7 +2438,6 @@ async function refresh(staleRetried = false): Promise<void> {
       }
     } else {
       if (pushed !== undefined && authState.pendingAgent === undefined) authState.pendingAgent = pushed;
-      refreshFailed = hasCachedPanels;
       if (hasCachedPanels) renderScopeHeader();
     }
     statusEl.textContent = hasCachedPanels
@@ -2898,7 +2909,7 @@ function scheduleRerender(): void {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     renderView();
-    if (data) renderPulse(data);
+    if (data && !authState.authRequired) renderPulse(data);
     renderTabs(); // #20(r5): keep the active tab scrolled into view after resize
   }, 150);
 }
