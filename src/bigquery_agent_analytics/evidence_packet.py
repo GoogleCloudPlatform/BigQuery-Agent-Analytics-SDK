@@ -40,7 +40,9 @@ from .trace import TraceScope
 
 _MISSING = "not provided"
 _EMBEDDED_JSON_DEPTH = 2
-_NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+# A hyphen can introduce a range endpoint or separate a label from an
+# amount. Compare magnitudes, keeping signs inside exponents.
+_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -267,8 +269,12 @@ def _numbers(text: str) -> Iterator[Decimal]:
   # The judge collapses newlines and can quote part of a record. Neither
   # case requires a complete JSON document to compare decimal amounts.
   for match in _NUMBER.finditer(text):
+    token = match[0]
+    # Skip padded date/time fields like 05, but keep 0012.50 intact.
+    if len(token) > 1 and token.startswith("0") and token.isdigit():
+      continue
     try:
-      yield Decimal(match[0])
+      yield Decimal(token)
     except InvalidOperation:
       # An exponent beyond Decimal's limits still gets the literal check.
       continue
@@ -331,7 +337,7 @@ def _withhold_repetitions(
   numbers = {
       number
       for value in private
-      if _NUMBER.fullmatch(value)
+      if _NUMBER.fullmatch(value.removeprefix("-"))
       for number in _numbers(value)
   }
   structured = {

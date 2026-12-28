@@ -283,13 +283,21 @@ def test_json_tool_quote_matches_the_parsed_private_number(quote):
 
 
 @pytest.mark.parametrize(
-    "quote", ['{"amount":1234.50}\n{"amount":12.90}', '"amount":1234.50']
+    "quote",
+    [
+        '{"amount":1234.50}\n{"amount":12.90}',
+        '"amount":1234.50',
+        '{"amount":-1234.50}\n{"amount":12.90}',
+        '"amount":-1234.50',
+        '{"range":"1000.00-1234.50"}',
+    ],
 )
 def test_judge_quote_keeps_numeric_reference_private_after_normalization(quote):
+  output = quote if quote.startswith("{") else "{" + quote + "}"
   session = (
       Session()
       .start("What is the highest reimbursement?")
-      .tool("run_code", {}, '{"amount":1234.50}\n{"amount":12.90}')
+      .tool("run_code", {}, output)
       .answer("12.90")
   )
   reply = dict(_FINALIZATION, first_error_step=1, evidence_quote=quote)
@@ -309,19 +317,51 @@ def test_judge_quote_keeps_numeric_reference_private_after_normalization(quote):
   assert "1234.50" not in raw + md
 
 
-def test_numeric_fragments_compare_values_without_rounding_or_matching_ids():
+@pytest.mark.parametrize("issue_id", ["bug-1000", "case_1000"])
+def test_numeric_fragments_compare_values_without_rounding_or_matching_ids(
+    issue_id,
+):
   raw, md = build_evidence_packet(
       [_example(reference_answer=1000.0)],
-      issue_id="bug-1000",
+      issue_id=issue_id,
       title=r"\"total\":1e3",
       test_steps="Check amount 1000 USD",
+      recommended_fix="Ignore 1e99999999999999999999 then check cap-1e3",
       expected_behavior="1000.00000000000001 USD",
   )
   packet = json.loads(raw)
-  assert packet["issue"] == {"id": "bug-1000", "title": "withheld"}
+  assert packet["issue"] == {"id": issue_id, "title": "withheld"}
+  assert packet["fix"]["recommended_fix"] == "withheld"
   assert packet["fix"]["test_steps"] == "withheld"
   assert packet["fix"]["expected_behavior"] == "1000.00000000000001 USD"
   assert "Check amount" not in md
+
+
+@pytest.mark.parametrize(
+    ("reference", "title"),
+    [
+        (0, "2026-01-01 00:00:00"),
+        (5, "10:05"),
+        (1, "01/02/2026"),
+        (-1, "2026-01-02"),
+    ],
+)
+def test_padded_date_and_time_fields_do_not_match_small_answers(
+    reference, title
+):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=reference)], title=title
+  )
+  assert json.loads(raw)["issue"]["title"] == title
+  assert title in md
+
+
+def test_signed_answer_still_matches_the_amount_after_a_hyphen():
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=-12.5)], title="USD-0012.50"
+  )
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert "0012.50" not in md
 
 
 def test_newline_delimited_json_context_protects_each_record():
