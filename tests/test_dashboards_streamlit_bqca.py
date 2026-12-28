@@ -53,6 +53,8 @@ import charts
 import models
 import queries
 
+from tests.test_grafana_dashboard import assert_error_predicate
+
 APP_PATH = DASHBOARDS_DIR / "app.py"
 README_PATH = DASHBOARDS_DIR / "README.md"
 MANUAL_PATH = (
@@ -935,17 +937,51 @@ def test_errors_only_does_not_hide_filter_options_or_timeline_rows(panel):
   assert _sql(panel, state) == _sql(panel)
 
 
-@pytest.mark.parametrize("panel", SCOPED_PANELS)
+@pytest.mark.parametrize("panel", ("filter_options", *SCOPED_PANELS))
 def test_error_means_the_three_condition_predicate(panel):
   sql = _sql(panel)
-  assert bqca_queries.IS_ERROR_EXPR in sql
-  for condition in (
-      "UPPER(TRIM(status)) = 'ERROR'",
-      "NULLIF(TRIM(error_message), '') IS NOT NULL",
-      "ENDS_WITH(UPPER(TRIM(event_type)), '_ERROR')",
-  ):
-    assert condition in bqca_queries.IS_ERROR_EXPR
-  assert "status = 'ERROR'" not in sql
+  match = re.search(r"^    (.+) AS is_error,?$", sql, re.MULTILINE)
+  assert match
+  assert_error_predicate(match[1], "bqca")
+
+
+@pytest.mark.parametrize(
+    ("panel", "pattern", "missing"),
+    [
+        (
+            "turns",
+            r"STRING_AGG\(DISTINCT (.+), ' \| '\) AS error_message",
+            None,
+        ),
+        ("errors", r"(SUBSTR\(.+\))\s+AS error_message", "(no message)"),
+        ("timeline", r"(IF\(.+, NULL\)) AS error_message", None),
+    ],
+)
+def test_error_message_summaries_ignore_placeholders(panel, pattern, missing):
+  match = re.search(pattern, _sql(panel))
+  assert match
+  # SQLite spells BigQuery IF as IIF.
+  expr = re.sub(r"\bIF\(", "IIF(", match[1])
+  with contextlib.closing(sqlite3.connect(":memory:")) as db:
+    # BigQuery TRIM strips whitespace. SQLite's default TRIM strips spaces.
+    db.create_function(
+        "TRIM", 1, lambda value: None if value is None else value.strip()
+    )
+    for message, expected in (
+        (" NuLL ", missing),
+        (" NaN ", missing),
+        (" NoNe ", missing),
+        (" NaT ", missing),
+        (" <NA> ", missing),
+        (" \t\n ", missing),
+        ("", missing),
+        (None, missing),
+        (" timeout ", "timeout"),
+    ):
+      (actual,) = db.execute(
+          f"SELECT {expr} FROM (SELECT ? AS error_message)", (message,)
+      ).fetchone()
+      assert actual == expected
 
 
 def test_attribution_keys_on_the_data_agent_id_label_not_the_agent_column():
@@ -2572,12 +2608,13 @@ def test_padded_attribute_ids_and_blank_error_messages_are_trimmed_in_sql():
   ):
     assert expr.startswith("NULLIF(TRIM(") and expr.endswith(", '')"), expr
   assert (
-      "STRING_AGG(DISTINCT NULLIF(TRIM(error_message), ''), ' | ')"
+      f"STRING_AGG(DISTINCT {bqca_queries._ERROR_MESSAGE}, ' | ')"
       in _squash(_sql("turns"))
   )
-  assert "NULLIF(TRIM(error_message), '') AS error_message" in _squash(
-      _sql("timeline")
-  )
+  timeline = _squash(_sql("timeline"))
+  assert f"{bqca_queries._ERROR_MESSAGE} AS error_message" in timeline
+  # A placeholder must not hide the event's content in the preview.
+  assert f"{bqca_queries._ERROR_MESSAGE}, IF(content IS NULL" in timeline
 
 
 @pytest.mark.parametrize(
