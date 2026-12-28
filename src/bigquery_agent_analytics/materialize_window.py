@@ -49,10 +49,9 @@ Design contract (per #161):
 * **Per-session loop with checkpoint advance**: a partial insert
   failure leaves the checkpoint before the failed session. Later
   sessions can still land before they age out of the scan window.
-* **At-least-once with idempotent retries**: session-level
-  delete-then-insert in the materializer means re-processing a
-  session is safe; the ``--overlap-minutes`` window re-claims
-  late-arriving events.
+* **At-least-once delivery**: staged batch loads keep newly
+  written graph rows eligible for immediate delete-then-insert
+  on retry. The ``--overlap-minutes`` window reclaims late events.
 * **C2 outcome counts** use the runtime-registry names
   (``compiled_unchanged`` / ``compiled_filtered`` /
   ``fallback_for_event``) — operators reading the JSON report
@@ -225,9 +224,9 @@ class StateRow:
   """Row written to the checkpoint state table.
 
   ``last_completion_at`` is the watermark for the next run's
-  ``compute_scan_start`` lower bound. On partial failure it's the
-  MAX completion timestamp among *successfully* materialized
-  sessions — never advancing past a failure.
+  ``compute_scan_start`` lower bound. On partial failure, only
+  successes strictly before the first failed completion can
+  advance the prior watermark.
 
   ``mode`` identifies the orchestrator mode that wrote the row:
   :data:`STATE_MODE_STEADY` for normal cron-driven advances,
@@ -1954,9 +1953,9 @@ def run_materialize_window(
       endpoint=endpoint,
   )
 
-  # Materialize per session so a single-session failure doesn't
-  # cascade. Checkpoint advances after each success; on failure
-  # we stop, record the failure, and exit non-zero.
+  # A partial insert holds the checkpoint but later sessions still
+  # run. An immediate retry must be able to DELETE their rows, which
+  # BigQuery disallows for rows still in the streaming buffer.
   from .ontology_materializer import OntologyMaterializer
 
   materializer = OntologyMaterializer(
@@ -1965,6 +1964,7 @@ def run_materialize_window(
       dataset_id=dataset_id,
       location=location,
       bq_client=client,
+      write_mode="batch_load",
   )
 
   session_results: list[SessionResult] = []
@@ -2176,10 +2176,8 @@ def run_materialize_window(
               ),
           )
       )
-      # Conservative stop: don't try to materialize subsequent
-      # sessions. The checkpoint advances only to the highest
-      # successfully-materialized completion timestamp; next run
-      # picks up here.
+      # Exceptions stop the loop. An earlier partial insert still
+      # bounds checkpoint advancement.
       break
 
   last_success_ts = _max_success_completion(session_results)

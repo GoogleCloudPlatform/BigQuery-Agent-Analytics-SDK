@@ -2385,7 +2385,7 @@ class TestPartialMaterializationFailure:
         side_effect=[
             _fake_mat_result({"DecisionExecution": 1}),
             partial_mat,
-            _fake_mat_result({"DecisionExecution": 1}),
+            _fake_mat_result({"DecisionExecution": 1, "Candidate": 1}),
         ]
     )
 
@@ -2425,9 +2425,112 @@ class TestPartialMaterializationFailure:
     # regardless of the overlap window.
     assert result.checkpoint_written == ts1
     assert fake_materializer.materialize_with_status.call_count == 3
+    assert result.table_statuses["Candidate"]["rows_inserted"] == 1
     assert (
         result.table_statuses["Candidate"]["insert_status"] == "insert_failed"
     )
+
+  def test_immediate_retry_replaces_rows_after_partial_failure(
+      self, fixture_paths
+  ):
+    """Exercise the real materializer while streamed rows cannot be deleted."""
+    from bigquery_agent_analytics.extracted_models import ExtractedGraph
+    from bigquery_agent_analytics.extracted_models import ExtractedNode
+    from bigquery_agent_analytics.resolved_spec import ResolvedEntity
+    from bigquery_agent_analytics.resolved_spec import ResolvedGraph
+
+    now = _dt.datetime(2026, 5, 16, 12, tzinfo=_dt.timezone.utc)
+    sessions = [
+        _FakeBQRow(
+            session_id=f"s{i}",
+            completion_timestamp=now - _dt.timedelta(minutes=60 - 10 * i),
+        )
+        for i in (1, 2, 3)
+    ]
+    tables = ("decision", "candidate")
+    manager = mock.Mock()
+    manager.spec = ResolvedGraph(
+        name="g",
+        entities=tuple(
+            ResolvedEntity(t, t, ("session_id",), (t,), ()) for t in tables
+        ),
+        relationships=(),
+    )
+    manager.extract_graph.side_effect = lambda session_ids, **_: ExtractedGraph(
+        name="g",
+        nodes=[
+            ExtractedNode(node_id=f"{session_ids[0]}:{t}", entity_name=t)
+            for t in tables
+        ],
+    )
+    copies = {}
+    pinned = set()
+    staging = {}
+    client = mock.Mock()
+    client.get_table.return_value.schema = []
+    checkpoint = None
+
+    def insert(table, rows, *, streaming):
+      key = (table.split(".")[-1], rows[0]["session_id"])
+      if key == ("candidate", "s2") and checkpoint is None:
+        raise RuntimeError("transient insert failure")
+      copies[key] = copies.get(key, 0) + 1
+      if streaming:
+        pinned.add(key)
+
+    def stream(table, rows, **kwargs):
+      if table.split(".")[-1] in tables:
+        insert(table, rows, streaming=True)
+      return []
+
+    def query(sql, job_config=None):
+      result = []
+      if "ORDER BY completion_timestamp" in sql:
+        result = sessions
+      elif "ORDER BY last_completion_at" in sql and checkpoint:
+        result = [_FakeBQRow(last_completion_at=checkpoint)]
+      elif sql.startswith("DELETE FROM"):
+        table = sql.split("`")[1].split(".")[-1]
+        key = (table, job_config.query_parameters[0].values[0])
+        if key in pinned:
+          raise RuntimeError("row still in streaming buffer")
+        copies.pop(key, None)
+      elif sql.startswith("INSERT INTO"):
+        _, table, _, source, _ = sql.split("`")
+        insert(table, staging[source], streaming=False)
+      return mock.Mock(result=mock.Mock(return_value=result))
+
+    def load(rows, table, **kwargs):
+      staging[table] = rows
+      return mock.Mock()
+
+    client.query.side_effect = query
+    client.insert_rows_json.side_effect = stream
+    client.load_table_from_json.side_effect = load
+
+    def run(start):
+      with mock.patch.object(mw, "_build_manager", return_value=manager):
+        return mw.run_materialize_window(
+            project_id="test-proj",
+            dataset_id="test_ds",
+            ontology_path=str(fixture_paths[0]),
+            binding_path=str(fixture_paths[1]),
+            lookback_hours=6.0,
+            validate_binding=False,
+            bq_client=client,
+            run_started_at=start,
+        )
+
+    first = run(now)
+    assert not first.ok and first.sessions_materialized == 2
+    checkpoint = first.checkpoint_written
+    assert checkpoint == sessions[0].completion_timestamp
+    assert copies["candidate", "s3"] == 1
+    retry = run(now + _dt.timedelta(minutes=1))
+    assert retry.checkpoint_read == checkpoint
+    assert retry.ok
+    assert retry.checkpoint_written == sessions[-1].completion_timestamp
+    assert copies == {(t, s.session_id): 1 for t in tables for s in sessions}
 
   def test_delete_failed_replay_does_not_stop_subsequent_sessions(
       self, fixture_paths
