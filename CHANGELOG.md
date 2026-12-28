@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as
   recent. It now splits at `len(memories) - preserve_recent`.
+- **Dashboards ignore blank and placeholder error messages (#623)** — the
+  Streamlit and Grafana dashboards counted an `OK` event as an error when its
+  `error_message` was blank or a placeholder such as `null` or `nan`. They now
+  use the same message check as the SDK, so error rates drop where such a
+  message was an event's only error signal, and **Top errors** no longer lists
+  these messages.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as

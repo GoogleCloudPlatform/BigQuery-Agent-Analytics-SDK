@@ -18,7 +18,7 @@ SELECT
   COUNT(DISTINCT e.session_id) AS sessions,
   COUNT(*) AS events,
   SAFE_DIVIDE(
-    COUNTIF(ENDS_WITH(e.event_type, '_ERROR') OR e.error_message IS NOT NULL OR UPPER(e.status) = 'ERROR'),
+    COUNTIF(COALESCE(ENDS_WITH(e.event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(e.error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(e.status) = 'ERROR', FALSE)),
     COUNT(*)
   ) AS error_rate,
   (
