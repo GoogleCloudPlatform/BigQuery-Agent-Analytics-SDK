@@ -2036,7 +2036,8 @@ def run_materialize_window(
       #     content.
       #
       #   * **materialization_failed** — the graph HAD rows but
-      #     every insert returned an error. ``table_statuses``
+      #     some (or every) insert returned an error.
+      #     ``table_statuses``
       #     will have entries with ``rows_attempted > 0`` and
       #     ``insert_status == "insert_failed"``. Common cause:
       #     dataset write-perm regression, streaming-buffer
@@ -2049,7 +2050,7 @@ def run_materialize_window(
       total_rows = sum(int(v) for v in (mat.row_counts or {}).values())
       if total_rows == 0:
         any_attempted = any(
-            int(ts.get("rows_attempted", 0)) > 0
+            int(ts.get("rows_attempted") or 0) > 0
             for ts in table_statuses_dict.values()
         )
         any_insert_failed = any(
@@ -2092,6 +2093,64 @@ def run_materialize_window(
                 table_statuses=table_statuses_dict,
                 error_code=error_code,
                 error_detail=error_detail,
+            )
+        )
+        break
+      # Partial-failure guard. ``total_rows > 0`` only proves
+      # *some* table landed; it does not prove every attempted
+      # table did. A table whose insert did not land lost its
+      # rows; marking such a session ok would advance the
+      # checkpoint past it, so the failed table would only be
+      # retried while the session stays inside the overlap
+      # window (15 min by default) — after that the loss is
+      # permanent and every run reports success. Fail the
+      # session (and stop, like the zero-rows path above) on
+      # insert failures only.
+      # ``cleanup_status == "delete_failed"`` alone is NOT a
+      # failure: under streaming-buffer pinning BigQuery refuses
+      # DELETE on recently streamed rows while the insert still
+      # lands every row, and the contract (README + live test)
+      # is that an immediate re-run stays ok. It remains
+      # surfaced in ``table_statuses`` for operators. Tables
+      # with ``rows_attempted == 0`` attempted nothing and
+      # don't count.
+      failed_tables = {
+          name: ts
+          for name, ts in table_statuses_dict.items()
+          if int(ts.get("rows_attempted") or 0) > 0
+          and ts.get("insert_status") != "inserted"
+      }
+      if failed_tables:
+        session_results.append(
+            SessionResult(
+                session_id=session.session_id,
+                ok=False,
+                completion_timestamp=session.completion_timestamp,
+                rows_materialized=dict(mat.row_counts),
+                table_statuses=table_statuses_dict,
+                error_code="materialization_failed",
+                error_detail=(
+                    "session partially materialized but some tables "
+                    "failed: "
+                    + "; ".join(
+                        f"{name}: "
+                        f"rows_attempted={ts.get('rows_attempted')}, "
+                        f"insert_status={ts.get('insert_status')!r}, "
+                        f"cleanup_status={ts.get('cleanup_status')!r}"
+                        for name, ts in sorted(failed_tables.items())
+                    )
+                    + ". The checkpoint does not advance past this "
+                    "session, so it is retried on subsequent runs "
+                    "while it remains inside lookback_hours "
+                    "(backfill runs ignore lookback_hours; re-run "
+                    "the same window). Common causes: dataset "
+                    "write-permission regression on the runtime "
+                    "SA, or schema mismatch the binding-validate "
+                    "pre-flight didn't catch. (Streaming-buffer "
+                    "pinning does not stop inserts; it only "
+                    "reports cleanup_status='delete_failed', "
+                    "which alone is non-fatal.)"
+                ),
             )
         )
         break
