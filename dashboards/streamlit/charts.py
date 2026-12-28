@@ -399,4 +399,4 @@ def panel(
   if fig is not None:
     st.plotly_chart(fig, width="stretch", key=key or None)
   with st.expander("Table view", expanded=fig is None):
-    st.dataframe(table, width="stretch", hide_index=True)
+    st.dataframe(table, width="stretch", hide_index=True, placeholder="")

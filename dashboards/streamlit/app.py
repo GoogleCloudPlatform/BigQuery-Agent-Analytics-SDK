@@ -490,7 +490,7 @@ def row_overview(ctx: Context) -> None:
         empty="No error messages in this range.",
     )
     st.caption(
-        "Only events carrying a message are listed, so these counts are a"
+        "Blank and placeholder messages are excluded, so these counts are a"
         " subset of Errors over time."
     )
 
@@ -702,7 +702,7 @@ def row_sessions(ctx: Context) -> None:
   if trace.df.empty:
     st.caption("No events for this session in the range.")
   else:
-    st.dataframe(trace.df, width="stretch", hide_index=True)
+    st.dataframe(trace.df, width="stretch", hide_index=True, placeholder="")
     st.caption(
         f"Newest {TRACE_DETAIL_LIMIT} events first. Sort by timestamp to"
         " read the session chronologically."
