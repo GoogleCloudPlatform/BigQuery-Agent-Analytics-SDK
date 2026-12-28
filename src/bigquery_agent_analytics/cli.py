@@ -2320,8 +2320,8 @@ def materialize_window(
   Exit codes:
       0 — every discovered session materialized cleanly.
       1 — expected failure. Either at least one session failed
-          (partial result; checkpoint advanced only to the last
-          successful session) OR --validate-binding detected
+          (only successes strictly before the first failure can
+          advance the checkpoint) OR --validate-binding detected
           schema drift against live BigQuery before extraction
           (no sessions materialized; drift recorded in the state
           table audit trail).
