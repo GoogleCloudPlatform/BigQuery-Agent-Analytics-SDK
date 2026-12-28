@@ -19,8 +19,11 @@ from datetime import timezone
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
+from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
 from bigquery_agent_analytics.context_graph import BizNode
 from bigquery_agent_analytics.context_graph import Candidate
 from bigquery_agent_analytics.context_graph import ContextGraphConfig
@@ -29,6 +32,53 @@ from bigquery_agent_analytics.context_graph import DecisionPoint
 from bigquery_agent_analytics.context_graph import WorldChangeAlert
 from bigquery_agent_analytics.context_graph import WorldChangeReport
 from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
+
+
+@pytest.mark.parametrize(
+    "client_type", [bigquery.Client, LabeledBigQueryClient]
+)
+def test_append_load_overrides_tolerant_client_defaults(client_type):
+  client = client_type(
+      project="p",
+      credentials=AnonymousCredentials(),
+      default_load_job_config=bigquery.LoadJobConfig(
+          max_bad_records=5, ignore_unknown_values=True
+      ),
+  )
+  manager = ContextGraphManager("p", "d", client=client)
+  job = MagicMock(output_rows=2)
+  with (
+      patch.object(client, "get_table"),
+      patch.object(client, "load_table_from_file", return_value=job) as load,
+  ):
+    assert manager._append_rows_via_load_job(
+        "p.d.nodes", [{"id": "a"}, {"id": "b"}], "biz nodes"
+    )
+
+  config = load.call_args.kwargs["job_config"].to_api_repr()["load"]
+  assert config["maxBadRecords"] == 0
+  assert config["ignoreUnknownValues"] is False
+  job.result.assert_called_once()
+
+
+@pytest.mark.parametrize("appended", [1, 0, None, 3])
+def test_append_load_warns_on_row_count_mismatch(appended, caplog):
+  client = MagicMock()
+  job = client.load_table_from_json.return_value
+  job.output_rows = appended
+  manager = ContextGraphManager("p", "d", client=client)
+
+  result = manager._append_rows_via_load_job(
+      "p.d.nodes", [{"id": "a"}, {"id": "b"}], "biz nodes"
+  )
+
+  assert result is False
+  job.result.assert_called_once()
+  assert (
+      f"Load job for biz nodes failed (p.d.nodes): appended {appended} of 2 rows"
+      in caplog.text
+  )
+
 
 # ------------------------------------------------------------------ #
 # Data Model Tests                                                     #
@@ -284,7 +334,7 @@ class TestContextGraphManager:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
+    mock_load_job = MagicMock(output_rows=1)
     mock_client.load_table_from_json.return_value = mock_load_job
     mgr = self._make_manager(mock_client)
 
@@ -338,7 +388,7 @@ class TestContextGraphManager:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
+    mock_load_job = MagicMock(output_rows=2)
     mock_client.load_table_from_json.return_value = mock_load_job
     mgr = self._make_manager(mock_client)
 
@@ -390,7 +440,7 @@ class TestContextGraphManager:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
+    mock_load_job = MagicMock(output_rows=1)
     mock_client.load_table_from_json.return_value = mock_load_job
     mgr = self._make_manager(mock_client)
 
@@ -842,7 +892,7 @@ class TestContextGraphManager:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
+    mock_load_job = MagicMock(output_rows=1)
     mock_client.load_table_from_json.return_value = mock_load_job
     mgr = self._make_manager(mock_client)
 
@@ -1018,8 +1068,10 @@ class TestDecisionSemantics:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
-    mock_client.load_table_from_json.return_value = mock_load_job
+    mock_client.load_table_from_json.side_effect = [
+        MagicMock(output_rows=1),
+        MagicMock(output_rows=2),
+    ]
     mgr = self._make_manager(mock_client)
 
     dps = [
@@ -1075,8 +1127,10 @@ class TestDecisionSemantics:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
-    mock_client.load_table_from_json.return_value = mock_load_job
+    mock_client.load_table_from_json.side_effect = [
+        MagicMock(output_rows=2),
+        MagicMock(output_rows=1),
+    ]
     mgr = self._make_manager(mock_client)
 
     dps = [
@@ -1594,9 +1648,7 @@ class TestDecisionSemantics:
       call_count["n"] += 1
       if call_count["n"] == 2:
         raise Exception("candidates load failed")
-      job = MagicMock()
-      job.result.return_value = None
-      return job
+      return MagicMock(output_rows=len(rows))
 
     mock_client.load_table_from_json.side_effect = load_side_effect
     mgr = self._make_manager(mock_client)
@@ -1875,7 +1927,7 @@ class TestDecisionSemantics:
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock()
+    mock_load_job = MagicMock(output_rows=1)
     mock_client.load_table_from_json.return_value = mock_load_job
     mgr = self._make_manager(mock_client)
 
