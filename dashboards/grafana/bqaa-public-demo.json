@@ -237,7 +237,7 @@
         "x": 12,
         "y": 1
       },
-      "description": "Error events divided by all event rows, not failed calls or failed sessions. An event counts as an error when its event_type ends in _ERROR, it has a non-NULL error_message, or UPPER(status) = 'ERROR'. The 1% (yellow) and 5% (red) thresholds are examples to tune for your traffic.",
+      "description": "Error events divided by all event rows, not failed calls or failed sessions. An event counts as an error when its event_type ends in _ERROR, it has a substantive error message, or UPPER(status) = 'ERROR'. The 1% (yellow) and 5% (red) thresholds are examples to tune for your traffic.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -251,7 +251,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Event error rate stat (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  SAFE_DIVIDE(\n    COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR'),\n    COUNT(*)\n  ) AS error_rate\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
+          "rawSql": "-- Panel: Event error rate stat (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  SAFE_DIVIDE(\n    COUNTIF(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE)),\n    COUNT(*)\n  ) AS error_rate\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\nHAVING COUNT(*) > 0\n",
           "format": 1,
           "location": ""
         }
@@ -435,7 +435,7 @@
         "x": 12,
         "y": 5
       },
-      "description": "Error events per event_type, in fixed one-hour buckets. An event counts as an error when event_type ends in _ERROR, error_message is non-NULL, or UPPER(status) = 'ERROR'. An empty panel reads \"No errors in range\": the query returns no rows, which is not a broken panel. It cannot tell \"no errors\" apart from \"no events at all\" — check the Overview stat panels, which read \"No matching data\" when the range holds nothing.",
+      "description": "Error events per event_type, in fixed one-hour buckets. An event counts as an error when event_type ends in _ERROR, it has a substantive error message, or UPPER(status) = 'ERROR'. An empty panel reads \"No errors in range\": the query returns no rows, which is not a broken panel. It cannot tell \"no errors\" apart from \"no events at all\" — check the Overview stat panels, which read \"No matching data\" when the range holds nothing.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -449,7 +449,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Errors over time, one series per event_type (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  TIMESTAMP_TRUNC(timestamp, HOUR) AS time,\n  event_type,\n  COUNT(*) AS errors\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND (ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR')\nGROUP BY time, event_type\nORDER BY time\n",
+          "rawSql": "-- Panel: Errors over time, one series per event_type (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  TIMESTAMP_TRUNC(timestamp, HOUR) AS time,\n  event_type,\n  COUNT(*) AS errors\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE))\nGROUP BY time, event_type\nORDER BY time\n",
           "format": 0,
           "location": ""
         }
@@ -562,7 +562,7 @@
         "x": 12,
         "y": 13
       },
-      "description": "Distinct error_message strings in range, most frequent first, capped at 50. Only events carrying a non-NULL error_message appear: an error that recorded no message (event_type ending in _ERROR, or UPPER(status) = 'ERROR', with a NULL error_message) has no string to group under, so these counts are a subset of what Errors over time charts. sessions and agents count the distinct sessions and agents that hit each message; last_seen is the most recent occurrence in range. PRIVACY: error strings can carry prompt or user content — review this panel before sharing the dashboard.",
+      "description": "Distinct error_message strings in range, most frequent first, capped at 50. Only events with a substantive message appear. Blank and placeholder messages are excluded, so these counts are a subset of what Errors over time charts. sessions and agents count the distinct sessions and agents that hit each message; last_seen is the most recent occurrence in range. PRIVACY: error strings can carry prompt or user content — review this panel before sharing the dashboard.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -576,7 +576,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Top error messages (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  error_message,\n  COUNT(*) AS errors,\n  COUNT(DISTINCT session_id) AS sessions,\n  COUNT(DISTINCT agent) AS agents,\n  MAX(timestamp) AS last_seen\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND error_message IS NOT NULL\nGROUP BY error_message\nHAVING COUNT(*) > 0\nORDER BY errors DESC\nLIMIT 50\n",
+          "rawSql": "-- Panel: Top error messages (Overview row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  error_message,\n  COUNT(*) AS errors,\n  COUNT(DISTINCT session_id) AS sessions,\n  COUNT(DISTINCT agent) AS agents,\n  MAX(timestamp) AS last_seen\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)\nGROUP BY error_message\nHAVING COUNT(*) > 0\nORDER BY errors DESC\nLIMIT 50\n",
           "format": 1,
           "location": ""
         }
@@ -1205,7 +1205,7 @@
         "x": 16,
         "y": 43
       },
-      "description": "TOOL_ERROR events plus completions that carry a non-NULL error_message or UPPER(status) = 'ERROR'. UNION ALL is intentional: one logical failure that emits both a TOOL_ERROR and an error-status TOOL_COMPLETED appears as two rows. PRIVACY: this table shows session IDs and raw error strings — review it before sharing the dashboard.",
+      "description": "TOOL_ERROR events plus completions that carry a substantive error message or UPPER(status) = 'ERROR'. UNION ALL is intentional: one logical failure that emits both a TOOL_ERROR and an error-status TOOL_COMPLETED appears as two rows. PRIVACY: this table shows session IDs and raw error strings — review it before sharing the dashboard.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -1219,7 +1219,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n\nUNION ALL\n\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')\nORDER BY timestamp DESC\nLIMIT 100\n",
+          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n\nUNION ALL\n\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND (COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE))\nORDER BY timestamp DESC\nLIMIT 100\n",
           "format": 1,
           "location": ""
         }
@@ -1284,7 +1284,7 @@
         "x": 0,
         "y": 52
       },
-      "description": "Session rollups over the raw agent_events table, capped at the 250 most recently active sessions in the locked 72-hour range. session_errors_in_window counts events whose event_type ends in _ERROR, or that carry a non-NULL error_message, or whose UPPER(status) = 'ERROR'. session_users_in_window lists every distinct user_id in the session, so it can name more than one. session_input_tokens_in_window / session_output_tokens_in_window sum $.usage.prompt / $.usage.completion over the session's LLM_RESPONSE events — the same values the LLM & FinOps panels report as prompt/completion tokens. There is no click-through: the interactive dashboard's Trace detail panel is deliberately absent from this public build. PRIVACY: session and user IDs are shown verbatim — review this panel before sharing the dashboard.",
+      "description": "Session rollups over the raw agent_events table, capped at the 250 most recently active sessions in the locked 72-hour range. session_errors_in_window counts events whose event_type ends in _ERROR, or that carry a substantive error message, or whose UPPER(status) = 'ERROR'. session_users_in_window lists every distinct user_id in the session, so it can name more than one. session_input_tokens_in_window / session_output_tokens_in_window sum $.usage.prompt / $.usage.completion over the session's LLM_RESPONSE events — the same values the LLM & FinOps panels report as prompt/completion tokens. There is no click-through: the interactive dashboard's Trace detail panel is deliberately absent from this public build. PRIVACY: session and user IDs are shown verbatim — review this panel before sharing the dashboard.",
       "datasource": {
         "type": "grafana-bigquery-datasource",
         "uid": "${DS_BIGQUERY}"
@@ -1298,7 +1298,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Recent sessions (Sessions row).\n-- Public-demo build; see README.md. Unlike the interactive build there are no\n-- HAVING LOGICAL_OR guards, so every rollup covers the session's whole window.\nSELECT\n  session_id,\n  STRING_AGG(DISTINCT user_id, ', ' ORDER BY user_id) AS session_users_in_window,\n  MIN(timestamp) AS started_in_window_at,\n  MAX(timestamp) AS last_event_in_window_at,\n  TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,\n  COUNT(DISTINCT agent) AS session_agents_in_window,\n  COUNT(*) AS session_events_in_window,\n  COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_input_tokens_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_output_tokens_in_window\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND session_id IS NOT NULL\nGROUP BY session_id\nORDER BY last_event_in_window_at DESC\nLIMIT 250\n",
+          "rawSql": "-- Panel: Recent sessions (Sessions row).\n-- Public-demo build; see README.md. Unlike the interactive build there are no\n-- HAVING LOGICAL_OR guards, so every rollup covers the session's whole window.\nSELECT\n  session_id,\n  STRING_AGG(DISTINCT user_id, ', ' ORDER BY user_id) AS session_users_in_window,\n  MIN(timestamp) AS started_in_window_at,\n  MAX(timestamp) AS last_event_in_window_at,\n  TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,\n  COUNT(DISTINCT agent) AS session_agents_in_window,\n  COUNT(*) AS session_events_in_window,\n  COUNTIF(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE)) AS session_errors_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_input_tokens_in_window,\n  IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',\n    COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),\n      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64)),\n    NULL)), 0)\n    AS session_output_tokens_in_window\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.agent_events`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND session_id IS NOT NULL\nGROUP BY session_id\nORDER BY last_event_in_window_at DESC\nLIMIT 250\n",
           "format": 1,
           "location": ""
         }

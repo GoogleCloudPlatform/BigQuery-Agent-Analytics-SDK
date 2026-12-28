@@ -113,6 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a line break split its row and the text after the break fell
   under the first column; a tab shifted the columns after it. Table
   cells now show `\n`, `\r` and `\t` as spaces.
+- **Dashboards ignore blank and placeholder error messages (#623)** — the
+  Streamlit and Grafana dashboards counted an `OK` event as an error when its
+  `error_message` was blank or a placeholder such as `null` or `nan`. They now
+  use the same message check as the SDK, so error rates drop where such a
+  message was an event's only error signal, and **Top errors** no longer lists
+  these messages.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as
