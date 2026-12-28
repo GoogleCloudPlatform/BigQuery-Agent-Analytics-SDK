@@ -1066,7 +1066,8 @@ for (const [description, start, end] of [
 
     assert.equal(range.value, "72");
     assert.deepEqual(range.options.map((option) => option.value), initialOptions);
-    assert.match(scope.textContent, /cached dashboard panels: unknown window/);
+    assert.match(scope.textContent, /dashboard panels: unknown window/);
+    assert.doesNotMatch(scope.textContent, /cached/);
 
     globalThis.__mountedApp.ontoolresult({ structuredContent: { data: valid } });
 
