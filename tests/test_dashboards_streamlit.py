@@ -37,6 +37,8 @@ import charts
 import models
 import queries
 
+from tests.test_grafana_dashboard import assert_error_query
+
 if _PREV_SKIP_DOTENV is None:
   os.environ.pop("BQAA_DASHBOARD_SKIP_DOTENV", None)
 else:
@@ -347,7 +349,6 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       "COUNT(*) AS events",
       "SAFE_DIVIDE(COUNTIF(",
       "ENDS_WITH(e.event_type, '_ERROR')",
-      "e.error_message IS NOT NULL",
       "UPPER(e.status) = 'ERROR'",
       "SELECT AVG(r.total_ms)",
       f"FROM {sample_refs.view('llm_responses')} AS r",
@@ -449,8 +450,7 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       "    AS duration_in_window_s",
       "COUNT(DISTINCT agent) AS session_agents_in_window",
       "COUNT(*) AS session_events_in_window",
-      "COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR"
-      " UPPER(status) = 'ERROR') AS session_errors_in_window",
+      "AS session_errors_in_window",
       "AS session_input_tokens_in_window",
       "AS session_output_tokens_in_window",
       "COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),",
@@ -475,7 +475,6 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       f"FROM {sample_refs.view('tool_errors')}",
       "UNION ALL",
       f"FROM {sample_refs.view('tool_completions')}",
-      "AND (error_message IS NOT NULL OR UPPER(status) = 'ERROR')",
       "ORDER BY timestamp DESC",
       "LIMIT 100",
   ):
@@ -533,7 +532,6 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
   assert "COUNT(DISTINCT session_id) AS sessions" in top_err
   assert "COUNT(DISTINCT agent) AS agents" in top_err
   assert "MAX(timestamp) AS last_seen" in top_err
-  assert "AND error_message IS NOT NULL" in top_err
   assert f"LIMIT {models.TOP_ERRORS_LIMIT}" in top_err
   assert "LIMIT 42" in queries.build_top_errors_sql(
       sample_refs, sample_window, limit=42
@@ -1752,8 +1750,8 @@ def test_row_overview_and_llm_metrics(sample_context):
 
   # 1. row_overview empty, normal, and None/NaN KPI values + chart wiring
   err_help = (
-      "An event counts as an error when its type ends in _ERROR, it carries an"
-      " error message, or its status is ERROR."
+      "An event counts as an error when its type ends in _ERROR, it carries a"
+      " substantive error message, or its status is ERROR."
   )
   ov_charts = {
       "Events over time": pd.DataFrame(
@@ -2666,3 +2664,18 @@ def test_apptest_lazy_tabs_and_session_trace_preservation(
         key="_active_tab",
     )
     assert sorted(fetched_labels) == sorted(tab_queries["Overview"])
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs"),
+    [
+        ("overview_totals", {}),
+        ("recent_sessions", {"limit": 250}),
+        ("errors_over_time", {}),
+        ("tool_errors", {"limit": 100}),
+        ("top_errors", {}),
+    ],
+)
+def test_error_builder_matches_sdk(name, kwargs, sample_refs, sample_window):
+  build = getattr(queries, f"build_{name}_sql")
+  assert_error_query(build(sample_refs, sample_window, **kwargs), name)
