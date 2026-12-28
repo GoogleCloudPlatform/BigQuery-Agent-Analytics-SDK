@@ -2292,6 +2292,36 @@ class TestCaseInsensitiveColumns:
     orders = [_outcome("f1", outcome_id="a1"), _outcome("f2", outcome_id="A1")]
     assert fetch(*orders) == ((2, 2), (0, 0))
 
+  @pytest.mark.parametrize("name", ["root_agent_name", "rule_id", "tool"])
+  def test_issues_that_differ_by_case_only_stay_apart(self, bq, client, name):
+    bq.default_collation = "COLLATE NOCASE"
+    swapped = getattr(FETCH, name).swapcase()
+    other = dataclasses.replace(FETCH, **{name: swapped})
+    record_diagnoses(client, [_session("f1"), _session("f2")])
+    # The second session is one of the other issue.
+    table = "`test-project.analytics.agent_issue_evidence`"
+    bq.db.execute(
+        f"UPDATE {table} SET {name} = ? WHERE session_id = 'f2'", (swapped,)
+    )
+    create_issue(client, FETCH, title="Ours")
+    create_issue(client, other, title="Other case")
+    ranking = _rank(bq, client, _outcome("f1"), collation="COLLATE NOCASE")
+    assert _figures(ranking) == {
+        "Ours": (1, 1, 1, None),
+        "Other case": (1, 0, None, None),
+    }
+    summary = {row["title"]: row["session_count"] for row in _summary(bq)}
+    assert summary == {"Ours": 1, "Other case": 1}
+
+  def test_no_text_column_of_a_table_keeps_its_collation(self):
+    """SQLite drops a collation where BigQuery keeps it, as in COALESCE."""
+    ddl = issue_store._EVIDENCE_DDL + issue_store._ISSUES_DDL
+    text = set(re.findall(r"(\w+) STRING", ddl))
+    ctes = issue_store._RANKED_CTES
+    cleared = r"COLLATE\((\w+), ''\)( AS \1\b)?"
+    assert set(m[0] for m in re.findall(cleared, ctes)) <= text
+    assert not text & set(re.findall(r"\w+", re.sub(cleared, "", ctes)))
+
 
 class TestOutcomeRanking:
 

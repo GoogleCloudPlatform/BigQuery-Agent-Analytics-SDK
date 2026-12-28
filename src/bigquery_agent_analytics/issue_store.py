@@ -185,39 +185,44 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issues` (
 # matchable ones are kept: a session diagnosed again as waiting or excluded
 # leaves the issue. Two writers can both insert a new issue, so only one row
 # per issue ID is kept too.
+#
+# A dataset with the default collation ``und:ci`` gives it to these tables, and
+# a comparison ignores case when either side does. Issue IDs are made with
+# regard to case, so the collation is cleared here, for every use below.
 _RANKED_CTES = """\
 WITH ranked_evidence AS (
   SELECT
-    identity_key,
-    session_id,
-    user_id,
-    match_status,
-    root_agent_name,
-    failure_category,
-    rule_id,
-    tool_status,
-    tool,
+    COLLATE(identity_key, '') AS identity_key,
+    COLLATE(session_id, '') AS session_id,
+    COLLATE(user_id, '') AS user_id,
+    COLLATE(match_status, '') AS match_status,
+    COLLATE(root_agent_name, '') AS root_agent_name,
+    COLLATE(failure_category, '') AS failure_category,
+    COLLATE(rule_id, '') AS rule_id,
+    COLLATE(tool_status, '') AS tool_status,
+    COLLATE(tool, '') AS tool,
     failure_time,
     ROW_NUMBER() OVER (
-      PARTITION BY identity_key
-      ORDER BY diagnosed_at DESC, created_at DESC, evidence_id DESC
+      PARTITION BY COLLATE(identity_key, '')
+      ORDER BY diagnosed_at DESC, created_at DESC,
+        COLLATE(evidence_id, '') DESC
     ) AS evidence_rank
   FROM `{project}.{dataset}.agent_issue_evidence`
 ),
 ranked_issues AS (
   SELECT
-    issue_id,
-    root_agent_name,
-    failure_category,
-    rule_id,
-    tool_status,
-    tool,
-    title,
-    definition,
+    COLLATE(issue_id, '') AS issue_id,
+    COLLATE(root_agent_name, '') AS root_agent_name,
+    COLLATE(failure_category, '') AS failure_category,
+    COLLATE(rule_id, '') AS rule_id,
+    COLLATE(tool_status, '') AS tool_status,
+    COLLATE(tool, '') AS tool,
+    COLLATE(title, '') AS title,
+    COLLATE(definition, '') AS definition,
     created_at,
     ROW_NUMBER() OVER (
-      PARTITION BY issue_id
-      ORDER BY created_at, title, definition
+      PARTITION BY COLLATE(issue_id, '')
+      ORDER BY created_at, COLLATE(title, ''), COLLATE(definition, '')
     ) AS issue_rank
   FROM `{project}.{dataset}.agent_issues`
 )"""
@@ -274,8 +279,7 @@ GROUP BY
 # happened, no other row can make that session one in which it did not. Hence
 # the three levels of ``session_results``: 2 happened, 1 may have, 0 did not.
 #
-# The caller's columns, and those of a dataset with a default collation, can
-# ignore case. A comparison does so when either side does, so both are cleared.
+# The caller's columns can ignore case too, so their collation is cleared.
 _OUTCOMES_SQL = f"""\
 {_RANKED_CTES},
 affected AS (
@@ -289,15 +293,6 @@ affected AS (
   WHERE issues.issue_rank = 1
     AND evidence.failure_time >= @period_start
     AND evidence.failure_time < @period_end
-),
-diagnosed AS (
-  SELECT
-    identity_key,
-    COLLATE(session_id, '') AS session_id,
-    COLLATE(user_id, '') AS user_id,
-    COLLATE(root_agent_name, '') AS root_agent_name
-  FROM ranked_evidence
-  WHERE evidence_rank = 1
 ),
 given_rows AS (
   SELECT
@@ -356,8 +351,9 @@ fitted_rows AS (
         found.basis
     ) AS fitting_sessions
   FROM outcome_rows AS found
-  INNER JOIN diagnosed
-    ON diagnosed.session_id = found.session_id
+  INNER JOIN ranked_evidence AS diagnosed
+    ON diagnosed.evidence_rank = 1
+    AND diagnosed.session_id = found.session_id
     AND (found.user_id IS NULL OR diagnosed.user_id = found.user_id)
     AND (
       found.root_agent_name IS NULL

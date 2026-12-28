@@ -499,6 +499,8 @@ the same figures with the issue IDs.
   makes both copies unclear. Leave incomplete copies out of your table.
 - **Upper and lower case** always differ, in `basis`, IDs and names, also when
   a column or dataset has the collation `und:ci`.
+- **Types.** The text columns must be `STRING`. If your view has no order
+  number, write `CAST(NULL AS STRING) AS outcome_id`; cast a numeric one too.
 - **What is not reported.** Both numbers cover only rows that fit a session of
   the ranking. Rows of other sessions, such as clean ones, are ignored. A
   second run of a session is noticed only if it was diagnosed too.
