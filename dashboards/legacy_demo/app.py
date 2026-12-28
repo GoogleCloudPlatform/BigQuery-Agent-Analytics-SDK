@@ -26,7 +26,12 @@ ENRICHED_EVENTS_CTE = """
             WHEN event_type LIKE 'HITL_%' THEN 'hitl'
             ELSE 'other'
         END AS event_family,
-        (status = 'ERROR' OR error_message IS NOT NULL OR event_type LIKE '%_ERROR') AS is_canonical_error
+        (
+            COALESCE(UPPER(status) = 'ERROR', FALSE)
+            OR COALESCE(LOWER(TRIM(error_message)) NOT IN
+                ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+            OR COALESCE(event_type LIKE '%_ERROR', FALSE)
+        ) AS is_canonical_error
     FROM {table_ref}
     WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @time_hours HOUR)
     AND (@agent_name IS NULL OR agent = @agent_name)

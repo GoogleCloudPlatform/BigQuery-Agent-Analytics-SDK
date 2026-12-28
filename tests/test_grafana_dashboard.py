@@ -35,6 +35,7 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
    those events.
 """
 
+import ast
 import contextlib
 import datetime
 import itertools
@@ -52,6 +53,7 @@ from bigquery_agent_analytics.views import ViewManager
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboards" / "grafana" / "bqaa-dashboard.json"
+PUBLIC_DEMO_PATH = DASHBOARD_PATH.with_name("bqaa-public-demo.json")
 GALLERY_PATH = DASHBOARD_PATH.parent / "gallery" / "bqaa-dashboard.gallery.json"
 FILTER_VARIABLES = ("agent", "user_id", "event_type", "session_id")
 ALL_VALUE = '["___ALL___"]'
@@ -383,6 +385,16 @@ _REWRITES = (
     # Dialect: bare table names, and calls in place of the constructs that
     # take keywords as arguments.
     (_TABLE_REFERENCE, r"\1"),
+    (r"`YOUR_PROJECT_ID\.YOUR_DATASET_ID\.(\w+)`", r"\1"),
+    (
+        r"TIMESTAMP_SUB\(CURRENT_TIMESTAMP\(\), INTERVAL 72 HOUR\)",
+        f"'{_TIME_FROM}'",
+    ),
+    (r"CURRENT_TIMESTAMP\(\)", f"'{_TIME_TO}'"),
+    (
+        r'TIMESTAMP "(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\+00:00"',
+        r"'\1T\2Z'",
+    ),
     (
         r"SAFE_CAST\((JSON_VALUE\(\w+, '[^']*'\)) AS INT64\)",
         r"SAFE_CAST_INT64(\1)",
@@ -587,6 +599,8 @@ _SCALAR_FUNCTIONS = {
     "JSON_VALUE": (2, _json_value),
     "SAFE_CAST_INT64": (1, _safe_cast_int64),
     "SAFE_DIVIDE": (2, lambda x, y: None if x is None or not y else x / y),
+    # BigQuery TRIM strips whitespace. SQLite's default strips spaces.
+    "TRIM": (1, lambda value: None if value is None else value.strip()),
     "TIMESTAMP_DIFF": (3, _timestamp_diff),
     "TIMESTAMP_MILLIS": (1, _timestamp_millis),
     "UNIX_MILLIS": (1, _unix_millis),
@@ -1192,21 +1206,24 @@ _ERROR_QUERY_PATTERNS = {
 }
 
 
+ERROR_MESSAGES = (
+    "",
+    " \t\n ",
+    " NuLL ",
+    " NaN ",
+    " NoNe ",
+    " NaT ",
+    " <NA> ",
+    None,
+)
+REAL_ERROR_MESSAGES = (" timeout ", " NaN in payload ", "null pointer")
+
+
 def assert_error_predicate(predicate, scope="events"):
   rows = [
       ("LLM_RESPONSE", "OK", message)
-      for message in (
-          "",
-          " \t\n ",
-          " NuLL ",
-          " NaN ",
-          " NoNe ",
-          " NaT ",
-          " <NA> ",
-          None,
-      )
+      for message in ERROR_MESSAGES + REAL_ERROR_MESSAGES
   ] + [
-      ("LLM_RESPONSE", "OK", "timeout"),
       ("LLM_ERROR", "OK", None),
       ("TOOL_ERROR", "OK", None),
       ("LLM_RESPONSE", "error", " null "),
@@ -1224,18 +1241,8 @@ def assert_error_predicate(predicate, scope="events"):
         ("LLM_RESPONSE", " error ", None),
         (" llm_error ", "OK", None),
     ]
-  with contextlib.closing(sqlite3.connect(":memory:")) as db:
-    db.create_function(
-        "ENDS_WITH",
-        2,
-        lambda value, suffix: (
-            None if value is None else value.endswith(suffix)
-        ),
-    )
-    # BigQuery TRIM strips whitespace. SQLite's default TRIM strips spaces.
-    db.create_function(
-        "TRIM", 1, lambda value: (None if value is None else value.strip())
-    )
+  with contextlib.closing(_connect()) as db:
+    db.execute("PRAGMA case_sensitive_like = ON")
     for row in rows:
       event_type, status, message = row
       if scope == "bqca":
@@ -1255,6 +1262,77 @@ def assert_error_predicate(predicate, scope="events"):
           row,
       ).fetchone()
       assert actual == expected, row
+
+
+def test_legacy_demo_error_predicate():
+  app = ROOT / "dashboards/legacy_demo/app.py"
+  (sql,) = (
+      ast.literal_eval(node.value)
+      for node in ast.parse(app.read_text()).body
+      if isinstance(node, ast.Assign)
+      and any(
+          isinstance(target, ast.Name) and target.id == "ENRICHED_EVENTS_CTE"
+          for target in node.targets
+      )
+  )
+  predicate = re.search(
+      r"^        (\([^;]*?\)) AS is_canonical_error", sql, re.M
+  )
+  assert predicate
+  assert_error_predicate(predicate[1])
+
+
+def assert_displayed_error_messages(sql, event_type, **columns):
+  messages = ERROR_MESSAGES + REAL_ERROR_MESSAGES
+  events = [
+      _event(
+          event_type,
+          session_id=str(index),
+          status="ERROR",
+          error_message=message,
+          **columns,
+      )
+      for index, message in enumerate(messages)
+  ]
+  fields, rows = _run(sql, events)
+  session = fields.index("session_id")
+  message = fields.index("error_message")
+  assert len(rows) == len(events)
+  assert {row[session]: row[message] for row in rows} == {
+      event["session_id"]: value if value in REAL_ERROR_MESSAGES else None
+      for event, value in zip(events, messages)
+  }
+
+
+@pytest.mark.parametrize(
+    ("filename", "event_type"),
+    [
+        ("tool_errors.sql", "TOOL_ERROR"),
+        ("tool_errors.sql", "TOOL_COMPLETED"),
+        ("public-demo/tool_errors.sql", "TOOL_ERROR"),
+        ("public-demo/tool_errors.sql", "TOOL_COMPLETED"),
+        ("trace_detail.sql", "LLM_ERROR"),
+    ],
+)
+def test_canonical_error_message_display(filename, event_type):
+  sql = (DASHBOARD_PATH.parent / "queries" / filename).read_text()
+  assert_displayed_error_messages(sql, event_type)
+
+
+@pytest.mark.parametrize(
+    "path", [DASHBOARD_PATH, PUBLIC_DEMO_PATH, GALLERY_PATH]
+)
+def test_top_error_messages_empty_text(path):
+  dashboard = json.loads(path.read_text())
+  (panel,) = (
+      p
+      for p in _walk(dashboard["panels"])
+      if p.get("title") == "Top error messages"
+  )
+  assert (
+      panel["fieldConfig"]["defaults"]["noValue"]
+      == "No error messages in this range."
+  )
 
 
 def assert_error_query(sql, name):
