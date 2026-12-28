@@ -57,9 +57,9 @@ Per run, the orchestrator:
    capped at `lookback_hours` worth of history.
 3. Discovers terminal-event sessions (`event_type =
    'AGENT_COMPLETED'`) and materializes them one at a time.
-4. Advances the checkpoint to the latest successful session's
-   completion timestamp (never past a failure — partial failure
-   leaves a tight high-water mark for the next run).
+4. Advances the checkpoint to the latest successful completion
+   strictly before the first failure, or the latest completion if
+   all sessions succeeded.
 5. Writes the JSON report to stdout for Cloud Logging.
 
 State-table semantics, overlap-windowed late-arrival handling,
@@ -408,10 +408,9 @@ Each entry includes:
   fully-succeeded sessions only. On a partial failure it can
   disagree with `table_statuses[].rows_inserted`, which also
   counts rows that landed for the failed session.
-* `table_statuses` — per-table cleanup/insert status. A
-  `cleanup_status = "delete_failed"` entry means the BQ
-  streaming buffer pinned a table within the ~90-min window —
-  expected, not a code error.
+* `table_statuses` — per-table cleanup/insert status. Check
+  `cleanup_status = "delete_failed"` even if the run succeeded.
+  The table may contain duplicate rows (see below).
 * `compiled_outcomes` — C2 (compiled-extractor) telemetry.
 * `failures` — list of failed sessions with error codes.
 * `ok` — overall success boolean.
@@ -584,31 +583,40 @@ documenting.
 **Overlap-windowed re-claim.** `BQAA_OVERLAP_MINUTES` re-scans
 events slightly older than the prior checkpoint. Default 15 min
 is fine for low-latency ingestion; bump higher for slower
-sources. The materializer is idempotent per session (delete-then-
-insert keyed on `session_id`), so re-scanning is safe.
+sources. Each replay replaces rows by `session_id` in the tables
+populated by that session.
 
 **Partial failures.** If session 3 of 5 raises during
 extraction, the orchestrator stops, advances the checkpoint to
 session 2's completion timestamp, writes a state row with
 `ok=False`, and exits non-zero. The next scheduled run picks up
-from session 2's timestamp and retries session 3 (idempotent
-because session-level delete-then-insert).
+from session 2's timestamp, minus overlap. If session 3 instead
+writes some tables and fails on another, the job also attempts
+sessions 4 and 5. Their success cannot advance the checkpoint
+past session 3. A retry can therefore process them again.
 
-**Streaming-buffer pinning.** When inserts land in the streaming
-buffer (default for `insert_rows_json`), BQ pins those rows for
-~30-90 min during which DML `DELETE` returns an error. The
-materializer surfaces this as `cleanup_status = "delete_failed"`
-in `table_statuses` — operator-visible, not silent. The session-
-level delete-then-insert pattern degrades gracefully: if delete
-failed, the insert still happens, producing duplicates that the
-*next* successful delete cleans up.
+**Immediate retries.** The window job loads graph rows into a
+staging table and uses DML to replace the session's rows in the
+target. BigQuery can delete these rows immediately on retry.
+The append-only state table is unchanged. Rows streamed by an
+older job or another writer may still be buffered. If a delete
+fails, the insert can still succeed and leave duplicates. Check
+the cause, then backfill the affected interval once deletion is
+possible, even if the checkpoint has moved on.
 
-**Idempotent retries.** Cloud Run Job retry policy: this script
-sets `--max-retries 2` by default (issue #183), tunable via
-the `--max-retries N` flag. The orchestrator's checkpoint +
-session-level idempotency mean additional retries are safe —
-each retry resumes from the last successful session, no
-double-counting. For transient BigQuery slot pressure or
+**Budget for replays.** Each populated physical table costs one
+load job per session per attempt. Multiply by scheduled runs and
+include retries when checking [BigQuery load job quotas](https://cloud.google.com/bigquery/quotas#load_jobs).
+For example, 100 sessions touching five tables every six hours
+use 2,000 loads per day, or 6,000 with two full retries each.
+Loads run sequentially alongside extraction and DML. Measure a
+representative window against the deploy script's 30-minute task
+timeout. Set `--max-sessions` (`BQAA_MAX_SESSIONS`) to bound work
+per attempt, including repeated `AI.GENERATE` calls on persistent
+failures. Allow enough lookback to drain the backlog.
+
+**Cloud Run retries.** The deploy script defaults to
+`--max-retries 2` (issue #183). For transient BigQuery slot pressure or
 short-lived rate-limiting events, two retries silently
 absorb the noise; the on-call doesn't get paged for a
 condition the next scheduled fire would have recovered from
@@ -767,7 +775,12 @@ that look identical from `rows_materialized` alone:
   some (or every) insert returned an error; a partial failure
   fails the session and holds the checkpoint before it, so the
   failed table is retried while the session remains inside
-  `lookback_hours`. (`cleanup_status="delete_failed"` alone —
+  `lookback_hours`. When some tables succeed, the job continues
+  with later sessions so they can land before the window moves on.
+  These sessions may be replayed on the next run. If a failed
+  session has aged out, fix the insert error and replay the affected
+  interval with `--backfill` as described above.
+  (`cleanup_status="delete_failed"` alone —
   streaming-buffer pinning — is non-fatal and does not fail the
   session.) The `failures[].error_detail`
   names the specific tables (e.g.,
