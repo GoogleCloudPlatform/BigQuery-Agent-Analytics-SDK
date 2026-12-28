@@ -38,6 +38,9 @@ HAS_ERROR_MESSAGE = (
     "COALESCE(LOWER(TRIM({p}error_message)) NOT IN "
     "('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)"
 )
+_DISPLAY_ERROR_MESSAGE = (
+    f'IF({HAS_ERROR_MESSAGE.format(p="")}, error_message, NULL)'
+)
 _ERROR_STATUS = "COALESCE(UPPER({p}status) = 'ERROR', FALSE)"
 _ERROR_PREDICATE = (
     "COALESCE(ENDS_WITH({p}event_type, '_ERROR'), FALSE)"
@@ -538,7 +541,7 @@ def build_tool_errors_sql(refs: TableRefs, window: Window, limit: int) -> str:
 SELECT
   timestamp,
   tool_name,
-  error_message,
+  {_DISPLAY_ERROR_MESSAGE} AS error_message,
   agent,
   session_id
 FROM {refs.view("tool_errors")}
@@ -550,7 +553,7 @@ UNION ALL
 SELECT
   timestamp,
   tool_name,
-  error_message,
+  {_DISPLAY_ERROR_MESSAGE} AS error_message,
   agent,
   session_id
 FROM {refs.view("tool_completions")}
@@ -661,7 +664,7 @@ SELECT
   ) AS model,
   JSON_VALUE(content, '$.tool') AS tool_name,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms,
-  error_message,
+  {_DISPLAY_ERROR_MESSAGE} AS error_message,
   trace_id,
   span_id,
   parent_span_id,

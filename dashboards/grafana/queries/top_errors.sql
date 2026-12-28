@@ -9,8 +9,8 @@
 -- errors when errors did occur — the same exemption errors_over_time.sql makes.
 -- HAVING COUNT(*) > 0 is a written-down contract rather than a live filter: the
 -- GROUP BY already emits no rows when nothing matches, which is what lets the
--- panel fall back to its "No errors in range" text. Stating it next to the
--- aggregate keeps a later edit that widens the input set (an outer join, or the
+-- panel show its "No error messages in this range." text. The HAVING clause
+-- keeps a later edit that widens the input set (an outer join, or the
 -- error predicate moved out of the WHERE into a COUNTIF) from silently listing
 -- zero-count rows.
 SELECT
