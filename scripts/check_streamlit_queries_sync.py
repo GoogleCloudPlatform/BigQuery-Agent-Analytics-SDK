@@ -11,11 +11,15 @@ from unittest.mock import MagicMock
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
 if __package__:
+  from .check_grafana_queries_sync import path_label
   from .check_grafana_queries_sync import strip_comments as strip_sql_comments
+  from .check_grafana_queries_sync import unmapped_banner_header
 else:
   if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+  from check_grafana_queries_sync import path_label
   from check_grafana_queries_sync import strip_comments as strip_sql_comments
+  from check_grafana_queries_sync import unmapped_banner_header
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 STREAMLIT_DIR = REPOSITORY_ROOT / "dashboards" / "streamlit"
@@ -146,13 +150,6 @@ DEFAULT_WINDOW = models.Window(
 )
 
 
-def _path_label(path: Path) -> str:
-  try:
-    return path.relative_to(REPOSITORY_ROOT).as_posix()
-  except ValueError:
-    return str(path)
-
-
 def check_unmapped_canonical_queries(
     directory: Path, mapped_files: set[str]
 ) -> int:
@@ -178,16 +175,14 @@ def check_unmapped_canonical_queries(
   if not unmapped:
     return 0
 
-  directory_label = _path_label(directory)
-  border = "  " + "*" * 64
-  title = ("* ERROR: unmapped SQL files in " + directory_label + "/").ljust(63)
+  border, header = unmapped_banner_header(directory, REPOSITORY_ROOT)
   body = (
       "  The .sql file(s) below are missing from CANONICAL_QUERIES and\n"
       "  EXEMPT_CANONICAL_QUERIES, so they are never validated against the\n"
       "  dashboard:\n" + "".join(f"    - {name}\n" for name in unmapped)
   )
   print(
-      f"\n{border}\n  {title}*\n{border}\n{body}{border}",
+      f"\n{border}\n{header}\n{border}\n{body}{border}",
       file=sys.stderr,
   )
   return len(unmapped)
@@ -666,7 +661,7 @@ def main():
       diff = difflib.unified_diff(
           norm_grafana.splitlines(),
           norm_streamlit.splitlines(),
-          fromfile=_path_label(QUERIES_DIRECTORY / filename),
+          fromfile=path_label(QUERIES_DIRECTORY / filename, REPOSITORY_ROOT),
           tofile=f"Streamlit ({filename})",
           lineterm="",
       )
