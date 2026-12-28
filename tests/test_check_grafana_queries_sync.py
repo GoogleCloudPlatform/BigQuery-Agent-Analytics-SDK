@@ -34,6 +34,7 @@ accepted. They are now rejected and stay rejected here:
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -157,6 +158,70 @@ def test_query_diff_uses_plain_path_outside_repository(
       if line.startswith("--- ")
   )
   assert diff_label == str(query_path)
+
+
+@pytest.fixture(params=[False, True], ids=["in_repo", "outside_repo"])
+def query_directory_label(request, main_dashboard_copy, tmp_path, monkeypatch):
+  _, directory = main_dashboard_copy
+  if request.param:
+    monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path / "other_repository")
+    directory = directory / ("long_directory_" * 5)
+    directory.mkdir()
+    return directory, str(directory), os.sep
+  return directory, "dashboards/grafana/queries", "/"
+
+
+def test_unmapped_query_banner(query_directory_label, capsys):
+  directory, label, separator = query_directory_label
+  mapped_files = {path.name for path in directory.glob("*.sql")}
+  filename = "unmapped.sql"
+  (directory / filename).write_text("SELECT 1\n", encoding="utf-8")
+
+  assert (
+      check.check_unmapped_queries(directory, mapped_files, "PANEL_QUERIES")
+      == 1
+  )
+  lines = capsys.readouterr().err.splitlines()
+  border = "  " + "*" * 64
+  assert lines[1] == lines[-1] == border
+  header_end = lines.index(border, 2)
+  header = lines[2:header_end]
+  assert all(
+      len(line) == len(border)
+      and line.startswith("  * ")
+      and line.endswith("*")
+      for line in header
+  )
+  title = "ERROR: unmapped SQL files in"
+  if label == "dashboards/grafana/queries":
+    assert header == [f"  * {title} {label}/     *"]
+  else:
+    assert header[0][4:-1].rstrip() == title
+    path_lines = [line[4:-1] for line in header[1:]]
+    assert "".join(path_lines).rstrip() == label + separator
+  assert f"    - {filename}" in lines
+
+
+def test_missing_canonical_query_label(query_directory_label, capsys):
+  directory, label, separator = query_directory_label
+  filename = "missing.sql"
+
+  assert check.read_canonical_queries(directory, {filename}) == ({}, 1)
+  assert capsys.readouterr().err.startswith(
+      f"ERROR: cannot read canonical query {label}{separator}{filename}: "
+  )
+
+
+def test_public_demo_query_label(query_directory_label, monkeypatch, capsys):
+  directory, label, separator = query_directory_label
+  monkeypatch.setattr(check, "PUBLIC_DEMO_QUERIES_DIRECTORY", directory)
+  filename = "mutant.sql"
+
+  assert check.check_public_demo_queries({filename: "SELECT 1"}) == 1
+  assert capsys.readouterr().err.startswith(
+      f"ERROR: public demo query {label}{separator}{filename} "
+      "must name every table"
+  )
 
 
 @pytest.mark.parametrize("variable_name", ["agent", "user_id", "session_id"])
