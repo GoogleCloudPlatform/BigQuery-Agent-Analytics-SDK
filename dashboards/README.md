@@ -15,3 +15,5 @@ Self-hosted observability and analytics dashboards for BigQuery Agent Analytics.
 | **Web (React/Vite)**        | Full-stack React + TypeScript dashboard with Vercel API backend (formerly `dashboard_v2/`)  | [Web App Guide](web/README.md)                              |
 | **MCP App (TypeScript)**    | Interactive Langfuse/Arize-style observability dashboard rendered inside MCP hosts via the MCP Apps extension (also serves as a standalone web app) | [MCP App Guide](mcp_app/README.md)                          |
 | **Demo Streamlit (Legacy)** | Original standalone demo app and Colab tutorial for raw ADK table logs                      | [Legacy Demo App](legacy_demo/README.md)                    |
+
+For natural-language questions over the same events, see the [golden questions for conversational analytics](conversational_analytics/README.md): ten questions with SQL, expected results, and a glossary.
