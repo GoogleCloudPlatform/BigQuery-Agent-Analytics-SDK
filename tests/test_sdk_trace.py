@@ -232,6 +232,60 @@ class TestSpan:
     span = Span.from_bigquery_row(row)
     assert span.latency_ms == 200
 
+  @pytest.mark.parametrize(
+      ("latency_ms", "expected"),
+      [
+          ("5", 5),
+          ("null", None),
+          ("NaN", None),
+          ("[1]", None),
+          ("true", None),
+          ("not json", None),
+          pytest.param("[" * 200_000, None, id="deeply nested"),
+          (float("nan"), None),
+          ({"total_ms": float("nan")}, None),
+      ],
+  )
+  def test_from_bigquery_row_latency_that_is_not_an_object(
+      self, latency_ms, expected
+  ):
+    span = Span.from_bigquery_row({"latency_ms": latency_ms})
+    assert span.latency_ms == expected
+    assert span.time_to_first_token_ms is None
+
+  @pytest.mark.parametrize(
+      "field", ["agent", "status", "session_id", "user_id", "trace_id"]
+  )
+  def test_from_bigquery_row_non_string_fields_become_none(self, field):
+    for value in (None, float("nan"), 7, b"x", {"a": 1}):
+      assert getattr(Span.from_bigquery_row({field: value}), field) is None
+    assert getattr(Span.from_bigquery_row({field: "x"}), field) == "x"
+
+  @pytest.mark.parametrize("missing", [None, float("nan")])
+  def test_from_bigquery_row_missing_error_message_is_none(self, missing):
+    span = Span.from_bigquery_row({"error_message": missing})
+    assert span.error_message is None
+    assert not span.has_error
+    assert span.summary == ""
+
+  def test_from_bigquery_row_keeps_a_non_text_error_message_as_an_error(self):
+    for value, text in (
+        ({"code": None, "ok": True}, '{"code":null,"ok":true}'),
+        ([1, "x"], '[1,"x"]'),
+        (b"boom", "boom"),
+        (7, "7"),
+        ({(1, 2): "x"}, "{(1, 2): 'x'}"),  # json cannot encode the key
+    ):
+      span = Span.from_bigquery_row({"error_message": value})
+      assert span.error_message == text
+      assert span.has_error
+      assert span.summary == text
+
+  def test_from_bigquery_row_numpy_nan_latency_is_missing(self):
+    np = pytest.importorskip("numpy")
+    span = Span.from_bigquery_row({"latency_ms": np.float32("nan")})
+    assert span.latency_ms is None
+
   def test_from_bigquery_row_with_content_parts(self):
     row = {
         "event_type": "LLM_RESPONSE",

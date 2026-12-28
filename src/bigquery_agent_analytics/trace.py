@@ -1000,6 +1000,25 @@ def _str_or_none(value: Any) -> Optional[str]:
   return value if isinstance(value, str) else None
 
 
+def _error_message_or_none(value: Any) -> Optional[str]:
+  """Returns an ``error_message`` as text, or ``None`` if it is missing.
+
+  Unlike ``_str_or_none``, this keeps a malformed value (as JSON for a dict
+  or list), so that its row still counts as an error.
+  """
+  value = _from_numpy(value)
+  if _is_missing(value):
+    return None
+  if isinstance(value, bytes):
+    return value.decode("utf-8", "replace")
+  if isinstance(value, str):
+    return value
+  try:
+    return _answer_text(value)
+  except (TypeError, ValueError, RecursionError):
+    return str(value)
+
+
 def _is_bigquery_row(value: Any) -> bool:
   """Returns whether value is a BigQuery Row without importing BigQuery."""
   table_module = sys.modules.get("google.cloud.bigquery.table")
@@ -1193,18 +1212,20 @@ class Span:
     if not isinstance(event_type, str):
       event_type = "UNKNOWN"
 
-    latency_ms = row.get("latency_ms")
+    latency_ms = _from_numpy(row.get("latency_ms"))
     time_to_first_token_ms = None
     if isinstance(latency_ms, str):
       try:
-        latency_data = json.loads(latency_ms)
-        time_to_first_token_ms = latency_data.get("time_to_first_token_ms")
-        latency_ms = latency_data.get("total_ms")
-      except (json.JSONDecodeError, TypeError):
+        latency_ms = json.loads(latency_ms)
+      except (ValueError, RecursionError):
         latency_ms = None
-    elif isinstance(latency_ms, dict):
+      if isinstance(latency_ms, (bool, str, list)):
+        latency_ms = None
+    if isinstance(latency_ms, dict):
       time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
       latency_ms = latency_ms.get("total_ms")
+    if _is_missing(latency_ms):
+      latency_ms = None
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
@@ -1251,20 +1272,20 @@ class Span:
 
     return cls(
         event_type=event_type,
-        agent=row.get("agent"),
+        agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
         attributes=attributes,
         span_id=_str_or_none(row.get("span_id")),
         parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
-        status=row.get("status", "OK"),
-        error_message=row.get("error_message"),
+        status=_str_or_none(row.get("status", "OK")),
+        error_message=_error_message_or_none(row.get("error_message")),
         content_parts=content_parts,
-        session_id=row.get("session_id"),
+        session_id=_str_or_none(row.get("session_id")),
         invocation_id=_str_or_none(row.get("invocation_id")),
-        user_id=row.get("user_id"),
-        trace_id=row.get("trace_id"),
+        user_id=_str_or_none(row.get("user_id")),
+        trace_id=_str_or_none(row.get("trace_id")),
         time_to_first_token_ms=time_to_first_token_ms,
         otel_span_id=otel_span_id,
         otel_trace_id=otel_trace_id,
