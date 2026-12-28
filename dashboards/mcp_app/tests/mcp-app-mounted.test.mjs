@@ -983,12 +983,13 @@ test("embedded widget expires when the range duration changes", async (t) => {
   assert.match(env.required.get("foot-note").textContent, /42 KB scanned/);
   assert.ok(view.textContent.includes("Window: last 24 h"));
 
+  // Return to the embedded default so a stale pre-widget duration would keep the widget.
   const newWindow = mockDashboard(
-    new Date("2026-12-19T00:00:00Z"), new Date(end), "hour",
+    new Date("2026-12-15T00:00:00Z"), new Date(end), "hour",
   );
   app.ontoolresult({ structuredContent: { data: newWindow } });
 
-  assert.equal(range.value, "72");
+  assert.equal(range.value, "168");
   assert.equal(view.textContent.includes("Window: last 24 h"), false);
 });
 
@@ -1006,13 +1007,23 @@ test("embedded startup removes Server default", async (t) => {
 for (const [description, start, end] of [
   ["a window shorter than 30 minutes", "2026-12-21T00:00:00Z", "2026-12-21T00:29:00Z"],
   ["unparseable timestamps", "invalid start", "invalid end"],
+  ["reversed timestamps", "2026-12-21T01:00:00Z", "2026-12-21T00:00:00Z"],
 ]) {
   test(`embedded widget push preserves the range with ${description}`, async (t) => {
-    const env = await mount({ hash: "#view=explore", embedded: true });
+    const env = await mount({ hash: "#view=explore&range=72", embedded: true });
     t.after(env.restore);
 
     const range = env.required.get("f-range");
-    assert.equal(range.value, "168");
+    const initialOptions = range.options.map((option) => option.value);
+    assert.equal(range.value, "72");
+    const refreshed = mockDashboard(
+      new Date("2026-12-19T00:00:00Z"), new Date("2026-12-22T00:00:00Z"), "hour",
+    );
+    const toolCalls = [];
+    globalThis.__callServerTool = async (call) => {
+      toolCalls.push(call);
+      return { structuredContent: { data: refreshed } };
+    };
     globalThis.__mountedApp.ontoolresult({
       structuredContent: {
         data: {
@@ -1024,10 +1035,45 @@ for (const [description, start, end] of [
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    assert.deepEqual({
-      selected: range.value,
-      invalidOptions: range.options.map((option) => option.value).filter((value) => value === "0" || value === "NaN"),
-    }, { selected: "168", invalidOptions: [] });
+    assert.equal(range.value, "72");
+    assert.deepEqual(range.options.map((option) => option.value), initialOptions);
+    assert.deepEqual(toolCalls, [
+      { name: "query_agent_metrics", arguments: { time_range_hours: 72 } },
+    ]);
+  });
+}
+
+for (const [description, start, end] of [
+  ["unparseable timestamps", "invalid start", "invalid end"],
+  ["equal timestamps", "2026-12-21T00:00:00Z", "2026-12-21T00:00:00Z"],
+  ["reversed timestamps", "2026-12-21T01:00:00Z", "2026-12-21T00:00:00Z"],
+]) {
+  test(`embedded dashboard push preserves the range with ${description}`, async (t) => {
+    const env = await mount({ hash: "#range=72", embedded: true });
+    t.after(env.restore);
+
+    const range = env.required.get("f-range");
+    const scope = env.required.get("scope-note");
+    const initialOptions = range.options.map((option) => option.value);
+    assert.equal(range.value, "72");
+
+    const valid = mockDashboard(
+      new Date("2026-12-20T00:00:00Z"), new Date("2026-12-22T00:00:00Z"), "hour",
+    );
+    globalThis.__mountedApp.ontoolresult({
+      structuredContent: { data: { ...valid, meta: { ...valid.meta, start, end } } },
+    });
+
+    assert.equal(range.value, "72");
+    assert.deepEqual(range.options.map((option) => option.value), initialOptions);
+    assert.match(scope.textContent, /cached dashboard panels: unknown window/);
+
+    globalThis.__mountedApp.ontoolresult({ structuredContent: { data: valid } });
+
+    assert.equal(range.value, "48");
+    assert.deepEqual(range.options.map((option) => option.value), [...initialOptions, "48"]);
+    assert.match(scope.textContent, /last 2 days/);
+    assert.doesNotMatch(scope.textContent, /cached dashboard panels/);
   });
 }
 

@@ -14,8 +14,9 @@ backend calls a model; everything else is offline and deterministic.
 | `failure_judge` | dossiers, a rubric, a backend (BigQuery built in) | a validated `JudgeFailureLabel` per session |
 | `failure_diagnosis` | both | a `SessionDiagnosis`: accepted when both agree |
 
-A fifth module, `issue_store`, stores diagnoses in BigQuery. See
-[Track recurring failures](#track-recurring-failures).
+A fifth module, `issue_store`, stores diagnoses in BigQuery, and which
+sessions were checked. See [Track recurring failures](#track-recurring-failures)
+and [Record every checked session](#record-every-checked-session).
 
 ## Quick start
 
@@ -378,3 +379,74 @@ before treating them as one problem.
   `task`, `rubric` or `checks` hold private details. Otherwise these
   columns can hold customer data. Default titles and definitions use only
   the matching fields; text you pass to `create_issue` is stored as given.
+
+## Record every checked session
+
+The issue tables hold only failures. To say that a failure stopped, you also
+need the sessions that came back clean, and those whose check never finished.
+`record_checked_sessions` adds one row per checked session:
+
+```python
+from bigquery_agent_analytics.issue_store import CheckedSession
+from bigquery_agent_analytics.issue_store import record_checked_sessions
+
+(checked,) = record_checked_sessions(client, [
+    CheckedSession(
+        rows,
+        identity=trace.identity,
+        scope=trace.scope,
+        failed=True,          # what your own check says
+        diagnosis=diagnosis,  # leave out for a session that passed
+        agent_version="2.1",  # if you know it
+    )
+])
+print(checked.result)
+```
+
+| `result` | Meaning |
+| --- | --- |
+| `passed` | your own check found no failure (`failed=False`) |
+| `failed_clear` | failed, and `record_diagnoses` would store it as `matchable` |
+| `failed_unclear` | failed and the judge finished, but the diagnosis would wait |
+| `excluded` | the judge excluded the session |
+| `not_finished` | failed, but there is no diagnosis, no judge ran, or it returned an error or an invalid reply |
+
+| Name | Holds |
+| --- | --- |
+| `agent_session_checks` | one row per check; rows are only added |
+| `agent_checked_sessions` (view) | one row per session, with its newest result |
+
+Count sessions in the view. This gives those since a deployment:
+
+```sql
+SELECT result, COUNT(*) AS sessions
+FROM `my-project.agent_analytics.agent_checked_sessions`
+WHERE session_time >= @deployed_at
+GROUP BY result
+```
+
+**Read `not_finished` before you read zero failures as good news.** After a
+judge outage every failed session is `not_finished`. Run the check again and
+record it: the newer result replaces it.
+
+- **You choose.** The store does not pick sessions or decide which ones
+  failed. Leave out a session whose own check did not run.
+- **Which check counts.** The one with the latest `checked_at`, then the later
+  call, then the higher `check_id`, so two calls in the same instant have a
+  fixed order too. `checked_at` defaults to the time of the call, so set it
+  when you record an older check. The newest check counts even when it did not
+  finish.
+- **Which session.** The key and the row checks are those of
+  `agent_issue_evidence`, so two users with one session ID are two sessions.
+- **`session_time`.** The time of the session's last row, for every result. A
+  failure's time is never later than that, so a session that failed after a
+  deployment is also counted as checked after it. It is `NULL` when no row has
+  a time. Such a session is on neither side of a date.
+- **Versions.** `taxonomy_version` and `judge_id` come from the diagnosis, and
+  `judge_status` from its judge. They are `NULL` when there is none.
+  `sdk_version` is the installed release and stands for the built-in rules,
+  which have no version of their own. `rules_version` is your name for your
+  own check and `checks`.
+- **Text.** No evidence, rationale, quote or error text is stored.
+- **Table and view.** Each call creates them when they are missing and never
+  changes them. Pass many sessions in one call rather than one at a time.

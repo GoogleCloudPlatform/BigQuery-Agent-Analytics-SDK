@@ -1654,15 +1654,16 @@ function formatWindowLabel(hours: number | null): string {
   return windowScopeText(hours);
 }
 
-function dashboardWindowHours(d: DashboardData): number {
-  return Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+function dashboardWindowHours(d: DashboardData): number | null {
+  const hours = Math.round((Date.parse(d.meta.end) - Date.parse(d.meta.start)) / 3_600_000);
+  return Number.isInteger(hours) && hours > 0 ? hours : null;
 }
 
 function dashboardScopeStale(): boolean {
   if (!data) return false;
   const dataHours = dashboardWindowHours(data);
   const dataAgent = data.meta.agent ?? "";
-  return currentQueryHours() !== dataHours || currentAgent() !== dataAgent;
+  return dataHours == null || currentQueryHours() !== dataHours || currentAgent() !== dataAgent;
 }
 
 function renderTraces(_d: DashboardData | null, main: HTMLElement): void {
@@ -2037,7 +2038,8 @@ function renderScopeHeader(): void {
     const dataHours = dashboardWindowHours(data);
     const dataAgent = data.meta.agent ?? "";
     if (dashboardScopeStale()) {
-      const cachedLabel = `cached dashboard panels: ${formatWindowLabel(dataHours)}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
+      const windowLabel = dataHours == null ? "unknown window" : formatWindowLabel(dataHours);
+      const cachedLabel = `cached dashboard panels: ${windowLabel}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
       if (currentView === "traces" && !authState.authRequired) {
         const reqLabel = formatWindowLabel(currentQueryHours());
         const reqAgent = currentAgent();
@@ -2112,14 +2114,16 @@ function setData(d: DashboardData): void {
   if (authState.authRequired) loginDraft = "";
   applyAuthoritativeDashboardData(authState); // #636: clear auth gate & any superseded pendingAgent
   data = d;
-  if (!embedded) serverWindowLearned = true;
   inflightAgent = undefined; // the published meta.agent is authoritative now
   const hours = dashboardWindowHours(d);
   // Reflect the data's actual window in the range control, adding an option
   // when the server returns a window outside the built-in presets.
-  selectRangeHours(hours);
+  if (hours != null) {
+    selectRangeHours(hours);
+    if (!embedded) serverWindowLearned = true;
+    if (unresolvedServerDefault) restampServerDefaultTraces(previousAgent, hours, dataAgent);
+  }
   const nextHours = currentHours();
-  if (unresolvedServerDefault) restampServerDefaultTraces(previousAgent, nextHours, dataAgent);
   if (
     nextHours !== previousHours &&
     exploreWindowHours != null &&
