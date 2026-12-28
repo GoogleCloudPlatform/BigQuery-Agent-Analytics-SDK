@@ -2502,7 +2502,7 @@ class TestPartialMaterializationFailure:
 
     def load(rows, table, **kwargs):
       staging[table] = rows
-      return mock.Mock()
+      return mock.Mock(output_rows=len(rows))
 
     client.query.side_effect = query
     client.insert_rows_json.side_effect = stream
