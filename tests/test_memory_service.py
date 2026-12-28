@@ -854,6 +854,27 @@ class TestLLMModel:
     self._assert_config(kwargs)
 
   @pytest.mark.asyncio
+  async def test_summarize_with_no_recent_memories_summarizes_all(self):
+    client = self._fake_genai("summary")
+    episodes = [
+        Episode(
+            session_id="1",
+            timestamp=datetime.now(timezone.utc),
+            user_message=f"message {i}",
+            agent_response=None,
+        )
+        for i in range(3)
+    ]
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=0
+      )
+    assert summary == "summary"
+    assert recent == []
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    assert all(f"User: message {i}" in prompt for i in range(3))
+
+  @pytest.mark.asyncio
   async def test_profile_patterns_use_current_model(self):
     client = self._fake_genai(
         '{"topics": ["a"], "style": "casual", "patterns": ["p"]}'
