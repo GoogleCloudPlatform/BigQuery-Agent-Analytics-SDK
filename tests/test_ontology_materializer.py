@@ -20,6 +20,9 @@ import os
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.api_core.exceptions import BadRequest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics.extracted_models import ExtractedEdge
@@ -1202,3 +1205,95 @@ class TestMaterialize:
     result = mat.materialize(self._make_graph(), session_ids=["sess1"])
     # No entries in result because inserts failed.
     assert result == {}
+
+
+class TestBatchLoadStaging:
+  """The staging load must hold every row before the target is touched."""
+
+  _TABLE = "p.d.alpha_table"
+
+  def _load(self, client, rows):
+    mat = OntologyMaterializer(
+        project_id="p",
+        dataset_id="d",
+        spec=_simple_spec(),
+        bq_client=client,
+        write_mode="batch_load",
+    )
+    return mat._batch_load_table(self._TABLE, rows, ["sess1"])
+
+  @pytest.mark.parametrize(
+      "bad_row",
+      [
+          {"alpha_id": "a2", "score": "not a number"},
+          {"alpha_id": "a2", "score": 0.5, "unknown_column": 1},
+      ],
+      ids=["bad_value", "unknown_column"],
+  )
+  def test_tolerant_client_defaults_do_not_reach_the_staging_load(
+      self, bad_row
+  ):
+    client = bigquery.Client(
+        project="p",
+        credentials=AnonymousCredentials(),
+        default_load_job_config=bigquery.LoadJobConfig(
+            max_bad_records=1, ignore_unknown_values=True
+        ),
+    )
+    configs = []
+
+    def run_load(data_file, destination, *, job_config, **kwargs):
+      # Reject rows the way BigQuery does for the merged job config.
+      configs.append(job_config)
+      job = MagicMock(output_rows=2)
+      rejected = "unknown_column" not in bad_row or (
+          not job_config.ignore_unknown_values
+      )
+      if rejected:
+        job.output_rows = 1
+        if not job_config.max_bad_records:
+          job.result.side_effect = BadRequest("row 2 rejected")
+      return job
+
+    with (
+        patch.object(client, "load_table_from_file", side_effect=run_load),
+        patch.object(client, "get_table", return_value=MagicMock(schema=[])),
+        patch.object(client, "query") as query,
+        patch.object(client, "delete_table") as delete_table,
+    ):
+      status = self._load(client, [{"alpha_id": "a1", "score": 0.9}, bad_row])
+
+    (config,) = configs
+    assert config.max_bad_records == 0
+    assert config.ignore_unknown_values is False
+    query.assert_not_called()
+    delete_table.assert_called_once()
+    assert status.insert_status == "insert_failed"
+    assert (status.rows_attempted, status.rows_inserted) == (2, 0)
+
+  @pytest.mark.parametrize("staged", [0, 1, 3, None])
+  def test_staged_row_count_mismatch_keeps_the_target(self, staged, caplog):
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = staged
+
+    status = self._load(client, [{"alpha_id": "a1"}, {"alpha_id": "a2"}])
+
+    client.query.assert_not_called()
+    client.delete_table.assert_called_once()
+    assert status.insert_status == "insert_failed"
+    assert (status.rows_attempted, status.rows_inserted) == (2, 0)
+    assert f"staged {staged} of 2 rows" in caplog.text
+
+  def test_complete_staging_load_replaces_the_target_rows(self):
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = 2
+
+    status = self._load(client, [{"alpha_id": "a1"}, {"alpha_id": "a2"}])
+
+    delete_sql, insert_sql = [c.args[0] for c in client.query.call_args_list]
+    assert "DELETE" in delete_sql
+    assert insert_sql.startswith(f"INSERT INTO `{self._TABLE}`")
+    assert status.insert_status == "inserted"
+    assert status.rows_inserted == 2

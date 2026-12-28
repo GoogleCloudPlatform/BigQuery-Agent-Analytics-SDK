@@ -49,6 +49,7 @@ def _mock_bq_client():
   client.query.return_value = job
   load_job = MagicMock()
   load_job.result.return_value = None
+  load_job.output_rows = 1
   client.load_table_from_json.return_value = load_job
   client.get_table.return_value = MagicMock(schema=[])
   client.insert_rows_json.return_value = []
