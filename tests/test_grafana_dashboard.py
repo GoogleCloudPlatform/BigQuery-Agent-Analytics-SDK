@@ -1208,6 +1208,7 @@ def assert_error_predicate(predicate, scope="events"):
   ] + [
       ("LLM_RESPONSE", "OK", "timeout"),
       ("LLM_ERROR", "OK", None),
+      ("TOOL_ERROR", "OK", None),
       ("LLM_RESPONSE", "error", " null "),
       ("LLM_RESPONSE", None, "timeout"),
       ("LLM_RESPONSE", None, " null "),
@@ -1217,6 +1218,12 @@ def assert_error_predicate(predicate, scope="events"):
       (None, "ERROR", None),
       (None, None, None),
   ]
+  if scope == "bqca":
+    # The BQCA tab also trims and uppercases the status and the event type.
+    rows += [
+        ("LLM_RESPONSE", " error ", None),
+        (" llm_error ", "OK", None),
+    ]
   with contextlib.closing(sqlite3.connect(":memory:")) as db:
     db.create_function(
         "ENDS_WITH",
@@ -1229,7 +1236,11 @@ def assert_error_predicate(predicate, scope="events"):
     db.create_function(
         "TRIM", 1, lambda value: (None if value is None else value.strip())
     )
-    for event_type, status, message in rows:
+    for row in rows:
+      event_type, status, message = row
+      if scope == "bqca":
+        event_type = event_type and event_type.strip().upper()
+        status = status and status.strip().upper()
       if scope == "top_errors":
         expected = has_error_signal(None, message)
       else:
@@ -1241,9 +1252,9 @@ def assert_error_predicate(predicate, scope="events"):
       (actual,) = db.execute(
           f"SELECT {predicate} FROM "
           "(SELECT ? AS event_type, ? AS status, ? AS error_message) AS e",
-          (event_type, status, message),
+          row,
       ).fetchone()
-      assert actual == expected, (event_type, status, message)
+      assert actual == expected, row
 
 
 def assert_error_query(sql, name):

@@ -942,7 +942,7 @@ def test_error_means_the_three_condition_predicate(panel):
   sql = _sql(panel)
   match = re.search(r"^    (.+) AS is_error,?$", sql, re.MULTILINE)
   assert match
-  assert_error_predicate(match[1])
+  assert_error_predicate(match[1], "bqca")
 
 
 @pytest.mark.parametrize(
@@ -954,6 +954,7 @@ def test_error_means_the_three_condition_predicate(panel):
             None,
         ),
         ("errors", r"(SUBSTR\(.+\))\s+AS error_message", "(no message)"),
+        ("timeline", r"(IF\(.+, NULL\)) AS error_message", None),
     ],
 )
 def test_error_message_summaries_ignore_placeholders(panel, pattern, missing):
@@ -962,9 +963,18 @@ def test_error_message_summaries_ignore_placeholders(panel, pattern, missing):
   # SQLite spells BigQuery IF as IIF.
   expr = re.sub(r"\bIF\(", "IIF(", match[1])
   with contextlib.closing(sqlite3.connect(":memory:")) as db:
+    # BigQuery TRIM strips whitespace. SQLite's default TRIM strips spaces.
+    db.create_function(
+        "TRIM", 1, lambda value: None if value is None else value.strip()
+    )
     for message, expected in (
         (" NuLL ", missing),
-        ("  ", missing),
+        (" NaN ", missing),
+        (" NoNe ", missing),
+        (" NaT ", missing),
+        (" <NA> ", missing),
+        (" \t\n ", missing),
+        ("", missing),
         (None, missing),
         (" timeout ", "timeout"),
     ):
@@ -2601,9 +2611,10 @@ def test_padded_attribute_ids_and_blank_error_messages_are_trimmed_in_sql():
       f"STRING_AGG(DISTINCT {bqca_queries._ERROR_MESSAGE}, ' | ')"
       in _squash(_sql("turns"))
   )
-  assert "NULLIF(TRIM(error_message), '') AS error_message" in _squash(
-      _sql("timeline")
-  )
+  timeline = _squash(_sql("timeline"))
+  assert f"{bqca_queries._ERROR_MESSAGE} AS error_message" in timeline
+  # A placeholder must not hide the event's content in the preview.
+  assert f"{bqca_queries._ERROR_MESSAGE}, IF(content IS NULL" in timeline
 
 
 @pytest.mark.parametrize(

@@ -1277,7 +1277,7 @@ def build_bqca_turn_timeline_sql(
       "SUBSTR(COALESCE("
       f"{USER_PROMPT_TEXT_EXPR},"
       f" {AGENT_RESPONSE_TEXT_EXPR},"
-      " NULLIF(TRIM(error_message), ''),"
+      f" {_ERROR_MESSAGE},"
       " IF(content IS NULL, NULL, TO_JSON_STRING(content)),"
       " ''), 1, 500)"
   )
@@ -1289,7 +1289,7 @@ WITH events AS (
     span_id,
     parent_span_id,
     status,
-    NULLIF(TRIM(error_message), '') AS error_message,
+    {_ERROR_MESSAGE} AS error_message,
     {INVOCATION_ID_EXPR} AS invocation_id,
     {TOTAL_LATENCY_MS_EXPR} AS total_latency_ms,
     {TFFT_MS_EXPR} AS tfft_ms,
