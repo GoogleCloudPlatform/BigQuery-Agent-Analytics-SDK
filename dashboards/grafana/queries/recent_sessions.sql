@@ -49,7 +49,7 @@ SELECT
   TIMESTAMP_DIFF(MAX(timestamp), MIN(timestamp), SECOND) AS duration_in_window_s,
   COUNT(DISTINCT agent) AS session_agents_in_window,
   COUNT(*) AS session_events_in_window,
-  COUNTIF(ENDS_WITH(event_type, '_ERROR') OR error_message IS NOT NULL OR UPPER(status) = 'ERROR') AS session_errors_in_window,
+  COUNTIF(COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE)) AS session_errors_in_window,
   IFNULL(SUM(IF(event_type = 'LLM_RESPONSE',
     COALESCE(SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),
       SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),
