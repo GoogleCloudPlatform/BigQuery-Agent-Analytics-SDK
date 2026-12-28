@@ -137,10 +137,12 @@ RAW_EXPLICIT_PERSONA_EXPR = (
     " '$.session_metadata.state.custom_labels.persona')), '')"
 )
 RAW_EMAIL_PERSONA_EXPR = f"NULLIF({_USER_ID_EMAIL_HANDLE}, '')"
+_HAS_ERROR_MESSAGE = queries.HAS_ERROR_MESSAGE.format(p="")
+_ERROR_MESSAGE = f"IF({_HAS_ERROR_MESSAGE}, TRIM(error_message), NULL)"
 IS_ERROR_EXPR = (
-    "(UPPER(TRIM(status)) = 'ERROR'"
-    " OR NULLIF(TRIM(error_message), '') IS NOT NULL"
-    " OR ENDS_WITH(UPPER(TRIM(event_type)), '_ERROR'))"
+    "(COALESCE(UPPER(TRIM(status)) = 'ERROR', FALSE)"
+    f" OR {_HAS_ERROR_MESSAGE}"
+    " OR COALESCE(ENDS_WITH(UPPER(TRIM(event_type)), '_ERROR'), FALSE))"
 )
 FAST_PATH_EXPR = (
     "IFNULL(LOWER(JSON_VALUE(attributes, '$.fast_path')) = 'true', FALSE)"
@@ -1208,7 +1210,7 @@ per_turn AS (
       IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
     )[SAFE_OFFSET(0)] AS served_response,
     COUNTIF(event_type = 'AGENT_RESPONSE') AS agent_response_count,
-    STRING_AGG(DISTINCT NULLIF(TRIM(error_message), ''), ' | ') AS error_message
+    STRING_AGG(DISTINCT {_ERROR_MESSAGE}, ' | ') AS error_message
   FROM scoped
   WHERE invocation_id IS NOT NULL
   GROUP BY invocation_id
@@ -1275,7 +1277,7 @@ def build_bqca_turn_timeline_sql(
       "SUBSTR(COALESCE("
       f"{USER_PROMPT_TEXT_EXPR},"
       f" {AGENT_RESPONSE_TEXT_EXPR},"
-      " NULLIF(TRIM(error_message), ''),"
+      f" {_ERROR_MESSAGE},"
       " IF(content IS NULL, NULL, TO_JSON_STRING(content)),"
       " ''), 1, 500)"
   )
@@ -1287,7 +1289,7 @@ WITH events AS (
     span_id,
     parent_span_id,
     status,
-    NULLIF(TRIM(error_message), '') AS error_message,
+    {_ERROR_MESSAGE} AS error_message,
     {INVOCATION_ID_EXPR} AS invocation_id,
     {TOTAL_LATENCY_MS_EXPR} AS total_latency_ms,
     {TFFT_MS_EXPR} AS tfft_ms,
@@ -1331,11 +1333,10 @@ def build_bqca_error_attribution_sql(
 ) -> str:
   """Builds the error attribution breakdown (panel P10).
 
-  An error event satisfies the three-condition predicate: an ERROR status,
-  an error message, *or* an ``*_ERROR`` event type. Keying on status alone
-  misses the typed error events that carry no status. Grouped by event
-  type, data agent, persona and message (truncated so a long stack trace
-  does not split one failure mode into many rows), most frequent first.
+  An ERROR status, a substantive message, or an ``*_ERROR`` type marks an
+  error event. Rows are grouped by type, data agent, persona and message,
+  most frequent first. Missing messages share the ``(no message)`` group.
+  Messages are limited to 300 characters for grouping.
 
   Args:
     f: Active filters and connection.
@@ -1360,7 +1361,7 @@ error_rows AS (
     event_type,
     IFNULL(data_agent_id, 'unattributed') AS data_agent_id,
     persona,
-    SUBSTR(IFNULL(NULLIF(TRIM(error_message), ''), '(no message)'), 1, 300)
+    SUBSTR(IFNULL({_ERROR_MESSAGE}, '(no message)'), 1, 300)
       AS error_message,
     invocation_id,
     timestamp

@@ -2038,15 +2038,19 @@ function renderScopeHeader(): void {
     const dataHours = dashboardWindowHours(data);
     const dataAgent = data.meta.agent ?? "";
     if (dashboardScopeStale()) {
-      const windowLabel = dataHours == null ? "unknown window" : formatWindowLabel(dataHours);
-      const cachedLabel = `cached dashboard panels: ${windowLabel}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
+      // an unknown window cannot show whether the panels are cached or just arrived
+      const windowLabel =
+        dataHours == null
+          ? "dashboard panels: unknown window"
+          : `cached dashboard panels: ${formatWindowLabel(dataHours)}`;
+      const panelsLabel = `${windowLabel}${dataAgent ? ` (${dataAgent})` : ""} · by ${data.meta.granularity}`;
       if (currentView === "traces" && !authState.authRequired) {
         const reqLabel = formatWindowLabel(currentQueryHours());
         const reqAgent = currentAgent();
         const tracesPart = reqAgent ? `Traces: ${reqLabel} (${reqAgent})` : `Traces: ${reqLabel}`;
-        scopeEl.appendChild(document.createTextNode(`${tracesPart} · ${cachedLabel}`));
+        scopeEl.appendChild(document.createTextNode(`${tracesPart} · ${panelsLabel}`));
       } else {
-        scopeEl.appendChild(document.createTextNode(cachedLabel));
+        scopeEl.appendChild(document.createTextNode(panelsLabel));
       }
     } else {
       scopeEl.appendChild(document.createTextNode(`${formatWindowLabel(dataHours)} · by ${data.meta.granularity}`));
@@ -2138,10 +2142,12 @@ function setData(d: DashboardData): void {
         : bytes >= 1e6
           ? `${(bytes / 1e6).toFixed(1)} MB`
           : `${Math.round(bytes / 1e3)} KB`;
+  const updatedAt = new Date(d.meta.end);
   footEl.textContent =
-    `BigQuery Agent Analytics · ${fmtCompact(d.overview.total_events)} events in window · updated ${new Date(
-      d.meta.end,
-    ).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` +
+    `BigQuery Agent Analytics · ${fmtCompact(d.overview.total_events)} events in window` +
+    (Number.isNaN(updatedAt.getTime())
+      ? ""
+      : ` · updated ${updatedAt.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`) +
     (fmtBytes ? ` · ${fmtBytes} scanned${d.meta.cache_hit ? " (cached)" : ""}` : "");
   renderPulse(d);
   // #12: the payload's own scope is authoritative — the selector must show
