@@ -302,6 +302,17 @@ class TestMaxSuccessCompletion:
         2026, 5, 15, 10, tzinfo=_dt.timezone.utc
     )
 
+  def test_successes_at_or_after_first_failure_cannot_move_checkpoint(self):
+    t = _dt.datetime(2026, 5, 15, 10, tzinfo=_dt.timezone.utc)
+    later = t + _dt.timedelta(hours=1)
+    results = [
+        mw.SessionResult(session_id="a", ok=True, completion_timestamp=t),
+        mw.SessionResult(session_id="b", ok=False, completion_timestamp=t),
+        mw.SessionResult(session_id="c", ok=True, completion_timestamp=later),
+        mw.SessionResult(session_id="d", ok=False, completion_timestamp=later),
+    ]
+    assert mw._max_success_completion(results) is None
+
   def test_returns_none_when_no_successes(self):
     """Empty window or all-failed → no checkpoint advance."""
     assert mw._max_success_completion([]) is None
@@ -2330,9 +2341,9 @@ class TestPartialMaterializationFailure:
     the checkpoint advances past the session and the failed
     table's rows are only retried while the session remains in
     the overlap window — after that they are permanently lost
-    with ``failures=[]``. Expected: session failed with
-    ``materialization_failed``, loop breaks, checkpoint stops
-    at the prior clean session."""
+    with ``failures=[]``. Later sessions should still be written
+    before they age out of the lookback window, without advancing
+    the checkpoint past the failed session."""
     ontology_yaml, binding_yaml = fixture_paths
     now = _dt.datetime(2026, 5, 16, 12, 0, tzinfo=_dt.timezone.utc)
     ts1 = _dt.datetime(2026, 5, 16, 11, 0, tzinfo=_dt.timezone.utc)
@@ -2397,8 +2408,8 @@ class TestPartialMaterializationFailure:
       )
 
     assert not result.ok
-    assert result.sessions_materialized == 1, "only s1 succeeded"
-    assert result.sessions_failed == 1, "s2 failed; s3 never tried"
+    assert result.sessions_materialized == 2, "s1 and s3 succeeded"
+    assert result.sessions_failed == 1, "only s2 failed"
     assert result.failures, "partial failure must surface in failures"
     assert result.failures[0]["session_id"] == "s2"
     assert result.failures[0]["error_code"] == "materialization_failed"
@@ -2413,7 +2424,7 @@ class TestPartialMaterializationFailure:
     # partially-failed s2, so s2 is retried on the next run
     # regardless of the overlap window.
     assert result.checkpoint_written == ts1
-    assert fake_materializer.materialize_with_status.call_count == 2
+    assert fake_materializer.materialize_with_status.call_count == 3
     assert (
         result.table_statuses["Candidate"]["insert_status"] == "insert_failed"
     )

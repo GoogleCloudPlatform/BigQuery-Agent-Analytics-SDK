@@ -57,9 +57,9 @@ Per run, the orchestrator:
    capped at `lookback_hours` worth of history.
 3. Discovers terminal-event sessions (`event_type =
    'AGENT_COMPLETED'`) and materializes them one at a time.
-4. Advances the checkpoint to the latest successful session's
-   completion timestamp (never past a failure — partial failure
-   leaves a tight high-water mark for the next run).
+4. Advances the checkpoint to the latest successful completion
+   strictly before the first failure, or the latest completion if
+   all sessions succeeded.
 5. Writes the JSON report to stdout for Cloud Logging.
 
 State-table semantics, overlap-windowed late-arrival handling,
@@ -767,7 +767,12 @@ that look identical from `rows_materialized` alone:
   some (or every) insert returned an error; a partial failure
   fails the session and holds the checkpoint before it, so the
   failed table is retried while the session remains inside
-  `lookback_hours`. (`cleanup_status="delete_failed"` alone —
+  `lookback_hours`. When some tables succeed, the job continues
+  with later sessions so they can land before the window moves on.
+  These sessions may be replayed on the next run. If a failed
+  session has aged out, fix the insert error and replay the affected
+  interval with `--backfill` as described above.
+  (`cleanup_status="delete_failed"` alone —
   streaming-buffer pinning — is non-fatal and does not fail the
   session.) The `failures[].error_detail`
   names the specific tables (e.g.,

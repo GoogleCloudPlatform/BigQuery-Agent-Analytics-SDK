@@ -46,10 +46,9 @@ Design contract (per #161):
   with ``event_type = @completion_event_type`` in the
   ``[scan_start, scan_end)`` window. Partition pruning falls out
   automatically because the predicate is on the partition column.
-* **Per-session loop with checkpoint advance**: on each session
-  success, the checkpoint moves to that session's completion
-  timestamp. Partial failure leaves a tight high-water mark for
-  the next run.
+* **Per-session loop with checkpoint advance**: a partial insert
+  failure leaves the checkpoint before the failed session. Later
+  sessions can still land before they age out of the scan window.
 * **At-least-once with idempotent retries**: session-level
   delete-then-insert in the materializer means re-processing a
   session is safe; the ``--overlap-minutes`` window re-claims
@@ -2104,8 +2103,7 @@ def run_materialize_window(
       # retried while the session stays inside the overlap
       # window (15 min by default) — after that the loss is
       # permanent and every run reports success. Fail the
-      # session (and stop, like the zero-rows path above) on
-      # insert failures only.
+      # session on insert failures only.
       # ``cleanup_status == "delete_failed"`` alone is NOT a
       # failure: under streaming-buffer pinning BigQuery refuses
       # DELETE on recently streamed rows while the insert still
@@ -2153,7 +2151,9 @@ def run_materialize_window(
                 ),
             )
         )
-        break
+        # Holding the checkpoint cannot extend the lookback window.
+        # Still try later sessions while they are in range.
+        continue
       session_results.append(
           SessionResult(
               session_id=session.session_id,
@@ -2193,7 +2193,7 @@ def run_materialize_window(
   # happened.
   #
   # The written checkpoint is the **maximum** of the prior
-  # watermark and this run's last successful completion. Picking
+  # watermark and the last success before any failure. Picking
   # whichever value is higher prevents two regressions:
   #
   # * **Overlap rewind.** ``--overlap-minutes`` re-scans events
@@ -2501,10 +2501,20 @@ def _build_manager(
 def _max_success_completion(
     session_results: Sequence[SessionResult],
 ) -> Optional[_dt.datetime]:
-  """MAX completion-timestamp among successfully materialized
-  sessions. ``None`` if there are no successes."""
-  ts = [r.completion_timestamp for r in session_results if r.ok]
-  return max(ts) if ts else None
+  """Latest success strictly before the earliest failed completion."""
+  first_failure = min(
+      (r.completion_timestamp for r in session_results if not r.ok),
+      default=None,
+  )
+  return max(
+      (
+          r.completion_timestamp
+          for r in session_results
+          if r.ok
+          and (first_failure is None or r.completion_timestamp < first_failure)
+      ),
+      default=None,
+  )
 
 
 # Precedence for aggregating per-session ``cleanup_status`` and
