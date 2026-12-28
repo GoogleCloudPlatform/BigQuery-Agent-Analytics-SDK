@@ -108,6 +108,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
+  spool file that is valid JSON but the wrong shape (a non-object
+  envelope, `config` or `row`, or non-string destination fields), as
+  well as non-UTF-8, over-deep or huge-integer JSON, is now moved to
+  `dead-letter/` with a log line naming the file and reason, instead of
+  crashing the drainer on every respawn and blocking the valid events
+  behind it. Read errors are still skipped and left in place for a
+  later pass.
 - **`evaluate --evaluator=llm-judge` checks `--threshold` (#961)** — judge
   scores are on a 0-1 scale, but any threshold was accepted, so
   `--threshold=-1 --exit-code` passed a session scored 1/10 and exited 0,
@@ -160,7 +168,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separate quote ranges for each text part.
 - **Failure judge sizing diagnostics (#1087)** — sizing error replies include
   the exception class and installed BigQuery client version, with `unknown`
-  for blank or non-string versions.
+  for missing, blank or non-string versions.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
