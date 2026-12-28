@@ -108,6 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`summarize_old_context(preserve_recent=0)` summarizes every memory
+  (#1143)** — the list was split with `memories[:-preserve_recent]`, which
+  is empty for 0, so nothing was summarized and every memory came back as
+  recent. It now splits at `len(memories) - preserve_recent`.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as
