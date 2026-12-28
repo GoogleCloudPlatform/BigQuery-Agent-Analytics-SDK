@@ -3513,3 +3513,120 @@ test("behavioral: first server-default dashboard with an invalid window is label
     }
   }
 });
+
+test("behavioral: footer omits the update time when the dashboard end is not a string", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  // Date.parse(2027) is 1 January 2027, 24 hours after this start
+  const start = "2026-12-31T00:00:00Z";
+  for (const metaEnd of [null, 0, 2027, undefined]) {
+    const app = bootStandaloneApp({
+      hash: "#view=overview",
+      fetchImpl: async (url) => {
+        if (String(url) === "api/dashboard?") {
+          return makeResponse(200, { data: { ...valid, meta: { ...valid.meta, start, end: metaEnd } } });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+    });
+    try {
+      await flushMicrotasks();
+      assert.match(app.scopeEl.textContent, /dashboard panels: unknown window · by hour/);
+      assert.match(app.footEl.textContent, /events in window/);
+      assert.doesNotMatch(app.footEl.textContent, /updated /, `meta.end ${metaEnd} is not a timestamp`);
+    } finally {
+      app.cleanup();
+    }
+  }
+});
+
+test("behavioral: a failed refresh labels invalid-window panels cached, in Traces too, until data loads", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  let respond = () =>
+    makeResponse(200, { data: { ...valid, meta: { ...valid.meta, end: "invalid end" } } });
+  const app = bootStandaloneApp({
+    hash: "#view=traces&range=168",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard?")) return respond();
+      if (u.startsWith("api/traces?")) return makeResponse(200, { data: [] });
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  const refresh = async () => {
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((resolve) => setTimeout(resolve, 320));
+  };
+  try {
+    await flushMicrotasks();
+    const unknown = /Traces: last 7 days · dashboard panels: unknown window · by hour/;
+    assert.match(app.scopeEl.textContent, unknown);
+
+    const invalid = respond;
+    respond = () => makeResponse(503, { error: "unavailable" });
+    await refresh();
+    assert.match(app.statusEl.textContent, /cached dashboard panels show previously loaded data/);
+    assert.match(
+      app.scopeEl.textContent,
+      /Traces: last 7 days · cached dashboard panels: unknown window · by hour/,
+    );
+
+    respond = invalid;
+    await refresh();
+    assert.match(app.scopeEl.textContent, unknown);
+
+    // Sign-in replaces the panels, so nothing cached is left on screen.
+    respond = () => makeResponse(503, { error: "unavailable" });
+    await refresh();
+    assert.match(app.scopeEl.textContent, /cached dashboard panels/);
+    respond = () => makeResponse(401, { error: "unauthorized" });
+    await refresh();
+    assert.match(app.viewEl.textContent, /Sign in/);
+    assert.doesNotMatch(app.scopeEl.textContent, /cached/);
+
+    // Another failure while sign-in stays open must not call anything cached.
+    app.rangeEl.value = "72";
+    for (const [status, error, message] of [
+      [503, "unavailable", /Load failed: unavailable/],
+      [429, "Too many failed authentication attempts", /Too many failed authentication attempts/],
+    ]) {
+      respond = () => makeResponse(status, { error });
+      await refresh();
+      assert.match(app.viewEl.textContent, /Sign in/);
+      assert.match(`${app.statusEl.textContent} ${app.viewEl.textContent}`, message);
+      for (const node of [app.scopeEl, app.statusEl, app.viewEl]) {
+        assert.doesNotMatch(node.textContent, /cached/i);
+      }
+    }
+  } finally {
+    app.cleanup();
+  }
+});
+
+test("behavioral: sign-in screen does not label a valid earlier window cached", async () => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  let respond = () => makeResponse(200, { data: valid });
+  const app = bootStandaloneApp({
+    hash: "#view=overview",
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("api/dashboard?")) return respond();
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    await flushMicrotasks();
+    assert.match(app.scopeEl.textContent, /last 24 h · by hour/);
+
+    respond = () => makeResponse(401, { error: "unauthorized" });
+    app.rangeEl.value = "168";
+    app.rangeEl.dispatchEvent({ type: "change" });
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    assert.match(app.viewEl.textContent, /Sign in/);
+    assert.match(app.scopeEl.textContent, /dashboard panels: last 24 h · by hour/);
+    assert.doesNotMatch(app.scopeEl.textContent, /cached/);
+  } finally {
+    app.cleanup();
+  }
+});
