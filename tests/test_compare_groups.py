@@ -317,6 +317,22 @@ class TestInput:
     assert code == 2
     assert err.startswith("ERROR: person.csv") and message in err
 
+  def test_a_dropped_trailing_comma_is_named(self, run, capsys):
+    header = "identity_key,session_id,group\n"
+    code, err = run(f"{header}k1,s1\n".encode(), "k1,a\n")
+    assert (code, err) == (
+        2,
+        "ERROR: person.csv, line 2: 2 columns, but the header has 3. If the"
+        " session is waiting, a trailing comma may be missing: a blank group"
+        " still needs the comma before it.\n",
+    )
+    for row in ("k1,s1,", "k1"):
+      code, out = run(f"{header}{row}\n".encode(), "k1,a\n")
+      assert code == 0 and "person.csv: 0 in a group (0.0%)" in out
+    with pytest.raises(SystemExit):
+      cg.main(["--help"])
+    assert "\n  k1,s1,\n" in capsys.readouterr().out
+
   def test_missing_file_and_exit_code(self, tmp_path):
     done = subprocess.run(
         [sys.executable, SCRIPT, "none.csv", "none.csv"],
