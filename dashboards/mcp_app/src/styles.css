@@ -149,6 +149,15 @@ html, body { height: 100%; }
   white-space: nowrap;
   overflow: hidden;
 }
+@media (max-width: 480px) {
+  .scope-note {
+    flex-wrap: wrap;
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
+  .scope-note > * { white-space: nowrap; }
+}
 .pill {
   display: inline-block;
   flex-shrink: 1;
