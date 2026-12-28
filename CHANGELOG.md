@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Table output keeps line breaks in a value on its row (#1142)** —
+  `format_output(..., "table")` printed values as they were, so a value
+  with a line break split its row and the text after the break fell
+  under the first column; a tab shifted the columns after it. Table
+  cells now show `\n`, `\r` and `\t` as spaces.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as

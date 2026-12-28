@@ -166,6 +166,22 @@ class TestFormatTable:
     lines = format_output([{"v": "x" * 60}], "table").split("\n")
     assert lines[2] == "x" * 40
 
+  def test_line_breaks_in_a_value_stay_on_its_row(self):
+    data = [
+        {"error": "line one\nline two", "tool": "search"},
+        {"error": "tab\there\r\nend", "tool": "fetch"},
+    ]
+    lines = format_output(data, "table").split("\n")
+    assert len(lines) == 4  # header + separator + 2 rows
+    assert lines[2].startswith("line one line two")
+    assert lines[3].startswith("tab here  end")
+    assert lines[0].index("tool") == lines[2].index("search")
+    assert lines[0].index("tool") == lines[3].index("fetch")
+
+  def test_line_breaks_in_a_flat_dict_value_stay_on_its_line(self):
+    out = format_output({"error": "line one\nline two", "n": 1}, "table")
+    assert out.split("\n") == ["error  line one line two", "n      1"]
+
   def test_empty_list(self):
     out = format_output([], "table")
     assert out == "[]"
