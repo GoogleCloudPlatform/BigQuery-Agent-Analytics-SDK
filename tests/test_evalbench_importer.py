@@ -25,13 +25,18 @@ import inspect
 import json
 import math
 import re
+from unittest.mock import MagicMock
+from unittest.mock import patch
 
 from google.api_core.exceptions import Conflict
 from google.api_core.exceptions import NotFound
 from google.api_core.exceptions import PreconditionFailed
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import evalbench
+from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
 from bigquery_agent_analytics.evalbench import classify_sessions
 from bigquery_agent_analytics.evalbench import EvalBenchImportResult
 from bigquery_agent_analytics.evalbench import EvalBenchRun
@@ -1285,8 +1290,11 @@ class _FakeWriteClient:
     ]
 
   def load_table_from_json(self, rows, destination, job_config=None):
-    self.loads.append((destination, list(rows), job_config))
-    return _FakeJob(error=self.load_error)
+    rows = list(rows)
+    self.loads.append((destination, rows, job_config))
+    job = _FakeJob(error=self.load_error)
+    job.output_rows = len(rows)
+    return job
 
   def delete_table(self, table_ref: str, not_found_ok: bool = False) -> None:
     assert not_found_ok is True
@@ -1346,6 +1354,68 @@ def _lock_seed_queries(fake: _FakeWriteClient) -> list[str]:
       sql
       for sql, _ in fake.queries
       if sql.startswith("INSERT INTO") and ".evalbench_import_lock`" in sql
+  ]
+
+
+@pytest.mark.parametrize(
+    "client_type", [bigquery.Client, LabeledBigQueryClient]
+)
+def test_staging_load_overrides_tolerant_client_defaults(client_type):
+  client = client_type(
+      project="p",
+      credentials=AnonymousCredentials(),
+      default_load_job_config=bigquery.LoadJobConfig(
+          max_bad_records=5, ignore_unknown_values=True
+      ),
+  )
+  job = MagicMock(output_rows=2)
+  with (
+      patch.object(client, "create_table"),
+      patch.object(client, "load_table_from_file", return_value=job) as load,
+  ):
+    evalbench._load_staging(
+        client,
+        "p.d.events_staging",
+        [{"id": "a"}, {"id": "b"}],
+        [bigquery.SchemaField("id", "STRING")],
+    )
+
+  config = load.call_args.kwargs["job_config"].to_api_repr()["load"]
+  assert config["maxBadRecords"] == 0
+  assert config["ignoreUnknownValues"] is False
+  job.result.assert_called_once()
+
+
+@pytest.mark.parametrize("staged", [1, 0, None, 3])
+def test_staging_load_mismatch_skips_publish_and_cleans_up(staged):
+  fake = _FakeWriteClient()
+  load = fake.load_table_from_json
+
+  def load_scores_with_wrong_count(rows, destination, job_config=None):
+    job = load(rows, destination, job_config=job_config)
+    if ".evalbench_scores_imported_staging_" in destination:
+      job.output_rows = staged
+    return job
+
+  with (
+      patch.object(
+          fake, "load_table_from_json", side_effect=load_scores_with_wrong_count
+      ),
+      pytest.raises(
+          RuntimeError,
+          match=f"staged {staged} of 2 rows",
+      ),
+  ):
+    _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
+
+  assert not _transaction_queries(fake)
+  assert not _lock_seed_queries(fake)
+  events_ref, scores_ref = [destination for destination, _, _ in fake.loads]
+  suffix = scores_ref.rsplit("_staging_", 1)[1]
+  assert fake.deleted == [
+      events_ref,
+      scores_ref,
+      f"source-project.bqaa.evalbench_import_manifest_staging_{suffix}",
   ]
 
 
