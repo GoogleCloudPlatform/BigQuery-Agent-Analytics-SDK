@@ -118,6 +118,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fall back to the defaults: list fields keep only their string items,
   and a non-finite or boolean `agent_effectiveness` (or one too big for a
   float) scores `5.0`.
+- **Dashboards ignore blank and placeholder error messages (#623)** — the
+  Streamlit and Grafana dashboards counted an `OK` event as an error when its
+  `error_message` was blank or a placeholder such as `null` or `nan`. They now
+  use the same message check as the SDK, so error rates drop where such a
+  message was an event's only error signal, and **Top errors** no longer lists
+  these messages.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as

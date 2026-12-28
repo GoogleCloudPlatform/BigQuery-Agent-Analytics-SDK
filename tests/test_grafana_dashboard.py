@@ -47,6 +47,7 @@ from urllib import parse
 import pytest
 
 from bigquery_agent_analytics.seed_events import _EVENT_SCHEMA_FIELDS
+from bigquery_agent_analytics.udf_kernels import has_error_signal
 from bigquery_agent_analytics.views import ViewManager
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -1179,3 +1180,106 @@ def test_tool_panels_group_unnamed_tools_under_unknown(
       ("lookup_order", 1),
       ("unknown", 2),
   ]
+
+
+_ERROR_QUERY_PATTERNS = {
+    "overview_totals": r"COUNTIF\((.+?)\),\s*COUNT\(\*\)",
+    "overview_error_rate": r"COUNTIF\((.+?)\),\s*COUNT\(\*\)",
+    "recent_sessions": r"COUNTIF\((.+)\) AS session_errors_in_window",
+    "errors_over_time": r"^  AND \((.*event_type.*'_ERROR'.*)\)$",
+    "tool_errors": r"^  AND \((.*error_message.*)\)$",
+    "top_errors": r"^  AND (.*error_message.*)$",
+}
+
+
+def assert_error_predicate(predicate, scope="events"):
+  rows = [
+      ("LLM_RESPONSE", "OK", message)
+      for message in (
+          "",
+          " \t\n ",
+          " NuLL ",
+          " NaN ",
+          " NoNe ",
+          " NaT ",
+          " <NA> ",
+          None,
+      )
+  ] + [
+      ("LLM_RESPONSE", "OK", "timeout"),
+      ("LLM_ERROR", "OK", None),
+      ("TOOL_ERROR", "OK", None),
+      ("LLM_RESPONSE", "error", " null "),
+      ("LLM_RESPONSE", None, "timeout"),
+      ("LLM_RESPONSE", None, " null "),
+      ("LLM_ERROR", None, None),
+      (None, "OK", "timeout"),
+      (None, None, "timeout"),
+      (None, "ERROR", None),
+      (None, None, None),
+  ]
+  if scope == "bqca":
+    # The BQCA tab also trims and uppercases the status and the event type.
+    rows += [
+        ("LLM_RESPONSE", " error ", None),
+        (" llm_error ", "OK", None),
+    ]
+  with contextlib.closing(sqlite3.connect(":memory:")) as db:
+    db.create_function(
+        "ENDS_WITH",
+        2,
+        lambda value, suffix: (
+            None if value is None else value.endswith(suffix)
+        ),
+    )
+    # BigQuery TRIM strips whitespace. SQLite's default TRIM strips spaces.
+    db.create_function(
+        "TRIM", 1, lambda value: (None if value is None else value.strip())
+    )
+    for row in rows:
+      event_type, status, message = row
+      if scope == "bqca":
+        event_type = event_type and event_type.strip().upper()
+        status = status and status.strip().upper()
+      if scope == "top_errors":
+        expected = has_error_signal(None, message)
+      else:
+        expected = has_error_signal(
+            status.upper() if status else status, message
+        )
+        if scope != "tool_errors":
+          expected = expected or (event_type or "").endswith("_ERROR")
+      (actual,) = db.execute(
+          f"SELECT {predicate} FROM "
+          "(SELECT ? AS event_type, ? AS status, ? AS error_message) AS e",
+          row,
+      ).fetchone()
+      assert actual == expected, row
+
+
+def assert_error_query(sql, name):
+  match = re.search(_ERROR_QUERY_PATTERNS[name], sql, re.MULTILINE)
+  assert match, name
+  assert_error_predicate(match[1], name)
+
+
+@pytest.mark.parametrize(
+    "directory",
+    ["", "public-demo"],
+    ids=["interactive", "public-demo"],
+)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "overview",
+        "recent_sessions",
+        "errors_over_time",
+        "tool_errors",
+        "top_errors",
+    ],
+)
+def test_canonical_error_query_matches_sdk(directory, name):
+  if name == "overview":
+    name = "overview_error_rate" if directory else "overview_totals"
+  path = DASHBOARD_PATH.parent / "queries" / directory / f"{name}.sql"
+  assert_error_query(path.read_text(), name)
