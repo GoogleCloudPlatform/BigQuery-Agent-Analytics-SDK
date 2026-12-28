@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Rank issues by business result (#1009)** —
+  `issue_store.rank_issues_by_outcome()` joins the issues to your own table of
+  session outcomes, such as lost orders, and ranks them by the sessions in
+  which the outcome was observed. Projected outcomes have their own column and
+  never change the order. A session without a row is unknown, and an issue
+  without a known outcome shows "no data", not 0. Rows with a bad `basis`, or
+  that could belong to more than one session, are left out and counted. An
+  outcome is "seen with" an issue, not caused by it. See
+  `docs/failure_diagnosis.md`.
+
 - **A record of every checked session, clean ones included (#1004)** —
   `issue_store.record_checked_sessions()` appends one row per checked session
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,

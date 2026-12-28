@@ -31,6 +31,9 @@ The issue tables hold only failures. ``record_checked_sessions`` appends one
 row per session that was checked, the clean ones included, to
 ``agent_session_checks`` (#1004). The view ``agent_checked_sessions`` shows
 each session once, with its newest result.
+
+``rank_issues_by_outcome`` joins the issues to a table of the caller's own
+business results, such as lost orders, and only reads (#1009).
 """
 
 from __future__ import annotations
@@ -65,6 +68,7 @@ from .failure_judge import STATUS_LABELED
 from .failure_judge import STATUS_UNKNOWN
 from .feedback import _validate_dataset_id
 from .feedback import _validate_project_id
+from .feedback import _validate_table_name
 from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import RULE_CATEGORY_NAMES
 from .rule_taxonomy import SessionFacts
@@ -179,13 +183,14 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issues` (
 
 # A session's newest diagnosis is picked over all its rows, before the
 # matchable ones are kept: a session diagnosed again as waiting or excluded
-# leaves the issue. Two writers can both insert a new issue, so the view
-# also keeps one row per issue ID.
-_SUMMARY_VIEW_SQL = """\
-CREATE VIEW IF NOT EXISTS `{project}.{dataset}.agent_issues_summary` AS
+# leaves the issue. Two writers can both insert a new issue, so only one row
+# per issue ID is kept too.
+_RANKED_CTES = """\
 WITH ranked_evidence AS (
   SELECT
     identity_key,
+    session_id,
+    user_id,
     match_status,
     root_agent_name,
     failure_category,
@@ -215,7 +220,20 @@ ranked_issues AS (
       ORDER BY created_at, title, definition
     ) AS issue_rank
   FROM `{project}.{dataset}.agent_issues`
-)
+)"""
+
+_EVIDENCE_OF_ISSUE = """\
+  ON evidence.evidence_rank = 1
+  AND evidence.match_status = 'matchable'
+  AND evidence.root_agent_name = issues.root_agent_name
+  AND evidence.failure_category = issues.failure_category
+  AND evidence.rule_id = issues.rule_id
+  AND evidence.tool_status = issues.tool_status
+  AND COALESCE(evidence.tool, '') = COALESCE(issues.tool, '')"""
+
+_SUMMARY_VIEW_SQL = f"""\
+CREATE VIEW IF NOT EXISTS `{{project}}.{{dataset}}.agent_issues_summary` AS
+{_RANKED_CTES}
 SELECT
   issues.issue_id,
   issues.title,
@@ -231,13 +249,7 @@ SELECT
   COUNT(evidence.identity_key) AS session_count
 FROM ranked_issues AS issues
 LEFT JOIN ranked_evidence AS evidence
-  ON evidence.evidence_rank = 1
-  AND evidence.match_status = 'matchable'
-  AND evidence.root_agent_name = issues.root_agent_name
-  AND evidence.failure_category = issues.failure_category
-  AND evidence.rule_id = issues.rule_id
-  AND evidence.tool_status = issues.tool_status
-  AND COALESCE(evidence.tool, '') = COALESCE(issues.tool, '')
+{_EVIDENCE_OF_ISSUE}
 WHERE issues.issue_rank = 1
 GROUP BY
   issues.issue_id,
@@ -249,6 +261,143 @@ GROUP BY
   issues.tool_status,
   issues.tool,
   issues.created_at
+"""
+
+# Outcome rows have no experiment or labels, so one row can fit several
+# sessions. It is compared with every diagnosed session, whatever its issue
+# or time, and used only when it fits one of them and names it in full. An
+# ``outcome_id`` that happened in several sessions says which of them no
+# better. That is looked at per basis, so that a projected row can't take an
+# observed one out of the ranking.
+_OUTCOMES_SQL = f"""\
+{_RANKED_CTES},
+affected AS (
+  SELECT
+    issues.issue_id,
+    issues.title,
+    evidence.identity_key
+  FROM ranked_issues AS issues
+  INNER JOIN ranked_evidence AS evidence
+{_EVIDENCE_OF_ISSUE}
+  WHERE issues.issue_rank = 1
+    AND evidence.failure_time >= @period_start
+    AND evidence.failure_time < @period_end
+),
+outcome_rows AS (
+  SELECT
+    session_id,
+    user_id,
+    root_agent_name,
+    outcome_id,
+    happened,
+    basis,
+    COUNT(*) AS row_count
+  FROM `{{outcomes}}`
+  WHERE outcome = @outcome
+  GROUP BY
+    session_id, user_id, root_agent_name, outcome_id, happened, basis
+),
+shared_ids AS (
+  SELECT outcome_id, basis
+  FROM outcome_rows
+  WHERE happened AND outcome_id IS NOT NULL
+  GROUP BY outcome_id, basis
+  HAVING COUNT(*) > 1
+),
+fitted_rows AS (
+  SELECT
+    found.outcome_id,
+    found.happened,
+    found.basis,
+    found.row_count,
+    MIN(evidence.identity_key) AS identity_key,
+    COUNT(*) AS fitting_sessions,
+    MIN(
+      CASE
+        WHEN (found.user_id IS NULL) = (evidence.user_id IS NULL)
+          AND (found.root_agent_name IS NULL)
+            = (evidence.root_agent_name IS NULL)
+        THEN 1 ELSE 0
+      END
+    ) AS named_in_full,
+    COUNT(affected.identity_key) AS affected_sessions
+  FROM outcome_rows AS found
+  INNER JOIN ranked_evidence AS evidence
+    ON evidence.evidence_rank = 1
+    AND evidence.session_id = found.session_id
+    AND (found.user_id IS NULL OR evidence.user_id = found.user_id)
+    AND (
+      found.root_agent_name IS NULL
+      OR evidence.root_agent_name = found.root_agent_name
+    )
+  LEFT JOIN affected
+    ON affected.identity_key = evidence.identity_key
+  GROUP BY
+    found.session_id,
+    found.user_id,
+    found.root_agent_name,
+    found.outcome_id,
+    found.happened,
+    found.basis,
+    found.row_count
+),
+judged_rows AS (
+  SELECT
+    fitted.identity_key,
+    fitted.happened,
+    fitted.basis,
+    fitted.row_count,
+    CASE
+      WHEN fitted.happened IS NULL
+        OR fitted.basis IS NULL
+        OR fitted.basis NOT IN ('observed', 'projected')
+      THEN 'rejected'
+      WHEN fitted.fitting_sessions > 1
+        OR fitted.named_in_full = 0
+        OR (fitted.happened AND shared_ids.outcome_id IS NOT NULL)
+      THEN 'unclear'
+      ELSE 'used'
+    END AS verdict
+  FROM fitted_rows AS fitted
+  LEFT JOIN shared_ids
+    ON shared_ids.outcome_id = fitted.outcome_id
+    AND shared_ids.basis = fitted.basis
+  WHERE fitted.affected_sessions > 0
+),
+session_outcomes AS (
+  SELECT
+    identity_key,
+    MAX(CASE WHEN basis = 'observed' THEN 1 ELSE 0 END) AS known,
+    MAX(CASE WHEN basis = 'observed' AND happened THEN 1 ELSE 0 END)
+      AS observed,
+    MAX(CASE WHEN basis = 'projected' THEN 1 ELSE 0 END) AS forecast,
+    MAX(CASE WHEN basis = 'projected' AND happened THEN 1 ELSE 0 END)
+      AS projected
+  FROM judged_rows
+  WHERE verdict = 'used'
+  GROUP BY identity_key
+),
+left_out AS (
+  SELECT
+    SUM(CASE WHEN verdict = 'rejected' THEN row_count ELSE 0 END) AS rejected,
+    SUM(CASE WHEN verdict = 'unclear' THEN row_count ELSE 0 END) AS unclear
+  FROM judged_rows
+)
+SELECT
+  affected.issue_id,
+  affected.title,
+  COUNT(*) AS affected_sessions,
+  COALESCE(SUM(session_outcomes.known), 0) AS known_sessions,
+  COALESCE(SUM(session_outcomes.observed), 0) AS observed_sessions,
+  COALESCE(SUM(session_outcomes.forecast), 0) AS forecast_sessions,
+  COALESCE(SUM(session_outcomes.projected), 0) AS projected_sessions,
+  COALESCE(MAX(left_out.rejected), 0) AS rejected_rows,
+  COALESCE(MAX(left_out.unclear), 0) AS unclear_rows
+FROM affected
+LEFT JOIN session_outcomes
+  ON session_outcomes.identity_key = affected.identity_key
+CROSS JOIN left_out
+GROUP BY affected.issue_id, affected.title
 """
 
 _CHECKS_DDL = """\
@@ -450,6 +599,85 @@ class RecordedCheck:
   result: str
 
 
+@dataclasses.dataclass(frozen=True)
+class IssueOutcome:
+  """How often one issue was seen with an outcome in a period.
+
+  Attributes:
+    issue_id: the issue's ID in ``agent_issues``.
+    title: its title.
+    affected_sessions: sessions of the issue that failed in the period.
+    known_sessions: those with an observed result, whether it happened or not.
+    observed_sessions: those in which the outcome was observed. None means no
+      data: no session has an observed result.
+    projected_sessions: those in which it is projected. None means that no
+      session has a projection. A session can be in both columns.
+  """
+
+  issue_id: str
+  title: str
+  affected_sessions: int
+  known_sessions: int
+  observed_sessions: Optional[int]
+  projected_sessions: Optional[int]
+
+
+@dataclasses.dataclass(frozen=True)
+class OutcomeRanking:
+  """The issues of a period, ranked by sessions seen with an outcome.
+
+  Attributes:
+    outcome: the outcome that was counted.
+    start: the first moment of the period.
+    end: the first moment after it.
+    issues: ranked; the issues without an observed result come last.
+    rejected_rows: rows left out because ``basis`` is not ``observed`` or
+      ``projected``, or ``happened`` is null.
+    unclear_rows: rows left out because they could belong to more than one
+      session.
+  """
+
+  outcome: str
+  start: datetime
+  end: datetime
+  issues: tuple[IssueOutcome, ...]
+  rejected_rows: int
+  unclear_rows: int
+
+  def summary(self) -> str:
+    """The ranking as text."""
+    lines = [
+        f"Issues seen with {self.outcome!r}, by sessions",
+        f"Failed from {_utc(self.start)} until before {_utc(self.end)}",
+    ]
+    for rank, issue in enumerate(self.issues, 1):
+      affected = f"{issue.affected_sessions} affected"
+      if issue.observed_sessions is None:
+        place, observed = "-", f"no data ({affected})"
+      else:
+        place = f"{rank}."
+        observed = (
+            f"{issue.observed_sessions} of {issue.known_sessions} known"
+            f" ({affected})"
+        )
+      projected = (
+          "no data"
+          if issue.projected_sessions is None
+          else issue.projected_sessions
+      )
+      lines.append(
+          f"{place} {issue.title}: observed {observed}, projected {projected}"
+      )
+    if not self.issues:
+      lines.append("No issue has a failed session in this period.")
+    lines.append(
+        f"Rows left out: {self.rejected_rows} rejected,"
+        f" {self.unclear_rows} unclear"
+    )
+    lines.append("Seen with an issue does not mean caused by it.")
+    return "\n".join(lines)
+
+
 def record_diagnoses(
     client: Client, sessions: Sequence[DiagnosedSession]
 ) -> tuple[RecordedDiagnosis, ...]:
@@ -586,6 +814,111 @@ def create_issue(
   return issue_id
 
 
+def rank_issues_by_outcome(
+    client: Client,
+    outcomes_table: str,
+    outcome: str,
+    start: datetime,
+    end: datetime,
+) -> OutcomeRanking:
+  """Rank issues by the sessions in which a business result was observed.
+
+  ``outcomes_table`` is the caller's table or view, with the columns
+  ``session_id``, ``user_id``, ``root_agent_name``, ``outcome``,
+  ``happened``, ``occurred_at``, ``outcome_id`` and ``basis``. A session
+  without a row is unknown. See ``docs/failure_diagnosis.md``.
+
+  The period selects sessions by the time they failed. Their outcomes count
+  whenever they happened, so a result that arrives later changes the ranking
+  of an earlier period. Equal counts are sorted by issue ID. Issues without
+  a failed session in the period are not listed.
+
+  This sends one query and writes nothing. It does not create the issue
+  tables either: ``record_diagnoses`` and ``create_issue`` do.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    outcomes_table: ``table``, ``dataset.table`` or
+      ``project.dataset.table``. The client fills in what is left out.
+    outcome: the outcome to count, for example ``order_lost``.
+    start: the first moment of the period, with a time zone.
+    end: the first moment after it, with a time zone.
+
+  Raises:
+    TypeError: ``start`` or ``end`` is not a datetime.
+    ValueError: a table name or ``outcome`` is not usable, a time has no time
+      zone, or ``start`` is not before ``end``.
+
+  Errors of the query itself, such as a table that does not exist, are raised
+  as the client's own exceptions.
+  """
+  if not _is_name(outcome):
+    raise ValueError("outcome must be a non-blank name")
+  for name, value in (("start", start), ("end", end)):
+    if not isinstance(value, datetime):
+      raise TypeError(f"{name} must be a datetime")
+    if value.utcoffset() is None:
+      raise ValueError(f"{name} must have a time zone")
+  if start >= end:
+    raise ValueError("start must be before end")
+  job = _run(
+      client,
+      _OUTCOMES_SQL,
+      [
+          bigquery.ScalarQueryParameter("outcome", "STRING", outcome),
+          bigquery.ScalarQueryParameter("period_start", "TIMESTAMP", start),
+          bigquery.ScalarQueryParameter("period_end", "TIMESTAMP", end),
+      ],
+      outcomes=_outcomes_path(client, outcomes_table),
+  )
+  found = list(job.result())
+  issues = [
+      IssueOutcome(
+          issue_id=row["issue_id"],
+          title=row["title"],
+          affected_sessions=row["affected_sessions"],
+          known_sessions=row["known_sessions"],
+          observed_sessions=(
+              row["observed_sessions"] if row["known_sessions"] else None
+          ),
+          projected_sessions=(
+              row["projected_sessions"] if row["forecast_sessions"] else None
+          ),
+      )
+      for row in found
+  ]
+  issues.sort(
+      key=lambda issue: (
+          issue.observed_sessions is None,
+          -(issue.observed_sessions or 0),
+          issue.issue_id,
+      )
+  )
+  return OutcomeRanking(
+      outcome=outcome,
+      start=start,
+      end=end,
+      issues=tuple(issues),
+      # Every row has the same totals. Without an affected session there is
+      # nothing that a row could have been left out of.
+      rejected_rows=found[0]["rejected_rows"] if found else 0,
+      unclear_rows=found[0]["unclear_rows"] if found else 0,
+  )
+
+
+def _outcomes_path(client: Client, table: str) -> str:
+  """The checked path of the caller's table."""
+  # A domain-scoped project has dots of its own, so split from the right.
+  parts = table.rsplit(".", 2) if isinstance(table, str) else [table]
+  project, dataset, name = [client.project_id, client.dataset_id][
+      : 3 - len(parts)
+  ] + parts
+  _validate_project_id(project)
+  _validate_dataset_id(dataset)
+  _validate_table_name(name, "outcomes_table")
+  return f"{project}.{dataset}.{name}"
+
+
 def _append_rows(
     client: Client,
     objects: Sequence[str],
@@ -651,12 +984,20 @@ def _run(
     client: Client,
     template: str,
     parameters: Sequence[bigquery.ScalarQueryParameter] = (),
+    **checked_names: str,
 ) -> Any:
-  """Run one statement, after checking both names it formats in."""
+  """Run one statement, after checking both names it formats in.
+
+  Any other name must have been checked by the caller.
+  """
   _validate_project_id(client.project_id)
   _validate_dataset_id(client.dataset_id)
   job = client.bq_client.query(
-      template.format(project=client.project_id, dataset=client.dataset_id),
+      template.format(
+          project=client.project_id,
+          dataset=client.dataset_id,
+          **checked_names,
+      ),
       job_config=with_sdk_labels(
           bigquery.QueryJobConfig(query_parameters=list(parameters)),
           feature=_SDK_FEATURE,

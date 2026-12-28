@@ -48,7 +48,9 @@ from bigquery_agent_analytics.failure_judge import CallableJudgeBackend
 from bigquery_agent_analytics.issue_store import CheckedSession
 from bigquery_agent_analytics.issue_store import create_issue
 from bigquery_agent_analytics.issue_store import DiagnosedSession
+from bigquery_agent_analytics.issue_store import IssueOutcome
 from bigquery_agent_analytics.issue_store import MatchingFields
+from bigquery_agent_analytics.issue_store import rank_issues_by_outcome
 from bigquery_agent_analytics.issue_store import record_checked_sessions
 from bigquery_agent_analytics.issue_store import record_diagnoses
 from bigquery_agent_analytics.trace import TraceIdentity
@@ -100,8 +102,10 @@ class FakeBigQuery:
       ):
         sql = re.sub(rf"\b{name}\b", stored, sql)
     cursor = self.db.execute(sql, parameters)
+    # The store asks for no order, so it must not rely on SQLite's.
+    found = [_bigquery_row(dict(row)) for row in cursor][::-1]
     return SimpleNamespace(
-        result=lambda: None, num_dml_affected_rows=cursor.rowcount
+        result=lambda: iter(found), num_dml_affected_rows=cursor.rowcount
     )
 
   def insert_rows_json(self, table, rows, row_ids=None):
@@ -1832,3 +1836,509 @@ class TestCheckedSessionsRefusals:
     with pytest.raises(ValueError, match="same time; set checked_at"):
       record_checked_sessions(client, [_check(), _check("s1", "failed_clear")])
     assert not bq.queries and not bq.inserts
+
+
+SEARCH = dataclasses.replace(FETCH, tool="search")
+MARCH = (
+    datetime(2026, 3, 1, tzinfo=timezone.utc),
+    datetime(2026, 4, 1, tzinfo=timezone.utc),
+)
+
+
+def _outcome(session_id="s1", happened=True, basis="observed", **fields):
+  """One row of the customer's table. By default an order was lost."""
+  return {
+      "session_id": session_id,
+      "user_id": "alice",
+      "root_agent_name": "support",
+      "outcome": "order_lost",
+      "happened": happened,
+      "occurred_at": DAY_1 if happened else None,
+      "outcome_id": None,
+      "basis": basis,
+      **fields,
+  }
+
+
+def _rank(bq, client, *outcomes, period=MARCH, table="session_outcomes"):
+  """The ranking for a table that holds exactly these rows."""
+  path = "`test-project.analytics.session_outcomes`"
+  bq.db.execute(f"DROP TABLE IF EXISTS {path}")
+  bq.db.execute(
+      f"CREATE TABLE {path} (session_id TEXT, user_id TEXT,"
+      " root_agent_name TEXT, outcome TEXT, happened INTEGER,"
+      " occurred_at INTEGER, outcome_id TEXT, basis TEXT)"
+  )
+  for row in outcomes:
+    marks = ", ".join(f":{name}" for name in row)
+    bq.db.execute(
+        f"INSERT INTO {path} ({', '.join(row)}) VALUES ({marks})",
+        {**row, "occurred_at": _micros(row["occurred_at"])},
+    )
+  return rank_issues_by_outcome(client, table, "order_lost", *period)
+
+
+def _figures(ranking):
+  """Affected, known, observed and projected sessions by issue title."""
+  return {
+      issue.title: (
+          issue.affected_sessions,
+          issue.known_sessions,
+          issue.observed_sessions,
+          issue.projected_sessions,
+      )
+      for issue in ranking.issues
+  }
+
+
+@pytest.fixture
+def two_issues(client):
+  """Fetch fails in f1 and f2, search in s1, s2 and s3."""
+  record_diagnoses(client, [_session("f1"), _session("f2")])
+  record_diagnoses(
+      client, [_session(name, tool="search") for name in ("s1", "s2", "s3")]
+  )
+  create_issue(client, FETCH, title="Fetch")
+  create_issue(client, SEARCH, title="Search")
+
+
+class TestOutcomeAcceptanceCriteria:
+  """The criteria of #1009, in its order."""
+
+  def test_a_repeated_outcome_id_and_two_orders_count_one_session(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("f1", outcome_id="order-2"),
+    )
+    assert _figures(ranking)["Fetch"] == (2, 1, 1, None)
+    assert (ranking.rejected_rows, ranking.unclear_rows) == (0, 0)
+
+  def test_one_outcome_id_in_two_sessions_is_never_counted_twice(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("s1", outcome_id="order-1"),
+        _outcome("s2", outcome_id="order-2"),
+    )
+    assert _figures(ranking) == {
+        "Fetch": (2, 0, None, None),
+        "Search": (3, 1, 1, None),
+    }
+    assert ranking.unclear_rows == 2
+
+  def test_two_users_with_one_session_id_are_not_mixed_up(self, bq, client):
+    record_diagnoses(
+        client,
+        [
+            _session("s1", user="alice"),
+            _session("s1", user="bob", tool="search"),
+        ],
+    )
+    create_issue(client, FETCH, title="Alice's")
+    create_issue(client, SEARCH, title="Bob's")
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("s1", user_id="bob"),
+        _outcome("s1", False),
+        # Someone whose session was never diagnosed.
+        _outcome("s1", user_id="carol"),
+    )
+    assert _figures(ranking) == {
+        "Bob's": (1, 1, 1, None),
+        "Alice's": (1, 1, 0, None),
+    }
+    assert ranking.unclear_rows == 0
+
+  def test_a_row_that_fits_two_runs_is_reported(self, bq, client):
+    record_diagnoses(
+        client,
+        [
+            _session("s1", scope=TraceScope("exp-a")),
+            _session("s1", scope=TraceScope("exp-b"), tool="search"),
+            _session("s2"),
+        ],
+    )
+    create_issue(client, FETCH, title="Fetch")
+    ranking = _rank(bq, client, _outcome("s1"), _outcome("s2", False))
+    assert _figures(ranking) == {"Fetch": (2, 1, 0, None)}
+    assert ranking.unclear_rows == 1
+
+  @pytest.mark.parametrize("missing", ["user_id", "root_agent_name"])
+  def test_a_row_without_a_user_or_agent_is_reported(
+      self, bq, client, two_issues, missing
+  ):
+    ranking = _rank(bq, client, _outcome("f1", **{missing: None}))
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+    assert ranking.unclear_rows == 1
+
+  def test_0_needs_a_session_that_was_checked(self, bq, client, two_issues):
+    ranking = _rank(bq, client, _outcome("f1", False))
+    assert _figures(ranking) == {
+        "Fetch": (2, 1, 0, None),
+        "Search": (3, 0, None, None),
+    }
+    # The issue that was checked comes first, whatever the IDs are.
+    assert [issue.title for issue in ranking.issues] == ["Fetch", "Search"]
+    text = ranking.summary()
+    assert "1. Fetch: observed 0 of 1 known (2 affected)" in text
+    assert "- Search: observed no data (3 affected), projected no data" in text
+
+  @pytest.mark.parametrize(
+      "basis", [None, "", "guess", "Observed", " observed", "OBSERVED"]
+  )
+  def test_a_bad_basis_is_rejected(self, bq, client, two_issues, basis):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", basis=basis),
+        _outcome("f2", False, basis=basis),
+        _outcome("s1"),
+    )
+    assert _figures(ranking) == {
+        "Search": (3, 1, 1, None),
+        "Fetch": (2, 0, None, None),
+    }
+    assert (ranking.rejected_rows, ranking.unclear_rows) == (2, 0)
+    assert "Rows left out: 2 rejected, 0 unclear" in ranking.summary()
+
+  def test_projected_outcomes_never_change_the_ranking(
+      self, bq, client, two_issues
+  ):
+    observed = [
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("s1", False, outcome_id="order-2"),
+    ]
+    before = _rank(bq, client, *observed)
+    # Among them the order that was observed in f1, forecast for two others.
+    projected = [
+        _outcome(name, basis="projected", outcome_id=order)
+        for name, order in (
+            ("s1", "order-1"),
+            ("s2", "order-1"),
+            ("s3", "order-3"),
+        )
+    ]
+    after = _rank(bq, client, *observed, *projected)
+    assert _figures(before) == {
+        "Fetch": (2, 1, 1, None),
+        "Search": (3, 1, 0, None),
+    }
+    assert _figures(after) == {
+        "Fetch": (2, 1, 1, None),
+        "Search": (3, 1, 0, 1),
+    }
+    assert (before.unclear_rows, after.unclear_rows) == (0, 2)
+    assert (
+        list(_figures(after))
+        == list(_figures(before))
+        == [
+            "Fetch",
+            "Search",
+        ]
+    )
+
+  def test_the_result_shows_its_period(self, bq, client):
+    record_diagnoses(client, [_session("s1", failed_at=MARCH[1])])
+    create_issue(client, FETCH)
+    ranking = _rank(bq, client, _outcome("s1"), _outcome("s1", basis=None))
+    assert (ranking.rejected_rows, ranking.unclear_rows) == (0, 0)
+    assert (ranking.start, ranking.end) == MARCH
+    assert ranking.issues == ()
+    text = ranking.summary()
+    assert "2026-03-01T00:00:00+00:00 until before 2026-04-01" in text
+    assert "No issue has a failed session in this period." in text
+
+  def test_the_worked_example_of_the_guide(self, bq, client):
+    guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
+    section = guide.read_text(encoding="utf-8").split(
+        "## Rank issues by business result"
+    )[1]
+    section = section.split("\n## ")[0]
+    _, failed, known = [
+        [[cell.strip(" `") for cell in line.split("|")[1:-1]] for line in table]
+        for table in (
+            block.splitlines()
+            for block in section.split("\n\n")
+            if block.startswith("| ")
+        )
+    ]
+    tools = {
+        "Search finds nothing": "search",
+        "Order tool times out": "order",
+        "Fetch gives up": "fetch",
+    }
+    record_diagnoses(
+        client,
+        [
+            _session(session_id, user=user, tool=tools[title])
+            for session_id, user, title in failed[2:]
+        ],
+    )
+    for title, tool in tools.items():
+      create_issue(client, dataclasses.replace(FETCH, tool=tool), title=title)
+    outcomes = [
+        _outcome(
+            row["session_id"],
+            row["happened"] == "true",
+            row["basis"],
+            user_id=row["user_id"],
+            outcome_id=row["outcome_id"],
+        )
+        for row in (dict(zip(known[0], cells)) for cells in known[2:])
+    ]
+    assert (len(failed[2:]), len(outcomes)) == (7, 7)
+    ranking = _rank(bq, client, *outcomes)
+    (printed,) = re.findall(r"```text\n(.*?)\n```", section, re.S)
+    assert ranking.summary() == printed
+    # Worked out by hand from the two tables.
+    assert _figures(ranking) == {
+        "Order tool times out": (2, 2, 2, None),
+        "Search finds nothing": (4, 2, 0, 1),
+        "Fetch gives up": (1, 0, None, None),
+    }
+
+
+class TestOutcomeRanking:
+
+  def test_equal_counts_are_sorted_by_issue_id(self, bq, client):
+    tools = ["a", "b", "c", "d"]
+    record_diagnoses(client, [_session(tool, tool=tool) for tool in tools])
+    ids = [
+        create_issue(client, dataclasses.replace(FETCH, tool=tool))
+        for tool in tools
+    ]
+    assert ids != sorted(ids)
+    lost = _rank(bq, client, *[_outcome(tool) for tool in tools])
+    assert [issue.issue_id for issue in lost.issues] == sorted(ids)
+    unknown = _rank(bq, client)
+    assert [issue.issue_id for issue in unknown.issues] == sorted(ids)
+    # A projection for the last one does not break the tie.
+    last = tools[ids.index(max(ids))]
+    projected = _outcome(last, basis="projected")
+    for rows in ([], [_outcome(tool) for tool in tools]):
+      ranking = _rank(bq, client, projected, *rows)
+      assert ranking.issues[-1].projected_sessions == 1
+      assert [issue.issue_id for issue in ranking.issues] == sorted(ids)
+
+  def test_more_affected_sessions_do_not_win(self, bq, client, two_issues):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1"),
+        _outcome("f2"),
+        _outcome("s1"),
+        _outcome("s2", False),
+        _outcome("s3", False),
+    )
+    assert ranking.issues[0] == IssueOutcome(
+        issue_id=create_issue(client, FETCH),
+        title="Fetch",
+        affected_sessions=2,
+        known_sessions=2,
+        observed_sessions=2,
+        projected_sessions=None,
+    )
+    assert _figures(ranking)["Search"] == (3, 3, 1, None)
+
+  def test_the_period_is_that_of_the_failure(self, bq, client):
+    start, end = MARCH
+    tick = timedelta(microseconds=1)
+    times = {"before": start - tick, "first": start, "last": end - tick}
+    times["after"] = end
+    record_diagnoses(
+        client, [_session(name, failed_at=t) for name, t in times.items()]
+    )
+    create_issue(client, FETCH, title="Fetch")
+    # The order of ``last`` is lost after the period, which still counts.
+    late = _outcome("last", occurred_at=end + timedelta(days=9))
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("before"),
+        _outcome("first", False),
+        late,
+        _outcome("after"),
+        _outcome("after", basis=None),
+    )
+    assert _figures(ranking) == {"Fetch": (2, 2, 1, None)}
+    assert ranking.rejected_rows == 0
+
+  def test_a_period_over_everything_has_the_sessions_of_the_summary(
+      self, bq, client, two_issues
+  ):
+    record_diagnoses(client, [_session("f1", tool="search")])
+    ranking = _rank(bq, client)
+    summary = {row["title"]: row["session_count"] for row in _summary(bq)}
+    assert summary == {"Fetch": 1, "Search": 4}
+    assert {k: v[0] for k, v in _figures(ranking).items()} == summary
+
+  def test_a_session_counts_for_the_issue_of_its_newest_diagnosis(
+      self, bq, client, two_issues
+  ):
+    record_diagnoses(client, [_session("f1", tool="search")])
+    ranking = _rank(bq, client, _outcome("f1"))
+    assert _figures(ranking) == {
+        "Search": (4, 1, 1, None),
+        "Fetch": (1, 0, None, None),
+    }
+
+  def test_an_issue_stored_twice_counts_its_sessions_once(
+      self, bq, client, two_issues
+  ):
+    table = "`test-project.analytics.agent_issues`"
+    bq.db.execute(f"INSERT INTO {table} SELECT * FROM {table}")
+    ranking = _rank(bq, client, _outcome("f1"))
+    assert _figures(ranking)["Fetch"] == (2, 1, 1, None)
+
+  def test_an_observed_loss_counts_beside_a_row_that_says_no(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(bq, client, _outcome("f1"), _outcome("f1", False))
+    assert _figures(ranking)["Fetch"] == (2, 1, 1, None)
+
+  def test_only_projected_rows_leave_the_outcome_unknown(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", False, "projected"),
+        _outcome("s1", True, "projected"),
+        _outcome("s2", False, "projected"),
+    )
+    assert _figures(ranking) == {
+        "Fetch": (2, 0, None, 0),
+        "Search": (3, 0, None, 1),
+    }
+
+  def test_a_row_that_does_not_say_what_happened_is_rejected(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(bq, client, _outcome("f1", None))
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+    assert ranking.rejected_rows == 1
+
+  def test_other_outcomes_are_not_counted(self, bq, client, two_issues):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome="ticket_reopened", outcome_id="7"),
+        _outcome("f1", outcome="ticket_reopened", basis="guess"),
+        _outcome("s1", outcome_id="7"),
+    )
+    assert _figures(ranking) == {
+        "Search": (3, 1, 1, None),
+        "Fetch": (2, 0, None, None),
+    }
+    assert (ranking.rejected_rows, ranking.unclear_rows) == (0, 0)
+
+  def test_an_outcome_shared_with_a_clean_session_is_unclear(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("clean", outcome_id="order-1"),
+        # What did not happen in a session is clear whatever the ID says.
+        _outcome("s2", False, outcome_id="order-1"),
+        _outcome("f2", False, outcome_id="order-2"),
+        _outcome("s1", outcome_id="order-2"),
+    )
+    assert _figures(ranking) == {
+        "Search": (3, 2, 1, None),
+        "Fetch": (2, 1, 0, None),
+    }
+    # Only the row of f1 fits a session of the ranking.
+    assert ranking.unclear_rows == 1
+
+  def test_a_run_outside_the_ranking_still_makes_a_row_unclear(
+      self, bq, client
+  ):
+    old = DAY_1 - timedelta(days=60)
+    record_diagnoses(
+        client,
+        [
+            _session("s1", scope=TraceScope("exp-a")),
+            _session("s1", scope=TraceScope("exp-b"), failed_at=old),
+        ],
+    )
+    create_issue(client, FETCH, title="Fetch")
+    ranking = _rank(bq, client, _outcome("s1"), _outcome("s1"))
+    assert _figures(ranking) == {"Fetch": (1, 0, None, None)}
+    assert ranking.unclear_rows == 2
+
+  def test_a_null_user_is_the_user_of_a_session_that_has_none(self, bq, client):
+    record_diagnoses(client, [_session("s1", user=None)])
+    create_issue(client, FETCH, title="Fetch")
+    ranking = _rank(bq, client, _outcome("s1", user_id=None))
+    assert _figures(ranking) == {"Fetch": (1, 1, 1, None)}
+    # An empty user is another value than a null one.
+    ranking = _rank(bq, client, _outcome("s1", user_id=""))
+    assert _figures(ranking) == {"Fetch": (1, 0, None, None)}
+
+  def test_one_query_that_only_reads(self, bq, client, two_issues):
+    bq.queries.clear()
+    bq.inserts.clear()
+    _rank(bq, client, _outcome("f1"))
+    ((sql, config),) = bq.queries
+    assert sql.startswith("WITH ")
+    assert not re.search(r"\b(CREATE|INSERT|UPDATE|DELETE|MERGE|DROP)\b", sql)
+    assert bq.inserts == []
+    assert {p.name: p.value for p in config.query_parameters} == {
+        "outcome": "order_lost",
+        "period_start": MARCH[0],
+        "period_end": MARCH[1],
+    }
+
+  @pytest.mark.parametrize(
+      ("table", "path"),
+      [
+          ("results", "test-project.analytics.results"),
+          ("crm.results", "test-project.crm.results"),
+          ("other-project.crm.results", "other-project.crm.results"),
+          ("example.com:shop.crm.results", "example.com:shop.crm.results"),
+      ],
+  )
+  def test_the_table_can_be_in_another_dataset(self, client, table, path):
+    assert issue_store._outcomes_path(client, table) == path
+
+  @pytest.mark.parametrize(
+      "table", ["", "a`b", "a.b.c.d", "crm.", ".results", "x; DROP", None, 3]
+  )
+  def test_a_table_name_that_is_not_one_is_never_sent(self, bq, client, table):
+    with pytest.raises(ValueError):
+      rank_issues_by_outcome(client, table, "order_lost", *MARCH)
+    assert bq.queries == []
+
+  @pytest.mark.parametrize(
+      ("error", "match", "outcome", "period"),
+      [
+          (ValueError, "outcome must", " ", MARCH),
+          (ValueError, "outcome must", None, MARCH),
+          (ValueError, "before end", "order_lost", MARCH[::-1]),
+          (ValueError, "before end", "order_lost", (DAY_1, DAY_1)),
+          (TypeError, "start must", "order_lost", ("2026-03-01", DAY_1)),
+          (
+              ValueError,
+              "end must have a time zone",
+              "order_lost",
+              (DAY_1, datetime(2026, 4, 1)),
+          ),
+      ],
+  )
+  def test_input_that_is_refused(
+      self, bq, client, error, match, outcome, period
+  ):
+    with pytest.raises(error, match=match):
+      rank_issues_by_outcome(client, "results", outcome, *period)
+    assert bq.queries == []
