@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import importlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -27323,6 +27324,137 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 10000)
         self.assertEqual(out, unit * 10000)
         self.assertLess(dt, 1.0)
+
+  def test_quoted_value_after_windows_path_key_is_redacted(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    cases = (
+        (r'C:\Temp\token="hunter 2" next', r'C:\Temp\token="[REDACTED]" next'),
+        (r"C:\Temp\token='hunter 2' next", r"C:\Temp\token='[REDACTED]' next"),
+        (r'C:\Temp\token: "a\"b, c"; x', r'C:\Temp\token: "[REDACTED]"; x'),
+        (r'C:\Temp\token="it\'s 2" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="hunter 2', r'C:\Temp\token="[REDACTED]'),
+        # The quote closes the path, it does not open a value.
+        (r'"C:\Temp\token=" and "b"', r'"C:\Temp\token=" and "b"'),
+        (r'C:\temp\token_count="5"', r'C:\temp\token_count="5"'),
+        (r'C:\temp\token_count="a b"', r'C:\temp\token_count="[REDACTED]"'),
+        (r'C:\temp\token_count="null"', r'C:\temp\token_count="[REDACTED]"'),
+        (r"C:\temp\token_count='true'", r"C:\temp\token_count='[REDACTED]'"),
+        (r"C:\temp\token_count=true", r"C:\temp\token_count=true"),
+        (r'C:\Temp\token="" next', r'C:\Temp\token="" next'),
+        ('"C:\\\\Temp\\\\token="', '"C:\\\\Temp\\\\token="'),
+        (r"'C:\Temp\token=' and 'b'", r"'C:\Temp\token=' and 'b'"),
+        # The second key is part of the first value.
+        (
+            r'C:\Temp\token="a C:\Temp\token=b c" next',
+            r'C:\Temp\token="[REDACTED]" next',
+        ),
+        # A quote after an escaped backslash closes the value.
+        (r"C:\Temp\token='a b\\' next", r"C:\Temp\token='[REDACTED]\\' next"),
+        (r"C:\Temp\token='a\\' x='b'", r"C:\Temp\token='[REDACTED]\\' x='b'"),
+        (r"C:\\\token='a\\' x='b'", r"C:\\\token='[REDACTED]\\' x='b'"),
+        (r"C:\Temp\token='a\\\' b' x", r"C:\Temp\token='[REDACTED]' x"),
+        (r'C:\Temp\token="a b\\" x="c"', r'C:\Temp\token="[REDACTED]\\" x="c"'),
+        # The quotes have more backslashes than the key.
+        (r"C:\Temp\token=\'a b\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r"C:\Temp\token=\"a b\" x", r"C:\Temp\token=\"[REDACTED]\" x"),
+        (r'C:\Temp\token="a\u0022b c" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="a\\u0022b c" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token=\'a\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r"C:\Temp\token='au0022b c' x", r"C:\Temp\token='[REDACTED]' x"),
+        # A quote before an escape does not open a value.
+        (r'"C:\Temp\token="\nx: "ok"', r'"C:\Temp\token="\nx: "ok"'),
+        (r'"C:\Temp\token="\u0022 x: "ok"', r'"C:\Temp\token="\u0022 x: "ok"'),
+        *(
+            (rf'"C:\Temp\token="{end}x: "ok"', rf'"C:\Temp\token="{end}x: "ok"')
+            for end in (",", ";", ")", "}", "]", r"\t", r"\r")
+        ),
+        (r'C:\Temp\token="\"q s" x', r'C:\Temp\token="\"q s" x'),
+        (r"C:\Temp\token=\'a\\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        # An escaped backslash before the same letters does.
+        (r'C:\Temp\token="\\nas\a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token='\\temp\a b' x", r"C:\Temp\token='[REDACTED]' x"),
+        (r"C:\Temp\token=\'\\\\ra b\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r'C:\Temp\token="\\\"a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="\\u0022a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token='\nas a' x", r"C:\Temp\token='\nas a' x"),
+        # A single quote with as many backslashes ends the value. One with fewer
+        # may end the string around it, so the value stays.
+        (r"C:\Temp\token='it's 2' x", r"C:\Temp\token='[REDACTED]'s 2' x"),
+        (r"C:\Temp\token=\'it's 2\' x", r"C:\Temp\token=\'it's 2\' x"),
+        # Not masked in part: the double quote may end a JSON string.
+        (r"""C:\Temp\token='a"b c'""", r"""C:\Temp\token='a"b c'"""),
+        (r"C:\Temp\token='a\'b c", r"C:\Temp\token='a\'b c"),
+    )
+    end = "C:\\Temp\\token="
+    for raw, expected in cases:
+      with self.subTest(raw=raw):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data([raw]), [expected])
+        # The same value inside JSON text, up to three levels deep.
+        want: Any = {"p": expected, end: 1}
+        for quotes in itertools.product((r"\"", r"\u0022"), repeat=3):
+          nested: Any = {"p": raw, end: 1}
+          for depth, quote in enumerate(quotes):
+            text = json.dumps(nested).replace(r"\"", quote)
+            out: Any = scrub_sensitive_text(text)
+            for _ in range(depth):
+              out = json.loads(out)["w"]
+            self.assertEqual(json.loads(out), want)
+            nested = {"w": text}
+
+    # Both spellings of a quote in one JSON string.
+    for raw, expected in (
+        (
+            r'{"p": "C:\\Temp\\token=\u0022a\\\"b c\u0022", "q": "x"}',
+            r'{"p": "C:\\Temp\\token=\u0022[REDACTED]\u0022", "q": "x"}',
+        ),
+        (
+            r'{"p": "C:\\Temp\\token=\"a b\\\\\u0022 x=c", "q": "x"}',
+            r'{"p": "C:\\Temp\\token=\"[REDACTED]\\\\\u0022 x=c", "q": "x"}',
+        ),
+        (
+            r'{"w": "{\"p\": \"C:\\\\Temp\\\\token=\\\"a b\\\\\u0022, \"q\": 1}"}',
+            r'{"w": "{\"p\": \"C:\\\\Temp\\\\token=\\\"[REDACTED]\\\\\u0022, \"q\": 1}"}',
+        ),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+    # A trailing backslash does not carry the value past its JSON string.
+    row = {"p": 'C:\\Temp\\token="hunter 2\\', "q": "x"}
+    out = json.loads(scrub_sensitive_text(json.dumps(row)))
+    self.assertNotIn("hunter", out["p"])
+    self.assertEqual(out["q"], "x")
+
+    # Values that stay open, each with another number of backslashes.
+    openers = ["\\token=" + "\\" * n + "'a " for n in range(600)]
+    units = ('\\token="a" ', '\\token="', '\\token=\\"', "\\token='a ")
+    for text in (
+        *(unit * 5000 for unit in units),
+        "".join(openers[250:0:-1]) + "'" * 100_000,
+        "".join(openers[300:]) + "x" * 250_000,
+        openers[0] + "\\" * 50_000,
+    ):
+      with self.subTest(linear=text[:12], tail=text[-1]):
+        _, dt = _timed_scrub_median_sec(scrub_sensitive_text, text)
+        self.assertLess(dt, 1.0)
+
+  def test_diagnostic_key_after_written_out_escape_is_kept(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    keys = ("error", "status", "type", "provider")
+    for key in (*(f"credential_{k}" for k in keys), "credentialError"):
+      for esc in (r"\n", r"\t", r"\r"):
+        for value in ("invalid_grant", r"\"not found\""):
+          raw = f'{{"log": "boom{esc}{key}: {value}"}}'
+          with self.subTest(raw=raw):
+            self.assertEqual(scrub_sensitive_text(raw), raw)
+        # A secret in the value is still redacted.
+        raw = f"boom{esc}{key}: token=hunter2"
+        with self.subTest(raw=raw):
+          self.assertNotIn("hunter2", scrub_sensitive_text(raw))
 
 
 if __name__ == "__main__":
