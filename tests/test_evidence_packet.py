@@ -364,6 +364,50 @@ def test_signed_answer_still_matches_the_amount_after_a_hyphen():
   assert "0012.50" not in md
 
 
+@pytest.mark.parametrize("reference", [5, "5 mm", "$5"])
+def test_numeric_answer_does_not_match_part_of_another_amount(reference):
+  quote = "Observed 12.5 mm"
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      reference_answer=reference,
+  )
+  raw, md = build_evidence_packet(
+      [example], title="Check $5.2", test_steps="Use 1e-5 as the tolerance"
+  )
+  packet = json.loads(raw)
+  assert packet["examples"][0]["quote"] == quote
+  assert packet["issue"]["title"] == "Check $5.2"
+  assert packet["fix"]["test_steps"] == "Use 1e-5 as the tolerance"
+  assert quote in md
+
+
+def test_amount_in_private_context_is_withheld_without_matching_ids():
+  example = _example(context={"note": "The target is 42.5 mm"})
+  raw, md = build_evidence_packet(
+      [example], issue_id="case-42.5", title="Observed 42.50"
+  )
+  assert json.loads(raw)["issue"] == {"id": "case-42.5", "title": "withheld"}
+  assert "case-42.5" in md and "Observed 42.50" not in md
+
+
+@pytest.mark.parametrize(
+    ("reference", "title"),
+    [
+        ({"user42": 10}, "Check 42 rows"),
+        (r'{"city":"\u5317"}', "Check 5317 rows"),
+        ("Measured on 2026-04-01 at 12:30", "Compare 2026 rows in 30 batches"),
+    ],
+)
+def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=reference)], title=title
+  )
+  assert json.loads(raw)["issue"]["title"] == title
+  assert title in md
+
+
 def test_newline_delimited_json_context_protects_each_record():
   context = {"rows": '{"city":"Paris"}\n{"amount":1234.50}'}
   raw, md = build_evidence_packet(
@@ -573,6 +617,15 @@ def test_short_values_only_match_whole_tokens_and_leave_ids_intact():
     ("reference", "text"),
     [
         ("42.5", "mean=42.5mm"),
+        ("42.5 mm", "Observed 42.5"),
+        ("4\u200b2.5", "Observed 42.50"),
+        ("$42.5", "Observed 42.50"),
+        ("The answer is 42.5", "Observed 4.25e1"),
+        (0.0012345, "val=1.2345e-03"),
+        (1234.5, '"amount":1.2345e+03'),
+        (1234.5, r'"amount":\u0031234.50'),
+        (0.0, "Reported 0 USD"),
+        ("005", "Check code 005"),
         ("1200", "Total is 1200USD for Q3"),
         ("東京", "答えは東京です。確認しました"),
         ("ไทย", "ภาษาไทยครับ"),

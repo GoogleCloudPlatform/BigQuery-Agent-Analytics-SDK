@@ -232,9 +232,14 @@ punctuation other than underscores. Plain schema keys like `mean` and
 nested booleans and nulls are skipped. A top-level boolean answer still
 counts. In both private inputs and quoted JSON, the check covers the
 original and parsed spellings of numbers, including in newline-delimited
-JSON. It also compares numeric tokens in partial quotes and records
-joined by whitespace, so a reference of `1234.5` matches `1234.50` and
-`1.2345e3`. A hyphen can start a range or separate a label from an
+JSON. The packet compares complete numeric tokens in reference answers and
+private context with those in free text, including partial quotes and records
+joined by whitespace. For example, `The target is 1234.5 mm` matches
+`1234.50` and `1.2345e3`, while `5 mm` leaves `12.5 mm` visible. The
+check can withhold a field that repeats the same amount in a different
+context. It skips digits immediately after ASCII letters or underscores
+and components of dates and times when collecting private amounts.
+A hyphen in a quote can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
 can match. Exponent signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles

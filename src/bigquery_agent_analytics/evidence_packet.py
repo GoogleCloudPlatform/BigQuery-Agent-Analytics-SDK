@@ -265,10 +265,28 @@ def _candidate_forms(text: str) -> Iterator[str]:
       literal = plain
 
 
-def _numbers(text: str) -> Iterator[Decimal]:
+def _numbers(text: str, *, private: bool = False) -> Iterator[Decimal]:
   # The judge collapses newlines and can quote part of a record. Neither
   # case requires a complete JSON document to compare decimal amounts.
   for match in _NUMBER.finditer(text):
+    if private:
+      # Don't turn digits in names, JSON escapes or dates and times into
+      # separate private amounts. The full strings still match literally.
+      start, end = match.span()
+      if (
+          (start and text[start - 1] in string.ascii_letters + "_")
+          or (
+              start >= 2
+              and text[start - 1] in "-/:"
+              and text[start - 2].isdigit()
+          )
+          or (
+              end + 1 < len(text)
+              and text[end] in "-/:"
+              and text[end + 1].isdigit()
+          )
+      ):
+        continue
     token = match[0]
     # Skip padded date/time fields like 05, but keep 0012.50 intact.
     if len(token) > 1 and token.startswith("0") and token.isdigit():
@@ -319,6 +337,8 @@ def _withhold_repetitions(
   # Check free text across the packet, including other examples.
   users: set[str] = set()
   private: set[str] = set()
+  literals: set[str] = set()
+  numbers: set[Decimal] = set()
   incomplete = False
   for item in examples:
     if item.identity.user_id:
@@ -330,16 +350,19 @@ def _withhold_repetitions(
       for text in _values(item.dossier, section):
         for literal in _literals(text):
           for part in {literal, *literal.splitlines()}:
-            private.update(_forms(part))
+            forms = _forms(part)
+            private.update(forms)
+            # Match amounts as whole tokens. A literal search would find
+            # "5 mm" in "12.5 mm" and "$5" in "$5.20". Use the same
+            # normalization as quotes, without adding Unicode escape digits.
+            amounts = set(_numbers(_normalized_quote(part), private=True))
+            if amounts:
+              numbers.update(amounts)
+            else:
+              literals.update(forms)
   if not (users or private or incomplete):
     return
-  literals = private | users
-  numbers = {
-      number
-      for value in private
-      if _NUMBER.fullmatch(value.removeprefix("-"))
-      for number in _numbers(value)
-  }
+  literals.update(users)
   structured = {
       "identity_key",
       "outcome",
