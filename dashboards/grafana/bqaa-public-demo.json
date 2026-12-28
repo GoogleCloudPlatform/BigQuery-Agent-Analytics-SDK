@@ -583,7 +583,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "noValue": "No errors in range",
+          "noValue": "No error messages in this range.",
           "color": {
             "mode": "thresholds"
           },
@@ -1219,7 +1219,7 @@
           },
           "editorMode": "code",
           "rawQuery": true,
-          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n\nUNION ALL\n\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND (COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE))\nORDER BY timestamp DESC\nLIMIT 100\n",
+          "rawSql": "-- Panel: Tool errors (Tools row).\n-- Public-demo build; conventions shared by every file here are in README.md.\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n\nUNION ALL\n\nSELECT\n  timestamp,\n  agent,\n  session_id,\n  tool_name,\n  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message\nFROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`\nWHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)\n  AND timestamp < CURRENT_TIMESTAMP()\n  AND (COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(UPPER(status) = 'ERROR', FALSE))\nORDER BY timestamp DESC\nLIMIT 100\n",
           "format": 1,
           "location": ""
         }

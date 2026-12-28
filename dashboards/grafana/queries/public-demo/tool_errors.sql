@@ -5,7 +5,7 @@ SELECT
   agent,
   session_id,
   tool_name,
-  error_message
+  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message
 FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_errors`
 WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
   AND timestamp < CURRENT_TIMESTAMP()
@@ -17,7 +17,7 @@ SELECT
   agent,
   session_id,
   tool_name,
-  error_message
+  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message
 FROM `YOUR_PROJECT_ID.YOUR_DATASET_ID.adk_tool_completions`
 WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)
   AND timestamp < CURRENT_TIMESTAMP()
