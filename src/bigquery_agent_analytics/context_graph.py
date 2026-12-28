@@ -1160,6 +1160,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     job_config = bigquery.LoadJobConfig(
         write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
         source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+        # Override tolerant client defaults that can drop rows or values.
+        max_bad_records=0,
+        ignore_unknown_values=False,
     )
     job_config = with_sdk_labels(job_config, feature="context-graph")
     try:
@@ -1167,6 +1170,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           rows, table_ref, job_config=job_config
       )
       job.result()
+      appended_rows = job.output_rows
+      if appended_rows != len(rows):
+        raise RuntimeError(f"appended {appended_rows} of {len(rows)} rows")
       logger.info("Loaded %d %s into %s", len(rows), feature_label, table_ref)
       return True
     except Exception as e:  # pylint: disable=broad-except
