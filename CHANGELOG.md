@@ -160,7 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separate quote ranges for each text part.
 - **Failure judge sizing diagnostics (#1087)** — sizing error replies include
   the exception class and installed BigQuery client version, with `unknown`
-  for blank or non-string versions.
+  for missing, blank or non-string versions.
 - **Embedding fallback and legacy failure reporting (#1032)** — embedding
   indexes now fall back to response text when summaries are blank, and legacy
   embedding failures emit one summary warning while retaining per-row status
