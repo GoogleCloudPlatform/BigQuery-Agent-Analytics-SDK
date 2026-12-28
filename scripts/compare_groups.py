@@ -26,9 +26,14 @@ same way. Over all pairs of sessions the script prints:
 * the three pair counts behind them, and how many sessions are in a group
 
 Both files are CSV with a header and the columns ``identity_key`` and
-``group``. A blank or omitted group means the session is waiting: it forms no
-pairs and is not in a group. Other columns are ignored. See
-``scripts/README.md``.
+``group``. A blank group means the session is waiting: it forms no pairs and is
+not in a group. Other columns are ignored. If other cells of the row are
+filled, keep the comma before the blank group, which some spreadsheets drop:
+
+  identity_key,session_id,group
+  k1,s1,
+
+A row with only the key needs no comma. See ``scripts/README.md``.
 
 Standard library only: no BigQuery and no model. Bad input exits with 2.
 """
@@ -116,7 +121,8 @@ def read_groups(path: str) -> dict[str, str]:
         ):
           raise InputError(
               f"{where}: {len(row)} columns, but the header has {len(header)}."
-              " Leave the cell of a waiting session's group blank."
+              " If the session is waiting, a trailing comma may be missing:"
+              " a blank group still needs the comma before it."
           )
         row += [""] * (len(header) - len(row))
         key = row[key_index]
