@@ -18,6 +18,8 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from dataclasses import replace
+from decimal import Decimal
+from decimal import InvalidOperation
 import json
 import re
 import string
@@ -38,6 +40,7 @@ from .trace import TraceScope
 
 _MISSING = "not provided"
 _EMBEDDED_JSON_DEPTH = 2
+_NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -260,6 +263,17 @@ def _candidate_forms(text: str) -> Iterator[str]:
       literal = plain
 
 
+def _numbers(text: str) -> Iterator[Decimal]:
+  # The judge collapses newlines and can quote part of a record. Neither
+  # case requires a complete JSON document to compare decimal amounts.
+  for match in _NUMBER.finditer(text):
+    try:
+      yield Decimal(match[0])
+    except InvalidOperation:
+      # An exponent beyond Decimal's limits still gets the literal check.
+      continue
+
+
 def _same_token(a: str, b: str, identifier: bool) -> bool:
   """Keep alphanumeric IDs intact while allowing units after numbers."""
   if not (a.isascii() and b.isascii()):
@@ -314,6 +328,12 @@ def _withhold_repetitions(
   if not (users or private or incomplete):
     return
   literals = private | users
+  numbers = {
+      number
+      for value in private
+      if _NUMBER.fullmatch(value)
+      for number in _numbers(value)
+  }
   structured = {
       "identity_key",
       "outcome",
@@ -333,6 +353,11 @@ def _withhold_repetitions(
       if (incomplete and not identifier) or any(
           (identifier and part in private)
           or _contains(part, values, identifier=identifier)
+          or (
+              not identifier
+              and numbers
+              and not numbers.isdisjoint(_numbers(part))
+          )
           for part in _candidate_forms(value)
       ):
         fields[key] = "withheld"

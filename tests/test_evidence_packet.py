@@ -26,15 +26,19 @@ from bigquery_agent_analytics.categorical_evaluator import flatten_results_to_ro
 from bigquery_agent_analytics.evidence_packet import build_evidence_packet
 from bigquery_agent_analytics.evidence_packet import EvidenceExample
 from bigquery_agent_analytics.failure_diagnosis import combine_diagnosis
+from bigquery_agent_analytics.failure_diagnosis import diagnose_failed_session
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 
 from .test_categorical_evaluator import _make_config
+from .test_failure_diagnosis import _backend
+from .test_failure_diagnosis import _FINALIZATION
 from .test_failure_diagnosis import _judge
 from .test_failure_diagnosis import _rule
 from .test_session_dossier import _basic
 from .test_session_dossier import _dossier
+from .test_session_dossier import PROFILE
 from .test_session_dossier import Session
 
 
@@ -276,6 +280,48 @@ def test_json_tool_quote_matches_the_parsed_private_number(quote):
   assert json.dumps(quote) not in md
   assert packet["fix"]["expected_behavior"] == other
   assert json.dumps(other) in md
+
+
+@pytest.mark.parametrize(
+    "quote", ['{"amount":1234.50}\n{"amount":12.90}', '"amount":1234.50']
+)
+def test_judge_quote_keeps_numeric_reference_private_after_normalization(quote):
+  session = (
+      Session()
+      .start("What is the highest reimbursement?")
+      .tool("run_code", {}, '{"amount":1234.50}\n{"amount":12.90}')
+      .answer("12.90")
+  )
+  reply = dict(_FINALIZATION, first_error_step=1, evidence_quote=quote)
+  diagnosis = diagnose_failed_session(
+      session.rows, _backend(reply), profile=PROFILE, reference_answer=1234.5
+  )
+  assert diagnosis.judge.label.evidence_quote == quote.replace("\n", " ")
+  example = EvidenceExample(
+      diagnosis,
+      _dossier(session, reference_answer=1234.5),
+      TraceIdentity(session.session_id),
+  )
+  raw, md = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert row["quote_location"] == "step:1"
+  assert row["quote"] == "withheld" and "quote" in row["omitted"]
+  assert "1234.50" not in raw + md
+
+
+def test_numeric_fragments_compare_values_without_rounding_or_matching_ids():
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=1000.0)],
+      issue_id="bug-1000",
+      title=r"\"total\":1e3",
+      test_steps="Check amount 1000 USD",
+      expected_behavior="1000.00000000000001 USD",
+  )
+  packet = json.loads(raw)
+  assert packet["issue"] == {"id": "bug-1000", "title": "withheld"}
+  assert packet["fix"]["test_steps"] == "withheld"
+  assert packet["fix"]["expected_behavior"] == "1000.00000000000001 USD"
+  assert "Check amount" not in md
 
 
 def test_newline_delimited_json_context_protects_each_record():

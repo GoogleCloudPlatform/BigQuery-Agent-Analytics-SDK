@@ -232,10 +232,13 @@ punctuation other than underscores. Plain schema keys like `mean` and
 nested booleans and nulls are skipped. A top-level boolean answer still
 counts. In both private inputs and quoted JSON, the check covers the
 original and parsed spellings of numbers, including in newline-delimited
-JSON. It follows up to two embedded JSON layers even in partial quotes.
+JSON. It also compares numeric tokens in partial quotes and records
+joined by whitespace, so a reference of `1234.5` matches `1234.50` and
+`1.2345e3`. It follows up to two embedded JSON layers in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
 ASCII letters and digits stay together, so user ID `42` matches `case-42`
-but leaves `a42f` intact. If the producer or the dossier cut a reference
+but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for
+repetitions of the user ID. If the producer or the dossier cut a reference
 or context short, the packet withholds free text across all examples,
 the issue title and fix notes. It still checks identifiers separately.
 It cannot detect paraphrases. Private details supplied
