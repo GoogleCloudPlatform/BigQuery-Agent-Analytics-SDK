@@ -472,7 +472,9 @@ the same figures with the issue IDs.
   with no data come last. Projected results never change the order. A session
   can be in both columns, so don't add them up.
 - **Known.** Sessions with an observed row, true or false. A true one counts
-  even if another row of the session says false. Compare known with affected
+  even if another row of the session says false. If an unclear row says it
+  happened, a false row does not make the session known: 0 is never shown for
+  a loss that only could not be placed. Compare known with affected
   before you trust a position: an issue can be low because few of its sessions
   were followed up.
 - **Period.** `start` is included, `end` is not, and both apply to the time of
@@ -488,7 +490,15 @@ the same figures with the issue IDs.
   experiments with one session ID, or has a null user or root agent that the
   diagnosed session has. The same goes for an `outcome_id` that happened in
   several sessions on the same basis: it is one lost order, and nothing says
-  whose. Such rows count for no session.
+  whose. Such rows count for no session. An issue that they fit shows their
+  number at the end of its line. A row that fits sessions of two issues is
+  shown for both, and once in the total.
+- **Copies of one row.** Sessions are told apart by `session_id`, `user_id`
+  and `root_agent_name` as you give them. A second copy of a true row with the
+  same `outcome_id`, but without one of these, counts as another session and
+  makes both copies unclear. Leave incomplete copies out of your table.
+- **Upper and lower case** always differ, in `basis`, IDs and names, also when
+  a column or dataset has the collation `und:ci`.
 - **What is not reported.** Both numbers cover only rows that fit a session of
   the ranking. Rows of other sessions, such as clean ones, are ignored. A
   second run of a session is noticed only if it was diagnosed too.

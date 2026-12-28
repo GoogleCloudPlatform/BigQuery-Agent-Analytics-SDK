@@ -15,8 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which the outcome was observed. Projected outcomes have their own column and
   never change the order. A session without a row is unknown, and an issue
   without a known outcome shows "no data", not 0. Rows with a bad `basis`, or
-  that could belong to more than one session, are left out and counted. An
-  outcome is "seen with" an issue, not caused by it. See
+  that could belong to more than one session, are left out and counted, the
+  latter per issue too. A session with such a loss is unknown, never "did not
+  happen". An outcome is "seen with" an issue, not caused by it. See
   `docs/failure_diagnosis.md`.
 
 - **A record of every checked session, clean ones included (#1004)** —

@@ -31,6 +31,7 @@ import pathlib
 import re
 import sqlite3
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
@@ -87,6 +88,8 @@ class FakeBigQuery:
     self.queries = []
     self.inserts = []
     self.insert_errors = []
+    # What the dataset gives its new tables: "und:ci" is NOCASE in SQLite.
+    self.default_collation = ""
 
   def query(self, sql, job_config=None):
     self.queries.append((sql, job_config))
@@ -94,9 +97,10 @@ class FakeBigQuery:
         p.name: _micros(p.value) if p.type_ == "TIMESTAMP" else p.value
         for p in job_config.query_parameters
     }
+    sql = re.sub(r"COLLATE\((\w+), ''\)", r"(\1 COLLATE BINARY)", sql)
     if sql.startswith("CREATE TABLE"):
       for name, stored in (
-          ("STRING", "TEXT"),
+          ("STRING", f"TEXT {self.default_collation}"),
           ("TIMESTAMP", "INTEGER"),
           ("BOOL", "INTEGER"),
       ):
@@ -1845,6 +1849,12 @@ MARCH = (
 )
 
 
+def _new_york(hour, minute, fold):
+  """A time on the day New York's clocks go back from 2:00 to 1:00."""
+  zone = ZoneInfo("America/New_York")
+  return datetime(2026, 11, 1, hour, minute, tzinfo=zone, fold=fold)
+
+
 def _outcome(session_id="s1", happened=True, basis="observed", **fields):
   """One row of the customer's table. By default an order was lost."""
   return {
@@ -1860,14 +1870,22 @@ def _outcome(session_id="s1", happened=True, basis="observed", **fields):
   }
 
 
-def _rank(bq, client, *outcomes, period=MARCH, table="session_outcomes"):
+def _rank(
+    bq,
+    client,
+    *outcomes,
+    period=MARCH,
+    table="session_outcomes",
+    collation="",
+):
   """The ranking for a table that holds exactly these rows."""
   path = "`test-project.analytics.session_outcomes`"
   bq.db.execute(f"DROP TABLE IF EXISTS {path}")
   bq.db.execute(
-      f"CREATE TABLE {path} (session_id TEXT, user_id TEXT,"
-      " root_agent_name TEXT, outcome TEXT, happened INTEGER,"
-      " occurred_at INTEGER, outcome_id TEXT, basis TEXT)"
+      f"CREATE TABLE {path} (session_id TEXT {collation}, user_id TEXT"
+      f" {collation}, root_agent_name TEXT {collation}, outcome TEXT"
+      f" {collation}, happened INTEGER, occurred_at INTEGER, outcome_id TEXT"
+      f" {collation}, basis TEXT {collation})"
   )
   for row in outcomes:
     marks = ", ".join(f":{name}" for name in row)
@@ -2008,6 +2026,7 @@ class TestOutcomeAcceptanceCriteria:
         "Fetch": (2, 0, None, None),
     }
     assert (ranking.rejected_rows, ranking.unclear_rows) == (2, 0)
+    assert {issue.unclear_rows for issue in ranking.issues} == {0}
     assert "Rows left out: 2 rejected, 0 unclear" in ranking.summary()
 
   def test_projected_outcomes_never_change_the_ranking(
@@ -2107,7 +2126,231 @@ class TestOutcomeAcceptanceCriteria:
     }
 
 
+def _unclear_rows(ranking):
+  return {issue.title: issue.unclear_rows for issue in ranking.issues}
+
+
+class TestSessionsWithAnUnclearLoss:
+  """A loss that can't be placed is never shown as 0."""
+
+  def test_a_shared_id_beside_a_row_that_says_no(self, bq, client, two_issues):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("f2", outcome_id="order-1"),
+        _outcome("f1", False, outcome_id="order-2"),
+        _outcome("f2", False, outcome_id="order-3"),
+        _outcome("s1", False),
+    )
+    assert _figures(ranking) == {
+        "Search": (3, 1, 0, None),
+        "Fetch": (2, 0, None, None),
+    }
+    assert ranking.unclear_rows == 2
+    assert _unclear_rows(ranking) == {"Search": 0, "Fetch": 2}
+    lines = ranking.summary().splitlines()
+    assert lines[2:5] == [
+        "1. Search: observed 0 of 1 known (3 affected), projected no data",
+        (
+            "- Fetch: observed no data (2 affected), projected no data,"
+            " 2 unclear"
+        ),
+        "Rows left out: 0 rejected, 2 unclear",
+    ]
+
+  def test_a_shared_id_of_a_clean_session(self, bq, client, two_issues):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("clean", outcome_id="order-1"),
+        _outcome("f1", False),
+    )
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+
+  @pytest.mark.parametrize("missing", ["user_id", "root_agent_name"])
+  def test_a_row_without_a_user_or_agent(self, bq, client, two_issues, missing):
+    lost = _outcome("f1", **{missing: None})
+    ranking = _rank(bq, client, lost, _outcome("f1", False))
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+
+  def test_every_session_that_the_row_fits_is_unknown(self, bq, client):
+    record_diagnoses(
+        client,
+        [
+            _session("s1", user=user, tool=tool)
+            for user, tool in (("alice", "fetch"), ("bob", "search"))
+        ],
+    )
+    create_issue(client, FETCH, title="Fetch")
+    create_issue(client, SEARCH, title="Search")
+    said_no = [_outcome("s1", False, user_id=u) for u in ("alice", "bob")]
+    lost = _outcome("s1", user_id=None)
+    ranking = _rank(bq, client, lost, lost, *said_no)
+    assert _figures(ranking) == {
+        "Fetch": (1, 0, None, None),
+        "Search": (1, 0, None, None),
+    }
+    # Two copies, which fit both issues.
+    assert _unclear_rows(ranking) == {"Fetch": 2, "Search": 2}
+    assert ranking.unclear_rows == 2
+
+  def test_a_row_that_fits_two_sessions_of_an_issue_is_counted_once(
+      self, bq, client
+  ):
+    record_diagnoses(
+        client, [_session("s1", user=user) for user in ("alice", "bob")]
+    )
+    create_issue(client, FETCH, title="Fetch")
+    ranking = _rank(bq, client, _outcome("s1", user_id=None))
+    assert _unclear_rows(ranking) == {"Fetch": 1}
+
+  def test_a_clear_loss_still_counts(self, bq, client, two_issues):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", outcome_id="order-1"),
+        _outcome("f2", outcome_id="order-1"),
+        _outcome("f1", outcome_id="order-2"),
+        _outcome("f1", False),
+    )
+    assert _figures(ranking)["Fetch"] == (2, 1, 1, None)
+
+  def test_an_unclear_no_takes_nothing_back(self, bq, client, two_issues):
+    unclear = _outcome("f1", False, user_id=None)
+    ranking = _rank(bq, client, unclear, _outcome("f1", False))
+    assert _figures(ranking)["Fetch"] == (2, 1, 0, None)
+    assert _unclear_rows(ranking) == {"Fetch": 1, "Search": 0}
+
+  def test_projected_rows_follow_the_same_rule_on_their_own(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1", user_id=None, basis="projected"),
+        _outcome("f1", False, basis="projected"),
+        _outcome("f1", False),
+        _outcome("s1", user_id=None),
+        _outcome("s1", False, basis="projected"),
+    )
+    assert _figures(ranking) == {
+        "Fetch": (2, 1, 0, None),
+        "Search": (3, 0, None, 0),
+    }
+
+  def test_an_incomplete_copy_makes_the_complete_row_unclear(
+      self, bq, client, two_issues
+  ):
+    row = _outcome("f1", outcome_id="order-1")
+    ranking = _rank(bq, client, row, {**row, "user_id": None})
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+    assert _unclear_rows(ranking)["Fetch"] == 2
+    # Without a session ID the copy fits no session, so it is not reported.
+    ranking = _rank(bq, client, row, {**row, "session_id": None})
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+    assert _unclear_rows(ranking)["Fetch"] == 1
+
+
+class TestCaseInsensitiveColumns:
+  """BigQuery columns with the collation ``und:ci``."""
+
+  @pytest.mark.parametrize("dataset", ["", "COLLATE NOCASE"])
+  @pytest.mark.parametrize("table", ["", "COLLATE NOCASE"])
+  def test_case_is_never_ignored(self, bq, client, dataset, table):
+    bq.default_collation = dataset
+    record_diagnoses(client, [_session("f1"), _session("f2"), _session("f3")])
+    create_issue(client, FETCH, title="Fetch")
+
+    def fetch(*rows):
+      ranking = _rank(bq, client, *rows, collation=table)
+      left_out = (ranking.rejected_rows, ranking.unclear_rows)
+      return _figures(ranking)["Fetch"][1:3], left_out
+
+    assert fetch(_outcome("f1")) == ((1, 1), (0, 0))
+    assert fetch(_outcome("f1", basis="OBSERVED")) == ((0, None), (1, 0))
+    # A bad row takes no good one with it.
+    pair = [_outcome("f1"), _outcome("f1", basis="Observed")]
+    assert fetch(*pair) == fetch(*pair[::-1]) == ((1, 1), (1, 0))
+    for other in (
+        {"session_id": "F1"},
+        {"user_id": "Alice"},
+        {"root_agent_name": "SUPPORT"},
+        {"outcome": "ORDER_LOST"},
+    ):
+      assert fetch({**_outcome("f1"), **other}) == ((0, None), (0, 0)), other
+    # One order in two sessions whose names differ by case only.
+    lost = _outcome("f1", outcome_id="a1")
+    for other in (
+        {"session_id": "F1"},
+        {"user_id": "Alice"},
+        {"root_agent_name": "SUPPORT"},
+    ):
+      assert fetch(lost, {**lost, **other}) == ((0, None), (0, 1)), other
+    # Two orders, not one that was lost in two sessions.
+    orders = [_outcome("f1", outcome_id="a1"), _outcome("f2", outcome_id="A1")]
+    assert fetch(*orders) == ((2, 2), (0, 0))
+
+
 class TestOutcomeRanking:
+
+  def test_a_row_of_another_root_agent_is_not_counted(
+      self, bq, client, two_issues
+  ):
+    ranking = _rank(bq, client, _outcome("f1", root_agent_name="billing"))
+    assert _figures(ranking)["Fetch"] == (2, 0, None, None)
+    assert (ranking.rejected_rows, ranking.unclear_rows) == (0, 0)
+
+  def test_the_order_is_by_count_not_by_rate(self, bq, client, two_issues):
+    ranking = _rank(
+        bq,
+        client,
+        _outcome("f1"),
+        _outcome("s1"),
+        _outcome("s2"),
+        _outcome("s3", False),
+    )
+    assert list(_figures(ranking).items()) == [
+        ("Search", (3, 3, 2, None)),
+        ("Fetch", (2, 1, 1, None)),
+    ]
+
+  def test_affected_and_known_sessions_do_not_break_a_tie(self, bq, client):
+    tools = ["a", "b"]
+    first, second = sorted(
+        tools,
+        key=lambda tool: create_issue(
+            client, dataclasses.replace(FETCH, tool=tool), title=tool
+        ),
+    )
+    for few, many in ((first, second), (second, first)):
+      record_diagnoses(
+          client,
+          [
+              _session("one", tool=few),
+              *[_session(name, tool=many) for name in ("two", "three")],
+          ],
+      )
+      ranking = _rank(
+          bq, client, _outcome("one"), _outcome("two"), _outcome("three", False)
+      )
+      assert _figures(ranking) == {few: (1, 1, 1, None), many: (2, 2, 1, None)}
+      assert [issue.title for issue in ranking.issues] == [first, second]
+
+  def test_an_hour_that_the_clock_shows_twice_is_a_period(self, bq, client):
+    period = _new_york(1, 30, fold=0), _new_york(1, 30, fold=1)
+    inside = datetime(2026, 11, 1, 6, tzinfo=timezone.utc)
+    record_diagnoses(
+        client,
+        [
+            _session("s1", failed_at=inside),
+            _session("s2", failed_at=inside + timedelta(minutes=30)),
+        ],
+    )
+    create_issue(client, FETCH, title="Fetch")
+    ranking = _rank(bq, client, _outcome("s1"), period=period)
+    assert _figures(ranking) == {"Fetch": (1, 1, 1, None)}
 
   def test_equal_counts_are_sorted_by_issue_id(self, bq, client):
     tools = ["a", "b", "c", "d"]
@@ -2120,6 +2363,7 @@ class TestOutcomeRanking:
     lost = _rank(bq, client, *[_outcome(tool) for tool in tools])
     assert [issue.issue_id for issue in lost.issues] == sorted(ids)
     unknown = _rank(bq, client)
+    assert (unknown.rejected_rows, unknown.unclear_rows) == (0, 0)
     assert [issue.issue_id for issue in unknown.issues] == sorted(ids)
     # A projection for the last one does not break the tie.
     last = tools[ids.index(max(ids))]
@@ -2146,6 +2390,7 @@ class TestOutcomeRanking:
         known_sessions=2,
         observed_sessions=2,
         projected_sessions=None,
+        unclear_rows=0,
     )
     assert _figures(ranking)["Search"] == (3, 3, 1, None)
 
@@ -2327,6 +2572,13 @@ class TestOutcomeRanking:
           (ValueError, "outcome must", None, MARCH),
           (ValueError, "before end", "order_lost", MARCH[::-1]),
           (ValueError, "before end", "order_lost", (DAY_1, DAY_1)),
+          # 01:15 in winter time is half an hour after 01:45 in summer time.
+          (
+              ValueError,
+              "before end",
+              "order_lost",
+              (_new_york(1, 15, fold=1), _new_york(1, 45, fold=0)),
+          ),
           (TypeError, "start must", "order_lost", ("2026-03-01", DAY_1)),
           (
               ValueError,

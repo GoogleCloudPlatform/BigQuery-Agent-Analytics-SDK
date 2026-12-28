@@ -269,6 +269,13 @@ GROUP BY
 # ``outcome_id`` that happened in several sessions says which of them no
 # better. That is looked at per basis, so that a projected row can't take an
 # observed one out of the ranking.
+#
+# A row that is unclear still says something about each session it fits: if it
+# happened, no other row can make that session one in which it did not. Hence
+# the three levels of ``session_results``: 2 happened, 1 may have, 0 did not.
+#
+# The caller's columns, and those of a dataset with a default collation, can
+# ignore case. A comparison does so when either side does, so both are cleared.
 _OUTCOMES_SQL = f"""\
 {_RANKED_CTES},
 affected AS (
@@ -283,6 +290,26 @@ affected AS (
     AND evidence.failure_time >= @period_start
     AND evidence.failure_time < @period_end
 ),
+diagnosed AS (
+  SELECT
+    identity_key,
+    COLLATE(session_id, '') AS session_id,
+    COLLATE(user_id, '') AS user_id,
+    COLLATE(root_agent_name, '') AS root_agent_name
+  FROM ranked_evidence
+  WHERE evidence_rank = 1
+),
+given_rows AS (
+  SELECT
+    COLLATE(session_id, '') AS session_id,
+    COLLATE(user_id, '') AS user_id,
+    COLLATE(root_agent_name, '') AS root_agent_name,
+    COLLATE(outcome_id, '') AS outcome_id,
+    happened,
+    COLLATE(basis, '') AS basis
+  FROM `{{outcomes}}`
+  WHERE COLLATE(outcome, '') = @outcome
+),
 outcome_rows AS (
   SELECT
     session_id,
@@ -292,8 +319,7 @@ outcome_rows AS (
     happened,
     basis,
     COUNT(*) AS row_count
-  FROM `{{outcomes}}`
-  WHERE outcome = @outcome
+  FROM given_rows
   GROUP BY
     session_id, user_id, root_agent_name, outcome_id, happened, basis
 ),
@@ -306,47 +332,42 @@ shared_ids AS (
 ),
 fitted_rows AS (
   SELECT
-    found.outcome_id,
-    found.happened,
-    found.basis,
-    found.row_count,
-    MIN(evidence.identity_key) AS identity_key,
-    COUNT(*) AS fitting_sessions,
-    MIN(
-      CASE
-        WHEN (found.user_id IS NULL) = (evidence.user_id IS NULL)
-          AND (found.root_agent_name IS NULL)
-            = (evidence.root_agent_name IS NULL)
-        THEN 1 ELSE 0
-      END
-    ) AS named_in_full,
-    COUNT(affected.identity_key) AS affected_sessions
-  FROM outcome_rows AS found
-  INNER JOIN ranked_evidence AS evidence
-    ON evidence.evidence_rank = 1
-    AND evidence.session_id = found.session_id
-    AND (found.user_id IS NULL OR evidence.user_id = found.user_id)
-    AND (
-      found.root_agent_name IS NULL
-      OR evidence.root_agent_name = found.root_agent_name
-    )
-  LEFT JOIN affected
-    ON affected.identity_key = evidence.identity_key
-  GROUP BY
     found.session_id,
     found.user_id,
     found.root_agent_name,
     found.outcome_id,
     found.happened,
     found.basis,
-    found.row_count
+    found.row_count,
+    diagnosed.identity_key,
+    CASE
+      WHEN (found.user_id IS NULL) = (diagnosed.user_id IS NULL)
+        AND (found.root_agent_name IS NULL)
+          = (diagnosed.root_agent_name IS NULL)
+      THEN 1 ELSE 0
+    END AS named_in_full,
+    COUNT(*) OVER (
+      PARTITION BY
+        found.session_id,
+        found.user_id,
+        found.root_agent_name,
+        found.outcome_id,
+        found.happened,
+        found.basis
+    ) AS fitting_sessions
+  FROM outcome_rows AS found
+  INNER JOIN diagnosed
+    ON diagnosed.session_id = found.session_id
+    AND (found.user_id IS NULL OR diagnosed.user_id = found.user_id)
+    AND (
+      found.root_agent_name IS NULL
+      OR diagnosed.root_agent_name = found.root_agent_name
+    )
 ),
 judged_rows AS (
   SELECT
-    fitted.identity_key,
-    fitted.happened,
-    fitted.basis,
-    fitted.row_count,
+    affected.issue_id,
+    fitted.*,
     CASE
       WHEN fitted.happened IS NULL
         OR fitted.basis IS NULL
@@ -359,43 +380,87 @@ judged_rows AS (
       ELSE 'used'
     END AS verdict
   FROM fitted_rows AS fitted
+  INNER JOIN affected
+    ON affected.identity_key = fitted.identity_key
   LEFT JOIN shared_ids
     ON shared_ids.outcome_id = fitted.outcome_id
     AND shared_ids.basis = fitted.basis
-  WHERE fitted.affected_sessions > 0
 ),
-session_outcomes AS (
+row_levels AS (
   SELECT
     identity_key,
-    MAX(CASE WHEN basis = 'observed' THEN 1 ELSE 0 END) AS known,
-    MAX(CASE WHEN basis = 'observed' AND happened THEN 1 ELSE 0 END)
-      AS observed,
-    MAX(CASE WHEN basis = 'projected' THEN 1 ELSE 0 END) AS forecast,
-    MAX(CASE WHEN basis = 'projected' AND happened THEN 1 ELSE 0 END)
-      AS projected
+    basis,
+    CASE
+      WHEN verdict = 'used' AND happened THEN 2
+      WHEN verdict = 'unclear' AND happened THEN 1
+      WHEN verdict = 'used' THEN 0
+    END AS level
   FROM judged_rows
-  WHERE verdict = 'used'
+),
+session_results AS (
+  SELECT
+    identity_key,
+    MAX(CASE WHEN basis = 'observed' THEN level END) AS observed,
+    MAX(CASE WHEN basis = 'projected' THEN level END) AS projected
+  FROM row_levels
   GROUP BY identity_key
+),
+left_out_rows AS (
+  SELECT DISTINCT
+    issue_id,
+    session_id,
+    user_id,
+    root_agent_name,
+    outcome_id,
+    happened,
+    basis,
+    row_count,
+    verdict
+  FROM judged_rows
+  WHERE verdict IN ('rejected', 'unclear')
+),
+issue_unclear AS (
+  SELECT issue_id, SUM(row_count) AS unclear
+  FROM left_out_rows
+  WHERE verdict = 'unclear'
+  GROUP BY issue_id
 ),
 left_out AS (
   SELECT
     SUM(CASE WHEN verdict = 'rejected' THEN row_count ELSE 0 END) AS rejected,
     SUM(CASE WHEN verdict = 'unclear' THEN row_count ELSE 0 END) AS unclear
-  FROM judged_rows
+  FROM (
+    SELECT DISTINCT
+      session_id,
+      user_id,
+      root_agent_name,
+      outcome_id,
+      happened,
+      basis,
+      row_count,
+      verdict
+    FROM left_out_rows
+  ) AS counted_once
 )
 SELECT
   affected.issue_id,
   affected.title,
   COUNT(*) AS affected_sessions,
-  COALESCE(SUM(session_outcomes.known), 0) AS known_sessions,
-  COALESCE(SUM(session_outcomes.observed), 0) AS observed_sessions,
-  COALESCE(SUM(session_outcomes.forecast), 0) AS forecast_sessions,
-  COALESCE(SUM(session_outcomes.projected), 0) AS projected_sessions,
+  SUM(CASE WHEN results.observed IN (0, 2) THEN 1 ELSE 0 END)
+    AS known_sessions,
+  SUM(CASE WHEN results.observed = 2 THEN 1 ELSE 0 END) AS observed_sessions,
+  SUM(CASE WHEN results.projected IN (0, 2) THEN 1 ELSE 0 END)
+    AS forecast_sessions,
+  SUM(CASE WHEN results.projected = 2 THEN 1 ELSE 0 END)
+    AS projected_sessions,
+  COALESCE(MAX(issue_unclear.unclear), 0) AS issue_unclear_rows,
   COALESCE(MAX(left_out.rejected), 0) AS rejected_rows,
   COALESCE(MAX(left_out.unclear), 0) AS unclear_rows
 FROM affected
-LEFT JOIN session_outcomes
-  ON session_outcomes.identity_key = affected.identity_key
+LEFT JOIN session_results AS results
+  ON results.identity_key = affected.identity_key
+LEFT JOIN issue_unclear
+  ON issue_unclear.issue_id = affected.issue_id
 CROSS JOIN left_out
 GROUP BY affected.issue_id, affected.title
 """
@@ -608,10 +673,15 @@ class IssueOutcome:
     title: its title.
     affected_sessions: sessions of the issue that failed in the period.
     known_sessions: those with an observed result, whether it happened or not.
+      A session that an unclear row says it may have happened in is not known,
+      unless another row settles that it did.
     observed_sessions: those in which the outcome was observed. None means no
       data: no session has an observed result.
     projected_sessions: those in which it is projected. None means that no
       session has a projection. A session can be in both columns.
+    unclear_rows: rows that fit a session of the issue and were left out as
+      unclear. A row can fit sessions of several issues, so these numbers can
+      add up to more than ``OutcomeRanking.unclear_rows``.
   """
 
   issue_id: str
@@ -620,6 +690,7 @@ class IssueOutcome:
   known_sessions: int
   observed_sessions: Optional[int]
   projected_sessions: Optional[int]
+  unclear_rows: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -634,7 +705,7 @@ class OutcomeRanking:
     rejected_rows: rows left out because ``basis`` is not ``observed`` or
       ``projected``, or ``happened`` is null.
     unclear_rows: rows left out because they could belong to more than one
-      session.
+      session. Each is counted once.
   """
 
   outcome: str
@@ -665,8 +736,10 @@ class OutcomeRanking:
           if issue.projected_sessions is None
           else issue.projected_sessions
       )
+      unclear = f", {issue.unclear_rows} unclear" if issue.unclear_rows else ""
       lines.append(
-          f"{place} {issue.title}: observed {observed}, projected {projected}"
+          f"{place} {issue.title}: observed {observed},"
+          f" projected {projected}{unclear}"
       )
     if not self.issues:
       lines.append("No issue has a failed session in this period.")
@@ -859,7 +932,9 @@ def rank_issues_by_outcome(
       raise TypeError(f"{name} must be a datetime")
     if value.utcoffset() is None:
       raise ValueError(f"{name} must have a time zone")
-  if start >= end:
+  # Two times of one zone are compared by the clock on the wall, which runs
+  # through one hour twice when summer time ends.
+  if start.astimezone(timezone.utc) >= end.astimezone(timezone.utc):
     raise ValueError("start must be before end")
   job = _run(
       client,
@@ -884,6 +959,7 @@ def rank_issues_by_outcome(
           projected_sessions=(
               row["projected_sessions"] if row["forecast_sessions"] else None
           ),
+          unclear_rows=row["issue_unclear_rows"],
       )
       for row in found
   ]
