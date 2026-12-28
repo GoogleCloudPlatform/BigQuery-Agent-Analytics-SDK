@@ -736,8 +736,11 @@ class ContextManager:
     if len(memories) <= preserve_recent:
       return None, memories
 
-    old_memories = memories[:-preserve_recent]
-    recent_memories = memories[-preserve_recent:]
+    # Split by index: memories[:-0] is empty, so preserve_recent=0 would
+    # summarize nothing and keep every memory.
+    split = len(memories) - preserve_recent
+    old_memories = memories[:split]
+    recent_memories = memories[split:]
 
     # Build text to summarize
     text_parts = []
