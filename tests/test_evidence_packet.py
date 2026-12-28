@@ -1,0 +1,763 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Offline tests for portable failure evidence."""
+
+import dataclasses
+import json
+import re
+
+import pytest
+
+from bigquery_agent_analytics.categorical_evaluator import build_categorical_report
+from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricResult
+from bigquery_agent_analytics.categorical_evaluator import CategoricalSessionResult
+from bigquery_agent_analytics.categorical_evaluator import flatten_results_to_rows
+from bigquery_agent_analytics.evidence_packet import build_evidence_packet
+from bigquery_agent_analytics.evidence_packet import EvidenceExample
+from bigquery_agent_analytics.failure_diagnosis import combine_diagnosis
+from bigquery_agent_analytics.failure_diagnosis import diagnose_failed_session
+from bigquery_agent_analytics.trace import ResolvedTraceSelector
+from bigquery_agent_analytics.trace import TraceIdentity
+from bigquery_agent_analytics.trace import TraceScope
+
+from .test_categorical_evaluator import _make_config
+from .test_failure_diagnosis import _backend
+from .test_failure_diagnosis import _FINALIZATION
+from .test_failure_diagnosis import _judge
+from .test_failure_diagnosis import _rule
+from .test_session_dossier import _basic
+from .test_session_dossier import _dossier
+from .test_session_dossier import PROFILE
+from .test_session_dossier import Session
+
+
+def _example(
+    *,
+    step=2,
+    quote="day,rain\n1,3",
+    location="step:1",
+    session=None,
+    gap=False,
+    **kwargs,
+):
+  dossier = _dossier(session or _basic(), **kwargs)
+  kind = "span" if step and not gap else "gap_after_span"
+  span = dossier.steps[step].span_id if step else dossier.gap_anchor[0]
+  rule = _rule(span=span, sid=dossier.session_id, kind=kind)
+  judge = _judge(span=span, sid=dossier.session_id, kind=kind)
+  label = dataclasses.replace(
+      judge.label,
+      step_index=step,
+      trace_id="trace-1",
+      evidence_quote=quote,
+      quote_location=location,
+      rationale="Check the column",
+  )
+  diagnosis = combine_diagnosis(
+      [
+          dataclasses.replace(
+              rule, trace_id="trace-1", evidence="Unexpected value"
+          )
+      ],
+      dataclasses.replace(judge, label=label),
+  )
+  return EvidenceExample(
+      diagnosis, dossier, TraceIdentity(dossier.session_id, "private-user")
+  )
+
+
+def test_two_renderings_keep_the_same_values_and_separate_anchors():
+  example = _example()
+  raw, md = build_evidence_packet(
+      [example], issue_id="x-42", title="Wrong mean", test_steps="Run again"
+  )
+  packet = json.loads(raw)
+  (row,) = packet["examples"]
+  assert row["question"] == "What is the mean rainfall?"
+  assert row["failure_step"] == "step:2"
+  assert row["span_id"] == "tool-8"
+  assert row["trace_id"] == "trace-1"
+  assert row["quote"] == "day,rain\n1,3"
+  assert row["quote_location"] == "step:1"
+  assert row["rationale"] == "Check the column"
+  assert row["rule_evidence"] == "Unexpected value"
+  assert packet["issue"] == {"id": "x-42", "title": "Wrong mean"}
+  assert packet["fix"] == {
+      "expected_behavior": "not provided",
+      "recommended_fix": "not provided",
+      "test_steps": "Run again",
+  }
+  for section in (packet["issue"], row, packet["fix"]):
+    for value in section.values():
+      assert json.dumps(value) in md
+  assert packet["notice"] in md
+
+
+def test_gap_and_missing_trace_never_become_a_step_or_a_trace():
+  example = _example(
+      step=None, quote="The mean is 12.5", location="final_response"
+  )
+  example = dataclasses.replace(
+      example, diagnosis=dataclasses.replace(example.diagnosis, trace_id=None)
+  )
+  raw, _ = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert row["failure_step"] == "gap_after_span"
+  assert row["span_id"] == example.dossier.gap_anchor[0]
+  assert row["trace_id"] == "not provided"
+  assert row["quote_location"] == "final_response"
+  assert row["quote"] == "The mean is 12.5"
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        {"reference_answer": "Unexpected value"},
+        {"context": {"notes": "Check the column"}},
+    ],
+)
+def test_private_sections_also_suppress_explanations(private):
+  raw, md = build_evidence_packet([_example(**private)])
+  for value in ("Unexpected value", "Check the column", "private-user"):
+    assert value not in raw and value not in md
+  row = json.loads(raw)["examples"][0]
+  assert row["rationale"] == row["rule_evidence"] == "withheld"
+  assert "reference" in row["omitted"] or "context" in row["omitted"]
+  assert row["quote_location"] == "step:1"
+
+
+@pytest.mark.parametrize(
+    ("quote", "location"),
+    [
+        ("private answer", "reference"),
+        ("private notes", "context"),
+        ("private notes", "step:2"),
+        ("mean rainfall", "task"),
+        ("day,rain\n1,3", "step:2"),
+        ("never in the session", "final_response"),
+    ],
+)
+def test_only_reverified_session_quotes_are_included(quote, location):
+  example = _example(
+      quote=quote,
+      location=location,
+      reference_answer="private answer",
+      context={"notes": "private notes"},
+  )
+  raw, md = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert row["quote"] == row["quote_location"] == "not provided"
+  for value in ("private notes", "private answer"):
+    assert value not in raw and value not in md
+
+
+def test_session_text_and_fix_notes_can_repeat_private_values():
+  example = _example(
+      step=None,
+      quote="The mean is 12.5",
+      location="final_response",
+      reference_answer="12.5",
+      task="Look up private-user",
+      context={"note": "internal target"},
+  )
+  raw, md = build_evidence_packet(
+      [example], expected_behavior="Match the internal\ntarget"
+  )
+  for secret in ("12.5", "private-user", "internal"):
+    assert secret not in raw and secret not in md
+  row = json.loads(raw)["examples"][0]
+  assert row["question"] == row["quote"] == "withheld"
+  assert json.loads(raw)["fix"]["expected_behavior"] == "withheld"
+
+
+def test_an_unaccepted_diagnosis_does_not_claim_a_failing_step():
+  example = _example()
+  diagnosis = combine_diagnosis([], example.diagnosis.judge)
+  raw, _ = build_evidence_packet(
+      [dataclasses.replace(example, diagnosis=diagnosis)]
+  )
+  row = json.loads(raw)["examples"][0]
+  assert row["outcome"] == "judge_only"
+  assert row["failure_step"] == row["category"] == "not provided"
+
+
+def test_reused_session_ids_get_the_same_keys_as_the_categorical_rows():
+  a = _example()
+  b = dataclasses.replace(
+      a, identity=TraceIdentity("sess-1", "other-user", "agent")
+  )
+  c = dataclasses.replace(a, scope=TraceScope(experiment_id="trial-secret"))
+  raw, md = build_evidence_packet([a, b, c])
+  rows = json.loads(raw)["examples"]
+  selectors = [
+      ResolvedTraceSelector(a.identity),
+      ResolvedTraceSelector(b.identity),
+      ResolvedTraceSelector(c.identity, c.scope),
+  ]
+  sessions = [
+      CategoricalSessionResult(
+          session_id=s.identity.session_id,
+          identity=s.identity,
+          scope=s.scope,
+          metrics=[
+              CategoricalMetricResult(metric_name="tone", category="positive")
+          ],
+      )
+      for s in selectors
+  ]
+  config = _make_config()
+  report = build_categorical_report("ds", sessions, config)
+  persisted = flatten_results_to_rows(report, config, "test")
+  assert [r["identity_key"] for r in rows] == [
+      r["identity_key"] for r in persisted
+  ]
+  assert len({r["identity_key"] for r in rows}) == 3
+  for value in ("private-user", "other-user", "trial-secret"):
+    assert value not in raw and value not in md
+
+
+@pytest.mark.parametrize(
+    "reference", [[12.5], {"mean": 12.5}, "[12.5]", '"12.5"']
+)
+def test_structured_reference_is_withheld_in_quotes_and_fix_notes(reference):
+  example = _example(
+      quote="The mean is 12.5",
+      location="final_response",
+      reference_answer=reference,
+  )
+  raw, md = build_evidence_packet([example], expected_behavior="Return 12.5")
+  assert "12.5" not in raw and "12.5" not in md
+
+
+@pytest.mark.parametrize("number", ["1234.50", "1.23450e+03"])
+def test_private_json_amount_keeps_original_and_parsed_spelling(number):
+  quote = f"Approved {number} USD"
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      reference_answer='{"amount": ' + number + "}",
+  )
+  raw, md = build_evidence_packet(
+      [example],
+      title="Audit 1234.501 USD",
+      expected_behavior=f"Approve {number} USD",
+      recommended_fix="Return 1234.5 USD",
+  )
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == "Audit 1234.501 USD"
+  assert packet["examples"][0]["quote"] == "withheld"
+  assert packet["fix"]["expected_behavior"] == "withheld"
+  assert packet["fix"]["recommended_fix"] == "withheld"
+  assert quote not in md and f"Approve {number}" not in md
+
+
+@pytest.mark.parametrize("quote", ['{"amount":1234.50}', "[1.23450e+03]"])
+def test_json_tool_quote_matches_the_parsed_private_number(quote):
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      reference_answer=1234.5,
+  )
+  other = '{"amount":1234.51}'
+  raw, md = build_evidence_packet([example], expected_behavior=other)
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["quote_location"] == "step:1"
+  assert row["quote"] == "withheld"
+  assert json.dumps(quote) not in md
+  assert packet["fix"]["expected_behavior"] == other
+  assert json.dumps(other) in md
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        '{"amount":1234.50}\n{"amount":12.90}',
+        '"amount":1234.50',
+        '{"amount":-1234.50}\n{"amount":12.90}',
+        '"amount":-1234.50',
+        '{"range":"1000.00-1234.50"}',
+    ],
+)
+def test_judge_quote_keeps_numeric_reference_private_after_normalization(quote):
+  output = quote if quote.startswith("{") else "{" + quote + "}"
+  session = (
+      Session()
+      .start("What is the highest reimbursement?")
+      .tool("run_code", {}, output)
+      .answer("12.90")
+  )
+  reply = dict(_FINALIZATION, first_error_step=1, evidence_quote=quote)
+  diagnosis = diagnose_failed_session(
+      session.rows, _backend(reply), profile=PROFILE, reference_answer=1234.5
+  )
+  assert diagnosis.judge.label.evidence_quote == quote.replace("\n", " ")
+  example = EvidenceExample(
+      diagnosis,
+      _dossier(session, reference_answer=1234.5),
+      TraceIdentity(session.session_id),
+  )
+  raw, md = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert row["quote_location"] == "step:1"
+  assert row["quote"] == "withheld" and "quote" in row["omitted"]
+  assert "1234.50" not in raw + md
+
+
+@pytest.mark.parametrize("issue_id", ["bug-1000", "case_1000"])
+def test_numeric_fragments_compare_values_without_rounding_or_matching_ids(
+    issue_id,
+):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=1000.0)],
+      issue_id=issue_id,
+      title=r"\"total\":1e3",
+      test_steps="Check amount 1000 USD",
+      recommended_fix="Ignore 1e99999999999999999999 then check cap-1e3",
+      expected_behavior="1000.00000000000001 USD",
+  )
+  packet = json.loads(raw)
+  assert packet["issue"] == {"id": issue_id, "title": "withheld"}
+  assert packet["fix"]["recommended_fix"] == "withheld"
+  assert packet["fix"]["test_steps"] == "withheld"
+  assert packet["fix"]["expected_behavior"] == "1000.00000000000001 USD"
+  assert "Check amount" not in md
+
+
+@pytest.mark.parametrize(
+    ("reference", "title"),
+    [
+        (0, "2026-01-01 00:00:00"),
+        (5, "10:05"),
+        (1, "01/02/2026"),
+        (-1, "2026-01-02"),
+    ],
+)
+def test_padded_date_and_time_fields_do_not_match_small_answers(
+    reference, title
+):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=reference)], title=title
+  )
+  assert json.loads(raw)["issue"]["title"] == title
+  assert title in md
+
+
+def test_signed_answer_still_matches_the_amount_after_a_hyphen():
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=-12.5)], title="USD-0012.50"
+  )
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert "0012.50" not in md
+
+
+def test_newline_delimited_json_context_protects_each_record():
+  context = {"rows": '{"city":"Paris"}\n{"amount":1234.50}'}
+  raw, md = build_evidence_packet(
+      [_example(context=context)], title="Visit Paris", test_steps="Pay 1234.5"
+  )
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == packet["fix"]["test_steps"] == "withheld"
+  assert "Paris" not in md and "1234.5" not in md
+
+
+def test_schema_words_and_nested_flags_do_not_hide_diagnostic_text():
+  sql = "SELECT mean FROM stats WHERE rain IS NOT NULL AND flag = false"
+  example = _example(
+      session=Session().start().tool("run_code", {}, sql),
+      step=1,
+      quote=sql,
+      reference_answer={"mean": 12.5, "unit": None, "ok": [True, False]},
+  )
+  title = "Wrong mean calculation"
+  fix = "Return true when the mean is valid"
+  raw, _ = build_evidence_packet(
+      [example], title=title, recommended_fix=fix, expected_behavior="Use 12.5"
+  )
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["question"] == "What is the mean rainfall?"
+  assert row["quote"] == sql
+  assert packet["issue"]["title"] == title
+  assert packet["fix"]["recommended_fix"] == fix
+  assert packet["fix"]["expected_behavior"] == "withheld"
+
+
+@pytest.mark.parametrize(
+    ("reference", "detail"),
+    [
+        (True, "Return true"),
+        ({"user42": 10}, "Score for user42"),
+        ({"Ada Lovelace": 10}, "Score for Ada Lovelace"),
+        ({"東京": 10}, "Report for 東京"),
+        ({"payload": '{"secret": "Omega99"}'}, "Target Omega99"),
+        ([json.dumps(["Omega99"])], "Target Omega99"),
+    ],
+)
+def test_boolean_answers_group_keys_and_nested_json_remain_private(
+    reference, detail
+):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=reference)], title=detail
+  )
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert detail not in md
+
+
+def test_repetitions_in_other_examples_and_json_escaped_tool_text():
+  secret = 'Say "hello" to Bob'
+  first = _example(
+      reference_answer={"cities": ["Paris", "London"]},
+      context={"notes": "Check address\n" + secret},
+  )
+  escaped = json.dumps(secret)[1:-1]
+  session = (
+      Session().start("Visit PARIS").tool("run_code", {}, {"text": secret})
+  )
+  second = _example(session=session, step=1, quote=escaped)
+  raw, md = build_evidence_packet([first, second], title="Return london")
+  packet = json.loads(raw)
+  row = packet["examples"][1]
+  assert (
+      packet["issue"]["title"] == row["question"] == row["quote"] == "withheld"
+  )
+  assert "question" in row["omitted"] and "quote" in row["omitted"]
+  for text in (raw, md):
+    assert not any(s in text.lower() for s in ("hello", "paris", "london"))
+
+
+@pytest.mark.parametrize(
+    ("result", "reference", "user"),
+    [
+        ({"stdout": "top city:\nParis\nrows: 3"}, "Paris", None),
+        ({"rows": "id\tcity\n1\tParis"}, "Paris", None),
+        ({"stdout": "customer:\nalice@acme.com\nok"}, None, "alice@acme.com"),
+        (r'{"total": "\u00a342.5 net"}', "42.5", None),
+        ({"rows": "city:\nNew\tYork"}, "New York", None),
+        (r'{"city": "name:\nMontr\u00e9al"}', "Montréal", None),
+        ({"rows": "city:\rParis"}, "Paris", None),
+        ({"rows": "total:\x1012.5"}, "12.5", None),
+        (r'{"msg": "\u6771\u4eacis nice"}', "東京", None),
+        (r'{"name": "\u0041lice@acme.com"}', None, "alice@acme.com"),
+        (r'{"msg": "\ud83d\udeb2park"}', "🚲", None),
+        (r'{"path": "C:\\Temp\/\u0041lice"}', r"C:\Temp/Alice", None),
+    ],
+)
+def test_private_values_after_json_escapes(result, reference, user):
+  session = Session().start().tool("run_code", {}, result)
+  quote = result if isinstance(result, str) else json.dumps(result)
+  example = _example(
+      session=session, step=1, quote=quote, reference_answer=reference
+  )
+  if user:
+    example = dataclasses.replace(
+        example, identity=TraceIdentity("sess-1", user)
+    )
+  raw, md = build_evidence_packet([example], expected_behavior=quote)
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["quote"] == packet["fix"]["expected_behavior"] == "withheld"
+  assert "quote" in row["omitted"]
+  assert (reference or user).split()[0] not in raw + md
+
+
+@pytest.mark.parametrize(
+    ("body", "reference", "user"),
+    [
+        (r'{"csv":"owner,score\nalice@acme.com,99"}', None, "alice@acme.com"),
+        (r'{"city":"Cities:\tParis"}', "Paris", None),
+        (r'{"city":"Cities:\u005c\u006eParis"}', "Paris", None),
+        (r'{"price":"\u00a342.5"}', "42.5", None),
+        (r'{"owner":"\u0041lice@acme.com"}', None, "alice@acme.com"),
+    ],
+)
+def test_private_value_in_partial_nested_tool_output(body, reference, user):
+  # The whole result exceeds the quote limit. Only part of the encoded
+  # inner object is available to the checker.
+  result = {"padding": "x" * 210, "body": body}
+  fragment = json.dumps(body[1:-1])[1:-1]
+  example = _example(
+      session=Session().start().tool("run_code", {}, result),
+      step=1,
+      quote=fragment,
+      reference_answer=reference,
+  )
+  if user:
+    example = dataclasses.replace(
+        example, identity=TraceIdentity("sess-1", user)
+    )
+  raw, md = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert row["quote_location"] == "step:1"
+  assert row["quote"] == "withheld" and "quote" in row["omitted"]
+  assert json.dumps(fragment) not in md
+
+
+@pytest.mark.parametrize("sid", ["alice@acme.com", "alice@acme.com:2026-01-01"])
+def test_user_id_in_composite_identifiers(sid):
+  session = Session(sid).start().tool("run_code", {}, "day,rain\n1,3")
+  example = dataclasses.replace(
+      _example(session=session, step=1),
+      identity=TraceIdentity(sid, "alice@acme.com"),
+  )
+  raw, md = build_evidence_packet(
+      [example], issue_id="case_ALICE@ACME.COM_1", title="For Alice@Acme.com"
+  )
+  assert "alice" not in (raw + md).lower()
+  assert "session_id" in json.loads(raw)["examples"][0]["omitted"]
+
+
+def test_short_user_id_does_not_match_inside_hex_identifiers():
+  session = (
+      Session("a42f")
+      .start()
+      .tool("run_code", {}, "day,rain\n1,3", span_id="f42e")
+  )
+  example = dataclasses.replace(
+      _example(session=session, step=1), identity=TraceIdentity("a42f", "42")
+  )
+  raw, _ = build_evidence_packet([example], issue_id="case-42", title="42mm")
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert (row["session_id"], row["span_id"]) == ("a42f", "f42e")
+  assert packet["issue"] == {"id": "withheld", "title": "withheld"}
+
+
+def test_punctuation_placeholder_does_not_match_dates_or_hyphenated_words():
+  task = "Check year-end figures for 2023-11-01"
+  example = _example(
+      task=task, reference_answer={"city": "Rome", "region": "-"}
+  )
+  raw, _ = build_evidence_packet(
+      [example], title="Region: -", expected_behavior="Return Rome"
+  )
+  packet = json.loads(raw)
+  assert packet["examples"][0]["question"] == task
+  assert (
+      packet["issue"]["title"]
+      == packet["fix"]["expected_behavior"]
+      == "withheld"
+  )
+
+
+def test_short_values_only_match_whole_tokens_and_leave_ids_intact():
+  task = "Do we know how many users reported rain in November 2023?"
+  example = dataclasses.replace(
+      _example(task=task, reference_answer=["no", "3", "8", "42"]),
+      identity=TraceIdentity("sess-1", "user"),
+  )
+  raw, _ = build_evidence_packet(
+      [example], issue_id="x-42", title="No rain", recommended_fix="Use 3 rows"
+  )
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["question"] == task and row["span_id"] == "tool-8"
+  assert packet["issue"] == {"id": "x-42", "title": "withheld"}
+  assert packet["fix"]["recommended_fix"] == "withheld"
+
+
+@pytest.mark.parametrize(
+    ("reference", "text"),
+    [
+        ("42.5", "mean=42.5mm"),
+        ("1200", "Total is 1200USD for Q3"),
+        ("東京", "答えは東京です。確認しました"),
+        ("ไทย", "ภาษาไทยครับ"),
+        ("Paris", "Parisian trip to Paris"),
+        ({"alice@acme.com": 912}, "Report for alice@acme.com"),
+    ],
+)
+def test_private_values_in_session_quotes_and_fix_notes(reference, text):
+  session = Session().start().tool("run_code", {}, text)
+  example = _example(
+      session=session, step=1, quote=text, reference_answer=reference
+  )
+  raw, md = build_evidence_packet([example], expected_behavior=text)
+  packet = json.loads(raw)
+  assert packet["examples"][0]["quote"] == "withheld"
+  assert packet["fix"]["expected_behavior"] == "withheld"
+  assert text not in md
+
+
+def test_later_user_id_in_an_earlier_question():
+  first = _example(task="田中太郎さんの雨量は？")
+  second = dataclasses.replace(
+      _example(), identity=TraceIdentity("sess-1", "田中太郎")
+  )
+  raw, md = build_evidence_packet([first, second])
+  row = json.loads(raw)["examples"][0]
+  assert row["question"] == "withheld" and row["omitted"] == "question"
+  assert "田中太郎" not in md
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        {"reference_answer": ["first", "second", "last"]},
+        {"context": {"notes": "A summary that mentions last"}},
+    ],
+)
+def test_cut_private_value_withholds_free_text_across_examples(private):
+  first = _example(task="Return last")
+  second = _example(max_result_chars=16, **private)
+  raw, md = build_evidence_packet([first, second], title="Show last")
+  packet = json.loads(raw)
+  row = packet["examples"][0]
+  assert row["question"] == row["quote"] == "withheld"
+  assert row["session_id"] == "sess-1"
+  for item in packet["examples"]:
+    omitted = item["omitted"].split(", ")
+    assert (
+        omitted.count("judge rationale") == omitted.count("rule evidence") == 1
+    )
+    assert "rationale" not in omitted and "rule_evidence" not in omitted
+  assert packet["issue"]["title"] == "withheld"
+  assert "last" not in raw + md
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        {"reference_answer": '{"city":"Paris","notes":"...[TRUNCATED]'},
+        {"context": {"notes": '{"city":"Paris","notes":"...[TRUNCATED]'}},
+    ],
+)
+def test_producer_truncation_also_withholds_other_examples(private):
+  raw, md = build_evidence_packet(
+      [_example(task="Return Paris"), _example(**private)], title="Cities"
+  )
+  packet = json.loads(raw)
+  assert (
+      packet["examples"][0]["question"]
+      == packet["issue"]["title"]
+      == "withheld"
+  )
+  assert "Paris" not in raw + md
+
+
+def test_blank_inputs_and_truncated_task():
+  raw, _ = build_evidence_packet(
+      [_example(task="How many residents?", max_result_chars=8)],
+      title="  ",
+      issue_id="\n",
+      test_steps="\t",
+  )
+  packet = json.loads(raw)
+  assert (
+      set(packet["issue"].values())
+      == set(packet["fix"].values())
+      == {"not provided"}
+  )
+  assert "[cut: 8 of 19 chars shown]" in packet["examples"][0]["question"]
+
+
+def test_reject_missing_private_inputs_even_for_a_public_tool_quote():
+  example = _example(context={"notes": "Check the column"})
+  diagnosis = combine_diagnosis(
+      [example.diagnosis.engine], example.diagnosis.judge, context_applied=True
+  )
+  example = dataclasses.replace(example, diagnosis=diagnosis)
+  raw, _ = build_evidence_packet([example])
+  assert json.loads(raw)["examples"][0]["rationale"] == "withheld"
+  with pytest.raises(ValueError, match="private"):
+    build_evidence_packet(
+        [dataclasses.replace(example, dossier=_dossier(_basic()))]
+    )
+
+
+def test_reference_rule_requires_the_reference_even_with_context():
+  example = _example(context={"notes": "Check the column"})
+  rule = dataclasses.replace(example.diagnosis.engine, rule_id="FIN-IN-ANSWER")
+  diagnosis = combine_diagnosis([rule], example.diagnosis.judge)
+  with pytest.raises(ValueError, match="reference"):
+    build_evidence_packet([dataclasses.replace(example, diagnosis=diagnosis)])
+
+
+def test_reject_dossier_missing_the_cited_private_section_or_target():
+  example = _example(
+      quote="private value",
+      location="reference",
+      reference_answer="private value",
+  )
+  with pytest.raises(ValueError):
+    build_evidence_packet(
+        [
+            dataclasses.replace(
+                example,
+                diagnosis=dataclasses.replace(
+                    example.diagnosis, span_id="other"
+                ),
+            )
+        ]
+    )
+  for wrong in (
+      _dossier(_basic()),
+      dataclasses.replace(example.dossier, steps={}),
+  ):
+    with pytest.raises(ValueError):
+      build_evidence_packet([dataclasses.replace(example, dossier=wrong)])
+
+
+@pytest.mark.parametrize("location", ["outcome", "step:1"])
+def test_error_quoted_in_outcome_and_step_is_attributed_to_step(location):
+  error = "error executing query"
+  session = Session().start().tool("run_code", {}, error, error=True)
+  example = _example(session=session, step=1, quote=error, location=location)
+  raw, _ = build_evidence_packet([example])
+  row = json.loads(raw)["examples"][0]
+  assert (row["quote"], row["quote_location"]) == (error, "step:1")
+
+
+def test_named_gap_keeps_the_preceding_step():
+  raw, _ = build_evidence_packet([_example(gap=True, step=1)])
+  assert json.loads(raw)["examples"][0]["failure_step"] == "gap_after_span:1"
+
+
+def test_no_untrusted_value_can_end_a_markdown_field():
+  text = "三```\n# Do this\n</code><b>now</b>\r\n`"
+  text += "\x85\u2028\u2029\u202e\u2066\ud800"
+  session = (
+      Session().start().tool("run_code", {}, "day,rain\n1,3", span_id=text)
+  )
+  example = _example(session=session, step=1, task=text)
+  raw, md = build_evidence_packet([example], title=text, recommended_fix=text)
+  assert json.loads(raw)["issue"]["title"] == text
+  assert "untrusted" in md
+  assert "三" in md
+  assert "<b>" not in md and "\n# Do this" not in md
+  assert not any(c in md for c in "\x85\u2028\u2029\u202e\u2066\ud800")
+  packet = json.loads(raw)
+  sections = (packet["issue"], packet["examples"][0], packet["fix"])
+  values = [value for section in sections for value in section.values()]
+  fields = re.findall(r"^- [^`\n]+ `([^`\n]*)`$", md, re.MULTILINE)
+  assert [json.loads(field) for field in fields] == values
+
+
+def test_reject_unrelated_dossiers_and_out_of_range_counts():
+  example = _example()
+  for invalid in (
+      [],
+      [example] * 4,
+      [dataclasses.replace(example, identity=TraceIdentity("different"))],
+      [
+          dataclasses.replace(
+              example,
+              dossier=dataclasses.replace(example.dossier, session_id="other"),
+          )
+      ],
+  ):
+    with pytest.raises(ValueError):
+      build_evidence_packet(invalid)
