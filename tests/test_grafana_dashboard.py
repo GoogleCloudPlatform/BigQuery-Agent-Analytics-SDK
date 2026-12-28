@@ -1226,6 +1226,7 @@ def assert_error_predicate(predicate, scope="events"):
   ] + [
       ("LLM_ERROR", "OK", None),
       ("TOOL_ERROR", "OK", None),
+      ("LLMXERROR", "OK", None),
       ("LLM_RESPONSE", "error", " null "),
       ("LLM_RESPONSE", None, "timeout"),
       ("LLM_RESPONSE", None, " null "),
@@ -1280,6 +1281,32 @@ def test_legacy_demo_error_predicate():
   )
   assert predicate
   assert_error_predicate(predicate[1])
+
+
+def test_legacy_demo_trace_explorer_masks_error_messages():
+  app = ROOT / "dashboards/legacy_demo/app.py"
+  (sql,) = (
+      ast.literal_eval(node.value.args[0])
+      for node in ast.walk(ast.parse(app.read_text()))
+      if isinstance(node, ast.Assign)
+      and any(
+          isinstance(target, ast.Name) and target.id == "trace_detail"
+          for target in node.targets
+      )
+  )
+  messages = ERROR_MESSAGES + REAL_ERROR_MESSAGES
+  table = _CONSTANTS["table"]
+  with contextlib.closing(_connect()) as db:
+    db.executemany(
+        f"INSERT INTO {table} (timestamp, session_id, error_message)"
+        " VALUES (?, 'session-1', ?)",
+        enumerate(messages),
+    )
+    cursor = db.execute(sql.format(table_ref=table), {"sid": "session-1"})
+    assert cursor.description[-1][0] == "error_message"
+    assert [(row[0], row[-1]) for row in cursor] == list(
+        enumerate((None,) * len(ERROR_MESSAGES) + REAL_ERROR_MESSAGES)
+    )
 
 
 def assert_displayed_error_messages(sql, event_type, **columns):
