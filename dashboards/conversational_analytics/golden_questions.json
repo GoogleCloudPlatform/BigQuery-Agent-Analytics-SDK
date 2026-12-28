@@ -32,14 +32,15 @@
     "error_event": "An event whose type ends in _ERROR, or whose error_message holds real text, or whose status is exactly 'ERROR'. Placeholder messages such as 'None' or 'NaN' do not count. Matches ERROR_SQL_PREDICATE in src/bigquery_agent_analytics/event_semantics.py.",
     "call_key": "An opaque hash of trace_id and span_id that identifies one LLM or tool call. Rows missing either ID have no key and are left out of per-call results.",
     "llm_call": "One call_key with at least one LLM_RESPONSE. A streamed call can log several LLM_RESPONSE rows and still counts once. A request that only logged LLM_ERROR is not counted.",
-    "tool_call": "One call_key with a TOOL_COMPLETED or TOOL_ERROR event.",
+    "successful_llm_call": "An LLM call with no error_event on any of its rows. A streamed call that fails partway is not successful, even if its first chunks were fine.",
+    "tool_call": "One call_key with a TOOL_COMPLETED or TOOL_ERROR event. For a long-running tool this covers its first run only: the row logged when it resumes shares the invocation's span, so it is left out.",
     "zero_ms_tool_call": "A tool call with 0 ms latency. Fast local tools can finish in under 1 ms, so 0 is valid data, not an error or a missing value.",
     "p50_p95": "50% or 95% of calls took this long or less. BigQuery computes these with APPROX_QUANTILES, so results on large tables are approximate.",
     "time_to_first_token": "Milliseconds from sending an LLM request to receiving the first token.",
     "prompt_completion_tokens": "prompt_token_count + candidates_token_count. Excludes thinking tokens. For streams, takes the largest reading per call, which assumes chunks report cumulative counts, not deltas.",
     "thinking_tokens": "thoughts_token_count: tokens the model used for reasoning. Reported separately and never part of prompt_completion_tokens.",
     "provider_total_tokens": "The provider's own total_token_count. It can include thinking tokens, so it may be larger than prompt_completion_tokens.",
-    "missing_token_count": "A call that did not report the count. Its usage is unknown and must be shown as missing, not as 0.",
+    "missing_token_count": "A call that did not report every count needed for the total. Its usage is unknown and must be shown as missing, not as 0.",
     "estimated_cost": "Prompt and completion tokens multiplied by prices the caller supplies, in USD. Not a bill: it leaves out thinking tokens, cached-token discounts, and other charges."
   },
   "questions": [
@@ -70,9 +71,9 @@
         ],
         "rows": [
           [
-            30,
+            36,
             6,
-            20.0
+            16.67
           ]
         ]
       }
@@ -132,13 +133,14 @@
       "sql": [
         "WITH events AS (",
         "  SELECT IF(NULLIF(trace_id, '') IS NOT NULL AND NULLIF(span_id, '') IS NOT NULL, TO_HEX(SHA256(CONCAT(trace_id, '|', span_id))), NULL) AS call_key,",
-        "    COALESCE(NULLIF(TRIM(JSON_VALUE(content, '$.tool')), ''), '(unknown)') AS tool,",
+        "    NULLIF(TRIM(JSON_VALUE(content, '$.tool')), '') AS tool,",
         "    (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE)) AS is_error",
         "  FROM `my-project.analytics.agent_events`",
         "  WHERE timestamp >= @start_time AND timestamp < @end_time",
         "    AND event_type IN ('TOOL_COMPLETED', 'TOOL_ERROR')",
+        "    AND COALESCE(JSON_VALUE(attributes, '$.adk.pause_kind'), '') != 'tool'",
         "), calls AS (",
-        "  SELECT call_key, MAX(tool) AS tool, COUNTIF(is_error) > 0 AS failed",
+        "  SELECT call_key, COALESCE(MAX(tool), '(unknown)') AS tool, COUNTIF(is_error) > 0 AS failed",
         "  FROM events",
         "  WHERE call_key IS NOT NULL",
         "  GROUP BY call_key",
@@ -190,9 +192,10 @@
       "sql": [
         "WITH days AS (",
         "  SELECT day",
-        "  FROM UNNEST(GENERATE_DATE_ARRAY(DATE(@start_time), DATE(TIMESTAMP_SUB(@end_time, INTERVAL 1 MICROSECOND)))) AS day",
+        "  FROM UNNEST(GENERATE_DATE_ARRAY(DATE(@start_time, 'UTC'), DATE(TIMESTAMP_SUB(@end_time, INTERVAL 1 MICROSECOND), 'UTC'))) AS day",
+        "  WHERE @start_time < @end_time",
         "), events AS (",
-        "  SELECT DATE(timestamp) AS day, (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE)) AS is_error",
+        "  SELECT DATE(timestamp, 'UTC') AS day, (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE)) AS is_error",
         "  FROM `my-project.analytics.agent_events`",
         "  WHERE timestamp >= @start_time AND timestamp < @end_time",
         "), daily AS (",
@@ -225,7 +228,7 @@
           ],
           [
             "2026-01-03",
-            7,
+            13,
             4
           ]
         ]
@@ -237,6 +240,7 @@
       "question": "What are the p50 and p95 LLM latencies for each model?",
       "glossary_terms": [
         "llm_call",
+        "successful_llm_call",
         "call_key",
         "p50_p95"
       ],
@@ -251,18 +255,19 @@
         "    (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE)) AS is_error",
         "  FROM `my-project.analytics.agent_events`",
         "  WHERE timestamp >= @start_time AND timestamp < @end_time",
-        "    AND event_type IN ('LLM_REQUEST', 'LLM_RESPONSE')",
+        "    AND event_type IN ('LLM_REQUEST', 'LLM_RESPONSE', 'LLM_ERROR')",
         "), calls AS (",
         "  SELECT call_key,",
         "    COALESCE(MAX(IF(event_type = 'LLM_RESPONSE', NULLIF(TRIM(JSON_VALUE(attributes, '$.model_version')), ''), NULL)),",
         "             MAX(IF(event_type = 'LLM_RESPONSE', NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), ''), NULL)),",
         "             MAX(IF(event_type = 'LLM_REQUEST', NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), ''), NULL)),",
         "             '(unknown)') AS model,",
-        "    MAX(IF(event_type = 'LLM_RESPONSE' AND NOT is_error, SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64), NULL)) AS ms",
+        "    MAX(IF(event_type = 'LLM_RESPONSE', SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64), NULL)) AS ms",
         "  FROM events",
         "  WHERE call_key IS NOT NULL",
         "  GROUP BY call_key",
-        "  HAVING COUNTIF(event_type = 'LLM_RESPONSE' AND NOT is_error) > 0",
+        "  HAVING COUNTIF(event_type = 'LLM_RESPONSE') > 0",
+        "    AND COUNTIF(is_error) = 0",
         ")",
         "SELECT model, COUNT(*) AS successful_calls,",
         "  COUNT(*) - COUNT(ms) AS calls_missing_latency,",
@@ -290,8 +295,8 @@
           ],
           [
             "alpha",
-            3,
-            0,
+            4,
+            1,
             800,
             1000
           ],
@@ -311,6 +316,8 @@
       "question": "How long does each model take to return its first token?",
       "glossary_terms": [
         "llm_call",
+        "successful_llm_call",
+        "call_key",
         "time_to_first_token",
         "p50_p95"
       ],
@@ -325,18 +332,19 @@
         "    (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE)) AS is_error",
         "  FROM `my-project.analytics.agent_events`",
         "  WHERE timestamp >= @start_time AND timestamp < @end_time",
-        "    AND event_type IN ('LLM_REQUEST', 'LLM_RESPONSE')",
+        "    AND event_type IN ('LLM_REQUEST', 'LLM_RESPONSE', 'LLM_ERROR')",
         "), calls AS (",
         "  SELECT call_key,",
         "    COALESCE(MAX(IF(event_type = 'LLM_RESPONSE', NULLIF(TRIM(JSON_VALUE(attributes, '$.model_version')), ''), NULL)),",
         "             MAX(IF(event_type = 'LLM_RESPONSE', NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), ''), NULL)),",
         "             MAX(IF(event_type = 'LLM_REQUEST', NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), ''), NULL)),",
         "             '(unknown)') AS model,",
-        "    MIN(IF(event_type = 'LLM_RESPONSE' AND NOT is_error, SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS FLOAT64), NULL)) AS ms",
+        "    MIN(IF(event_type = 'LLM_RESPONSE', SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS FLOAT64), NULL)) AS ms",
         "  FROM events",
         "  WHERE call_key IS NOT NULL",
         "  GROUP BY call_key",
-        "  HAVING COUNTIF(event_type = 'LLM_RESPONSE' AND NOT is_error) > 0",
+        "  HAVING COUNTIF(event_type = 'LLM_RESPONSE') > 0",
+        "    AND COUNTIF(is_error) = 0",
         ")",
         "SELECT model, COUNT(*) AS successful_calls,",
         "  COUNT(*) - COUNT(ms) AS calls_missing_ttft,",
@@ -364,8 +372,8 @@
           ],
           [
             "alpha",
-            3,
-            1,
+            4,
+            2,
             200,
             200
           ],
@@ -393,13 +401,14 @@
       "sql": [
         "WITH events AS (",
         "  SELECT IF(NULLIF(trace_id, '') IS NOT NULL AND NULLIF(span_id, '') IS NOT NULL, TO_HEX(SHA256(CONCAT(trace_id, '|', span_id))), NULL) AS call_key,",
-        "    COALESCE(NULLIF(TRIM(JSON_VALUE(content, '$.tool')), ''), '(unknown)') AS tool,",
+        "    NULLIF(TRIM(JSON_VALUE(content, '$.tool')), '') AS tool,",
         "    SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64) AS ms",
         "  FROM `my-project.analytics.agent_events`",
         "  WHERE timestamp >= @start_time AND timestamp < @end_time",
         "    AND event_type IN ('TOOL_COMPLETED', 'TOOL_ERROR')",
+        "    AND COALESCE(JSON_VALUE(attributes, '$.adk.pause_kind'), '') != 'tool'",
         "), calls AS (",
-        "  SELECT call_key, MAX(tool) AS tool, MAX(ms) AS ms",
+        "  SELECT call_key, COALESCE(MAX(tool), '(unknown)') AS tool, MAX(ms) AS ms",
         "  FROM events",
         "  WHERE call_key IS NOT NULL",
         "  GROUP BY call_key",
@@ -454,7 +463,7 @@
         "missing_token_count"
       ],
       "extra_parameters": [],
-      "result_semantics": "One row per model. Sums cover known counts only, so read them with the two missing-call columns. NULL means unknown, never 0. Do not add thinking_tokens to provider_total_tokens.",
+      "result_semantics": "One row per model. The prompt, completion, and combined sums cover only calls that report both counts, so they always add up. Read the sums with the two missing-call columns. NULL means unknown, never 0. Do not add thinking_tokens to provider_total_tokens.",
       "sql": [
         "WITH events AS (",
         "  SELECT IF(NULLIF(trace_id, '') IS NOT NULL AND NULLIF(span_id, '') IS NOT NULL, TO_HEX(SHA256(CONCAT(trace_id, '|', span_id))), NULL) AS call_key,",
@@ -496,8 +505,8 @@
         ")",
         "SELECT model, COUNT(*) AS calls,",
         "  COUNT(*) - COUNT(prompt_tokens + completion_tokens) AS calls_missing_tokens,",
-        "  SUM(prompt_tokens) AS prompt_tokens,",
-        "  SUM(completion_tokens) AS completion_tokens,",
+        "  SUM(IF(completion_tokens IS NULL, NULL, prompt_tokens)) AS prompt_tokens,",
+        "  SUM(IF(prompt_tokens IS NULL, NULL, completion_tokens)) AS completion_tokens,",
         "  SUM(prompt_tokens + completion_tokens) AS prompt_completion_tokens,",
         "  SUM(thinking_tokens) AS thinking_tokens,",
         "  SUM(provider_total_tokens) AS provider_total_tokens,",
@@ -532,13 +541,13 @@
           ],
           [
             "alpha",
-            3,
-            1,
-            300,
-            90,
-            390,
+            5,
+            2,
+            360,
+            100,
+            460,
             20,
-            410,
+            880,
             1
           ],
           [
@@ -614,14 +623,14 @@
         "rows": [
           [
             "researcher",
-            3,
+            4,
             1,
-            1800
+            1870
           ],
           [
             "planner",
-            3,
-            0,
+            4,
+            1,
             405
           ]
         ]
@@ -641,6 +650,7 @@
         {
           "name": "prices",
           "type": "ARRAY<STRUCT<model STRING, input_usd_per_million FLOAT64, output_usd_per_million FLOAT64>>",
+          "description": "USD prices per million tokens, at most one entry per model. 0 means free. Entries with a missing or negative price, or for '(unknown)', are ignored.",
           "synthetic_value": [
             {
               "model": "alpha",
@@ -703,13 +713,15 @@
         "  ROUND((usage.priced_prompt_tokens * price.input_usd_per_million",
         "    + usage.priced_completion_tokens * price.output_usd_per_million) / 1000000, 6) AS estimated_cost_usd,",
         "  CASE",
-        "    WHEN price.input_usd_per_million IS NULL OR price.output_usd_per_million IS NULL THEN 'no price set'",
+        "    WHEN price.model IS NULL THEN 'no price set'",
         "    WHEN usage.calls_missing_tokens = usage.calls THEN 'no token counts'",
         "    WHEN usage.calls_missing_tokens > 0 THEN 'partial: some calls have no token counts'",
         "    ELSE 'complete'",
         "  END AS cost_status",
         "FROM usage_by_model AS usage",
-        "LEFT JOIN UNNEST(@prices) AS price ON price.model = usage.model",
+        "LEFT JOIN UNNEST(@prices) AS price",
+        "  ON price.model = usage.model AND usage.model != '(unknown)'",
+        "  AND price.input_usd_per_million >= 0 AND price.output_usd_per_million >= 0",
         "ORDER BY estimated_cost_usd DESC, usage.model"
       ],
       "expected": {
@@ -732,10 +744,10 @@
           ],
           [
             "alpha",
-            3,
-            1,
+            5,
+            2,
             20,
-            0.00048,
+            0.00056,
             "partial: some calls have no token counts"
           ],
           [

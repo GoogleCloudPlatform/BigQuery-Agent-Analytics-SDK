@@ -77,6 +77,23 @@ def _safe_cast(convert):
   return cast
 
 
+def _utc(timestamp):
+  """Returns fixed-width UTC text, so that text order is time order."""
+  parsed = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+  return parsed.astimezone(datetime.timezone.utc).strftime(
+      "%Y-%m-%dT%H:%M:%S.%fZ"
+  )
+
+
+def _null_safe(function):
+  """Returns NULL when any argument is NULL, as GoogleSQL functions do."""
+
+  def call(*args):
+    return None if None in args else function(*args)
+
+  return call
+
+
 def _date_array(start, end):
   # The end is the day of end_time minus one microsecond.
   first = datetime.datetime.fromisoformat(start.replace("Z", "+00:00"))
@@ -121,17 +138,20 @@ def _to_sqlite(sql):
       sql,
   )
   sql = sql.replace(
-      "UNNEST(GENERATE_DATE_ARRAY(DATE(@start_time), "
-      "DATE(TIMESTAMP_SUB(@end_time, INTERVAL 1 MICROSECOND)))) AS day",
+      "UNNEST(GENERATE_DATE_ARRAY(DATE(@start_time, 'UTC'), "
+      "DATE(TIMESTAMP_SUB(@end_time, INTERVAL 1 MICROSECOND), 'UTC'))) AS day",
       "(SELECT value AS day FROM json_each(DATE_ARRAY(@start_time, @end_time)))",
   )
+  sql = sql.replace("DATE(timestamp, 'UTC')", "DATE(timestamp)")
   sql = re.sub(r"COUNTIF\(([^()]*)\)", r"COUNT(CASE WHEN \1 THEN 1 END)", sql)
   # SQLite before 3.48 only knows this function as IIF.
   sql = re.sub(r"\bIF\(", "IIF(", sql)
   return sql.replace("UNNEST(@prices)", "prices")
 
 
-def _run(question, events=None, prices=None, sql=None, table_sql=None):
+def _run(
+    question, events=None, prices=None, sql=None, table_sql=None, window=None
+):
   if prices is None:
     prices = [
         price
@@ -142,21 +162,24 @@ def _run(question, events=None, prices=None, sql=None, table_sql=None):
     db.create_function(
         "ENDS_WITH",
         2,
-        lambda s, suffix: None if s is None else s.endswith(suffix),
+        _null_safe(str.endswith),
     )
     db.create_function("JSON_VALUE", 2, _json_value)
     db.create_function("SAFE_INT64", 1, _safe_cast(int))
     db.create_function("SAFE_FLOAT64", 1, _safe_cast(float))
-    db.create_function("SAFE_DIVIDE", 2, lambda a, b: a / b if b else None)
-    db.create_function("CONCAT", -1, lambda *parts: "".join(parts))
     db.create_function(
-        "SHA256", 1, lambda s: hashlib.sha256(s.encode()).digest()
+        "SAFE_DIVIDE", 2, _null_safe(lambda a, b: a / b if b else None)
     )
-    db.create_function("TO_HEX", 1, bytes.hex)
+    db.create_function("CONCAT", -1, _null_safe(lambda *parts: "".join(parts)))
+    db.create_function(
+        "SHA256", 1, _null_safe(lambda s: hashlib.sha256(s.encode()).digest())
+    )
+    db.create_function("TO_HEX", 1, _null_safe(bytes.hex))
     db.create_function("DATE_ARRAY", 2, _date_array)
     db.create_aggregate("PERCENTILE_NR", 2, _Percentile)
     db.execute(f"CREATE TABLE raw_events ({', '.join(_COLUMNS)})")
     for event in _EVENTS if events is None else events:
+      event = {**event, "timestamp": _utc(event["timestamp"])}
       row = [
           json.dumps(event[c])
           if c in _JSON_COLUMNS and event.get(c) is not None
@@ -177,7 +200,8 @@ def _run(question, events=None, prices=None, sql=None, table_sql=None):
         "(:model, :input_usd_per_million, :output_usd_per_million)",
         prices,
     )
-    cursor = db.execute(_to_sqlite(sql or "\n".join(question["sql"])), _WINDOW)
+    bounds = {k: _utc(v) for k, v in (window or _WINDOW).items()}
+    cursor = db.execute(_to_sqlite(sql or "\n".join(question["sql"])), bounds)
     columns = [column[0] for column in cursor.description]
     return columns, [list(row) for row in cursor.fetchall()]
 
@@ -264,15 +288,20 @@ def test_query_reads_only_safe_fields_after_the_planned_swap(question):
       "error_message",
       "user_id",
       "session_id",
+      "content_parts",
   ):
     assert column not in sql
-  # `content` holds prompts and responses; only these scalars may be read.
-  assert set(re.findall(r"JSON_VALUE\(content, '([^']+)'\)", sql)) <= {
-      "$.tool",
-      "$.usage.prompt",
-      "$.usage.completion",
-      "$.usage.total",
-  }
+  # `content` holds prompts and responses. Remove the only reads allowed; no
+  # other mention may remain, such as an alias or JSON_QUERY.
+  for allowed in (
+      "JSON_VALUE(content, '$.tool')",
+      "JSON_VALUE(content, '$.usage.prompt')",
+      "JSON_VALUE(content, '$.usage.completion')",
+      "JSON_VALUE(content, '$.usage.total')",
+      "IF(event_type = 'LLM_RESPONSE', content, NULL) AS content",
+  ):
+    sql = sql.replace(allowed, "")
+  assert not re.search(r"\bcontent\b", sql)
 
 
 def test_planned_view_gives_the_same_answer(question):
@@ -289,9 +318,71 @@ def test_planned_view_gives_the_same_answer(question):
   assert rows == question["expected"]["rows"]
 
 
-def test_window_includes_its_start_and_excludes_its_end():
-  events = [_response(), _response(at=_WINDOW["end_time"], span="b")]
-  assert _rows("error_event_rate", events=events)[0]["events"] == 1
+@pytest.mark.parametrize(
+    "at,events",
+    [
+        ("2025-12-31T23:59:59.999999Z", 0),
+        ("2026-01-01T00:00:00Z", 1),
+        ("2026-01-01T00:00:00.000000Z", 1),
+        ("2026-01-01T00:00:00+00:00", 1),
+        ("2026-01-03T23:59:59.999999Z", 1),
+        ("2026-01-04T00:00:00.000000Z", 0),
+        ("2026-01-04T00:00:00.500000+00:00", 0),
+    ],
+)
+def test_window_includes_its_start_and_excludes_its_end(at, events):
+  rows = _rows("error_event_rate", events=[_response(at=at)])
+  assert rows[0]["events"] == events
+
+
+def test_daily_errors_has_no_days_for_an_empty_window():
+  noon = "2026-01-02T12:00:00Z"
+  window = {"start_time": noon, "end_time": noon}
+  assert _rows("daily_errors", window=window) == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"event_type": "LLM_ERROR"},
+        {"status": "ERROR"},
+        {"error_message": "synthetic timeout"},
+    ],
+)
+@pytest.mark.parametrize(
+    "name", ["llm_latency_by_model", "time_to_first_token"]
+)
+def test_stream_that_fails_partway_is_not_a_successful_call(name, failure):
+  latency = {"total_ms": 44, "time_to_first_token_ms": 22}
+  chunk = _response(latency_ms=latency)
+  assert _rows(name, events=[chunk])[0]["successful_calls"] == 1
+  assert _rows(name, events=[chunk, {**_response(), **failure}]) == []
+
+
+@pytest.mark.parametrize(
+    "usage", [{"prompt_token_count": 7}, {"candidates_token_count": 7}]
+)
+def test_token_sums_leave_out_calls_with_only_one_count(usage):
+  full = {"prompt_token_count": 3, "candidates_token_count": 2}
+  events = [
+      _response(attributes={"usage_metadata": full}),
+      _response(span="b", attributes={"usage_metadata": usage}),
+  ]
+  row = _rows("tokens_by_model", events=events)[0]
+  assert row["calls_missing_tokens"] == 1
+  assert row["prompt_tokens"] == 3
+  assert row["completion_tokens"] == 2
+  assert row["prompt_completion_tokens"] == 5
+
+
+def test_tool_name_is_taken_from_any_row_of_the_call():
+  events = [
+      {**_response(), "event_type": "TOOL_ERROR"},
+      {**_response(content={"tool": "$x"}), "event_type": "TOOL_COMPLETED"},
+  ]
+  for name in ("tool_failure_rate", "slowest_tools"):
+    assert [r["tool"] for r in _rows(name, events=events)] == ["$x"]
+    assert _rows(name, events=events[:1])[0]["tool"] == "(unknown)"
 
 
 @pytest.mark.parametrize(
@@ -338,11 +429,11 @@ def test_zero_tokens_differ_from_missing_tokens():
 
 
 def test_cost_needs_both_token_counts_and_both_prices():
-  def cost(usage, output_price=2.0):
-    event = _response(attributes={"model": "m", "usage_metadata": usage})
+  def cost(usage, input_price=1.0, output_price=2.0, model="m"):
+    event = _response(attributes={"model": model, "usage_metadata": usage})
     price = {
-        "model": "m",
-        "input_usd_per_million": 1.0,
+        "model": model or "(unknown)",
+        "input_usd_per_million": input_price,
         "output_usd_per_million": output_price,
     }
     row = _rows("estimated_cost_by_model", events=[event], prices=[price])[0]
@@ -351,7 +442,11 @@ def test_cost_needs_both_token_counts_and_both_prices():
   full = {"prompt_token_count": 1_000_000, "candidates_token_count": 500_000}
   assert cost(full) == (2.0, "complete")
   assert cost({"prompt_token_count": 5}) == (None, "no token counts")
-  assert cost(full, output_price=None) == (None, "no price set")
+  assert cost(full, input_price=0, output_price=0) == (0, "complete")
+  for bad in (None, -1.0):
+    assert cost(full, input_price=bad) == (None, "no price set")
+    assert cost(full, output_price=bad) == (None, "no price set")
+  assert cost(full, model="") == (None, "no price set")
 
 
 def test_request_usage_is_ignored():

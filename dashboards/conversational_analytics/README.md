@@ -3,8 +3,8 @@
 Ten questions about `agent_events`, each with GoogleSQL and an expected result,
 plus a short glossary. They cover errors, latency, tokens, and estimated cost.
 
-Use them as example queries for a data agent, or as an evaluation set: ask the
-agent each question and compare its answer with the expected result.
+Use them as example queries for a data agent, or as an
+[evaluation set](#run-as-an-evaluation).
 
 | File | Contents |
 | --- | --- |
@@ -25,8 +25,26 @@ provisioning, or dashboard links tracked in
    on the real job.
 
 `estimated_cost_by_model` needs a `@prices` array with at most one entry per
-model. Model names must match exactly. No prices are built in, and a model
-without one returns a NULL cost with the status `no price set`.
+model. Model names must match exactly. No prices are built in. A model without a
+valid price returns a NULL cost with the status `no price set`.
+
+## Run as an evaluation
+
+The expected results are only valid for the synthetic events, window, and prices
+in this directory.
+
+1. Load `synthetic_events.jsonl` into an empty `agent_events` table in a test
+   project. Load all of it: some rows fall outside the window on purpose.
+2. Give the agent the window in `fixture`: 2026-01-01 up to, but not including,
+   2026-01-04, in UTC. For `estimated_cost_by_model`, also give it the prices in
+   `synthetic_value`.
+3. Ask each question and compare the answer with `expected`, using
+   `result_semantics` to judge differences in wording or column names.
+
+The BigQuery sandbox deletes partitions older than 60 days, so these January
+2026 rows disappear from a partitioned sandbox table. Move the event dates, the
+window, and the expected `daily_errors` dates forward by the same number of days,
+or use a project with billing enabled.
 
 ## How calls and tokens are counted
 
@@ -45,8 +63,14 @@ time for each call. This follows
   They still count in `error_event_rate`, `top_error_tools`, and `daily_errors`.
 - **Thinking tokens are separate** from prompt plus completion tokens. The
   provider's total can include them, so the two totals can differ.
-- **Missing counts are reported as missing**, never as 0. A tool call that took
-  0 ms is valid.
+- **Missing counts are reported as missing**, never as 0. A call that reports
+  only one of its prompt and completion counts is left out of both sums. A tool
+  call that took 0 ms is valid.
+- **A streamed call that fails partway is not successful**, so it is left out of
+  the latency questions. Its tokens still count.
+- **A resumed long-running tool counts once**, for its first run. The row logged
+  when it resumes shares the invocation's span, so the per-call tool questions
+  leave it out.
 
 The cost estimate leaves out thinking tokens. If your provider bills them, the
 real cost is higher; `thinking_tokens_not_priced` shows how many were left out.
@@ -67,7 +91,7 @@ In each query, replace `<expression> AS <column>` with the column name. The
 tests check that this gives the same answers without reading the hidden columns.
 
 The queries also read the tool name and token counts from `content`, and model
-names and token counts from `attributes`. The view must provide those values as
+names, token counts, and `adk.pause_kind` from `attributes`. The view must provide those values as
 well, for example as separate columns.
 
 ## Tests
