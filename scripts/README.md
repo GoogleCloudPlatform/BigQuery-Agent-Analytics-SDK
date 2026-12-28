@@ -772,14 +772,15 @@ CSV in UTF-8 with a header:
 
 | Column | Holds |
 |--------|-------|
-| `identity_key` | The key of the issue table. A session ID is not enough: two users or two runs can share one |
+| `identity_key` | The session's key in `agent_issue_evidence`. A session ID is not enough: two users or two runs can share one |
 | `group` | Any name, the same for sessions that belong together. Blank or left out when the session is waiting; a word such as `null` is a name |
 
 Names are compared exactly, after dropping spaces around them, and only within
 one file. A group of one session forms no pairs but counts as a group. Other
-columns are ignored, so `session_id` or notes can stay. Both files must list the
-same sessions, once each. Otherwise the script says what is wrong and exits
-with 2.
+columns are ignored, so `session_id` or notes can stay, and so are rows without
+any text. A row that ends before the `group` column may hold only the key. Both
+files must list the same sessions, once each. Otherwise the script says what is
+wrong and exits with 2.
 
 ### Export the SDK's groups
 
