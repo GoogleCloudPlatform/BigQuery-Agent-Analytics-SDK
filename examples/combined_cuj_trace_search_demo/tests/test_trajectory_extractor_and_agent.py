@@ -27225,6 +27225,105 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertEqual(out, unit * 10000)
         self.assertLess(dt, 1.0)
 
+  def test_lowercase_key_after_windows_path_segment_is_redacted(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    unchanged = (
+        r"C:\temp\notes.txt: failed",
+        r"C:\temp\token_dir\x.log",
+        r"C:\temp\token_limit=5",
+        r"C:\temp\token_count=5",
+        r"C:\temp\retries=5",
+        r"line\nretries: 3\ttotal: 5",
+        r"line\ncookie_count=5",
+        r"C:\temp\token=[a]",
+    )
+    for raw in unchanged:
+      with self.subTest(unchanged=raw):
+        self.assertEqual(scrub_sensitive_text(raw), raw)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": raw})
+
+    redacted = (
+        r"C:\Temp\token=hunter2abc",
+        r"C:\Temp\token: hunter2abc",
+        r"C:\Temp\refresh_token=hunter2abc",
+        r"C:\Temp\request_token=hunter2abc",
+        r'{"path": "C:\\Temp\\token=hunter2abc"}',
+        # Already redacted: the letter belongs to the escape, not to the key.
+        r"line\ttoken=hunter2abc",
+        r"line\nrefresh_token=hunter2abc",
+        r"line\tpassword=hunter2abc",
+    )
+    for raw in redacted:
+      with self.subTest(redacted=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": expected})
+
+    self.assertEqual(
+        scrub_sensitive_data([[r"C:\Temp\token=hunter2abc"]]),
+        [[r"C:\Temp\token=[REDACTED]"]],
+    )
+    for value in (r"a\password=hunter2abc", r"a\\b\xhunter2abc"):
+      with self.subTest(value=value):
+        out = scrub_sensitive_text("C:\\Temp\\token=" + value)
+        self.assertEqual(out, r"C:\Temp\token=[REDACTED]")
+
+    # An allowlisted count key keeps counts only, as in ``C:/Temp/token_count``.
+    for value in ("5", "null", "hunter2abc", "-1", "003", "99999999999"):
+      with self.subTest(count=value):
+        plain = scrub_sensitive_text("C:/Temp/token_count=" + value)
+        out = scrub_sensitive_text("C:\\Temp\\token_count=" + value)
+        self.assertEqual(out, plain.replace("/", "\\"))
+        self.assertEqual("[REDACTED]" in out, value not in ("5", "null"))
+
+    # Some JSON writers escape the equals sign.
+    escaped = r'{"path": "C:\\Temp\\token\u003dhunter2abc"}'
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(escaped)),
+        {"path": r"C:\Temp\token=[REDACTED]"},
+    )
+
+    # The value ends before an escaped newline, a comma and a bracket.
+    for raw in (
+        r"C:\Temp\token=hunter2abc\nstatus=ok",
+        r"C:\Temp\token=hunter2abc, x=1",
+        r"(C:\Temp\token=hunter2abc) x",
+    ):
+      with self.subTest(boundary=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+    # Nested JSON text still parses at every level.
+    nested: Any = {"p": r"C:\Temp\token=hunter2abc", "q": 1}
+    for _ in range(3):
+      nested = {"w": json.dumps(nested)}
+    text = json.dumps(nested)
+    # .NET writes a quote inside a JSON string as ``\\u0022``.
+    for raw in (text, text.replace(r"\"", r"\u0022")):
+      with self.subTest(nested=raw):
+        parsed = json.loads(scrub_sensitive_text(raw))
+        for _ in range(3):
+          parsed = json.loads(parsed["w"])
+        self.assertEqual(parsed, {"p": r"C:\Temp\token=[REDACTED]", "q": 1})
+
+    # What the scan redacts without this rule must stay redacted.
+    for raw in (
+        r"C:\Temp\token=a.password: hunter2abc",
+        r"Cookie: sid=1 hunter2abc; at C:\Temp\token=a\u003d",
+    ):
+      with self.subTest(still_redacted=raw):
+        out = scrub_sensitive_text(raw)
+        self.assertNotIn("hunter2abc", out)
+        self.assertIn(r"C:\Temp\token=[REDACTED]", out)
+
+    for unit in ("\\t", "\\token", "\\token\\t", "\\r "):
+      with self.subTest(linear=unit):
+        out, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 10000)
+        self.assertEqual(out, unit * 10000)
+        self.assertLess(dt, 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()

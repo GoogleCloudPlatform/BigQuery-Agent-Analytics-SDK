@@ -23101,6 +23101,46 @@ def _scrub_text_at_depth(
   return out
 
 
+_PATH_KEY_VALUE_RE = re.compile(
+    r"(\\([trn][A-Za-z0-9_-]+)[ \t]*(?:[:=]|\\+u003[dD])[ \t]*)(?![\[{(])"
+    r"(?:\[REDACTED\]|[^\s\"',;&)}\]\\]|\\+(?![\\trn\"']|u0022))+"
+)
+
+
+def _redact_path_key_value(m: re.Match[str]) -> str:
+  key = m.group(2)
+  value = m.group(0)[len(m.group(1)) :]
+  if (
+      is_sensitive_key(key)
+      and not is_sensitive_key(key[1:])
+      and not _is_numeric_count_scalar(key, value)
+      and not _is_safe_count_bool_or_null_scalar(key, value)
+  ):
+    return m.group(1) + "[REDACTED]"
+  return m.group(0)
+
+
+def _redact_path_keys(value: Any) -> Any:
+  """Redacts ``C:\\Temp\\token=x``, which the scan reads as a tab and ``oken``.
+
+  Runs on finished output only: inside the scan it could hide a later match.
+  """
+  if isinstance(value, str):
+    return _PATH_KEY_VALUE_RE.sub(_redact_path_key_value, value)
+  # No comprehensions: before Python 3.12 they halve the nesting depth.
+  if isinstance(value, list):
+    out_list: list[Any] = []
+    for item in value:
+      out_list.append(_redact_path_keys(item))
+    return out_list
+  if isinstance(value, dict):
+    out_map: dict[Any, Any] = {}
+    for k, v in value.items():
+      out_map[k] = _redact_path_keys(v)
+    return out_map
+  return value
+
+
 def scrub_sensitive_text(text: str) -> str:
   """Redacts credential tokens from raw strings while keeping error codes.
 
@@ -23114,10 +23154,10 @@ def scrub_sensitive_text(text: str) -> str:
         {"decodes": 0, "flat_decodes": 0, "bytes": 0}
     )
     try:
-      return _scrub_text_at_depth(str(text), _depth=0)
+      return _redact_path_keys(_scrub_text_at_depth(str(text), _depth=0))
     finally:
       _NESTED_JSON_BUDGET.reset(token)
-  return _scrub_text_at_depth(str(text), _depth=0)
+  return _redact_path_keys(_scrub_text_at_depth(str(text), _depth=0))
 
 
 def _scrub_data_at_depth(
@@ -23245,13 +23285,15 @@ def scrub_sensitive_data(value: Any, *, key_name: str = "") -> Any:
         {"decodes": 0, "flat_decodes": 0, "bytes": 0}
     )
     try:
-      return _scrub_data_at_depth(
-          value, key_name=key_name, _depth=0, scrub_keys=True
+      return _redact_path_keys(
+          _scrub_data_at_depth(
+              value, key_name=key_name, _depth=0, scrub_keys=True
+          )
       )
     finally:
       _NESTED_JSON_BUDGET.reset(token)
-  return _scrub_data_at_depth(
-      value, key_name=key_name, _depth=0, scrub_keys=True
+  return _redact_path_keys(
+      _scrub_data_at_depth(value, key_name=key_name, _depth=0, scrub_keys=True)
   )
 
 
