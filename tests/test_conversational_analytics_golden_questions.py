@@ -175,6 +175,7 @@ def _run(
         "SHA256", 1, _null_safe(lambda s: hashlib.sha256(s.encode()).digest())
     )
     db.create_function("TO_HEX", 1, _null_safe(bytes.hex))
+    db.create_function("IS_INF", 1, _null_safe(math.isinf))
     db.create_function("DATE_ARRAY", 2, _date_array)
     db.create_aggregate("PERCENTILE_NR", 2, _Percentile)
     db.execute(f"CREATE TABLE raw_events ({', '.join(_COLUMNS)})")
@@ -373,6 +374,31 @@ def test_token_sums_leave_out_calls_with_only_one_count(usage):
   assert row["prompt_tokens"] == 3
   assert row["completion_tokens"] == 2
   assert row["prompt_completion_tokens"] == 5
+  price = {
+      "model": "m",
+      "input_usd_per_million": 1_000_000.0,
+      "output_usd_per_million": 1_000_000.0,
+  }
+  for event in events:
+    event["attributes"]["model"] = "m"
+  row = _rows("estimated_cost_by_model", events=events, prices=[price])[0]
+  assert row["estimated_cost_usd"] == 5
+  assert row["cost_status"].startswith("partial")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "llm_latency_by_model",
+        "time_to_first_token",
+        "tokens_by_model",
+        "top_token_agents",
+        "estimated_cost_by_model",
+    ],
+)
+def test_request_without_a_response_is_not_a_call(name):
+  request = {**_response(), "event_type": "LLM_REQUEST"}
+  assert _rows(name, events=[request]) == []
 
 
 def test_tool_name_is_taken_from_any_row_of_the_call():
@@ -441,9 +467,10 @@ def test_cost_needs_both_token_counts_and_both_prices():
 
   full = {"prompt_token_count": 1_000_000, "candidates_token_count": 500_000}
   assert cost(full) == (2.0, "complete")
-  assert cost({"prompt_token_count": 5}) == (None, "no token counts")
+  for one_count in ({"prompt_token_count": 5}, {"candidates_token_count": 5}):
+    assert cost(one_count) == (None, "no token counts")
   assert cost(full, input_price=0, output_price=0) == (0, "complete")
-  for bad in (None, -1.0):
+  for bad in (None, -1.0, math.inf):
     assert cost(full, input_price=bad) == (None, "no price set")
     assert cost(full, output_price=bad) == (None, "no price set")
   assert cost(full, model="") == (None, "no price set")
