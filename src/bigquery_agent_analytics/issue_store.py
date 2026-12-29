@@ -51,7 +51,9 @@ import hashlib
 from importlib import metadata
 import json
 import logging
+import re
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from google.api_core import exceptions as gcp_exceptions
 from google.cloud import bigquery
@@ -346,12 +348,9 @@ CREATE VIEW IF NOT EXISTS `{{project}}.{{dataset}}.agent_issues_summary` AS
 {_RANKED_STATUSES_CTE}
 {_SUMMARY_SELECT}"""
 
-# This does not read the view, which an earlier version may have created
-# without a status. Two writers can both store a fix under one deployment
-# name, so only the first is kept, whichever change it links to.
-_LIST_ISSUES_SQL = f"""\
-{_RANKED_CTES},
-{_RANKED_STATUSES_CTE},
+# Two writers can both store a fix under one deployment name, so only the first
+# is kept, whichever change it links to.
+_RANKED_FIXES_CTE = """\
 ranked_fixes AS (
   SELECT
     COLLATE(issue_id, '') AS issue_id,
@@ -363,9 +362,33 @@ ranked_fixes AS (
       PARTITION BY COLLATE(issue_id, ''), COLLATE(deployment, '')
       ORDER BY created_at, COLLATE(event_id, '')
     ) AS fix_rank
-  FROM `{{project}}.{{dataset}}.agent_issue_events`
+  FROM `{project}.{dataset}.agent_issue_events`
   WHERE COLLATE(event_type, '') = 'fix'
+)"""
+
+# These stand in for the two parts above when there is no events table. Their
+# issue ID is null, which matches no issue, so each issue is open and has no
+# fix. The types are those of the table.
+_NO_EVENTS_CTES = """\
+ranked_statuses AS (
+  SELECT
+    CAST(NULL AS STRING) AS issue_id,
+    CAST(NULL AS STRING) AS status,
+    1 AS status_rank
 ),
+ranked_fixes AS (
+  SELECT
+    CAST(NULL AS STRING) AS issue_id,
+    CAST(NULL AS STRING) AS change_url,
+    CAST(NULL AS STRING) AS deployment,
+    CAST(NULL AS TIMESTAMP) AS deployed_at,
+    CAST(NULL AS STRING) AS agent_version,
+    1 AS fix_rank
+)"""
+
+# This does not read the view, which an earlier version may have created
+# without a status.
+_LISTED_SELECT = f"""\
 summary AS (
 {_SUMMARY_SELECT})
 SELECT
@@ -380,6 +403,17 @@ LEFT JOIN ranked_fixes AS fixes
   AND fixes.fix_rank = 1
 WHERE @include_not_an_issue OR summary.status != 'not_an_issue'
 """
+
+_LIST_ISSUES_SQL = f"""\
+{_RANKED_CTES},
+{_RANKED_STATUSES_CTE},
+{_RANKED_FIXES_CTE},
+{_LISTED_SELECT}"""
+
+_LIST_WITHOUT_EVENTS_SQL = f"""\
+{_RANKED_CTES},
+{_NO_EVENTS_CTES},
+{_LISTED_SELECT}"""
 
 # Outcome rows have no experiment or labels, so one row can fit several
 # sessions. It is compared with every diagnosed session, whatever its issue
@@ -675,7 +709,7 @@ AND NOT EXISTS (
 )
 """
 
-# Asked only when the insert above wrote nothing.
+# Asked only when the insert above did not say that it wrote a row.
 _STORED_SQL = """\
 SELECT
   (
@@ -685,7 +719,13 @@ SELECT
   (
     SELECT COUNT(*) FROM `{project}.{dataset}.agent_issue_events`
     WHERE COLLATE(event_id, '') = @event_id
-  ) AS event_rows
+  ) AS event_rows,
+  (
+    SELECT COUNT(*) FROM `{project}.{dataset}.agent_issue_events`
+    WHERE COLLATE(event_type, '') = 'fix'
+      AND COLLATE(issue_id, '') = @issue_id
+      AND COLLATE(deployment, '') = @deployment
+  ) AS deployment_rows
 """
 
 
@@ -1090,7 +1130,7 @@ def set_issue_status(
 
   An event with the same issue, values and ``decided_at`` as a stored one
   writes nothing. Pass ``decided_at`` if you may repeat the call: without it
-  each call is a decision of its own.
+  each call is a decision of its own, at the time of this computer's clock.
 
   Args:
     client: names the project and dataset of the issue tables.
@@ -1107,6 +1147,8 @@ def set_issue_status(
     TypeError: ``decided_at`` is not a datetime.
     ValueError: a value is not one of those above or is blank, ``decided_at``
       has no time zone or is in the future, or the issue does not exist.
+    RuntimeError: BigQuery stored nothing, twice, and there is no reason for
+      it in the tables. The call can be repeated.
 
   Errors of BigQuery are raised as the client's own exceptions.
   """
@@ -1159,7 +1201,8 @@ def record_fix(
   Args:
     client: names the project and dataset of the issue tables.
     issue_id: the ID that ``create_issue`` returned.
-    url: a link to the change, starting with ``https://`` or ``http://``.
+    url: a link to the change, starting with ``https://`` or ``http://`` and
+      a host.
     deployment: your name for the deployment. It selects this fix among those
       of the issue, so another fix of the issue can't have it.
     deployed_at: required: when the change reached production, with a time
@@ -1172,6 +1215,8 @@ def record_fix(
     ValueError: ``deployed_at`` is missing, has no time zone or is in the
       future, another value is blank or not a link, the issue does not exist,
       or its deployment of that name has other values.
+    RuntimeError: BigQuery stored nothing, twice, and there is no reason for
+      it in the tables. The call can be repeated.
 
   Errors of BigQuery are raised as the client's own exceptions.
   """
@@ -1180,8 +1225,11 @@ def record_fix(
         "deployed_at is required: the time the change reached production, not"
         " the time it was merged"
     )
-  if not _is_name(url) or not url.startswith(("https://", "http://")):
-    raise ValueError("url must be a link that starts with https:// or http://")
+  if not _is_link(url):
+    raise ValueError(
+        "url must be a link that starts with https:// or http:// and names a"
+        " host"
+    )
   if not _is_name(deployment):
     raise ValueError("deployment must be a non-blank name")
   if agent_version is not None and not _is_name(agent_version):
@@ -1208,10 +1256,11 @@ def list_issues(
   ``include_not_an_issue`` is true. ``agent_issues_summary`` always has them.
   Equal counts are sorted by issue ID.
 
-  This sends one query. If BigQuery answers that ``agent_issue_events`` is
-  missing, as in a dataset whose issues are older than that table, it creates
-  the table and asks again. That needs the right to create tables. It creates
-  nothing else: ``record_diagnoses`` and ``create_issue`` do.
+  This only reads. It sends one query. If BigQuery answers that
+  ``agent_issue_events`` is missing, as in a dataset whose issues are older
+  than that table, it sends a second one without it: every issue is ``open``
+  and has no fix. It creates no table: ``record_diagnoses`` and
+  ``create_issue`` do.
 
   Errors of BigQuery are raised as the client's own exceptions.
   """
@@ -1225,10 +1274,9 @@ def list_issues(
   try:
     job = _run(client, _LIST_ISSUES_SQL, parameters)
   except gcp_exceptions.NotFound as error:
-    if EVENTS_TABLE not in str(error):
+    if not _is_events_table_missing(client, error):
       raise
-    _create_objects(client, [_EVENTS_DDL])
-    job = _run(client, _LIST_ISSUES_SQL, parameters)
+    job = _run(client, _LIST_WITHOUT_EVENTS_SQL, parameters)
   # An issue has one row per fix, or one row without a fix.
   issues, fixes = {}, {}
   for row in job.result():
@@ -1288,6 +1336,8 @@ def rank_issues_by_outcome(
   whenever they happened, so a result that arrives later changes the ranking
   of an earlier period. Equal counts are sorted by issue ID. Issues without
   a failed session in the period are not listed.
+
+  Issues marked ``not_an_issue`` are ranked too.
 
   This sends one query and writes nothing. It does not create the issue
   tables either: ``record_diagnoses`` and ``create_issue`` do.
@@ -1413,21 +1463,52 @@ def _append_event(
   ]
   _create_objects(client, _ISSUE_OBJECTS)
   _warn_of_old_summary(client)
-  job = _run(client, _INSERT_EVENT_SQL, parameters)
-  if job.num_dml_affected_rows != 0:
-    return
-  (stored,) = _run(client, _STORED_SQL, parameters[:2]).result()
-  if not stored["issue_rows"]:
-    raise ValueError(
-        f"issue {issue_id!r} does not exist; pass the ID that create_issue"
-        " returned"
-    )
-  if not stored["event_rows"]:
-    raise ValueError(
-        f"issue {issue_id} already has another fix with the deployment"
-        f" {texts['deployment']!r}; give this one a name of its own"
-    )
-  logger.info("Event %s is already stored; nothing was written.", event_id)
+  asked = [
+      bigquery.ScalarQueryParameter("event_id", "STRING", event_id),
+      bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id),
+      bigquery.ScalarQueryParameter(
+          "deployment", "STRING", strings["deployment"]
+      ),
+  ]
+  # create_issue can store the issue between the two statements. Nothing then
+  # speaks against the event any more, so it is inserted once more.
+  for _ in range(2):
+    job = _run(client, _INSERT_EVENT_SQL, parameters)
+    # None says nothing about the row, so the tables are asked, as for 0.
+    if job.num_dml_affected_rows:
+      return
+    (stored,) = _run(client, _STORED_SQL, asked).result()
+    if not stored["issue_rows"]:
+      raise ValueError(
+          f"issue {issue_id!r} does not exist; pass the ID that create_issue"
+          " returned"
+      )
+    if stored["event_rows"]:
+      logger.info("Event %s is stored; it is not added again.", event_id)
+      return
+    if event_type == EVENT_FIX and stored["deployment_rows"]:
+      raise ValueError(
+          f"issue {issue_id} already has another fix with the deployment"
+          f" {strings['deployment']!r}; give this one a name of its own"
+      )
+  raise RuntimeError(
+      f"BigQuery did not store the {event_type} event of issue {issue_id};"
+      " repeat the call with the same values"
+  )
+
+
+def _is_events_table_missing(
+    client: Client, error: gcp_exceptions.NotFound
+) -> bool:
+  """Whether the error names this dataset's events table as the missing one.
+
+  BigQuery writes ``Table project:dataset.table was not found``. The name
+  alone is not enough: a project or a dataset can contain it, and some
+  versions of the client add the whole query to the message.
+  """
+  project, dataset = re.escape(client.project_id), re.escape(client.dataset_id)
+  table = rf"{project}[:.]{dataset}\.{EVENTS_TABLE}"
+  return bool(re.search(rf"\bTable {table} was not found\b", str(error)))
 
 
 def _warn_of_old_summary(client: Client) -> None:
@@ -1555,6 +1636,18 @@ def _hash(value: Any) -> str:
 
 def _is_name(value: Any) -> bool:
   return isinstance(value, str) and bool(value.strip())
+
+
+def _is_link(value: Any) -> bool:
+  if not _is_name(value) or not value.startswith(("https://", "http://")):
+    return False
+  try:
+    host = urlsplit(value).hostname
+  except ValueError:  # As for a bracket that is not closed.
+    return False
+  # urlsplit drops a tab or a line break, so the text itself is looked at.
+  authority = re.split(r"[/?#]", value.split("://", 1)[1], maxsplit=1)[0]
+  return bool(host) and not re.search(r"\s", authority)
 
 
 def _issue_id(fields: MatchingFields) -> str:

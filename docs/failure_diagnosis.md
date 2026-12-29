@@ -451,12 +451,17 @@ refused.
 | `event_id`, `issue_id`, `event_type` | a hash of the event, its issue, and `status` or `fix` |
 | `status`, `reason`, `decided_by`, `person_name`, `decided_at` | a status event; null for a fix |
 | `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event |
-| `created_at` | when the row was written |
+| `created_at` | when the call that wrote the row was made |
 
 - **Which status counts.** The one with the latest `decided_at`, which
   defaults to the time of the call. On equal times it is the first of `open`,
-  `in_progress`, `resolved` and `not_an_issue`, whichever was stored first. So
-  a tie never hides an issue. To correct a decision, record a later one.
+  `in_progress`, `resolved` and `not_an_issue`, regardless of which was stored
+  first. So a tie never hides an issue. To correct a decision, record a later
+  one.
+- **Whose clock.** The time of the call is read from the computer that makes
+  it, not from BigQuery. If the clocks of two computers differ, the earlier of
+  two decisions can count as the latest. Pass `decided_at` from one clock when
+  the order matters.
 - **The same event twice.** An event is the same when all its values are,
   `decided_at` or `deployed_at` included. Recording it again writes nothing.
   Two calls at the same moment can each store a row, and it still counts once.
@@ -464,21 +469,25 @@ refused.
   decision of its own.
 - **Several fixes.** An issue can have many, and `deployment` selects one. A
   second fix of the issue under the same name is refused if any value differs.
-  If two such calls run at the same moment, `list_issues` shows the one stored
-  first. One deployment can fix several issues.
+  If two such calls run at the same moment, both can be stored. `list_issues`
+  then shows the one with the earlier `created_at`, which is also the time of
+  the call. One deployment can fix several issues.
 - **A fix does not change the status.** Nothing is closed or reopened for you.
 - **What is refused.** An issue ID that `create_issue` did not store, a blank
   reason, a status that is not in the table above, a time without a time zone,
-  and a time in the future.
+  a time in the future, and a `url` that is not an `https://` or `http://` link
+  with a host.
 - **Names.** `person_name` is never read from credentials. BigQuery's own job
   history still shows which account ran a query. `reason` is stored as given.
 - **An older view.** If `agent_issues_summary` was created before it had a
   `status`, both functions log a warning and leave it as it is. `list_issues`
   doesn't read the view, so it shows the status either way.
-- **What it sends.** `list_issues` sends one query. If the dataset has no
-  `agent_issue_events` yet, it creates that table and asks again, which needs
-  the right to create tables. The other two first create what is missing and
-  look up the view's columns, and then send one `INSERT`.
+- **What it sends.** `list_issues` only reads, so it needs no right to create
+  tables. It sends one query. If the dataset has no `agent_issue_events` yet,
+  it sends a second one without that table, and every issue is `open` and has
+  no fix. The other two first create what is missing and look up the view's
+  columns, and then send one `INSERT`. If that adds no row, they ask why, and
+  try once more if the issue was created in the meantime.
   The tables have no partitions, so each query reads the columns it needs in
   full.
 
@@ -645,7 +654,8 @@ the same figures with the issue IDs.
   ranking, so run it again later. Issues without a failure in the period are
   not listed.
 - **Issues.** A session belongs to the issue of its newest diagnosis, as in
-  `agent_issues_summary`, so it counts for one issue at most.
+  `agent_issues_summary`, so it counts for one issue at most. The status plays
+  no part: issues marked `not_an_issue` are ranked too.
 - **Rejected rows.** `basis` is anything but `observed` or `projected`, or
   `happened` is null.
 - **Unclear rows.** The row fits several diagnosed sessions, such as two

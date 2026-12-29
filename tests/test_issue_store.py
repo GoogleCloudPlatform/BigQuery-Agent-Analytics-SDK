@@ -95,6 +95,14 @@ def _with_times(row):
   return row
 
 
+def _not_found(table):
+  """The message of a query's NotFound, with what the client adds to it."""
+  return (
+      f"Not found: Table {table} was not found in location US"
+      "\n\nLocation: US\nJob ID: 216488b2\n"
+  )
+
+
 class FakeBigQuery:
   """The three BigQuery client methods the store uses, over SQLite."""
 
@@ -104,10 +112,13 @@ class FakeBigQuery:
     self.queries = []
     self.inserts = []
     self.insert_errors = []
+    # Called with each statement before it runs, as another writer would be.
+    self.before = lambda sql: None
     # What the dataset gives its new tables: "und:ci" is NOCASE in SQLite.
     self.default_collation = ""
 
   def query(self, sql, job_config=None):
+    self.before(sql)
     self.queries.append((sql, job_config))
     parameters = {
         p.name: _micros(p.value) if p.type_ == "TIMESTAMP" else p.value
@@ -125,13 +136,24 @@ class FakeBigQuery:
       cursor = self.db.execute(sql, parameters)
     except sqlite3.OperationalError as error:
       if "no such table" in str(error):
-        raise NotFound(str(error)) from error
+        raise NotFound(self._not_found(sql)) from error
       raise
     # The store asks for no order, so it must not rely on SQLite's.
     found = [_bigquery_row(_with_times(row)) for row in cursor][::-1]
     return SimpleNamespace(
         result=lambda: iter(found), num_dml_affected_rows=cursor.rowcount
     )
+
+  def tables(self):
+    found = self.db.execute("SELECT name FROM sqlite_master ORDER BY name")
+    return [row["name"].rsplit(".", 1)[1] for row in found]
+
+  def _not_found(self, sql):
+    """BigQuery's words for the first missing table by name, not by place."""
+    paths = set(re.findall(r"`([^`]+)`", sql))
+    known = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master")}
+    dataset, table = min(paths - known).rsplit(".", 1)
+    return _not_found(f"{dataset.replace('.', ':')}.{table}")
 
   def insert_rows_json(self, table, rows, row_ids=None):
     self.inserts.append((table, rows, row_ids))
@@ -2921,6 +2943,13 @@ class TestIssueStatus:
     times = [e["decided_at"] for e in _events(bq)]
     assert times == [_micros(DAY_1), _micros(DAY_1 + HOUR)]
 
+  def test_the_ranking_keeps_an_issue_that_is_not_one(self, bq, client):
+    record_diagnoses(client, [_session("f1")])
+    fetch = create_issue(client, FETCH, title="Fetch")
+    set_issue_status(client, fetch, "not_an_issue", reason="A test site.")
+    ranking = _rank(bq, client, _outcome("f1"))
+    assert [issue.issue_id for issue in ranking.issues] == [fetch]
+
   def test_events_of_another_issue_are_not_counted(self, bq, client, fetch):
     search = create_issue(client, SEARCH)
     set_issue_status(client, search, "not_an_issue", reason="a")
@@ -3013,6 +3042,32 @@ class TestFixes:
     _fix(client, search, **change)
     assert [len(i.fixes) for i in list_issues(client)] == [1, 1]
 
+  @pytest.mark.parametrize(
+      "url",
+      ["http://git.acme.example/7", "http://git/7", "https://[::1]:8443/7"],
+  )
+  def test_a_link_can_be_http_and_have_any_host(self, client, fetch, url):
+    _fix(client, fetch, url=url)
+    (issue,) = list_issues(client)
+    assert [fix.url for fix in issue.fixes] == [url]
+
+  @pytest.mark.parametrize("swapped", [False, True])
+  def test_of_two_fixes_at_one_time_the_lower_event_id_counts(
+      self, bq, client, fetch, swapped
+  ):
+    numbers = (8, 7) if swapped else (7, 8)
+    for number in numbers:
+      _fix(client, fetch, url=f"{PULL}{number}", deployment=f"d{number}")
+    # Both calls passed NOT EXISTS, with one time on their clocks.
+    table = "`test-project.analytics.agent_issue_events`"
+    bq.db.execute(
+        f"UPDATE {table} SET deployment = 'march-2', created_at = 0,"
+        " event_id = CASE change_url WHEN ? THEN 'v1:b' ELSE 'v1:a' END",
+        (f"{PULL}7",),
+    )
+    (issue,) = list_issues(client)
+    assert [fix.url for fix in issue.fixes] == [f"{PULL}8"]
+
   @pytest.mark.parametrize("swapped", [False, True])
   def test_of_two_writers_at_once_the_first_counts(
       self, bq, client, fetch, swapped
@@ -3037,6 +3092,16 @@ class TestFixes:
           (ValueError, "url must", {"url": "#7"}),
           (ValueError, "url must", {"url": "javascript:alert(1)"}),
           (ValueError, "url must", {"url": None}),
+          (ValueError, "url must", {"url": "https://"}),
+          (ValueError, "url must", {"url": "http://   "}),
+          (ValueError, "url must", {"url": "https:///acme/pull/7"}),
+          (ValueError, "url must", {"url": "https://:443/pull/7"}),
+          (ValueError, "url must", {"url": "https://?pull=7"}),
+          (ValueError, "url must", {"url": "https://git hub.com/pull/7"}),
+          (ValueError, "url must", {"url": "https://git\thub.com/pull/7"}),
+          (ValueError, "url must", {"url": "https://github.com\n/pull/7"}),
+          (ValueError, "url must", {"url": "https://[::1/pull/7"}),
+          (ValueError, "url must", {"url": "ftp://acme.example/7"}),
           (ValueError, "deployment must", {"deployment": " "}),
           (ValueError, "deployment must", {"deployment": None}),
           (ValueError, "agent_version must", {"agent_version": ""}),
@@ -3110,10 +3175,147 @@ class TestListIssues:
       list_issues(client, include_not_an_issue=value)
     assert bq.queries == []
 
-  def test_another_missing_table_is_an_error(self, bq, client):
-    with pytest.raises(NotFound, match="no such table"):
+  @pytest.mark.parametrize(
+      "present",
+      [
+          (),
+          ("_EVIDENCE_DDL",),
+          ("_ISSUES_DDL",),
+          ("_EVENTS_DDL",),
+          ("_EVENTS_DDL", "_EVIDENCE_DDL"),
+          ("_EVENTS_DDL", "_ISSUES_DDL"),
+      ],
+  )
+  def test_another_missing_table_is_an_error(self, bq, client, present):
+    """With or without the events table, which BigQuery can name first."""
+    for name in present:
+      issue_store._run(client, getattr(issue_store, name))
+    before = bq.tables()
+    bq.queries.clear()
+    with pytest.raises(NotFound, match="agent_issue(s|_evidence) was not"):
       list_issues(client)
-    assert len(bq.queries) == 1
+    assert bq.tables() == before
+    assert all(sql.startswith("WITH ") for sql, _ in bq.queries)
+    assert len(bq.queries) == (1 if "_EVENTS_DDL" in present else 2)
+
+  @pytest.mark.parametrize(
+      ("project", "dataset"),
+      [
+          ("test-project", "analytics"),
+          ("example.com:test-project", "analytics"),
+          ("agent-issue-events", "agent_issue_events"),
+      ],
+  )
+  @pytest.mark.parametrize("separator", [":", "."])
+  @pytest.mark.parametrize("wrap", ["{}", "404 {} in location US", "{}\n\nx"])
+  def test_only_the_missing_events_table_is_done_without(
+      self, bq, project, dataset, separator, wrap
+  ):
+    store = SimpleNamespace(
+        project_id=project, dataset_id=dataset, bq_client=bq
+    )
+    path = f"{project}{separator}{dataset}."
+    message = wrap.format(f"Not found: Table {path}%s was not found")
+    # Some versions of the client add the query, which names all the tables.
+    query = issue_store._LIST_ISSUES_SQL.format(
+        project=project, dataset=dataset
+    )
+
+    def answer(table):
+      calls = []
+
+      def fail(sql, job_config=None):
+        calls.append(sql)
+        if len(calls) == 1:
+          raise NotFound(f"{message % table}\n{query}")
+        return SimpleNamespace(result=lambda: iter(()))
+
+      bq.query = fail
+      return calls
+
+    calls = answer("agent_issue_events")
+    assert list_issues(store) == ()
+    assert len(calls) == 2
+    assert f"`{project}.{dataset}.agent_issue_events`" not in calls[1]
+    for other in (
+        "agent_issues",
+        "agent_issue_evidence",
+        "agent_issue_events2",
+    ):
+      calls = answer(other)
+      with pytest.raises(NotFound, match=other):
+        list_issues(store)
+      assert len(calls) == 1
+
+  @pytest.mark.parametrize(
+      "message",
+      [
+          "Not found: Dataset test-project:agent_issue_events was not found",
+          "Not found: Table other:analytics.agent_issue_events was not found",
+          "Not found: Table test-project:b.agent_issue_events was not found",
+          "Not found: Job test-project:US.agent_issue_events",
+      ],
+  )
+  def test_another_resource_of_that_name_is_an_error(self, bq, client, message):
+    calls = []
+
+    def fail(sql, job_config=None):
+      calls.append(sql)
+      raise NotFound(message)
+
+    bq.query = fail
+    with pytest.raises(NotFound):
+      list_issues(client)
+    assert len(calls) == 1
+
+  def test_a_dot_in_the_project_is_only_a_dot(self, bq):
+    store = SimpleNamespace(
+        project_id="example.com:p", dataset_id="analytics", bq_client=bq
+    )
+    calls = []
+
+    def fail(sql, job_config=None):
+      calls.append(sql)
+      raise NotFound(_not_found("exampleXcom:p:analytics.agent_issue_events"))
+
+    bq.query = fail
+    with pytest.raises(NotFound, match="exampleXcom"):
+      list_issues(store)
+    assert len(calls) == 1
+
+  def test_both_queries_have_the_same_columns(self, bq, client, fetch):
+    """The parts without the table have its columns, in order and by type."""
+    names = []
+    for sql in (
+        issue_store._LIST_ISSUES_SQL,
+        issue_store._LIST_WITHOUT_EVENTS_SQL,
+    ):
+      parameter = bigquery.ScalarQueryParameter(
+          "include_not_an_issue", "BOOL", True
+      )
+      (row,) = issue_store._run(client, sql, [parameter]).result()
+      assert (row["status"], row["deployment"]) == ("open", None)
+      names.append(list(row.keys()))
+    assert names[0] == names[1]
+    assert names[0][-5:] == [
+        "status",
+        "change_url",
+        "deployment",
+        "deployed_at",
+        "agent_version",
+    ]
+    # SQLite has no types to compare, so they are read from the statements.
+    types = dict(
+        re.findall(r"(\w+) (STRING|TIMESTAMP)", issue_store._EVENTS_DDL)
+    )
+    parts = issue_store._NO_EVENTS_CTES.split("ranked_fixes AS")
+    real = (issue_store._RANKED_STATUSES_CTE, issue_store._RANKED_FIXES_CTE)
+    for part, cte in zip(parts, real):
+      casts = re.findall(r"CAST\(NULL AS (\w+)\) AS (\w+)", part)
+      assert casts and all(types[name] == kind for kind, name in casts)
+      wanted = re.findall(r"^    (?:.* AS )?(\w+),?$", cte, re.M)
+      given = re.findall(r"^    .* AS (\w+),?$", part, re.M)
+      assert given == wanted
 
 
 def _old_view():
@@ -3152,9 +3354,18 @@ class TestUpgrade:
     for _ in range(2):
       (issue,) = list_issues(client)
       assert (issue.status, issue.session_count) == ("open", 1)
-    created = [sql for sql, _ in bq.queries if sql.startswith("CREATE")]
-    (sql,) = created
-    assert "agent_issue_events" in sql
+    # It asks again without the table, and creates nothing.
+    assert [sql.split()[0] for sql, _ in bq.queries] == ["WITH"] * 4
+    assert "agent_issue_events" not in bq.tables()
+
+  def test_the_list_is_the_same_once_the_table_exists(
+      self, bq, client, issue_id
+  ):
+    before = list_issues(client)
+    assert [i.issue_id for i in before] == [issue_id]
+    assert before == list_issues(client, include_not_an_issue=True)
+    issue_store._run(client, issue_store._EVENTS_DDL)
+    assert list_issues(client) == before
 
   def test_an_old_view_is_reported_and_left_alone(
       self, bq, client, issue_id, caplog
@@ -3180,7 +3391,115 @@ class TestUpgrade:
     assert caplog.records == []
 
 
+def _affected(bq, *counts):
+  """Makes the client report these numbers for the next event inserts."""
+  query, counts = bq.query, list(counts)
+
+  def reported(sql, job_config=None):
+    job = query(sql, job_config)
+    if _is_event_insert(sql) and counts:
+      job.num_dml_affected_rows = counts.pop(0)
+    return job
+
+  bq.query = reported
+
+
+def _is_event_insert(sql):
+  return sql.startswith("INSERT") and "agent_issue_events` (" in sql
+
+
+def _sent(bq):
+  """The kinds of statement sent after the tables were created."""
+  return [
+      "insert" if _is_event_insert(sql) else "ask"
+      for sql, _ in bq.queries
+      if not sql.startswith("CREATE")
+  ]
+
+
+_WRITES = [
+    lambda client, issue_id: set_issue_status(
+        client, issue_id, "in_progress", reason="a", decided_at=DAY_1
+    ),
+    _fix,
+]
+
+
+@pytest.mark.parametrize("write", _WRITES, ids=["status", "fix"])
+class TestWritersAtOnce:
+
+  def test_an_event_that_is_new_takes_one_insert(
+      self, bq, client, fetch, write
+  ):
+    bq.queries.clear()
+    write(client, fetch)
+    assert _sent(bq) == ["insert"]
+    bq.queries.clear()
+    write(client, fetch)
+    assert _sent(bq) == ["insert", "ask"]
+    assert len(_events(bq)) == 1
+
+  def test_an_issue_created_after_the_insert(self, bq, client, write):
+    """The insert finds no issue, and the next statement finds one."""
+    issue_id = issue_store._issue_id(FETCH)
+
+    def create_first(sql):
+      if sql.startswith("SELECT"):
+        bq.before = lambda sql: None
+        sent = list(bq.queries)
+        create_issue(client, FETCH)
+        bq.queries[:] = sent
+
+    bq.before = create_first
+    write(client, issue_id)
+    assert _sent(bq) == ["insert", "ask", "insert"]
+    (event,) = _events(bq)
+    assert event["issue_id"] == issue_id
+
+  def test_a_row_that_is_never_stored_is_an_error(
+      self, bq, client, fetch, write
+  ):
+    query = bq.query
+
+    def lose(sql, job_config=None):
+      job = query(sql, job_config)
+      if _is_event_insert(sql):
+        bq.db.execute("DELETE FROM `test-project.analytics.agent_issue_events`")
+        job.num_dml_affected_rows = 0
+      return job
+
+    bq.query = lose
+    bq.queries.clear()
+    with pytest.raises(RuntimeError, match="did not store.*repeat the call"):
+      write(client, fetch)
+    assert _sent(bq) == ["insert", "ask"] * 2
+
+  def test_no_count_is_not_taken_for_a_row(self, bq, client, fetch, write):
+    _affected(bq, None, None)
+    bq.queries.clear()
+    with pytest.raises(ValueError, match="'v1:0' does not exist"):
+      write(client, "v1:0")
+    assert _sent(bq) == ["insert", "ask"]
+    # Here the row was stored, so it is not added again.
+    bq.queries.clear()
+    write(client, fetch)
+    assert _sent(bq) == ["insert", "ask"]
+    assert len(_events(bq)) == 1
+
+
 class TestIssueEventStatements:
+
+  def test_the_question_has_its_own_parameters(self, bq, client, fetch):
+    _fix(client, fetch)
+    _fix(client, fetch)
+    sql, config = bq.queries[-1]
+    given = {p.name: (p.type_, p.value) for p in config.query_parameters}
+    assert given == {
+        "event_id": ("STRING", _events(bq)[0]["event_id"]),
+        "issue_id": ("STRING", fetch),
+        "deployment": ("STRING", "march-2"),
+    }
+    assert set(re.findall(r"@(\w+)", sql)) == set(given)
 
   def test_values_are_parameters_and_never_sql(self, bq, client, fetch):
     nasty = "x'; DROP TABLE `t`; -- {project} \\"
