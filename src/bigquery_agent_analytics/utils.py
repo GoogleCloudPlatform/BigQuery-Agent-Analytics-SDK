@@ -52,9 +52,10 @@ def _parse_json_from_text(text: str) -> Optional[dict[str, Any]]:
   except (json.JSONDecodeError, TypeError):
     pass
   except (ValueError, RecursionError):
-    # The text is JSON, but it holds an integer longer than Python's digit
-    # limit or is nested too deeply to decode. It isn't usable, and retrying
-    # from the first "{" could return just one element of it.
+    # Decoding hit an integer longer than Python's digit limit or nesting
+    # too deep to decode. The decoder raises these before it reaches the end,
+    # so the text may not even be valid JSON. Either way it isn't usable, and
+    # retrying from the first "{" could return just one element of it.
     return None
 
   # Try raw JSON extraction from the first object in surrounding prose.
