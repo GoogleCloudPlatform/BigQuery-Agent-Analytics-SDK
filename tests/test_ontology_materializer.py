@@ -1239,6 +1239,7 @@ class TestMaterialize:
           ),
           pytest.param(
               [
+                  None,
                   {"index": 0, "errors": [None, {}, {"message": "  "}]},
                   {
                       "index": 1,
@@ -1251,7 +1252,7 @@ class TestMaterialize:
                       ],
                   },
               ],
-              "2 row(s) rejected: invalid score Invalid value",
+              "3 row(s) rejected: invalid score Invalid value",
               id="skip_empty_and_malformed_errors",
           ),
           pytest.param(
@@ -1366,6 +1367,12 @@ class TestMaterialize:
             id="rejected_value_repeats_full_summary",
         ),
         pytest.param(
+            'Invalid integer value: "Too many errors encountered."',
+            "Processing aborted",
+            'Invalid integer value: "Too many errors encountered."',
+            id="rejected_value_repeats_legacy_summary",
+        ),
+        pytest.param(
             'Invalid value: "a. Please look into the errors[] collection for'
             ' more details. File: gs://b/f.json"',
             "Processing aborted",
@@ -1374,19 +1381,40 @@ class TestMaterialize:
             id="rejected_value_repeats_load_hint",
         ),
         pytest.param(
-            'Invalid value: "a. See the errors[] collection for the full list'
-            ' of column type mismatches. File: gs://b/f.json"',
-            "Processing aborted",
-            'Invalid value: "a. See the errors[] collection for the full list'
-            ' of column type mismatches. File: gs://b/f.json"',
-            id="rejected_value_repeats_query_hint",
-        ),
-        pytest.param(
             "Error while reading data, error message: JSON processing"
             " encountered too many errors, giving up. Rows: 1; errors: 1.",
             "No such field: score",
             "No such field: score",
             id="processing_summary",
+        ),
+        pytest.param(
+            "Too many errors encountered.",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary",
+        ),
+        pytest.param(
+            "Error while reading table: p.d.ext, error message: JSON table"
+            " encountered too many errors, giving up. Rows: 1; errors: 1."
+            " Please look into the errors[] collection for more details.",
+            "No such field: score",
+            "No such field: score",
+            id="summary_hint",
+        ),
+        pytest.param(
+            "Error while reading table: p.d.ext, error message: JSON table"
+            " encountered too many errors, giving up. Rows: 1; errors: 1."
+            " Please look into the errors[] collection for more details."
+            " File: gs://b/f.json",
+            "No such field: score",
+            "No such field: score",
+            id="summary_hint_with_file",
+        ),
+        pytest.param(
+            5,
+            "No such field: score",
+            "No such field: score",
+            id="non_string_top_message",
         ),
         pytest.param(
             "JSON table encountered too many errors",
@@ -1401,7 +1429,7 @@ def test_format_job_insert_error(message, other_message, expected):
       error_result={"message": message},
       errors=[{"message": other_message}],
   )
-  assert _format_insert_error(BadRequest(message), job) == expected
+  assert _format_insert_error(BadRequest(str(message)), job) == expected
 
 
 def test_format_job_insert_error_reads_details_for_empty_result():
@@ -1412,22 +1440,70 @@ def test_format_job_insert_error_reads_details_for_empty_result():
   )
 
 
+def test_format_job_insert_error_ignores_non_list_errors():
+  job = MagicMock(
+      error_result={"message": "JSON table encountered too many errors"},
+      errors=({"message": "No such field: score"},),
+  )
+  assert _format_insert_error(BadRequest("job failed"), job) == "400 job failed"
+
+
 @pytest.mark.parametrize(
-    "message", ["No access to target", "accessDenied: No access to target"]
+    "reason, location, message, expected",
+    [
+        (
+            "accessDenied",
+            "target",
+            "No access to target",
+            "accessDenied target No access to target",
+        ),
+        (
+            "accessDenied",
+            "target",
+            "accessDenied: No access to target",
+            "accessDenied target No access to target",
+        ),
+        ("accessDenied", "target", "accessDenied", "accessDenied target"),
+        (
+            "invalid",
+            "score",
+            "invalid value for field",
+            "invalid score invalid value for field",
+        ),
+        (
+            "r" * 600,
+            "score",
+            "Invalid value",
+            "r" * 64 + " score Invalid value",
+        ),
+        (
+            "invalid",
+            "l" * 600,
+            "Invalid value",
+            "invalid " + "l" * 128 + " Invalid value",
+        ),
+    ],
+    ids=[
+        "plain",
+        "reason_prefix",
+        "reason_only",
+        "leading_word",
+        "long_reason",
+        "long_location",
+    ],
 )
-def test_format_specific_job_error_with_metadata(message):
+def test_format_specific_job_error_with_metadata(
+    reason, location, message, expected
+):
   job = MagicMock(
       error_result={
-          "reason": "accessDenied",
-          "location": "target",
+          "reason": reason,
+          "location": location,
           "message": message,
       },
       errors=[{"reason": "stopped", "message": "Processing aborted"}],
   )
-  assert (
-      _format_insert_error(BadRequest(message), job)
-      == "accessDenied target No access to target"
-  )
+  assert _format_insert_error(BadRequest(message), job) == expected
 
 
 class TestBatchLoadStaging:
