@@ -40,8 +40,11 @@ def strip_markdown_fences(text: Optional[str]) -> Optional[str]:
   return text.strip()
 
 
-# How many "[" positions before the first "{" are tried as the start of a
-# JSON array. Keeps the scan linear on replies with many brackets in them.
+# How many "[" positions before the first "{" may fail to decode as the
+# start of a JSON array before the scan gives up. Only failures count: a
+# bracket that decodes moves the scan past everything it read, so those
+# can't make it rescan text, but each failure can. This keeps the scan close
+# to linear on replies with many unclosed brackets.
 _MAX_ARRAY_STARTS = 32
 
 
@@ -78,16 +81,16 @@ def _parse_json_from_text(text: str) -> Optional[Any]:
   # first array found is returned.
   end_of_scan = brace if brace != -1 else len(stripped)
   bracket = stripped.find("[", 0, end_of_scan)
-  tries = 0
-  while bracket != -1 and tries < _MAX_ARRAY_STARTS:
-    tries += 1
+  failed = 0
+  while bracket != -1 and failed < _MAX_ARRAY_STARTS:
     try:
       result, end = decoder.raw_decode(stripped, bracket)
     except json.JSONDecodeError:
+      failed += 1
       next_start = bracket + 1
     except (ValueError, RecursionError):
-      # Valid JSON that can't be decoded (see above): falling back to the
-      # first "{" would return just one element of it.
+      # Can't be decoded (see above): falling back to the first "{" could
+      # return just one element of it.
       return None
     else:
       if brace == -1 or end > brace:

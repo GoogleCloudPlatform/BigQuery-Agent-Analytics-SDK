@@ -157,9 +157,12 @@ async def test_llm_as_judge_keeps_score_when_justification_quotes_code():
         '["correctness"]',
         'Required ["correctness"]',
         "I cannot score this session, see step [2].",
+        "1",
+        "true",
+        '"correctness"',
     ],
 )
-async def test_llm_as_judge_treats_a_list_reply_as_unscored(text):
+async def test_llm_as_judge_treats_a_non_object_reply_as_unscored(text):
   judge = LLMAsJudge.correctness(threshold=0.5)
   with patch("google.genai.Client", return_value=_judge_genai(text)):
     score = await judge.evaluate_session(

@@ -137,7 +137,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handles it like any other unreadable reply (a score of 0, with the reply
   as feedback) instead of failing with a `TypeError`, and the
   `ML.GENERATE_TEXT` batch judge leaves that session unscored instead of
-  raising and sending the whole batch to the API fallback.
+  raising and sending the whole batch to the API fallback. The same goes
+  for a reply that is a single scalar, such as `1`, `true` or `"correctness"`.
+  This also changes one case that used to be scored: a single verdict
+  wrapped in an array after some text, such as
+  `Here is my evaluation: [{"correctness": 9, "justification": "ok"}]`,
+  used to score 0.9 from the array's first object. It now comes back as the
+  list and is treated like a bare `[{"correctness": 9}]` reply, which was
+  already left unscored (a score of 0 from `LLMAsJudge`).
 
 - **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
   facet parsing turned the field into a boolean with `bool()`, so the

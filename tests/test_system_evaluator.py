@@ -588,6 +588,9 @@ class TestParseJson:
           'Step [1]:\n```json\n{"score": 9}\n```',
           'Required ["score"]: {"score": 9}',
           '[1] [2] [3] {"score": 9}',
+          'Empty [] list: {"score": 9}',
+          # The bracket ends right where the object starts.
+          '[1]{"score": 9}',
       ],
   )
   def test_brackets_in_prose_before_an_object_are_skipped(self, text):
@@ -597,6 +600,22 @@ class TestParseJson:
   def test_array_after_a_bracket_that_is_not_json_comes_back_whole(self):
     text = 'Scores [see below]: [{"score": 1}, {"score": 2}]'
     assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_array_after_a_closed_bracket_comes_back_whole(self):
+    # The scan goes on past "[1]" to the array that holds the first "{".
+    text = 'Per [1]: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  @pytest.mark.parametrize("bracket", ["[1] ", "- [ ] checked\n"])
+  def test_array_after_many_closed_brackets_comes_back_whole(self, bracket):
+    # Brackets that decode don't count toward the limit on tries.
+    text = bracket * 40 + '[{"a": 1}, {"a": 2}]'
+    assert _parse_json_from_text(text) == [{"a": 1}, {"a": 2}]
+
+  def test_array_nested_too_deeply_after_prose_returns_none(self):
+    depth = 1_000_000
+    text = "Here: " + "[" * depth + "]" * depth
+    assert _parse_json_from_text(text) is None
 
   def test_array_after_a_brace_that_is_not_json_returns_none(self):
     # Unchanged: nothing after a "{" that doesn't parse is tried, since in
