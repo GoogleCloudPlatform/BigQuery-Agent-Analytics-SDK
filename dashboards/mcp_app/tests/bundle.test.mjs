@@ -44,28 +44,32 @@ test("the scope note can wrap at any width", () => {
     ["text-wrap", /^(?:wrap|balance|pretty|stable)$/i],
     ["text-wrap-mode", /^wrap$/i],
     ["flex-wrap", /^(?:wrap|wrap-reverse)$/i],
-    ["flex-flow", /^(?:(?:row|column)(?:-reverse)?\s+)?(?:wrap|wrap-reverse)$/i],
+    ["flex-flow", /^(?:(?:row|column)(?:-reverse)?\s+)?wrap(?:-reverse)?$|^wrap(?:-reverse)?\s+(?:row|column)(?:-reverse)?$/i],
     ["overflow-wrap", /^anywhere$/i],
     ["word-wrap", /^anywhere$/i],
     ["overflow", /^(?:visible|auto|scroll)(?:\s+(?:visible|auto|scroll))?$/i],
     ["overflow-x", /^(?:visible|auto|scroll)$/i],
+    ["overflow-inline", /^(?:visible|auto|scroll)$/i],
+    // Even initial resets flex-wrap to nowrap and overflow-wrap to normal.
+    ["all", /(?!)/],
   ]);
   for (const [, selector, rule] of rules) {
-    // Ignore commas and combinators inside functional pseudo-classes. The check below does
-    // not follow the note into :is() or :where(), so do not allow it there.
-    let subject = selector;
+    // Keep attribute-only compounds in place while hiding punctuation in attribute values.
+    let subject = selector.replace(/\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.|[^\]"'\\])*\]/g, "[]");
+    // Only :has() and an un-nested :not() can hide the note from the subject check.
     while (/\([^()]*\)/.test(subject)) {
-      subject = subject.replace(/(:(?:is|where))?\(([^()]*)\)/gi, (_, unwraps, args) => {
-        const hasNote = /[.#]scope-note(?![\w-])|@note/i.test(args);
-        if (unwraps) assert.ok(!hasNote, selector.trim());
-        // Keep a marker so an outer :is() or :where() still sees a nested note.
-        return hasNote ? "@note" : "";
+      subject = subject.replace(/(::?[\w-]+)?\(([^()]*)\)/g, (_, pseudo = "", args) => {
+        const nestedNote = args.includes("@note");
+        const hasNote = nestedNote || /[.#]scope-note(?![\w-])/i.test(args);
+        if (hasNote) assert.ok(!nestedNote && /^:(?:has|not)$/i.test(pseudo), selector.trim());
+        // Let an outer function see a nested note and keep pseudo-elements recognizable.
+        return pseudo + (hasNote ? "@note" : "");
       });
     }
     // Match the scope note itself and skip pseudo-elements.
     if (/[.#]scope-note(?![\w-])(?:(?!::|:(?:before|after|first-line|first-letter)(?![\w-]))[^,\s>+~])*(?=\s*(?:,|$))/i.test(subject)) {
       for (const [, property, value] of rule.matchAll(/(?:^|;)\s*([\w-]+)\s*:\s*([^;]+)/g)) {
-        const allowed = wrappingValues.get(property.toLowerCase());
+        const allowed = wrappingValues.get(property.toLowerCase().replace(/^-webkit-(?=flex-)/, ""));
         if (allowed) {
           assert.match(
             value.replace(/!\s*important\s*$/i, "").trim(),
