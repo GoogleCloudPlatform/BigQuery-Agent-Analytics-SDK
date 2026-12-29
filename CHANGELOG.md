@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Table output keeps line breaks in a value on its row (#1142)** —
+  `format_output(..., "table")` printed values as they were, so a value
+  with a line break split its row and the text after the break fell
+  under the first column; a tab shifted the columns after it. Table
+  cells now show `\n`, `\r` and `\t` as spaces.
+
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as
