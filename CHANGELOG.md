@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Status, "not an issue" and the shipped fix on each issue (#1003)** —
+  `issue_store.set_issue_status()` marks an issue `open`, `in_progress`,
+  `resolved` or `not_an_issue`, with a reason. `record_fix()` links the change
+  that fixed it, with the time it reached production and a name for that
+  deployment. Both only add rows to the new table `agent_issue_events`.
+  `agent_issues_summary` gains a `status` column and keeps every issue, while
+  `list_issues()` leaves out `not_an_issue` unless asked. A view that already
+  exists is not changed: drop it to get the column. See
+  `docs/failure_diagnosis.md`.
+
 - **Rank issues by business result (#1009)** —
   `issue_store.rank_issues_by_outcome()` joins the issues to your own table of
   session outcomes, such as lost orders, and ranks them by the sessions in
