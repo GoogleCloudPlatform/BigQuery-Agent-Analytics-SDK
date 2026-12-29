@@ -119,6 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
+  facet parsing turned the field into a boolean with `bool()`, so the
+  string `"false"` (or any other non-empty string or list, or a non-zero
+  number) in a model's text reply counted as a success in the insights
+  report. Now only a boolean or the string `"true"`/`"false"` (any case)
+  is read, and any other value falls back to the default, `false`.
+
 - **Insights text replies with null facet fields no longer raise (#1144)** —
   `parse_facet_response` raised on a reply whose `goal_categories`,
   `friction_types` or `agent_effectiveness` was `null` or the wrong type,
@@ -130,11 +137,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a non-finite or boolean `agent_effectiveness` (or one too big for a
   float) scores `5.0`.
 
+- **`Span.from_bigquery_row()` reads malformed text and latency columns
+  (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
+  `trace_id` (such as NaN) is now `None`, like the span IDs. A missing
+  `error_message` is `None` and any other non-string one becomes text (JSON
+  for a dict or list), so `Span.summary` no longer raises on it. An
+  `error_message` given as bytes that spell a missing value (such as `b""`
+  or `b"null"`) or as a masked NumPy value no longer sets `has_error`.
+  `latency_ms` given as JSON text that is not an object no longer raises: a
+  number is read as the total. `latency_ms` and `time_to_first_token_ms`
+  keep only finite numbers (a `Decimal` as a `float`); anything else, such
+  as NaN, infinity, a bool or text, is `None`.
+
+- **Ontology materialization reports insert failure reasons (#1164)** —
+  `TableStatus.insert_error` and window reports show why a table's insert
+  failed. EvalBench staging count errors name the staging table.
+
 - **Table output keeps line breaks in a value on its row (#1142)** —
   `format_output(..., "table")` printed values as they were, so a value
   with a line break split its row and the text after the break fell
   under the first column; a tab shifted the columns after it. Table
   cells now show `\n`, `\r` and `\t` as spaces.
+
+- **Table output keeps other line breaks, and line breaks in keys, on one
+  line (#1180)** — table cells now also show the other characters
+  `str.splitlines()` splits on (`\x0b`, `\x0c`, `\x1c`–`\x1e`, `\x85`,
+  `\u2028`, `\u2029`) as spaces. Column headers, the keys of a flat dict
+  and the items of a list of plain values now also show all of these,
+  including `\n`, `\r` and `\t`, as spaces. A list of dicts with
+  non-string keys (such as `[{1: 2}]`) now renders as a table instead of
+  raising a `TypeError`.
 
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
