@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check whether a fixed issue has stopped in production (#1006)** —
+  `issue_store.check_issue()` compares the checked sessions before a deployment
+  with those since, and answers `still_happening`, `not_enough_data` or
+  `stopped`. It shows both rates, how many sessions are needed at the earlier
+  rate, and the sessions that say nothing certain. An unfinished check, a
+  diagnosis that was not recorded or a changed judge never counts as good news.
+  It only reads. See `docs/failure_diagnosis.md`.
+
 - **Status, "not an issue" and the shipped fix on each issue (#1003)** —
   `issue_store.set_issue_status()` marks an issue `open`, `in_progress`,
   `resolved` or `not_an_issue`, with a reason. `record_fix()` links the change

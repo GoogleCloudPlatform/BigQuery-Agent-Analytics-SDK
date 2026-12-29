@@ -567,6 +567,78 @@ record it: the newer result replaces it.
 - **Table and view.** Each call creates them when they are missing and never
   changes them. Pass many sessions in one call rather than one at a time.
 
+## Check whether a fix worked
+
+A fix that is live is not yet a fix that works. "No new failures" can also mean
+little traffic, or a check that didn't run. `check_issue` compares the checked
+sessions before the deployment with those since:
+
+```python
+from bigquery_agent_analytics.issue_store import check_issue
+
+found = check_issue(client, issue_id, "support-2026-03-02")
+print(found.answer, found.reasons)
+print(found.summary())
+```
+
+It needs the fix from `record_fix`, and for every session both
+`record_checked_sessions` and, if it failed, `record_diagnoses`. It returns the
+first answer that applies:
+
+| `answer` | When |
+| --- | --- |
+| `still_happening` | a session failed with the issue after the deployment |
+| `not_enough_data` | one of the reasons below |
+| `stopped` | none of them |
+
+| In `reasons` | Meaning | What to do |
+| --- | --- | --- |
+| `no_baseline` | no session was checked before, or none had the issue | record older sessions, or raise `baseline_days` |
+| `too_few_sessions` | fewer than `sessions_needed` were checked since | wait, or check more sessions |
+| `checks_not_finished` | a session that failed since is `not_finished` | run its check again and record it |
+| `diagnoses_not_recorded` | a session is `failed_clear` since, without a `matchable` diagnosis | record the diagnosis |
+| `checks_changed` | a column in `changed` has more than one value | check the older sessions again with the new version |
+
+In this made-up example, 5 of 100 sessions had the issue before the fix:
+
+```text
+not_enough_data (too_few_sessions)
+Fix 'support-2026-03-02', deployed 2026-03-02T09:30:00+00:00
+Before: 5 of 100 checked sessions (5.0%)
+After: 0 of 40 checked sessions (0.0%); left out: 2 with an unclear cause
+Sessions needed after the fix: 59
+Stopped after a fix does not mean stopped by it.
+```
+
+- **How many are enough.** At 5%, 59 sessions in a row without the issue happen
+  by chance less than 5% of the time if nothing changed. At 1% it takes 299. At
+  20% it would take 14, but the minimum is 20. This says that you looked hard
+  enough, not that the fix worked with a chance of 95%. The earlier rate is
+  itself an estimate: after one failure in 20 sessions it is a rough one. It
+  also assumes that sessions fail independently of each other.
+- **Which sessions count.** Those of the issue's root agent, each once, by its
+  newest check. A rate is made of sessions that `passed` or are `failed_clear`,
+  so a clear failure with another issue counts as one without this issue.
+- **What is left out.** Sessions that are `failed_unclear`, `not_finished` or
+  `excluded`, or `failed_clear` without a stored diagnosis. They could have the
+  issue or say nothing about it, so they are shown apart. Look at the unclear
+  ones since the fix before you rely on `stopped`.
+- **Failures without a check.** Sessions with a diagnosis but no check are in no
+  rate, since nothing says how many clean ones there were beside them. One since
+  the deployment still means `still_happening`.
+- **Before or after.** A session with the issue counts by the time it failed, any
+  other by its `session_time`. One without a time is in neither period. If
+  the fix reached users step by step, take the time at which it had reached all
+  of them as `deployed_at`: failures in the old version would count against it.
+- **Several fixes.** `after` has no end, so a later fix is part of it. Check the
+  later one by its own name.
+- **Versions.** `rules_version`, `sdk_version`, `taxonomy_version` and
+  `judge_id` are compared over all finished checks of both periods. Name your
+  own check in `rules_version`: a change that has no name can't be seen.
+  `agent_version` is not compared, since a fix changes it.
+- **What it sends.** Two queries that only read. The issue's status stays as it
+  is.
+
 ## Rank issues by business result
 
 The failure that happens most often is not always the one that matters most.
