@@ -33,8 +33,11 @@ valid price returns a NULL cost with the status `no price set`.
 The expected results are only valid for the synthetic events, window, and prices
 in this directory.
 
-1. Load `synthetic_events.jsonl` into an empty `agent_events` table in a test
-   project. Load all of it: some rows fall outside the window on purpose.
+1. In a test project, create an empty `agent_events` table with the
+   [standard schema](../../docs/design.md#51-bigquery-table-schema-agent_events).
+   `attributes`, `content`, and `latency_ms` must be `JSON` columns, or the load
+   fails. Then load all of `synthetic_events.jsonl`: some rows fall outside the
+   window on purpose.
 2. Give the agent the window in `fixture`: 2026-01-01 up to, but not including,
    2026-01-04, in UTC. For `estimated_cost_by_model`, also give it the prices in
    `synthetic_value`.
@@ -63,9 +66,14 @@ time for each call. This follows
   They still count in `error_event_rate`, `top_error_tools`, and `daily_errors`.
 - **Thinking tokens are separate** from prompt plus completion tokens. The
   provider's total can include them, so the two totals can differ.
-- **Missing counts are reported as missing**, never as 0. A call that reports
-  only one of its prompt and completion counts is left out of both sums. A tool
-  call that took 0 ms is valid.
+- **Missing counts are reported as missing**, not as 0. If a producer logs 0
+  when usage is absent, the queries can't tell it from a real 0. A call that
+  reports only one of its prompt and completion counts is left out of both sums.
+  A tool call that took 0 ms is valid.
+- **A second final response can count as a second call.** This happens when a
+  producer logs it under a new `span_id`.
+- **Don't add up per-call results from adjacent windows.** A call that crosses
+  the boundary can be counted in both, or have its rows split between them.
 - **A streamed call that fails partway is not successful**, so it is left out of
   the latency questions. Its tokens still count.
 - **A resumed long-running tool counts once**, for its first run. The row logged
