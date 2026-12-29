@@ -14,6 +14,7 @@
 
 """Tests for BigQuery memory service."""
 
+import copy
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -893,10 +894,9 @@ class TestLLMModel:
     client = self._fake_genai("summary")
     episodes = self._numbered_episodes(3)
     expected_recent = list(episodes[2:])
-    # Saved before the call, so an in-place edit of the caller's list or of
-    # the episodes in it is caught below.
-    original = list(episodes)
-    original_messages = [e.user_message for e in episodes]
+    # A deep copy, so an in-place edit of the caller's list or of any field
+    # of the episodes in it is caught below.
+    original = copy.deepcopy(episodes)
     with patch("google.genai.Client", return_value=client):
       summary, recent = await ContextManager().summarize_old_context(
           episodes, preserve_recent=1
@@ -905,7 +905,6 @@ class TestLLMModel:
     assert recent == expected_recent
     # The caller's list and its episodes are left as they were.
     assert episodes == original
-    assert [e.user_message for e in episodes] == original_messages
     prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
     assert "User: message 0" in prompt
     assert "User: message 1" in prompt
