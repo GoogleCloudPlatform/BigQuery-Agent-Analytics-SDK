@@ -1309,6 +1309,26 @@ def test_legacy_demo_trace_explorer_masks_error_messages():
     )
 
 
+def test_legacy_demo_trace_explorer_dataframe_options():
+  app = ROOT / "dashboards/legacy_demo/app.py"
+  (dataframe,) = (
+      node
+      for node in ast.walk(ast.parse(app.read_text()))
+      if isinstance(node, ast.Call)
+      and ast.unparse(node.func) == "st.dataframe"
+      and node.args
+      and ast.unparse(node.args[0]) == "trace_detail"
+  )
+  options = {
+      keyword.arg: keyword.value.value
+      for keyword in dataframe.keywords
+      if isinstance(keyword.value, ast.Constant)
+  }
+  assert options.get("placeholder") == ""
+  assert options.get("width") == "stretch"
+  assert "use_container_width" not in options
+
+
 def assert_displayed_error_messages(sql, event_type, **columns):
   messages = ERROR_MESSAGES + REAL_ERROR_MESSAGES
   events = [
