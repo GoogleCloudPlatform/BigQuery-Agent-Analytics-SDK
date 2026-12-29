@@ -119,6 +119,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
+  It kept the end of the list, so with the newest-first episodes of
+  `get_session_context` it kept the oldest ones and summarized the most
+  recent. The input can now be in any order: a memory without a timestamp
+  (`None` or `NaT`) counts as oldest and a naive timestamp is read as UTC. The
+  kept memories stay in the order of the input, and the others are summarized
+  from oldest to newest.
+
 - **More judge replies are left unscored instead of failing or passing (#1188)** —
   on the `ML.GENERATE_TEXT` judge path, a reply that is valid JSON but not an
   object (`[9]`, `9`, `true`) or has a non-string `justification` raised and
