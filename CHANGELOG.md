@@ -167,6 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at `WARNING`, and the delay setting rejects boolean values. The call returns
   `False` if all attempts fail.
 
+- **Import-lock errors for `Concurrent conflicting update`** — when BigQuery
+  reports this error during publish, `EvalBenchRun.materialize()` raises the
+  import-lock `ValueError`. Native imports use the same publish code, and
+  native span-label sync includes the import-lock message in its
+  synchronization error for the same conflict. The importers surface these
+  errors without retrying the transaction.
+
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
   `trace_id` (such as NaN) is now `None`, like the span IDs. A missing
