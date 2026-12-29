@@ -164,6 +164,6 @@ Summary
   Max:  26.5s
 
   Per-agent latency (avg):
-    policy_agent                       5.2s  (n=6)
-    knowledge_supervisor               4.4s  (n=24)
+    knowledge_supervisor               4.2s  (n=25)
+    policy_agent                       3.9s  (n=8)
 ```
