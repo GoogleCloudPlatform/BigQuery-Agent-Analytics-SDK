@@ -1514,10 +1514,17 @@ def _is_events_table_missing(
 def _warn_of_old_summary(client: Client) -> None:
   """Say so when an earlier version created the view without a status.
 
-  The view is not replaced, because its definition may have been edited.
+  The view is not replaced, because its definition may have been edited. The
+  event does not depend on the view, so a failed look at it is only logged.
   """
   view = f"{client.project_id}.{client.dataset_id}.{SUMMARY_VIEW}"
-  columns = {field.name for field in client.bq_client.get_table(view).schema}
+  try:
+    columns = {field.name for field in client.bq_client.get_table(view).schema}
+  except gcp_exceptions.GoogleAPIError as error:
+    logger.warning(
+        "Could not check the columns of the view %s: %s", view, error
+    )
+    return
   if "status" not in columns:
     logger.warning(
         "The view %s was created by an earlier version and has no status"
@@ -1972,4 +1979,9 @@ def _session_time(facts: SessionFacts) -> Optional[datetime]:
 
 
 def _utc(value: datetime) -> str:
-  return value.astimezone(timezone.utc).isoformat()
+  """The time in UTC, to the microsecond, as BigQuery keeps it.
+
+  A pandas ``Timestamp`` is a datetime that can also hold nanoseconds.
+  """
+  value = value.astimezone(timezone.utc)
+  return datetime.combine(value.date(), value.time(), timezone.utc).isoformat()
