@@ -144,7 +144,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Here is my evaluation: [{"correctness": 9, "justification": "ok"}]`,
   used to score 0.9 from the array's first object. It now comes back as the
   list and is treated like a bare `[{"correctness": 9}]` reply, which was
-  already left unscored (a score of 0 from `LLMAsJudge`).
+  already left unscored (a score of 0 from `LLMAsJudge`). Elsewhere the same
+  reply shape now matches a bare array too: `parse_facet_response` returns a
+  default facet, and `PerformanceEvaluator._judge_scores` raises its
+  "must contain a JSON score object" error, so that rubric is reported as
+  failed.
 
 - **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
   facet parsing turned the field into a boolean with `bool()`, so the
