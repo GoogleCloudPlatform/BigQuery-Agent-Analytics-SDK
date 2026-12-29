@@ -1102,6 +1102,15 @@ class TestSummarizeOldContextOrder:
     assert recent == ["ancient"]
 
   @pytest.mark.asyncio
+  async def test_nat_counts_as_a_missing_timestamp(self):
+    pd = pytest.importorskip("pandas")
+    day1, day2 = self._days_ago(1, 2)
+    nat = self._episode("nat", pd.NaT)
+    old, recent = await self._summarize([day1, nat, day2], preserve_recent=2)
+    assert old == ["nat"]
+    assert recent == ["day1", "day2"]
+
+  @pytest.mark.asyncio
   async def test_naive_timestamps_are_compared_as_utc(self, monkeypatch):
     plus_two = timezone(timedelta(hours=2))
     memories = [
