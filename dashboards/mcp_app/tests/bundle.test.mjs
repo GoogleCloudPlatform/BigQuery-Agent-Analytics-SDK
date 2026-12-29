@@ -37,10 +37,43 @@ test("the scope note can wrap at any width", () => {
   const scope = rules.find(([, selector]) => selector.trim() === ".scope-note")?.[2] ?? "";
   assert.match(scope, /flex-wrap:\s*wrap;/);
   assert.match(scope, /overflow-wrap:\s*anywhere;/);
+  assert.match(scope, /(?:^|;)\s*white-space:\s*normal;/);
+  // Values that still let the note wrap. Anything else, including inherit and unset, fails.
+  const wrappingValues = new Map([
+    ["white-space", /^(?:normal|pre-wrap|pre-line|break-spaces)$/i],
+    ["text-wrap", /^(?:wrap|balance|pretty|stable)$/i],
+    ["text-wrap-mode", /^wrap$/i],
+    ["flex-wrap", /^(?:wrap|wrap-reverse)$/i],
+    ["flex-flow", /^(?:(?:row|column)(?:-reverse)?\s+)?(?:wrap|wrap-reverse)$/i],
+    ["overflow-wrap", /^anywhere$/i],
+    ["word-wrap", /^anywhere$/i],
+    ["overflow", /^(?:visible|auto|scroll)(?:\s+(?:visible|auto|scroll))?$/i],
+    ["overflow-x", /^(?:visible|auto|scroll)$/i],
+  ]);
   for (const [, selector, rule] of rules) {
-    // Match selectors that end on the scope note itself, including in lists.
-    if (/[.#]scope-note(?![\w-])[^,\s>+~]*(?=\s*(?:,|$))/.test(selector)) {
-      assert.doesNotMatch(rule, /(?:^|;)\s*(?:(?:white-space|text-wrap|flex-wrap)\s*:\s*nowrap|overflow-wrap\s*:\s*normal|overflow(?:-x)?\s*:\s*(?:hidden|clip))\b/i);
+    // Ignore commas and combinators inside functional pseudo-classes. The check below does
+    // not follow the note into :is() or :where(), so do not allow it there.
+    let subject = selector;
+    while (/\([^()]*\)/.test(subject)) {
+      subject = subject.replace(/(:(?:is|where))?\(([^()]*)\)/gi, (_, unwraps, args) => {
+        const hasNote = /[.#]scope-note(?![\w-])|@note/i.test(args);
+        if (unwraps) assert.ok(!hasNote, selector.trim());
+        // Keep a marker so an outer :is() or :where() still sees a nested note.
+        return hasNote ? "@note" : "";
+      });
+    }
+    // Match the scope note itself and skip pseudo-elements.
+    if (/[.#]scope-note(?![\w-])(?:(?!::|:(?:before|after|first-line|first-letter)(?![\w-]))[^,\s>+~])*(?=\s*(?:,|$))/i.test(subject)) {
+      for (const [, property, value] of rule.matchAll(/(?:^|;)\s*([\w-]+)\s*:\s*([^;]+)/g)) {
+        const allowed = wrappingValues.get(property.toLowerCase());
+        if (allowed) {
+          assert.match(
+            value.replace(/!\s*important\s*$/i, "").trim(),
+            allowed,
+            `${selector.trim()} { ${property}: ${value.trim()} }`,
+          );
+        }
+      }
     }
   }
   assert.match(css, /\.scope-note\s*>\s*\.pill,\s*\.scope-note\s*>\s*\.fresh\s*\{\s*white-space:\s*nowrap;\s*\}/);
