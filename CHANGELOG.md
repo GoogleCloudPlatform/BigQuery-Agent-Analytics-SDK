@@ -124,7 +124,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was a word, `null` or an integer too large for a float raised, and
   the run fell back to judging every session through the Gemini API, while
   a boolean or NaN was scored (as `0.1` or `nan`). Such a reply is now left
-  unscored.
+  unscored. A reply whose JSON holds an integer longer than Python's digit
+  limit still can't be parsed and falls back as before (#1179 covers that).
   `parse_classifications` in the categorical evaluator also reports a parse
   error, instead of raising, for an integer longer than Python's digit limit.
 

@@ -1000,6 +1000,37 @@ class TestAIGenerateJudge:
     assert by_session["s2"].scores == {"correctness": 0.9}
     assert report.aggregate_scores == {"correctness": 0.9}
 
+  @pytest.mark.parametrize(
+      "evaluation, expected",
+      [
+          ('{"correctness": "9"}', 0.9),
+          ('{"correctness": " 8.5 "}', 0.85),
+          ('{"correctness": "1e1"}', 1.0),
+      ],
+  )
+  def test_legacy_judge_scores_a_numeric_string(self, evaluation, expected):
+    # A score sent as a string that float() can read is still scored.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": evaluation, "gen_status": ""},
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    api_judge.assert_not_called()
+    assert report.details["execution_mode"] == "ml_generate_text"
+    assert report.session_scores[0].scores == {
+        "correctness": pytest.approx(expected)
+    }
+
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""
     mock_bq = _mock_bq_client()
