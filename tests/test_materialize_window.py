@@ -532,7 +532,10 @@ def _stub_bq_client(discovered_rows):
 
 
 @pytest.mark.parametrize("job_kind", ["load", "insert"])
-def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
+@pytest.mark.parametrize("location", ["score", None])
+def test_window_reports_specific_bigquery_job_error(
+    fixture_paths, job_kind, location
+):
   ontology_yaml, binding_yaml = fixture_paths
   now = _dt.datetime(2026, 5, 16, 12, tzinfo=_dt.timezone.utc)
   client = _stub_bq_client(
@@ -579,6 +582,9 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
         "query": {"query": f"INSERT INTO entity SELECT * FROM `{staging}`"}
     }
   top_error = {"reason": "invalid", "message": summary}
+  detail_error = {"reason": "invalid", "message": detail}
+  if location is not None:
+    detail_error["location"] = location
   job = job_cls.from_api_repr(
       {
           "jobReference": {"projectId": "test-proj", "jobId": "failed-job"},
@@ -593,7 +599,8 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
                       if job_kind == "load"
                       else summary,
                   },
-                  {"reason": "invalid", "location": "score", "message": detail},
+                  {"reason": "invalid", "message": "\x00\x1b"},
+                  detail_error,
                   {"reason": "invalid", "message": "Processing aborted"},
               ],
           },
@@ -602,7 +609,7 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
   )
   with pytest.raises(BadRequest) as exc:
     job.result()
-  assert str(exc.value).index(detail) >= 500
+  assert detail not in str(exc.value)[:500]
 
   if job_kind == "load":
     client.load_table_from_json.return_value = job
@@ -653,12 +660,13 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
     )
 
   (status,) = statuses
-  assert status.insert_error == detail
+  expected = f"invalid {location} {detail}" if location else f"invalid {detail}"
+  assert status.insert_error == expected
   report = json.loads(json.dumps(result.to_json()))
-  assert report["table_statuses"][status.table_ref]["insert_error"] == detail
+  assert report["table_statuses"][status.table_ref]["insert_error"] == expected
   (failure,) = report["failures"]
   assert failure["error_code"] == "materialization_failed"
-  assert detail in failure["error_detail"]
+  assert expected in failure["error_detail"]
 
 
 def test_merge_table_status_normalizes_empty_insert_errors():
