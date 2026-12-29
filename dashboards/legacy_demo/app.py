@@ -122,7 +122,7 @@ with tabs[0]:
     """, params=global_params)
     if not token_trend.empty:
         fig = px.area(token_trend, x="hour", y=["prompt", "completion"], title="Tokens over Time")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No token usage data found.")
 
@@ -156,7 +156,7 @@ with tabs[2]:
     """, params=global_params)
     if not err_data.empty:
         fig = px.bar(err_data, x="event_type", y="errors", color="event_family")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.success("No errors detected.")
 
@@ -170,7 +170,7 @@ with tabs[3]:
     """, params=global_params)
     if not multi_data.empty:
         fig = px.pie(multi_data, values='count', names='mime_type')
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No multimodal content found.")
 
