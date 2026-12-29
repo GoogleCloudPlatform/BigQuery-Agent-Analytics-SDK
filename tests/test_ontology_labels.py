@@ -194,7 +194,9 @@ class TestOntologyMaterializerLabels:
     )
     # Post-load: the DELETE runs (via _delete_for_sessions) and then
     # the INSERT INTO ... SELECT. Both should carry ontology-build.
-    for _sql, labels in _labels_per_call(mock_bq):
+    calls = _labels_per_call(mock_bq)
+    assert [sql.split()[0] for sql, _ in calls] == ["DELETE", "INSERT"]
+    for _sql, labels in calls:
       assert labels.get("sdk_feature") == "ontology-build"
 
 
