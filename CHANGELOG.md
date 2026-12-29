@@ -145,6 +145,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a non-finite or boolean `agent_effectiveness` (or one too big for a
   float) scores `5.0`.
 
+- **Context graph writes are published in one transaction (#1155, #1161, #1167, #1173)** —
+  replacing the business entities, decision points and candidates,
+  cross-links or decision edges of a set of sessions now either takes effect
+  completely or changes nothing. When BigQuery cancels the transaction
+  because of a concurrent update, the write is tried up to three times.
+  `ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
+  before the first retry and defaults to 60 seconds. The second wait has twice
+  the base delay, and jitter can add up to 50% to each wait. Each attempt
+  uses a fresh job config to avoid duplicate SDK label warnings. The call
+  returns `False` if all attempts fail.
+
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
   `trace_id` (such as NaN) is now `None`, like the span IDs. A missing

@@ -2394,6 +2394,13 @@ cgm = ContextGraphManager(
 | `client` | `bigquery.Client` | `None` | Injectable BQ client |
 | `location` | `str` | `"US"` | BigQuery location |
 
+`ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
+before the first publish retry after a concurrent update. It defaults to
+60 seconds. The second wait starts at twice that value, and jitter can add
+up to 50% to each wait. A call blocks for about 3 to 4.5 minutes in retry
+waits if it reaches the third attempt with the default setting. Use a smaller
+value to shorten the waits or `0` to retry immediately. The maximum is 300.
+
 ### End-to-End Pipeline
 
 Build the full Agent Context Graph in one call:
