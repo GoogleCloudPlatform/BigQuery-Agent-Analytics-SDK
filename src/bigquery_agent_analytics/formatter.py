@@ -107,9 +107,9 @@ def _cell(value: Any) -> str:
 
 
 def _key_label(key: Hashable) -> str:
-  # A str key, including a `(str, Enum)` or `StrEnum` member, shows its
-  # string value in both table shapes. Other keys, such as a plain `Enum`
-  # member, keep their `str()` form.
+  # A str key shows its string value in both table shapes, including a
+  # `(str, Enum)` member, whose `str()` is `Class.NAME`. Other keys, such as
+  # a plain `Enum` member, keep their `str()` form.
   return _cell(str.__str__(key) if isinstance(key, str) else key)
 
 
