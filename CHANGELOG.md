@@ -119,6 +119,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A judge reply with an unreadable score no longer fails the batch (#1184)** —
+  the `ML.GENERATE_TEXT` judge path read scores with `float()`, so a score
+  that was a word, `null` or an integer too large for a float raised, and
+  the run fell back to judging every session through the Gemini API, while
+  a boolean or NaN was scored (as `0.1` or `nan`). Such a reply is now left
+  unscored.
+  `parse_classifications` in the categorical evaluator also reports a parse
+  error, instead of raising, for an integer longer than Python's digit limit.
+
 - **Insights text replies with null facet fields no longer raise (#1144)** —
   `parse_facet_response` raised on a reply whose `goal_categories`,
   `friction_types` or `agent_effectiveness` was `null` or the wrong type,

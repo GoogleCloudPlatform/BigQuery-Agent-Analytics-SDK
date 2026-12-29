@@ -54,6 +54,7 @@ from datetime import timezone
 from enum import Enum
 import json
 import logging
+import math
 import re
 import time
 from typing import Any, Optional
@@ -807,6 +808,22 @@ class ErrorHistoryResult:
   max_bytes_billed: int
   summary: str
   error: Optional[str] = None
+
+
+def _judge_score(value: Any) -> Optional[float]:
+  """Reads a judge reply's score as a finite float, or None if it isn't one.
+
+  A boolean, a value ``float()`` can't read, an integer too large for a float
+  and NaN or infinity give None, so one bad reply is left unscored instead of
+  failing the whole batch.
+  """
+  if isinstance(value, bool):
+    return None
+  try:
+    raw = float(value)
+  except (TypeError, ValueError, OverflowError):
+    return None
+  return raw if math.isfinite(raw) else None
 
 
 class Client:
@@ -3298,12 +3315,14 @@ class Client:
 
       scores: dict[str, float] = {}
       if parsed and criterion.score_key in parsed:
-        raw = float(parsed[criterion.score_key])
-        scores[criterion.name] = raw / 10.0
+        raw = _judge_score(parsed[criterion.score_key])
+        if raw is not None:
+          scores[criterion.name] = raw / 10.0
       elif parsed:
         for k, v in parsed.items():
-          if isinstance(v, (int, float)):
-            scores[k] = float(v) / 10.0
+          raw = _judge_score(v) if isinstance(v, (int, float)) else None
+          if raw is not None:
+            scores[k] = raw / 10.0
 
       passed = bool(scores) and all(
           s >= criterion.threshold for s in scores.values()

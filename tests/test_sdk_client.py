@@ -952,6 +952,50 @@ class TestAIGenerateJudge:
     assert report.total_sessions == report.passed_sessions == 1
     assert report.aggregate_scores == {"correctness": 0.9}
 
+  @pytest.mark.parametrize(
+      "evaluation",
+      [
+          '{"correctness": %s}' % ("9" * 400),
+          '{"correctness": "nine"}',
+          '{"correctness": NaN}',
+          '{"correctness": true}',
+          '{"correctness": null}',
+          '{"correctness": Infinity}',
+          '{"other": %s}' % ("9" * 400),
+          '{"other": true}',
+          # The score key is there, so other keys are not read instead.
+          '{"correctness": "nine", "other": 9}',
+      ],
+  )
+  def test_legacy_judge_leaves_an_unreadable_score_unscored(self, evaluation):
+    # One reply with a score that isn't a finite number must not fail the
+    # whole batch, or be scored.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": evaluation, "gen_status": ""},
+        {
+            "session_id": "s2",
+            "evaluation": '{"correctness": 9}',
+            "gen_status": "",
+        },
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client.evaluate(LLMAsJudge.correctness())
+
+    assert report.details["execution_mode"] == "ml_generate_text"
+    by_session = {s.session_id: s for s in report.session_scores}
+    assert by_session["s1"].scores == {}
+    assert by_session["s1"].passed is False
+    assert by_session["s2"].scores == {"correctness": 0.9}
+    assert report.aggregate_scores == {"correctness": 0.9}
+
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""
     mock_bq = _mock_bq_client()
