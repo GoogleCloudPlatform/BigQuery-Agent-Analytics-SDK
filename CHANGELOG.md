@@ -126,6 +126,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested too deeply to decode. It now returns `None`, like any other reply
   without usable JSON.
 
+- **A JSON array after prose in a model reply now comes back whole
+  (#1194)** — when a reply had text before a JSON array, such as
+  `Here are the scores: [{...}, {...}]`, `_parse_json_from_text` returned
+  only the array's first object. It now returns the whole array, the same
+  as for a reply that is just the array. Brackets in the prose that end
+  before the first `{`, such as `[1]`, `tool_calls[0]` or `- [ ]`, are
+  skipped, so they can't hide the object after them. A judge reply that is a
+  list rather than an object no longer breaks the judges: `LLMAsJudge`
+  handles it like any other unreadable reply (a score of 0, with the reply
+  as feedback) instead of failing with a `TypeError`, and the
+  `ML.GENERATE_TEXT` batch judge leaves that session unscored instead of
+  raising and sending the whole batch to the API fallback.
+
 - **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
   facet parsing turned the field into a boolean with `bool()`, so the
   string `"false"` (or any other non-empty string or list, or a non-zero

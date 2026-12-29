@@ -570,6 +570,61 @@ class TestParseJson:
     result = _parse_json_from_text(text)
     assert result == {"score": 9, "justification": justification}
 
+  def test_array_after_prose_comes_back_whole(self):
+    text = 'Here are the scores: [{"score": 1}, {"score": 2}] Done.'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_object_after_a_bracket_that_is_not_json(self):
+    text = 'Scores [see below]: {"score": 9} Done.'
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          'Note [1]: {"score": 9}',
+          'The agent called tool_calls[0] correctly. {"score": 9}',
+          'Scale [1, 10]: {"score": 9}',
+          '- [ ] facts checked\n{"score": 9}',
+          'Step [1]:\n```json\n{"score": 9}\n```',
+          'Required ["score"]: {"score": 9}',
+          '[1] [2] [3] {"score": 9}',
+      ],
+  )
+  def test_brackets_in_prose_before_an_object_are_skipped(self, text):
+    # A JSON-looking bracket that ends before the object can't hide it.
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  def test_array_after_a_bracket_that_is_not_json_comes_back_whole(self):
+    text = 'Scores [see below]: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_array_after_a_brace_that_is_not_json_returns_none(self):
+    # Unchanged: nothing after a "{" that doesn't parse is tried, since in
+    # a cut-off reply that would return just a piece of it.
+    text = 'Note {format}: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) is None
+
+  def test_object_with_a_nested_array_after_prose(self):
+    text = 'Analysis: {"tags": ["a"], "score": 9}'
+    assert _parse_json_from_text(text) == {"tags": ["a"], "score": 9}
+
+  def test_array_after_prose_without_objects(self):
+    assert _parse_json_from_text("Scores: [1, 2, 3]") == [1, 2, 3]
+
+  def test_many_brackets_before_an_object(self):
+    # Only the first few "[" are tried, so this stays fast, and the object
+    # is still found.
+    text = "[x] " * 5000 + '{"score": 9}'
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  def test_array_after_prose_with_an_undecodable_element_returns_none(self):
+    # Not just the first object of the array.
+    text = (
+        'Here are the scores: [{"score": 1}, '
+        f'{{"score": {self._over_digit_limit()}}}]'
+    )
+    assert _parse_json_from_text(text) is None
+
   def test_empty_input(self):
     assert _parse_json_from_text("") is None
     assert _parse_json_from_text(None) is None

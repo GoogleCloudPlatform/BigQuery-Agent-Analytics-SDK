@@ -40,8 +40,18 @@ def strip_markdown_fences(text: Optional[str]) -> Optional[str]:
   return text.strip()
 
 
-def _parse_json_from_text(text: str) -> Optional[dict[str, Any]]:
-  """Extracts and parses JSON from LLM response text."""
+# How many "[" positions before the first "{" are tried as the start of a
+# JSON array. Keeps the scan linear on replies with many brackets in them.
+_MAX_ARRAY_STARTS = 32
+
+
+def _parse_json_from_text(text: str) -> Optional[Any]:
+  """Extracts and parses JSON from LLM response text.
+
+  Usually returns a dict, but can return a list (or another JSON value) when
+  that is what the reply holds, so callers that need an object must check
+  for a dict.
+  """
   if not text:
     return None
 
@@ -57,16 +67,41 @@ def _parse_json_from_text(text: str) -> Optional[dict[str, Any]]:
     # from the first "{" could return just one element of it.
     return None
 
-  # Try raw JSON extraction from the first object in surrounding prose.
-  if "{" in stripped:
+  # Try raw JSON extraction from surrounding prose.
+  decoder = json.JSONDecoder()
+  brace = stripped.find("{")
+  # A JSON array before the first "{" is returned only when it holds that
+  # "{", e.g. 'Here are the scores: [{...}, {...}]'. Brackets in the prose
+  # that end before it, like "[1]", "tool_calls[0]" or "- [ ]", are skipped
+  # so they can't hide the object that follows. With no "{" at all, the
+  # first array found is returned.
+  end_of_scan = brace if brace != -1 else len(stripped)
+  bracket = stripped.find("[", 0, end_of_scan)
+  tries = 0
+  while bracket != -1 and tries < _MAX_ARRAY_STARTS:
+    tries += 1
     try:
-      start = stripped.index("{")
-      result, _ = json.JSONDecoder().raw_decode(stripped[start:])
-      return result
+      result, end = decoder.raw_decode(stripped, bracket)
+    except json.JSONDecodeError:
+      next_start = bracket + 1
     except (ValueError, RecursionError):
-      pass
+      # Valid JSON that can't be decoded (see above): falling back to the
+      # first "{" would return just one element of it.
+      return None
+    else:
+      if brace == -1 or end > brace:
+        return result
+      next_start = end
+    bracket = stripped.find("[", next_start, end_of_scan)
 
-  return None
+  if brace == -1:
+    return None
+  try:
+    result, _ = decoder.raw_decode(stripped, brace)
+    return result
+  except (ValueError, RecursionError):
+    # Not JSON, or JSON that can't be decoded (see above).
+    return None
 
 
 def _extract_json_from_text(text: str) -> Optional[str]:

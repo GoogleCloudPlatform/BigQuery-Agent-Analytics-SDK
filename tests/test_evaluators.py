@@ -151,6 +151,29 @@ async def test_llm_as_judge_keeps_score_when_justification_quotes_code():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        '["correctness"]',
+        'Required ["correctness"]',
+        "I cannot score this session, see step [2].",
+    ],
+)
+async def test_llm_as_judge_treats_a_list_reply_as_unscored(text):
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  with patch("google.genai.Client", return_value=_judge_genai(text)):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert score.scores["correctness"] == 0.0
+  assert score.passed is False
+  # The reply itself is the feedback, not a TypeError message.
+  assert score.llm_feedback == f"correctness: {text}"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("text", [None, "", "  \n"])
 async def test_llm_as_judge_reports_an_empty_reply(text, caplog):
   """A reply with no text (e.g. thinking used up the output cap) is
