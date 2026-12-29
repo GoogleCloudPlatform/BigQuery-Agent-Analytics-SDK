@@ -719,6 +719,16 @@ class ContextManager:
     # Rough estimate: ~4 characters per token
     return text_length // 4 + 10
 
+  @staticmethod
+  def _recency_key(memory: Episode) -> float:
+    """Sort key by age: a missing timestamp is oldest, a naive one is UTC."""
+    timestamp = memory.timestamp
+    if timestamp is None or timestamp != timestamp:  # None, NaN, NaT
+      return -math.inf
+    if timestamp.utcoffset() is None:
+      timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.timestamp()
+
   async def summarize_old_context(
       self,
       memories: list[Episode],
@@ -726,21 +736,32 @@ class ContextManager:
   ) -> tuple[Optional[str], list[Episode]]:
     """Summarizes older context to save tokens.
 
+    The recent memories are chosen by timestamp, so ``memories`` can be in
+    any order, such as the newest-first order of ``get_session_context``. A
+    memory without a timestamp counts as older than any other, and a naive
+    timestamp is read as UTC. Among memories with the same timestamp, or
+    without one, those later in the list count as more recent.
+
     Args:
-        memories: List of memory episodes to process.
+        memories: List of memory episodes to process. It is not modified.
         preserve_recent: Number of recent memories to keep unsummarized.
 
     Returns:
-        Tuple of (summary string, recent memories to keep).
+        Tuple of (summary string, recent memories to keep). The recent
+        memories stay in the order they have in ``memories``; the older
+        ones are summarized from oldest to newest.
     """
     if len(memories) <= preserve_recent:
       return None, memories
 
-    # Split by index: memories[:-0] is empty, so preserve_recent=0 would
+    oldest_first = sorted(
+        range(len(memories)), key=lambda i: self._recency_key(memories[i])
+    )
+    # Split by index: oldest_first[:-0] is empty, so preserve_recent=0 would
     # summarize nothing and keep every memory.
     split = len(memories) - preserve_recent
-    old_memories = memories[:split]
-    recent_memories = memories[split:]
+    old_memories = [memories[i] for i in oldest_first[:split]]
+    recent_memories = [memories[i] for i in sorted(oldest_first[split:])]
 
     # Build text to summarize
     text_parts = []

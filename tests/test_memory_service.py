@@ -19,6 +19,8 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import logging
+import re
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -1052,3 +1054,175 @@ class TestLLMModel:
         )
     assert [r.name for r in caplog.records] == [memory_service.logger.name]
     assert "the reply hit max_output_tokens=2048" in caplog.text
+
+
+class TestSummarizeOldContextOrder:
+  """summarize_old_context picks the recent memories by timestamp."""
+
+  _NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+
+  @classmethod
+  def _episode(cls, name, timestamp):
+    return Episode(
+        session_id=name,
+        timestamp=timestamp,
+        user_message=f"<{name}>",
+        agent_response=None,
+    )
+
+  @classmethod
+  def _days_ago(cls, *days):
+    return [cls._episode(f"day{d}", cls._NOW - timedelta(days=d)) for d in days]
+
+  @staticmethod
+  async def _summarize(memories, preserve_recent):
+    """Returns the names in the prompt and the names kept, both in order."""
+    original = [copy.copy(m) for m in memories]
+    client = TestLLMModel._fake_genai("summary")
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          memories, preserve_recent=preserve_recent
+      )
+    assert summary == "summary"
+    # The caller's list and its episodes are left as they were.
+    # Comparing the fields as dicts also accepts an unchanged NaN or NaT.
+    assert [vars(m) for m in memories] == [vars(m) for m in original]
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    return re.findall(r"User: <(\w+)>", prompt), [m.session_id for m in recent]
+
+  @pytest.mark.asyncio
+  async def test_session_context_keeps_the_newest_episodes(self):
+    # The query returns the newest events first.
+    rows = [
+        {
+            "session_id": f"day{d}",
+            "event_type": "USER_MESSAGE_RECEIVED",
+            "timestamp": self._NOW - timedelta(days=d),
+            "content_summary": f"<day{d}>",
+        }
+        for d in (1, 2, 3, 4, 5)
+    ]
+    mock_client = MagicMock()
+    mock_client.query.return_value.result.return_value = rows
+    service = BigQueryMemoryService("project", "dataset", client=mock_client)
+    episodes = await service.get_session_context(
+        user_id="user", current_session_id="current"
+    )
+
+    old, recent = await self._summarize(episodes, preserve_recent=2)
+
+    assert old == ["day5", "day4", "day3"]
+    assert recent == ["day1", "day2"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "days, expected_recent",
+      [
+          ((5, 4, 3, 2, 1), ["day2", "day1"]),
+          ((3, 1, 5, 2, 4), ["day1", "day2"]),
+          ((3, 2, 5, 1, 4), ["day2", "day1"]),
+      ],
+  )
+  async def test_any_input_order(self, days, expected_recent):
+    old, recent = await self._summarize(self._days_ago(*days), 2)
+    assert old == ["day5", "day4", "day3"]
+    # The kept memories stay in the order of the input.
+    assert recent == expected_recent
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("preserve_recent", [0, -2])
+  async def test_preserve_none_summarizes_from_oldest_to_newest(
+      self, preserve_recent
+  ):
+    old, recent = await self._summarize(
+        self._days_ago(1, 2, 3), preserve_recent
+    )
+    assert old == ["day3", "day2", "day1"]
+    assert recent == []
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("preserve_recent", [3, 5])
+  async def test_short_list_is_returned_in_input_order(self, preserve_recent):
+    episodes = self._days_ago(1, 3, 2)
+    summary, recent = await ContextManager().summarize_old_context(
+        episodes, preserve_recent=preserve_recent
+    )
+    assert summary is None
+    assert [m.session_id for m in recent] == ["day1", "day3", "day2"]
+
+  @pytest.mark.asyncio
+  async def test_missing_timestamps_count_as_oldest(self):
+    day1, day2 = self._days_ago(1, 2)
+    missing_a = self._episode("missing_a", None)
+    missing_b = self._episode("missing_b", None)
+    memories = [day1, missing_a, day2, missing_b]
+
+    old, recent = await self._summarize(memories, preserve_recent=2)
+    assert old == ["missing_a", "missing_b"]
+    assert recent == ["day1", "day2"]
+
+    # Among themselves, the later one in the list is the more recent.
+    old, recent = await self._summarize(memories, preserve_recent=3)
+    assert old == ["missing_a"]
+    assert recent == ["day1", "day2", "missing_b"]
+
+    # Even a date before 1970 is more recent than a missing one.
+    ancient = self._episode("ancient", datetime(1, 1, 1, tzinfo=timezone.utc))
+    old, recent = await self._summarize([ancient, missing_a, missing_b], 1)
+    assert old == ["missing_a", "missing_b"]
+    assert recent == ["ancient"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("missing", ["NaN", "NaT"])
+  async def test_nan_and_nat_count_as_missing_timestamps(self, missing):
+    if missing == "NaT":
+      value = pytest.importorskip("pandas").NaT
+    else:
+      value = float("nan")
+    day1, day2 = self._days_ago(1, 2)
+    undated = self._episode("undated", value)
+    old, recent = await self._summarize(
+        [day1, undated, day2], preserve_recent=2
+    )
+    assert old == ["undated"]
+    assert recent == ["day1", "day2"]
+
+  @pytest.mark.asyncio
+  async def test_naive_timestamps_are_compared_as_utc(self, monkeypatch):
+    plus_two = timezone(timedelta(hours=2))
+    memories = [
+        self._episode("utc_12h", self._NOW),
+        self._episode("naive_11h", datetime(2026, 12, 20, 11, 0)),
+        # 10:30 UTC, although its wall time is the latest.
+        self._episode(
+            "utc_10h30", datetime(2026, 12, 20, 12, 30, tzinfo=plus_two)
+        ),
+        self._episode("naive_10h", datetime(2026, 12, 20, 10, 0)),
+    ]
+    # On a UTC machine, a naive timestamp read as local time would go unnoticed.
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    if hasattr(time, "tzset"):
+      time.tzset()
+    try:
+      old, recent = await self._summarize(memories, preserve_recent=2)
+    finally:
+      monkeypatch.undo()
+      if hasattr(time, "tzset"):
+        time.tzset()
+    assert old == ["naive_10h", "utc_10h30"]
+    assert recent == ["utc_12h", "naive_11h"]
+
+  @pytest.mark.asyncio
+  async def test_equal_timestamps_keep_the_order_of_the_list(self):
+    day2 = self._NOW - timedelta(days=2)
+    tied = [self._episode(name, day2) for name in ("a", "b", "c")]
+    (day1,) = self._days_ago(1)
+    (day3,) = self._days_ago(3)
+
+    old, recent = await self._summarize([day1, *tied, day3], 2)
+    assert old == ["day3", "a", "b"]
+    assert recent == ["day1", "c"]
+
+    old, recent = await self._summarize([day3, *tied, day1], 2)
+    assert old == ["day3", "a", "b"]
+    assert recent == ["c", "day1"]
