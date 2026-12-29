@@ -119,10 +119,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
+  It kept the end of the list, so with the newest-first episodes of
+  `get_session_context` it kept the oldest ones and summarized the most
+  recent. The input can now be in any order: a memory without a timestamp
+  (`None` or `NaT`) counts as oldest and a naive timestamp is read as UTC. The
+  kept memories stay in the order of the input, and the others are summarized
+  from oldest to newest.
+
 - **Reading JSON from a model reply no longer raises on huge numbers or deep
   nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
   performance judge use to read model replies, raised `ValueError` on a
-  reply with an integer longer than 4,300 digits and `RecursionError` on one
+  reply with an integer longer than Python's integer string conversion limit
+  (4,300 digits by default; it can be changed with `sys.set_int_max_str_digits`
+  or `PYTHONINTMAXSTRDIGITS`) and `RecursionError` on one
   nested too deeply to decode. It now returns `None`, like any other reply
   without usable JSON.
 
@@ -167,6 +177,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fall back to the defaults: list fields keep only their string items,
   and a non-finite or boolean `agent_effectiveness` (or one too big for a
   float) scores `5.0`.
+
+- **Context graph writes are published in one transaction (#1155, #1161, #1167, #1173)** —
+  replacing the business entities, decision points and candidates,
+  cross-links or decision edges of a set of sessions now either takes effect
+  completely or changes nothing. When BigQuery cancels the transaction
+  because of a concurrent update, the write is tried up to three times.
+  `ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
+  before the first retry and defaults to 60 seconds. The second wait has twice
+  the base delay, and jitter can add up to 50% to each wait. Each attempt
+  uses a fresh job config to avoid duplicate SDK label warnings. The call
+  returns `False` if all attempts fail.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
