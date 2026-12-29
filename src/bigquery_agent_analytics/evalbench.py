@@ -3320,7 +3320,9 @@ def _load_staging(
 
   staged_rows = load_job.output_rows
   if staged_rows != len(rows):
-    raise RuntimeError(f"staged {staged_rows} of {len(rows)} rows")
+    raise RuntimeError(
+        f"{staging_ref}: staged {staged_rows} of {len(rows)} rows"
+    )
 
 
 def _read_source_rows(
