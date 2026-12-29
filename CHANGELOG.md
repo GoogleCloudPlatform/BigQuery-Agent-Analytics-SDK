@@ -168,6 +168,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep only finite numbers (a `Decimal` as a `float`); anything else, such
   as NaN, infinity, a bool or text, is `None`.
 
+- **`TraceEvent.from_bigquery_row()` reads malformed rows like
+  `Span.from_bigquery_row()` (#631)**. A non-string `agent` or `status` is
+  `None`. A missing `error_message` (such as NaN) is `None` and any other
+  non-string one becomes text. `latency_ms` keeps only finite numbers (a
+  `Decimal` as a `float`). A bare number in JSON text (such as `"42"`) is now
+  read as the total instead of `None`, and a `total_ms` given as text is
+  `None`.
+
 - **Ontology materialization reports insert failure reasons (#1164)** —
   `TableStatus.insert_error` and window reports show why a table's insert
   failed. EvalBench staging count errors name the staging table.
