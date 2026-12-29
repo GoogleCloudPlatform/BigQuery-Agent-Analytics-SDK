@@ -31,14 +31,17 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bundlePath = path.join(root, "dist", "mcp-app.html");
 
 test("the scope note can wrap at any width", () => {
-  const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8");
-  const scopeRules = [...css.matchAll(/(?:^|[{}])\s*\.scope-note\s*\{([^}]+)\}/gm)];
-  const scope = scopeRules[0]?.[1] ?? "";
+  const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+  const scope = rules.find(([, selector]) => selector.trim() === ".scope-note")?.[2] ?? "";
   assert.match(scope, /flex-wrap:\s*wrap;/);
-  assert.match(scope, /white-space:\s*normal;/);
   assert.match(scope, /overflow-wrap:\s*anywhere;/);
-  for (const [, rule] of scopeRules) {
-    assert.doesNotMatch(rule, /\b(?:white-space:\s*nowrap|overflow(?:-x)?:\s*(?:hidden|clip))\b/);
+  for (const [, selector, rule] of rules) {
+    // Match selectors that end on the scope note itself, including in lists.
+    if (/[.#]scope-note(?![\w-])[^,\s>+~]*(?=\s*(?:,|$))/.test(selector)) {
+      assert.doesNotMatch(rule, /(?:^|;)\s*(?:(?:white-space|text-wrap|flex-wrap)\s*:\s*nowrap|overflow-wrap\s*:\s*normal|overflow(?:-x)?\s*:\s*(?:hidden|clip))\b/i);
+    }
   }
   assert.match(css, /\.scope-note\s*>\s*\.pill,\s*\.scope-note\s*>\s*\.fresh\s*\{\s*white-space:\s*nowrap;\s*\}/);
   assert.doesNotMatch(css, /\.scope-note\s*>\s*\*/);
