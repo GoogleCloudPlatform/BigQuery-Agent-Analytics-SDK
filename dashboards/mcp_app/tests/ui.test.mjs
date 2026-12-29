@@ -3845,6 +3845,51 @@ test("behavioral: a dashboard 401 hides the open pulse tooltip", async (t) => {
   assert.equal(app.tooltipEl.hidden, true);
 });
 
+test("behavioral: an Explore 401 hides the open result chart tooltip", async (t) => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const pending = makeDeferred();
+  let widgetCalls = 0;
+  const app = bootStandaloneApp({
+    hash: "#view=explore&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard?")) return makeResponse(200, { data: valid });
+      if (u.startsWith("api/widget?")) {
+        if (++widgetCalls > 1) return pending.promise;
+        return makeResponse(200, {
+          data: {
+            spec: { v: 1, measure: "events", dimension: "agent" },
+            rows: [{ dim: "explore-agent", value: 42 }],
+            source: "mock",
+          },
+        });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  t.after(app.cleanup);
+
+  const runQuery = () => walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query").click();
+  await flushMicrotasks();
+  runQuery();
+  await flushMicrotasks();
+  runQuery();
+  await flushMicrotasks();
+  assert.equal(widgetCalls, 2);
+  assert.match(app.viewEl.textContent, /Running…/);
+  const row = app.viewEl.querySelector(".hbar-row");
+  assert.ok(row);
+  row.dispatchEvent({ type: "pointermove", clientX: 20, clientY: 20 });
+  assert.equal(app.tooltipEl.hidden, false);
+  assert.match(app.tooltipEl.textContent, /explore-agent/);
+
+  pending.resolve(makeResponse(401, { error: "Unauthorized" }));
+  await flushMicrotasks();
+  assert.match(app.viewEl.textContent, /Sign in/);
+  assert.equal(app.tooltipEl.hidden, true);
+});
+
 test("behavioral: signing in after Ask returns 401 labels invalid-window panels cached while reloading", async (t) => {
   const end = new Date("2026-12-21T12:00:00Z");
   const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
