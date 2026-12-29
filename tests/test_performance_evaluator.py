@@ -156,9 +156,19 @@ class TestTraceEvent:
     return event
 
   @pytest.mark.parametrize("field", ["agent", "status"])
-  @pytest.mark.parametrize("value", [None, float("nan"), 7, b"x", {"a": 1}])
-  def test_from_bigquery_row_reads_bad_text_like_span(self, field, value):
-    assert self._read_with_both(field, value) is None
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (None, None),
+          ("", ""),
+          (float("nan"), None),
+          (7, None),
+          (b"x", None),
+          ({"a": 1}, None),
+      ],
+  )
+  def test_from_bigquery_row_reads_text_like_span(self, field, value, expected):
+    assert self._read_with_both(field, value) == expected
 
   @pytest.mark.parametrize(
       "value, expected",
@@ -206,7 +216,9 @@ class TestTraceEvent:
       ],
   )
   def test_from_bigquery_row_reads_latency_like_span(self, value, expected):
-    assert self._read_with_both("latency_ms", value) == expected
+    latency_ms = self._read_with_both("latency_ms", value)
+    assert type(latency_ms) is type(expected)
+    assert latency_ms == expected
 
   def test_from_bigquery_row_reads_numpy_values_like_span(self):
     np = pytest.importorskip("numpy")

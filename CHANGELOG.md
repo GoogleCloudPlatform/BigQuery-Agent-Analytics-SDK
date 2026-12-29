@@ -169,7 +169,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as NaN, infinity, a bool or text, is `None`.
 
 - **`TraceEvent.from_bigquery_row()` reads malformed rows like
-  `Span.from_bigquery_row()` (#631)**. A non-string `agent` or `status` is
+  `Span.from_bigquery_row()` (#631)** — a non-string `agent` or `status` is
   `None`. A missing `error_message` (such as NaN) is `None` and any other
   non-string one becomes text. `latency_ms` keeps only finite numbers (a
   `Decimal` as a `float`). A bare number in JSON text (such as `"42"`) is now
@@ -373,8 +373,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `thresholds` as a mapping of finite non-boolean real numbers before trace or
   judge calls (so `NaN` thresholds no longer pass failing scores) while
   rejecting boolean, non-real, and overflowing `custom_metrics` returns as
-  per-metric errors. `TraceEvent.from_bigquery_row()` now returns `None`
-  instead of raising `AttributeError` or `RecursionError` when a JSON-string
+  per-metric errors. `TraceEvent.from_bigquery_row()` no longer
+  raises `AttributeError` or `RecursionError` when a JSON-string
   `latency_ms` decodes to a non-object or overflows recursion, and
   `llm_judge_evaluate()` passes `default=str` when serializing actual and
   expected trajectories.
