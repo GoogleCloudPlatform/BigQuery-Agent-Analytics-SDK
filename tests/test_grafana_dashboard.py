@@ -1338,7 +1338,7 @@ def test_legacy_demo_display_options():
   ]
   assert len(charts) == 3, (
       "Expected 3 plotly_chart calls, "
-      f"found {len(charts)} at lines {[chart.lineno for chart in charts]}"
+      f"found {len(charts)} at lines {sorted(chart.lineno for chart in charts)}"
   )
   for chart in charts:
     # The second positional argument is the deprecated use_container_width.
