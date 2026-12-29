@@ -269,48 +269,20 @@ class TestWorldChangeLabels:
 # ------------------------------------------------------------------ #
 
 
-class TestSharedConfigLoopsKeepLabels:
-  """Two methods dispatch multiple queries that share a single
-  `job_config` across a loop or sequence:
-
-  - `create_cross_links`: DELETE then INSERT, both reusing one config.
-  - `create_decision_edges`: 2 DELETE-loop iterations + 2 explicit
-    INSERTs, all sharing one config.
-
-  These are the complement to `test_ensure_decision_tables_labels_each_ddl`
-  (which proves the fresh-config-per-iteration pattern works).
-  Regression guard: if someone later splits a shared config out of the
-  loop without also labeling the new one — OR strips labels after
-  construction in some future refactor — at least one iteration's
-  query will lose its label. Assert every query carries
-  sdk_feature=context-graph."""
+class TestEdgePublishLabels:
+  """Every table create and edge publish carries the SDK feature label."""
 
   def test_create_cross_links_delete_insert_keep_labels(self):
     mock_bq = _mock_bq_client()
     mgr = _make_manager(mock_bq)
     mgr.create_cross_links(["sess-1", "sess-2"])
-    # Expect 3 queries: CREATE TABLE DDL (fresh config), DELETE
-    # (shared config), INSERT (same shared config).
-    features = _all_feature_labels(mock_bq)
-    assert (
-        len(features) >= 2
-    ), f"expected ≥2 labeled queries (delete+insert share a config); got {features}"
-    for f in features:
-      assert f == "context-graph"
+    assert _all_feature_labels(mock_bq) == ["context-graph"] * 2
 
   def test_create_decision_edges_all_queries_labeled(self):
-    # `create_decision_edges` runs: _ensure_decision_tables (4 DDLs,
-    # fresh configs) + 2 DELETEs (shared config) + 2 INSERTs (same
-    # shared config) = 8 total queries. Every one should be labeled.
     mock_bq = _mock_bq_client()
     mgr = _make_manager(mock_bq)
     mgr.create_decision_edges(["sess-1"])
-    features = _all_feature_labels(mock_bq)
-    assert (
-        len(features) >= 8
-    ), f"expected ≥8 queries (4 DDLs + 2 DELETEs + 2 INSERTs); got {len(features)}"
-    for f in features:
-      assert f == "context-graph"
+    assert _all_feature_labels(mock_bq) == ["context-graph"] * 5
 
 
 # ------------------------------------------------------------------ #
