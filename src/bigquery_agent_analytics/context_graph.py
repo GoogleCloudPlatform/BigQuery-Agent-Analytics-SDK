@@ -70,6 +70,8 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import logging
+import random
+import time
 from typing import Any, Optional
 import uuid
 
@@ -432,9 +434,13 @@ _CANDIDATES_SCHEMA = [
     bigquery.SchemaField("rejection_rationale", "STRING"),
 ]
 
+_PUBLISH_MAX_ATTEMPTS = 3
+_PUBLISH_INITIAL_BACKOFF_SECONDS = 1.0
+_PUBLISH_MIN_JITTER_FRACTION = 0.5
+
 _PUBLISH_ROWS_QUERY = """\
+BEGIN TRANSACTION;
 BEGIN
-  BEGIN TRANSACTION;
   {statements}
   COMMIT TRANSACTION;
 EXCEPTION WHEN ERROR THEN
@@ -1163,17 +1169,37 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     query = _PUBLISH_ROWS_QUERY.format(
         statements=";\n  ".join(statements) + ";",
     )
-    try:
-      self.client.query(query, job_config=job_config).result()
-      return True
-    except Exception as e:
-      logger.warning("Failed to %s: %s", operation, e)
-      if _CONCURRENT_UPDATE_MARKER in str(e).lower():
-        logger.warning(
-            "A concurrent call changed the same table. This call changed"
-            " no rows and can be retried with backoff."
-        )
-      return False
+    for attempt in range(1, _PUBLISH_MAX_ATTEMPTS + 1):
+      try:
+        self.client.query(query, job_config=job_config).result()
+        return True
+      except Exception as e:
+        concurrent_update = _CONCURRENT_UPDATE_MARKER in str(e).lower()
+        if concurrent_update and attempt < _PUBLISH_MAX_ATTEMPTS:
+          backoff = _PUBLISH_INITIAL_BACKOFF_SECONDS * 2 ** (attempt - 1)
+          delay = random.uniform(
+              backoff * _PUBLISH_MIN_JITTER_FRACTION, backoff
+          )
+          logger.info(
+              "Retrying %s after a concurrent update in %.2f seconds"
+              " (attempt %d of %d).",
+              operation,
+              delay,
+              attempt + 1,
+              _PUBLISH_MAX_ATTEMPTS,
+          )
+          time.sleep(delay)
+          continue
+        logger.warning("Failed to %s: %s", operation, e)
+        if concurrent_update:
+          logger.warning(
+              "A concurrent call changed the same table. This call changed"
+              " no rows and can be retried with backoff. Gave up after %d"
+              " attempts.",
+              _PUBLISH_MAX_ATTEMPTS,
+          )
+        break
+    return False
 
   def _replace_session_rows(
       self,
@@ -1371,7 +1397,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     IDs in one transaction.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    leaves prior rows intact and can be retried with backoff.
+    tries again, up to 3 times in total. If every try is aborted, it
+    returns False and leaves prior rows intact.
 
     Args:
         nodes: List of BizNode objects to store.
@@ -1429,7 +1456,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Existing links for the given sessions are replaced in one transaction.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    leaves prior rows intact and can be retried with backoff.
+    tries again, up to 3 times in total. If every try is aborted, it
+    returns False and leaves prior rows intact.
 
     Args:
         session_ids: Sessions to create cross-links for.
@@ -2274,7 +2302,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     inserts the new points and candidates.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    leaves prior rows intact and can be retried with backoff.
+    tries again, up to 3 times in total. If every try is aborted, it
+    returns False and leaves prior rows intact.
 
     Args:
         decision_points: List of DecisionPoint objects.
@@ -2359,7 +2388,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Existing edges for the given sessions are replaced in one transaction.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    leaves prior rows intact and can be retried with backoff.
+    tries again, up to 3 times in total. If every try is aborted, it
+    returns False and leaves prior rows intact.
 
     Args:
         session_ids: Sessions to create decision edges for.

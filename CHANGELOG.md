@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Context graph writes are published in one transaction (#1161, #1167)** —
+  replacing the business entities, decision points and candidates,
+  cross-links or decision edges of a set of sessions now either takes effect
+  completely or changes nothing. When BigQuery cancels the transaction
+  because of a concurrent update, the write is tried up to 3 times, and the
+  call returns `False` if all of them fail.
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as

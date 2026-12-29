@@ -162,20 +162,25 @@ def test_staging_schemas_match_target_ddl():
     ],
 )
 @pytest.mark.parametrize(
-    ("error", "hint"),
+    ("error", "retryable"),
     [
         ("Transaction is aborted due to Concurrent update against table", True),
         ("Not found: source table", False),
+        (
+            "Exceeded rate limits: too many table update operations for this table",
+            False,
+        ),
+        ("Exceeded rate limits: too many concurrent queries", False),
     ],
 )
 def test_publish_failure_after_ddl(
-    method, args, ddl_count, error, hint, caplog
+    method, args, ddl_count, error, retryable, caplog
 ):
   client = MagicMock()
   client.load_table_from_json.return_value = _load_job_with_count(1)
   ddl_jobs = []
-  failed_job = MagicMock()
-  failed_job.result.side_effect = RuntimeError(error)
+  failed_jobs = []
+  caplog.set_level("INFO")
 
   def run_query(sql, *, job_config):
     if sql.startswith("CREATE TABLE"):
@@ -186,25 +191,79 @@ def test_publish_failure_after_ddl(
       assert len(ddl_jobs) == ddl_count
       for job in ddl_jobs:
         job.result.assert_called_once()
-      return failed_job
+      job = MagicMock()
+      job.result.side_effect = RuntimeError(error)
+      failed_jobs.append(job)
+      return job
     return MagicMock()
 
   client.query.side_effect = run_query
   mgr = ContextGraphManager("p", "d", client=client)
-  assert getattr(mgr, method)(*args) is False
-  failed_job.result.assert_called_once()
+  with patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep:
+    assert getattr(mgr, method)(*args) is False
+
+  attempts = 3 if retryable else 1
+  assert len(failed_jobs) == attempts
+  for job in failed_jobs:
+    job.result.assert_called_once()
+  assert sleep.call_count == attempts - 1
+  if retryable:
+    first_delay, second_delay = [c.args[0] for c in sleep.call_args_list]
+    assert 0.5 <= first_delay <= 1.0
+    assert 1.0 <= second_delay <= 2.0
   queries = [query.args[0] for query in client.query.call_args_list]
   assert all(sql.startswith("CREATE TABLE") for sql in queries[:ddl_count])
-  assert len(queries) == ddl_count + 1
+  assert len(queries) == ddl_count + attempts
   sql = queries[-1]
+  assert sql.startswith("BEGIN TRANSACTION;\nBEGIN\n")
   assert sql.index("BEGIN TRANSACTION;") < sql.index("DELETE FROM")
   assert sql.index("DELETE FROM") < sql.index("INSERT INTO")
   assert sql.index("INSERT INTO") < sql.index("COMMIT TRANSACTION;")
   assert "ROLLBACK TRANSACTION;\n  RAISE;" in sql
   assert error in caplog.text
-  assert ("concurrent call changed the same table" in caplog.text) is hint
-  assert ("This call changed no rows" in caplog.text) is hint
-  assert ("retried with backoff" in caplog.text) is hint
+  assert sum(msg.startswith("Retrying ") for msg in caplog.messages) == (
+      attempts - 1
+  )
+  assert ("concurrent call changed the same table" in caplog.text) is retryable
+  assert ("This call changed no rows" in caplog.text) is retryable
+  assert ("retried with backoff" in caplog.text) is retryable
+  assert ("Gave up after 3 attempts" in caplog.text) is retryable
+
+
+def test_publish_retry_reuses_staging_until_success():
+  client = MagicMock()
+  load = _load_job_with_count(1)
+  client.load_table_from_json.return_value = load
+  first_job = MagicMock()
+  first_job.result.side_effect = RuntimeError(
+      "Transaction is aborted due to concurrent update against table"
+  )
+  second_job = MagicMock()
+
+  def finish_publish():
+    load.result.assert_called_once()
+    client.delete_table.assert_not_called()
+
+  second_job.result.side_effect = finish_publish
+  client.query.side_effect = [MagicMock(), first_job, second_job]
+  mgr = ContextGraphManager("p", "d", client=client)
+  with patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep:
+    assert (
+        mgr.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")]) is True
+    )
+
+  sleep.assert_called_once()
+  first_job.result.assert_called_once()
+  second_job.result.assert_called_once()
+  client.load_table_from_json.assert_called_once()
+  _assert_staging_dropped(client)
+  ddl, first_publish, second_publish = client.query.call_args_list
+  assert ddl.args[0].startswith("CREATE TABLE")
+  assert first_publish.args == second_publish.args
+  assert (
+      first_publish.kwargs["job_config"].to_api_repr()
+      == second_publish.kwargs["job_config"].to_api_repr()
+  )
 
 
 @pytest.mark.parametrize(
