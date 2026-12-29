@@ -126,11 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a non-object reply is left unscored and a justification is kept as text.
   A score outside 0-10 is left unscored too, as the Gemini API judge
   treats it as invalid, and a numeric `justification` is no longer read as
-  a score when the score key is missing. A session with no score for a
-  criterion now fails even when that criterion's threshold is 0 (for
-  example when the reply uses a different key or `AI.GENERATE` returns
-  `NULL`, with one criterion or several); before, it counted as 0.0 and
-  passed.
+  a score when the score key is missing. With several criteria, a session
+  that has a score for some criteria but none for another now fails even
+  when that criterion's threshold is 0; before, the missing score counted
+  as 0.0 and passed. A session with no score for any criterion already
+  failed.
 
 - **A judge reply with an unreadable score no longer fails the batch (#1184)** —
   the `ML.GENERATE_TEXT` judge path read scores with `float()`, so a score
