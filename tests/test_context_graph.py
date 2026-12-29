@@ -17,6 +17,7 @@
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import re
 from unittest.mock import call
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -77,7 +78,7 @@ def test_staging_load_overrides_tolerant_client_defaults(client_type):
       project="p",
       credentials=AnonymousCredentials(),
       default_load_job_config=bigquery.LoadJobConfig(
-          max_bad_records=5, ignore_unknown_values=True
+          max_bad_records=5, ignore_unknown_values=True, autodetect=True
       ),
   )
   manager = ContextGraphManager("p", "d", client=client)
@@ -94,19 +95,11 @@ def test_staging_load_overrides_tolerant_client_defaults(client_type):
   config = load.call_args.kwargs["job_config"].to_api_repr()["load"]
   assert config["maxBadRecords"] == 0
   assert config["ignoreUnknownValues"] is False
+  assert config["autodetect"] is False
   job.result.assert_called_once()
   assert "BEGIN TRANSACTION" in query.call_args.args[0]
   table = create.call_args.args[0]
   assert config["schema"]["fields"] == [f.to_api_repr() for f in table.schema]
-  assert [(f.name, f.field_type) for f in table.schema] == [
-      ("biz_node_id", "STRING"),
-      ("span_id", "STRING"),
-      ("session_id", "STRING"),
-      ("node_type", "STRING"),
-      ("node_value", "STRING"),
-      ("confidence", "FLOAT64"),
-      ("artifact_uri", "STRING"),
-  ]
   assert config["writeDisposition"] == "WRITE_EMPTY"
   assert config["createDisposition"] == "CREATE_NEVER"
   assert (
@@ -114,6 +107,142 @@ def test_staging_load_overrides_tolerant_client_defaults(client_type):
       < (table.expires - datetime.now(timezone.utc))
       <= timedelta(hours=6)
   )
+
+
+def test_staging_schemas_match_target_ddl():
+  client = MagicMock()
+  client.load_table_from_json.side_effect = [
+      _load_job_with_count(1) for _ in range(3)
+  ]
+  mgr = ContextGraphManager("p", "d", client=client)
+  assert mgr.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")])
+  assert mgr.store_decision_points(
+      [DecisionPoint("dp-1", "sess-1", "s1", "test")],
+      [Candidate("c-1", "dp-1", "sess-1", "A")],
+  )
+
+  ddls = {
+      table: [tuple(column.split()) for column in columns.split(",")]
+      for query in client.query.call_args_list
+      for table, columns in re.findall(
+          r"CREATE TABLE IF NOT EXISTS\s+`([^`]+)`\s*\(([^)]+)\)",
+          query.args[0],
+      )
+  }
+  targets = [
+      mgr.config.biz_nodes_table,
+      mgr.config.decision_points_table,
+      mgr.config.candidates_table,
+  ]
+  assert client.create_table.call_count == len(targets)
+  assert client.load_table_from_json.call_count == len(targets)
+  for target, create, load in zip(
+      targets,
+      client.create_table.call_args_list,
+      client.load_table_from_json.call_args_list,
+  ):
+    expected = ddls[f"p.d.{target}"]
+    assert [(f.name, f.field_type) for f in create.args[0].schema] == expected
+    assert [
+        (f.name, f.field_type) for f in load.kwargs["job_config"].schema
+    ] == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "ddl_count"),
+    [
+        ("store_biz_nodes", ([BizNode("s1", "sess-1", "Product", "A")],), 1),
+        (
+            "store_decision_points",
+            ([DecisionPoint("dp-1", "sess-1", "s1", "test")], []),
+            4,
+        ),
+        ("create_cross_links", (["sess-1"],), 1),
+        ("create_decision_edges", (["sess-1"],), 4),
+    ],
+)
+@pytest.mark.parametrize(
+    ("error", "hint"),
+    [
+        ("Transaction is aborted due to Concurrent update against table", True),
+        ("Not found: source table", False),
+    ],
+)
+def test_publish_failure_after_ddl(
+    method, args, ddl_count, error, hint, caplog
+):
+  client = MagicMock()
+  client.load_table_from_json.return_value = _load_job_with_count(1)
+  ddl_jobs = []
+  failed_job = MagicMock()
+  failed_job.result.side_effect = RuntimeError(error)
+
+  def run_query(sql, *, job_config):
+    if sql.startswith("CREATE TABLE"):
+      job = MagicMock()
+      ddl_jobs.append(job)
+      return job
+    if "INSERT INTO" in sql:
+      assert len(ddl_jobs) == ddl_count
+      for job in ddl_jobs:
+        job.result.assert_called_once()
+      return failed_job
+    return MagicMock()
+
+  client.query.side_effect = run_query
+  mgr = ContextGraphManager("p", "d", client=client)
+  assert getattr(mgr, method)(*args) is False
+  failed_job.result.assert_called_once()
+  queries = [query.args[0] for query in client.query.call_args_list]
+  assert all(sql.startswith("CREATE TABLE") for sql in queries[:ddl_count])
+  assert len(queries) == ddl_count + 1
+  sql = queries[-1]
+  assert sql.index("BEGIN TRANSACTION;") < sql.index("DELETE FROM")
+  assert sql.index("DELETE FROM") < sql.index("INSERT INTO")
+  assert sql.index("INSERT INTO") < sql.index("COMMIT TRANSACTION;")
+  assert "ROLLBACK TRANSACTION;\n  RAISE;" in sql
+  assert error in caplog.text
+  assert ("concurrent call changed the same table" in caplog.text) is hint
+  assert ("This call changed no rows" in caplog.text) is hint
+  assert ("retried with backoff" in caplog.text) is hint
+
+
+@pytest.mark.parametrize(
+    ("method", "edge_attrs"),
+    [
+        ("create_cross_links", ["cross_links_table"]),
+        (
+            "create_decision_edges",
+            ["made_decision_edges_table", "candidate_edges_table"],
+        ),
+    ],
+)
+@pytest.mark.parametrize("session_ids", [[], ["sess-1", "sess-2"]])
+def test_edge_rebuild_publishes_one_ordered_script(
+    method, edge_attrs, session_ids
+):
+  client = MagicMock()
+  mgr = ContextGraphManager("p", "d", client=client)
+  assert getattr(mgr, method)(session_ids) is True
+
+  queries = [
+      query
+      for query in client.query.call_args_list
+      if "DELETE FROM" in query.args[0] or "INSERT INTO" in query.args[0]
+  ]
+  assert len(queries) == 1
+  sql = queries[0].args[0]
+  tables = [f"p.d.{getattr(mgr.config, attr)}" for attr in edge_attrs]
+  offsets = [sql.index("BEGIN TRANSACTION;")]
+  offsets.extend(sql.index(f"DELETE FROM `{table}`") for table in tables)
+  offsets.extend(sql.index(f"INSERT INTO `{table}`") for table in tables)
+  offsets.append(sql.index("COMMIT TRANSACTION;"))
+  assert offsets == sorted(offsets)
+  assert sql.count("IN UNNEST(@session_ids)") == 2 * len(tables)
+  (param,) = queries[0].kwargs["job_config"].query_parameters
+  assert param.name == "session_ids"
+  assert param.array_type == "STRING"
+  assert param.values == session_ids
 
 
 @pytest.mark.parametrize("staged", [1, 0, None, 3, True])
@@ -509,6 +638,27 @@ class TestContextGraphManager:
     )
     assert dup_row["confidence"] == 0.9
 
+  def test_store_biz_nodes_deletes_sessions_before_deduplication(self):
+    client = MagicMock()
+    client.load_table_from_json.return_value = _load_job_with_count(1)
+    mgr = self._make_manager(client)
+    assert mgr.store_biz_nodes(
+        [
+            BizNode("s1", "sess-1", "Product", "A"),
+            BizNode("s1", "sess-2", "Product", "A"),
+        ]
+    )
+
+    rows = client.load_table_from_json.call_args.args[0]
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == "sess-2"
+    publish = client.query.call_args
+    assert "DELETE FROM" in publish.args[0]
+    assert publish.kwargs["job_config"].query_parameters[0].values == [
+        "sess-1",
+        "sess-2",
+    ]
+
   @pytest.mark.parametrize("session_id", ["", "sess-1"])
   def test_store_biz_nodes_publishes_atomically_on_each_run(self, session_id):
     client = MagicMock()
@@ -659,8 +809,8 @@ class TestContextGraphManager:
 
     result = mgr.create_cross_links(["sess-1"])
     assert result is True
-    # create table + delete old links + insert new links
-    assert mock_client.query.call_count == 3
+    # One table create and one publish job.
+    assert mock_client.query.call_count == 2
 
   def test_create_cross_links_failure(self):
     mock_client = MagicMock()
@@ -988,7 +1138,7 @@ class TestContextGraphManager:
 
   def test_create_cross_links_fails_on_real_delete_error(self):
     mock_client = MagicMock()
-    # First call (create table) succeeds, second (delete) fails
+    # The table create succeeds and the publish fails.
     mock_job_ok = MagicMock()
     mock_job_ok.result.return_value = None
     call_count = {"n": 0}
@@ -1005,7 +1155,7 @@ class TestContextGraphManager:
     result = mgr.create_cross_links(["sess-1"])
     assert result is False
 
-  def test_create_cross_links_ignores_not_found_delete(self):
+  def test_create_cross_links_fails_on_not_found_delete(self):
     mock_client = MagicMock()
     mock_job_ok = MagicMock()
     mock_job_ok.result.return_value = None
@@ -1021,7 +1171,7 @@ class TestContextGraphManager:
     mgr = self._make_manager(mock_client)
 
     result = mgr.create_cross_links(["sess-1"])
-    assert result is True
+    assert result is False
 
 
 # ------------------------------------------------------------------ #
@@ -1316,8 +1466,8 @@ class TestDecisionSemantics:
 
     result = mgr.create_decision_edges(["sess-1"])
     assert result is True
-    # 4 table creates + 2 deletes + 2 inserts = 8
-    assert mock_client.query.call_count == 8
+    # Four table creates and one publish job.
+    assert mock_client.query.call_count == 5
 
   def test_create_decision_edges_failure(self):
     mock_client = MagicMock()
