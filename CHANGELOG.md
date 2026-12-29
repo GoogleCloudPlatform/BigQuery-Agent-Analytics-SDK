@@ -108,6 +108,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Insights text replies with null facet fields no longer raise (#1144)** —
+  `parse_facet_response` raised on a reply whose `goal_categories`,
+  `friction_types` or `agent_effectiveness` was `null` or the wrong type,
+  or that was JSON but not an object. The error discarded the whole
+  `ML.GENERATE_TEXT` batch, and the run fell back to extracting every
+  session through the Gemini API. It now uses the same field checks as
+  `parse_facet_from_ai_generate_row`, and null or wrongly typed fields
+  fall back to the defaults: list fields keep only their string items,
+  and a non-finite or boolean `agent_effectiveness` (or one too big for a
+  float) scores `5.0`.
+
 - **Context graph writes are published in one transaction (#1155, #1161, #1167, #1173)** —
   replacing the business entities, decision points and candidates,
   cross-links or decision edges of a set of sessions now either takes effect
