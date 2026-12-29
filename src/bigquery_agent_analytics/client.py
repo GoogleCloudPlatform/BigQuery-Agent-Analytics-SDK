@@ -811,11 +811,13 @@ class ErrorHistoryResult:
 
 
 def _judge_score(value: Any) -> Optional[float]:
-  """Reads a judge reply's score as a finite float, or None if it isn't one.
+  """Reads a judge reply's 0-10 score as a float, or None if it isn't one.
 
-  A boolean, a value ``float()`` can't read, an integer too large for a float
-  and NaN or infinity give None, so one bad reply is left unscored instead of
-  failing the whole batch.
+  A boolean, a value ``float()`` can't read, an integer too large for a float,
+  NaN or infinity, and a number outside 0-10 give None, so one bad reply is
+  left unscored instead of failing the whole batch. The Gemini API judge
+  also treats a score outside 0-10 as invalid, though it records 0.0 for
+  it rather than leaving the session unscored.
   """
   if isinstance(value, bool):
     return None
@@ -823,7 +825,7 @@ def _judge_score(value: Any) -> Optional[float]:
     raw = float(value)
   except (TypeError, ValueError, OverflowError):
     return None
-  return raw if math.isfinite(raw) else None
+  return raw if math.isfinite(raw) and 0 <= raw <= 10 else None
 
 
 class Client:
@@ -3312,6 +3314,10 @@ class Client:
         continue
       eval_text = row.get("evaluation", "")
       parsed = _parse_json_from_text(eval_text or "")
+      if not isinstance(parsed, dict):
+        # A reply that is valid JSON but not an object ([9], 9, true) has
+        # no scores to read.
+        parsed = None
 
       scores: dict[str, float] = {}
       if parsed and criterion.score_key in parsed:
@@ -3320,21 +3326,34 @@ class Client:
           scores[criterion.name] = raw / 10.0
       elif parsed:
         for k, v in parsed.items():
+          if k == "justification":
+            # The judge's explanation, not a score, even when it's a number.
+            continue
           raw = _judge_score(v) if isinstance(v, (int, float)) else None
           if raw is not None:
             scores[k] = raw / 10.0
 
+      if not scores:
+        logger.debug(
+            "LLM judge: session %s left unscored, no readable 0-10 score in"
+            " the reply.",
+            escape_log_text(str(sid)),
+        )
       passed = bool(scores) and all(
           s >= criterion.threshold for s in scores.values()
       )
+      if parsed:
+        feedback = parsed.get("justification", "")
+        if feedback is not None and not isinstance(feedback, str):
+          feedback = str(feedback)
+      else:
+        feedback = eval_text
       session_scores.append(
           SessionScore(
               session_id=sid,
               scores=scores,
               passed=passed,
-              llm_feedback=(
-                  parsed.get("justification", "") if parsed else eval_text
-              ),
+              llm_feedback=feedback,
           )
       )
 
@@ -5274,10 +5293,11 @@ def _merge_criterion_reports(
   session_scores = []
   for data in session_data.values():
     scores = data["scores"]
-    # Must have at least one score AND all criteria above threshold.
-    # Missing criteria default to 0.0 (guaranteed fail).
+    # Every criterion needs a score at or above its threshold. A missing
+    # (unscored) criterion fails, even with a threshold of 0.
     passed = bool(scores) and all(
-        scores.get(c.name, 0.0) >= thresholds.get(c.name, 0.5) for c in criteria
+        c.name in scores and scores[c.name] >= thresholds.get(c.name, 0.5)
+        for c in criteria
     )
     session_scores.append(
         SessionScore(
