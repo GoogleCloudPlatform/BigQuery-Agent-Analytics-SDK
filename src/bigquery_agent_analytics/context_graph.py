@@ -300,6 +300,13 @@ class ContextGraphConfig(BaseModel):
       default=60.0, ge=0, le=300, allow_inf_nan=False
   )
 
+  @field_validator("publish_retry_delay_seconds", mode="before")
+  @classmethod
+  def _reject_boolean_retry_delay(cls, value: Any) -> Any:
+    if isinstance(value, bool):
+      raise ValueError("Publish retry delay must be a number, not a boolean")
+    return value
+
   @field_validator(
       "biz_nodes_table",
       "cross_links_table",
@@ -1186,7 +1193,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         if concurrent_update and attempt < _PUBLISH_MAX_ATTEMPTS:
           backoff = initial_delay * 2 ** (attempt - 1)
           delay = random.uniform(backoff, backoff * 1.5)
-          logger.info(
+          logger.warning(
               "Retrying %s after a concurrent update in %.2f seconds"
               " (attempt %d of %d).",
               operation,

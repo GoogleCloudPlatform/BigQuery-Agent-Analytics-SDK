@@ -145,8 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
   before the first retry and defaults to 60 seconds. The second wait has twice
   the base delay, and jitter can add up to 50% to each wait. Each attempt
-  uses a fresh job config to avoid duplicate SDK label warnings. The call
-  returns `False` if all attempts fail.
+  uses a fresh job config to avoid duplicate SDK label warnings. Retries log
+  at `WARNING`, and the delay setting rejects boolean values. The call returns
+  `False` if all attempts fail.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or

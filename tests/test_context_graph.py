@@ -17,6 +17,7 @@
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import logging
 import re
 from unittest.mock import call
 from unittest.mock import MagicMock
@@ -229,9 +230,12 @@ def test_publish_failure_after_ddl(
   assert sql.index("INSERT INTO") < sql.index("COMMIT TRANSACTION;")
   assert "ROLLBACK TRANSACTION;\n  RAISE;" in sql
   assert error in caplog.text
-  assert sum(msg.startswith("Retrying ") for msg in caplog.messages) == (
-      attempts - 1
-  )
+  retry_levels = [
+      record.levelno
+      for record in caplog.records
+      if record.getMessage().startswith("Retrying ")
+  ]
+  assert retry_levels == [logging.WARNING] * (attempts - 1)
   assert ("concurrent call changed the same table" in caplog.text) is retryable
   assert ("This call changed no rows" in caplog.text) is retryable
   assert ("retried with backoff" in caplog.text) is retryable
@@ -560,7 +564,13 @@ class TestContextGraphConfig:
     assert config.publish_retry_delay_seconds == 60.0
     assert "Product" in config.entity_types
 
-  @pytest.mark.parametrize("delay", [-1, 301, float("nan"), float("inf")])
+  def test_accepts_maximum_publish_retry_delay(self):
+    config = ContextGraphConfig(publish_retry_delay_seconds=300)
+    assert config.publish_retry_delay_seconds == 300.0
+
+  @pytest.mark.parametrize(
+      "delay", [-1, 300.01, 301, float("nan"), float("inf"), True, False]
+  )
   def test_rejects_invalid_publish_retry_delay(self, delay):
     with pytest.raises(ValidationError, match="publish_retry_delay_seconds"):
       ContextGraphConfig(publish_retry_delay_seconds=delay)
