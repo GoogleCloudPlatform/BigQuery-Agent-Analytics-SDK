@@ -108,7 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Ontology materialization reports insert failure reasons** —
+- **Ontology materialization reports insert failure reasons (#1164)** —
   `TableStatus.insert_error` and window reports show why a table's insert
   failed. EvalBench staging count errors name the staging table.
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory

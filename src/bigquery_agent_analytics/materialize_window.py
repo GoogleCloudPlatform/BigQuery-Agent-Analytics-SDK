@@ -2020,7 +2020,7 @@ def run_materialize_window(
             "insert_status": ts.insert_status,
             "idempotent": ts.idempotent,
             "insert_error": insert_error
-            if isinstance(insert_error, str)
+            if isinstance(insert_error, str) and insert_error
             else None,
         }
       # Zero-rows guard. ``row_counts`` only includes tables
@@ -2576,7 +2576,8 @@ def _merge_table_status(
       "cleanup_status": cleanup,
       "insert_status": insert,
       "insert_error": existing.get("insert_error")
-      or incoming.get("insert_error"),
+      or incoming.get("insert_error")
+      or None,
       "idempotent": bool(
           existing.get("idempotent", True) and incoming.get("idempotent", True)
       ),

@@ -1209,7 +1209,7 @@ class TestMaterialize:
   @pytest.mark.parametrize(
       "failure, expected",
       [
-          (
+          pytest.param(
               [
                   {
                       "index": 0,
@@ -1220,8 +1220,9 @@ class TestMaterialize:
                   {"index": 1, "errors": [{"message": "second row detail"}]},
               ],
               "2 row(s) rejected: invalid wrong type",
+              id="row_errors",
           ),
-          (
+          pytest.param(
               [
                   {
                       "index": 0,
@@ -1233,14 +1234,55 @@ class TestMaterialize:
                   },
               ],
               "2 row(s) rejected: invalid bad row",
+              id="stopped_rows",
           ),
-          (
+          pytest.param(
+              [
+                  {"index": 0, "errors": [None, {}, {"message": "  "}]},
+                  {
+                      "index": 1,
+                      "errors": [
+                          {
+                              "reason": "invalid",
+                              "location": "score",
+                              "message": " Invalid value ",
+                          }
+                      ],
+                  },
+              ],
+              "2 row(s) rejected: invalid score Invalid value",
+              id="skip_empty_and_malformed_errors",
+          ),
+          pytest.param(
+              [
+                  {"errors": [{"reason": "stopped", "message": "first row"}]},
+                  {"errors": [{"reason": "stopped", "message": "second row"}]},
+              ],
+              "2 row(s) rejected: stopped first row",
+              id="all_stopped",
+          ),
+          pytest.param(
+              [{"index": 0, "errors": []}],
+              "1 row(s) rejected",
+              id="no_error_details",
+          ),
+          pytest.param(RuntimeError(""), "RuntimeError", id="empty_exception"),
+          pytest.param(
+              RuntimeError("invalid\x1bvalue\x00in\x07score"),
+              "invalid value in score",
+              id="control_characters",
+          ),
+          pytest.param(RuntimeError("x" * 500), "x" * 500, id="at_limit"),
+          pytest.param(
+              RuntimeError("x" * 501), "x" * 497 + "...", id="over_limit"
+          ),
+          pytest.param(
               RuntimeError("streaming failed\n" + "x" * 600),
               "streaming failed " + "x" * 480 + "...",
+              id="exception",
           ),
-          ([], None),
+          pytest.param([], None, id="success"),
       ],
-      ids=["row_errors", "stopped_rows", "exception", "success"],
   )
   def test_streaming_insert_error(self, failure, expected):
     client = _mock_bq_client()
