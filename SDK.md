@@ -1509,10 +1509,11 @@ relevant = ctx_mgr.select_relevant_context(
     current_context_tokens=5000,
 )
 
-# Summarize older context to save tokens
+# Summarize older context to save tokens. The most recent memories are kept
+# in input order, so they stay newest-first here.
 summary, recent = await ctx_mgr.summarize_old_context(
     memories=episodes,
-    preserve_recent=5,
+    preserve_recent=2,
 )
 ```
 
