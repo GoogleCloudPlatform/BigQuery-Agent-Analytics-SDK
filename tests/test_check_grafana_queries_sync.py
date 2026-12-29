@@ -36,6 +36,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from pathlib import PureWindowsPath
 import shutil
 
 import pytest
@@ -197,9 +198,63 @@ def test_unmapped_query_banner(query_directory_label, capsys):
     assert header == [f"  * {title} {label}/     *"]
   else:
     assert header[0][4:-1].rstrip() == title
-    path_lines = [line[4:-1] for line in header[1:]]
-    assert "".join(path_lines).rstrip() == label + separator
+    path_lines = [line[4:-1].rstrip() for line in header[1:]]
+    assert "".join(path_lines) == label + separator
   assert f"    - {filename}" in lines
+
+
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_wrap_path_breaks_after_separators(separator):
+  long_name = "n" * 25
+  names = ["", "home", "someone", "checkout", long_name, "queries"]
+  label = separator.join(names) + separator
+
+  lines = check.wrap_path(label, separator, 20)
+
+  assert lines == [
+      separator.join(["", "home", "someone", ""]),
+      "checkout" + separator,
+      "n" * 20,
+      separator.join(["n" * 5, "queries", ""]),
+  ]
+  assert "".join(lines) == label
+
+
+def test_wrap_path_at_the_line_width():
+  assert check.wrap_path("n" * 19 + "/q/", "/", 20) == ["n" * 19 + "/", "q/"]
+  assert check.wrap_path("n" * 20 + "/q/", "/", 20) == ["n" * 20, "/q/"]
+
+
+def test_unmapped_query_banner_breaks_after_separators(
+    tmp_path, monkeypatch, capsys
+):
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path)
+  label = "".join(f"directory_{i}/" for i in range(12))
+  directory = tmp_path / label
+  directory.mkdir(parents=True)
+  (directory / "unmapped.sql").write_text("SELECT 1\n", encoding="utf-8")
+
+  assert check.check_unmapped_queries(directory, set(), "PANEL_QUERIES") == 1
+
+  lines = capsys.readouterr().err.splitlines()
+  header = lines[2 : lines.index("  " + "*" * 64, 2)]
+  path_lines = [line[4:-1].rstrip() for line in header[1:]]
+  assert len(path_lines) > 2
+  assert all(line.endswith("/") for line in path_lines)
+  assert "".join(path_lines) == label
+
+
+def test_path_label_for_windows_paths():
+  root = PureWindowsPath("C:/work/sdk")
+
+  assert (
+      check.path_label(root / "dashboards" / "top_errors.sql", root)
+      == "dashboards/top_errors.sql"
+  )
+  assert (
+      check.path_label(PureWindowsPath("D:/other/top_errors.sql"), root)
+      == "D:\\other\\top_errors.sql"
+  )
 
 
 def test_missing_canonical_query_label(query_directory_label, capsys):

@@ -10,7 +10,7 @@
 SELECT
   timestamp,
   tool_name,
-  error_message,
+  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message,
   agent,
   session_id
 FROM `${project}.${dataset}.${view_prefix}tool_errors`
@@ -24,7 +24,7 @@ UNION ALL
 SELECT
   timestamp,
   tool_name,
-  error_message,
+  IF(COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE), error_message, NULL) AS error_message,
   agent,
   session_id
 FROM `${project}.${dataset}.${view_prefix}tool_completions`

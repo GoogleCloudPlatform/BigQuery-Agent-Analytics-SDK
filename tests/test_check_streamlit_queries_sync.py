@@ -18,6 +18,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_streamlit_queries_sync
 
+_DISPLAY_ERROR_MESSAGE = (
+    f'IF({check_streamlit_queries_sync.queries.HAS_ERROR_MESSAGE.format(p="")},'
+    " error_message, NULL) AS error_message"
+)
+
 
 def run_check_with_patch(query_filename: str, patched_sql: str):
   original_get_query = check_streamlit_queries_sync.get_streamlit_query
@@ -446,9 +451,9 @@ TOKEN_SUMS = {
         ),
         (
             "tool_errors.sql",
-            "  tool_name,\n  error_message,\n  agent,\n  session_id\n"
+            f"  tool_name,\n  {_DISPLAY_ERROR_MESSAGE},\n  agent,\n  session_id\n"
             "FROM `project.dataset.adk_tool_errors`",
-            "  agent,\n  session_id,\n  tool_name,\n  error_message\n"
+            f"  agent,\n  session_id,\n  tool_name,\n  {_DISPLAY_ERROR_MESSAGE}\n"
             "FROM `project.dataset.adk_tool_errors`",
             "tool_name",
         ),
@@ -470,7 +475,40 @@ def test_query_drift_detected(filename, old, new, expected_token):
   assert expected_token in stderr
   if "missing required token column" not in expected_token:
     assert "has drifted from Grafana" in stderr
-    assert f"--- dashboards/grafana/queries/{filename}" in stderr.splitlines()
+    queries_label = check_streamlit_queries_sync.QUERIES_DIRECTORY.relative_to(
+        REPOSITORY_ROOT
+    ).as_posix()
+    assert f"--- {queries_label}/{filename}" in stderr.splitlines()
+
+
+@pytest.mark.parametrize("outside", [True, False], ids=["outside", "in_repo"])
+def test_unmapped_query_banner(tmp_path, monkeypatch, capsys, outside):
+  directory = tmp_path / "checkout_of_the_sdk" / "grafana" / "queries"
+  directory.mkdir(parents=True)
+  (directory / "unmapped.sql").write_text("SELECT 1", encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      tmp_path / "other_repository" if outside else directory.parents[1],
+  )
+
+  assert (
+      check_streamlit_queries_sync.check_unmapped_canonical_queries(
+          directory, set()
+      )
+      == 1
+  )
+  lines = capsys.readouterr().err.splitlines()
+  border = "  " + "*" * 64
+  header = lines[2 : lines.index(border, 2)]
+  assert all(len(line) == len(border) and line[-1] == "*" for line in header)
+  text = [line[4:-1].rstrip() for line in header]
+  title = "ERROR: unmapped SQL files in"
+  if outside:
+    assert text[0] == title
+    assert "".join(text[1:]) == str(directory) + os.sep
+  else:
+    assert text == [f"{title} grafana/queries/"]
 
 
 def test_unmapped_and_missing_query_guards(tmp_path):

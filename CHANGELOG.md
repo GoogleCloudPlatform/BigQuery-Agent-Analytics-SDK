@@ -108,6 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`summarize_old_context(preserve_recent=0)` summarizes every memory
+  (#1143)** — the list was split with `memories[:-preserve_recent]`, which
+  is empty for 0, so nothing was summarized and every memory came back as
+  recent. It now splits at `len(memories) - preserve_recent`.
 - **Numeric values in failure evidence (#1064)** — `build_evidence_packet()`
   now withholds an amount repeated from a longer private value such as
   `42.5 mm` or `$42.5` in both JSON and Markdown. A reference of `5` no
@@ -142,6 +146,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still exits non-zero. It uses staged batch loads so an immediate
   retry can replace graph rows without waiting for the streaming
   buffer. Budget one load job per populated table per session.
+- **The batch-load staging step no longer skips rows quietly (#1137)** —
+  `OntologyMaterializer(write_mode="batch_load")` now sets
+  `max_bad_records=0` and `ignore_unknown_values=False` on the load, whatever
+  the client's defaults for these two are. It reports a table as failed, with
+  its existing rows kept, when BigQuery stages a different number of rows than
+  were sent.
 - **Partial table insert failure no longer reports `ok=true` (#1115,
   #1117)** — a materialize-window run where some tables inserted and
   another table's insert failed used to mark the session ok and advance

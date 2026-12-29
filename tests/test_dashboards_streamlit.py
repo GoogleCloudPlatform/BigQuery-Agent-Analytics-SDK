@@ -37,6 +37,7 @@ import charts
 import models
 import queries
 
+from tests.test_grafana_dashboard import assert_displayed_error_messages
 from tests.test_grafana_dashboard import assert_error_query
 
 if _PREV_SKIP_DOTENV is None:
@@ -398,7 +399,7 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
       ") AS model",
       "JSON_VALUE(content, '$.tool') AS tool_name",
       "SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms",
-      "error_message",
+      f'IF({queries.HAS_ERROR_MESSAGE.format(p="")}, error_message, NULL) AS error_message',
       "trace_id",
       "span_id",
       "parent_span_id",
@@ -482,7 +483,9 @@ def test_sql_builders_and_scope(sample_refs, sample_window):
   # Both arms list tool_name and error_message before agent and session_id.
   assert (
       terr.count(
-          "SELECT\n  timestamp,\n  tool_name,\n  error_message,\n  agent,\n"
+          "SELECT\n  timestamp,\n  tool_name,\n"
+          f'  IF({queries.HAS_ERROR_MESSAGE.format(p="")}, error_message, NULL)'
+          " AS error_message,\n  agent,\n"
           "  session_id\nFROM"
       )
       == 2
@@ -1545,7 +1548,9 @@ def test_panel_branches():
     charts.panel("With Chart", fig, df, key="k")
     mock_plotly.assert_called_once_with(fig, width="stretch", key="k")
     mock_expander.assert_called_once_with("Table view", expanded=False)
-    mock_df.assert_called_once_with(df, width="stretch", hide_index=True)
+    mock_df.assert_called_once_with(
+        df, width="stretch", hide_index=True, placeholder=""
+    )
 
     mock_plotly.reset_mock()
     mock_expander.reset_mock()
@@ -1559,7 +1564,9 @@ def test_panel_branches():
     charts.panel("Table Only", None, df)
     mock_plotly.assert_not_called()
     mock_expander.assert_called_once_with("Table view", expanded=True)
-    mock_df.assert_called_once_with(df, width="stretch", hide_index=True)
+    mock_df.assert_called_once_with(
+        df, width="stretch", hide_index=True, placeholder=""
+    )
 
 
 # ------------------------------------------------------------------ #
@@ -1830,7 +1837,7 @@ def test_row_overview_and_llm_metrics(sample_context):
     metric_calls.clear()
     with (
         mock.patch.object(app.st, "session_state", {}),
-        mock.patch.object(app.st, "caption"),
+        mock.patch.object(app.st, "caption") as caption,
         mock.patch.object(
             app,
             "fetch",
@@ -1841,6 +1848,10 @@ def test_row_overview_and_llm_metrics(sample_context):
     ):
       app.row_overview(sample_context)
       assert metric_calls == expected
+      caption.assert_any_call(
+          "Blank and placeholder messages are excluded, so these counts are a"
+          " subset of Errors over time."
+      )
 
   assert [t.name for t in panel_figs["Events over time"].data] == ["E1"]
   assert [t.name for t in panel_figs["Errors over time"].data] == ["ERR"]
@@ -2032,7 +2043,7 @@ def test_row_overview_and_llm_metrics(sample_context):
       )
       assert trace_calls[-1].filters.session_ids == ("sess-2",)
       mock_df.assert_called_once_with(
-          mock.ANY, width="stretch", hide_index=True
+          mock.ANY, width="stretch", hide_index=True, placeholder=""
       )
 
 
@@ -2615,6 +2626,9 @@ def test_apptest_lazy_tabs_and_session_trace_preservation(
     )
     assert len(at.dataframe) == 2
     assert list(at.dataframe[1].value["event_id"]) == ["evt-1", "evt-2"]
+    # Streamlit shows a NULL as "None" unless the table sets a placeholder.
+    assert at.dataframe[1].proto.placeholder == ""
+    assert at.dataframe[1].proto.HasField("placeholder")
     assert any(
         "read the session chronologically" in c.value for c in at.caption
     )
@@ -2679,3 +2693,25 @@ def test_apptest_lazy_tabs_and_session_trace_preservation(
 def test_error_builder_matches_sdk(name, kwargs, sample_refs, sample_window):
   build = getattr(queries, f"build_{name}_sql")
   assert_error_query(build(sample_refs, sample_window, **kwargs), name)
+
+
+@pytest.mark.parametrize(
+    ("name", "event_type"),
+    [
+        ("tool_errors", "TOOL_ERROR"),
+        ("tool_errors", "TOOL_COMPLETED"),
+        ("trace_detail", "LLM_ERROR"),
+    ],
+)
+def test_error_message_display(name, event_type, sample_refs, sample_window):
+  build = getattr(queries, f"build_{name}_sql")
+  sql = build(sample_refs, sample_window, limit=100)
+  sql = sql.replace(
+      f"`{sample_refs.project}.{sample_refs.dataset}.",
+      "`YOUR_PROJECT_ID.YOUR_DATASET_ID.",
+  )
+  for param in ("agents", "user_ids", "session_ids", "event_types"):
+    sql = sql.replace(f"UNNEST(@{param})", f"('{models.ALL_SENTINEL}')")
+  assert_displayed_error_messages(
+      sql, event_type, timestamp="2026-09-01T01:00:00Z"
+  )
