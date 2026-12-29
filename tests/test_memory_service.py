@@ -895,12 +895,15 @@ class TestLLMModel:
     # Saved before the call, so a change that edits the input list in place
     # can't also change what the assertion expects.
     expected_recent = list(episodes[2:])
+    original = list(episodes)
     with patch("google.genai.Client", return_value=client):
       summary, recent = await ContextManager().summarize_old_context(
           episodes, preserve_recent=1
       )
     assert summary == "summary"
     assert recent == expected_recent
+    # The caller's list is left as it was.
+    assert episodes == original
     prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
     assert "User: message 0" in prompt
     assert "User: message 1" in prompt
