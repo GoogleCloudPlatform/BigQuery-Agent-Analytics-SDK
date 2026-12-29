@@ -465,7 +465,7 @@ The Context Graph is implemented as a standalone module (`~1300 lines`) in the B
 | Class | Responsibility |
 |-------|---------------|
 | `ContextGraphManager` | Main entry point: extraction, cross-links, graph creation, GQL queries, world-change detection |
-| `ContextGraphConfig` | Configuration: endpoint, table names, graph name, extraction prompt |
+| `ContextGraphConfig` | Configuration: endpoint, table names, graph name, extraction prompt, and `publish_retry_delay_seconds` for concurrent writes |
 | `BizNode` | Dataclass representing an extracted business entity |
 | `WorldChangeReport` | Pydantic model: safety verdict, alerts, fail-closed flag |
 | `WorldChangeAlert` | Pydantic model: individual drift alert with severity |
