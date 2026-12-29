@@ -66,11 +66,13 @@ from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
 from .trace import _decode_row_attributes
+from .trace import _error_message_or_none
 from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
 from .trace import _is_json_text
 from .trace import _is_missing
+from .trace import _latency_numbers
 from .trace import _loads_row_content
 from .trace import _str_or_none
 from .trace import Trace
@@ -118,7 +120,7 @@ class TraceEvent:
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
   latency_ms: Optional[float] = None
-  status: str = "OK"
+  status: Optional[str] = "OK"
   error_message: Optional[str] = None
   invocation_id: Optional[str] = None
 
@@ -141,32 +143,19 @@ class TraceEvent:
     if not isinstance(event_type, str):
       event_type = "UNKNOWN"
 
-    latency_ms = row.get("latency_ms")
-    if isinstance(latency_ms, str):
-      try:
-        latency_data = json.loads(latency_ms)
-      except (ValueError, TypeError, RecursionError):
-        latency_ms = None
-      else:
-        latency_ms = (
-            latency_data.get("total_ms")
-            if isinstance(latency_data, dict)
-            else None
-        )
-    elif isinstance(latency_ms, dict):
-      latency_ms = latency_ms.get("total_ms")
+    latency_ms, _ = _latency_numbers(row.get("latency_ms"))
 
     return cls(
         event_type=event_type,
-        agent=row.get("agent"),
+        agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now()),
         content=content,
         attributes=attributes,
         span_id=_str_or_none(row.get("span_id")),
         parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
-        status=row.get("status", "OK"),
-        error_message=row.get("error_message"),
+        status=_str_or_none(row.get("status", "OK")),
+        error_message=_error_message_or_none(row.get("error_message")),
         invocation_id=_str_or_none(row.get("invocation_id")),
     )
 
