@@ -22,6 +22,7 @@ import sys
 
 import pytest
 
+from bigquery_agent_analytics.eval_suite import EvalCategory
 from bigquery_agent_analytics.evaluators import EvaluationReport
 from bigquery_agent_analytics.formatter import format_output
 from bigquery_agent_analytics.trace import Span
@@ -181,6 +182,48 @@ class TestFormatTable:
   def test_line_breaks_in_a_flat_dict_value_stay_on_its_line(self):
     out = format_output({"error": "line one\nline two", "n": 1}, "table")
     assert out.split("\n") == ["error  line one line two", "n      1"]
+
+  @pytest.mark.parametrize(
+      "brk",
+      ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+  )
+  def test_other_line_breaks_in_a_value_stay_on_its_row(self, brk):
+    data = [{"error": f"one{brk}two", "tool": "search"}]
+    lines = format_output(data, "table").splitlines()
+    assert len(lines) == 3  # header + separator + 1 row
+    assert lines[2].startswith("one two")
+    assert lines[0].index("tool") == lines[2].index("search")
+    flat = format_output({"error": f"one{brk}two"}, "table")
+    assert flat.splitlines() == ["error  one two"]
+
+  def test_line_breaks_in_keys_stay_on_the_header_line(self):
+    lines = format_output([{"a\nb": 1, "c": 2}], "table").split("\n")
+    assert len(lines) == 3
+    assert lines[0] == "a b  c"
+    assert lines[2].index("2") == lines[0].index("c")
+    flat = format_output({"a\nb": 1, "c": 2}, "table")
+    assert flat.split("\n") == ["a b  1", "c    2"]
+
+  def test_keys_with_the_same_label_keep_their_own_columns(self):
+    # "a\nb" and "a b" both display as "a b"; each column keeps its own
+    # values even when the keys come in a different order in a later row.
+    rows = [{"a\nb": 1, "a b": 2}, {"a b": 3, "a\nb": 4}]
+    lines = format_output(rows, "table").split("\n")
+    assert lines[0] == "a b  a b"
+    assert lines[2].split() == ["1", "2"]
+    assert lines[3].split() == ["4", "3"]
+
+  def test_line_breaks_in_scalar_list_items_stay_on_one_line(self):
+    out = format_output(["one\ntwo", "three\u2028four"], "table")
+    assert out.splitlines() == ["one two", "three four"]
+
+  def test_str_enum_key_header_shows_its_value(self):
+    lines = format_output([{EvalCategory.CAPABILITY: 3}], "table").split("\n")
+    assert lines[0] == "capability"
+
+  def test_non_string_keys_in_a_list_of_dicts(self):
+    lines = format_output([{1: 2}], "table").split("\n")
+    assert lines == ["1", "-", "2"]
 
   def test_empty_list(self):
     out = format_output([], "table")
