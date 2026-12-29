@@ -64,6 +64,7 @@ Example usage::
 from __future__ import annotations
 
 from collections.abc import Callable
+import copy
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
@@ -263,6 +264,10 @@ class ContextGraphConfig(BaseModel):
       endpoint: AI.GENERATE endpoint for entity extraction.
       entity_types: Domain-specific entity types to extract.
       max_hops: Maximum causal hops for GQL traversal.
+      publish_retry_delay_seconds: Minimum delay before the first retry
+          after a concurrent update (default 60 seconds). The second retry
+          waits at least twice this value. Each wait can be up to 50% longer
+          due to jitter, and the call blocks while it waits. At most 300.
 
   Every table name and the graph name are formatted into backtick-quoted
   ``{project}.{dataset}.{name}`` paths, so each must be one table name,
@@ -291,6 +296,9 @@ class ContextGraphConfig(BaseModel):
       ]
   )
   max_hops: int = Field(default=20)
+  publish_retry_delay_seconds: float = Field(
+      default=60.0, ge=0, le=300, allow_inf_nan=False
+  )
 
   @field_validator(
       "biz_nodes_table",
@@ -435,8 +443,6 @@ _CANDIDATES_SCHEMA = [
 ]
 
 _PUBLISH_MAX_ATTEMPTS = 3
-_PUBLISH_INITIAL_BACKOFF_SECONDS = 1.0
-_PUBLISH_MIN_JITTER_FRACTION = 0.5
 
 _PUBLISH_ROWS_QUERY = """\
 BEGIN TRANSACTION;
@@ -1169,17 +1175,17 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     query = _PUBLISH_ROWS_QUERY.format(
         statements=";\n  ".join(statements) + ";",
     )
+    initial_delay = self.config.publish_retry_delay_seconds
     for attempt in range(1, _PUBLISH_MAX_ATTEMPTS + 1):
       try:
-        self.client.query(query, job_config=job_config).result()
+        # The labeled client adds SDK labels to the config in place.
+        self.client.query(query, job_config=copy.deepcopy(job_config)).result()
         return True
       except Exception as e:
         concurrent_update = _CONCURRENT_UPDATE_MARKER in str(e).lower()
         if concurrent_update and attempt < _PUBLISH_MAX_ATTEMPTS:
-          backoff = _PUBLISH_INITIAL_BACKOFF_SECONDS * 2 ** (attempt - 1)
-          delay = random.uniform(
-              backoff * _PUBLISH_MIN_JITTER_FRACTION, backoff
-          )
+          backoff = initial_delay * 2 ** (attempt - 1)
+          delay = random.uniform(backoff, backoff * 1.5)
           logger.info(
               "Retrying %s after a concurrent update in %.2f seconds"
               " (attempt %d of %d).",
@@ -1397,8 +1403,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     IDs in one transaction.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    tries again, up to 3 times in total. If every try is aborted, it
-    returns False and leaves prior rows intact.
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         nodes: List of BizNode objects to store.
@@ -1456,8 +1463,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Existing links for the given sessions are replaced in one transaction.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    tries again, up to 3 times in total. If every try is aborted, it
-    returns False and leaves prior rows intact.
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         session_ids: Sessions to create cross-links for.
@@ -2302,8 +2310,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     inserts the new points and candidates.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    tries again, up to 3 times in total. If every try is aborted, it
-    returns False and leaves prior rows intact.
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         decision_points: List of DecisionPoint objects.
@@ -2388,8 +2397,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Existing edges for the given sessions are replaced in one transaction.
 
     If BigQuery aborts the publish due to a concurrent update, the call
-    tries again, up to 3 times in total. If every try is aborted, it
-    returns False and leaves prior rows intact.
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         session_ids: Sessions to create decision edges for.

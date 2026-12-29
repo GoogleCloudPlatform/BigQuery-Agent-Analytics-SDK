@@ -108,12 +108,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Context graph writes are published in one transaction (#1161, #1167)** —
+- **Context graph writes are published in one transaction (#1155, #1161, #1167, #1173)** —
   replacing the business entities, decision points and candidates,
   cross-links or decision edges of a set of sessions now either takes effect
   completely or changes nothing. When BigQuery cancels the transaction
-  because of a concurrent update, the write is tried up to 3 times, and the
-  call returns `False` if all of them fail.
+  because of a concurrent update, the write is tried up to three times.
+  `ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
+  before the first retry and defaults to 60 seconds. The second wait has twice
+  the base delay, and jitter can add up to 50% to each wait. Each attempt
+  uses a fresh job config to avoid duplicate SDK label warnings. The call
+  returns `False` if all attempts fail.
 
 - **Table output keeps line breaks in a value on its row (#1142)** —
   `format_output(..., "table")` printed values as they were, so a value
