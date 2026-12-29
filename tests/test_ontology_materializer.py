@@ -30,6 +30,7 @@ from bigquery_agent_analytics.extracted_models import ExtractedGraph
 from bigquery_agent_analytics.extracted_models import ExtractedNode
 from bigquery_agent_analytics.extracted_models import ExtractedProperty
 from bigquery_agent_analytics.ontology_materializer import _ddl_type
+from bigquery_agent_analytics.ontology_materializer import _format_insert_error
 from bigquery_agent_analytics.ontology_materializer import _parse_key_segment
 from bigquery_agent_analytics.ontology_materializer import _route_edge
 from bigquery_agent_analytics.ontology_materializer import _route_node
@@ -1262,6 +1263,30 @@ class TestMaterialize:
               id="all_stopped",
           ),
           pytest.param(
+              [
+                  {"errors": [{}, {"message": "  "}]},
+                  {"errors": [{"reason": "stopped", "message": "second row"}]},
+              ],
+              "2 row(s) rejected: stopped second row",
+              id="all_stopped_after_empty_errors",
+          ),
+          pytest.param(
+              [
+                  {"errors": 42},
+                  {"errors": ({"reason": "stopped", "message": "second row"},)},
+              ],
+              "2 row(s) rejected: stopped second row",
+              id="all_stopped_after_malformed_errors_value",
+          ),
+          pytest.param(
+              [
+                  {"errors": [{"reason": "stopped", "message": "first row"}]},
+                  {"errors": [{"reason": "invalid", "location": "score"}]},
+              ],
+              "2 row(s) rejected: invalid score",
+              id="reason_and_location_without_message",
+          ),
+          pytest.param(
               [{"index": 0, "errors": []}],
               "1 row(s) rejected",
               id="no_error_details",
@@ -1311,6 +1336,98 @@ class TestMaterialize:
     status = result.table_statuses["p.d.alpha_table"]
     assert status.insert_error == expected
     assert status.insert_status == ("insert_failed" if failure else "inserted")
+
+
+@pytest.mark.parametrize(
+    "message, other_message, expected",
+    [
+        pytest.param(
+            "Query column score has type STRING instead of INT64",
+            "Processing aborted",
+            "Query column score has type STRING instead of INT64",
+            id="specific_top_level_error",
+        ),
+        pytest.param(
+            "Invalid integer value: errors[]",
+            "Processing aborted",
+            "Invalid integer value: errors[]",
+            id="rejected_value_contains_errors_collection_name",
+        ),
+        pytest.param(
+            "Invalid integer value: encountered too many errors",
+            "Processing aborted",
+            "Invalid integer value: encountered too many errors",
+            id="rejected_value_repeats_summary_words",
+        ),
+        pytest.param(
+            'Invalid integer value: "JSON table encountered too many errors"',
+            "Processing aborted",
+            'Invalid integer value: "JSON table encountered too many errors"',
+            id="rejected_value_repeats_full_summary",
+        ),
+        pytest.param(
+            'Invalid value: "a. Please look into the errors[] collection for'
+            ' more details. File: gs://b/f.json"',
+            "Processing aborted",
+            'Invalid value: "a. Please look into the errors[] collection for'
+            ' more details. File: gs://b/f.json"',
+            id="rejected_value_repeats_load_hint",
+        ),
+        pytest.param(
+            'Invalid value: "a. See the errors[] collection for the full list'
+            ' of column type mismatches. File: gs://b/f.json"',
+            "Processing aborted",
+            'Invalid value: "a. See the errors[] collection for the full list'
+            ' of column type mismatches. File: gs://b/f.json"',
+            id="rejected_value_repeats_query_hint",
+        ),
+        pytest.param(
+            "Error while reading data, error message: JSON processing"
+            " encountered too many errors, giving up. Rows: 1; errors: 1.",
+            "No such field: score",
+            "No such field: score",
+            id="processing_summary",
+        ),
+        pytest.param(
+            "JSON table encountered too many errors",
+            "\x00\x1b",
+            "400 JSON table encountered too many errors",
+            id="control_only_detail",
+        ),
+    ],
+)
+def test_format_job_insert_error(message, other_message, expected):
+  job = MagicMock(
+      error_result={"message": message},
+      errors=[{"message": other_message}],
+  )
+  assert _format_insert_error(BadRequest(message), job) == expected
+
+
+def test_format_job_insert_error_reads_details_for_empty_result():
+  job = MagicMock(error_result={}, errors=[{"message": "No such field: score"}])
+  assert (
+      _format_insert_error(BadRequest("job failed"), job)
+      == "No such field: score"
+  )
+
+
+@pytest.mark.parametrize(
+    "message", ["No access to target", "accessDenied: No access to target"]
+)
+def test_format_specific_job_error_with_metadata(message):
+  job = MagicMock(
+      error_result={
+          "reason": "accessDenied",
+          "location": "target",
+          "message": message,
+      },
+      errors=[{"reason": "stopped", "message": "Processing aborted"}],
+  )
+  assert (
+      _format_insert_error(BadRequest(message), job)
+      == "accessDenied target No access to target"
+  )
 
 
 class TestBatchLoadStaging:
