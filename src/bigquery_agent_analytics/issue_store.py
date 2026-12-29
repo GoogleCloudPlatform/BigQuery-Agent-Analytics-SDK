@@ -1716,7 +1716,7 @@ def _past(name: str, value: Any, now: datetime) -> datetime:
     raise TypeError(f"{name} must be a datetime")
   if value.utcoffset() is None:
     raise ValueError(f"{name} must have a time zone")
-  value = value.astimezone(timezone.utc)
+  value = _in_utc(value)
   if value > now:
     raise ValueError(f"{name} must not be in the future")
   return value
@@ -1978,10 +1978,14 @@ def _session_time(facts: SessionFacts) -> Optional[datetime]:
   return max((time for time in times if time is not None), default=None)
 
 
-def _utc(value: datetime) -> str:
+def _in_utc(value: datetime) -> datetime:
   """The time in UTC, to the microsecond, as BigQuery keeps it.
 
   A pandas ``Timestamp`` is a datetime that can also hold nanoseconds.
   """
   value = value.astimezone(timezone.utc)
-  return datetime.combine(value.date(), value.time(), timezone.utc).isoformat()
+  return datetime.combine(value.date(), value.time(), timezone.utc)
+
+
+def _utc(value: datetime) -> str:
+  return _in_utc(value).isoformat()

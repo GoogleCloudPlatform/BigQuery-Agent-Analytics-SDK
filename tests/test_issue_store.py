@@ -3049,9 +3049,19 @@ class TestFixes:
   ):
     deployed_at = pd.Timestamp("2026-03-01T12:00:00.123456789Z")
     _fix(client, fetch, deployed_at=deployed_at)
+    # The client gets the time that was hashed, not one it has to cut itself.
+    (sent,) = [
+        p.value
+        for sql, config in bq.queries
+        if _is_event_insert(sql)
+        for p in config.query_parameters
+        if p.name == "deployed_at"
+    ]
+    assert type(sent) is datetime
+    assert sent == DAY_1 + timedelta(microseconds=123456)
     (issue,) = list_issues(client)
     (fix,) = issue.fixes
-    assert fix.deployed_at == DAY_1 + timedelta(microseconds=123456)
+    assert fix.deployed_at == sent
     _fix(client, fetch, deployed_at=fix.deployed_at)
     _fix(client, fetch, deployed_at=deployed_at)
     assert len(_events(bq)) == 1
