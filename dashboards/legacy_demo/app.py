@@ -210,4 +210,4 @@ with tabs[5]:
                     error_message, NULL) AS error_message
             FROM {table_ref} WHERE session_id = @sid ORDER BY timestamp
         """, params=[bigquery.ScalarQueryParameter("sid", "STRING", sel_id)])
-        st.dataframe(trace_detail, use_container_width=True, placeholder="")
+        st.dataframe(trace_detail, width="stretch", placeholder="")
