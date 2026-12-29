@@ -1513,7 +1513,7 @@ relevant = ctx_mgr.select_relevant_context(
 # in input order, so they stay newest-first here.
 summary, recent = await ctx_mgr.summarize_old_context(
     memories=episodes,
-    preserve_recent=5,
+    preserve_recent=2,
 )
 ```
 
