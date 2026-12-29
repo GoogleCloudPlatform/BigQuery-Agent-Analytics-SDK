@@ -42,7 +42,9 @@ _MISSING = "not provided"
 _EMBEDDED_JSON_DEPTH = 2
 # A hyphen can introduce a range endpoint or separate a label from an
 # amount. Compare magnitudes, keeping signs inside exponents.
-_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+# Consume dotted runs together so a version or address cannot supply a
+# fractional suffix or an unrelated integer.
+_NUMBER = re.compile(r"\.?[0-9]+(?:\.[0-9]+)*(?:[eE][+-]?[0-9]+)?")
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -269,25 +271,27 @@ def _numbers(text: str, *, private: bool = False) -> Iterator[Decimal]:
   # The judge collapses newlines and can quote part of a record. Neither
   # case requires a complete JSON document to compare decimal amounts.
   for match in _NUMBER.finditer(text):
+    token = match[0]
+    if token.count(".") > 1:
+      continue
     if private:
-      # Don't turn digits in names, JSON escapes or dates and times into
-      # separate private amounts. The full strings still match literally.
+      # Keep names, escapes and joined values like 5,000 or 10:30 literal.
+      # A comma can also separate list items, so don't strip it as grouping.
       start, end = match.span()
       if (
           (start and text[start - 1] in string.ascii_letters + "_")
           or (
               start >= 2
-              and text[start - 1] in "-/:"
+              and text[start - 1] in "-/:,"
               and text[start - 2].isdigit()
           )
           or (
               end + 1 < len(text)
-              and text[end] in "-/:"
+              and text[end] in "-/:,"
               and text[end + 1].isdigit()
           )
       ):
         continue
-    token = match[0]
     # Skip padded date/time fields like 05, but keep 0012.50 intact.
     if len(token) > 1 and token.startswith("0") and token.isdigit():
       continue

@@ -396,8 +396,11 @@ def test_amount_in_private_context_is_withheld_without_matching_ids():
     ("reference", "title"),
     [
         ({"user42": 10}, "Check 42 rows"),
+        ("row_42", "Check 42 rows"),
         (r'{"city":"\u5317"}', "Check 5317 rows"),
+        (r"\u20ac", "Check 20 rows"),
         ("Measured on 2026-04-01 at 12:30", "Compare 2026 rows in 30 batches"),
+        ("Recorded 04/01/2026", "Compare 2026 rows"),
     ],
 )
 def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
@@ -406,6 +409,43 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
   )
   assert json.loads(raw)["issue"]["title"] == title
   assert title in md
+
+
+@pytest.mark.parametrize(
+    ("reference", "amount", "other"),
+    [
+        (".75", "Expected 0.75", "Check 75 rows"),
+        (".50", "Threshold 0.50", "Check 50 rows"),
+        (".5 mm", "Observed 0.5 mm", "Read 5 files"),
+        ("0.85", "Observed .85", "Check 85 rows"),
+        ("1,234.50", "Paid 1,234.50", "Step 1 failed at 234.50"),
+        ("5,000", "Read 5,000 entries", "Read 5 files"),
+    ],
+)
+def test_decimal_and_grouped_answers_do_not_supply_fragments(
+    reference, amount, other
+):
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=reference)], title=amount, test_steps=other
+  )
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == "withheld"
+  assert packet["fix"]["test_steps"] == other
+  assert amount not in md and other in md
+
+
+@pytest.mark.parametrize(
+    "note", ["Python 3.12.5", "Python v3.12.5", "Host 10.0.0.1"]
+)
+def test_dotted_context_stays_private_without_hiding_unrelated_numbers(note):
+  title = "Check 5 of 10 rows at 0.1 and 3.12"
+  raw, md = build_evidence_packet(
+      [_example(context={"note": note})], title=title, test_steps=note
+  )
+  packet = json.loads(raw)
+  assert packet["fix"]["test_steps"] == "withheld"
+  assert packet["issue"]["title"] == title
+  assert note not in md and title in md
 
 
 def test_newline_delimited_json_context_protects_each_record():
