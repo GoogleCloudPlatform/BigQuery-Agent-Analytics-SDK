@@ -1309,13 +1309,15 @@ def test_legacy_demo_trace_explorer_masks_error_messages():
     )
 
 
-def test_legacy_demo_trace_explorer_dataframe_options():
-  app = ROOT / "dashboards/legacy_demo/app.py"
+def test_legacy_demo_display_options():
+  source = (ROOT / "dashboards/legacy_demo/app.py").read_text()
+  calls = [
+      node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+  ]
   (dataframe,) = (
       node
-      for node in ast.walk(ast.parse(app.read_text()))
-      if isinstance(node, ast.Call)
-      and ast.unparse(node.func) == "st.dataframe"
+      for node in calls
+      if ast.unparse(node.func) == "st.dataframe"
       and node.args
       and ast.unparse(node.args[0]) == "trace_detail"
   )
@@ -1326,7 +1328,19 @@ def test_legacy_demo_trace_explorer_dataframe_options():
   }
   assert options.get("placeholder") == ""
   assert options.get("width") == "stretch"
-  assert "use_container_width" not in options
+  assert "use_container_width" not in source
+
+  charts = [
+      call for call in calls if ast.unparse(call.func) == "st.plotly_chart"
+  ]
+  assert charts
+  for chart in charts:
+    assert any(
+        keyword.arg == "width"
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value == "stretch"
+        for keyword in chart.keywords
+    ), f'st.plotly_chart on line {chart.lineno} must set width="stretch"'
 
 
 def assert_displayed_error_messages(sql, event_type, **columns):
