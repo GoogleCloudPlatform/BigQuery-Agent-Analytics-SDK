@@ -74,4 +74,6 @@ jobs:
       - name: Verify minimum Streamlit floor dependency
         run: |
           pip install "streamlit==1.63.0"
-          pytest --tb=short -q tests/test_dashboards_streamlit.py
+          pytest --tb=short -q \
+            tests/test_dashboards_streamlit.py \
+            tests/test_dashboards_streamlit_bqca.py
