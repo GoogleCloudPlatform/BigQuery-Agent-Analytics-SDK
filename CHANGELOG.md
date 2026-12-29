@@ -112,9 +112,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
   `trace_id` (such as NaN) is now `None`, like the span IDs. A missing
   `error_message` is `None` and any other non-string one becomes text (JSON
-  for a dict or list), so `Span.summary` no longer raises on it. `latency_ms`
-  given as JSON text that is not an object no longer raises: a number is read
-  as the total, anything else as `None`. A NaN total is `None` too.
+  for a dict or list), so `Span.summary` no longer raises on it. An
+  `error_message` given as bytes that spell a missing value (such as `b""`
+  or `b"null"`) or as a masked NumPy value no longer sets `has_error`.
+  `latency_ms` given as JSON text that is not an object no longer raises: a
+  number is read as the total. `latency_ms` and `time_to_first_token_ms`
+  keep only finite numbers (a `Decimal` as a `float`); anything else, such
+  as NaN, infinity, a bool or text, is `None`.
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as

@@ -36,10 +36,12 @@ from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from decimal import Decimal
 from enum import Enum
 import functools
 import json
 import math
+import numbers
 import re
 import sys
 from types import MappingProxyType
@@ -1004,19 +1006,43 @@ def _error_message_or_none(value: Any) -> Optional[str]:
   """Returns an ``error_message`` as text, or ``None`` if it is missing.
 
   Unlike ``_str_or_none``, this keeps a malformed value (as JSON for a dict
-  or list), so that its row still counts as an error.
+  or list), so that its row still counts as an error. It never raises.
   """
-  value = _from_numpy(value)
+  try:
+    value = _from_numpy(value)
+  except Exception:  # Such as RecursionError: go on with the value as it is.
+    pass
   if _is_missing(value):
     return None
   if isinstance(value, bytes):
     return value.decode("utf-8", "replace")
   if isinstance(value, str):
     return value
+  for to_text in (_answer_text, str):
+    try:
+      return to_text(value)
+    except Exception:  # Too deeply nested, or a value without usable text.
+      continue
+  return f"<unreadable {type(value).__name__}>"
+
+
+def _finite_number_or_none(value: Any) -> Optional[float]:
+  """Returns a finite number, or ``None`` for anything else, bools included.
+
+  An ``int`` or ``float`` keeps its type and a NumPy scalar becomes the
+  matching one. Other real numbers and ``Decimal`` become a ``float``.
+  """
   try:
-    return _answer_text(value)
-  except (TypeError, ValueError, RecursionError):
-    return str(value)
+    number = _from_numpy(value)
+    if isinstance(number, bool):
+      return None
+    if not isinstance(number, (int, float)):
+      if not isinstance(number, (Decimal, numbers.Real)):
+        return None
+      number = float(number)
+    return number if math.isfinite(number) else None
+  except (ValueError, OverflowError, RecursionError):
+    return None
 
 
 def _is_bigquery_row(value: Any) -> bool:
@@ -1137,7 +1163,7 @@ class Span:
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
   latency_ms: Optional[float] = None
-  status: str = "OK"
+  status: Optional[str] = "OK"
   error_message: Optional[str] = None
   content_parts: list[ContentPart] = field(default_factory=list)
   children: list[Span] = field(default_factory=list)
@@ -1212,20 +1238,24 @@ class Span:
     if not isinstance(event_type, str):
       event_type = "UNKNOWN"
 
-    latency_ms = _from_numpy(row.get("latency_ms"))
+    # Not _from_numpy: it would walk a whole dict to read two numbers.
+    row_latency = latency_ms = row.get("latency_ms")
+    if _is_zero_dimensional_numpy_array(row_latency):
+      try:
+        latency_ms = row_latency[()]
+      except Exception:  # NumPy subclasses can define arbitrary indexing.
+        latency_ms = None
     time_to_first_token_ms = None
-    if isinstance(latency_ms, str):
+    if _is_json_text(row_latency, latency_ms):
       try:
         latency_ms = json.loads(latency_ms)
       except (ValueError, RecursionError):
         latency_ms = None
-      if isinstance(latency_ms, (bool, str, list)):
-        latency_ms = None
     if isinstance(latency_ms, dict):
       time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
       latency_ms = latency_ms.get("total_ms")
-    if _is_missing(latency_ms):
-      latency_ms = None
+    latency_ms = _finite_number_or_none(latency_ms)
+    time_to_first_token_ms = _finite_number_or_none(time_to_first_token_ms)
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
