@@ -408,7 +408,8 @@ Each entry includes:
   fully-succeeded sessions only. On a partial failure it can
   disagree with `table_statuses[].rows_inserted`, which also
   counts rows that landed for the failed session.
-* `table_statuses` — per-table cleanup/insert status. Check
+* `table_statuses` — per-table cleanup/insert status and
+  `insert_error`, the first available insert failure reason. Check
   `cleanup_status = "delete_failed"` even if the run succeeded.
   The table may contain duplicate rows (see below).
 * `compiled_outcomes` — C2 (compiled-extractor) telemetry.
@@ -443,6 +444,7 @@ A successful run looks like this in `jsonPayload`:
       "rows_inserted": 3,
       "cleanup_status": "deleted",
       "insert_status": "inserted",
+      "insert_error": null,
       "idempotent": true
     }
   },
@@ -785,8 +787,9 @@ that look identical from `rows_materialized` alone:
   session.) The `failures[].error_detail`
   names the specific tables (e.g.,
   `DecisionExecution: rows_attempted=3, insert_status='insert_failed'`),
-  and the aggregate `table_statuses` carries the per-table
-  diagnostic at the top level of the report. Diagnose by
+  and includes `insert_error` when a reason is available. The
+  aggregate `table_statuses` also carries the per-table
+  `insert_error` at the top level of the report. Diagnose by
   checking the SA's dataset write perm on the graph dataset
   or schema drift the binding-validate pre-flight missed.
 
