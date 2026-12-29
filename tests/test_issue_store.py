@@ -39,7 +39,6 @@ from google.api_core.exceptions import Forbidden
 from google.api_core.exceptions import NotFound
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
-import pandas as pd
 import pytest
 
 from bigquery_agent_analytics import Client
@@ -3047,6 +3046,7 @@ class TestFixes:
   def test_a_fix_with_nanoseconds_can_be_recorded_as_it_was_read(
       self, bq, client, fetch
   ):
+    pd = pytest.importorskip("pandas")
     deployed_at = pd.Timestamp("2026-03-01T12:00:00.123456789Z")
     _fix(client, fetch, deployed_at=deployed_at)
     # The client gets the time that was hashed, not one it has to cut itself.
