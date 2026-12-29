@@ -1015,7 +1015,8 @@ class TestSummarizeOldContextOrder:
       )
     assert summary == "summary"
     # The caller's list and its episodes are left as they were.
-    assert memories == original
+    # Comparing the fields as dicts also accepts an unchanged NaN or NaT.
+    assert [vars(m) for m in memories] == [vars(m) for m in original]
     prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
     return re.findall(r"User: <(\w+)>", prompt), [m.session_id for m in recent]
 
@@ -1102,12 +1103,18 @@ class TestSummarizeOldContextOrder:
     assert recent == ["ancient"]
 
   @pytest.mark.asyncio
-  async def test_nat_counts_as_a_missing_timestamp(self):
-    pd = pytest.importorskip("pandas")
+  @pytest.mark.parametrize("missing", ["NaN", "NaT"])
+  async def test_nan_and_nat_count_as_missing_timestamps(self, missing):
+    if missing == "NaT":
+      value = pytest.importorskip("pandas").NaT
+    else:
+      value = float("nan")
     day1, day2 = self._days_ago(1, 2)
-    nat = self._episode("nat", pd.NaT)
-    old, recent = await self._summarize([day1, nat, day2], preserve_recent=2)
-    assert old == ["nat"]
+    undated = self._episode("undated", value)
+    old, recent = await self._summarize(
+        [day1, undated, day2], preserve_recent=2
+    )
+    assert old == ["undated"]
     assert recent == ["day1", "day2"]
 
   @pytest.mark.asyncio

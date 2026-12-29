@@ -723,7 +723,7 @@ class ContextManager:
   def _recency_key(memory: Episode) -> float:
     """Sort key by age: a missing timestamp is oldest, a naive one is UTC."""
     timestamp = memory.timestamp
-    if timestamp is None or timestamp != timestamp:  # None or NaT
+    if timestamp is None or timestamp != timestamp:  # None, NaN, NaT
       return -math.inf
     if timestamp.utcoffset() is None:
       timestamp = timestamp.replace(tzinfo=timezone.utc)
