@@ -119,6 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
+  facet parsing turned the field into a boolean with `bool()`, so the
+  string `"false"` (or any other non-empty string, number or list) in a
+  model's text reply counted as a success in the insights report. Now only
+  a boolean or the string `"true"`/`"false"` (any case) is read, and any
+  other value falls back to the default, `false`.
+
 - **Insights text replies with null facet fields no longer raise (#1144)** —
   `parse_facet_response` raised on a reply whose `goal_categories`,
   `friction_types` or `agent_effectiveness` was `null` or the wrong type,
