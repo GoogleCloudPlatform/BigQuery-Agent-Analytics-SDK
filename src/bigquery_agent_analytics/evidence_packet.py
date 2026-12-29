@@ -24,6 +24,7 @@ import json
 import re
 import string
 from typing import Optional
+import unicodedata
 
 from .categorical_evaluator import _categorical_identity_key
 from .failure_diagnosis import PRIVATE_SECTIONS
@@ -42,13 +43,14 @@ _MISSING = "not provided"
 _EMBEDDED_JSON_DEPTH = 2
 # A hyphen can introduce a range endpoint or separate a label from an
 # amount. Compare magnitudes, keeping signs inside exponents.
-# Consume dotted runs together so a version or address cannot supply a
-# fractional suffix or an unrelated integer.
-# The dot in .75 starts a fraction, but those in Rs.500 and 1..75
-# belong to the abbreviation or range.
+# Consume escapes, hex, grouped amounts and dotted runs whole. A comma
+# followed by a different number of digits can separate CSV columns.
 _NUMBER = re.compile(
-    r"(?:(?<![A-Za-z0-9_.])\.)?[0-9]+(?:\.[0-9]+)*(?:[eE][+-]?[0-9]+)?"
+    r"\\u[0-9a-f]{4}|0x[0-9a-f]+|"
+    r"[0-9]+(?:,[0-9]{3}(?![0-9]))*(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
 )
+_JOINED_NUMBER = re.compile(r"[-/:]\.?[0-9]")
+_ROW_NUMBER = re.compile(r"(?<!\S)[0-9]+,\.?[0-9]")
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -271,39 +273,50 @@ def _candidate_forms(text: str) -> Iterator[str]:
       literal = plain
 
 
-def _numbers(text: str, *, private: bool = False) -> Iterator[Decimal]:
+def _numbers(text: str, *, private: bool = False) -> Iterator[Decimal | str]:
+  """Compare decimal values by magnitude and ambiguous runs by exact token."""
   # The judge collapses newlines and can quote part of a record. Neither
   # case requires a complete JSON document to compare decimal amounts.
   for match in _NUMBER.finditer(text):
     token = match[0]
-    if token.count(".") > 1:
+    start, end = match.span()
+    if token.startswith("\\"):
+      continue
+    if token.startswith("0x") or token.count(".") > 1 or "," in token:
+      yield token
       continue
     if private:
-      # Keep names, escapes and joined values like 5,000 or 10:30 literal.
-      # A comma can also separate list items, so don't strip it as grouping.
-      start, end = match.span()
+      # Skip identifier components, date/time fields and row numbers.
       if (
           (start and text[start - 1] in string.ascii_letters + "_")
+          or text.startswith("_", end)
           or (
               start >= 2
-              and text[start - 1] in "-/:,"
-              and text[start - 2].isdigit()
+              and text[start - 1] in "-/:"
+              and text[start - 2] in string.digits
           )
-          or (
-              end + 1 < len(text)
-              and text[end] in "-/:,"
-              and text[end + 1].isdigit()
-          )
+          or _JOINED_NUMBER.match(text, end)
+          or _ROW_NUMBER.match(text, start)
       ):
         continue
-    # Skip padded date/time fields like 05, but keep 0012.50 intact.
-    if len(token) > 1 and token.startswith("0") and token.isdigit():
-      continue
     try:
+      if start and text[start - 1] == "." and "." not in token:
+        # A dot can start a fraction (.75) or end a label (руб.500).
+        prefix = text[start - 2] if start > 1 else " "
+        if prefix in "([{=<>:+-*," or (
+            prefix.isspace() and not text.endswith(". . .", 0, start)
+        ):
+          token = "." + token
+        elif prefix in "/'\"" or unicodedata.category(prefix) == "Sc":
+          # Both readings occur, e.g. division vs the currency prefix S/.
+          yield Decimal("." + token)
+      # Skip padded date/time fields like 05, but keep .05 and 0012.50.
+      if len(token) > 1 and token.startswith("0") and token.isdigit():
+        continue
       yield Decimal(token)
     except InvalidOperation:
-      # An exponent beyond Decimal's limits still gets the literal check.
-      continue
+      # Exponents beyond Decimal's limits can still recur verbatim.
+      yield token
 
 
 def _same_token(a: str, b: str, identifier: bool) -> bool:
@@ -346,7 +359,7 @@ def _withhold_repetitions(
   users: set[str] = set()
   private: set[str] = set()
   literals: set[str] = set()
-  numbers: set[Decimal] = set()
+  numbers: set[Decimal | str] = set()
   incomplete = False
   for item in examples:
     if item.identity.user_id:
@@ -363,7 +376,8 @@ def _withhold_repetitions(
             # Match amounts as whole tokens. A literal search would find
             # "5 mm" in "12.5 mm" and "$5" in "$5.20". Use the same
             # normalization as quotes, without adding Unicode escape digits.
-            amounts = set(_numbers(_normalized_quote(part), private=True))
+            normalized = _normalized_quote(part).casefold()
+            amounts = set(_numbers(normalized, private=True))
             if amounts:
               numbers.update(amounts)
             else:

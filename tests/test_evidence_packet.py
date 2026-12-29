@@ -397,6 +397,10 @@ def test_amount_in_private_context_is_withheld_without_matching_ids():
     [
         ({"user42": 10}, "Check 42 rows"),
         ("row_42", "Check 42 rows"),
+        ("42_row", "Check 42 rows"),
+        ("5_000", "Check 5 rows"),
+        ("0xdeadbeef", "Check 0 rows"),
+        ("Ratio 3/5", "Check 3 rows"),
         (r'{"city":"\u5317"}', "Check 5317 rows"),
         (r"\u20ac", "Check 20 rows"),
         ("Measured on 2026-11-15", "Compare 2026 rows in 15 batches"),
@@ -419,6 +423,20 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         (42, "The answer is ...42"),
         ("42", "Invoice No.42"),
         ("500", "Paid Rs.500"),
+        ("500", "Paid руб.500"),
+        ("500", "Paid S/.500"),
+        ("500", "Paid ₹.500"),
+        (0.5, "Paid $.50"),
+        ("500", "कुल रु.500 भुगतान"),
+        ("42", "Invoice №.42"),
+        ("1500", "USD.1500"),
+        ("1500.75", "Paid ₹.1500.75"),
+        ("1500.75", 'Field "total".1500.75 seen'),
+        ("42.5", "Paid S/.42.50"),
+        ("42.5", "Total (approx).42.5"),
+        ("42.5", "Total . . .42.5"),
+        ("500", "Total . . .500"),
+        ("Maß.42", "Saw Maß.42"),
         ("42.50", "Total Rs.42.50"),
         (1234.5, "Subtotal...1234.50 USD"),
         ("1234.50", "Range 0..1234.50"),
@@ -447,15 +465,28 @@ def test_private_amount_after_punctuation(reference, quote):
     ("reference", "amount", "other"),
     [
         (".75", "Expected 0.75", "Check 75 rows"),
+        (".05", "Expected 0.05", "Check 5 rows"),
+        (0.05, "Paid $.05", "Time 10:05"),
         (".50", "Threshold 0.50", "Check 50 rows"),
         (".5 mm", "Observed 0.5 mm", "Read 5 files"),
         ("0.85", "Observed .85", "Check 85 rows"),
         (0.5, "Observed .5", "Check fig.5"),
+        (0.5, "Observed (.5)", "Check col_.5"),
+        (0.5, "Threshold=.5", "Check 1e2.5"),
         (0.75, "Observed .75", "Rows 1..75"),
         ("0.75", "Observed .75", "Wait...75 rows"),
+        ("0.75", "Observed .75", "Wait . . .75 rows"),
         ("0.1", "Observed .1", "Version .1.2"),
         ("1,234.50", "Paid 1,234.50", "Step 1 failed at 234.50"),
         ("5,000", "Read 5,000 entries", "Read 5 files"),
+        ("Range 1-.5", "Observed 0.5", "Step 1 failed"),
+        ("day,rain\n1,.75", "Observed 0.75", "Step 1 failed"),
+        ("day,rain\n1,42.5", "Observed 42.50", "Step 1 failed"),
+        ("day,rain,wind\n1,42.5,7", "Observed 42.50", "Step 1 failed"),
+        ("day,rain\n1,1234.50", "Observed 1234.5", "Step 1 failed"),
+        ("$1,234.50", "Paid 1,234.50", "Check 234.50"),
+        ("5,000 mm", "Read 5,000 entries", "Read 5 files"),
+        ("5 mm", "Read 5.0 mm", "Read 5,000 mm"),
     ],
 )
 def test_decimal_and_grouped_answers_do_not_supply_fragments(
@@ -470,18 +501,35 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
   assert amount not in md and other in md
 
 
+def test_json_escape_digits_do_not_count_as_amounts():
+  detail = r'City: "\u5317"'
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=5317)], title=detail
+  )
+  assert json.loads(raw)["issue"]["title"] == detail
+  assert json.dumps(detail) in md
+
+
 @pytest.mark.parametrize(
-    "note", ["Python 3.12.5", "Python v3.12.5", "Host 10.0.0.1"]
+    ("note", "detail"),
+    [
+        ("Python 3.12.5", "Version 3.12.5"),
+        ("Python v3.12.5", "Version v3.12.5"),
+        ("Host 10.0.0.1 port 443", "Connect to 10.0.0.1"),
+        ("Report 15.11.2026", "Date 15.11.2026"),
+        ("2 orders totaling $5,000", "Total $5,000"),
+        ("1 and 1e99999999999999999999", "Value 1e99999999999999999999"),
+    ],
 )
-def test_dotted_context_stays_private_without_hiding_unrelated_numbers(note):
+def test_private_numeric_literals_survive_other_amounts(note, detail):
   title = "Check 5 of 10 rows at 0.1 and 3.12"
   raw, md = build_evidence_packet(
-      [_example(context={"note": note})], title=title, test_steps=note
+      [_example(context={"note": note})], title=title, test_steps=detail
   )
   packet = json.loads(raw)
   assert packet["fix"]["test_steps"] == "withheld"
   assert packet["issue"]["title"] == title
-  assert note not in md and title in md
+  assert detail not in md and title in md
 
 
 def test_newline_delimited_json_context_protects_each_record():
@@ -654,6 +702,13 @@ def test_short_user_id_does_not_match_inside_hex_identifiers():
   row = packet["examples"][0]
   assert (row["session_id"], row["span_id"]) == ("a42f", "f42e")
   assert packet["issue"] == {"id": "withheld", "title": "withheld"}
+
+
+def test_text_reference_in_issue_id_requires_an_exact_match():
+  example = _example(reference_answer="case")
+  for issue_id, expected in [("case", "withheld"), ("case-42", "case-42")]:
+    raw, _ = build_evidence_packet([example], issue_id=issue_id)
+    assert json.loads(raw)["issue"]["id"] == expected
 
 
 def test_punctuation_placeholder_does_not_match_dates_or_hyphenated_words():
