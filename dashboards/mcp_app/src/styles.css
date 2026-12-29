@@ -147,6 +147,7 @@ html, body { height: 100%; }
   margin-top: 2px;
   color: var(--muted);
   font-size: 11.5px;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 .scope-note > .pill, .scope-note > .fresh { white-space: nowrap; }
