@@ -399,8 +399,10 @@ def test_amount_in_private_context_is_withheld_without_matching_ids():
         ("row_42", "Check 42 rows"),
         (r'{"city":"\u5317"}', "Check 5317 rows"),
         (r"\u20ac", "Check 20 rows"),
-        ("Measured on 2026-04-01 at 12:30", "Compare 2026 rows in 30 batches"),
-        ("Recorded 04/01/2026", "Compare 2026 rows"),
+        ("Measured on 2026-11-15", "Compare 2026 rows in 15 batches"),
+        ("Recorded 12/15/2026", "Compare 12 of 2026 rows"),
+        ("Recorded at 12:30", "Compare 12 rows in 30 batches"),
+        ("Range 42.5-50.2", "Compare 42.50 with 50.20"),
     ],
 )
 def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
@@ -412,12 +414,46 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
 
 
 @pytest.mark.parametrize(
+    ("reference", "quote"),
+    [
+        (42, "The answer is ...42"),
+        ("42", "Invoice No.42"),
+        ("500", "Paid Rs.500"),
+        ("42.50", "Total Rs.42.50"),
+        (1234.5, "Subtotal...1234.50 USD"),
+        ("1234.50", "Range 0..1234.50"),
+        ("42.5 mm", "Total.....42.5 mm"),
+        ("1e3", "Total...1e3"),
+        ("Answer:42.5", "Observed 42.50"),
+        ("42.5, then stop", "Observed 42.50"),
+    ],
+)
+def test_private_amount_after_punctuation(reference, quote):
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      reference_answer=reference,
+  )
+  raw, md = build_evidence_packet([example], title=quote, test_steps=quote)
+  packet = json.loads(raw)
+  assert packet["examples"][0]["quote"] == "withheld"
+  assert packet["issue"]["title"] == "withheld"
+  assert packet["fix"]["test_steps"] == "withheld"
+  assert quote not in raw + md
+
+
+@pytest.mark.parametrize(
     ("reference", "amount", "other"),
     [
         (".75", "Expected 0.75", "Check 75 rows"),
         (".50", "Threshold 0.50", "Check 50 rows"),
         (".5 mm", "Observed 0.5 mm", "Read 5 files"),
         ("0.85", "Observed .85", "Check 85 rows"),
+        (0.5, "Observed .5", "Check fig.5"),
+        (0.75, "Observed .75", "Rows 1..75"),
+        ("0.75", "Observed .75", "Wait...75 rows"),
+        ("0.1", "Observed .1", "Version .1.2"),
         ("1,234.50", "Paid 1,234.50", "Step 1 failed at 234.50"),
         ("5,000", "Read 5,000 entries", "Read 5 files"),
     ],

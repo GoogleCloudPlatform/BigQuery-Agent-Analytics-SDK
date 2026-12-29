@@ -237,18 +237,22 @@ private context with those in free text, including partial quotes and records
 joined by whitespace. For example, `The target is 1234.5 mm` matches
 `1234.50` and `1.2345e3`, while `5 mm` leaves `12.5 mm` visible. The
 check can withhold a field that repeats the same amount in a different
-context. Leading-dot fractions such as `.75` match `0.75`. Dotted versions
-and IP addresses stay literal. When collecting private amounts, the check
-skips digits immediately after ASCII letters or underscores and numbers
-joined to other digits by a comma, hyphen, slash or colon. This keeps
-`5,000` from hiding `5` and avoids extracting parts of dates and times.
+context. Leading-dot fractions such as `.75` match `0.75`. After an
+abbreviation or a dot leader, `Rs.500` and `Total...500` match `500`.
+Dotted versions and IPv4 addresses stay literal. When collecting private
+amounts, the check skips digits immediately after ASCII letters or
+underscores and numbers joined to other digits by a comma, hyphen, slash
+or colon. This keeps `5,000` from hiding `5` and avoids extracting parts
+of dates and times.
 It also skips the endpoints of compact ranges such as `42.5-50.2`.
 A hyphen in a quote can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
 can match. Exponent signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles
-`0012.50`, but does not normalize grouping commas (`1,234.50`) or Unicode
-signs. It follows up to two embedded JSON layers in partial quotes.
+`0012.50`, but does not normalize grouping commas or Unicode exponent
+signs. For example, a private value of `5 mm` can hide
+`Read 5,000 mm` because the quote contains a separate `5` before the comma.
+The check follows up to two embedded JSON layers in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
 ASCII letters and digits stay together, so user ID `42` matches `case-42`
 but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for

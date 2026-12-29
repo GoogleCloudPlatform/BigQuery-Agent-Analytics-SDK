@@ -44,7 +44,11 @@ _EMBEDDED_JSON_DEPTH = 2
 # amount. Compare magnitudes, keeping signs inside exponents.
 # Consume dotted runs together so a version or address cannot supply a
 # fractional suffix or an unrelated integer.
-_NUMBER = re.compile(r"\.?[0-9]+(?:\.[0-9]+)*(?:[eE][+-]?[0-9]+)?")
+# The dot in .75 starts a fraction, but those in Rs.500 and 1..75
+# belong to the abbreviation or range.
+_NUMBER = re.compile(
+    r"(?:(?<![A-Za-z0-9_.])\.)?[0-9]+(?:\.[0-9]+)*(?:[eE][+-]?[0-9]+)?"
+)
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",

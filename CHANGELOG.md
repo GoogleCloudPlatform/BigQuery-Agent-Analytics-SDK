@@ -140,7 +140,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as
   recent. It now splits at `len(memories) - preserve_recent`.
-- **Numeric values in failure evidence (#1064)** — `build_evidence_packet()`
+- **Numeric values in failure evidence (#1064, #1151)** — `build_evidence_packet()`
   now withholds an amount repeated from a longer private value such as
   `42.5 mm` or `$42.5` in both JSON and Markdown. A reference of `5` no
   longer hides an unrelated measurement like `12.5 mm`.
