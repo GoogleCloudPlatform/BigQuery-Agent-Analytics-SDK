@@ -119,6 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Reading JSON from a model reply no longer raises on huge numbers or deep
+  nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
+  performance judge use to read model replies, raised `ValueError` on a
+  reply with an integer longer than 4,300 digits and `RecursionError` on one
+  nested too deeply to decode. It now returns `None`, like any other reply
+  without usable JSON.
+
 - **Insights text replies with null facet fields no longer raise (#1144)** —
   `parse_facet_response` raised on a reply whose `goal_categories`,
   `friction_types` or `agent_effectiveness` was `null` or the wrong type,
