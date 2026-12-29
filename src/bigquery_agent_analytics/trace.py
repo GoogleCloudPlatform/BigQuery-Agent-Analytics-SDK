@@ -36,10 +36,12 @@ from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from decimal import Decimal
 from enum import Enum
 import functools
 import json
 import math
+import numbers
 import re
 import sys
 from types import MappingProxyType
@@ -1000,6 +1002,49 @@ def _str_or_none(value: Any) -> Optional[str]:
   return value if isinstance(value, str) else None
 
 
+def _error_message_or_none(value: Any) -> Optional[str]:
+  """Returns an ``error_message`` as text, or ``None`` if it is missing.
+
+  Unlike ``_str_or_none``, this keeps a malformed value (as JSON for a dict
+  or list), so that its row still counts as an error. It never raises.
+  """
+  try:
+    value = _from_numpy(value)
+  except Exception:  # Such as RecursionError: go on with the value as it is.
+    pass
+  if _is_missing(value):
+    return None
+  if isinstance(value, bytes):
+    return value.decode("utf-8", "replace")
+  if isinstance(value, str):
+    return value
+  for to_text in (_answer_text, str):
+    try:
+      return to_text(value)
+    except Exception:  # Too deeply nested, or a value without usable text.
+      continue
+  return f"<unreadable {type(value).__name__}>"
+
+
+def _finite_number_or_none(value: Any) -> Optional[float]:
+  """Returns a finite number, or ``None`` for anything else, bools included.
+
+  An ``int`` or ``float`` keeps its type and a NumPy scalar becomes the
+  matching one. Other real numbers and ``Decimal`` become a ``float``.
+  """
+  try:
+    number = _from_numpy(value)
+    if isinstance(number, bool):
+      return None
+    if not isinstance(number, (int, float)):
+      if not isinstance(number, (Decimal, numbers.Real)):
+        return None
+      number = float(number)
+    return number if math.isfinite(number) else None
+  except (ValueError, OverflowError, RecursionError):
+    return None
+
+
 def _is_bigquery_row(value: Any) -> bool:
   """Returns whether value is a BigQuery Row without importing BigQuery."""
   table_module = sys.modules.get("google.cloud.bigquery.table")
@@ -1118,7 +1163,7 @@ class Span:
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
   latency_ms: Optional[float] = None
-  status: str = "OK"
+  status: Optional[str] = "OK"
   error_message: Optional[str] = None
   content_parts: list[ContentPart] = field(default_factory=list)
   children: list[Span] = field(default_factory=list)
@@ -1193,18 +1238,24 @@ class Span:
     if not isinstance(event_type, str):
       event_type = "UNKNOWN"
 
-    latency_ms = row.get("latency_ms")
-    time_to_first_token_ms = None
-    if isinstance(latency_ms, str):
+    # Not _from_numpy: it would walk a whole dict to read two numbers.
+    row_latency = latency_ms = row.get("latency_ms")
+    if _is_zero_dimensional_numpy_array(row_latency):
       try:
-        latency_data = json.loads(latency_ms)
-        time_to_first_token_ms = latency_data.get("time_to_first_token_ms")
-        latency_ms = latency_data.get("total_ms")
-      except (json.JSONDecodeError, TypeError):
+        latency_ms = row_latency[()]
+      except Exception:  # NumPy subclasses can define arbitrary indexing.
         latency_ms = None
-    elif isinstance(latency_ms, dict):
+    time_to_first_token_ms = None
+    if _is_json_text(row_latency, latency_ms):
+      try:
+        latency_ms = json.loads(latency_ms)
+      except (ValueError, RecursionError):
+        latency_ms = None
+    if isinstance(latency_ms, dict):
       time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
       latency_ms = latency_ms.get("total_ms")
+    latency_ms = _finite_number_or_none(latency_ms)
+    time_to_first_token_ms = _finite_number_or_none(time_to_first_token_ms)
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
@@ -1251,20 +1302,20 @@ class Span:
 
     return cls(
         event_type=event_type,
-        agent=row.get("agent"),
+        agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
         attributes=attributes,
         span_id=_str_or_none(row.get("span_id")),
         parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
-        status=row.get("status", "OK"),
-        error_message=row.get("error_message"),
+        status=_str_or_none(row.get("status", "OK")),
+        error_message=_error_message_or_none(row.get("error_message")),
         content_parts=content_parts,
-        session_id=row.get("session_id"),
+        session_id=_str_or_none(row.get("session_id")),
         invocation_id=_str_or_none(row.get("invocation_id")),
-        user_id=row.get("user_id"),
-        trace_id=row.get("trace_id"),
+        user_id=_str_or_none(row.get("user_id")),
+        trace_id=_str_or_none(row.get("trace_id")),
         time_to_first_token_ms=time_to_first_token_ms,
         otel_span_id=otel_span_id,
         otel_trace_id=otel_trace_id,
