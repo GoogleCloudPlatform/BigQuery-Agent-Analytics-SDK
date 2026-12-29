@@ -716,8 +716,11 @@ The script produces three views for each trace:
 3. **SDK trace tree** — the SDK's built-in `trace.render()` output
 
 When multiple traces are fetched (`--limit > 1`), a **summary table**
-shows aggregate latency statistics (avg, P50, P95, min, max) and
-per-agent breakdown.
+shows session latency statistics (avg, P50, P95, min, max) and a
+per-agent breakdown. Session latency is the time between the first and
+last event timestamps, so a single-event session contributes 0 ms.
+Per-agent averages use measured span durations, including 0 ms, even
+when session totals are unavailable.
 
 ### A2A Session Stitching
 
