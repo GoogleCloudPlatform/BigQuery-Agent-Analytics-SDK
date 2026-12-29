@@ -16,6 +16,7 @@
 
 from datetime import datetime
 from datetime import timezone
+import enum
 import io
 import json
 import sys
@@ -220,6 +221,27 @@ class TestFormatTable:
   def test_str_enum_key_header_shows_its_value(self):
     lines = format_output([{EvalCategory.CAPABILITY: 3}], "table").split("\n")
     assert lines[0] == "capability"
+
+  def test_str_enum_key_in_a_flat_dict_shows_its_value(self):
+    # Same label as the list-of-dicts header above.
+    out = format_output({EvalCategory.CAPABILITY: 3, "x": 1}, "table")
+    assert out.split("\n") == ["capability  3", "x           1"]
+
+  def test_str_enum_key_with_a_line_break_in_a_flat_dict(self):
+    class Label(str, enum.Enum):
+      TWO_LINES = "a\nb"
+
+    assert format_output({Label.TWO_LINES: 1}, "table") == "a b  1"
+
+  def test_plain_enum_key_in_a_flat_dict_keeps_its_name(self):
+    class Kind(enum.Enum):
+      TOOL = "tool"
+
+    assert format_output({Kind.TOOL: 1}, "table") == "Kind.TOOL  1"
+
+  def test_non_string_keys_in_a_flat_dict(self):
+    out = format_output({1: 2, None: 3}, "table")
+    assert out.split("\n") == ["1     2", "None  3"]
 
   def test_non_string_keys_in_a_list_of_dicts(self):
     lines = format_output([{1: 2}], "table").split("\n")
