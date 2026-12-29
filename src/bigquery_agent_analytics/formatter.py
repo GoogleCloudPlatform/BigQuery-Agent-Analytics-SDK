@@ -93,6 +93,15 @@ def _format_table(obj: Any) -> str:
   return str(data)
 
 
+# Line breaks and tabs in a value would split its row or shift the
+# columns after it, so they are shown as spaces.
+_CELL_WHITESPACE = str.maketrans({"\n": " ", "\r": " ", "\t": " "})
+
+
+def _cell(value: Any) -> str:
+  return str(value).translate(_CELL_WHITESPACE)
+
+
 def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
   """Render a list of dicts as a text table."""
   if not rows:
@@ -106,7 +115,7 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
   col_widths: dict[str, int] = {}
   for h in headers:
     max_val = max(
-        (len(str(r.get(h, ""))) for r in rows),
+        (len(_cell(r.get(h, ""))) for r in rows),
         default=0,
     )
     # Values don't widen a column past 40 characters, and each value is cut
@@ -119,7 +128,7 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
   lines = [header_line, separator]
   for row in rows:
     line = "  ".join(
-        str(row.get(h, ""))[: col_widths[h]].ljust(col_widths[h])
+        _cell(row.get(h, ""))[: col_widths[h]].ljust(col_widths[h])
         for h in headers
     )
     lines.append(line)
@@ -133,5 +142,5 @@ def _dict_to_table(data: dict[str, Any]) -> str:
   max_key = max(len(str(k)) for k in data)
   lines = []
   for k, v in data.items():
-    lines.append(f"{str(k).ljust(max_key)}  {v}")
+    lines.append(f"{str(k).ljust(max_key)}  {_cell(v)}")
   return "\n".join(lines)
