@@ -1708,6 +1708,20 @@ def test_materialize_transaction_failure_drops_staging_and_raises() -> None:
   assert set(fake.deleted) == staged
 
 
+def test_materialize_dml_conflict_reports_rerun_without_retrying() -> None:
+  error = RuntimeError(
+      "400 Concurrent conflicting update to DML transaction conflict"
+  )
+  fake = _FakeWriteClient(transaction_error=error)
+  with pytest.raises(ValueError, match="claimed the import lock") as info:
+    _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
+
+  assert info.value.__cause__ is error
+  assert len(_transaction_queries(fake)) == 1
+  assert fake.store.rows == []
+  assert set(fake.deleted) == {destination for destination, _, _ in fake.loads}
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
