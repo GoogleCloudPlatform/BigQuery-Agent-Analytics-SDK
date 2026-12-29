@@ -229,6 +229,8 @@ class TestParseFacetResponse:
         ('"false"', False),
         ('"False"', False),
         ('"no"', False),
+        ('"yes"', False),
+        ('"1"', False),
         ('""', False),
         ("1", False),
         ("0", False),
@@ -256,6 +258,7 @@ class TestParseFacetResponse:
     assert facet.session_id == "s1"
     assert facet.outcome == "unclear"
     assert facet.agent_effectiveness == 5.0
+    assert facet.primary_success is False
 
   def test_non_object_json_gives_default_facet(self):
     for text in ("[1, 2]", "7"):
