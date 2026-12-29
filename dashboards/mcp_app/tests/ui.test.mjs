@@ -3821,6 +3821,75 @@ for (const [view, button, endpoint] of [["explore", "Run query", "api/widget?"],
   });
 }
 
+test("behavioral: a dashboard 401 hides the open pulse tooltip", async (t) => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const pending = makeDeferred();
+  let respond = () => makeResponse(200, { data: valid });
+  const app = bootStandaloneApp({ hash: "#range=24", fetchImpl: async () => respond() });
+  t.after(app.cleanup);
+
+  await flushMicrotasks();
+  respond = () => pending.promise;
+  app.rangeEl.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(app.statusEl.textContent, "Refreshing…");
+  const overlay = app.pulseEl.querySelector('rect[fill="transparent"]');
+  overlay.dispatchEvent({ type: "pointermove", clientX: 20, clientY: 20 });
+  assert.equal(app.tooltipEl.hidden, false);
+  assert.match(app.tooltipEl.textContent, /events/);
+
+  pending.resolve(makeResponse(401, { error: "Unauthorized" }));
+  await flushMicrotasks();
+  assert.match(app.viewEl.textContent, /Sign in/);
+  assert.equal(app.tooltipEl.hidden, true);
+});
+
+test("behavioral: an Explore 401 hides the open result chart tooltip", async (t) => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const pending = makeDeferred();
+  let widgetCalls = 0;
+  const app = bootStandaloneApp({
+    hash: "#view=explore&range=24",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith("api/dashboard?")) return makeResponse(200, { data: valid });
+      if (u.startsWith("api/widget?")) {
+        if (++widgetCalls > 1) return pending.promise;
+        return makeResponse(200, {
+          data: {
+            spec: { v: 1, measure: "events", dimension: "agent" },
+            rows: [{ dim: "explore-agent", value: 42 }],
+            source: "mock",
+          },
+        });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    },
+  });
+  t.after(app.cleanup);
+
+  const runQuery = () => walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Run query").click();
+  await flushMicrotasks();
+  runQuery();
+  await flushMicrotasks();
+  runQuery();
+  await flushMicrotasks();
+  assert.equal(widgetCalls, 2);
+  assert.match(app.viewEl.textContent, /Running…/);
+  const row = app.viewEl.querySelector(".hbar-row");
+  assert.ok(row);
+  row.dispatchEvent({ type: "pointermove", clientX: 20, clientY: 20 });
+  assert.equal(app.tooltipEl.hidden, false);
+  assert.match(app.tooltipEl.textContent, /explore-agent/);
+
+  pending.resolve(makeResponse(401, { error: "Unauthorized" }));
+  await flushMicrotasks();
+  assert.match(app.viewEl.textContent, /Sign in/);
+  assert.equal(app.tooltipEl.hidden, true);
+});
+
 test("behavioral: signing in after Ask returns 401 labels invalid-window panels cached while reloading", async (t) => {
   const end = new Date("2026-12-21T12:00:00Z");
   const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
@@ -3915,4 +3984,60 @@ test("behavioral: a stale auth failure keeps invalid-window panels labelled cach
   assert.equal(dashboardCalls, 3);
   assert.equal(app.statusEl.textContent, "Refreshing…");
   assert.match(app.scopeEl.textContent, /cached dashboard panels: unknown window/);
+});
+
+test("behavioral: a stale dashboard 401 labels the last successful panels cached while it retries", async (t) => {
+  const end = new Date("2026-12-21T12:00:00Z");
+  const valid = mockDashboard(new Date(end.getTime() - 24 * 3_600_000), end, "hour", null);
+  const initial = makeDeferred();
+  const login = makeDeferred();
+  const preCookie = makeDeferred();
+  const retry = makeDeferred();
+  let dashboardCalls = 0;
+  let loginMethod;
+  const app = bootStandaloneApp({
+    hash: "#view=ask&range=24",
+    fetchImpl: async (url, options) => {
+      if (url === "api/dashboard?time_range_hours=24") {
+        return [initial, preCookie, retry][dashboardCalls++].promise;
+      }
+      if (url === "api/ask") return makeResponse(401, { error: "Unauthorized" });
+      if (url === "auth/login") {
+        loginMethod = options.method;
+        return login.promise;
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  t.after(app.cleanup);
+
+  const input = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "text");
+  input.value = "top errors?";
+  input.dispatchEvent({ type: "input" });
+  walk(app.viewEl).find((n) => n.tagName === "button" && n.textContent === "Ask").click();
+  await flushMicrotasks();
+  assert.match(app.viewEl.textContent, /Sign in/);
+
+  const pw = walk(app.viewEl).find((n) => n.tagName === "input" && n.type === "password");
+  pw.value = "valid-token";
+  pw.dispatchEvent({ type: "keydown", key: "Enter" });
+  assert.equal(loginMethod, "POST");
+
+  initial.resolve(makeResponse(200, { data: valid }));
+  await flushMicrotasks();
+  assert.doesNotMatch(app.viewEl.textContent, /Sign in/);
+  app.rangeEl.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(dashboardCalls, 2);
+
+  login.resolve(makeResponse(204));
+  await flushMicrotasks();
+  assert.doesNotMatch(app.scopeEl.textContent, /cached/);
+
+  preCookie.resolve(makeResponse(401, { error: "Unauthorized" }));
+  await flushMicrotasks();
+  assert.equal(dashboardCalls, 3);
+  assert.doesNotMatch(app.viewEl.textContent, /Sign in/);
+  assert.equal(app.statusEl.textContent, "Refreshing…");
+  assert.match(app.scopeEl.textContent, /cached dashboard panels: last 24 h · by hour/);
 });

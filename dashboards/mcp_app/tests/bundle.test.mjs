@@ -30,6 +30,20 @@ import { stripPreloadMarkers } from "../vite.config.ts";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bundlePath = path.join(root, "dist", "mcp-app.html");
 
+test("the scope note can wrap at any width", () => {
+  const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8");
+  const scopeRules = [...css.matchAll(/(?:^|[{}])\s*\.scope-note\s*\{([^}]+)\}/gm)];
+  const scope = scopeRules[0]?.[1] ?? "";
+  assert.match(scope, /flex-wrap:\s*wrap;/);
+  assert.match(scope, /white-space:\s*normal;/);
+  assert.match(scope, /overflow-wrap:\s*anywhere;/);
+  for (const [, rule] of scopeRules) {
+    assert.doesNotMatch(rule, /\b(?:white-space:\s*nowrap|overflow(?:-x)?:\s*(?:hidden|clip))\b/);
+  }
+  assert.match(css, /\.scope-note\s*>\s*\.pill,\s*\.scope-note\s*>\s*\.fresh\s*\{\s*white-space:\s*nowrap;\s*\}/);
+  assert.doesNotMatch(css, /\.scope-note\s*>\s*\*/);
+});
+
 test("stripPreloadMarkers replaces Vite 8 hex-suffixed and bare preload placeholders cleanly", () => {
   const sample =
     'await k4(async()=>({z:e}),__VITE_PRELOAD__77db7e75b2ad8ec256407bb66ed6f610,import.meta.url);' +
