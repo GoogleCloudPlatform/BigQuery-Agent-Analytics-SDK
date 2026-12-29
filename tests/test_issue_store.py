@@ -26,13 +26,16 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from importlib import metadata
+import inspect
 import json
+import logging
 import pathlib
 import re
 import sqlite3
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+from google.api_core.exceptions import NotFound
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 import pytest
@@ -49,11 +52,15 @@ from bigquery_agent_analytics.failure_judge import CallableJudgeBackend
 from bigquery_agent_analytics.issue_store import CheckedSession
 from bigquery_agent_analytics.issue_store import create_issue
 from bigquery_agent_analytics.issue_store import DiagnosedSession
+from bigquery_agent_analytics.issue_store import IssueFix
 from bigquery_agent_analytics.issue_store import IssueOutcome
+from bigquery_agent_analytics.issue_store import list_issues
 from bigquery_agent_analytics.issue_store import MatchingFields
 from bigquery_agent_analytics.issue_store import rank_issues_by_outcome
 from bigquery_agent_analytics.issue_store import record_checked_sessions
 from bigquery_agent_analytics.issue_store import record_diagnoses
+from bigquery_agent_analytics.issue_store import record_fix
+from bigquery_agent_analytics.issue_store import set_issue_status
 from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 
@@ -79,8 +86,17 @@ def _micros(value):
   return (value - _EPOCH) // timedelta(microseconds=1)
 
 
+def _with_times(row):
+  """The row with the times that BigQuery would return as datetimes."""
+  row = dict(row)
+  for name in ("created_at", "first_seen", "last_seen", "deployed_at"):
+    if row.get(name) is not None:
+      row[name] = _EPOCH + timedelta(microseconds=row[name])
+  return row
+
+
 class FakeBigQuery:
-  """The two BigQuery client methods the store uses, over SQLite."""
+  """The three BigQuery client methods the store uses, over SQLite."""
 
   def __init__(self):
     self.db = sqlite3.connect(":memory:")
@@ -105,9 +121,14 @@ class FakeBigQuery:
           ("BOOL", "INTEGER"),
       ):
         sql = re.sub(rf"\b{name}\b", stored, sql)
-    cursor = self.db.execute(sql, parameters)
+    try:
+      cursor = self.db.execute(sql, parameters)
+    except sqlite3.OperationalError as error:
+      if "no such table" in str(error):
+        raise NotFound(str(error)) from error
+      raise
     # The store asks for no order, so it must not rely on SQLite's.
-    found = [_bigquery_row(dict(row)) for row in cursor][::-1]
+    found = [_bigquery_row(_with_times(row)) for row in cursor][::-1]
     return SimpleNamespace(
         result=lambda: iter(found), num_dml_affected_rows=cursor.rowcount
     )
@@ -129,6 +150,12 @@ class FakeBigQuery:
       marks = ", ".join(f":{name}" for name in row)
       self.db.execute(f"INSERT INTO `{table}` ({names}) VALUES ({marks})", row)
     return []
+
+  def get_table(self, path):
+    found = self.db.execute(f"SELECT * FROM `{path}` LIMIT 0")
+    return SimpleNamespace(
+        schema=[SimpleNamespace(name=c[0]) for c in found.description]
+    )
 
   def rows(self, name):
     found = self.db.execute(f"SELECT * FROM `test-project.analytics.{name}`")
@@ -1730,6 +1757,7 @@ class TestCheckedSessionsAndIssues:
     assert created() == [
         "agent_issue_evidence",
         "agent_issues",
+        "agent_issue_events",
         "agent_issues_summary",
     ]
 
@@ -2253,6 +2281,15 @@ class TestSessionsWithAnUnclearLoss:
     assert _unclear_rows(ranking)["Fetch"] == 1
 
 
+def _check_collation(ddl, sql):
+  """Every text column of ``ddl`` that ``sql`` reads has it cleared."""
+  text = set(re.findall(r"(\w+) STRING", ddl))
+  cleared = r"COLLATE\((\w+), ''\)( AS \1\b)?"
+  names = set(m[0] for m in re.findall(cleared, sql))
+  assert names and names <= text
+  assert not text & set(re.findall(r"\w+", re.sub(cleared, "", sql)))
+
+
 class TestCaseInsensitiveColumns:
   """BigQuery columns with the collation ``und:ci``."""
 
@@ -2316,11 +2353,21 @@ class TestCaseInsensitiveColumns:
   def test_no_text_column_of_a_table_keeps_its_collation(self):
     """SQLite drops a collation where BigQuery keeps it, as in COALESCE."""
     ddl = issue_store._EVIDENCE_DDL + issue_store._ISSUES_DDL
-    text = set(re.findall(r"(\w+) STRING", ddl))
-    ctes = issue_store._RANKED_CTES
-    cleared = r"COLLATE\((\w+), ''\)( AS \1\b)?"
-    assert set(m[0] for m in re.findall(cleared, ctes)) <= text
-    assert not text & set(re.findall(r"\w+", re.sub(cleared, "", ctes)))
+    _check_collation(ddl, issue_store._RANKED_CTES)
+
+  def test_no_text_column_of_an_event_keeps_its_collation(self):
+    listed = issue_store._LIST_ISSUES_SQL
+    fixes = listed[listed.index("ranked_fixes AS") : listed.index("summary AS")]
+    insert = issue_store._INSERT_EVENT_SQL
+    ddl = issue_store._EVENTS_DDL
+    for sql in (
+        issue_store._RANKED_STATUSES_CTE,
+        fixes,
+        insert[insert.index("WHERE EXISTS") :],
+        issue_store._STORED_SQL,
+    ):
+      # A quoted value, a parameter and a table are not columns.
+      _check_collation(ddl, re.sub(r"'\w+'|@\w+|`[^`]+`", "", sql))
 
 
 class TestOutcomeRanking:
@@ -2624,3 +2671,591 @@ class TestOutcomeRanking:
     with pytest.raises(error, match=match):
       rank_issues_by_outcome(client, "results", outcome, *period)
     assert bq.queries == []
+
+
+PULL = "https://github.com/acme/agent/pull/"
+HOUR = timedelta(hours=1)
+
+
+def _events(bq):
+  return bq.rows("agent_issue_events")
+
+
+def _status(bq):
+  """The status of the only issue, in the view and in the list."""
+  (row,) = _summary(bq)
+  return row["status"]
+
+
+def _fix(client, issue_id, **changes):
+  values = {
+      "url": f"{PULL}7",
+      "deployment": "march-2",
+      "deployed_at": DAY_1,
+      **changes,
+  }
+  record_fix(client, issue_id, **values)
+
+
+@pytest.fixture
+def fetch(client):
+  """The ID of an issue without any session."""
+  return create_issue(client, FETCH, title="Fetch gives up")
+
+
+class TestIssueEventsAcceptanceCriteria:
+  """The criteria of #1003, in its order."""
+
+  def test_an_issue_without_events_is_open(self, bq, client, fetch):
+    assert _events(bq) == []
+    assert _status(bq) == "open"
+    (issue,) = list_issues(client)
+    assert (issue.issue_id, issue.status, issue.fixes) == (fetch, "open", ())
+
+  def test_not_an_issue_stays_out_of_the_list_and_keeps_its_count(
+      self, bq, client
+  ):
+    record_diagnoses(client, [_session(f"s{i}") for i in range(5)])
+    fetch = create_issue(client, FETCH)
+    record_diagnoses(client, [_session("other", tool="search")])
+    search = create_issue(client, SEARCH)
+    # Three events of one issue must not multiply its sessions.
+    set_issue_status(
+        client, fetch, "in_progress", reason="Looking.", decided_at=DAY_1
+    )
+    _fix(client, fetch)
+    set_issue_status(client, fetch, "not_an_issue", reason="A test site.")
+    assert [i.issue_id for i in list_issues(client)] == [search]
+
+    record_diagnoses(client, [_session(f"new{i}") for i in range(3)])
+
+    assert [i.issue_id for i in list_issues(client)] == [search]
+    summary = {
+        row["issue_id"]: (row["status"], row["session_count"])
+        for row in _summary(bq)
+    }
+    assert summary == {fetch: ("not_an_issue", 8), search: ("open", 1)}
+    everything = list_issues(client, include_not_an_issue=True)
+    assert [(i.issue_id, i.session_count) for i in everything] == [
+        (fetch, 8),
+        (search, 1),
+    ]
+
+  def test_the_same_event_twice_counts_once(self, bq, client, fetch):
+    for _ in range(2):
+      set_issue_status(
+          client,
+          fetch,
+          "resolved",
+          reason="Retries added.",
+          decided_by="person",
+          decided_at=DAY_1,
+      )
+      _fix(client, fetch)
+    assert [e["event_type"] for e in _events(bq)] == ["status", "fix"]
+    # Two writers at once can both pass NOT EXISTS.
+    table = "`test-project.analytics.agent_issue_events`"
+    bq.db.execute(f"INSERT INTO {table} SELECT * FROM {table}")
+    assert len(_events(bq)) == 4
+    (issue,) = list_issues(client)
+    assert issue.status == _status(bq) == "resolved"
+    assert issue.fixes == (IssueFix(f"{PULL}7", "march-2", DAY_1, None),)
+
+  @pytest.mark.parametrize(
+      ("one", "other", "expected"),
+      [
+          ("open", "not_an_issue", "open"),
+          ("open", "in_progress", "open"),
+          ("in_progress", "resolved", "in_progress"),
+          ("resolved", "not_an_issue", "resolved"),
+      ],
+  )
+  @pytest.mark.parametrize("swapped", [False, True])
+  def test_equal_times_have_one_result_in_either_order(
+      self, bq, client, fetch, one, other, expected, swapped
+  ):
+    pair = [other, one] if swapped else [one, other]
+    # The first call is repeated, as after a lost reply.
+    for status in (*pair, pair[0]):
+      set_issue_status(
+          client,
+          fetch,
+          status,
+          reason="Decided in one meeting.",
+          decided_by="person" if status == "resolved" else None,
+          decided_at=DAY_1,
+      )
+    assert len(_events(bq)) == 2
+    assert _status(bq) == expected
+    (issue,) = list_issues(client)
+    assert issue.status == expected
+
+  @pytest.mark.parametrize("given", [{}, {"deployed_at": None}])
+  def test_a_fix_needs_the_time_it_was_deployed(self, bq, client, fetch, given):
+    bq.queries.clear()
+    with pytest.raises(
+        ValueError, match="deployed_at is required.*production, not.*merged"
+    ):
+      record_fix(client, fetch, url=f"{PULL}7", deployment="march-2", **given)
+    assert bq.queries == [] and _events(bq) == []
+    # Nor is there another time that a caller could give instead.
+    times = [n for n in inspect.signature(record_fix).parameters if "_at" in n]
+    assert times == ["deployed_at"]
+
+  def test_each_fix_is_selected_by_its_deployment(self, client, fetch):
+    second = DAY_1 + timedelta(days=9)
+    _fix(
+        client,
+        fetch,
+        url=f"{PULL}9",
+        deployment="march-11",
+        deployed_at=second,
+        agent_version="2.1",
+    )
+    _fix(client, fetch)
+    (issue,) = list_issues(client)
+    first_fix = IssueFix(f"{PULL}7", "march-2", DAY_1, None)
+    second_fix = IssueFix(f"{PULL}9", "march-11", second, "2.1")
+    assert issue.fixes == (first_fix, second_fix)
+    by_name = {fix.deployment: fix for fix in issue.fixes}
+    assert by_name["march-11"] == second_fix
+    assert by_name["march-2"] == first_fix
+
+  def test_a_name_is_stored_only_if_it_is_passed(
+      self, bq, client, fetch, monkeypatch
+  ):
+    who = "robot@acme.example"
+    bq._credentials = SimpleNamespace(
+        service_account_email=who, signer_email=who, account=who
+    )
+    bq.get_service_account_email = lambda project=None: who
+    for name in ("USER", "LOGNAME", "LNAME", "USERNAME"):
+      monkeypatch.setenv(name, who)
+    set_issue_status(client, fetch, "in_progress", reason="Looking.")
+    _fix(client, fetch)
+    assert [e["person_name"] for e in _events(bq)] == [None, None]
+    assert who not in repr(_events(bq))
+    assert not any("SESSION_USER" in sql for sql, _ in bq.queries)
+
+    set_issue_status(
+        client, fetch, "open", reason="Not mine.", person_name="Ana"
+    )
+    assert [e["person_name"] for e in _events(bq)] == [None, None, "Ana"]
+
+
+class TestIssueStatus:
+
+  def test_the_latest_decision_counts_even_when_stored_first(
+      self, bq, client, fetch
+  ):
+    set_issue_status(
+        client, fetch, "in_progress", reason="b", decided_at=DAY_1 + HOUR
+    )
+    set_issue_status(
+        client, fetch, "not_an_issue", reason="a", decided_at=DAY_1
+    )
+    assert _status(bq) == "in_progress"
+
+  def test_an_issue_can_be_reopened(self, bq, client, fetch):
+    for hours, status in enumerate(("not_an_issue", "open", "not_an_issue")):
+      set_issue_status(
+          client,
+          fetch,
+          status,
+          reason="We changed our mind.",
+          decided_at=DAY_1 + hours * HOUR,
+      )
+      assert _status(bq) == status
+    assert len(_events(bq)) == 3
+
+  @pytest.mark.parametrize("decider", ["person", "production_check"])
+  def test_an_event_has_what_was_given(self, bq, client, fetch, decider):
+    berlin = datetime(2026, 3, 1, 13, tzinfo=ZoneInfo("Europe/Berlin"))
+    set_issue_status(
+        client,
+        fetch,
+        "resolved",
+        reason="No failure in a week.",
+        decided_by=decider,
+        decided_at=berlin,
+    )
+    (event,) = _events(bq)
+    assert re.fullmatch("v1:[0-9a-f]{64}", event.pop("event_id"))
+    assert event.pop("created_at") is not None
+    assert event == {
+        "issue_id": fetch,
+        "event_type": "status",
+        "status": "resolved",
+        "reason": "No failure in a week.",
+        "decided_by": decider,
+        "person_name": None,
+        "decided_at": _micros(DAY_1),
+        "change_url": None,
+        "deployment": None,
+        "deployed_at": None,
+        "agent_version": None,
+    }
+    # The same moment in another zone is the same event.
+    set_issue_status(
+        client,
+        fetch,
+        "resolved",
+        reason="No failure in a week.",
+        decided_by=decider,
+        decided_at=DAY_1,
+    )
+    assert len(_events(bq)) == 1
+
+  def test_another_reason_or_person_is_another_event(self, bq, client, fetch):
+    for change in ({}, {"reason": "b"}, {"person_name": "Ana"}):
+      values = {"reason": "a", "decided_at": DAY_1, **change}
+      set_issue_status(client, fetch, "open", **values)
+    assert len(_events(bq)) == 3
+
+  def test_without_a_time_the_time_of_the_call_counts(
+      self, bq, client, fetch, monkeypatch
+  ):
+    for hours in range(2):
+      _stop_clock(monkeypatch, DAY_1 + hours * HOUR)
+      set_issue_status(client, fetch, "open", reason="a")
+    times = [e["decided_at"] for e in _events(bq)]
+    assert times == [_micros(DAY_1), _micros(DAY_1 + HOUR)]
+
+  def test_events_of_another_issue_are_not_counted(self, bq, client, fetch):
+    search = create_issue(client, SEARCH)
+    set_issue_status(client, search, "not_an_issue", reason="a")
+    _fix(client, search)
+    statuses = {row["issue_id"]: row["status"] for row in _summary(bq)}
+    assert statuses == {fetch: "open", search: "not_an_issue"}
+    (issue,) = list_issues(client)
+    assert (issue.issue_id, issue.fixes) == (fetch, ())
+
+  @pytest.mark.parametrize(
+      ("error", "match", "change"),
+      [
+          (ValueError, "status 'closed' is not one", {"status": "closed"}),
+          (ValueError, "status 'Open' is not one", {"status": "Open"}),
+          (ValueError, "status None is not one", {"status": None}),
+          (ValueError, "reason must", {"reason": ""}),
+          (ValueError, "reason must", {"reason": " \n"}),
+          (ValueError, "reason must", {"reason": None}),
+          (ValueError, "issue_id must", {"issue_id": " "}),
+          (ValueError, "issue_id must", {"issue_id": None}),
+          (ValueError, "needs decided_by", {"status": "resolved"}),
+          (
+              ValueError,
+              "needs decided_by",
+              {"status": "resolved", "decided_by": "ana"},
+          ),
+          (ValueError, "only for", {"decided_by": "person"}),
+          (ValueError, "person_name must", {"person_name": " "}),
+          (
+              ValueError,
+              "check has no person_name",
+              {
+                  "status": "resolved",
+                  "decided_by": "production_check",
+                  "person_name": "Ana",
+              },
+          ),
+          (TypeError, "decided_at must", {"decided_at": "2026-03-01"}),
+          (ValueError, "time zone", {"decided_at": datetime(2026, 3, 1)}),
+          (
+              ValueError,
+              "decided_at must not be in the future",
+              {"decided_at": DAY_1 + timedelta(microseconds=1)},
+          ),
+      ],
+  )
+  def test_input_that_is_refused(
+      self, bq, client, fetch, monkeypatch, error, match, change
+  ):
+    _stop_clock(monkeypatch, DAY_1)
+    bq.queries.clear()
+    values = {"issue_id": fetch, "status": "open", "reason": "a", **change}
+    with pytest.raises(error, match=match):
+      set_issue_status(client, values.pop("issue_id"), **values)
+    assert bq.queries == [] and _events(bq) == []
+
+  def test_an_issue_that_does_not_exist(self, bq, client, fetch):
+    for call in (
+        lambda: set_issue_status(client, "v1:0", "open", reason="a"),
+        lambda: _fix(client, "v1:0"),
+    ):
+      with pytest.raises(ValueError, match="issue 'v1:0' does not exist"):
+        call()
+    assert _events(bq) == []
+
+
+class TestFixes:
+
+  def test_a_fix_does_not_change_the_status(self, bq, client, fetch):
+    _fix(client, fetch)
+    assert _status(bq) == "open"
+
+  @pytest.mark.parametrize(
+      "change",
+      [
+          {"url": f"{PULL}8"},
+          {"deployed_at": DAY_1 + HOUR},
+          {"agent_version": "2.1"},
+      ],
+  )
+  def test_a_deployment_names_one_fix_of_an_issue(
+      self, bq, client, fetch, change
+  ):
+    _fix(client, fetch)
+    with pytest.raises(ValueError, match="another fix.*'march-2'"):
+      _fix(client, fetch, **change)
+    assert len(_events(bq)) == 1
+    # It can have fixed another issue as well.
+    search = create_issue(client, SEARCH)
+    _fix(client, search, **change)
+    assert [len(i.fixes) for i in list_issues(client)] == [1, 1]
+
+  @pytest.mark.parametrize("swapped", [False, True])
+  def test_of_two_writers_at_once_the_first_counts(
+      self, bq, client, fetch, swapped
+  ):
+    _fix(client, fetch)
+    _fix(client, fetch, url=f"{PULL}8", deployment="other")
+    # Both rows get one name, as when both calls passed NOT EXISTS.
+    first, second = (8, 7) if swapped else (7, 8)
+    table = "`test-project.analytics.agent_issue_events`"
+    bq.db.execute(f"UPDATE {table} SET deployment = 'march-2'")
+    for created_at, number in enumerate((first, second)):
+      bq.db.execute(
+          f"UPDATE {table} SET created_at = ? WHERE change_url = ?",
+          (created_at, f"{PULL}{number}"),
+      )
+    (issue,) = list_issues(client)
+    assert [fix.url for fix in issue.fixes] == [f"{PULL}{first}"]
+
+  @pytest.mark.parametrize(
+      ("error", "match", "change"),
+      [
+          (ValueError, "url must", {"url": "#7"}),
+          (ValueError, "url must", {"url": "javascript:alert(1)"}),
+          (ValueError, "url must", {"url": None}),
+          (ValueError, "deployment must", {"deployment": " "}),
+          (ValueError, "deployment must", {"deployment": None}),
+          (ValueError, "agent_version must", {"agent_version": ""}),
+          (ValueError, "issue_id must", {"issue_id": ""}),
+          (TypeError, "deployed_at must", {"deployed_at": DAY_1.date()}),
+          (ValueError, "time zone", {"deployed_at": datetime(2026, 3, 1)}),
+          (
+              ValueError,
+              "deployed_at must not be in the future",
+              {"deployed_at": DAY_1 + HOUR},
+          ),
+      ],
+  )
+  def test_input_that_is_refused(
+      self, bq, client, fetch, monkeypatch, error, match, change
+  ):
+    _stop_clock(monkeypatch, DAY_1)
+    bq.queries.clear()
+    values = {"issue_id": fetch, **change}
+    with pytest.raises(error, match=match):
+      _fix(client, values.pop("issue_id"), **values)
+    assert bq.queries == [] and _events(bq) == []
+
+
+class TestListIssues:
+
+  def test_an_issue_has_the_values_of_the_summary(self, bq, client):
+    later = DAY_1 + timedelta(days=7)
+    record_diagnoses(client, [_session("s1"), _session("s2", failed_at=later)])
+    issue_id = create_issue(client, FETCH, title="Fetch", definition="Gives up")
+    (issue,) = list_issues(client)
+    assert dataclasses.asdict(issue) == {
+        "issue_id": issue_id,
+        "title": "Fetch",
+        "definition": "Gives up",
+        "root_agent_name": "support",
+        "failure_category": "tool blockers",
+        "rule_id": "TB-UNRECOVERED",
+        "tool": "fetch",
+        "status": "open",
+        "first_seen": DAY_1,
+        "last_seen": later,
+        "session_count": 2,
+        "fixes": (),
+    }
+    (row,) = _summary(bq)
+    for name in ("status", "session_count", "first_seen", "last_seen"):
+      assert getattr(issue, name) == row[name]
+
+  def test_most_sessions_first_then_by_id(self, bq, client):
+    record_diagnoses(client, [_session("s1", tool="b"), _session("s2")])
+    record_diagnoses(client, [_session("s3")])
+    ids = {
+        tool: create_issue(client, dataclasses.replace(FETCH, tool=tool))
+        for tool in ("fetch", "a", "b", "c", "d")
+    }
+    none = sorted(ids[tool] for tool in ("a", "c", "d"))
+    listed = [issue.issue_id for issue in list_issues(client)]
+    assert listed == [ids["fetch"], ids["b"], *none]
+
+  def test_one_query_that_only_reads(self, bq, client, fetch):
+    bq.queries.clear()
+    list_issues(client)
+    ((sql, _),) = bq.queries
+    assert sql.startswith("WITH ")
+    assert not re.search(r"\b(CREATE|INSERT|UPDATE|DELETE|MERGE|DROP)\b", sql)
+
+  @pytest.mark.parametrize("value", [None, 1, "yes"])
+  def test_the_filter_is_true_or_false(self, bq, client, value):
+    with pytest.raises(TypeError, match="include_not_an_issue"):
+      list_issues(client, include_not_an_issue=value)
+    assert bq.queries == []
+
+  def test_another_missing_table_is_an_error(self, bq, client):
+    with pytest.raises(NotFound, match="no such table"):
+      list_issues(client)
+    assert len(bq.queries) == 1
+
+
+def _old_view():
+  """The view as versions before #1003 created it."""
+  sql = issue_store._SUMMARY_VIEW_SQL
+  for added in (
+      ",\n" + issue_store._RANKED_STATUSES_CTE,
+      ",\n  COALESCE(statuses.status, 'open') AS status",
+      "LEFT JOIN ranked_statuses AS statuses\n"
+      "  ON statuses.issue_id = issues.issue_id\n"
+      "  AND statuses.status_rank = 1\n",
+      ",\n  statuses.status",
+  ):
+    assert sql.count(added) == 1
+    sql = sql.replace(added, "")
+  return sql
+
+
+class TestUpgrade:
+  """A dataset in which an earlier version created an issue."""
+
+  @pytest.fixture
+  def issue_id(self, bq, client, monkeypatch):
+    old = (
+        issue_store._EVIDENCE_DDL,
+        issue_store._ISSUES_DDL,
+        _old_view(),
+    )
+    with monkeypatch.context() as patch:
+      patch.setattr(issue_store, "_ISSUE_OBJECTS", old)
+      record_diagnoses(client, [_session()])
+      return create_issue(client, FETCH)
+
+  def test_the_list_works_before_the_first_event(self, bq, client, issue_id):
+    bq.queries.clear()
+    for _ in range(2):
+      (issue,) = list_issues(client)
+      assert (issue.status, issue.session_count) == ("open", 1)
+    created = [sql for sql, _ in bq.queries if sql.startswith("CREATE")]
+    (sql,) = created
+    assert "agent_issue_events" in sql
+
+  def test_an_old_view_is_reported_and_left_alone(
+      self, bq, client, issue_id, caplog
+  ):
+    before = _summary(bq)
+    assert "status" not in before[0]
+    with caplog.at_level(logging.WARNING):
+      set_issue_status(client, issue_id, "not_an_issue", reason="a")
+      _fix(client, issue_id)
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+    assert "agent_issues_summary was created by an earlier" in caplog.text
+    assert "Drop it" in caplog.text
+    # The status is stored, and the list has it.
+    assert _summary(bq) == before
+    assert list_issues(client) == ()
+    (issue,) = list_issues(client, include_not_an_issue=True)
+    assert (issue.status, len(issue.fixes)) == ("not_an_issue", 1)
+
+    caplog.clear()
+    bq.db.execute("DROP VIEW `test-project.analytics.agent_issues_summary`")
+    set_issue_status(client, issue_id, "in_progress", reason="b")
+    assert _status(bq) == "in_progress"
+    assert caplog.records == []
+
+
+class TestIssueEventStatements:
+
+  def test_values_are_parameters_and_never_sql(self, bq, client, fetch):
+    nasty = "x'; DROP TABLE `t`; -- {project} \\"
+    set_issue_status(client, fetch, "open", reason=nasty, person_name=nasty)
+    _fix(
+        client,
+        fetch,
+        url=f"{PULL}{nasty}",
+        deployment=nasty,
+        agent_version=nasty,
+    )
+    with pytest.raises(ValueError, match="does not exist"):
+      set_issue_status(client, nasty, "open", reason="a")
+    assert all("DROP" not in sql for sql, _ in bq.queries)
+    (issue,) = list_issues(client)
+    assert issue.fixes == (IssueFix(f"{PULL}{nasty}", nasty, DAY_1, nasty),)
+    assert _events(bq)[0]["reason"] == nasty
+
+  def test_rows_are_only_ever_added(self, bq, client, fetch):
+    _fix(client, fetch)
+    before = _events(bq)
+    set_issue_status(client, fetch, "open", reason="a")
+    assert _events(bq)[0] == before[0]
+    for sql, _ in bq.queries:
+      assert not re.search(r"\b(UPDATE|DELETE|MERGE|TRUNCATE|DROP)\b", sql)
+
+  def test_names_that_are_not_ids_are_never_sent(self, bq):
+    wrapper = SimpleNamespace(
+        project_id="p`; x", dataset_id="analytics", bq_client=bq
+    )
+    for call in (
+        lambda: set_issue_status(wrapper, "v1:0", "open", reason="a"),
+        lambda: _fix(wrapper, "v1:0"),
+        lambda: list_issues(wrapper),
+    ):
+      with pytest.raises(ValueError, match="project_id must be one"):
+        call()
+    assert bq.queries == []
+
+  def test_jobs_carry_the_sdk_label(self, bq, client, fetch):
+    bq.queries.clear()
+    _fix(client, fetch)
+    list_issues(client)
+    assert {c.labels["sdk_feature"] for _, c in bq.queries} == {"issue-store"}
+
+  def test_case_is_never_ignored(self, bq, client):
+    bq.default_collation = "COLLATE NOCASE"
+    fetch = create_issue(client, FETCH)
+    _fix(client, fetch, deployment="A")
+    _fix(client, fetch, deployment="a", url=f"{PULL}8")
+    (issue,) = list_issues(client)
+    assert [fix.deployment for fix in issue.fixes] == ["A", "a"]
+    # Two issues whose IDs differ by case only, which a table can hold.
+    with pytest.raises(ValueError, match="does not exist"):
+      set_issue_status(client, fetch.upper(), "not_an_issue", reason="a")
+    table = "`test-project.analytics.agent_issue_events`"
+    set_issue_status(client, fetch, "not_an_issue", reason="a")
+    bq.db.execute(f"UPDATE {table} SET issue_id = upper(issue_id)")
+    assert _status(bq) == "open"
+    (issue,) = list_issues(client)
+    assert (issue.status, issue.fixes) == ("open", ())
+
+  def test_the_guide(self, bq, client, fetch):
+    """Its example runs, and its table has the columns of the real one."""
+    guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
+    text = guide.read_text(encoding="utf-8")
+    section = text.split("## Record what you decided\n")[1].split("\n## ")[0]
+    (code,) = re.findall(r"```python\n(.*?)```", section, re.S)
+    names = {"client": client, "issue_id": fetch}
+    exec(code, names)
+    (issue,) = list_issues(client)
+    assert issue.status == "in_progress"
+    assert names["fixes"] == {"support-2026-03-02": issue.fixes[0]}
+
+    table = section.split("has one row per event:")[1]
+    listed = re.findall(r"^\| ((?:`\w+`(?:, )?)+) \|", table, re.M)
+    columns = re.findall(r"(\w+) (?:STRING|TIMESTAMP)", issue_store._EVENTS_DDL)
+    assert re.findall(r"`(\w+)`", " ".join(listed)) == columns
