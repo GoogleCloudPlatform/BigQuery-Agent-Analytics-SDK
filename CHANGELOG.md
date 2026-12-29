@@ -206,8 +206,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message was an event's only error signal, and **Top errors** no longer lists
   these messages.
 - **Latency reports include zero-duration samples** — the text and JSON
-  summaries now count sessions and agent spans measured at 0 ms. Only
-  missing measurements are excluded from latency statistics.
+  summaries count 0 ms spans and sessions, including single-event sessions.
+  Text and Markdown reports now show per-agent averages even when all
+  session totals are missing.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as
