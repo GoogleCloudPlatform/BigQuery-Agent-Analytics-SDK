@@ -725,7 +725,7 @@ class ContextManager:
     timestamp = memory.timestamp
     if timestamp is None:
       return -math.inf
-    if timestamp.tzinfo is None:
+    if timestamp.utcoffset() is None:
       timestamp = timestamp.replace(tzinfo=timezone.utc)
     return timestamp.timestamp()
 

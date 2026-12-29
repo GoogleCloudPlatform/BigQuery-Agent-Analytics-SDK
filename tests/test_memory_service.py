@@ -14,11 +14,13 @@
 
 """Tests for BigQuery memory service."""
 
+import copy
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import logging
 import re
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -1005,14 +1007,14 @@ class TestSummarizeOldContextOrder:
   @staticmethod
   async def _summarize(memories, preserve_recent):
     """Returns the names in the prompt and the names kept, both in order."""
-    original = list(memories)
+    original = [copy.copy(m) for m in memories]
     client = TestLLMModel._fake_genai("summary")
     with patch("google.genai.Client", return_value=client):
       summary, recent = await ContextManager().summarize_old_context(
           memories, preserve_recent=preserve_recent
       )
     assert summary == "summary"
-    # The caller's list is left as it was.
+    # The caller's list and its episodes are left as they were.
     assert memories == original
     prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
     return re.findall(r"User: <(\w+)>", prompt), [m.session_id for m in recent]
@@ -1100,7 +1102,7 @@ class TestSummarizeOldContextOrder:
     assert recent == ["ancient"]
 
   @pytest.mark.asyncio
-  async def test_naive_timestamps_are_compared_as_utc(self):
+  async def test_naive_timestamps_are_compared_as_utc(self, monkeypatch):
     plus_two = timezone(timedelta(hours=2))
     memories = [
         self._episode("utc_12h", self._NOW),
@@ -1111,7 +1113,16 @@ class TestSummarizeOldContextOrder:
         ),
         self._episode("naive_10h", datetime(2026, 12, 20, 10, 0)),
     ]
-    old, recent = await self._summarize(memories, preserve_recent=2)
+    # On a UTC machine, a naive timestamp read as local time would go unnoticed.
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    if hasattr(time, "tzset"):
+      time.tzset()
+    try:
+      old, recent = await self._summarize(memories, preserve_recent=2)
+    finally:
+      monkeypatch.undo()
+      if hasattr(time, "tzset"):
+        time.tzset()
     assert old == ["naive_10h", "utc_10h30"]
     assert recent == ["utc_12h", "naive_11h"]
 
