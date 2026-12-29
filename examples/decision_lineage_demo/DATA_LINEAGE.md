@@ -33,13 +33,12 @@ Studio.
 │                   idempotent)                                      │
 │                                                                    │
 │  SDK — AI.GEN.    build_graph.py decision_points  ┐ via store_     │
-│  (extract_dec.    (DELETE-by-                     │  decision_     │
-│   _points)        session +                       ├─ points        │
-│                   load job)     candidates        ┘  (dedupe +     │
-│                                                       load job)    │
+│  (extract_dec.    (stage and                      │  decision_     │
+│   _points)        publish in a                    ├─ points        │
+│                   transaction)  candidates       ┘                 │
 │                                                                    │
 │  SDK — SQL only   build_graph.py context_cross_links               │
-│  (create_cross_   (DML INSERT)  made_decision_edges                │
+│  (create_cross_   (transaction) made_decision_edges                │
 │   links + ...)                  candidate_edges                    │
 └────────────────────────────────────────────────────────────────────┘
 ```
@@ -89,15 +88,14 @@ The Python side parses the JSON and builds `DecisionPoint` and
   1. **Dedupe in Python** by `decision_id` / `candidate_id`
      (in-batch dedup — guards against `AI.GENERATE` returning
      overlapping items in one extraction).
-  2. **`DELETE FROM ... WHERE session_id IN (...)`** (per-session
-     reseat — guards against re-running `build_graph.py`).
-  3. **`load_table_from_json`** to managed storage, which is
-     visible to the just-issued `DELETE` (avoiding the
-     streaming-insert buffer pitfall that breaks `insert_rows_json`).
+  2. **`load_table_from_json`** stages each batch and verifies the row count.
+  3. **One transaction** deletes prior rows for the sessions and inserts
+     the staged rows.
 
 ### 1d. The three edge tables — pure SQL DML
 
-Once the node tables are populated:
+Once the node tables are populated, each method deletes and rebuilds
+its edges for the requested sessions in one transaction:
 
   * `mgr.create_cross_links([sessions])` — `INSERT INTO
     context_cross_links` joining BizNode rows to TechNode spans
