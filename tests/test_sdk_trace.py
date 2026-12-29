@@ -18,6 +18,7 @@ import collections.abc
 import dataclasses
 from datetime import datetime
 from datetime import timezone
+from decimal import Decimal
 import json
 import math
 import types
@@ -138,6 +139,13 @@ class _ShortKeysRegisteredMapping(_ShortRegisteredMapping):
     return self._columns
 
 
+def _nested_dict(depth):
+  value = {}
+  for _ in range(depth):
+    value = {"x": value}
+  return value
+
+
 class TestSpan:
   """Tests for Span class."""
 
@@ -231,6 +239,187 @@ class TestSpan:
     }
     span = Span.from_bigquery_row(row)
     assert span.latency_ms == 200
+
+  @pytest.mark.parametrize(
+      ("latency_ms", "expected"),
+      [
+          ("5", 5),
+          ("null", None),
+          ("NaN", None),
+          ("[1]", None),
+          ("true", None),
+          ("not json", None),
+          pytest.param("[" * 200_000, None, id="deeply nested"),
+          (float("nan"), None),
+          ('"5"', None),
+          (True, None),
+          ([1], None),
+          (b"5", None),
+      ],
+  )
+  def test_from_bigquery_row_latency_that_is_not_an_object(
+      self, latency_ms, expected
+  ):
+    span = Span.from_bigquery_row({"latency_ms": latency_ms})
+    assert span.latency_ms == expected
+    assert span.time_to_first_token_ms is None
+    assert Trace(trace_id="t", session_id="s", spans=[span]).render()
+
+  @pytest.mark.parametrize("field", ["total_ms", "time_to_first_token_ms"])
+  def test_from_bigquery_row_latency_keeps_only_finite_numbers(self, field):
+    attribute = "latency_ms" if field == "total_ms" else field
+
+    def read(value):
+      span = Span.from_bigquery_row({"latency_ms": value})
+      return getattr(span, attribute)
+
+    for text in ("NaN", "Infinity", "-Infinity", "1e999", '"bad"', "true"):
+      assert read(f'{{"{field}": {text}}}') is None, text
+    for value in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        10**400,  # an int that no float can hold
+        True,
+        "5",
+        b"5",
+        [1],
+        (1,),
+        {"a": 1},
+    ):
+      assert read({field: value}) is None, repr(value)
+    for value, expected in (
+        (0, 0),
+        (5, 5),
+        (5.5, 5.5),
+        (Decimal("5.5"), 5.5),
+    ):
+      number = read({field: value})
+      assert number == expected
+      assert type(number) is type(expected)
+
+  def test_from_bigquery_row_latency_ignores_a_deeply_nested_sibling(self):
+    latency = {
+        "total_ms": 5,
+        "time_to_first_token_ms": 2,
+        "x": _nested_dict(1_000),
+    }
+    span = Span.from_bigquery_row({"latency_ms": latency})
+    assert (span.latency_ms, span.time_to_first_token_ms) == (5, 2)
+
+  def test_from_bigquery_row_deeply_nested_latency_values_are_none(self):
+    nested = _nested_dict(1_000)
+    latency = {"total_ms": nested, "time_to_first_token_ms": [nested]}
+    span = Span.from_bigquery_row({"latency_ms": latency})
+    assert (span.latency_ms, span.time_to_first_token_ms) == (None, None)
+    assert Span.from_bigquery_row({"latency_ms": [nested]}).latency_ms is None
+
+  @pytest.mark.parametrize(
+      "field", ["agent", "status", "session_id", "user_id", "trace_id"]
+  )
+  def test_from_bigquery_row_non_string_fields_become_none(self, field):
+    for value in (None, float("nan"), 7, b"x", {"a": 1}):
+      assert getattr(Span.from_bigquery_row({field: value}), field) is None
+    assert getattr(Span.from_bigquery_row({field: "x"}), field) == "x"
+
+  def test_from_bigquery_row_without_a_status_is_ok(self):
+    assert Span.from_bigquery_row({}).status == "OK"
+
+  @pytest.mark.parametrize("missing", [None, float("nan")])
+  def test_from_bigquery_row_missing_error_message_is_none(self, missing):
+    span = Span.from_bigquery_row({"error_message": missing})
+    assert span.error_message is None
+    assert not span.has_error
+    assert span.summary == ""
+
+  def test_from_bigquery_row_keeps_a_non_text_error_message_as_an_error(self):
+    for value, text in (
+        ({"code": None, "ok": True}, '{"code":null,"ok":true}'),
+        ([1, "x"], '[1,"x"]'),
+        (b"boom", "boom"),
+        (7, "7"),
+        ({(1, 2): "x"}, "{(1, 2): 'x'}"),  # json cannot encode the key
+    ):
+      span = Span.from_bigquery_row({"error_message": value})
+      assert span.error_message == text
+      assert span.has_error
+      assert span.summary == text
+
+  def test_from_bigquery_row_error_message_bytes(self):
+    for value in (b"", b"null", b" NaN "):
+      assert not Span.from_bigquery_row({"error_message": value}).has_error
+    span = Span.from_bigquery_row({"error_message": b"\xff"})
+    assert span.error_message == "\ufffd"
+    assert span.has_error
+
+  def test_from_bigquery_row_error_message_never_raises(self):
+    class Unprintable:
+
+      def __str__(self):
+        raise RuntimeError("no text")
+
+    span = Span.from_bigquery_row({"error_message": _nested_dict(400)})
+    assert json.loads(span.error_message) == _nested_dict(400)
+    for value, text in (
+        (_nested_dict(200_000), "<unreadable dict>"),
+        ([_nested_dict(200_000)], "<unreadable list>"),
+        (Unprintable(), "<unreadable Unprintable>"),
+    ):
+      span = Span.from_bigquery_row({"error_message": value})
+      assert span.error_message == text
+      assert span.has_error
+      assert span.summary == text
+
+  def test_from_bigquery_row_numpy_missing_error_message_is_none(self):
+    np = pytest.importorskip("numpy")
+    for value in (np.float32("nan"), np.ma.masked):
+      span = Span.from_bigquery_row({"error_message": value})
+      assert span.error_message is None
+      assert not span.has_error
+
+  def test_from_bigquery_row_numpy_latency(self):
+    np = pytest.importorskip("numpy")
+    for value, expected in (
+        (np.int64(5), 5),
+        (np.float32(5.5), 5.5),
+        (np.longdouble(5.5), 5.5),
+        (np.array(5), 5),
+        (np.float32("nan"), None),
+        (np.float64("inf"), None),
+        (np.bool_(True), None),
+        (np.array([1, 2]), None),
+        (np.datetime64("2026"), None),
+        (np.timedelta64(5, "ms"), None),
+        (np.ma.masked, None),
+    ):
+      row = {"total_ms": value, "time_to_first_token_ms": value}
+      span = Span.from_bigquery_row({"latency_ms": row})
+      top_level = Span.from_bigquery_row({"latency_ms": value})
+      assert top_level.time_to_first_token_ms is None
+      for number in (
+          span.latency_ms,
+          span.time_to_first_token_ms,
+          top_level.latency_ms,
+      ):
+        assert number == expected, repr(value)
+        assert type(number) is type(expected)
+    # JSON text in a zero-dimensional array is still JSON text.
+    span = Span.from_bigquery_row({"latency_ms": np.array('{"total_ms": 5}')})
+    assert span.latency_ms == 5
+
+  def test_from_bigquery_row_latency_array_with_failing_index_is_none(self):
+    np = pytest.importorskip("numpy")
+
+    class RaisingArray(np.ndarray):
+
+      def __getitem__(self, key):
+        raise RuntimeError("unreadable")
+
+    latency = np.array(5).view(RaisingArray)
+    assert Span.from_bigquery_row({"latency_ms": latency}).latency_ms is None
 
   def test_from_bigquery_row_with_content_parts(self):
     row = {

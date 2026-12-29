@@ -220,6 +220,27 @@ class TestParseFacetResponse:
     assert facet.friction_types == ["timeout"]
     assert facet.key_topics == ["billing", "refunds"]
 
+  def test_primary_success_reads_only_booleans_and_true_false(self):
+    for value, expected in (
+        ("true", True),
+        ("false", False),
+        ('"true"', True),
+        ('" TRUE "', True),
+        ('"false"', False),
+        ('"False"', False),
+        ('"no"', False),
+        ('"yes"', False),
+        ('"1"', False),
+        ('""', False),
+        ("1", False),
+        ("0", False),
+        ("null", False),
+        ("[true]", False),
+        ('{"ok": true}', False),
+    ):
+      facet = parse_facet_response("s1", f'{{"primary_success": {value}}}')
+      assert facet.primary_success is expected, value
+
   def test_invalid_effectiveness_falls_back_to_default(self):
     for bad in ('"nan"', '"inf"', '"-inf"', "NaN", "true", "false", "9" * 400):
       facet = parse_facet_response("s1", f'{{"agent_effectiveness": {bad}}}')
@@ -237,6 +258,7 @@ class TestParseFacetResponse:
     assert facet.session_id == "s1"
     assert facet.outcome == "unclear"
     assert facet.agent_effectiveness == 5.0
+    assert facet.primary_success is False
 
   def test_non_object_json_gives_default_facet(self):
     for text in ("[1, 2]", "7"):
