@@ -911,7 +911,13 @@ def parse_facet_from_ai_generate_row(
     eff = math.nan
   effectiveness = max(1.0, min(10.0, eff)) if math.isfinite(eff) else 5.0
 
-  primary_success = bool(row.get("primary_success", False))
+  # Only a boolean or the string "true"/"false" counts: bool("false") is
+  # True, and any other value falls back to the default.
+  raw_success = row.get("primary_success")
+  if isinstance(raw_success, str):
+    primary_success = raw_success.strip().lower() == "true"
+  else:
+    primary_success = raw_success is True
 
   key_topics = _str_list(row.get("key_topics"))[:5]
 
