@@ -146,7 +146,7 @@ test("the scope note CSS guard accepts wrapping rules and rejects wrapping overr
         ":is(.scope-note, .x)", ":where(#scope-note)", ":nth-child(2n of .scope-note)",
         ":not(:not(.scope-note))", ":has(:not(.scope-note))", ":-webkit-any(.scope-note)",
         "::slotted(.scope-note)",
-        "div:not(.scope-note.stale)", "div:not(.scope-note .x)", "div:not(.x .scope-note)",
+        "div:not(.scope-note.stale)", ".brand :not(.scope-note:empty)", "div:not(.scope-note .x)", "div:not(.x .scope-note)",
         "div:not(.scope-note\ufeff)",
         "div:not(.scope\\-note.stale)", ".scope\\-note",
         "div:not(.scope\\2d note.stale)", "div:not(.scope\\2d\r\nnote.stale)",
