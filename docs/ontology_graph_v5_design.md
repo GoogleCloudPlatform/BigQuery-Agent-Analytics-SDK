@@ -297,9 +297,13 @@ for ref, status in result.table_statuses.items():
 
 **How it works:**
 
-1. Load rows into a staging table via `load_table_from_json`
+1. Load rows into a staging table via `load_table_from_json` and check that
+   the staged row count matches before running the `DELETE`. A load or count
+   failure stops writes to that target and records the reason in
+   `TableStatus.insert_error`.
 2. `DELETE` existing session rows from the target
-3. `INSERT INTO target SELECT * FROM staging`
+3. `INSERT INTO target SELECT * FROM staging`. If the insert fails,
+   `TableStatus.insert_error` records the reason.
 4. Drop the staging table
 
 Because `batch_load` never calls `insert_rows_json`, it does not create
