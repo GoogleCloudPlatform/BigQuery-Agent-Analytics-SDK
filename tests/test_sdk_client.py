@@ -987,8 +987,12 @@ class TestAIGenerateJudge:
         bq_client=mock_bq,
     )
 
-    report = client.evaluate(LLMAsJudge.correctness())
+    # Stub the Gemini API fallback so the test stays offline if the BigQuery
+    # path ever errors out.
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
 
+    api_judge.assert_not_called()
     assert report.details["execution_mode"] == "ml_generate_text"
     by_session = {s.session_id: s for s in report.session_scores}
     assert by_session["s1"].scores == {}
