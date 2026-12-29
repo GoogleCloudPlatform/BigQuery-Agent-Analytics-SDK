@@ -877,6 +877,76 @@ class TestLLMModel:
     prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
     assert all(f"User: message {i}" in prompt for i in range(3))
 
+  @staticmethod
+  def _numbered_episodes(n):
+    return [
+        Episode(
+            session_id="1",
+            timestamp=datetime.now(timezone.utc),
+            user_message=f"message {i}",
+            agent_response=None,
+        )
+        for i in range(n)
+    ]
+
+  @pytest.mark.asyncio
+  async def test_summarize_leaves_the_kept_recent_memory_out_of_the_prompt(
+      self,
+  ):
+    client = self._fake_genai("summary")
+    episodes = self._numbered_episodes(3)
+    expected_recent = list(episodes[2:])
+    # A deep copy, so an in-place edit of the caller's list or of any field
+    # of the episodes in it is caught below.
+    original = copy.deepcopy(episodes)
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=1
+      )
+    assert summary == "summary"
+    assert recent == expected_recent
+    # The caller's list and its episodes are left as they were.
+    assert episodes == original
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    assert "User: message 0" in prompt
+    assert "User: message 1" in prompt
+    assert "message 2" not in prompt
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_no_memories_does_not_call_the_model(self):
+    client = self._fake_genai("summary")
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          [], preserve_recent=0
+      )
+    assert summary is None
+    assert recent == []
+    client.aio.models.generate_content.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_fewer_memories_than_preserve_recent(self):
+    client = self._fake_genai("summary")
+    episodes = self._numbered_episodes(3)
+    expected = list(episodes)
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(episodes)
+    assert summary is None
+    assert recent == expected
+    client.aio.models.generate_content.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_negative_preserve_recent_summarizes_all(self):
+    client = self._fake_genai("summary")
+    episodes = self._numbered_episodes(3)
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=-2
+      )
+    assert summary == "summary"
+    assert recent == []
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    assert all(f"User: message {i}" in prompt for i in range(3))
+
   @pytest.mark.asyncio
   async def test_profile_patterns_use_current_model(self):
     client = self._fake_genai(
