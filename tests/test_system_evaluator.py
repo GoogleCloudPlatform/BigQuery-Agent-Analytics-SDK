@@ -631,10 +631,22 @@ class TestParseJson:
     assert _parse_json_from_text("Scores: [1, 2, 3]") == [1, 2, 3]
 
   def test_many_brackets_before_an_object(self):
-    # Only the first few "[" are tried, so this stays fast, and the object
-    # is still found.
-    text = "[x] " * 5000 + '{"score": 9}'
-    assert _parse_json_from_text(text) == {"score": 9}
+    # Only the first _MAX_ARRAY_STARTS failed "[" are tried, so this stays
+    # fast, and the object is still found.
+    from bigquery_agent_analytics import utils
+
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = "Notes: " + "[x] " * 5000 + '{"score": 9}'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == utils._MAX_ARRAY_STARTS
+    assert starts.count("{") == 1
 
   def test_array_after_prose_with_an_undecodable_element_returns_none(self):
     # Not just the first object of the array.
