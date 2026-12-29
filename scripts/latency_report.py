@@ -427,7 +427,9 @@ def render_summary_table(traces):
   lines.append("Summary")
   lines.append("=" * 70)
 
-  latencies = [t.total_latency_ms for t in traces if t.total_latency_ms]
+  latencies = [
+      t.total_latency_ms for t in traces if t.total_latency_ms is not None
+  ]
   if not latencies:
     lines.append("  No latency data available")
     return "\n".join(lines)
@@ -450,7 +452,7 @@ def render_summary_table(traces):
   agent_latencies = {}
   for trace in traces:
     for span in trace.spans:
-      if span.latency_ms and span.agent:
+      if span.latency_ms is not None and span.agent:
         agent_latencies.setdefault(span.agent, []).append(span.latency_ms)
 
   if agent_latencies:
@@ -467,7 +469,9 @@ def render_summary_table(traces):
 
 def _build_json_output(traces):
   """Build a structured dict for JSON output of latency results."""
-  latencies = [t.total_latency_ms for t in traces if t.total_latency_ms]
+  latencies = [
+      t.total_latency_ms for t in traces if t.total_latency_ms is not None
+  ]
   latencies.sort()
 
   summary = {"sessions": len(traces)}
@@ -485,7 +489,7 @@ def _build_json_output(traces):
   agent_latencies = {}
   for trace in traces:
     for span in trace.spans:
-      if span.latency_ms and span.agent:
+      if span.latency_ms is not None and span.agent:
         agent_latencies.setdefault(span.agent, []).append(span.latency_ms)
 
   per_agent = {}

@@ -23,6 +23,7 @@ on:
       - "scripts/check_grafana_queries_sync.py"
       - "scripts/check_streamlit_queries_sync.py"
       - "tests/test_dashboards_streamlit.py"
+      - "tests/test_dashboards_streamlit_bqca.py"
       - "tests/test_grafana_dashboard.py"
       - "tests/test_check_streamlit_queries_sync.py"
       - "pyproject.toml"
@@ -35,6 +36,7 @@ on:
       - "scripts/check_grafana_queries_sync.py"
       - "scripts/check_streamlit_queries_sync.py"
       - "tests/test_dashboards_streamlit.py"
+      - "tests/test_dashboards_streamlit_bqca.py"
       - "tests/test_grafana_dashboard.py"
       - "tests/test_check_streamlit_queries_sync.py"
       - "pyproject.toml"
@@ -66,9 +68,12 @@ jobs:
         run: |
           pytest --tb=short -q \
             tests/test_dashboards_streamlit.py \
+            tests/test_dashboards_streamlit_bqca.py \
             tests/test_check_streamlit_queries_sync.py
 
       - name: Verify minimum Streamlit floor dependency
         run: |
           pip install "streamlit==1.63.0"
-          pytest --tb=short -q tests/test_dashboards_streamlit.py
+          pytest --tb=short -q \
+            tests/test_dashboards_streamlit.py \
+            tests/test_dashboards_streamlit_bqca.py

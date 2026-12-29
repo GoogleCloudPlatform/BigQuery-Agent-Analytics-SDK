@@ -467,3 +467,119 @@ record it: the newer result replaces it.
 - **Text.** No evidence, rationale, quote or error text is stored.
 - **Table and view.** Each call creates them when they are missing and never
   changes them. Pass many sessions in one call rather than one at a time.
+
+## Rank issues by business result
+
+The failure that happens most often is not always the one that matters most.
+If you know what became of your sessions, for example which ones lost an
+order, `rank_issues_by_outcome` puts the issues in that order. It sends one
+query and writes nothing.
+
+You provide a table or view with one row per known result:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `session_id`, `user_id`, `root_agent_name` | `STRING` | the session, as in `agent_issue_evidence` |
+| `outcome` | `STRING` | for example `order_lost` or `ticket_reopened` |
+| `happened` | `BOOL` | `FALSE` means someone checked and it didn't happen |
+| `occurred_at` | `TIMESTAMP` | when it happened, if it did |
+| `outcome_id` | `STRING` | your own ID, such as the order number; may be null |
+| `basis` | `STRING` | `observed` or `projected` |
+
+**A session without a row is unknown.** It is not counted as "didn't happen".
+
+In this made-up example, seven sessions failed in March:
+
+| `session_id` | `user_id` | Issue |
+| --- | --- | --- |
+| s1 | ana | Search finds nothing |
+| s2 | ben | Search finds nothing |
+| s3 | cleo | Search finds nothing |
+| s4 | dev | Search finds nothing |
+| s5 | eli | Order tool times out |
+| s6 | fay | Order tool times out |
+| s7 | gus | Fetch gives up |
+
+The shop knows this about them. All rows have the root agent `support` and
+the outcome `order_lost`:
+
+| `session_id` | `user_id` | `happened` | `outcome_id` | `basis` |
+| --- | --- | --- | --- | --- |
+| s1 | ana | false | order-11 | observed |
+| s2 | ben | false | order-12 | observed |
+| s3 | cleo | true | order-13 | projected |
+| s5 | eli | true | order-14 | observed |
+| s5 | eli | true | order-14 | observed |
+| s5 | eli | true | order-15 | observed |
+| s6 | fay | true | order-16 | observed |
+
+```python
+from datetime import datetime, timezone
+
+from bigquery_agent_analytics.issue_store import rank_issues_by_outcome
+
+ranking = rank_issues_by_outcome(
+    client,
+    "session_outcomes",
+    "order_lost",
+    start=datetime(2026, 3, 1, tzinfo=timezone.utc),
+    end=datetime(2026, 4, 1, tzinfo=timezone.utc),
+)
+print(ranking.summary())
+```
+
+```text
+Issues seen with 'order_lost', by sessions
+Failed from 2026-03-01T00:00:00+00:00 until before 2026-04-01T00:00:00+00:00
+1. Order tool times out: observed 2 of 2 known (2 affected), projected no data
+2. Search finds nothing: observed 0 of 2 known (4 affected), projected 1
+- Fetch gives up: observed no data (1 affected), projected no data
+Rows left out: 0 rejected, 0 unclear
+Seen with an issue does not mean caused by it.
+```
+
+The issue with the most sessions comes second. Session s5 lost two orders,
+one of them listed twice, and counts as one session. `ranking.issues` holds
+the same figures with the issue IDs.
+
+- **Seen with, not caused by.** An order can be lost in a session for another
+  reason than its failure. The ranking does not compare with sessions that
+  don't have the issue either.
+- **Order.** By sessions with an observed outcome, then by issue ID. Issues
+  with no data come last. Projected results never change the order. A session
+  can be in both columns, so don't add them up.
+- **Known.** Sessions with an observed row, true or false. A true one counts
+  even if another row of the session says false. If an unclear row says it
+  happened, a false row does not make the session known: 0 is never shown for
+  a loss that only could not be placed. Compare known with affected
+  before you trust a position: an issue can be low because few of its sessions
+  were followed up.
+- **Period.** `start` is included, `end` is not, and both apply to the time of
+  the failure. Outcomes of those sessions count whenever they happened, so
+  `occurred_at` is not used. A ticket reopened next week changes this week's
+  ranking, so run it again later. Issues without a failure in the period are
+  not listed.
+- **Issues.** A session belongs to the issue of its newest diagnosis, as in
+  `agent_issues_summary`, so it counts for one issue at most.
+- **Rejected rows.** `basis` is anything but `observed` or `projected`, or
+  `happened` is null.
+- **Unclear rows.** The row fits several diagnosed sessions, such as two
+  experiments with one session ID, or has a null user or root agent that the
+  diagnosed session has. The same goes for an `outcome_id` that happened in
+  several sessions on the same basis: it is one lost order, and nothing says
+  whose. Such rows count for no session. An issue that they fit shows their
+  number at the end of its line. A row that fits sessions of two issues is
+  shown for both, and once in the total.
+- **Copies of one row.** Sessions are told apart by `session_id`, `user_id`
+  and `root_agent_name` as you give them. A second copy of a true row with the
+  same `outcome_id`, but without one of these, counts as another session and
+  makes both copies unclear. Leave incomplete copies out of your table.
+- **Upper and lower case** always differ, in `basis`, IDs and names, also when
+  a column or dataset has the collation `und:ci`.
+- **Types.** The text columns must be `STRING`. If your view has no order
+  number, write `CAST(NULL AS STRING) AS outcome_id`; cast a numeric one too.
+- **What is not reported.** Both numbers cover only rows that fit a session of
+  the ranking. Rows of other sessions, such as clean ones, are ignored. A
+  second run of a session is noticed only if it was diagnosed too.
+- **Other datasets.** `outcomes_table` can also be `dataset.table` or
+  `project.dataset.table`, in the same location as the issue tables.

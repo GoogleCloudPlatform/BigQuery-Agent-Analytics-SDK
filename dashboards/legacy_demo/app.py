@@ -30,7 +30,7 @@ ENRICHED_EVENTS_CTE = """
             COALESCE(UPPER(status) = 'ERROR', FALSE)
             OR COALESCE(LOWER(TRIM(error_message)) NOT IN
                 ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
-            OR COALESCE(event_type LIKE '%_ERROR', FALSE)
+            OR COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
         ) AS is_canonical_error
     FROM {table_ref}
     WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @time_hours HOUR)
@@ -204,7 +204,10 @@ with tabs[5]:
         sel_id = label_map[sel_label]
 
         trace_detail = safe_query("""
-            SELECT timestamp, event_type, agent, status, error_message
+            SELECT timestamp, event_type, agent, status,
+                IF(LOWER(TRIM(error_message)) NOT IN
+                    ('', '<na>', 'nan', 'nat', 'none', 'null'),
+                    error_message, NULL) AS error_message
             FROM {table_ref} WHERE session_id = @sid ORDER BY timestamp
         """, params=[bigquery.ScalarQueryParameter("sid", "STRING", sel_id)])
-        st.dataframe(trace_detail, use_container_width=True)
+        st.dataframe(trace_detail, width="stretch", placeholder="")

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Rank issues by business result (#1009)** —
+  `issue_store.rank_issues_by_outcome()` joins the issues to your own table of
+  session outcomes, such as lost orders, and ranks them by the sessions in
+  which the outcome was observed. Projected outcomes have their own column and
+  never change the order. A session without a row is unknown, and an issue
+  without a known outcome shows "no data", not 0. Rows with a bad `basis`, or
+  that could belong to more than one session, are left out and counted, the
+  latter per issue too. A session with such a loss is unknown, never "did not
+  happen". An outcome is "seen with" an issue, not caused by it. See
+  `docs/failure_diagnosis.md`.
+
 - **A record of every checked session, clean ones included (#1004)** —
   `issue_store.record_checked_sessions()` appends one row per checked session
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
@@ -108,6 +119,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Insights text replies with null facet fields no longer raise (#1144)** —
+  `parse_facet_response` raised on a reply whose `goal_categories`,
+  `friction_types` or `agent_effectiveness` was `null` or the wrong type,
+  or that was JSON but not an object. The error discarded the whole
+  `ML.GENERATE_TEXT` batch, and the run fell back to extracting every
+  session through the Gemini API. It now uses the same field checks as
+  `parse_facet_from_ai_generate_row`, and null or wrongly typed fields
+  fall back to the defaults: list fields keep only their string items,
+  and a non-finite or boolean `agent_effectiveness` (or one too big for a
+  float) scores `5.0`.
+
+- **Table output keeps line breaks in a value on its row (#1142)** —
+  `format_output(..., "table")` printed values as they were, so a value
+  with a line break split its row and the text after the break fell
+  under the first column; a tab shifted the columns after it. Table
+  cells now show `\n`, `\r` and `\t` as spaces.
+
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as
@@ -122,6 +150,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use the same message check as the SDK, so error rates drop where such a
   message was an event's only error signal, and **Top errors** no longer lists
   these messages.
+- **Latency reports include zero-duration samples** — the text and JSON
+  summaries now count sessions and agent spans measured at 0 ms. Only
+  missing measurements are excluded from latency statistics.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as
