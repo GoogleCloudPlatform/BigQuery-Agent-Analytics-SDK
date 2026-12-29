@@ -93,9 +93,9 @@ def _format_table(obj: Any) -> str:
   return str(data)
 
 
-# Line breaks and tabs in a value would split its row or shift the
-# columns after it, so they are shown as spaces. The line breaks are the
-# ones str.splitlines() splits on.
+# Line breaks and tabs in a value, column header, dict key or list item
+# would split its row or shift the columns after it, so they are shown as
+# spaces. The line breaks are the ones str.splitlines() splits on.
 _CELL_WHITESPACE = str.maketrans(
     dict.fromkeys("\t\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029", " ")
 )
@@ -115,7 +115,11 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
     for k in row:
       seen.setdefault(k, None)
   headers = list(seen)
-  labels = {h: _cell(h) for h in headers}
+  # A str key such as a str-valued enum member shows its string value, as
+  # the header did before line breaks were replaced.
+  labels = {
+      h: _cell(str.__str__(h) if isinstance(h, str) else h) for h in headers
+  }
   col_widths: dict[str, int] = {}
   for h in headers:
     max_val = max(

@@ -22,6 +22,7 @@ import sys
 
 import pytest
 
+from bigquery_agent_analytics.eval_suite import EvalCategory
 from bigquery_agent_analytics.evaluators import EvaluationReport
 from bigquery_agent_analytics.formatter import format_output
 from bigquery_agent_analytics.trace import Span
@@ -206,6 +207,14 @@ class TestFormatTable:
   def test_line_breaks_in_scalar_list_items_stay_on_one_line(self):
     out = format_output(["one\ntwo", "three\u2028four"], "table")
     assert out.splitlines() == ["one two", "three four"]
+
+  def test_str_enum_key_header_shows_its_value(self):
+    lines = format_output([{EvalCategory.CAPABILITY: 3}], "table").split("\n")
+    assert lines[0] == "capability"
+
+  def test_non_string_keys_in_a_list_of_dicts(self):
+    lines = format_output([{1: 2}], "table").split("\n")
+    assert lines == ["1", "-", "2"]
 
   def test_empty_list(self):
     out = format_output([], "table")
