@@ -141,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses a fresh job config to avoid duplicate SDK label warnings. The call
   returns `False` if all attempts fail.
 
+- **Ontology materialization reports insert failure reasons (#1164)** —
+  `TableStatus.insert_error` and window reports show why a table's insert
+  failed. EvalBench staging count errors name the staging table.
+
 - **Table output keeps line breaks in a value on its row (#1142)** —
   `format_output(..., "table")` printed values as they were, so a value
   with a line break split its row and the text after the break fell

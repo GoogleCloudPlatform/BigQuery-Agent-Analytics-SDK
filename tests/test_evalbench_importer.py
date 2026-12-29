@@ -704,13 +704,21 @@ def test_duplicate_scenario_ids_are_rejected() -> None:
 
 class _FakeJob:
 
-  def __init__(self, rows=(), error: Exception | None = None) -> None:
+  def __init__(
+      self,
+      rows=(),
+      error: Exception | None = None,
+      *,
+      output_rows: int | None = None,
+  ) -> None:
     self._rows = list(rows)
     self._error = error
+    self._output_rows = output_rows
 
   def result(self):
     if self._error is not None:
       raise self._error
+    self.output_rows = self._output_rows
     return self._rows
 
 
@@ -1292,9 +1300,7 @@ class _FakeWriteClient:
   def load_table_from_json(self, rows, destination, job_config=None):
     rows = list(rows)
     self.loads.append((destination, rows, job_config))
-    job = _FakeJob(error=self.load_error)
-    job.output_rows = len(rows)
-    return job
+    return _FakeJob(error=self.load_error, output_rows=len(rows))
 
   def delete_table(self, table_ref: str, not_found_ok: bool = False) -> None:
     assert not_found_ok is True
@@ -1368,10 +1374,11 @@ def test_staging_load_overrides_tolerant_client_defaults(client_type):
           max_bad_records=5, ignore_unknown_values=True
       ),
   )
-  job = MagicMock(output_rows=2)
+  job = _FakeJob(output_rows=2)
   with (
       patch.object(client, "create_table"),
       patch.object(client, "load_table_from_file", return_value=job) as load,
+      patch.object(job, "result", wraps=job.result) as result,
   ):
     evalbench._load_staging(
         client,
@@ -1383,7 +1390,7 @@ def test_staging_load_overrides_tolerant_client_defaults(client_type):
   config = load.call_args.kwargs["job_config"].to_api_repr()["load"]
   assert config["maxBadRecords"] == 0
   assert config["ignoreUnknownValues"] is False
-  job.result.assert_called_once()
+  result.assert_called_once()
 
 
 @pytest.mark.parametrize("staged", [1, 0, None, 3])
@@ -1394,23 +1401,21 @@ def test_staging_load_mismatch_skips_publish_and_cleans_up(staged):
   def load_scores_with_wrong_count(rows, destination, job_config=None):
     job = load(rows, destination, job_config=job_config)
     if ".evalbench_scores_imported_staging_" in destination:
-      job.output_rows = staged
+      return _FakeJob(output_rows=staged)
     return job
 
   with (
       patch.object(
           fake, "load_table_from_json", side_effect=load_scores_with_wrong_count
       ),
-      pytest.raises(
-          RuntimeError,
-          match=f"staged {staged} of 2 rows",
-      ),
+      pytest.raises(RuntimeError) as exc_info,
   ):
     _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
 
   assert not _transaction_queries(fake)
   assert not _lock_seed_queries(fake)
   events_ref, scores_ref = [destination for destination, _, _ in fake.loads]
+  assert str(exc_info.value) == f"{scores_ref}: staged {staged} of 2 rows"
   suffix = scores_ref.rsplit("_staging_", 1)[1]
   assert fake.deleted == [
       events_ref,
