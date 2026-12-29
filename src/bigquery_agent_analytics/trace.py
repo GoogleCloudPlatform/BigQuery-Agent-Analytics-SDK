@@ -1006,7 +1006,9 @@ def _error_message_or_none(value: Any) -> Optional[str]:
   """Returns an ``error_message`` as text, or ``None`` if it is missing.
 
   Unlike ``_str_or_none``, this keeps a malformed value (as JSON for a dict
-  or list), so that its row still counts as an error. It never raises.
+  or list), so that its row still counts as an error. It never raises. The
+  JSON is best effort: a Python NaN or infinity inside it is written as
+  ``NaN`` or ``Infinity``, which strict JSON readers reject.
   """
   try:
     value = _from_numpy(value)
@@ -1043,6 +1045,33 @@ def _finite_number_or_none(value: Any) -> Optional[float]:
     return number if math.isfinite(number) else None
   except (ValueError, OverflowError, RecursionError):
     return None
+
+
+def _latency_numbers(value: Any) -> tuple[Optional[float], Optional[float]]:
+  """Returns the total and the time to first token of a ``latency_ms`` value.
+
+  A bare number is the total. Each is ``None`` unless it is a finite number.
+  """
+  # Not _from_numpy: it would walk a whole dict to read two numbers.
+  latency_ms = value
+  if _is_zero_dimensional_numpy_array(value):
+    try:
+      latency_ms = value[()]
+    except Exception:  # NumPy subclasses can define arbitrary indexing.
+      latency_ms = None
+  time_to_first_token_ms = None
+  if _is_json_text(value, latency_ms):
+    try:
+      latency_ms = json.loads(latency_ms)
+    except (ValueError, RecursionError):
+      latency_ms = None
+  if isinstance(latency_ms, dict):
+    time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
+    latency_ms = latency_ms.get("total_ms")
+  return (
+      _finite_number_or_none(latency_ms),
+      _finite_number_or_none(time_to_first_token_ms),
+  )
 
 
 def _is_bigquery_row(value: Any) -> bool:
@@ -1238,24 +1267,7 @@ class Span:
     if not isinstance(event_type, str):
       event_type = "UNKNOWN"
 
-    # Not _from_numpy: it would walk a whole dict to read two numbers.
-    row_latency = latency_ms = row.get("latency_ms")
-    if _is_zero_dimensional_numpy_array(row_latency):
-      try:
-        latency_ms = row_latency[()]
-      except Exception:  # NumPy subclasses can define arbitrary indexing.
-        latency_ms = None
-    time_to_first_token_ms = None
-    if _is_json_text(row_latency, latency_ms):
-      try:
-        latency_ms = json.loads(latency_ms)
-      except (ValueError, RecursionError):
-        latency_ms = None
-    if isinstance(latency_ms, dict):
-      time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
-      latency_ms = latency_ms.get("total_ms")
-    latency_ms = _finite_number_or_none(latency_ms)
-    time_to_first_token_ms = _finite_number_or_none(time_to_first_token_ms)
+    latency_ms, time_to_first_token_ms = _latency_numbers(row.get("latency_ms"))
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
