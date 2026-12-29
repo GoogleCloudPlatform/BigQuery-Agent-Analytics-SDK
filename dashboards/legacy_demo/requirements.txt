@@ -1,4 +1,4 @@
-streamlit
+streamlit>=1.52.0
 plotly
 pandas
 google-cloud-bigquery
