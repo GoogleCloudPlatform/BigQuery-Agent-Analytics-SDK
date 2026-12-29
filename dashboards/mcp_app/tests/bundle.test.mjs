@@ -54,7 +54,11 @@ function assertScopeNoteWraps(css) {
       (_, escape) => {
         if (!escape) return "[]";
         // Hex escapes can spell any name, so reject them.
-        assert.doesNotMatch(escape, /^\\[0-9a-f]/i, selector.trim());
+        assert.doesNotMatch(
+          escape,
+          /^\\[0-9a-f]/i,
+          `${selector.trim()} — the scope-note wrapping check cannot follow hex escapes. Spell out the selector name.`,
+        );
         return /[\w-]/.test(escape[1]) ? escape[1] : "_";
       },
     );
@@ -65,7 +69,10 @@ function assertScopeNoteWraps(css) {
         if (hasNote) {
           const excludesNote = /^:not$/i.test(pseudo)
             && args.split(",").some((arg) => /^[ \t\r\n\f]*[.#]scope-note[ \t\r\n\f]*$/.test(arg));
-          assert.ok(!nestedNote && (/^:has$/i.test(pseudo) || excludesNote), selector.trim());
+          assert.ok(
+            !nestedNote && (/^:has$/i.test(pseudo) || excludesNote),
+            `${selector.trim()} — the scope-note wrapping check cannot follow this selector function. Target the intended elements directly with a class.`,
+          );
         }
         // Mark nested notes and keep the pseudo-element marker.
         return pseudo + (hasNote ? "@note" : "");
@@ -174,6 +181,10 @@ test("the scope note CSS guard accepts wrapping rules and rejects wrapping overr
       else assert.throws(() => assertScopeNoteWraps(css), assert.AssertionError, css);
     }
   }
+  assert.throws(() => assertScopeNoteWraps(nowrap(".brand:not(:has(.scope-note))")), {
+    name: "AssertionError",
+    message: /\.brand:not\(:has\(\.scope-note\)\).*Target the intended elements directly with a class\./,
+  });
 });
 
 test("stripPreloadMarkers replaces Vite 8 hex-suffixed and bare preload placeholders cleanly", () => {
