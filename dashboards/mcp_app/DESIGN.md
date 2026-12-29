@@ -223,8 +223,9 @@ single CSP-safe file and the chart set is small and bespoke.
 - **Design system**: light/dark token pairs (CSS custom properties responding
   to both `prefers-color-scheme` and a host `data-theme` stamp), an embedded
   display face (Space Grotesk, OFL, inlined — external fonts are CSP-blocked),
-  a persistent "pulse strip" (event volume with above-normal-error-day
-  markers), stat tiles with sparklines and period-over-period delta chips.
+  an event-volume "pulse strip" with above-normal-error-day markers, shown across
+  dashboard tabs and hidden during sign-in, plus stat tiles with sparklines and
+  period-over-period delta chips.
 - **Charts**: line (crosshair + keyboard-navigable tooltip, optional area
   wash), stacked columns (surface-gap segments, rounded caps), horizontal
   bars, tables. Every chart has an accessible "Show data" disclosure and CSV
@@ -257,7 +258,7 @@ single CSP-safe file and the chart set is small and bespoke.
   user-picked range back to the server default (invalid explicit `range` values
   are ignored).
 
-## 7. Testing strategy (`tests/`, `npm test` — 272 tests)
+## 7. Testing strategy (`tests/`, `npm test` — 286 tests)
 
 - **SQL contract tests** (`queries.test.mjs`): section coverage, partition
   predicates, parameterization/injection resistance, producer-alias coverage,

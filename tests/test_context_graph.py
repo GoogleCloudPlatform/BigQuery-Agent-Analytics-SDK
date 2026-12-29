@@ -15,12 +15,17 @@
 """Tests for the context_graph module."""
 
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
+import re
+from unittest.mock import call
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.api_core.exceptions import Conflict
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
+from pydantic import ValidationError
 import pytest
 
 from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
@@ -34,50 +39,397 @@ from bigquery_agent_analytics.context_graph import WorldChangeReport
 from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
 
 
+def _load_job_with_count(output_rows):
+  job = MagicMock(output_rows=None)
+
+  def finish_load():
+    job.output_rows = output_rows
+
+  job.result.side_effect = finish_load
+  return job
+
+
+def _assert_staging_dropped(client):
+  staging_refs = [
+      str(c.args[0].reference) for c in client.create_table.call_args_list
+  ]
+  assert staging_refs
+  assert staging_refs == [
+      c.args[1] for c in client.load_table_from_json.call_args_list
+  ]
+  assert len(set(staging_refs)) == len(staging_refs)
+  assert client.delete_table.call_args_list == [
+      call(ref, not_found_ok=True) for ref in staging_refs
+  ]
+
+
+def _assert_no_publish(client):
+  assert not [
+      c.args[0]
+      for c in client.query.call_args_list
+      if "DELETE FROM" in c.args[0] or "INSERT INTO" in c.args[0]
+  ], "a staging failure must leave all target rows alone"
+
+
 @pytest.mark.parametrize(
     "client_type", [bigquery.Client, LabeledBigQueryClient]
 )
-def test_append_load_overrides_tolerant_client_defaults(client_type):
+def test_staging_load_overrides_tolerant_client_defaults(client_type):
   client = client_type(
       project="p",
       credentials=AnonymousCredentials(),
       default_load_job_config=bigquery.LoadJobConfig(
-          max_bad_records=5, ignore_unknown_values=True
+          max_bad_records=5, ignore_unknown_values=True, autodetect=True
       ),
   )
   manager = ContextGraphManager("p", "d", client=client)
-  job = MagicMock(output_rows=2)
+  job = _load_job_with_count(1)
   with (
+      patch.object(client, "create_table") as create,
+      patch.object(client, "query") as query,
+      patch.object(client, "delete_table"),
       patch.object(client, "get_table"),
       patch.object(client, "load_table_from_file", return_value=job) as load,
   ):
-    assert manager._append_rows_via_load_job(
-        "p.d.nodes", [{"id": "a"}, {"id": "b"}], "biz nodes"
-    )
+    assert manager.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")])
 
   config = load.call_args.kwargs["job_config"].to_api_repr()["load"]
   assert config["maxBadRecords"] == 0
   assert config["ignoreUnknownValues"] is False
+  assert config["autodetect"] is False
   job.result.assert_called_once()
+  assert "BEGIN TRANSACTION" in query.call_args.args[0]
+  table = create.call_args.args[0]
+  assert config["schema"]["fields"] == [f.to_api_repr() for f in table.schema]
+  assert config["writeDisposition"] == "WRITE_EMPTY"
+  assert config["createDisposition"] == "CREATE_NEVER"
+  assert (
+      timedelta(hours=5, minutes=59)
+      < (table.expires - datetime.now(timezone.utc))
+      <= timedelta(hours=6)
+  )
 
 
-@pytest.mark.parametrize("appended", [1, 0, None, 3])
-def test_append_load_warns_on_row_count_mismatch(appended, caplog):
+def test_staging_schemas_match_target_ddl():
   client = MagicMock()
-  job = client.load_table_from_json.return_value
-  job.output_rows = appended
+  client.load_table_from_json.side_effect = [
+      _load_job_with_count(1) for _ in range(3)
+  ]
+  mgr = ContextGraphManager("p", "d", client=client)
+  assert mgr.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")])
+  assert mgr.store_decision_points(
+      [DecisionPoint("dp-1", "sess-1", "s1", "test")],
+      [Candidate("c-1", "dp-1", "sess-1", "A")],
+  )
+
+  ddls = {
+      table: [tuple(column.split()) for column in columns.split(",")]
+      for query in client.query.call_args_list
+      for table, columns in re.findall(
+          r"CREATE TABLE IF NOT EXISTS\s+`([^`]+)`\s*\(([^)]+)\)",
+          query.args[0],
+      )
+  }
+  targets = [
+      mgr.config.biz_nodes_table,
+      mgr.config.decision_points_table,
+      mgr.config.candidates_table,
+  ]
+  assert client.create_table.call_count == len(targets)
+  assert client.load_table_from_json.call_count == len(targets)
+  for target, create, load in zip(
+      targets,
+      client.create_table.call_args_list,
+      client.load_table_from_json.call_args_list,
+  ):
+    expected = ddls[f"p.d.{target}"]
+    assert [(f.name, f.field_type) for f in create.args[0].schema] == expected
+    assert [
+        (f.name, f.field_type) for f in load.kwargs["job_config"].schema
+    ] == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "ddl_count"),
+    [
+        ("store_biz_nodes", ([BizNode("s1", "sess-1", "Product", "A")],), 1),
+        (
+            "store_decision_points",
+            ([DecisionPoint("dp-1", "sess-1", "s1", "test")], []),
+            4,
+        ),
+        ("create_cross_links", (["sess-1"],), 1),
+        ("create_decision_edges", (["sess-1"],), 4),
+    ],
+)
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        ("Transaction is aborted due to Concurrent update against table", True),
+        ("Not found: source table", False),
+        (
+            "Exceeded rate limits: too many table update operations for this table",
+            False,
+        ),
+        ("Exceeded rate limits: too many concurrent queries", False),
+    ],
+)
+def test_publish_failure_after_ddl(
+    method, args, ddl_count, error, retryable, caplog
+):
+  client = MagicMock()
+  client.load_table_from_json.return_value = _load_job_with_count(1)
+  ddl_jobs = []
+  failed_jobs = []
+  caplog.set_level("INFO")
+
+  def run_query(sql, *, job_config):
+    if sql.startswith("CREATE TABLE"):
+      job = MagicMock()
+      ddl_jobs.append(job)
+      return job
+    if "INSERT INTO" in sql:
+      assert len(ddl_jobs) == ddl_count
+      for job in ddl_jobs:
+        job.result.assert_called_once()
+      job = MagicMock()
+      job.result.side_effect = RuntimeError(error)
+      failed_jobs.append(job)
+      return job
+    return MagicMock()
+
+  client.query.side_effect = run_query
+  mgr = ContextGraphManager("p", "d", client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch(
+          "bigquery_agent_analytics.context_graph.random.uniform",
+          side_effect=[75.0, 150.0],
+      ) as uniform,
+  ):
+    assert getattr(mgr, method)(*args) is False
+
+  attempts = 3 if retryable else 1
+  assert len(failed_jobs) == attempts
+  for job in failed_jobs:
+    job.result.assert_called_once()
+  if retryable:
+    assert uniform.call_args_list == [call(60.0, 90.0), call(120.0, 180.0)]
+    assert sleep.call_args_list == [call(75.0), call(150.0)]
+  else:
+    uniform.assert_not_called()
+    sleep.assert_not_called()
+  queries = [query.args[0] for query in client.query.call_args_list]
+  assert all(sql.startswith("CREATE TABLE") for sql in queries[:ddl_count])
+  assert len(queries) == ddl_count + attempts
+  sql = queries[-1]
+  assert sql.startswith("BEGIN TRANSACTION;\nBEGIN\n")
+  assert sql.index("BEGIN TRANSACTION;") < sql.index("DELETE FROM")
+  assert sql.index("DELETE FROM") < sql.index("INSERT INTO")
+  assert sql.index("INSERT INTO") < sql.index("COMMIT TRANSACTION;")
+  assert "ROLLBACK TRANSACTION;\n  RAISE;" in sql
+  assert error in caplog.text
+  assert sum(msg.startswith("Retrying ") for msg in caplog.messages) == (
+      attempts - 1
+  )
+  assert ("concurrent call changed the same table" in caplog.text) is retryable
+  assert ("This call changed no rows" in caplog.text) is retryable
+  assert ("retried with backoff" in caplog.text) is retryable
+  assert ("Gave up after 3 attempts" in caplog.text) is retryable
+
+
+@pytest.mark.parametrize(
+    ("jitter_bound", "expected_delays"),
+    [(min, [2.5, 5.0]), (max, [3.75, 7.5])],
+)
+def test_publish_uses_configured_retry_delay(jitter_bound, expected_delays):
+  client = MagicMock()
+  client.query.return_value.result.side_effect = [
+      None,
+      RuntimeError("Concurrent update against table"),
+      RuntimeError("Concurrent update against table"),
+      None,
+  ]
+  config = ContextGraphConfig(publish_retry_delay_seconds=2.5)
+  mgr = ContextGraphManager("p", "d", config=config, client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch(
+          "bigquery_agent_analytics.context_graph.random.uniform",
+          side_effect=jitter_bound,
+      ),
+  ):
+    assert mgr.create_cross_links(["sess-1"])
+
+  assert sleep.call_args_list == [call(delay) for delay in expected_delays]
+
+
+def test_publish_retry_reuses_staging_until_success():
+  client = MagicMock()
+  load = _load_job_with_count(1)
+  client.load_table_from_json.return_value = load
+  first_job = MagicMock()
+  first_job.result.side_effect = RuntimeError(
+      "Transaction is aborted due to concurrent update against table"
+  )
+  second_job = MagicMock()
+
+  def finish_publish():
+    load.result.assert_called_once()
+    client.delete_table.assert_not_called()
+
+  second_job.result.side_effect = finish_publish
+  jobs = iter([MagicMock(), first_job, second_job])
+  sent_configs = []
+
+  def run_query(sql, *, job_config):
+    # Copied at dispatch time, so a later change to the config is not hidden.
+    sent_configs.append(job_config.to_api_repr())
+    return next(jobs)
+
+  client.query.side_effect = run_query
+  mgr = ContextGraphManager("p", "d", client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch(
+          "bigquery_agent_analytics.context_graph.random.uniform",
+          return_value=75.0,
+      ) as uniform,
+  ):
+    assert (
+        mgr.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")]) is True
+    )
+
+  uniform.assert_called_once_with(60.0, 90.0)
+  sleep.assert_called_once_with(75.0)
+  first_job.result.assert_called_once()
+  second_job.result.assert_called_once()
+  client.load_table_from_json.assert_called_once()
+  _assert_staging_dropped(client)
+  ddl, first_publish, second_publish = client.query.call_args_list
+  assert ddl.args[0].startswith("CREATE TABLE")
+  assert first_publish.args == second_publish.args
+  assert sent_configs[1] == sent_configs[2]
+  (param,) = sent_configs[2]["query"]["queryParameters"]
+  assert param["parameterValue"] == {"arrayValues": [{"value": "sess-1"}]}
+
+
+def test_publish_retry_preserves_sdk_labels_and_parameters(caplog):
+  client = LabeledBigQueryClient(
+      project="p", credentials=AnonymousCredentials()
+  )
+  first_job = MagicMock()
+  first_job.result.side_effect = RuntimeError("Concurrent update against table")
+  config = ContextGraphConfig(publish_retry_delay_seconds=0)
+  mgr = ContextGraphManager("p", "d", config=config, client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch.object(
+          bigquery.Client,
+          "query",
+          side_effect=[MagicMock(), first_job, MagicMock()],
+      ) as query,
+  ):
+    assert mgr.create_cross_links(["sess-1"])
+
+  sleep.assert_called_once_with(0)
+  assert "reserved SDK label keys" not in caplog.text
+  _, first_publish, second_publish = query.call_args_list
+  assert first_publish.args == second_publish.args
+  first_config = first_publish.kwargs["job_config"]
+  second_config = second_publish.kwargs["job_config"]
+  assert first_config is not second_config
+  assert first_config.labels == second_config.labels
+  assert first_config.labels["sdk_feature"] == "context-graph"
+  assert first_config.labels["sdk_surface"] == "python"
+  assert "sdk_version" in first_config.labels
+  expected = bigquery.ArrayQueryParameter("session_ids", "STRING", ["sess-1"])
+  for job_config in (first_config, second_config):
+    assert [p.to_api_repr() for p in job_config.query_parameters] == [
+        expected.to_api_repr()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "edge_attrs"),
+    [
+        ("create_cross_links", ["cross_links_table"]),
+        (
+            "create_decision_edges",
+            ["made_decision_edges_table", "candidate_edges_table"],
+        ),
+    ],
+)
+@pytest.mark.parametrize("session_ids", [[], ["sess-1", "sess-2"]])
+def test_edge_rebuild_publishes_one_ordered_script(
+    method, edge_attrs, session_ids
+):
+  client = MagicMock()
+  mgr = ContextGraphManager("p", "d", client=client)
+  assert getattr(mgr, method)(session_ids) is True
+
+  queries = [
+      query
+      for query in client.query.call_args_list
+      if "DELETE FROM" in query.args[0] or "INSERT INTO" in query.args[0]
+  ]
+  assert len(queries) == 1
+  sql = queries[0].args[0]
+  tables = [f"p.d.{getattr(mgr.config, attr)}" for attr in edge_attrs]
+  offsets = [sql.index("BEGIN TRANSACTION;")]
+  offsets.extend(sql.index(f"DELETE FROM `{table}`") for table in tables)
+  offsets.extend(sql.index(f"INSERT INTO `{table}`") for table in tables)
+  offsets.append(sql.index("COMMIT TRANSACTION;"))
+  assert offsets == sorted(offsets)
+  assert sql.count("IN UNNEST(@session_ids)") == 2 * len(tables)
+  (param,) = queries[0].kwargs["job_config"].query_parameters
+  assert param.name == "session_ids"
+  assert param.array_type == "STRING"
+  assert param.values == session_ids
+
+
+@pytest.mark.parametrize("staged", [1, 0, None, 3, True])
+def test_store_biz_nodes_stage_count_mismatch_preserves_target(staged, caplog):
+  client = MagicMock()
+  job = _load_job_with_count(staged)
+  client.load_table_from_json.return_value = job
+  manager = ContextGraphManager("p", "d", client=client)
+  nodes = [BizNode("s1", "sess-1", "Product", "A")]
+  if staged is not True:
+    nodes.append(BizNode("s2", "sess-1", "Product", "B"))
+
+  assert manager.store_biz_nodes(nodes) is False
+  _assert_no_publish(client)
+  _assert_staging_dropped(client)
+  job.result.assert_called_once()
+  assert f"staged {staged} of {len(nodes)} rows" in caplog.text
+  assert f"for p.d.{manager.config.biz_nodes_table}" in caplog.text
+
+
+def test_staging_create_conflict_leaves_the_existing_table(caplog):
+  client = MagicMock()
+  client.create_table.side_effect = Conflict("Already Exists")
   manager = ContextGraphManager("p", "d", client=client)
 
-  result = manager._append_rows_via_load_job(
-      "p.d.nodes", [{"id": "a"}, {"id": "b"}], "biz nodes"
-  )
+  assert not manager.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")])
 
-  assert result is False
-  job.result.assert_called_once()
-  assert (
-      f"Load job for biz nodes failed (p.d.nodes): appended {appended} of 2 rows"
-      in caplog.text
-  )
+  assert client.create_table.call_args.kwargs.get("exists_ok", False) is False
+  client.load_table_from_json.assert_not_called()
+  client.delete_table.assert_not_called()
+  _assert_no_publish(client)
+  assert "Already Exists" in caplog.text
+
+
+def test_staging_name_fits_a_target_at_the_name_limit():
+  client = MagicMock()
+  client.load_table_from_json.return_value = _load_job_with_count(1)
+  config = ContextGraphConfig(biz_nodes_table="n" * 1024)
+  manager = ContextGraphManager("p", "d", client=client, config=config)
+
+  assert manager.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")])
+
+  assert len(client.create_table.call_args.args[0].table_id.encode()) <= 1024
+  _assert_staging_dropped(client)
 
 
 # ------------------------------------------------------------------ #
@@ -205,7 +557,13 @@ class TestContextGraphConfig:
     assert config.cross_links_table == "context_cross_links"
     assert config.graph_name == "agent_context_graph"
     assert config.max_hops == 20
+    assert config.publish_retry_delay_seconds == 60.0
     assert "Product" in config.entity_types
+
+  @pytest.mark.parametrize("delay", [-1, 301, float("nan"), float("inf")])
+  def test_rejects_invalid_publish_retry_delay(self, delay):
+    with pytest.raises(ValidationError, match="publish_retry_delay_seconds"):
+      ContextGraphConfig(publish_retry_delay_seconds=delay)
 
   def test_custom_config(self):
     config = ContextGraphConfig(
@@ -327,8 +685,11 @@ class TestContextGraphManager:
     assert result is False
 
   def test_store_biz_nodes_empty(self):
-    mgr = self._make_manager()
+    client = MagicMock()
+    mgr = self._make_manager(client)
+    client.reset_mock()
     assert mgr.store_biz_nodes([]) is True
+    assert client.mock_calls == []
 
   def test_store_biz_nodes_success(self):
     mock_client = MagicMock()
@@ -353,12 +714,13 @@ class TestContextGraphManager:
     # write path that breaks rerun idempotency.
     mock_client.insert_rows_json.assert_not_called()
 
-  def test_store_biz_nodes_insert_error(self):
+  def test_store_biz_nodes_load_failure_preserves_target(self):
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
-    # Load job raises — surfaces as False from store_biz_nodes.
-    mock_client.load_table_from_json.side_effect = Exception("load failed")
+    mock_client.load_table_from_json.return_value.result.side_effect = (
+        RuntimeError("load failed")
+    )
     mgr = self._make_manager(mock_client)
 
     nodes = [
@@ -371,6 +733,8 @@ class TestContextGraphManager:
     ]
     result = mgr.store_biz_nodes(nodes)
     assert result is False
+    _assert_no_publish(mock_client)
+    _assert_staging_dropped(mock_client)
 
   def test_store_biz_nodes_dedupes_by_biz_node_id_and_uses_load_job(self):
     """The BizNode KEY in the property graph is biz_node_id, so the
@@ -378,12 +742,8 @@ class TestContextGraphManager:
     dedupes (last-wins) before insert AND writes via a load job, not
     via the streaming-insert API.
 
-    The streaming insert path was the source of the duplicate-key
-    rerun bug (PR #99 follow-up): its buffer is invisible to DML
-    DELETE for ~30 minutes, so a re-run within that window would
-    add duplicates against rows the DELETE could not evict. Load
-    jobs write to managed storage, so the DELETE in the same Python
-    session sees the rows.
+    Loading to staging makes the rows available to the publish
+    transaction immediately.
     """
     mock_client = MagicMock()
     mock_query_job = MagicMock()
@@ -427,61 +787,75 @@ class TestContextGraphManager:
     )
     assert dup_row["confidence"] == 0.9
 
-  def test_store_biz_nodes_is_rerun_idempotent_via_session_delete(self):
-    """Calling store_biz_nodes twice with the same nodes must not
-    duplicate biz_node_id rows.
-
-    The append-only load-job path is not idempotent on its own —
-    the BizNode KEY (biz_node_id) graph contract would be violated.
-    store_biz_nodes() therefore issues a DELETE FROM ... WHERE
-    session_id IN UNNEST(@session_ids) before the load, so the
-    second call evicts the first call's rows before appending.
-    """
-    mock_client = MagicMock()
-    mock_query_job = MagicMock()
-    mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock(output_rows=1)
-    mock_client.load_table_from_json.return_value = mock_load_job
-    mgr = self._make_manager(mock_client)
-
-    nodes = [
-        BizNode(
-            span_id="s1",
-            session_id="sess-1",
-            node_type="Product",
-            node_value="Homepage",
-        ),
-    ]
-    assert mgr.store_biz_nodes(nodes) is True
-    # Capture all query() calls — the per-session DELETE is one of
-    # them (the other being the table-create DDL).
-    delete_calls_run_1 = [
-        c
-        for c in mock_client.query.call_args_list
-        if "DELETE FROM" in c[0][0]
-        and self._make_manager().config.biz_nodes_table in c[0][0]
-    ]
-    assert len(delete_calls_run_1) == 1, (
-        "store_biz_nodes should issue exactly one biz_nodes DELETE"
-        " before its load on each call; got"
-        f" {len(delete_calls_run_1)}"
+  def test_store_biz_nodes_deletes_sessions_before_deduplication(self):
+    client = MagicMock()
+    client.load_table_from_json.return_value = _load_job_with_count(1)
+    mgr = self._make_manager(client)
+    assert mgr.store_biz_nodes(
+        [
+            BizNode("s1", "sess-1", "Product", "A"),
+            BizNode("s1", "sess-2", "Product", "A"),
+        ]
     )
 
-    # Re-invoke. The second call must also DELETE before load.
-    assert mgr.store_biz_nodes(nodes) is True
-    delete_calls_total = [
-        c
-        for c in mock_client.query.call_args_list
-        if "DELETE FROM" in c[0][0]
-        and self._make_manager().config.biz_nodes_table in c[0][0]
+    rows = client.load_table_from_json.call_args.args[0]
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == "sess-2"
+    publish = client.query.call_args
+    assert "DELETE FROM" in publish.args[0]
+    assert publish.kwargs["job_config"].query_parameters[0].values == [
+        "sess-1",
+        "sess-2",
     ]
-    assert len(delete_calls_total) == 2, (
-        "second store_biz_nodes call must also DELETE for idempotency;"
-        f" total observed: {len(delete_calls_total)}"
-    )
-    # Both load-job calls must have happened — but both with the
-    # same single deduped row (the second one repeats the first).
-    assert mock_client.load_table_from_json.call_count == 2
+
+  @pytest.mark.parametrize("session_id", ["", "sess-1"])
+  def test_store_biz_nodes_publishes_atomically_on_each_run(self, session_id):
+    client = MagicMock()
+    mgr = self._make_manager(client)
+    target = f"{mgr.project_id}.{mgr.dataset_id}.{mgr.config.biz_nodes_table}"
+    nodes = [BizNode("s1", session_id, "Product", "Homepage")]
+    client.delete_table.side_effect = [RuntimeError("cleanup denied"), None]
+    for _ in range(2):
+      load = _load_job_with_count(1)
+      client.load_table_from_json.return_value = load
+      client.query.reset_mock()
+
+      def run_query(sql, *, job_config):
+        if "INSERT INTO" in sql:
+          load.result.assert_called_once()
+        return MagicMock()
+
+      client.query.side_effect = run_query
+      assert mgr.store_biz_nodes(nodes) is True
+
+      queries = [
+          c
+          for c in client.query.call_args_list
+          if "DELETE FROM" in c.args[0] or "INSERT INTO" in c.args[0]
+      ]
+      assert len(queries) == 1 and "BEGIN TRANSACTION;" in queries[0].args[0]
+      sql = " ".join(queries[0].args[0].split())
+      parameters = queries[0].kwargs["job_config"].query_parameters
+      columns = (
+          "biz_node_id, span_id, session_id, node_type, node_value, "
+          "confidence, artifact_uri"
+      )
+      staging = client.load_table_from_json.call_args.args[1]
+      assert staging != target
+      assert (
+          f"INSERT INTO `{target}` ({columns}) SELECT {columns} FROM `{staging}`;"
+          in sql
+      )
+      if session_id:
+        assert sql.index(f"DELETE FROM `{target}`") < sql.index("INSERT INTO")
+        assert parameters[0].values == [session_id]
+      else:
+        assert "DELETE FROM" not in sql
+        assert parameters == []
+      assert "COMMIT TRANSACTION;" in sql
+      assert "EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; RAISE;" in sql
+
+    _assert_staging_dropped(client)
 
   def test_detect_world_changes_no_drift(self):
     mock_client = MagicMock()
@@ -584,8 +958,8 @@ class TestContextGraphManager:
 
     result = mgr.create_cross_links(["sess-1"])
     assert result is True
-    # create table + delete old links + insert new links
-    assert mock_client.query.call_count == 3
+    # One table create and one publish job.
+    assert mock_client.query.call_count == 2
 
   def test_create_cross_links_failure(self):
     mock_client = MagicMock()
@@ -913,7 +1287,7 @@ class TestContextGraphManager:
 
   def test_create_cross_links_fails_on_real_delete_error(self):
     mock_client = MagicMock()
-    # First call (create table) succeeds, second (delete) fails
+    # The table create succeeds and the publish fails.
     mock_job_ok = MagicMock()
     mock_job_ok.result.return_value = None
     call_count = {"n": 0}
@@ -930,7 +1304,7 @@ class TestContextGraphManager:
     result = mgr.create_cross_links(["sess-1"])
     assert result is False
 
-  def test_create_cross_links_ignores_not_found_delete(self):
+  def test_create_cross_links_fails_on_not_found_delete(self):
     mock_client = MagicMock()
     mock_job_ok = MagicMock()
     mock_job_ok.result.return_value = None
@@ -946,7 +1320,7 @@ class TestContextGraphManager:
     mgr = self._make_manager(mock_client)
 
     result = mgr.create_cross_links(["sess-1"])
-    assert result is True
+    assert result is False
 
 
 # ------------------------------------------------------------------ #
@@ -1061,8 +1435,11 @@ class TestDecisionSemantics:
     assert config.candidate_edges_table == "my_cand_edges"
 
   def test_store_decision_points_empty(self):
-    mgr = self._make_manager()
+    client = MagicMock()
+    mgr = self._make_manager(client)
+    client.reset_mock()
     assert mgr.store_decision_points([], []) is True
+    assert client.mock_calls == []
 
   def test_store_decision_points_success(self):
     mock_client = MagicMock()
@@ -1116,13 +1493,9 @@ class TestDecisionSemantics:
     (last-wins) before insert AND writes via load jobs, not via the
     streaming-insert API.
 
-    Both halves are needed: the in-Python dedupe handles the
-    in-batch duplicate case (AI.GENERATE returning overlapping
-    items in a single extraction), and the load-job path handles
-    the cross-batch / rerun case (a prior ``DELETE`` is invisible
-    to the next streaming insert because of the ~30 minute legacy
-    streaming buffer; load jobs write to managed storage so the
-    DELETE in the same Python session sees the rows).
+    Deduping handles overlapping extraction results within the batch.
+    Loading to staging makes the rows available to the publish
+    transaction immediately.
     """
     mock_client = MagicMock()
     mock_query_job = MagicMock()
@@ -1194,7 +1567,7 @@ class TestDecisionSemantics:
     assert dp_dup["description"] == "second"
     assert cand_dup["score"] == 0.95
 
-  def test_store_decision_points_dp_insert_error(self):
+  def test_store_decision_points_first_stage_failure_preserves_targets(self):
     mock_client = MagicMock()
     mock_query_job = MagicMock()
     mock_client.query.return_value = mock_query_job
@@ -1211,10 +1584,13 @@ class TestDecisionSemantics:
     ]
     result = mgr.store_decision_points(dps, [])
     assert result is False
+    _assert_no_publish(mock_client)
+    _assert_staging_dropped(mock_client)
 
   def test_store_decision_points_table_create_failure(self):
     mock_client = MagicMock()
     mock_client.query.side_effect = Exception("Permission denied")
+    mock_client.load_table_from_json.return_value = _load_job_with_count(1)
     mgr = self._make_manager(mock_client)
 
     dps = [
@@ -1227,6 +1603,9 @@ class TestDecisionSemantics:
     ]
     result = mgr.store_decision_points(dps, [])
     assert result is False
+    mock_client.load_table_from_json.assert_called_once()
+    mock_client.query.assert_called_once()
+    _assert_staging_dropped(mock_client)
 
   def test_create_decision_edges_success(self):
     mock_client = MagicMock()
@@ -1236,8 +1615,8 @@ class TestDecisionSemantics:
 
     result = mgr.create_decision_edges(["sess-1"])
     assert result is True
-    # 4 table creates + 2 deletes + 2 inserts = 8
-    assert mock_client.query.call_count == 8
+    # Four table creates and one publish job.
+    assert mock_client.query.call_count == 5
 
   def test_create_decision_edges_failure(self):
     mock_client = MagicMock()
@@ -1637,41 +2016,52 @@ class TestDecisionSemantics:
     assert dps == []
     assert cands == []
 
-  def test_store_candidates_insert_error(self):
-    mock_client = MagicMock()
-    mock_query_job = MagicMock()
-    mock_client.query.return_value = mock_query_job
-    # First load (decision_points) succeeds; second (candidates) raises.
-    call_count = {"n": 0}
+  @pytest.mark.parametrize("short_load", [False, True])
+  def test_store_decision_points_second_stage_failure_preserves_targets(
+      self, short_load
+  ):
+    client = MagicMock()
+    first = _load_job_with_count(1)
+    second = _load_job_with_count(0)
+    if not short_load:
+      second.result.side_effect = RuntimeError("candidates load failed")
+    client.load_table_from_json.side_effect = [first, second]
+    mgr = self._make_manager(client)
+    points = [DecisionPoint("dp-1", "points-session", "s5", "test")]
+    candidates = [Candidate("c-1", "dp-1", "candidate-session", "Test", 0.5)]
 
-    def load_side_effect(rows, table_ref, job_config=None):
-      call_count["n"] += 1
-      if call_count["n"] == 2:
-        raise Exception("candidates load failed")
-      return MagicMock(output_rows=len(rows))
+    assert mgr.store_decision_points(points, candidates) is False
+    _assert_no_publish(client)
+    client.query.assert_not_called()
+    first.result.assert_called_once()
+    second.result.assert_called_once()
+    _assert_staging_dropped(client)
 
-    mock_client.load_table_from_json.side_effect = load_side_effect
-    mgr = self._make_manager(mock_client)
-
-    dps = [
-        DecisionPoint(
-            decision_id="dp-1",
-            session_id="sess-1",
-            span_id="s5",
-            decision_type="test",
-        ),
+  def test_store_decision_points_publish_failure_drops_both_stages(
+      self, caplog
+  ):
+    client = MagicMock()
+    client.load_table_from_json.side_effect = [
+        _load_job_with_count(1),
+        _load_job_with_count(1),
     ]
-    candidates = [
-        Candidate(
-            candidate_id="c-1",
-            decision_id="dp-1",
-            session_id="sess-1",
-            name="Test",
-            score=0.5,
-        ),
-    ]
-    result = mgr.store_decision_points(dps, candidates)
-    assert result is False
+    client.delete_table.side_effect = [RuntimeError("cleanup denied"), None]
+    mgr = self._make_manager(client)
+
+    def run_query(sql, *, job_config):
+      job = MagicMock()
+      if "DELETE FROM" in sql:
+        job.result.side_effect = RuntimeError("publish denied")
+      return job
+
+    client.query.side_effect = run_query
+    points = [DecisionPoint("dp-1", "sess-1", "s5", "test")]
+    candidates = [Candidate("c-1", "dp-1", "sess-1", "Test", 0.5)]
+
+    assert mgr.store_decision_points(points, candidates) is False
+    _assert_staging_dropped(client)
+    assert "publish denied" in caplog.text
+    assert "cleanup denied" in caplog.text
 
   def test_create_property_graph_with_decisions(self):
     mock_client = MagicMock()
@@ -1917,35 +2307,89 @@ class TestDecisionSemantics:
     assert len(parsed) == 1
     assert parsed[0]["decision_type"] == "audience"
 
-  def test_store_decision_points_deletes_before_insert(self):
-    """Verifies idempotency: delete queries run before the load job.
+  @pytest.mark.parametrize(
+      ("has_points", "has_candidates"),
+      [(True, True), (True, False), (False, True)],
+  )
+  def test_store_decision_points_publishes_one_ordered_script(
+      self, has_points, has_candidates
+  ):
+    client = MagicMock()
+    mgr = self._make_manager(client)
+    points = (
+        [DecisionPoint("dp-1", "points-session", "s5", "test")]
+        if has_points
+        else []
+    )
+    candidates = (
+        [Candidate("c-1", "dp-1", "", "Test", 0.5)] if has_candidates else []
+    )
+    jobs = [_load_job_with_count(1) for _ in points + candidates]
+    client.load_table_from_json.side_effect = jobs
 
-    Writes go through a load job (managed storage), not the
-    streaming-insert API — so the DELETE issued just above is
-    visible to the load that follows in the same Python session.
-    """
-    mock_client = MagicMock()
-    mock_query_job = MagicMock()
-    mock_client.query.return_value = mock_query_job
-    mock_load_job = MagicMock(output_rows=1)
-    mock_client.load_table_from_json.return_value = mock_load_job
-    mgr = self._make_manager(mock_client)
+    def run_query(sql, *, job_config):
+      if "INSERT INTO" in sql:
+        for job in jobs:
+          job.result.assert_called_once()
+      return MagicMock()
 
-    dps = [
-        DecisionPoint(
-            decision_id="dp-1",
-            session_id="sess-1",
-            span_id="s5",
-            decision_type="test",
-        ),
+    client.query.side_effect = run_query
+    assert mgr.store_decision_points(points, candidates) is True
+
+    queries = [
+        c
+        for c in client.query.call_args_list
+        if "DELETE FROM" in c.args[0] or "INSERT INTO" in c.args[0]
     ]
-    mgr.store_decision_points(dps, [])
-    # Queries: 4 table creates + 4 deletes; at minimum the
-    # DELETEs ran. The load-job for DPs ran via
-    # load_table_from_json.
-    assert mock_client.query.call_count >= 4
-    mock_client.load_table_from_json.assert_called_once()
-    mock_client.insert_rows_json.assert_not_called()
+    assert len(queries) == 1, "all target changes must use one query job"
+    sql = " ".join(queries[0].args[0].split())
+    prefix = f"{mgr.project_id}.{mgr.dataset_id}."
+    decision_table = prefix + mgr.config.decision_points_table
+    candidate_table = prefix + mgr.config.candidates_table
+    delete_order = [
+        prefix + mgr.config.made_decision_edges_table,
+        prefix + mgr.config.candidate_edges_table,
+        candidate_table,
+        decision_table,
+    ]
+    offsets = [sql.index("BEGIN TRANSACTION;")]
+    offsets.extend(
+        sql.index(f"DELETE FROM `{table}`") for table in delete_order
+    )
+    inserts = []
+    if has_points:
+      inserts.append(
+          (
+              decision_table,
+              "decision_id, session_id, span_id, decision_type, description",
+          )
+      )
+    if has_candidates:
+      inserts.append(
+          (
+              candidate_table,
+              "candidate_id, decision_id, session_id, name, score, status, rejection_rationale",
+          )
+      )
+    for (table, columns), loaded in zip(
+        inserts, client.load_table_from_json.call_args_list, strict=True
+    ):
+      staging = loaded.args[1]
+      assert staging != table
+      offsets.append(
+          sql.index(
+              f"INSERT INTO `{table}` ({columns}) SELECT {columns} FROM `{staging}`;"
+          )
+      )
+    assert sql.count("INSERT INTO") == len(inserts)
+    offsets.append(sql.index("COMMIT TRANSACTION;"))
+    assert offsets == sorted(offsets)
+    assert "EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; RAISE;" in sql
+    parameters = queries[0].kwargs["job_config"].query_parameters
+    assert set(parameters[0].values) == {
+        row.session_id for row in points + candidates
+    }
+    _assert_staging_dropped(client)
 
   def test_decision_ddl_edge_source_dest_types(self):
     """MadeDecision: TechNode->DecisionPoint,

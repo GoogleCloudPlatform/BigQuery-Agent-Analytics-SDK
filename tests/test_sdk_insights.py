@@ -181,6 +181,91 @@ class TestParseFacetResponse:
     facet2 = parse_facet_response("s2", text2)
     assert facet2.agent_effectiveness == 1.0
 
+  def test_null_and_wrongly_typed_fields_fall_back_to_defaults(self):
+    text = (
+        '{"goal_categories": null, "friction_types": null,'
+        ' "agent_effectiveness": null, "key_topics": null,'
+        ' "summary": null, "outcome": "success"}'
+    )
+    facet = parse_facet_response("s1", text)
+    assert facet.outcome == "success"
+    assert facet.goal_categories == ["other"]
+    assert facet.friction_types == []
+    assert facet.agent_effectiveness == 5.0
+    assert facet.key_topics == []
+    assert facet.summary == ""
+
+    facet = parse_facet_response("s2", '{"agent_effectiveness": "high"}')
+    assert facet.agent_effectiveness == 5.0
+
+  def test_wrongly_typed_list_fields_fall_back_to_defaults(self):
+    for bad in ('"billing"', "5", "true", '{"billing": false}'):
+      text = (
+          f'{{"goal_categories": {bad}, "friction_types": {bad},'
+          f' "key_topics": {bad}}}'
+      )
+      facet = parse_facet_response("s1", text)
+      assert facet.goal_categories == ["other"], bad
+      assert facet.friction_types == [], bad
+      assert facet.key_topics == [], bad
+
+  def test_list_fields_keep_only_strings(self):
+    text = (
+        '{"goal_categories": ["analysis", null, 1, {}],'
+        ' "friction_types": ["timeout", null, [1]],'
+        ' "key_topics": ["billing", null, 1, "refunds"]}'
+    )
+    facet = parse_facet_response("s1", text)
+    assert facet.goal_categories == ["analysis"]
+    assert facet.friction_types == ["timeout"]
+    assert facet.key_topics == ["billing", "refunds"]
+
+  def test_primary_success_reads_only_booleans_and_true_false(self):
+    for value, expected in (
+        ("true", True),
+        ("false", False),
+        ('"true"', True),
+        ('" TRUE "', True),
+        ('"false"', False),
+        ('"False"', False),
+        ('"no"', False),
+        ('"yes"', False),
+        ('"1"', False),
+        ('""', False),
+        ("1", False),
+        ("0", False),
+        ("null", False),
+        ("[true]", False),
+        ('{"ok": true}', False),
+    ):
+      facet = parse_facet_response("s1", f'{{"primary_success": {value}}}')
+      assert facet.primary_success is expected, value
+
+  def test_invalid_effectiveness_falls_back_to_default(self):
+    for bad in ('"nan"', '"inf"', '"-inf"', "NaN", "true", "false", "9" * 400):
+      facet = parse_facet_response("s1", f'{{"agent_effectiveness": {bad}}}')
+      assert facet.agent_effectiveness == 5.0, bad
+
+  def test_status_in_reply_is_not_an_extraction_error(self):
+    for status in ('"success"', "200"):
+      text = f'{{"status": {status}, "outcome": "success"}}'
+      facet = parse_facet_response("s1", text)
+      assert facet.extraction_error is None
+      assert facet.outcome == "success"
+
+  def test_empty_object_gives_default_facet(self):
+    facet = parse_facet_response("s1", "{}")
+    assert facet.session_id == "s1"
+    assert facet.outcome == "unclear"
+    assert facet.agent_effectiveness == 5.0
+    assert facet.primary_success is False
+
+  def test_non_object_json_gives_default_facet(self):
+    for text in ("[1, 2]", "7"):
+      facet = parse_facet_response("s1", text)
+      assert facet.session_id == "s1"
+      assert facet.outcome == "unclear"
+
   def test_empty_response(self):
     facet = parse_facet_response("s1", "")
     assert facet.session_id == "s1"

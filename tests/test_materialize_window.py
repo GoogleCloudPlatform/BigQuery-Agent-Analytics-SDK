@@ -25,14 +25,22 @@ Live BigQuery integration is covered separately (a follow-up).
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 import pathlib
 import subprocess
 from unittest import mock
 
+from google.api_core.exceptions import BadRequest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import materialize_window as mw
+from bigquery_agent_analytics.extracted_models import ExtractedGraph
+from bigquery_agent_analytics.extracted_models import ExtractedNode
+from bigquery_agent_analytics.ontology_materializer import OntologyMaterializer
+from bigquery_agent_analytics.resolved_spec import resolve
 
 # Stub reference-extractor module for tests that pass
 # ``extraction_mode="compiled-only"``. The orchestrator's boundary
@@ -521,6 +529,141 @@ def _stub_bq_client(discovered_rows):
   client.query = mock.Mock(side_effect=results)
   client.insert_rows_json = mock.Mock(return_value=[])
   return client
+
+
+@pytest.mark.parametrize("job_kind", ["load", "insert"])
+def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
+  ontology_yaml, binding_yaml = fixture_paths
+  now = _dt.datetime(2026, 5, 16, 12, tzinfo=_dt.timezone.utc)
+  client = _stub_bq_client(
+      [
+          _FakeBQRow(
+              session_id="s1", completion_timestamp=now - _dt.timedelta(hours=1)
+          ),
+      ]
+  )
+  client.get_table.return_value.schema = []
+  staging = "test-proj.test_ds.entity_staging_12345678"
+  if job_kind == "load":
+    summary = (
+        "Error while reading data, error message: JSON table encountered too "
+        "many errors, giving up. Rows: 2; errors: 1. Please look into the "
+        "errors[] collection for more details. File: "
+        "gs://materialization-staging-project/ontology/batch-load/"
+        "session-2026-05-16-110000/part-00000.json"
+    )
+    detail = (
+        "JSON parsing error in row starting at position 42: "
+        "Could not convert value to integer. Field: score"
+    )
+    job_cls = bigquery.LoadJob
+    config = {
+        "load": {
+            "destinationTable": bigquery.TableReference.from_string(
+                staging
+            ).to_api_repr(),
+        }
+    }
+  else:
+    summary = (
+        f"Could not insert data from staging table {staging} into target "
+        "table test-proj.test_ds.entity. The types of the columns in the "
+        "source do not match the destination schema. See the errors[] "
+        "collection for the full list of column type mismatches."
+    )
+    detail = (
+        "Query column score has type STRING which cannot be inserted into INT64"
+    )
+    job_cls = bigquery.QueryJob
+    config = {
+        "query": {"query": f"INSERT INTO entity SELECT * FROM `{staging}`"}
+    }
+  top_error = {"reason": "invalid", "message": summary}
+  job = job_cls.from_api_repr(
+      {
+          "jobReference": {"projectId": "test-proj", "jobId": "failed-job"},
+          "configuration": config,
+          "status": {
+              "state": "DONE",
+              "errorResult": top_error,
+              "errors": [
+                  {
+                      "reason": "invalid",
+                      "message": summary + " Max bad: 0."
+                      if job_kind == "load"
+                      else summary,
+                  },
+                  {"reason": "invalid", "location": "score", "message": detail},
+                  {"reason": "invalid", "message": "Processing aborted"},
+              ],
+          },
+      },
+      bigquery.Client(project="test-proj", credentials=AnonymousCredentials()),
+  )
+  with pytest.raises(BadRequest) as exc:
+    job.result()
+  assert str(exc.value).index(detail) >= 500
+
+  if job_kind == "load":
+    client.load_table_from_json.return_value = job
+  else:
+    client.load_table_from_json.return_value.output_rows = 2
+    client.query.side_effect = [*client.query.side_effect, mock.Mock(), job]
+
+  def build_manager(*, ontology, binding, **kwargs):
+    manager = mock.Mock(
+        extract_graph=mock.Mock(
+            return_value=ExtractedGraph(
+                name="test",
+                nodes=[
+                    ExtractedNode(
+                        node_id=f"s1:Entity:id={i}", entity_name="Entity"
+                    )
+                    for i in (1, 2)
+                ],
+            )
+        ),
+    )
+    manager.spec = resolve(ontology, binding)
+    return manager
+
+  statuses = []
+  batch_load_table = OntologyMaterializer._batch_load_table
+
+  def capture_status(materializer, *args):
+    status = batch_load_table(materializer, *args)
+    statuses.append(status)
+    return status
+
+  with (
+      mock.patch.object(mw, "_build_manager", side_effect=build_manager),
+      mock.patch.object(
+          OntologyMaterializer, "_batch_load_table", capture_status
+      ),
+  ):
+    result = mw.run_materialize_window(
+        project_id="test-proj",
+        dataset_id="test_ds",
+        ontology_path=str(ontology_yaml),
+        binding_path=str(binding_yaml),
+        lookback_hours=6.0,
+        validate_binding=False,
+        bq_client=client,
+        run_started_at=now,
+    )
+
+  (status,) = statuses
+  assert status.insert_error == detail
+  report = json.loads(json.dumps(result.to_json()))
+  assert report["table_statuses"][status.table_ref]["insert_error"] == detail
+  (failure,) = report["failures"]
+  assert failure["error_code"] == "materialization_failed"
+  assert detail in failure["error_detail"]
+
+
+def test_merge_table_status_normalizes_empty_insert_errors():
+  empty = {"insert_error": ""}
+  assert mw._merge_table_status(empty, empty)["insert_error"] is None
 
 
 def test_dry_run_returns_discovered_sessions_without_extracting(
@@ -1345,7 +1488,8 @@ class TestWorstStatusAggregation:
     # contaminates the table's overall idempotency claim.
     assert r.table_statuses["Entity"]["idempotent"] is False
 
-  def test_insert_failed_propagates_to_aggregate(self):
+  @pytest.mark.parametrize("first_error", ["first insert failed", ""])
+  def test_insert_failed_propagates_to_aggregate(self, first_error):
     """Insert-side parallel: ``insert_failed`` in one session must
     survive aggregation against ``inserted`` in another."""
     ts = _dt.datetime(2026, 5, 15, 10, tzinfo=_dt.timezone.utc)
@@ -1362,6 +1506,7 @@ class TestWorstStatusAggregation:
                     "rows_inserted": 0,
                     "cleanup_status": "deleted",
                     "insert_status": "insert_failed",
+                    "insert_error": first_error,
                     "idempotent": False,
                 }
             },
@@ -1383,6 +1528,19 @@ class TestWorstStatusAggregation:
             },
         ),
     ]
+    results.append(
+        mw.SessionResult(
+            session_id="c",
+            ok=False,
+            completion_timestamp=ts,
+            table_statuses={
+                "E": {
+                    **results[0].table_statuses["E"],
+                    "insert_error": "later insert failed",
+                }
+            },
+        )
+    )
     r = mw._build_result(
         run_id="r",
         state_key="k",
@@ -1390,7 +1548,7 @@ class TestWorstStatusAggregation:
         scan_end=ts,
         checkpoint_read=None,
         checkpoint_written=ts,
-        sessions_discovered=2,
+        sessions_discovered=3,
         session_results=results,
         compiled_outcomes={
             "compiled_unchanged": 0,
@@ -1401,6 +1559,9 @@ class TestWorstStatusAggregation:
     )
     assert r.table_statuses["E"]["insert_status"] == "insert_failed"
     assert r.table_statuses["E"]["idempotent"] is False
+    assert r.table_statuses["E"]["insert_error"] == (
+        first_error or "later insert failed"
+    )
 
   def test_all_clean_aggregate_remains_clean(self):
     """Sanity check — when nothing failed, the aggregate is clean
@@ -2192,8 +2353,11 @@ class TestEmptyExtractionNotOk:
     # for s3 — the break-on-failure semantics save BQ quota.
     assert fake_materializer.materialize_with_status.call_count == 2
 
+  @pytest.mark.parametrize(
+      "blank_reason", ["", mock.Mock()], ids=["blank", "mock"]
+  )
   def test_insert_failure_classified_as_materialization_failed(
-      self, fixture_paths
+      self, fixture_paths, blank_reason
   ):
     """The materializer can produce zero rows in
     ``row_counts`` for two distinct reasons: extraction
@@ -2235,6 +2399,8 @@ class TestEmptyExtractionNotOk:
       ts.insert_status = "insert_failed"
       ts.idempotent = False
       fake_mat.table_statuses[table] = ts
+    fake_mat.table_statuses["DecisionExecution"].insert_error = "load denied"
+    fake_mat.table_statuses["Candidate"].insert_error = blank_reason
 
     fake_manager = mock.Mock()
     fake_manager.spec = mock.Mock()
@@ -2275,6 +2441,13 @@ class TestEmptyExtractionNotOk:
     assert "DecisionExecution" in detail
     assert "Candidate" in detail
     assert "insert_failed" in detail
+    assert "insert_error='load denied'" in detail
+    assert detail.count("insert_error=") == 1
+    report = json.loads(json.dumps(result.to_json()))
+    assert report["table_statuses"]["DecisionExecution"]["insert_error"] == (
+        "load denied"
+    )
+    assert report["table_statuses"]["Candidate"]["insert_error"] is None
     # Crucial: failed-session table_statuses must surface in
     # the aggregate report. Without this, an operator seeing
     # ``ok=false`` would have no per-table diagnostic at the
@@ -2374,6 +2547,7 @@ class TestPartialMaterializationFailure:
       ts.insert_status = insert_status
       ts.idempotent = True
       partial_mat.table_statuses[table] = ts
+    partial_mat.table_statuses["Candidate"].insert_error = "invalid schema"
 
     fake_manager = mock.Mock()
     fake_manager.spec = mock.Mock()
@@ -2420,6 +2594,13 @@ class TestPartialMaterializationFailure:
         "DecisionExecution" not in detail
     ), "healthy tables must be omitted from error_detail"
     assert "lookback_hours" in detail
+    assert "insert_error='invalid schema'" in detail
+    report = json.loads(json.dumps(result.to_json()))
+    assert (
+        report["table_statuses"]["Candidate"]["insert_error"]
+        == "invalid schema"
+    )
+    assert report["table_statuses"]["DecisionExecution"]["insert_error"] is None
     # Checkpoint stops at s1 — it must not advance past the
     # partially-failed s2, so s2 is retried on the next run
     # regardless of the overlap window.
@@ -2502,7 +2683,7 @@ class TestPartialMaterializationFailure:
 
     def load(rows, table, **kwargs):
       staging[table] = rows
-      return mock.Mock()
+      return mock.Mock(output_rows=len(rows))
 
     client.query.side_effect = query
     client.insert_rows_json.side_effect = stream
