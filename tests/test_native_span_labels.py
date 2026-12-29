@@ -738,7 +738,12 @@ def test_span_staging_load_failure_preserves_published_rows() -> None:
   assert any("_staging_" in ref for ref in broken.deleted)
 
 
-def test_concurrent_same_pin_syncs_cannot_duplicate_rows() -> None:
+@pytest.mark.parametrize(
+    "dml_conflict", [False, True], ids=["abort", "dml-conflict"]
+)
+def test_concurrent_same_pin_syncs_cannot_duplicate_rows(
+    dml_conflict: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
   store = _FakeManifestStore()
   shared: list[dict] = []
   _materialize(
@@ -758,6 +763,16 @@ def test_concurrent_same_pin_syncs_cannot_duplicate_rows() -> None:
   )
   result = _materialize(_acceptance_run(), first)
   assert result.status == "unchanged"
+  if dml_conflict:
+    monkeypatch.setattr(
+        second,
+        "_span_sync",
+        lambda *args: _FakeJob(
+            error=RuntimeError(
+                "400 Concurrent conflicting update to DML transaction conflict"
+            )
+        ),
+    )
   with pytest.raises(ValueError, match="concurrent"):
     _materialize(_acceptance_run(), second)
   assert len(shared) == 3
