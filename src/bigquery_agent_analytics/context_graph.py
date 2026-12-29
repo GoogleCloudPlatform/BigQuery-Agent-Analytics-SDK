@@ -89,7 +89,7 @@ from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
-from .evalbench import _CONCURRENT_UPDATE_MARKER
+from .evalbench import _is_concurrent_update_error
 from .evaluators import _escape_sql_quoted
 from .evaluators import _whole_int
 from .feedback import _validate_table_name
@@ -299,6 +299,13 @@ class ContextGraphConfig(BaseModel):
   publish_retry_delay_seconds: float = Field(
       default=60.0, ge=0, le=300, allow_inf_nan=False
   )
+
+  @field_validator("publish_retry_delay_seconds", mode="before")
+  @classmethod
+  def _reject_boolean_retry_delay(cls, value: Any) -> Any:
+    if isinstance(value, bool):
+      raise ValueError("Publish retry delay must be a number, not a boolean")
+    return value
 
   @field_validator(
       "biz_nodes_table",
@@ -1182,11 +1189,11 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         self.client.query(query, job_config=copy.deepcopy(job_config)).result()
         return True
       except Exception as e:
-        concurrent_update = _CONCURRENT_UPDATE_MARKER in str(e).lower()
+        concurrent_update = _is_concurrent_update_error(e)
         if concurrent_update and attempt < _PUBLISH_MAX_ATTEMPTS:
           backoff = initial_delay * 2 ** (attempt - 1)
           delay = random.uniform(backoff, backoff * 1.5)
-          logger.info(
+          logger.warning(
               "Retrying %s after a concurrent update in %.2f seconds"
               " (attempt %d of %d).",
               operation,
