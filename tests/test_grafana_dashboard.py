@@ -1336,10 +1336,18 @@ def test_legacy_demo_display_options():
       if isinstance(call.func, ast.Attribute)
       and call.func.attr == "plotly_chart"
   ]
-  assert len(charts) == 3
+  assert len(charts) == 3, (
+      "Expected 3 plotly_chart calls, "
+      f"found {len(charts)} at lines {[chart.lineno for chart in charts]}"
+  )
   for chart in charts:
     # The second positional argument is the deprecated use_container_width.
-    assert len(chart.args) == 1
+    assert len(chart.args) == 1 and not isinstance(
+        chart.args[0], ast.Starred
+    ), (
+        f"plotly_chart on line {chart.lineno} must pass only the figure"
+        " positionally, without unpacking"
+    )
     assert any(
         keyword.arg == "width"
         and isinstance(keyword.value, ast.Constant)
