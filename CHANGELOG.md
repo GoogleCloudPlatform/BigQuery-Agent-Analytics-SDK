@@ -145,7 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `str.splitlines()` splits on (`\x0b`, `\x0c`, `\x1c`–`\x1e`, `\x85`,
   `\u2028`, `\u2029`) as spaces. Column headers, the keys of a flat dict
   and the items of a list of plain values now also show all of these,
-  including `\n`, `\r` and `\t`, as spaces.
+  including `\n`, `\r` and `\t`, as spaces. A list of dicts with
+  non-string keys (such as `[{1: 2}]`) now renders as a table instead of
+  raising a `TypeError`.
 
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which

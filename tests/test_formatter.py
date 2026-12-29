@@ -204,6 +204,15 @@ class TestFormatTable:
     flat = format_output({"a\nb": 1, "c": 2}, "table")
     assert flat.split("\n") == ["a b  1", "c    2"]
 
+  def test_keys_with_the_same_label_keep_their_own_columns(self):
+    # "a\nb" and "a b" both display as "a b"; each column keeps its own
+    # values even when the keys come in a different order in a later row.
+    rows = [{"a\nb": 1, "a b": 2}, {"a b": 3, "a\nb": 4}]
+    lines = format_output(rows, "table").split("\n")
+    assert lines[0] == "a b  a b"
+    assert lines[2].split() == ["1", "2"]
+    assert lines[3].split() == ["4", "3"]
+
   def test_line_breaks_in_scalar_list_items_stay_on_one_line(self):
     out = format_output(["one\ntwo", "three\u2028four"], "table")
     assert out.splitlines() == ["one two", "three four"]
