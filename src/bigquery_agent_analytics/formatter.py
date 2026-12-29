@@ -87,15 +87,18 @@ def _format_table(obj: Any) -> str:
   if isinstance(data, list) and data:
     if isinstance(data[0], dict):
       return _dict_list_to_table(data)
-    return "\n".join(str(item) for item in data)
+    return "\n".join(_cell(item) for item in data)
   if isinstance(data, dict):
     return _dict_to_table(data)
   return str(data)
 
 
-# Line breaks and tabs in a value would split its row or shift the
-# columns after it, so they are shown as spaces.
-_CELL_WHITESPACE = str.maketrans({"\n": " ", "\r": " ", "\t": " "})
+# Line breaks and tabs in a value, column header, dict key or list item
+# would split its row or shift the columns after it, so they are shown as
+# spaces. The line breaks are the ones str.splitlines() splits on.
+_CELL_WHITESPACE = str.maketrans(
+    dict.fromkeys("\t\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029", " ")
+)
 
 
 def _cell(value: Any) -> str:
@@ -112,6 +115,11 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
     for k in row:
       seen.setdefault(k, None)
   headers = list(seen)
+  # A str key such as a str-valued enum member shows its string value, as
+  # the header did before line breaks were replaced.
+  labels = {
+      h: _cell(str.__str__(h) if isinstance(h, str) else h) for h in headers
+  }
   col_widths: dict[str, int] = {}
   for h in headers:
     max_val = max(
@@ -121,9 +129,9 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
     # Values don't widen a column past 40 characters, and each value is cut
     # to its column width. A longer header widens its column, so the
     # header, separator and rows stay aligned.
-    col_widths[h] = max(len(h), min(max_val, 40))
+    col_widths[h] = max(len(labels[h]), min(max_val, 40))
 
-  header_line = "  ".join(h.ljust(col_widths[h]) for h in headers)
+  header_line = "  ".join(labels[h].ljust(col_widths[h]) for h in headers)
   separator = "  ".join("-" * col_widths[h] for h in headers)
   lines = [header_line, separator]
   for row in rows:
@@ -139,8 +147,8 @@ def _dict_to_table(data: dict[str, Any]) -> str:
   """Render a flat dict as key-value pairs."""
   if not data:
     return ""
-  max_key = max(len(str(k)) for k in data)
+  max_key = max(len(_cell(k)) for k in data)
   lines = []
   for k, v in data.items():
-    lines.append(f"{str(k).ljust(max_key)}  {_cell(v)}")
+    lines.append(f"{_cell(k).ljust(max_key)}  {_cell(v)}")
   return "\n".join(lines)
