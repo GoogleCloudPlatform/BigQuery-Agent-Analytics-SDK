@@ -794,7 +794,8 @@ that look identical from `rows_materialized` alone:
   or schema drift the binding-validate pre-flight missed.
 
   BigQuery error messages can quote rejected values. Limit access to the
-  window report JSON and the state table's `error_detail` column accordingly.
+  window report JSON, the state table's `error_detail` and `report_json`
+  columns, and the job logs.
 
 * **`session_orphaned`** *(only when `--max-session-age-hours`
   is set, issue #180)* — a session's first event landed before
