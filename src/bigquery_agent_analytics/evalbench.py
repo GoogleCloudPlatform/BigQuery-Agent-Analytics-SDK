@@ -406,10 +406,6 @@ _PUBLISH_BINDING_GUARD_MESSAGE = (
     "evalbench import: the span-binding registry state for this job changed"
     " after it was read; nothing was written"
 )
-# Substring of the error BigQuery raises for the transaction it cancels when
-# two transactions mutate the same rows ("Transaction is aborted due to
-# concurrent update against table ...").
-_CONCURRENT_UPDATE_MARKER = "concurrent update"
 _DESTINATION_CONFLICT_PREDICATE = (
     "events_table != @events_table OR scores_table != @scores_table"
 )
@@ -1401,7 +1397,7 @@ class EvalBenchRun:
               "'unchanged', or pass a new import_version (or omit it to "
               "derive one from the source)"
           ) from exc
-        if _CONCURRENT_UPDATE_MARKER in str(exc).lower():
+        if _is_concurrent_update_error(exc):
           raise ValueError(
               f"EvalBench job {self.job_id!r} import_version "
               f"{import_version!r}: BigQuery cancelled this publish because a "
@@ -3224,6 +3220,19 @@ def _ensure_import_tables(
 
   lock = bigquery.Table(lock_ref, schema=_schema(_LOCK_SCHEMA_FIELDS))
   client.create_table(lock, exists_ok=True)
+
+
+def _is_concurrent_update_error(exc: Exception) -> bool:
+  """Recognize BigQuery transaction aborts and conflicting DML errors.
+
+  When two transactions mutate the same rows, BigQuery cancels one with
+  "Transaction is aborted due to concurrent update against table ...".
+  """
+  message = str(exc).lower()
+  return (
+      "concurrent update" in message
+      or "concurrent conflicting update" in message
+  )
 
 
 def _seed_import_lock(

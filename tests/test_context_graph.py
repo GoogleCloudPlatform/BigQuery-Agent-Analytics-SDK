@@ -167,6 +167,16 @@ def test_staging_schemas_match_target_ddl():
     ("error", "retryable"),
     [
         ("Transaction is aborted due to Concurrent update against table", True),
+        pytest.param(
+            "400 Concurrent conflicting update to DML transaction conflict",
+            True,
+            id="dml-conflict",
+        ),
+        pytest.param(
+            "Concurrent conflicting DML statements exceed the queue limit",
+            False,
+            id="dml-queue-limit",
+        ),
         ("Not found: source table", False),
         (
             "Exceeded rate limits: too many table update operations for this table",

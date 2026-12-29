@@ -89,7 +89,7 @@ from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
-from .evalbench import _CONCURRENT_UPDATE_MARKER
+from .evalbench import _is_concurrent_update_error
 from .evaluators import _escape_sql_quoted
 from .evaluators import _whole_int
 from .feedback import _validate_table_name
@@ -1189,7 +1189,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         self.client.query(query, job_config=copy.deepcopy(job_config)).result()
         return True
       except Exception as e:
-        concurrent_update = _CONCURRENT_UPDATE_MARKER in str(e).lower()
+        concurrent_update = _is_concurrent_update_error(e)
         if concurrent_update and attempt < _PUBLISH_MAX_ATTEMPTS:
           backoff = initial_delay * 2 ** (attempt - 1)
           delay = random.uniform(backoff, backoff * 1.5)
