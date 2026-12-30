@@ -29,6 +29,7 @@ from importlib import metadata
 import inspect
 import json
 import logging
+import math
 import pathlib
 import re
 import sqlite3
@@ -55,6 +56,7 @@ from bigquery_agent_analytics.issue_store import create_issue
 from bigquery_agent_analytics.issue_store import DiagnosedSession
 from bigquery_agent_analytics.issue_store import IssueFix
 from bigquery_agent_analytics.issue_store import IssueOutcome
+from bigquery_agent_analytics.issue_store import issues_after_fix
 from bigquery_agent_analytics.issue_store import list_issues
 from bigquery_agent_analytics.issue_store import MatchingFields
 from bigquery_agent_analytics.issue_store import rank_issues_by_outcome
@@ -3630,3 +3632,506 @@ class TestIssueEventStatements:
     listed = re.findall(r"^\| ((?:`\w+`(?:, )?)+) \|", table, re.M)
     columns = re.findall(r"(\w+) (?:STRING|TIMESTAMP)", issue_store._EVENTS_DDL)
     assert re.findall(r"`(\w+)`", " ".join(listed)) == columns
+
+
+def _finish(client, name, ended, *, passed=0, unclear=0, **tools):
+  """Records sessions that ended at ``ended``, with their diagnoses.
+
+  ``tools`` has the number of sessions in which each tool failed.
+  """
+  checked = [_check(f"{name}-ok{i}", ended=ended) for i in range(passed)]
+  checked += [
+      _check(f"{name}-unclear{i}", "failed_unclear", ended=ended)
+      for i in range(unclear)
+  ]
+  failed = []
+  for tool, count in tools.items():
+    for i in range(count):
+      session_id = f"{name}-{tool}{i}"
+      rows = _end_at(_failed_call(session_id, tool), ended)
+      # The exclusions are part of the judge's ID, so they are those of _check.
+      diagnosis = diagnose_failed_session(
+          rows, _judge(), exclusions=["gold_wrong"]
+      )
+      failed.append(_session(session_id, rows=rows, diagnosis=diagnosis))
+      checked.append(
+          _check(
+              session_id,
+              "failed_clear",
+              session_events=rows,
+              diagnosis=diagnosis,
+          )
+      )
+  record_diagnoses(client, failed)
+  record_checked_sessions(client, checked)
+
+
+def _issue(client, tool, **fields):
+  fields = dataclasses.replace(FETCH, tool=tool, **fields)
+  return create_issue(client, fields, title=tool)
+
+
+def _marks(result):
+  return {issue.title: issue.mark for issue in result.others}
+
+
+# One day before and after the deployment at DAY_1.
+BEFORE = DAY_1 - timedelta(days=1)
+AFTER = DAY_1 + timedelta(days=1)
+
+
+@pytest.fixture
+def fixed(client, fetch):
+  """The ID of the issue that the deployment "march-2" fixed at DAY_1."""
+  _fix(client, fetch)
+  return fetch
+
+
+class TestAfterFixAcceptanceCriteria:
+  """The criteria of #1007, in its order."""
+
+  def test_a_busier_week_is_not_a_regression(self, client, fixed):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=19, search=1)
+    _finish(client, "b", AFTER, passed=57, search=3)
+    # A second check of a session adds no session.
+    _finish(client, "b", AFTER, passed=57)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.after.checked_sessions == 60
+    (search,) = result.others
+    assert (search.affected_before, search.affected_after) == (1, 3)
+    assert (search.rate_before, search.rate_after) == (5, 5)
+    assert (search.change, search.mark) == (0, "not_worse")
+
+  @pytest.mark.parametrize(
+      "name", ["rules_version", "judge_id", "taxonomy_version", "sdk_version"]
+  )
+  def test_a_changed_check_can_not_be_compared(self, bq, client, fixed, name):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=19, search=1)
+    _finish(client, "b", AFTER, passed=10, search=10)
+    table = "`test-project.analytics.agent_session_checks`"
+    bq.db.execute(
+        f"UPDATE {table} SET {name} = 'other'"
+        " WHERE session_id LIKE 'b-search%'"
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.changed_versions == (name,)
+    assert _marks(result) == {"search": None}
+    assert result.others[0].change == 45
+    assert f"can't be compared. Not the same for all checks: {name}" in (
+        result.summary()
+    )
+
+  def test_a_later_issue_leaves_the_unclear_number_alone(self, client, fixed):
+    _finish(client, "a", BEFORE, passed=19, unclear=2, search=1)
+    _finish(client, "b", AFTER, passed=18, unclear=5, search=2)
+    first = issues_after_fix(client, fixed, "march-2")
+    _issue(client, "search")
+    second = issues_after_fix(client, fixed, "march-2")
+    assert (first.others, _marks(second)) == ((), {"search": "worse"})
+    for result in (first, second):
+      assert result.before.unclear_sessions == 2
+      assert result.after.unclear_sessions == 5
+      # They are in no rate.
+      assert result.before.checked_sessions == 20
+      assert result.after.checked_sessions == 20
+
+  def test_a_lower_total_does_not_hide_an_issue_that_grew(self, client, fixed):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=9, fetch=10, search=1)
+    _finish(client, "b", AFTER, passed=16, search=4)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert (result.fixed.issue_id, result.fixed.mark) == (fixed, None)
+    assert (result.fixed.rate_before, result.fixed.rate_after) == (50, 0)
+    assert result.fixed.change == -50
+    (search,) = result.others
+    assert (search.rate_before, search.rate_after) == (5, 20)
+    assert (search.change, search.mark) == (15, "worse")
+
+  def test_equal_changes_are_sorted_by_issue_id(self, client, fixed):
+    # One more of 30 each. In floats, no two of these changes are equal.
+    before = {"a": 1, "b": 2, "c": 3, "d": 5, "e": 7}
+    ids = [_issue(client, tool) for tool in before]
+    _finish(client, "a", BEFORE, passed=12, **before)
+    _finish(
+        client, "b", AFTER, passed=7, **{t: n + 1 for t, n in before.items()}
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert [issue.issue_id for issue in result.others] == sorted(ids)
+
+
+class TestIssuesAfterFix:
+
+  def test_the_first_mark_that_applies_counts(self, client, fixed):
+    for tool in ("old", "new", "worse", "same", "gone"):
+      _issue(client, tool)
+    # Seen before both periods, so its return is not new.
+    _finish(client, "x", DAY_1 - timedelta(days=30), old=1)
+    _finish(client, "a", BEFORE, passed=95, worse=2, same=2, gone=1)
+    _finish(client, "b", AFTER, passed=93, old=1, new=1, worse=3, same=2)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {
+        "old": "worse",
+        "new": "new",
+        "worse": "worse",  # From 2% to 3% is exactly one point.
+        "same": "not_worse",
+        "gone": "not_worse",
+    }
+    assert [issue.title for issue in result.others][3:] == ["same", "gone"]
+    stricter = issues_after_fix(client, fixed, "march-2", min_increase=1.5)
+    assert _marks(stricter)["worse"] == "not_worse"
+    assert _marks(stricter)["new"] == "new"
+    few = issues_after_fix(client, fixed, "march-2", min_sessions=101)
+    assert set(_marks(few).values()) == {"not_enough_data"}
+
+  def test_an_increase_of_exactly_the_limit_is_worse(self, client, fixed):
+    # From 4 to 7 of 30 is a little less than 10 points in floats.
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=26, search=4)
+    _finish(client, "b", AFTER, passed=23, search=7)
+    result = issues_after_fix(client, fixed, "march-2", min_increase=10)
+    assert _marks(result) == {"search": "worse"}
+
+  def test_a_limit_with_decimals_is_met_exactly(self, client, fixed):
+    # 1 of 125 is 0.8%, and the float 0.8 is a little more than that.
+    _issue(client, "search")
+    _finish(client, "x", DAY_1 - timedelta(days=30), search=1)
+    _finish(client, "a", BEFORE, passed=20)
+    _finish(client, "b", AFTER, passed=124, search=1)
+    result = issues_after_fix(client, fixed, "march-2", min_increase=0.8)
+    assert _marks(result) == {"search": "worse"}
+
+  @pytest.mark.parametrize("before, after", [(19, 20), (20, 19), (0, 20)])
+  def test_too_few_sessions_on_either_side(self, client, fixed, before, after):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=before)
+    _finish(client, "b", AFTER, passed=after - 5, search=5)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "not_enough_data"}
+    if not before:
+      (search,) = result.others
+      assert (search.rate_before, search.rate_after) == (None, 25)
+      assert search.change is None
+      assert "search: 0 of 0 -> 5 of 20 (25.0%)\n" in result.summary()
+
+  def test_a_session_is_on_the_side_on_which_it_ended(self, client, fixed):
+    tick = timedelta(microseconds=1)
+    week = timedelta(days=7)
+    _finish(client, "early", DAY_1 - week - tick, passed=1)
+    _finish(client, "first", DAY_1 - week, passed=1)
+    _finish(client, "last", DAY_1 - tick, fetch=1)
+    # It failed before the deployment and its last row is at that moment.
+    _finish(client, "across", DAY_1, fetch=1)
+    _finish(client, "end", DAY_1 + week - tick, passed=1)
+    _finish(client, "late", DAY_1 + week, passed=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert (result.before.start, result.before.end) == (DAY_1 - week, DAY_1)
+    assert (result.after.start, result.after.end) == (DAY_1, DAY_1 + week)
+    assert result.before.checked_sessions == 2
+    assert result.after.checked_sessions == 2
+    assert (result.fixed.affected_before, result.fixed.affected_after) == (1, 1)
+
+  def test_sessions_that_failed_before_the_deployment_are_shown(
+      self, client, fixed
+  ):
+    _issue(client, "search")
+    tick = timedelta(microseconds=1)
+    # The failure is logged before the last row, here by ``gap``.
+    rows = _failed_call("s1")
+    failed = next(r for r in rows if r["event_type"] == "TOOL_ERROR")
+    gap = rows[-1]["timestamp"] - failed["timestamp"]
+    _finish(client, "x", DAY_1 - timedelta(days=30), search=1)
+    _finish(client, "a", BEFORE, passed=19, fetch=1)
+    _finish(client, "across", DAY_1 + gap - tick, search=2)
+    _finish(client, "at", DAY_1 + gap, search=1)
+    _finish(client, "b", AFTER, passed=16, fetch=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    (search,) = result.others
+    assert result.fixed.prior_failure_sessions == 0
+    assert (search.affected_after, search.prior_failure_sessions) == (3, 2)
+    # They stay in the rate and in the mark.
+    assert (search.rate_after, search.mark) == (15, "worse")
+    lines = result.summary().splitlines()
+    (line,) = [line for line in lines if "search" in line]
+    assert line.endswith(
+        ", 2 of the sessions after it had already failed before the deployment"
+    )
+    assert sum("failed before" in line for line in lines) == 1
+
+  @pytest.mark.parametrize("window_days", [7, 1e12])
+  def test_both_periods_are_shortened(
+      self, monkeypatch, client, fixed, window_days
+  ):
+    _finish(client, "a", DAY_1 - timedelta(days=3), passed=1)
+    _finish(client, "b", BEFORE, passed=1)
+    now = DAY_1 + timedelta(days=2)
+    _stop_clock(monkeypatch, now)
+    result = issues_after_fix(client, fixed, "march-2", window_days)
+    assert result.before.start == DAY_1 - timedelta(days=2)
+    assert result.after.end == now
+    assert result.before.checked_sessions == 1
+
+  def test_a_deployment_ahead_of_this_clock_has_empty_periods(
+      self, monkeypatch, client, fixed
+  ):
+    _finish(client, "a", BEFORE, passed=1)
+    _stop_clock(monkeypatch, DAY_1 - timedelta(seconds=2))
+    result = issues_after_fix(client, fixed, "march-2")
+    for period in (result.before, result.after):
+      assert (period.start, period.end) == (DAY_1, DAY_1)
+      assert period.checked_sessions == 0
+
+  def test_only_sessions_and_issues_of_the_same_agent(self, client, fixed):
+    _issue(client, "search", root_agent_name="sales")
+    rows = _failed_call("s1", attributes={"root_agent_name": "sales"})
+    identity = TraceIdentity("s1", "alice", "sales")
+    other = _check(session_events=_end_at(rows, AFTER), identity=identity)
+    record_checked_sessions(client, [other, _check("s2", ended=AFTER)])
+    result = issues_after_fix(client, fixed, "march-2")
+    assert (result.others, result.after.checked_sessions) == ((), 1)
+
+  def test_only_the_newest_check_counts(self, client, fixed):
+    """A session that a later check passed keeps its diagnosis."""
+    _finish(client, "b", AFTER, fetch=2)
+    passed = _check("b-fetch0", ended=AFTER)
+    record_checked_sessions(client, [passed])
+    result = issues_after_fix(client, fixed, "march-2")
+    assert (result.fixed.affected_after, result.after.checked_sessions) == (
+        1,
+        2,
+    )
+
+  def test_unfinished_and_excluded_checks_are_in_no_rate(self, client, fixed):
+    record_checked_sessions(
+        client,
+        [
+            _check("s1", ended=AFTER),
+            _check("s2", "excluded", ended=AFTER),
+            # Not finished, so its other rules change nothing.
+            _check("s3", "not_finished", ended=AFTER, rules_version="2"),
+            _check("s4", "not_finished", ended=AFTER, rules_version="2"),
+        ],
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.after.checked_sessions == 1
+    assert result.before.not_finished_sessions == 0
+    assert result.after.not_finished_sessions == 2
+    assert result.after.unclear_sessions == 0
+    assert result.changed_versions == ()
+
+  def test_an_issue_only_in_sessions_across_the_deployment_is_new(
+      self, client, fixed
+  ):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=20)
+    _finish(client, "across", DAY_1, passed=19, search=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "new"}
+    assert result.others[0].prior_failure_sessions == 1
+
+  def test_a_session_that_ended_after_both_periods_is_no_earlier_one(
+      self, client, fixed
+  ):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=20)
+    _finish(client, "b", AFTER, passed=19, search=1)
+    # It failed before the deployment and ended 30 days after it.
+    rows = _end_at(_failed_call("long", "search"), DAY_1)
+    rows[-1]["timestamp"] += timedelta(days=30)
+    session = _session("long", rows=rows)
+    record_diagnoses(client, [session])
+    record_checked_sessions(
+        client,
+        [
+            _check(
+                "long",
+                "failed_clear",
+                session_events=rows,
+                diagnosis=session.diagnosis,
+            )
+        ],
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "new"}
+
+  def test_an_older_diagnosis_without_a_check_is_an_earlier_session(
+      self, client, fixed
+  ):
+    _issue(client, "search")
+    rows = _end_at(_failed_call("old", "search"), BEFORE)
+    record_diagnoses(client, [_session("old", rows=rows)])
+    _finish(client, "a", BEFORE, passed=20)
+    _finish(client, "b", AFTER, passed=19, search=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "worse"}
+
+  @pytest.mark.parametrize("newest", ["passed", "excluded"])
+  def test_a_session_that_is_no_longer_a_clear_failure_is_no_earlier_one(
+      self, client, fixed, newest
+  ):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=20, search=1)
+    checked_again = _check("a-search0", newest, ended=BEFORE)
+    record_checked_sessions(client, [checked_again])
+    # Half a point, so only ``new`` can show it.
+    _finish(client, "b", AFTER, passed=199, search=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "new"}
+
+  def test_an_issue_first_seen_after_both_periods_is_not_new(
+      self, client, fixed
+  ):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=20)
+    _finish(client, "b", AFTER, passed=20)
+    _finish(client, "c", DAY_1 + timedelta(days=30), search=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "not_worse"}
+
+  def test_issues_marked_not_an_issue_are_compared(self, client, fixed):
+    search = _issue(client, "search")
+    _finish(client, "b", AFTER, passed=1)
+    for issue_id in (fixed, search):
+      set_issue_status(client, issue_id, "not_an_issue", reason="a")
+    result = issues_after_fix(client, fixed, "march-2")
+    assert [issue.issue_id for issue in result.others] == [search]
+
+  def test_an_issue_stored_twice_counts_once(self, bq, client, fixed):
+    _finish(client, "b", AFTER, fetch=1)
+    table = "`test-project.analytics.agent_issues`"
+    bq.db.execute(f"INSERT INTO {table} SELECT * FROM {table}")
+    result = issues_after_fix(client, fixed, "march-2")
+    assert (result.fixed.affected_after, result.others) == (1, ())
+
+  def test_a_diagnosed_session_without_a_check_is_not_counted(
+      self, client, fixed
+  ):
+    _finish(client, "b", AFTER, passed=1)
+    rows = _end_at(_failed_call("s1"), AFTER)
+    record_diagnoses(client, [_session("s1", rows=rows)])
+    assert issues_after_fix(client, fixed, "march-2").fixed.affected_after == 0
+
+  def test_periods_without_a_failure_or_a_name_are_compared(
+      self, client, fixed
+  ):
+    """Passed sessions have no judge, which is not another judge."""
+    _finish(client, "a", BEFORE, passed=10, fetch=10)
+    _finish(client, "b", AFTER, passed=20)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.changed_versions == ()
+
+  @pytest.mark.parametrize("name", ["rules_version", "sdk_version"])
+  def test_a_named_version_differs_from_an_unnamed_one(
+      self, bq, client, fixed, name
+  ):
+    _finish(client, "a", BEFORE, passed=1)
+    _finish(client, "b", AFTER, passed=1)
+    table = "`test-project.analytics.agent_session_checks`"
+    for value, session_id in ((None, "a-ok0"), ("2", "b-ok0")):
+      bq.db.execute(
+          f"UPDATE {table} SET {name} = ? WHERE session_id = ?",
+          (value, session_id),
+      )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.changed_versions == (name,)
+
+  def test_another_judge_is_noticed_on_an_excluded_session(
+      self, bq, client, fixed
+  ):
+    """It may be why the failures are gone."""
+    _finish(client, "a", BEFORE, fetch=1)
+    record_checked_sessions(client, [_check("s1", "excluded", ended=AFTER)])
+    table = "`test-project.analytics.agent_session_checks`"
+    bq.db.execute(
+        f"UPDATE {table} SET judge_id = 'other' WHERE session_id = 's1'"
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.changed_versions == ("judge_id",)
+
+  def test_the_deployment_selects_the_fix(self, client, fixed):
+    _fix(client, fixed, deployment="march-9", deployed_at=AFTER)
+    _finish(client, "b", AFTER - timedelta(hours=1), passed=1)
+    first = issues_after_fix(client, fixed, "march-2")
+    second = issues_after_fix(client, fixed, "march-9")
+    assert first.after.checked_sessions == second.before.checked_sessions == 1
+
+  def test_what_is_refused(self, client, fixed):
+    other = _issue(client, "search")
+    with pytest.raises(ValueError, match="does not exist"):
+      issues_after_fix(client, "v1:0", "march-2")
+    for issue_id, deployment in ((fixed, "March-2"), (other, "march-2")):
+      with pytest.raises(ValueError, match="has no fix with the deployment"):
+        issues_after_fix(client, issue_id, deployment)
+
+  def test_bad_input_is_refused_before_any_query(self, bq, client, fixed):
+    bq.queries.clear()
+    for bad in (" ", None, []):
+      with pytest.raises(ValueError, match="issue_id must be"):
+        issues_after_fix(client, bad, "march-2")
+      with pytest.raises(ValueError, match="deployment must be"):
+        issues_after_fix(client, fixed, bad)
+    for name in ("window_days", "min_sessions", "min_increase"):
+      for bad in (0, -1, True, "1", None, math.inf, math.nan):
+        with pytest.raises(ValueError, match=f"{name} must be a"):
+          issues_after_fix(client, fixed, "march-2", **{name: bad})
+    with pytest.raises(ValueError, match="min_sessions must be a whole"):
+      issues_after_fix(client, fixed, "march-2", min_sessions=1.5)
+    assert bq.queries == []
+
+  def test_it_only_reads(self, bq, client, fixed):
+    _finish(client, "b", AFTER, passed=1)
+    bq.queries.clear()
+    bq.inserts.clear()
+    issues_after_fix(client, fixed, "march-2")
+    assert [sql.split()[0] for sql, _ in bq.queries] == ["WITH", "WITH"]
+    assert bq.inserts == []
+    sql, config = bq.queries[-1]
+    given = {p.name for p in config.query_parameters}
+    assert set(re.findall(r"@(\w+)", sql)) == given
+
+  def test_no_text_column_of_a_check_keeps_its_collation(self):
+    sql = issue_store._AFTER_FIX_SQL
+    checks = sql[sql.index("agent_checks AS (") : sql.index("checked AS (")]
+    _check_collation(
+        issue_store._CHECKS_DDL, re.sub(r"@\w+|`[^`]+`", "", checks)
+    )
+    assert sql.count("agent_checked_sessions") == 1
+
+  def test_the_guide(self, client, fetch, capsys):
+    """Its example runs on the sessions it describes and prints its text."""
+    guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
+    text = guide.read_text(encoding="utf-8")
+    section = text.split("## Compare issues before and after a fix\n")[1]
+    section = section.split("\n## ")[0]
+    deployed_at = datetime(2026, 3, 2, 9, 30, tzinfo=timezone.utc)
+    _fix(
+        client,
+        fetch,
+        deployment="support-2026-03-02",
+        deployed_at=deployed_at,
+    )
+    for tool, title in (
+        ("search", "Search finds nothing"),
+        ("order", "Order tool times out"),
+    ):
+      fields = dataclasses.replace(FETCH, tool=tool)
+      create_issue(client, fields, title=title)
+    day = timedelta(days=1)
+    _finish(
+        client,
+        "a",
+        deployed_at - day,
+        passed=37,
+        unclear=2,
+        fetch=10,
+        search=1,
+        order=2,
+    )
+    _finish(
+        client, "b", deployed_at + day, passed=90, unclear=3, search=6, order=4
+    )
+    (code,) = re.findall(r"```python\n(.*?)```", section, re.S)
+    exec(code, {"client": client, "issue_id": fetch})
+    (printed,) = re.findall(r"```text\n(.*?)```", section, re.S)
+    assert capsys.readouterr().out == printed

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Every other issue before and after a fix (#1007)** —
+  `issue_store.issues_after_fix()` compares the share of checked sessions that
+  each issue of an agent affects in two equal periods around a deployment. The
+  fixed issue comes first, and the others are marked `new`, `worse`,
+  `not_worse` or `not_enough_data`. If the check itself changed, the result
+  says that the periods can't be compared. It only reads. See
+  `docs/failure_diagnosis.md`.
+
 - **Status, "not an issue" and the shipped fix on each issue (#1003)** —
   `issue_store.set_issue_status()` marks an issue `open`, `in_progress`,
   `resolved` or `not_an_issue`, with a reason. `record_fix()` links the change
@@ -225,6 +233,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses a fresh job config to avoid duplicate SDK label warnings. Retries log
   at `WARNING`, and the delay setting rejects boolean values. The call returns
   `False` if all attempts fail.
+
+- **Import-lock errors for `Concurrent conflicting update`** — when BigQuery
+  reports this error during publish, `EvalBenchRun.materialize()` raises the
+  import-lock `ValueError`. Native imports use the same publish code, and
+  native span-label sync includes the import-lock message in its
+  synchronization error for the same conflict. The importers surface these
+  errors without retrying the transaction.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
