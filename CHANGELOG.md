@@ -129,6 +129,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
+  `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
+  `ValueError` when a criterion name is already used, as
+  `CategoricalEvaluationConfig` does for metric names. Scores are reported by
+  criterion name, so on the BigQuery paths two criteria with one name shared a
+  single score and threshold: a session scored 1/10 and then 9/10, or 9/10 and
+  then not scored, could pass, while a direct `evaluate_session` call failed it.
+  Code that added the same name twice now gets an error instead. The judge
+  also keeps its own copy of `criteria`: criteria given as a generator are now
+  judged on every session (before, only the first session was judged and every
+  later one passed with no scores), a tuple no longer breaks `add_criterion()`,
+  and `add_criterion()` no longer appends to the caller's list. The `add_criterion` docstring also says the judge's score is expected on a 0-10
+  scale and is divided by 10 before it is compared with `threshold`.
+
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of
   `get_session_context` it kept the oldest ones and summarized the most

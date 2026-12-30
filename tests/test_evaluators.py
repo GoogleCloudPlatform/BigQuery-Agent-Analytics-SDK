@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+from bigquery_agent_analytics.evaluators import _JudgeCriterion
 from bigquery_agent_analytics.evaluators import LLMAsJudge
 from bigquery_agent_analytics.evaluators import render_ai_generate_judge_query
 from bigquery_agent_analytics.evaluators import split_judge_prompt_template
@@ -50,6 +51,143 @@ async def test_llm_as_judge_add_criterion():
 
   assert len(judge._criteria) == 1
   assert judge._criteria[0].name == "my_metric"
+
+
+def test_llm_as_judge_rejects_duplicate_criterion_names():
+  """Scores are reported by name, so two criteria can't share one."""
+  criteria = [
+      _JudgeCriterion("correctness", "p1", "score"),
+      _JudgeCriterion("helpfulness", "p2", "score"),
+      _JudgeCriterion("correctness", "p3", "score"),
+  ]
+  with pytest.raises(
+      ValueError, match="Duplicate criterion name 'correctness'"
+  ):
+    LLMAsJudge(criteria=criteria)
+
+
+@pytest.mark.parametrize(
+    "judge_factory",
+    [
+        LLMAsJudge.correctness,
+        lambda: LLMAsJudge().add_criterion("correctness", "p", "score"),
+        lambda: LLMAsJudge(
+            criteria=[_JudgeCriterion("correctness", "p", "score")]
+        ),
+    ],
+)
+def test_llm_as_judge_add_criterion_rejects_a_name_already_added(
+    judge_factory,
+):
+  judge = judge_factory()
+  with pytest.raises(
+      ValueError, match="Duplicate criterion name 'correctness'"
+  ):
+    judge.add_criterion("correctness", "other prompt", "score", 0.9)
+  # The judge is left as it was.
+  assert [c.name for c in judge._criteria] == ["correctness"]
+
+
+def test_llm_as_judge_add_criterion_checks_every_criterion():
+  judge = LLMAsJudge(
+      criteria=[
+          _JudgeCriterion("correctness", "p1", "score"),
+          _JudgeCriterion("helpfulness", "p2", "score"),
+          _JudgeCriterion("faithfulness", "p3", "score"),
+      ]
+  )
+  with pytest.raises(
+      ValueError, match="Duplicate criterion name 'faithfulness'"
+  ):
+    judge.add_criterion("faithfulness", "other prompt", "score")
+  assert [c.name for c in judge._criteria] == [
+      "correctness",
+      "helpfulness",
+      "faithfulness",
+  ]
+
+
+def test_llm_as_judge_rejects_duplicates_from_a_generator():
+  criteria = (
+      _JudgeCriterion(name, "p", "score")
+      for name in ("correctness", "correctness")
+  )
+  with pytest.raises(
+      ValueError, match="Duplicate criterion name 'correctness'"
+  ):
+    LLMAsJudge(criteria=criteria)
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_keeps_criteria_from_a_generator():
+  """A generator is read once; the judge still has every criterion."""
+  judge = LLMAsJudge(
+      criteria=(
+          _JudgeCriterion(name, "{trace_text} {final_response}", name)
+          for name in ("correctness", "helpfulness")
+      )
+  )
+  assert [c.name for c in judge._criteria] == ["correctness", "helpfulness"]
+
+  mock_response = MagicMock()
+  mock_response.text = '{"correctness": 2, "helpfulness": 2}'
+  mock_client_instance = MagicMock()
+  mock_client_instance.aio.models.generate_content = AsyncMock(
+      return_value=mock_response
+  )
+  with patch("google.genai.Client", return_value=mock_client_instance):
+    # Every session is judged, not only the first.
+    for _ in range(2):
+      score = await judge.evaluate_session(
+          trace_text="User: hi\nAgent: hello",
+          final_response="hello",
+      )
+      assert score.scores == {"correctness": 0.2, "helpfulness": 0.2}
+      assert score.passed is False
+
+  assert mock_client_instance.aio.models.generate_content.await_count == 4
+
+
+def test_llm_as_judge_accepts_a_tuple_of_criteria():
+  judge = LLMAsJudge(
+      criteria=(_JudgeCriterion("correctness", "p1", "score"),)
+  ).add_criterion("helpfulness", "p2", "score")
+  assert [c.name for c in judge._criteria] == ["correctness", "helpfulness"]
+
+
+def test_llm_as_judge_does_not_share_the_callers_list():
+  criteria = [_JudgeCriterion("correctness", "p1", "score")]
+  judge = LLMAsJudge(criteria=criteria)
+
+  judge.add_criterion("helpfulness", "p2", "score")
+  assert [c.name for c in criteria] == ["correctness"]
+
+  criteria.append(_JudgeCriterion("correctness", "p3", "score"))
+  assert [c.name for c in judge._criteria] == ["correctness", "helpfulness"]
+
+
+def test_llm_as_judge_keeps_distinct_criterion_names():
+  criteria = [
+      _JudgeCriterion("correctness", "p1", "score"),
+      _JudgeCriterion("helpfulness", "p2", "score"),
+  ]
+  judge = LLMAsJudge(criteria=criteria).add_criterion(
+      "faithfulness", "p3", "score"
+  )
+  assert [c.name for c in judge._criteria] == [
+      "correctness",
+      "helpfulness",
+      "faithfulness",
+  ]
+  # Names that differ only in case are different criteria.
+  LLMAsJudge.correctness().add_criterion("Correctness", "p", "score")
+  judge = LLMAsJudge(
+      criteria=[
+          _JudgeCriterion("correctness", "p1", "score"),
+          _JudgeCriterion("Correctness", "p2", "score"),
+      ]
+  )
+  assert [c.name for c in judge._criteria] == ["correctness", "Correctness"]
 
 
 _JUDGE_FACTORIES = [
