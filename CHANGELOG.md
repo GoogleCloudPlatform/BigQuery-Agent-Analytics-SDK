@@ -159,7 +159,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (with one criterion or several), or a criterion left unscored while
   another was scored. Before, the missing score counted as 0.0 and passed.
   A session with no score at all, such as when `AI.GENERATE` returns
-  `NULL`, already failed.
+  `NULL`, already failed. Each criterion now takes its score only from its
+  own reply: a field in one criterion's reply that names another criterion
+  no longer fills in a missing score or overwrites a real one.
 
 - **A judge reply with an unreadable score no longer fails the batch (#1184)** —
   the `ML.GENERATE_TEXT` judge path read scores with `float()`, so a score

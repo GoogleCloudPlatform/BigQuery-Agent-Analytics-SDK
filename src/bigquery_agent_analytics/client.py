@@ -5249,8 +5249,9 @@ def _merge_criterion_reports(
   """Merges single-criterion reports into a multi-criterion report.
 
   Each entry in *criterion_reports* is a ``(criterion, report)``
-  pair.  Scores from all criteria are combined per session, and
-  ``passed`` is recalculated requiring every criterion to meet
+  pair.  Scores from all criteria are combined per session, each
+  criterion's score taken only from its own report, and ``passed`` is
+  recalculated requiring every criterion to meet
   its threshold.
   """
   # Merge on the ATTRIBUTED evaluation unit, not session_id alone
@@ -5258,6 +5259,7 @@ def _merge_criterion_reports(
   # several score rows sharing one session id, and a session_id key
   # would silently overwrite one pass's scores with another's.
   session_data: dict[tuple, dict[str, Any]] = {}
+  criterion_names = {c.name for c in criteria}
 
   # A failed inference on any criterion leaves the session unevaluated,
   # even if another criterion returned a valid score for it.
@@ -5283,7 +5285,15 @@ def _merge_criterion_reports(
             "feedback": [],
             "details": dict(ss.details),
         }
-      session_data[key]["scores"].update(ss.scores)
+      # A criterion's score comes only from its own report. When the score
+      # key is missing the parser keeps every number in the reply, and a
+      # field that names another criterion must not fill in or overwrite
+      # that criterion's score.
+      session_data[key]["scores"].update(
+          (name, score)
+          for name, score in ss.scores.items()
+          if name == criterion.name or name not in criterion_names
+      )
       if ss.llm_feedback:
         session_data[key]["feedback"].append(ss.llm_feedback)
 
