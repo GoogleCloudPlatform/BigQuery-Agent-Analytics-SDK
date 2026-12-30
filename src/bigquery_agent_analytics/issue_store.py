@@ -282,8 +282,8 @@ WITH ranked_evidence AS (
     COLLATE(rule_id, '') AS rule_id,
     COLLATE(tool_status, '') AS tool_status,
     COLLATE(tool, '') AS tool,
-    COLLATE(taxonomy_version, '') AS taxonomy_version,
     COLLATE(judge_id, '') AS judge_id,
+    COLLATE(taxonomy_version, '') AS taxonomy_version,
     failure_time,
     diagnosed_at,
     ROW_NUMBER() OVER (
@@ -846,6 +846,9 @@ GROUP BY
 # count too. COUNT skips nulls: a session that passed has no judge and no
 # categories. An unnamed version of the rules or the SDK counts as one.
 #
+# The newest diagnosis of a clear failure decides its issue, or that it has
+# none, and can be recorded without a new check. So its versions count too.
+#
 # Diagnoses can be older than the table of checks, so without a check ``is_new``
 # goes by the failure time. With a check that is no longer ``failed_clear``, the
 # session is not one of the issue, here as in the counts.
@@ -882,6 +885,14 @@ totals AS (
       AS unclear_before,
     COUNT(CASE WHEN is_after AND result = 'failed_unclear' THEN 1 END)
       AS unclear_after,
+    COUNT(CASE WHEN NOT is_after AND result = 'failed_clear' THEN 1 END)
+      AS failed_clear_before,
+    COUNT(CASE WHEN is_after AND result = 'failed_clear' THEN 1 END)
+      AS failed_clear_after,
+    COUNT(CASE WHEN NOT is_after AND result = 'excluded' THEN 1 END)
+      AS excluded_before,
+    COUNT(CASE WHEN is_after AND result = 'excluded' THEN 1 END)
+      AS excluded_after,
     COUNT(CASE WHEN NOT is_after AND result = 'not_finished' THEN 1 END)
       AS not_finished_before,
     COUNT(CASE WHEN is_after AND result = 'not_finished' THEN 1 END)
@@ -894,8 +905,22 @@ versions AS (
     COUNT(DISTINCT COALESCE(rules_version, '')) AS rules_version,
     COUNT(DISTINCT judge_id) AS judge_id,
     COUNT(DISTINCT COALESCE(sdk_version, '')) AS sdk_version
-  FROM checked
-  WHERE result != 'not_finished'
+  FROM (
+    SELECT taxonomy_version, rules_version, judge_id, sdk_version
+    FROM checked
+    WHERE result != 'not_finished'
+    UNION ALL
+    SELECT
+      evidence.taxonomy_version,
+      checked.rules_version,
+      evidence.judge_id,
+      checked.sdk_version
+    FROM checked
+    INNER JOIN ranked_evidence AS evidence
+      ON evidence.identity_key = checked.identity_key
+      AND evidence.evidence_rank = 1
+    WHERE checked.result = 'failed_clear'
+  ) AS used
 ),
 issue_counts AS (
   SELECT
@@ -1363,14 +1388,19 @@ class CheckedPeriod:
     end: the first moment after it.
     checked_sessions: those with the result ``passed`` or ``failed_clear``,
       which every rate is out of.
+    unmatched_sessions: those of ``checked_sessions`` that are ``failed_clear``
+      and in no issue.
     unclear_sessions: those that failed with an unclear cause.
+    excluded_sessions: those that the judge excluded.
     not_finished_sessions: those that failed and whose check did not finish.
   """
 
   start: datetime
   end: datetime
   checked_sessions: int
+  unmatched_sessions: int
   unclear_sessions: int
+  excluded_sessions: int
   not_finished_sessions: int
 
 
@@ -1415,9 +1445,10 @@ class IssuesAfterFix:
     after: the period of the same length that starts with it.
     fixed: the fixed issue.
     others: every other issue of the agent, the largest increase first.
-    changed_versions: what was not the same for all checks of both periods:
-      ``taxonomy_version``, ``rules_version``, ``judge_id`` or
+    changed_versions: what was not the same for all checks and diagnoses of
+      both periods: ``taxonomy_version``, ``rules_version``, ``judge_id`` or
       ``sdk_version``. If there is any, the periods can't be compared.
+    min_sessions: the limit that ``issues_after_fix`` was given.
   """
 
   deployment: str
@@ -1426,6 +1457,7 @@ class IssuesAfterFix:
   fixed: IssueChange
   others: tuple[IssueChange, ...]
   changed_versions: tuple[str, ...]
+  min_sessions: int
 
   def summary(self) -> str:
     """The comparison as text."""
@@ -1433,14 +1465,16 @@ class IssuesAfterFix:
     for name, period in (("Before", self.before), ("After", self.after)):
       lines.append(
           f"{name}: from {_utc(period.start)} until before"
-          f" {_utc(period.end)}, {period.checked_sessions} checked,"
+          f" {_utc(period.end)}, {period.checked_sessions} checked"
+          f" ({period.unmatched_sessions} failed without a matching issue),"
           f" {period.unclear_sessions} unclear,"
+          f" {period.excluded_sessions} excluded,"
           f" {period.not_finished_sessions} not finished"
       )
     if self.changed_versions:
       lines.append(
-          "The periods can't be compared. Not the same for all checks: "
-          + ", ".join(self.changed_versions)
+          "The periods can't be compared. Not the same for all checks"
+          " and diagnoses: " + ", ".join(self.changed_versions)
       )
     for issue in (self.fixed, *self.others):
       place = "fixed" if issue is self.fixed else issue.mark or "-"
@@ -1459,8 +1493,15 @@ class IssuesAfterFix:
           if issue.prior_failure_sessions
           else ""
       )
+      few = (
+          f", fewer than {self.min_sessions} checked sessions in a period"
+          if issue is self.fixed
+          and min(self.before.checked_sessions, self.after.checked_sessions)
+          < self.min_sessions
+          else ""
+      )
       lines.append(
-          f"{place}: {issue.title}: {' -> '.join(sides)}{change}{prior}"
+          f"{place}: {issue.title}: {' -> '.join(sides)}{change}{prior}{few}"
       )
     lines.append(
         "After the fix does not mean because of it. Traffic may have changed"
@@ -2123,6 +2164,9 @@ def issues_after_fix(
     ValueError: the issue does not exist or has no fix with this deployment,
       an ID or name is blank, or a number is not finite and above 0.
       ``min_sessions`` must be whole.
+    google.api_core.exceptions.NotFound: ``agent_checked_sessions`` does not
+      exist, because no checks were recorded. ``record_checked_sessions``
+      creates it.
 
   Errors of BigQuery are raised as the client's own exceptions.
   """
@@ -2186,7 +2230,11 @@ def issues_after_fix(
           start=first,
           end=last,
           checked_sessions=totals[f"checked_{side}"],
+          # A session is in at most one issue.
+          unmatched_sessions=totals[f"failed_clear_{side}"]
+          - sum(row[f"affected_{side}"] for row in rows),
           unclear_sessions=totals[f"unclear_{side}"],
+          excluded_sessions=totals[f"excluded_{side}"],
           not_finished_sessions=totals[f"not_finished_{side}"],
       )
       for side, first, last in (
@@ -2245,6 +2293,7 @@ def issues_after_fix(
       fixed=fixed,
       others=tuple(issue for *_, issue in sorted(others)),
       changed_versions=changed,
+      min_sessions=min_sessions,
   )
 
 

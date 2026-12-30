@@ -145,6 +145,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
+  `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
+  `ValueError` when a criterion name is already used, as
+  `CategoricalEvaluationConfig` does for metric names. Scores are reported by
+  criterion name, so on the BigQuery paths two criteria with one name shared a
+  single score and threshold: a session scored 1/10 and then 9/10, or 9/10 and
+  then not scored, could pass, while a direct `evaluate_session` call failed it.
+  Code that added the same name twice now gets an error instead. The judge
+  also keeps its own copy of `criteria`: criteria given as a generator are now
+  judged on every session (before, only the first session was judged and every
+  later one passed with no scores), a tuple no longer breaks `add_criterion()`,
+  and `add_criterion()` no longer appends to the caller's list. The `add_criterion` docstring also says the judge's score is expected on a 0-10
+  scale and is divided by 10 before it is compared with `threshold`.
+
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of
   `get_session_context` it kept the oldest ones and summarized the most
@@ -152,6 +166,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`None` or `NaT`) counts as oldest and a naive timestamp is read as UTC. The
   kept memories stay in the order of the input, and the others are summarized
   from oldest to newest.
+
+- **A model reply cut off inside a JSON array is no longer read as its first
+  element (#1201)** — when a reply ended before its array closed, such as
+  `[{"correctness": 9}, {"correctness":` after hitting the output token
+  limit, or partway through a value such as `0.`, `tru` or `\u20` (also
+  inside a fenced block that follows prose), `_parse_json_from_text` returned the first object as if it were the
+  whole reply, so a judge could score a session from part of an answer. It
+  now returns `None`, like any other reply without usable JSON: `LLMAsJudge`
+  gives a score of 0 with the reply as feedback, the `ML.GENERATE_TEXT` batch
+  judge leaves the session unscored, and the performance judges and insights
+  facets treat it as unreadable. Brackets in prose before an object, such as
+  `[1]` or `[see below]`, are still skipped.
 
 - **Reading JSON from a model reply no longer raises on huge numbers or deep
   nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
@@ -225,12 +251,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at `WARNING`, and the delay setting rejects boolean values. The call returns
   `False` if all attempts fail.
 
-- **Import-lock errors for `Concurrent conflicting update`** — when BigQuery
-  reports this error during publish, `EvalBenchRun.materialize()` raises the
-  import-lock `ValueError`. Native imports use the same publish code, and
-  native span-label sync includes the import-lock message in its
-  synchronization error for the same conflict. The importers surface these
-  errors without retrying the transaction.
+- **Import-lock errors for `Concurrent conflicting update` (#1205, #1212)** —
+  when BigQuery reports this error during publish,
+  `EvalBenchRun.materialize()` raises the import-lock `ValueError`. Native
+  imports use the same publish code, and native span-label sync includes the
+  import-lock message in its synchronization error for the same conflict. View
+  policy updates on unchanged re-imports also report import-lock conflicts.
+  The importers surface these errors without retrying the transaction.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
