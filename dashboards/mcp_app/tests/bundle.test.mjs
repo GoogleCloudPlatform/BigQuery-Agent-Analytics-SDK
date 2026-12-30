@@ -30,14 +30,8 @@ import { stripPreloadMarkers } from "../vite.config.ts";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bundlePath = path.join(root, "dist", "mcp-app.html");
 
-test("the scope note can wrap at any width", () => {
-  const css = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8")
-    .replace(/\/\*[\s\S]*?\*\//g, "");
-  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
-  const scope = rules.find(([, selector]) => selector.trim() === ".scope-note")?.[2] ?? "";
-  assert.match(scope, /flex-wrap:\s*wrap;/);
-  assert.match(scope, /overflow-wrap:\s*anywhere;/);
-  assert.match(scope, /(?:^|;)\s*white-space:\s*normal;/);
+function assertScopeNoteWraps(css) {
+  const rules = css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g);
   // Values that still let the note wrap. Anything else, including inherit and unset, fails.
   const wrappingValues = new Map([
     ["white-space", /^(?:normal|pre-wrap|pre-line|break-spaces)$/i],
@@ -54,15 +48,33 @@ test("the scope note can wrap at any width", () => {
     ["all", /(?!)/],
   ]);
   for (const [, selector, rule] of rules) {
-    // Keep attribute-only compounds in place while hiding punctuation in attribute values.
-    let subject = selector.replace(/\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.|[^\]"'\\])*\]/g, "[]");
-    // Only :has() and an un-nested :not() can hide the note from the subject check.
+    // Keep attribute-only compounds and hide escaped selector punctuation.
+    let subject = selector.replace(
+      /(\\[\s\S])|\[(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\\[\s\S]|[^\]"'\\])*\]/g,
+      (_, escape) => {
+        if (!escape) return "[]";
+        // Hex escapes can spell any name, so reject them.
+        assert.doesNotMatch(
+          escape,
+          /^\\[0-9a-f]/i,
+          `${selector.trim()} — the scope-note wrapping check cannot follow hex escapes. Spell out the selector name.`,
+        );
+        return /[\w-]/.test(escape[1]) ? escape[1] : "_";
+      },
+    );
     while (/\([^()]*\)/.test(subject)) {
       subject = subject.replace(/(::?[\w-]+)?\(([^()]*)\)/g, (_, pseudo = "", args) => {
         const nestedNote = args.includes("@note");
         const hasNote = nestedNote || /[.#]scope-note(?![\w-])/i.test(args);
-        if (hasNote) assert.ok(!nestedNote && /^:(?:has|not)$/i.test(pseudo), selector.trim());
-        // Let an outer function see a nested note and keep pseudo-elements recognizable.
+        if (hasNote) {
+          const excludesNote = /^:not$/i.test(pseudo)
+            && args.split(",").some((arg) => /^[ \t\r\n\f]*[.#]scope-note[ \t\r\n\f]*$/.test(arg));
+          assert.ok(
+            !nestedNote && (/^:has$/i.test(pseudo) || excludesNote),
+            `${selector.trim()} — the scope-note wrapping check cannot follow this selector function. Target the intended elements directly with a class.`,
+          );
+        }
+        // Mark nested notes and keep the pseudo-element marker.
         return pseudo + (hasNote ? "@note" : "");
       });
     }
@@ -80,8 +92,99 @@ test("the scope note can wrap at any width", () => {
       }
     }
   }
+}
+
+test("the scope note can wrap at any width", () => {
+  const source = fs.readFileSync(path.join(root, "src", "styles.css"), "utf8");
+  const css = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const scope = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .find(([, selector]) => selector.trim() === ".scope-note")?.[2] ?? "";
+  assert.match(scope, /flex-wrap:\s*wrap;/);
+  assert.match(scope, /overflow-wrap:\s*anywhere;/);
+  assert.match(scope, /(?:^|;)\s*white-space:\s*normal;/);
+  assertScopeNoteWraps(source);
   assert.match(css, /\.scope-note\s*>\s*\.pill,\s*\.scope-note\s*>\s*\.fresh\s*\{\s*white-space:\s*nowrap;\s*\}/);
   assert.doesNotMatch(css, /\.scope-note\s*>\s*\*/);
+});
+
+test("the scope note CSS guard accepts wrapping rules and rejects wrapping overrides", () => {
+  const nowrap = (selector) => selector + " { white-space: nowrap; }";
+  const cases = [
+    [true, [
+      "/*\n.scope-note { white-space: nowrap; }\n*/",
+      ...[
+        '.scope-note [data-x="foo"]', ".scope-note>[hidden]", ".scope-note+[hidden]",
+        ".scope-note~[hidden]", '[data-x=".scope-note"]',
+        ".scope-note::marker", ".scope-note::part(label)", ".scope-note:before",
+        ".scope-note:after", ".scope-note:first-line", ".scope-note:first-letter",
+        "div:has(> .scope-note)", "div:not( .scope-note, .x )",
+        "div:NOT(.x, #scope-note )", ".scope-note-x, #scope-note-x",
+        ":is(.scope-note-x, #scope-note-x)", ':is([data-x=".scope-note"], .x)',
+        ".scope-noteworthy, #scope-note_2",
+      ].map(nowrap),
+      ".scope-note { color: red; WHITE-SPACE : NORMAL ! IMPORTANT }",
+      ".scope-note { white-space: pre-wrap; white-space: pre-line; white-space: break-spaces; }",
+      ".scope-note { text-wrap: wrap; text-wrap: balance; text-wrap: pretty; text-wrap: stable; text-wrap-mode: wrap; }",
+      ".scope-note { flex-wrap: wrap; -WEBKIT-FLEX-WRAP: wrap-reverse; }",
+      ".scope-note { flex-flow: wrap; flex-flow: wrap-reverse; flex-flow: row wrap-reverse; }",
+      ".scope-note { -webkit-flex-flow: column-reverse wrap; flex-flow: wrap-reverse row-reverse; flex-flow: wrap column; }",
+      ".scope-note { overflow-wrap: anywhere; word-wrap: anywhere; }",
+      ".scope-note { overflow: visible auto; overflow: auto scroll; overflow: scroll visible; overflow: scroll; }",
+      ".scope-note { overflow-x: visible; overflow-x: auto; overflow-x: scroll; }",
+      ".scope-note { overflow-inline: visible; overflow-inline: auto; overflow-inline: scroll; }",
+    ]],
+    [false, [
+      ...[
+        '.scope-note[data-x="a b > + ~ , ::before ]"]',
+        ".scope-note[data-x='a ] \\' b']",
+        '.scope-note[data-x="a ] \\" b"]',
+        ".scope-note[data-x=a\\]b\\ c]",
+        ".w-\\[10px\\] .scope-note[hidden]",
+        ".scope-note.foo\\[a\\ b\\][hidden]", ".scope-note.foo\\2E bar",
+        '.scope-note[data-x="a\\\n b"]',
+        ".scope-note[data-x='a\\\n b']",
+        ":is(.scope-note, .x)", ":where(#scope-note)", ":nth-child(2n of .scope-note)",
+        ":not(:not(.scope-note))", ":has(:not(.scope-note))", ":-webkit-any(.scope-note)",
+        "::slotted(.scope-note)",
+        "div:not(.scope-note.stale)", ".brand :not(.scope-note:empty)", "div:not(.scope-note .x)", "div:not(.x .scope-note)",
+        "div:not(.scope-note\ufeff)",
+        "div:not(.scope\\-note.stale)", ".scope\\-note",
+        "div:not(.scope\\2d note.stale)", "div:not(.scope\\2d\r\nnote.stale)",
+        "div:not(.x\\,.scope-note, .other)", "div:not(.SCOPE-NOTE)",
+        "div:not(.scope-note-x, .scope-note.stale)", ".scope-note:not(.x)", ".x,.scope-note",
+        ".scope-note,.x", ".x>.scope-note:hover", "#scope-note",
+        // These fixtures check the guard's conservative parsing.
+        ".SCOPE-NOTE", "::not(.scope-note)", "::has(.scope-note)", ".scope-note:before-extra",
+      ].map(nowrap),
+      "@media (max-width: 30rem) { .scope-note { white-space: nowrap !important; } }",
+      ".scope-note { white-space: /* keep on one line */ nowrap; }",
+      ".scope-note { WHITE-SPACE: inherit; }",
+      ".scope-note { color: red; text-wrap: nowrap; }",
+      ".scope-note { text-wrap-mode: nowrap; }",
+      ".scope-note { flex-wrap: nowrap; }",
+      ".scope-note { flex-flow: row nowrap; }",
+      ".scope-note { flex-flow: nowrap column; }",
+      ".scope-note { -webkit-flex-wrap: nowrap ! important; }",
+      ".scope-note { -webkit-flex-flow: column nowrap; }",
+      ".scope-note { overflow-wrap: break-word; }",
+      ".scope-note { word-wrap: normal; }",
+      ".scope-note { overflow: visible hidden; }",
+      ".scope-note { overflow: clip visible; }",
+      ".scope-note { overflow-x: hidden; }",
+      ".scope-note { overflow-inline: clip; }",
+      ".scope-note { all: initial; }",
+    ]],
+  ];
+  for (const [wraps, snippets] of cases) {
+    for (const css of snippets) {
+      if (wraps) assert.doesNotThrow(() => assertScopeNoteWraps(css), css);
+      else assert.throws(() => assertScopeNoteWraps(css), assert.AssertionError, css);
+    }
+  }
+  assert.throws(() => assertScopeNoteWraps(nowrap(".brand:not(:has(.scope-note))")), {
+    name: "AssertionError",
+    message: /\.brand:not\(:has\(\.scope-note\)\).*Target the intended elements directly with a class\./,
+  });
 });
 
 test("stripPreloadMarkers replaces Vite 8 hex-suffixed and bare preload placeholders cleanly", () => {
