@@ -4602,6 +4602,57 @@ class TestCheckIssue:
     assert found.answer == "still_happening"
     assert found.after == _period(20, unchecked_sessions=1)
 
+  def test_a_later_diagnosis_of_another_issue_does_not_cover_the_check(
+      self, bq, client, april
+  ):
+    """The session failed with the issue, went on and failed another way."""
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    _record(client, _run_of("on", 1, "failed_clear", after=True))
+    assert check_issue(client, april, "april").answer == "still_happening"
+    late = [_check("on0", "failed_clear", ended=DEPLOYED + 2 * HOUR)]
+    record_diagnoses(client, _diagnosed(late))
+    table = "`test-project.analytics.agent_issue_evidence`"
+    bq.db.execute(
+        f"UPDATE {table} SET tool = 'search' WHERE session_id = 'on0'"
+        f" AND failure_time = (SELECT MAX(failure_time) FROM {table})"
+    )
+    found = check_issue(client, april, "april")
+    assert found.after == _period(20, undiagnosed_sessions=1)
+    assert (found.answer, found.reasons) == (
+        "not_enough_data",
+        ("diagnoses_not_recorded",),
+    )
+
+  @pytest.mark.parametrize(
+      "result",
+      ["passed", "not_finished", "failed_unclear", "excluded", "failed_clear"],
+  )
+  def test_a_check_without_a_time_covers_no_failure(
+      self, bq, client, april, result
+  ):
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    _record(client, _run_of("on", 1, result, after=True))
+    late = _run_of("on", 1, "failed_clear", after=True)
+    record_diagnoses(client, _diagnosed(late))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET session_time = NULL WHERE session_id = 'on0'"
+    )
+    found = check_issue(client, april, "april")
+    assert found.answer == "still_happening"
+    assert found.after == _period(20, unchecked_sessions=1)
+
+  def test_a_failure_in_the_last_row_was_checked(self, bq, client, april):
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    _record(client, _run_of("on", 1, "failed_clear", after=True))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET session_time = (SELECT failure_time"
+        " FROM `test-project.analytics.agent_issue_evidence`"
+        " WHERE session_id = 'on0') WHERE session_id = 'on0'"
+    )
+    assert check_issue(client, april, "april").after == _period(21, 1)
+
   @pytest.mark.parametrize("status", ["waiting", "excluded"])
   def test_a_diagnosis_that_is_not_matchable_names_no_issue(
       self, bq, client, april, status
@@ -4632,6 +4683,24 @@ class TestCheckIssue:
         " SET created_at = created_at + 1 WHERE result = 'not_finished'"
     )
     assert check_issue(client, april, "april").after == _period(1)
+
+  @pytest.mark.parametrize("newer", ["passed", "not_finished"])
+  @pytest.mark.parametrize("column", ["created_at", "check_id"])
+  def test_of_two_checks_made_at_once_one_always_counts(
+      self, bq, client, april, column, newer
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    for result in ("passed", "not_finished"):
+      _record(client, _run_of("s", 1, result, after=True, checked_at=now))
+    table = "`test-project.analytics.agent_session_checks`"
+    bq.db.execute(f"UPDATE {table} SET created_at = 1, check_id = 'c'")
+    value = "2" if column == "created_at" else "'d'"
+    bq.db.execute(
+        f"UPDATE {table} SET {column} = {value} WHERE result = ?", (newer,)
+    )
+    assert check_issue(client, april, "april").after == (
+        _period(1) if newer == "passed" else _period(unfinished_sessions=1)
+    )
 
   def test_a_fix_of_another_issue_with_the_same_name(self, client, april):
     other = create_issue(client, dataclasses.replace(FETCH, tool="search"))

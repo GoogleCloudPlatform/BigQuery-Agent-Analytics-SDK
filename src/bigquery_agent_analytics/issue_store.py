@@ -715,11 +715,12 @@ WHERE issue_id = @issue_id
 #
 # A check row does not say which failure it found, so that comes from the
 # newest diagnosis, if that belongs to the check: the same judge and
-# categories, and made after the session's last row. A clear failure without
-# one could be this issue. It is kept apart, never taken for a session without
-# the issue.
+# categories, a failure that the check saw, and made after the session's last
+# row. A clear failure without one could be this issue. It is kept apart, never
+# taken for a session without the issue.
 #
-# A failure after the last row that the check saw is one that has no check.
+# A failure after the last row that the check saw is one that has no check. So
+# is any failure if the check has no time, since nothing says that it saw it.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
 ranked_checks AS (
@@ -761,6 +762,7 @@ checked AS (
     COALESCE(diagnoses.has_issue, FALSE) AS has_issue,
     COALESCE(
       diagnoses.match_status = 'matchable'
+        AND diagnoses.failure_time <= checks.session_time
         AND diagnoses.diagnosed_at >= checks.session_time
         AND COALESCE(diagnoses.judge_id, '') = COALESCE(checks.judge_id, '')
         AND COALESCE(diagnoses.taxonomy_version, '')
@@ -780,7 +782,8 @@ kinds AS (
   SELECT
     *,
     CASE
-      WHEN has_issue AND failure_time > session_time THEN 'not_checked'
+      WHEN has_issue AND (session_time IS NULL OR failure_time > session_time)
+      THEN 'not_checked'
       WHEN result = 'passed' THEN 'other'
       WHEN result = 'failed_clear' AND is_diagnosed AND has_issue
       THEN 'affected'

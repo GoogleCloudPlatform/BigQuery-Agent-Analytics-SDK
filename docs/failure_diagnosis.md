@@ -628,15 +628,19 @@ Stopped after a fix does not mean stopped by it.
   the session's last row. So when a session goes on, fails again and the new
   diagnosis is not stored, the older one does not stand in for it. One case
   can't be seen: the same rows checked again with the same judge, when only the
-  new diagnosis is missing. Record both again.
+  new diagnosis is missing. Record both again. Another is a session that fails,
+  goes on and fails again before the first failure is diagnosed. If the second
+  diagnosis is missing, the first one stands in for it. Diagnose sessions soon
+  after they end.
 - **What is left out.** Sessions that are `failed_unclear`, `not_finished` or
   `excluded`, or `failed_clear` without a stored diagnosis. They could have the
   issue or say nothing about it, so they are shown apart. Look at the unclear
   ones since the fix before you rely on `stopped`.
 - **Failures without a check.** Sessions with a diagnosis but no check are in no
   rate, since nothing says how many clean ones there were beside them. The same
-  goes for a failure later than the last row that the check saw. One since the
-  deployment still means `still_happening`.
+  goes for a failure later than the last row that the check saw, and for one
+  whose check has no `session_time`. One since the deployment still means
+  `still_happening`.
 - **Before or after.** A session with the issue counts by the time it failed, any
   other by its `session_time`. One without a time is in neither period. If
   the fix reached users step by step, take the time at which it had reached all
