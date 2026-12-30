@@ -1117,7 +1117,8 @@ def parse_classifications(
 
   try:
     parsed = json.loads(text)
-  except (json.JSONDecodeError, TypeError, RecursionError):
+  # ValueError also covers integers longer than Python's digit limit.
+  except (ValueError, TypeError, RecursionError):
     return [
         CategoricalMetricResult(
             metric_name=m.name,
