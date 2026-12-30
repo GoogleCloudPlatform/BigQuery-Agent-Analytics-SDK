@@ -2618,6 +2618,13 @@ class _ReportsUnreachableLocationsPager:
 
 
 _FALSY_NON_COLLECTIONS = [None, 0, False, "", b"", {}]
+_MALFORMED_CATEGORY_FIELDS = [
+    *_FALSY_NON_COLLECTIONS,
+    "cats",
+    b"cats",
+    {"a": 1},
+    7,
+]
 
 
 @pytest.mark.parametrize(
@@ -2647,7 +2654,7 @@ _FALSY_NON_COLLECTIONS = [None, 0, False, "", b"", {}]
                 _ResponseFieldsPager([types.SimpleNamespace(categories=value)]),
                 "a page whose 'categories' is not a collection of items",
             )
-            for value in _FALSY_NON_COLLECTIONS
+            for value in _MALFORMED_CATEGORY_FIELDS
         ],
     ],
     ids=[
@@ -2655,7 +2662,7 @@ _FALSY_NON_COLLECTIONS = [None, 0, False, "", b"", {}]
         "first_page_is_not_a_response",
         "pages_are_not_iterable",
         "result_reports_unreachable_locations",
-        *(repr(value) for value in _FALSY_NON_COLLECTIONS),
+        *(repr(value) for value in _MALFORMED_CATEGORY_FIELDS),
     ],
 )
 def test_unreadable_pages_fail_instead_of_reading_as_empty(pager, problem):
@@ -2667,6 +2674,17 @@ def test_unreadable_pages_fail_instead_of_reading_as_empty(pager, problem):
   assert str(info.value) == (
       f"Dataplex ListGlossaryCategories returned {problem}; refusing to emit "
       "a partial ontology."
+  )
+
+
+def test_unreadable_terms_page_fails():
+  client = FakeGlossaryClient(term_pages=[FakePage(terms="terms")])
+
+  with pytest.raises(DataplexImportError) as info:
+    import_dataplex_glossary(_GLOSSARY, glossary_client=client)
+  assert str(info.value) == (
+      "Dataplex ListGlossaryTerms returned a page whose 'terms' is not "
+      "a collection of items; refusing to emit a partial ontology."
   )
 
 

@@ -237,9 +237,9 @@ class CatalogServiceClientProtocol(Protocol):
   no links; ``None`` fails the import as an unreadable page.
   A response-page token fails the lookup if set to a non-string value
   or if it repeats. At pager exhaustion, a non-empty string token on
-  the final page fails the lookup. If the pager yielded no pages, the
-  check instead rejects only a non-empty string token on the pager
-  itself.
+  the final page fails the lookup. If the pager yields no pages, its
+  own token fails the lookup if it is a non-empty string or a
+  non-string value other than ``None``.
   """
 
   def lookup_entry_links(self, request: Any = None, **kwargs: Any) -> Any:
@@ -1711,9 +1711,9 @@ def _entry_link_pages(
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
           ``entry_links`` or its ``entry_links`` is not a collection of
-          links, a page token repeats or is set but isn't a string, a
-          non-empty string token remains on the final page (or on the
-          pager itself if it yields no pages), or the result is not a
+          links, a page token repeats, a token on a page or empty pager
+          is set but isn't a string, a non-empty string token remains
+          on the final page or empty pager, or the result is not a
           collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
