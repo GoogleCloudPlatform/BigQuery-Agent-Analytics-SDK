@@ -1672,6 +1672,8 @@ def test_pages_without_unreachable_locations_are_all_read():
   client = FakeGlossaryClient(
       category_pages=[
           FakePage(categories=[_category("customer")]),
+          FakePage(),
+          types.SimpleNamespace(categories=()),
           FakePage(categories=[_category("party")], unreachable_locations=[]),
       ],
       term_pages=[
@@ -2615,6 +2617,9 @@ class _ReportsUnreachableLocationsPager:
     return iter(())
 
 
+_FALSY_NON_COLLECTIONS = [None, 0, False, "", b"", {}]
+
+
 @pytest.mark.parametrize(
     "pager, problem",
     [
@@ -2637,12 +2642,20 @@ class _ReportsUnreachableLocationsPager:
             _ReportsUnreachableLocationsPager([[_category("customer")]]),
             "an unexpected page object without 'categories'",
         ),
+        *[
+            (
+                _ResponseFieldsPager([types.SimpleNamespace(categories=value)]),
+                "a page whose 'categories' is not a collection of items",
+            )
+            for value in _FALSY_NON_COLLECTIONS
+        ],
     ],
     ids=[
         "later_page_is_not_a_response",
         "first_page_is_not_a_response",
         "pages_are_not_iterable",
         "result_reports_unreachable_locations",
+        *(repr(value) for value in _FALSY_NON_COLLECTIONS),
     ],
 )
 def test_unreadable_pages_fail_instead_of_reading_as_empty(pager, problem):
@@ -2923,6 +2936,7 @@ def test_real_gapic_pagers_are_read_page_by_page():
         "categories",
         [
             ([dataplex_v1.GlossaryCategory(name=_category_name("a"))], []),
+            ([], []),
             ([dataplex_v1.GlossaryCategory(name=_category_name("b"))], []),
         ],
     )
@@ -4485,13 +4499,12 @@ def _raw(page):
   return _ListCatalogClient(page)
 
 
-_MALFORMED_ENTRY_LINKS = [None, 0, False, "", b"", {}]
 _MALFORMED_PAGE_TOKENS = [b"more", 7, ["more"], 0, False, b""]
 
 
 @pytest.mark.parametrize("wrap", [_pager_of, _raw], ids=["pager", "raw"])
 @pytest.mark.parametrize(
-    "entry_links", _MALFORMED_ENTRY_LINKS, ids=lambda v: repr(v)
+    "entry_links", _FALSY_NON_COLLECTIONS, ids=lambda v: repr(v)
 )
 def test_falsy_non_collection_entry_links_fail_the_import(wrap, entry_links):
   """A page's ``entry_links`` that is present but not a collection fails
@@ -4566,10 +4579,15 @@ def test_pager_ending_with_a_next_page_token_fails_the_import(
   )
 
 
-@pytest.mark.parametrize("token", ["", "p2"], ids=["no_token", "token"])
+@pytest.mark.parametrize(
+    "token",
+    ["", None, mock.sentinel.absent, "p2", *_MALFORMED_PAGE_TOKENS],
+    ids=repr,
+)
 def test_entry_link_pager_without_pages_checks_its_token(token):
   pager = _PagesPager([])
-  pager.next_page_token = token
+  if token is not mock.sentinel.absent:
+    pager.next_page_token = token
   catalog = _ListCatalogClient(
       lambda request: pager
       if request["entry"] == _term_entry("churn")
@@ -4584,14 +4602,21 @@ def test_entry_link_pager_without_pages_checks_its_token(token):
         catalog_client=catalog,
     )
 
-  if not token:
+  if token in ("", None, mock.sentinel.absent):
     run()
     return
   with pytest.raises(DataplexImportError) as info:
     run()
+  if isinstance(token, str):
+    problem = "pager ended with a non-empty next page token"
+  else:
+    problem = (
+        "returned a page token that is not a string "
+        f"({type(token).__name__})"
+    )
   assert str(info.value) == (
-      f"{_lookup_failure('churn')} pager ended with a non-empty next page "
-      "token; refusing to emit a partial ontology."
+      f"{_lookup_failure('churn')} {problem}; refusing to emit a partial "
+      "ontology."
   )
 
 
