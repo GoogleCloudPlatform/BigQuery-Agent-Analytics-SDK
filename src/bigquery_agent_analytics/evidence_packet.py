@@ -43,14 +43,14 @@ _MISSING = "not provided"
 _EMBEDDED_JSON_DEPTH = 2
 # A hyphen can introduce a range endpoint or separate a label from an
 # amount. Compare magnitudes, keeping signs inside exponents.
-# Consume escapes, hex, grouped amounts and dotted runs whole. A comma
-# followed by a different number of digits can separate CSV columns.
+# A comma can separate fields even when followed by three digits.
 _NUMBER = re.compile(
     r"\\u[0-9a-f]{4}|0x[0-9a-f]+|"
-    r"[0-9]+(?:,[0-9]{3}(?![0-9]))*(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
+    r"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+(?![0-9])|[0-9]+)"
+    r"(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
 )
 _JOINED_NUMBER = re.compile(r"[-/:]\.?[0-9]")
-_ROW_NUMBER = re.compile(r"(?<!\S)[0-9]+,\.?[0-9]")
+_UNIT = re.compile(r"\s*[a-z]+")
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -282,11 +282,26 @@ def _numbers(text: str, *, private: bool = False) -> Iterator[Decimal | str]:
     start, end = match.span()
     if token.startswith("\\"):
       continue
-    if token.startswith("0x") or token.count(".") > 1 or "," in token:
+    if "," in token:
+      # Keep the grouped spelling distinct from ungrouped amounts. Also
+      # check CSV, SQL and partial JSON fields, including the first one.
+      if "." in token and "e" not in token:
+        yield token.rstrip("0").rstrip(".")
+      else:
+        yield token
+      currency = start and unicodedata.category(text[start - 1]) == "Sc"
+      unit = _UNIT.fullmatch(text, end)
+      if private and (token == text or currency or (not start and unit)):
+        continue
+      # Avoid reading the leading 5 in "5,000 mm" as "5 mm".
+      fields = token.partition(",")[2] if unit and not private else token
+      yield from _numbers(fields.replace(",", " "))
+      continue
+    if token.startswith("0x") or token.count(".") > 1:
       yield token
       continue
     if private:
-      # Skip identifier components, date/time fields and row numbers.
+      # Skip identifier components and date/time fields.
       if (
           (start and text[start - 1] in string.ascii_letters + "_")
           or text.startswith("_", end)
@@ -296,24 +311,30 @@ def _numbers(text: str, *, private: bool = False) -> Iterator[Decimal | str]:
               and text[start - 2] in string.digits
           )
           or _JOINED_NUMBER.match(text, end)
-          or _ROW_NUMBER.match(text, start)
       ):
         continue
     try:
       if start and text[start - 1] == "." and "." not in token:
         # A dot can start a fraction (.75) or end a label (руб.500).
         prefix = text[start - 2] if start > 1 else " "
-        if prefix in "([{=<>:+-*," or (
-            prefix.isspace() and not text.endswith(". . .", 0, start)
+        category = unicodedata.category(prefix)
+        if prefix == "/" or category in ("Sc", "So"):
+          # A slash can mean division or be part of a currency prefix.
+          yield Decimal("." + token)
+        elif not (
+            prefix.isalnum()
+            or prefix in "._"
+            or category.startswith("M")
+            or category in ("Pe", "Pf")
+            or (prefix in "'\"" and start >= 3 and text[start - 3].isalnum())
+            or text.endswith(". . .", 0, start)
         ):
           token = "." + token
-        elif prefix in "/'\"" or unicodedata.category(prefix) == "Sc":
-          # Both readings occur, e.g. division vs the currency prefix S/.
-          yield Decimal("." + token)
       # Skip padded date/time fields like 05, but keep .05 and 0012.50.
       if len(token) > 1 and token.startswith("0") and token.isdigit():
         continue
-      yield Decimal(token)
+      number = Decimal(token)
+      yield number if number.is_finite() else token
     except InvalidOperation:
       # Exponents beyond Decimal's limits can still recur verbatim.
       yield token

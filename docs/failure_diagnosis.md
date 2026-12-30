@@ -239,18 +239,20 @@ joined by whitespace. For example, `The target is 1234.5 mm` matches
 check can withhold a field that repeats the same amount in a different
 context. A leading dot at the start of a value makes `.75` match `0.75`.
 After an abbreviation or a dot leader, `руб.500` and `Total...500`
-match `500`. After a slash, quote or currency symbol, the check considers
-both readings of the dot.
+match `500`. Quotes and mathematical symbols can introduce fractions.
+After a slash or currency symbol the check considers both readings.
 
-Dotted versions, IPv4 addresses, dotted dates and hexadecimal values
-match as whole literal tokens. A comma followed by exactly three digits
-is treated as grouping. For example, `$1,234.50` matches `1,234.50`,
-but the check does not convert it to `1234.50`. In `1,42.5`, the check
-skips the leading row number and compares `42.5` as an amount.
-When collecting private amounts, it also skips digits after ASCII letters,
-numbers next to underscores, and components of dates, times and compact
-ranges such as `42.5-50.2`. A leading-dot fraction in `1-.5` still
-matches `0.5`.
+The check compares comma-separated fields individually, including the
+first column, which can hide an unrelated row number. Three-digit groups
+are ambiguous. A standalone private `1,234.50` matches `1,234.5` but
+does not supply `1`, `234.50` or `1234.50` as separate amounts. A trailing
+unit can also indicate grouping, so `5 mm` leaves `5,000 mm` visible.
+
+Versions with multiple dots, IPv4 addresses, dotted dates and hexadecimal
+values match as whole tokens. For ordinary decimals, the private input
+check skips digits after ASCII letters, numbers next to underscores and
+components of dates, times and compact ranges such as `42.5-50.2`.
+A leading-dot fraction in `1-.5` still matches `0.5`.
 A hyphen in a quote can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
 can match. Exponent signs still matter. Padded integer fields like
