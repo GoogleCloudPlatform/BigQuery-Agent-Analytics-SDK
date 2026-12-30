@@ -44,15 +44,19 @@ _MISSING = "not provided"
 _EMBEDDED_JSON_DEPTH = 2
 # A hyphen can introduce a range endpoint or separate a label from an
 # amount. Compare magnitudes, keeping signs inside exponents.
-# A comma can separate fields even when followed by three digits.
-_NUMBER = re.compile(
+_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+# Only the additional comparison for amounts in longer strings treats
+# ambiguous comma groups as a unit. The field checks below stay independent.
+_AMOUNT = re.compile(
     r"\\u[0-9a-f]{4}|0x[0-9a-f]+|"
     r"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+(?![0-9])|[0-9]+)"
     r"(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
 )
-_JOINED_NUMBER = re.compile(r"[-/:]\.?[0-9]")
-_UNIT = re.compile(r"\s*([a-z]+)\b")
-_Amount = Decimal | str | tuple[str, str]
+_DATE_OR_TIME = re.compile(
+    r"(?<![0-9])[0-9]+(?:[-/][0-9]+[-/][0-9]+|(?::[0-9]+)+)"
+)
+_JOINED_NUMBER = re.compile(r"[-/:]\.?[0-9]|[a-z]+[0-9]|_")
+_UNIT = re.compile(r"\s*[a-z]+\b")
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
 _EXPLANATIONS = {
     "rationale": "judge rationale",
@@ -275,27 +279,39 @@ def _candidate_forms(text: str) -> Iterator[str]:
       literal = plain
 
 
-def _decimal_prefixes(text: str, start: int) -> tuple[str, ...]:
+def _numbers(text: str) -> Iterator[Decimal]:
+  # The judge collapses newlines and can quote part of a record. Neither
+  # case requires a complete JSON document to compare decimal amounts.
+  for match in _NUMBER.finditer(text):
+    token = match[0]
+    # Skip padded date/time fields like 05, but keep 0012.50 intact.
+    if len(token) > 1 and token.startswith("0") and token.isdigit():
+      continue
+    try:
+      yield Decimal(token)
+    except InvalidOperation:
+      # An exponent beyond Decimal's limits still gets the literal check.
+      continue
+
+
+def _decimal_prefixes(text: str, start: int, private: bool) -> tuple[str, ...]:
   """A dot can start a fraction (.75) or end a label (руб.500)."""
   if not start or text[start - 1] != ".":
     return ("",)
   prefix = text[start - 2] if start > 1 else " "
   category = unicodedata.category(prefix)
   if prefix in "'\"" or category in ("Pi", "Pf"):
-    # Quote direction depends on language and context. An operator or
-    # table separator can introduce a quoted fraction, as in x>".75".
+    # A quote can open a fraction or close a label. Check both readings
+    # in exported text, but don't infer 75 from a private ".75".
+    if not private:
+      return (".", "")
     before = text[start - 3] if start >= 3 else " "
-    if before.isalnum() or unicodedata.category(before) == "Pe":
-      return ("",)
-    if (
-        before.isspace()
-        or before in "([{,:;/"
-        or unicodedata.category(before) in ("Sm", "Pd")
-    ):
-      return (".",)
-    return (".", "")
-  if category in ("Sc", "So") or (category == "Po" and prefix not in ".,:;'\""):
-    # A marker can end a label (Item#.500) or introduce a fraction.
+    return (
+        ("",)
+        if before.isalnum() or unicodedata.category(before) == "Pe"
+        else (".",)
+    )
+  if category in ("Sc", "So") or (category == "Po" and prefix not in ".,:;"):
     return (".", "")
   if (
       prefix.isalnum()
@@ -308,75 +324,63 @@ def _decimal_prefixes(text: str, start: int) -> tuple[str, ...]:
   return (".",)
 
 
-def _numbers(text: str, *, private: bool = False) -> Iterator[_Amount]:
-  """Compare decimal values by magnitude and ambiguous runs by exact token."""
-  # The judge collapses newlines and can quote part of a record. Neither
-  # case requires a complete JSON document to compare decimal amounts.
-  for match in _NUMBER.finditer(text):
+def _amounts(text: str, *, private: bool = False) -> Iterator[Decimal | str]:
+  """Compare decimals from longer values without splitting a measurement."""
+  if private:
+    # Remove complete dates and times before considering the next column.
+    text = _DATE_OR_TIME.sub(" ", text)
+  pos = 0
+  while match := _AMOUNT.search(text, pos):
+    start, pos = match.span()
     token = match[0]
-    start, end = match.span()
     if token.startswith("\\"):
       continue
+    prefixes = _decimal_prefixes(text, start, private)
+    if "." in prefixes and "," in token:
+      # In .75,500,000 mm the fraction ends at the first comma. Keep the
+      # original text for the next match, including any trailing unit.
+      token = token.partition(",")[0]
+      pos = start + len(token)
     if token.startswith("0x") or token.count(".") > 1:
       yield token
       continue
-    first, _, rest = token.partition(",")
-    if private:
-      # Skip identifier components and date/time fields.
-      if (
-          (start and text[start - 1] in string.ascii_letters + "_")
-          or text.startswith("_", end)
-          or _JOINED_NUMBER.match(text, end)
-      ):
-        continue
-    if start >= 2 and text[start - 1] in "-/:" and text[start - 2].isdigit():
-      # In 2026-11-15,500 the date ends before the comma.
-      if rest:
-        yield from _numbers(rest, private=private)
-      if private:
-        continue
-    prefixes = _decimal_prefixes(text, start)
-    if rest:
-      if "." in prefixes:
-        # The first column is a fraction. Preserve the remaining commas
-        # so .75,123,456 and 0.75,123,456 give the same fields.
-        yield Decimal("." + first)
-        yield from _numbers(rest, private=private)
-        if "" not in prefixes:
-          continue
+    if private and (
+        (start and text[start - 1] in string.ascii_letters + "_")
+        or (
+            start >= 2
+            and text[start - 1] in "-/:"
+            and text[start - 2].isdigit()
+        )
+        or ("," not in token and _JOINED_NUMBER.match(text, pos))
+    ):
+      continue
+    if "," in token:
+      # Keep grouping significant. A grouped measurement such as
+      # 5,000 mm does not supply 5 mm. Bare CSV values are checked
+      # independently by _numbers, even when the row ends in a unit.
+      if not private:
+        if not _UNIT.match(text, pos):
+          yield from _numbers(token)
+        elif "." in token:
+          yield from _numbers(token.rpartition(",")[2])
       if "." in token and "e" not in token:
         token = token.rstrip("0").rstrip(".")
       yield token
-      if not private:
-        # A quote can instead be a list of fields.
-        unit = _UNIT.match(text, end)
-        yield (first, unit[1]) if unit else Decimal(first)
       continue
-    if private and prefixes == ("",) and token.isdigit() and token[0] != "0":
-      # Keep the unit on each occurrence, including a quoted CSV cell or
-      # JSON value seen both in the source document and as a scalar.
-      unit = _UNIT.match(text, end)
-      if unit and (unit.end() == len(text) or text[unit.end()] in '",'):
-        yield (token, unit[1])
-        continue
-    # Keep an explicit .75 private even when the preceding dot could
-    # belong to a label. The decimal in 12.75 stays a single token.
     if start and text[start - 1] == "." and (not private or "." in prefixes):
       yield "." + token
     for prefix in prefixes if "." not in token else ("",):
       spelling = prefix + token
-      # Skip padded date/time fields like 05, but keep .05 and 0012.50.
       if len(spelling) > 1 and spelling.startswith("0") and spelling.isdigit():
         continue
       try:
         number = Decimal(spelling)
         yield number if number.is_finite() else spelling
       except InvalidOperation:
-        # Exponents beyond Decimal's limits can still recur verbatim.
         yield spelling
 
 
-def _column_amounts(text: str) -> Iterator[_Amount]:
+def _csv_cells(text: str) -> Iterator[str]:
   """Check 101,500 as two values when a CSV header identifies two columns."""
   if "\n" not in text or "," not in text:
     return
@@ -387,38 +391,23 @@ def _column_amounts(text: str) -> Iterator[_Amount]:
       for row in rows:
         if len(row) == len(header):
           for cell in row:
-            yield from _numbers(
-                _normalized_quote(cell).casefold(), private=True
-            )
+            yield _normalized_quote(cell).casefold()
   except csv.Error:
     # The complete text and each line are still checked separately.
     return
 
 
 def _repeats_amount(
-    text: str,
-    numbers: set[Decimal | str],
-    quantities: set[tuple[str, str]],
-    grouped: set[str],
-    columns: set[_Amount],
+    text: str, amounts: set[Decimal | str], grouped: set[str]
 ) -> bool:
-  for value in _numbers(text):
-    if isinstance(value, tuple):
-      if value in quantities:
-        continue
-      value = Decimal(value[0])
-    if value in numbers:
+  for value in _amounts(text):
+    if value in amounts:
       return True
-    # In a longer comma run, a private amount can span adjacent fields.
-    # Search for known spellings instead of generating every substring.
-    if isinstance(value, str) and "," in value:
+    # Match a known comma-delimited spelling inside a longer list
+    # without generating every possible grouping of the row.
+    if grouped and isinstance(value, str) and "," in value:
       fields = f",{value},"
       if any(amount in fields or fields in amount for amount in grouped):
-        return True
-      # Avoid inferring a match by splitting ambiguous comma runs on
-      # both sides, e.g. a date followed by a value vs. 15,500 rows.
-      tail = value.partition(",")[2]
-      if columns and not columns.isdisjoint(_numbers(tail.replace(",", " "))):
         return True
   return False
 
@@ -463,8 +452,8 @@ def _withhold_repetitions(
   users: set[str] = set()
   private: set[str] = set()
   literals: set[str] = set()
-  amounts: set[_Amount] = set()
-  columns: set[_Amount] = set()
+  amounts: set[Decimal | str] = set()
+  cells: set[str] = set()
   incomplete = False
   for item in examples:
     if item.identity.user_id:
@@ -475,34 +464,45 @@ def _withhold_repetitions(
         incomplete = True
       for text in _values(item.dossier, section):
         for literal in _literals(text):
-          columns.update(_column_amounts(literal))
+          cells.update(_csv_cells(literal))
           for part in {literal, *literal.splitlines()}:
             forms = _forms(part)
             private.update(forms)
-            # Match amounts as whole tokens. A literal search would find
-            # "5 mm" in "12.5 mm" and "$5" in "$5.20". Use the same
-            # normalization as quotes, without adding Unicode escape digits.
+            # Outside CSV, looking for "5 mm" literally in "12.5 mm"
+            # would hide an unrelated measurement.
             normalized = _normalized_quote(part).casefold()
-            if found := set(_numbers(normalized, private=True)):
+            if found := set(_amounts(normalized, private=True)):
               amounts.update(found)
-              if "," not in normalized:
-                columns.update(found)
             else:
               literals.update(forms)
   if not (users or private or incomplete):
     return
-  amounts.update(columns)
-  columns = {Decimal(v[0]) if isinstance(v, tuple) else v for v in columns}
-  # A separate bare reference always takes precedence over a unit hint.
-  numbers = {n for n in amounts if not isinstance(n, tuple)}
-  quantities = {
-      q
-      for q in amounts
-      if isinstance(q, tuple) and Decimal(q[0]) not in numbers
-  }
-  numbers.update(Decimal(n) for n, _ in quantities)
-  grouped = {f",{n}," for n in numbers if isinstance(n, str) and "," in n}
+  for cell in cells:
+    amounts.update(_amounts(cell, private=True))
+  grouped = {f",{n}," for n in amounts if isinstance(n, str) and "," in n}
   literals.update(users)
+  all_literals = private | users
+  numbers = {
+      number
+      for value in private | cells
+      if _NUMBER.fullmatch(value.removeprefix("-"))
+      for number in _numbers(value)
+  }
+
+  def repeats(part: str, identifier: bool) -> bool:
+    if identifier:
+      return part in private or _contains(part, users, identifier=True)
+    # A comma can always separate fields. Keep the original literal
+    # and numeric checks independent of any grouping in _amounts.
+    if "," in part:
+      if _contains(part, all_literals):
+        return True
+      if numbers and not numbers.isdisjoint(_numbers(part)):
+        return True
+    elif _contains(part, literals):
+      return True
+    return bool(amounts) and _repeats_amount(part, amounts, grouped)
+
   structured = {
       "identity_key",
       "outcome",
@@ -518,16 +518,8 @@ def _withhold_repetitions(
       # A numeric answer can be part of an unrelated ID, but composite
       # IDs can also contain the user's email address.
       identifier = key in ("id", "session_id", "span_id", "trace_id")
-      values = users if identifier else literals
       if (incomplete and not identifier) or any(
-          (identifier and part in private)
-          or _contains(part, values, identifier=identifier)
-          or (
-              not identifier
-              and numbers
-              and _repeats_amount(part, numbers, quantities, grouped, columns)
-          )
-          for part in _candidate_forms(value)
+          repeats(part, identifier) for part in _candidate_forms(value)
       ):
         fields[key] = "withheld"
         if "omitted" in fields:

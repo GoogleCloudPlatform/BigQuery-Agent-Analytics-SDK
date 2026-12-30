@@ -232,36 +232,27 @@ punctuation other than underscores. Plain schema keys like `mean` and
 nested booleans and nulls are skipped. A top-level boolean answer still
 counts. In both private inputs and quoted JSON, the check covers the
 original and parsed spellings of numbers, including in newline-delimited
-JSON. The packet compares complete numeric tokens in reference answers and
-private context with those in free text, including partial quotes and records
-joined by whitespace. For example, `The target is 1234.5 mm` matches
-`1234.50` and `1.2345e3`, while `5 mm` leaves `12.5 mm` visible. The
-check can withhold a field that repeats the same amount in a different
-context. A leading dot at the start of a value makes `.75` match `0.75`.
-After an abbreviation or a dot leader, `руб.500` and `Total...500`
-match `500`. Quotes and mathematical symbols can introduce fractions.
-After a slash, currency symbol or a marker such as `#` the check considers
-both readings.
+JSON. The check compares decimal amounts in longer private values with
+those in free text, including partial quotes. For example, a reference of
+`1234.5 mm` matches `1234.50` and `1.2345e3`. A leading dot can start a
+fraction (`.75`) or end a label (`Rs.500`). The check considers both
+readings after ambiguous punctuation such as a quote or currency symbol.
+In ordinary text, `5 mm` leaves `12.5 mm` visible.
 
-A private `500` can hide either `500,100 rows` or `15,500 rows` because
-a comma can separate columns. A CSV header such as `order_id,amount`
-identifies `101,500` as two fields. Without a header, the check avoids
-splitting ambiguous groups on both sides. For example, `2026-11-15,500`
-hides `Observed 500` but leaves `Total 15,500 rows` visible.
+A comma can separate columns. The packet still checks literals and
+individual numbers in any text containing a comma. For example, a private
+`734.50,USD` hides `21,734.50,USD`, and a private `500` can hide either
+`500,100 rows` or `15,500 rows`. This can also hide an unrelated field.
+A header such as `order_id,amount` identifies separate private CSV cells.
 
 Grouping stays significant. A private `1234567` does not match `1,234,567`.
-In prose and JSON, `1,234.50` matches `1,234.5` without supplying `1` or
-`234.50` separately. A grouped amount can also occur inside a longer
-list on either side. For example, `100,500` matches `.75,100,500`.
-A matching unit helps distinguish a measurement from the first column.
-Both `5 mm` and `-5 mm` leave `Read 5,000 mm today` visible, including
-when supplied as JSON or CSV values. A separate private `5` still hides it.
+In prose and JSON, `1,234.50` matches `1,234.5` without supplying `1` and
+`234.50` separately. A private measurement of `5 mm` leaves
+`Read 5,000 mm today` visible, even in a multi-row CSV. A separate
+private `5` still hides that text.
 
-Versions with multiple dots, IPv4 addresses, dotted dates and hexadecimal
-values match as whole tokens. For ordinary decimals, the private input
-check skips digits after ASCII letters, numbers next to underscores and
-components of dates, times and compact ranges such as `42.5-50.2`.
-A leading-dot fraction in `1-.5` still matches `0.5`.
+In private inputs the decimal check skips components of dates, times,
+compact ranges such as `42.5-50.2`, and identifiers such as `row_42`.
 A hyphen in a quote can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
 can match. Exponent signs still matter. Padded integer fields like
