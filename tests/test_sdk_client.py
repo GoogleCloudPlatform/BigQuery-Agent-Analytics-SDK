@@ -956,6 +956,8 @@ class TestAIGenerateJudge:
       "evaluation",
       [
           '{"correctness": %s}' % ("9" * 400),
+          # Longer than Python's int digit limit, so the reply can't be parsed.
+          '{"correctness": %s}' % ("9" * 5000),
           '{"correctness": "nine"}',
           '{"correctness": NaN}',
           '{"correctness": true}',
