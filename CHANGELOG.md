@@ -137,6 +137,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kept memories stay in the order of the input, and the others are summarized
   from oldest to newest.
 
+- **Reading JSON from a model reply no longer raises on huge numbers or deep
+  nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
+  performance judge use to read model replies, raised `ValueError` on a
+  reply with an integer longer than Python's integer string conversion limit
+  (4,300 digits by default; it can be changed with `sys.set_int_max_str_digits`
+  or `PYTHONINTMAXSTRDIGITS`) and `RecursionError` on one
+  nested too deeply to decode. It now returns `None`, like any other reply
+  without usable JSON.
+
 - **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
   facet parsing turned the field into a boolean with `bool()`, so the
   string `"false"` (or any other non-empty string or list, or a non-zero
@@ -205,6 +214,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including `\n`, `\r` and `\t`, as spaces. A list of dicts with
   non-string keys (such as `[{1: 2}]`) now renders as a table instead of
   raising a `TypeError`.
+
+- **A `(str, Enum)` key shows its value in a flat dict table too
+  (#1193)** — a key such as `EvalCategory.CAPABILITY` showed as
+  `capability` in the header of a list-of-dicts table but as
+  `EvalCategory.CAPABILITY` in a flat dict table. Both now show
+  `capability`. `StrEnum` keys already showed their value in both, and a
+  plain `Enum` key still shows as `Class.NAME`.
 
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
