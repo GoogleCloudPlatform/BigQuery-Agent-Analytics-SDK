@@ -155,10 +155,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without usable JSON.
 
 - **More judge replies are left unscored instead of failing or passing (#1188)** —
-  on the `ML.GENERATE_TEXT` judge path, a reply that is valid JSON but not an
-  object (`[9]`, `9`, `true`) or has a non-string `justification` raised and
-  sent the whole batch to the Gemini API fallback. Such a reply is now read:
-  a non-object reply is left unscored and a justification is kept as text.
+  on the `ML.GENERATE_TEXT` judge path, a reply with a non-string
+  `justification` (such as `9` or a list) raised and sent the whole batch to
+  the Gemini API fallback. The justification is now kept as text.
   A score outside 0-10 is left unscored too, as the Gemini API judge
   treats it as invalid, and a numeric `justification` is no longer read as
   a score when the score key is missing. A session with no score for a
