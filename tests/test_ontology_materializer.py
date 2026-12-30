@@ -1406,6 +1406,18 @@ class TestMaterialize:
             id="legacy_summary_with_limit",
         ),
         pytest.param(
+            "Too many errors encountered. Limit is: 0. Field: score",
+            "No such field: score",
+            "Too many errors encountered. Limit is: 0. Field: score",
+            id="specific_error_starts_with_legacy_summary_with_limit",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 100",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_with_multi_digit_limit_without_period",
+        ),
+        pytest.param(
             "Too many errors encountered. Field: score has type STRING",
             "No such field: score",
             "Too many errors encountered. Field: score has type STRING",
@@ -1496,6 +1508,9 @@ def test_format_job_insert_error_ignores_non_list_errors():
             "invalid invalidated value",
         ),
         ("r" * 600, "", "r" * 600 + " value", "r" * 64 + " value"),
+        ("invalid", "", "invalid ::1", "invalid ::1"),
+        ("invalid", "score", "invalid: ::1", "invalid score ::1"),
+        ("invalid", "  ", "invalid value for field", "invalid value for field"),
         (
             "r" * 600,
             "score",
@@ -1517,6 +1532,9 @@ def test_format_job_insert_error_ignores_non_list_errors():
         "leading_word_without_location",
         "partial_word_without_location",
         "long_leading_word_without_location",
+        "leading_colons_after_space",
+        "leading_colons_after_separator_colon",
+        "leading_word_with_blank_location",
         "long_reason",
         "long_location",
     ],
