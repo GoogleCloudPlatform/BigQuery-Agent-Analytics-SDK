@@ -2265,7 +2265,6 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       self,
       session_ids: list[str],
       use_ai_generate: bool = True,
-      failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
   ) -> tuple[list[DecisionPoint], list[Candidate]]:
     """Extracts decision points and candidates from agent traces.
 
@@ -2283,29 +2282,21 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Args:
         session_ids: Sessions to extract decision points from.
         use_ai_generate: Whether to use server-side extraction.
-        failed_spans: Optional list. With *use_ai_generate*, the
-            ``(session_id, span_id)`` of each span whose generation failed
-            is appended to it, once per span. Pass it to
-            ``store_decision_points(..., keep_spans=...)`` so a rebuild keeps
-            those spans' earlier decisions.
 
     Returns:
         A tuple of (decision_points, candidates) lists. The
-        decision-points list also carries ``failed_spans`` (the spans
-        above) and ``extraction_failed`` (True when the whole query
+        decision-points list also carries ``failed_spans`` (the
+        ``(session_id, span_id)`` of each span whose generation failed,
+        once per span) and ``extraction_failed`` (True when the whole query
         failed), so passing it unchanged to ``store_decision_points``
         keeps the stored decisions of the failed spans.
     """
     if use_ai_generate:
-      return self._extract_decisions_via_ai_generate(
-          session_ids, failed_spans=failed_spans
-      )
+      return self._extract_decisions_via_ai_generate(session_ids)
     return self._extract_decisions_for_client(session_ids)
 
   def _extract_decisions_via_ai_generate(
-      self,
-      session_ids: list[str],
-      failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
+      self, session_ids: list[str]
   ) -> tuple[list[DecisionPoint], list[Candidate]]:
     """Server-side decision extraction using AI.GENERATE.
 
@@ -2445,8 +2436,6 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       ]
       kept_ids = {dp.decision_id for dp in all_dps}
       all_candidates = [c for c in all_candidates if c.decision_id in kept_ids]
-      if failed_spans is not None:
-        failed_spans.extend(failed)
     logger.info(
         "AI.GENERATE extracted %d decision points, %d candidates",
         len(all_dps),
@@ -2974,12 +2963,13 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
 
     # Step 3: Decision Semantics (if enabled)
     if include_decisions:
-      failed_spans: list[tuple[str, Optional[str]]] = []
       dps, cands = self.extract_decision_points(
-          session_ids,
-          use_ai_generate=use_ai_generate,
-          failed_spans=failed_spans,
+          session_ids, use_ai_generate=use_ai_generate
       )
+      # Read from the returned list, so a subclass that overrides
+      # extract_decision_points / store_decision_points with their
+      # original signatures still works.
+      failed_spans = list(getattr(dps, "failed_spans", ()))
       results["decision_points_count"] = len(dps)
       # Spans whose extraction failed; their earlier decisions are kept.
       results["decision_spans_failed"] = failed_spans
@@ -2988,9 +2978,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           getattr(dps, "extraction_failed", False)
       )
       if dps or cands:
-        store_ok = self.store_decision_points(
-            dps, cands, keep_spans=failed_spans
-        )
+        store_ok = self.store_decision_points(dps, cands)
         results["decision_points_stored"] = store_ok
       edges_ok = self.create_decision_edges(session_ids)
       results["decision_edges_created"] = edges_ok

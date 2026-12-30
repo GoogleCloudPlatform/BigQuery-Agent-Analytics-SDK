@@ -165,8 +165,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `extract_decision_points` returns carries the failed spans
   (`failed_spans`, plus `extraction_failed` when the whole query failed), so
   passing it straight to `store_decision_points` keeps them too;
-  `store_decision_points` also takes the spans to keep as `keep_spans`, and
-  `extract_decision_points` takes a `failed_spans` list to fill.
+  `store_decision_points` also takes the spans to keep as `keep_spans`.
+  `extract_decision_points` keeps its signature, and `build_context_graph`
+  calls both methods with their original arguments, so subclasses that
+  override them still work.
 
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of

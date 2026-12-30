@@ -2286,12 +2286,9 @@ class TestDecisionSemantics:
     mock_client.query.return_value = mock_job
     mgr = self._make_manager(mock_client)
 
-    failed_spans = []
-    dps, cands = mgr._extract_decisions_via_ai_generate(
-        ["sess-1"], failed_spans=failed_spans
-    )
+    dps, cands = mgr._extract_decisions_via_ai_generate(["sess-1"])
 
-    assert failed_spans == ([("sess-1", "s2")] if s2_failed else [])
+    assert dps.failed_spans == ([("sess-1", "s2")] if s2_failed else [])
     assert (dps, cands) == mgr.extract_decision_points(
         ["sess-1"], use_ai_generate=True
     )
@@ -2545,11 +2542,8 @@ class TestDecisionSemantics:
     )
     fake.replies = [*a_rows, ("sB", self._one_decision("B2"))]
 
-    failed_spans = []
-    dps, cands = mgr.extract_decision_points(
-        ["sess-1"], failed_spans=failed_spans
-    )
-    assert failed_spans == [("sess-1", "sA")]
+    dps, cands = mgr.extract_decision_points(["sess-1"])
+    assert dps.failed_spans == [("sess-1", "sA")]
     assert [dp.decision_id for dp in dps] == ["sess-1:dp:sB:0"]
     assert [c.candidate_id for c in cands] == ["sess-1:dp:sB:0:c:0"]
 
@@ -2772,6 +2766,47 @@ class TestDecisionSemantics:
     assert second["decision_spans_failed"] == []
     assert "decision_points_stored" not in second
     assert self._snapshot(fake) == before
+
+  def test_build_works_with_overrides_that_use_the_original_signatures(self):
+    """A subclass with the original two-argument methods still builds.
+
+    ``build_context_graph`` reads the failed spans from the returned list
+    rather than passing extra arguments, so an override written against
+    the earlier signatures neither breaks nor loses a failed span's rows.
+    """
+    calls = []
+
+    class _Manager(ContextGraphManager):
+
+      def extract_decision_points(self, session_ids, use_ai_generate=True):
+        calls.append("extract")
+        return super().extract_decision_points(session_ids, use_ai_generate)
+
+      def store_decision_points(self, decision_points, candidates):
+        calls.append("store")
+        return super().store_decision_points(decision_points, candidates)
+
+    fake = _SqliteDecisionTables()
+    mgr = _Manager(
+        project_id="test-project",
+        dataset_id="test_dataset",
+        table_id="agent_events",
+        client=fake.client,
+    )
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    first = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert first["decision_points_stored"] is True
+
+    fake.replies = {"sA": "null", "sB": self._one_decision("B2")}
+    second = mgr.build_context_graph(["sess-1"], include_decisions=True)
+
+    assert calls == ["extract", "store", "extract", "store"]
+    assert second["decision_spans_failed"] == [("sess-1", "sA")]
+    assert second["decision_points_stored"] is True
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
 
   def test_extract_decision_points_failure(self):
     mock_client = MagicMock()

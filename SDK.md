@@ -2448,8 +2448,7 @@ cgm.create_decision_edges(session_ids)
 
 If you build or filter the lists yourself, pass the spans to keep as
 `store_decision_points(dps, cands, keep_spans=...)`. Passing `keep_spans=[]`
-replaces every span. `extract_decision_points(..., failed_spans=...)` also
-appends the failed spans to a list you supply.
+replaces every span.
 
 ### Extract Business Entities (BizNodes)
 
