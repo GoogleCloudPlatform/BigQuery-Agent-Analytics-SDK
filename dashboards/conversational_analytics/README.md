@@ -35,9 +35,10 @@ in this directory.
 
 1. In a test project, create an empty `agent_events` table with the
    [standard schema](../../docs/design.md#51-bigquery-table-schema-agent_events).
-   `attributes`, `content`, and `latency_ms` must be `JSON` columns, or the load
-   fails. Then load all of `synthetic_events.jsonl`: some rows fall outside the
-   window on purpose.
+   Before loading, check that `attributes`, `content`, and `latency_ms` are
+   `JSON` columns. The queries read them with `JSON_VALUE`, so some other types
+   can load but make the queries fail. Then load all of
+   `synthetic_events.jsonl`: some rows fall outside the window on purpose.
 2. Give the agent the window in `fixture`: 2026-01-01 up to, but not including,
    2026-01-04, in UTC. For `estimated_cost_by_model`, also give it the prices in
    `synthetic_value`.
