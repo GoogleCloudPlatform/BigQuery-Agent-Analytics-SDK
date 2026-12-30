@@ -217,8 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at `WARNING`, and the delay setting rejects boolean values. The call returns
   `False` if all attempts fail.
 
-- **Import-lock errors for `Concurrent conflicting update`** — when BigQuery
-  reports this error during publish, `EvalBenchRun.materialize()` raises the
+- **Import-lock errors for `Concurrent conflicting update` (#1205, #1212)** —
+  when BigQuery reports this error during publish, `EvalBenchRun.materialize()` raises the
   import-lock `ValueError`. Native imports use the same publish code, and
   native span-label sync includes the import-lock message in its
   synchronization error for the same conflict. View policy updates on unchanged
