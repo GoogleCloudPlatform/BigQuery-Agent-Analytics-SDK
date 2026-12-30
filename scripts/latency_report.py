@@ -447,6 +447,8 @@ def render_summary_table(traces):
 
   lines.append(f"  Sessions: {len(traces)}")
   if latencies:
+    if len(latencies) < len(traces):
+      lines.append(f"  Sessions with measured latency: {len(latencies)}")
     latencies.sort()
     avg = sum(latencies) / len(latencies)
     p50 = latencies[len(latencies) // 2]

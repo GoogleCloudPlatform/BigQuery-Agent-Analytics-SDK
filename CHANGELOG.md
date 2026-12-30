@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rate, and the sessions that say nothing certain. An unfinished check, a
   diagnosis that was not recorded or a changed judge never counts as good news.
   It only reads. See `docs/failure_diagnosis.md`.
+- **Every other issue before and after a fix (#1007)** —
+  `issue_store.issues_after_fix()` compares the share of checked sessions that
+  each issue of an agent affects in two equal periods around a deployment. The
+  fixed issue comes first, and the others are marked `new`, `worse`,
+  `not_worse` or `not_enough_data`. If the check itself changed, the result
+  says that the periods can't be compared. It only reads. See
+  `docs/failure_diagnosis.md`.
 
 - **Status, "not an issue" and the shipped fix on each issue (#1003)** —
   `issue_store.set_issue_status()` marks an issue `open`, `in_progress`,
@@ -154,6 +161,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested too deeply to decode. It now returns `None`, like any other reply
   without usable JSON.
 
+- **A JSON array after prose in a model reply now comes back whole
+  (#1194)** — when a reply had text before a JSON array, such as
+  `Here are the scores: [{...}, {...}]`, `_parse_json_from_text` returned
+  only the array's first object. It now returns the whole array, the same
+  as for a reply that is just the array. Brackets in the prose that end
+  before the first `{`, such as `[1]`, `tool_calls[0]` or `- [ ]`, are
+  skipped, so they can't hide the object after them. A judge reply that is a
+  list rather than an object no longer breaks the judges: `LLMAsJudge`
+  handles it like any other unreadable reply (a score of 0, with the reply
+  as feedback) instead of failing with a `TypeError`, and the
+  `ML.GENERATE_TEXT` batch judge leaves that session unscored instead of
+  raising and sending the whole batch to the API fallback. The same goes
+  for a reply that is a single scalar, such as `1`, `true` or `"correctness"`.
+  This also changes one case that used to be scored: a single verdict
+  wrapped in an array after some text, such as
+  `Here is my evaluation: [{"correctness": 9, "justification": "ok"}]`,
+  used to score 0.9 from the array's first object. It now comes back as the
+  list and is treated like a bare `[{"correctness": 9}]` reply, which was
+  already left unscored (a score of 0 from `LLMAsJudge`). Elsewhere the same
+  reply shape now matches a bare array too: `parse_facet_response` returns a
+  default facet, and `PerformanceEvaluator._judge_scores` raises its
+  "must contain a JSON score object" error, so that rubric is reported as
+  failed.
+- **A judge reply with an unreadable score no longer fails the batch (#1184)** —
+  the `ML.GENERATE_TEXT` judge path read scores with `float()`, so a score
+  that was a word, `null` or an integer too large for a float raised, and
+  the run fell back to judging every session through the Gemini API, while
+  a boolean or NaN was scored (as `0.1` or `nan`). Such a reply is now left
+  unscored, and so is a reply whose JSON holds an integer longer than
+  Python's digit limit, which can't be parsed since #1179.
+  `parse_classifications` in the categorical evaluator also reports a parse
+  error, instead of raising, for an integer longer than Python's digit limit.
+
 - **A `primary_success` of `"false"` no longer counts as a success (#1178)** —
   facet parsing turned the field into a boolean with `bool()`, so the
   string `"false"` (or any other non-empty string or list, or a non-zero
@@ -183,6 +223,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses a fresh job config to avoid duplicate SDK label warnings. Retries log
   at `WARNING`, and the delay setting rejects boolean values. The call returns
   `False` if all attempts fail.
+
+- **Import-lock errors for `Concurrent conflicting update`** — when BigQuery
+  reports this error during publish, `EvalBenchRun.materialize()` raises the
+  import-lock `ValueError`. Native imports use the same publish code, and
+  native span-label sync includes the import-lock message in its
+  synchronization error for the same conflict. The importers surface these
+  errors without retrying the transaction.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or

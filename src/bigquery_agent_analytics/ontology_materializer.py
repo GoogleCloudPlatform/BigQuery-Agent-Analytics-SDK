@@ -161,7 +161,7 @@ def _format_error_entry(entry: dict, message: str) -> str:
       or message.startswith(f"{reason}:")
       or (not location and message.startswith(f"{reason} "))
   ):
-    message = message[len(reason) :].lstrip(": ")
+    message = message[len(reason) :].removeprefix(":").lstrip()
   return " ".join(
       part for part in (reason[:64], location[:128], message) if part
   )
