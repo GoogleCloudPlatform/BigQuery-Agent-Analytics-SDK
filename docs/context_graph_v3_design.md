@@ -898,7 +898,7 @@ The Context Graph is implemented as a standalone module (`~2500 lines`) in the B
 | Class | Responsibility |
 |-------|---------------|
 | `ContextGraphManager` | Main entry point: extraction, cross-links, graph creation, GQL queries, world-change detection, decision semantics |
-| `ContextGraphConfig` | Configuration: endpoint, table names (including decision tables), graph name, extraction prompt |
+| `ContextGraphConfig` | Configuration: endpoint, table names (including decision tables), graph name, extraction prompt, and `publish_retry_delay_seconds` for concurrent writes |
 | `BizNode` | Dataclass representing an extracted business entity |
 | `DecisionPoint` | Dataclass representing a decision point with type, description, and span linkage |
 | `Candidate` | Dataclass representing a candidate with score, status, and rejection rationale |

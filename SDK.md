@@ -1509,10 +1509,11 @@ relevant = ctx_mgr.select_relevant_context(
     current_context_tokens=5000,
 )
 
-# Summarize older context to save tokens
+# Summarize older context to save tokens. The most recent memories are kept
+# in input order, so they stay newest-first here.
 summary, recent = await ctx_mgr.summarize_old_context(
     memories=episodes,
-    preserve_recent=5,
+    preserve_recent=2,
 )
 ```
 
@@ -2393,6 +2394,13 @@ cgm = ContextGraphManager(
 | `client` | `bigquery.Client` | `None` | Injectable BQ client |
 | `location` | `str` | `"US"` | BigQuery location |
 
+`ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
+before the first publish retry after a concurrent update. It defaults to
+60 seconds. The second wait starts at twice that value, and jitter can add
+up to 50% to each wait. A publish blocks for 3 to 4.5 minutes in retry waits
+if it reaches the third attempt with the default setting. Use a smaller value
+to shorten the waits or `0` to retry immediately. The maximum is 300 seconds.
+
 ### End-to-End Pipeline
 
 Build the full Agent Context Graph in one call:
@@ -2407,6 +2415,12 @@ print(f"Extracted {results['biz_nodes_count']} business entities")
 print(f"Cross-links created: {results['cross_links_created']}")
 print(f"Property Graph created: {results['property_graph_created']}")
 ```
+
+`build_context_graph(include_decisions=True)` can run three publishes
+sequentially: cross-links, decision points and candidates (when present), and
+decision edges. Retry waits can add up to 13 minutes 30 seconds with the
+default delay or 67 minutes 30 seconds with the maximum delay. BigQuery job
+time is additional.
 
 ### Extract Business Entities (BizNodes)
 

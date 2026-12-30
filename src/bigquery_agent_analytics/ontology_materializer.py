@@ -99,6 +99,8 @@ class TableStatus:
       insert_status: One of 'inserted' or 'insert_failed'.
       idempotent: True only if cleanup succeeded before insert.
       insert_error: Short reason for an insert failure, or None on success.
+          BigQuery error messages can quote rejected cell values, which may
+          also appear in the propagated ``error_detail`` and ``report_json``.
   """
 
   table_ref: str
@@ -127,6 +129,39 @@ def _single_line(detail: str) -> str:
   return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", detail).split())
 
 
+def _error_message(entry: object) -> str:
+  message = entry.get("message") if isinstance(entry, dict) else None
+  return _single_line(message) if isinstance(message, str) else ""
+
+
+def _is_job_error_summary(message: str) -> bool:
+  # Match whole wrapper sentences: a specific error can quote the same words
+  # from a rejected value.
+  return bool(
+      re.match(
+          r"(?:Error while reading data, error message: )?"
+          r"(?:[\w ]+ encountered too many errors\b"
+          r"|Too many errors encountered\.?\Z)",
+          message,
+      )
+      or re.search(
+          r"(?:^|[.;] )Please look into the errors\[\] collection for more"
+          r" details\.(?: File: [^\s\"']+)?$",
+          message,
+      )
+  )
+
+
+def _format_error_entry(entry: dict, message: str) -> str:
+  reason = _single_line(str(entry.get("reason") or ""))
+  location = _single_line(str(entry.get("location") or ""))
+  if reason and (message == reason or message.startswith(f"{reason}:")):
+    message = message[len(reason) :].lstrip(": ")
+  return " ".join(
+      part for part in (reason[:64], location[:128], message) if part
+  )
+
+
 def _format_insert_error(
     error: Exception | list[dict],
     job: bigquery.LoadJob | bigquery.QueryJob | None = None,
@@ -136,49 +171,36 @@ def _format_insert_error(
     detail = ""
     error_result = getattr(job, "error_result", None)
     errors = getattr(job, "errors", None)
-    if (
-        isinstance(error_result, dict)
-        and error_result
-        and isinstance(errors, list)
-    ):
-      # The client appends these details after the top-level error summary.
+    top_message = _error_message(error_result)
+    if top_message and not _is_job_error_summary(top_message):
+      detail = _format_error_entry(error_result, top_message)
+    elif isinstance(error_result, dict) and isinstance(errors, list):
+      # Look past job summaries for the detail that explains the failure.
       for entry in errors:
-        message = entry.get("message") if isinstance(entry, dict) else None
-        if (
-            isinstance(message, str)
-            and message.strip()
-            and message != error_result.get("message")
-            and "encountered too many errors" not in message
-        ):
-          detail = message
+        message = _error_message(entry)
+        if message and not _is_job_error_summary(message):
+          detail = _format_error_entry(entry, message)
           break
     detail = detail or str(error)
   else:
     # One invalid row stops the rest of the request, and BigQuery reports
     # those rows as "stopped". Prefer the row that caused it.
-    row_errors = [
-        (
-            entry.get("reason"),
-            _single_line(
-                " ".join(
-                    str(entry[key])
-                    for key in ("reason", "location", "message")
-                    if entry.get(key)
-                )
-            ),
-        )
-        for row in error
-        if isinstance(row, dict)
-        for entry in row.get("errors") or ()
-        if isinstance(entry, dict)
-    ]
+    row_errors = []
+    for row in error:
+      entries = row.get("errors") if isinstance(row, dict) else None
+      if not isinstance(entries, (list, tuple)):
+        continue
+      for entry in entries:
+        if isinstance(entry, dict):
+          description = _format_error_entry(entry, _error_message(entry))
+          row_errors.append((entry.get("reason"), description))
     reason = next(
         (
             description
             for code, description in row_errors
             if code != "stopped" and description
         ),
-        row_errors[0][1] if row_errors else "",
+        next((description for _, description in row_errors if description), ""),
     )
     detail = f"{len(error)} row(s) rejected"
     if reason:

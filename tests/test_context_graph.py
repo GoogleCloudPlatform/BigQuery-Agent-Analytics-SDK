@@ -17,6 +17,7 @@
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import logging
 import re
 from unittest.mock import call
 from unittest.mock import MagicMock
@@ -25,6 +26,7 @@ from unittest.mock import patch
 from google.api_core.exceptions import Conflict
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
+from pydantic import ValidationError
 import pytest
 
 from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
@@ -162,20 +164,35 @@ def test_staging_schemas_match_target_ddl():
     ],
 )
 @pytest.mark.parametrize(
-    ("error", "hint"),
+    ("error", "retryable"),
     [
         ("Transaction is aborted due to Concurrent update against table", True),
+        pytest.param(
+            "400 Concurrent conflicting update to DML transaction conflict",
+            True,
+            id="dml-conflict",
+        ),
+        pytest.param(
+            "Concurrent conflicting DML statements exceed the queue limit",
+            False,
+            id="dml-queue-limit",
+        ),
         ("Not found: source table", False),
+        (
+            "Exceeded rate limits: too many table update operations for this table",
+            False,
+        ),
+        ("Exceeded rate limits: too many concurrent queries", False),
     ],
 )
 def test_publish_failure_after_ddl(
-    method, args, ddl_count, error, hint, caplog
+    method, args, ddl_count, error, retryable, caplog
 ):
   client = MagicMock()
   client.load_table_from_json.return_value = _load_job_with_count(1)
   ddl_jobs = []
-  failed_job = MagicMock()
-  failed_job.result.side_effect = RuntimeError(error)
+  failed_jobs = []
+  caplog.set_level("INFO")
 
   def run_query(sql, *, job_config):
     if sql.startswith("CREATE TABLE"):
@@ -186,25 +203,165 @@ def test_publish_failure_after_ddl(
       assert len(ddl_jobs) == ddl_count
       for job in ddl_jobs:
         job.result.assert_called_once()
-      return failed_job
+      job = MagicMock()
+      job.result.side_effect = RuntimeError(error)
+      failed_jobs.append(job)
+      return job
     return MagicMock()
 
   client.query.side_effect = run_query
   mgr = ContextGraphManager("p", "d", client=client)
-  assert getattr(mgr, method)(*args) is False
-  failed_job.result.assert_called_once()
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch(
+          "bigquery_agent_analytics.context_graph.random.uniform",
+          side_effect=[75.0, 150.0],
+      ) as uniform,
+  ):
+    assert getattr(mgr, method)(*args) is False
+
+  attempts = 3 if retryable else 1
+  assert len(failed_jobs) == attempts
+  for job in failed_jobs:
+    job.result.assert_called_once()
+  if retryable:
+    assert uniform.call_args_list == [call(60.0, 90.0), call(120.0, 180.0)]
+    assert sleep.call_args_list == [call(75.0), call(150.0)]
+  else:
+    uniform.assert_not_called()
+    sleep.assert_not_called()
   queries = [query.args[0] for query in client.query.call_args_list]
   assert all(sql.startswith("CREATE TABLE") for sql in queries[:ddl_count])
-  assert len(queries) == ddl_count + 1
+  assert len(queries) == ddl_count + attempts
   sql = queries[-1]
+  assert sql.startswith("BEGIN TRANSACTION;\nBEGIN\n")
   assert sql.index("BEGIN TRANSACTION;") < sql.index("DELETE FROM")
   assert sql.index("DELETE FROM") < sql.index("INSERT INTO")
   assert sql.index("INSERT INTO") < sql.index("COMMIT TRANSACTION;")
   assert "ROLLBACK TRANSACTION;\n  RAISE;" in sql
   assert error in caplog.text
-  assert ("concurrent call changed the same table" in caplog.text) is hint
-  assert ("This call changed no rows" in caplog.text) is hint
-  assert ("retried with backoff" in caplog.text) is hint
+  retry_levels = [
+      record.levelno
+      for record in caplog.records
+      if record.getMessage().startswith("Retrying ")
+  ]
+  assert retry_levels == [logging.WARNING] * (attempts - 1)
+  assert ("concurrent call changed the same table" in caplog.text) is retryable
+  assert ("This call changed no rows" in caplog.text) is retryable
+  assert ("retried with backoff" in caplog.text) is retryable
+  assert ("Gave up after 3 attempts" in caplog.text) is retryable
+
+
+@pytest.mark.parametrize(
+    ("jitter_bound", "expected_delays"),
+    [(min, [2.5, 5.0]), (max, [3.75, 7.5])],
+)
+def test_publish_uses_configured_retry_delay(jitter_bound, expected_delays):
+  client = MagicMock()
+  client.query.return_value.result.side_effect = [
+      None,
+      RuntimeError("Concurrent update against table"),
+      RuntimeError("Concurrent update against table"),
+      None,
+  ]
+  config = ContextGraphConfig(publish_retry_delay_seconds=2.5)
+  mgr = ContextGraphManager("p", "d", config=config, client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch(
+          "bigquery_agent_analytics.context_graph.random.uniform",
+          side_effect=jitter_bound,
+      ),
+  ):
+    assert mgr.create_cross_links(["sess-1"])
+
+  assert sleep.call_args_list == [call(delay) for delay in expected_delays]
+
+
+def test_publish_retry_reuses_staging_until_success():
+  client = MagicMock()
+  load = _load_job_with_count(1)
+  client.load_table_from_json.return_value = load
+  first_job = MagicMock()
+  first_job.result.side_effect = RuntimeError(
+      "Transaction is aborted due to concurrent update against table"
+  )
+  second_job = MagicMock()
+
+  def finish_publish():
+    load.result.assert_called_once()
+    client.delete_table.assert_not_called()
+
+  second_job.result.side_effect = finish_publish
+  jobs = iter([MagicMock(), first_job, second_job])
+  sent_configs = []
+
+  def run_query(sql, *, job_config):
+    # Copied at dispatch time, so a later change to the config is not hidden.
+    sent_configs.append(job_config.to_api_repr())
+    return next(jobs)
+
+  client.query.side_effect = run_query
+  mgr = ContextGraphManager("p", "d", client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch(
+          "bigquery_agent_analytics.context_graph.random.uniform",
+          return_value=75.0,
+      ) as uniform,
+  ):
+    assert (
+        mgr.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")]) is True
+    )
+
+  uniform.assert_called_once_with(60.0, 90.0)
+  sleep.assert_called_once_with(75.0)
+  first_job.result.assert_called_once()
+  second_job.result.assert_called_once()
+  client.load_table_from_json.assert_called_once()
+  _assert_staging_dropped(client)
+  ddl, first_publish, second_publish = client.query.call_args_list
+  assert ddl.args[0].startswith("CREATE TABLE")
+  assert first_publish.args == second_publish.args
+  assert sent_configs[1] == sent_configs[2]
+  (param,) = sent_configs[2]["query"]["queryParameters"]
+  assert param["parameterValue"] == {"arrayValues": [{"value": "sess-1"}]}
+
+
+def test_publish_retry_preserves_sdk_labels_and_parameters(caplog):
+  client = LabeledBigQueryClient(
+      project="p", credentials=AnonymousCredentials()
+  )
+  first_job = MagicMock()
+  first_job.result.side_effect = RuntimeError("Concurrent update against table")
+  config = ContextGraphConfig(publish_retry_delay_seconds=0)
+  mgr = ContextGraphManager("p", "d", config=config, client=client)
+  with (
+      patch("bigquery_agent_analytics.context_graph.time.sleep") as sleep,
+      patch.object(
+          bigquery.Client,
+          "query",
+          side_effect=[MagicMock(), first_job, MagicMock()],
+      ) as query,
+  ):
+    assert mgr.create_cross_links(["sess-1"])
+
+  sleep.assert_called_once_with(0)
+  assert "reserved SDK label keys" not in caplog.text
+  _, first_publish, second_publish = query.call_args_list
+  assert first_publish.args == second_publish.args
+  first_config = first_publish.kwargs["job_config"]
+  second_config = second_publish.kwargs["job_config"]
+  assert first_config is not second_config
+  assert first_config.labels == second_config.labels
+  assert first_config.labels["sdk_feature"] == "context-graph"
+  assert first_config.labels["sdk_surface"] == "python"
+  assert "sdk_version" in first_config.labels
+  expected = bigquery.ArrayQueryParameter("session_ids", "STRING", ["sess-1"])
+  for job_config in (first_config, second_config):
+    assert [p.to_api_repr() for p in job_config.query_parameters] == [
+        expected.to_api_repr()
+    ]
 
 
 @pytest.mark.parametrize(
@@ -414,7 +571,19 @@ class TestContextGraphConfig:
     assert config.cross_links_table == "context_cross_links"
     assert config.graph_name == "agent_context_graph"
     assert config.max_hops == 20
+    assert config.publish_retry_delay_seconds == 60.0
     assert "Product" in config.entity_types
+
+  def test_accepts_maximum_publish_retry_delay(self):
+    config = ContextGraphConfig(publish_retry_delay_seconds=300)
+    assert config.publish_retry_delay_seconds == 300.0
+
+  @pytest.mark.parametrize(
+      "delay", [-1, 300.01, 301, float("nan"), float("inf"), True, False]
+  )
+  def test_rejects_invalid_publish_retry_delay(self, delay):
+    with pytest.raises(ValidationError, match="publish_retry_delay_seconds"):
+      ContextGraphConfig(publish_retry_delay_seconds=delay)
 
   def test_custom_config(self):
     config = ContextGraphConfig(

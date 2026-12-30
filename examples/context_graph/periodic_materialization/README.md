@@ -793,6 +793,10 @@ that look identical from `rows_materialized` alone:
   checking the SA's dataset write perm on the graph dataset
   or schema drift the binding-validate pre-flight missed.
 
+  BigQuery error messages can quote rejected values. Limit access to the
+  window report JSON, the state table's `error_detail` and `report_json`
+  columns, and the job logs.
+
 * **`session_orphaned`** *(only when `--max-session-age-hours`
   is set, issue #180)* — a session's first event landed before
   the configured cutoff but the session never emitted

@@ -90,13 +90,13 @@ from google.cloud import bigquery
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .evalbench import _as_mapping
-from .evalbench import _CONCURRENT_UPDATE_MARKER
 from .evalbench import _derived_import_version
 from .evalbench import _drop_staging_tables
 from .evalbench import _fingerprint_rows
 from .evalbench import _GENERATION_ID_PATTERN
 from .evalbench import _IMPORT_LOCK_ID
 from .evalbench import _import_parameters
+from .evalbench import _is_concurrent_update_error
 from .evalbench import _json_safe
 from .evalbench import _load_staging
 from .evalbench import _LOCK_MISSING_MESSAGE
@@ -1340,7 +1340,7 @@ class NativeAgentEventsRun(EvalBenchRun):
               " (and its policy) stands. Re-run materialize() to decide"
               " from the current binding"
           ) from exc
-        if _CONCURRENT_UPDATE_MARKER in str(exc).lower():
+        if _is_concurrent_update_error(exc):
           raise ValueError(
               "BigQuery cancelled this span-label sync because a concurrent"
               f" import into {lock_ref.rsplit('.', 1)[0]!r} claimed the"

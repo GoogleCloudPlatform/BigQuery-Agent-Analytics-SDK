@@ -321,14 +321,15 @@ both scored:
 ## Track recurring failures
 
 `issue_store` keeps diagnoses in BigQuery and gives a recurring failure an
-ID that stays the same across runs. It adds two tables and a view to the
+ID that stays the same across runs. It adds three tables and a view to the
 client's dataset:
 
 | Name | Holds |
 | --- | --- |
 | `agent_issue_evidence` | one row per recorded diagnosis; rows are only added |
 | `agent_issues` | one row per issue: ID, matching fields, title, definition |
-| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen` and `session_count` |
+| `agent_issue_events` | what you decided about an issue, and its fixes; rows are only added |
+| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen`, `session_count` and `status` |
 
 ```python
 from bigquery_agent_analytics.issue_store import create_issue
@@ -395,7 +396,9 @@ before treating them as one problem.
   title and definition stay as they were. Two calls at the same moment can
   each store a row for one new issue. The view shows only the first.
 - **Tables and view.** Both functions create them when they are missing and
-  never change them. Drop the view to get a newer SDK version's definition.
+  never change them. Drop the view to get a newer SDK version's definition,
+  such as the `status` column. A view holds no rows, so no data is lost, but
+  access that was granted on the view itself has to be granted again.
 - **Text.** With `context_applied=True` the rule's evidence and the judge's
   rationale and quote are not stored, because they can repeat the reference
   answer or private context. `diagnose_failed_session` notes on the
@@ -404,6 +407,105 @@ before treating them as one problem.
   `task`, `rubric` or `checks` hold private details. Otherwise these
   columns can hold customer data. Default titles and definitions use only
   the matching fields; text you pass to `create_issue` is stored as given.
+
+## Record what you decided
+
+An issue that is not a problem should not come back in every list, and a fix
+can only be judged if you know when it reached production. Record both on the
+issue:
+
+```python
+from datetime import datetime, timezone
+
+from bigquery_agent_analytics.issue_store import list_issues
+from bigquery_agent_analytics.issue_store import record_fix
+from bigquery_agent_analytics.issue_store import set_issue_status
+
+set_issue_status(
+    client,
+    issue_id,
+    "in_progress",
+    reason="The page host drops slow requests.",
+    person_name="Ana",  # stored only because it is passed
+)
+record_fix(
+    client,
+    issue_id,
+    url="https://github.com/acme/agent/pull/7",
+    deployment="support-2026-03-02",
+    deployed_at=datetime(2026, 3, 2, 9, 30, tzinfo=timezone.utc),
+    agent_version="2.1",  # if you know it
+)
+for issue in list_issues(client):
+  print(issue.status, issue.session_count, issue.title)
+  fixes = {fix.deployment: fix for fix in issue.fixes}
+```
+
+| `status` | Meaning |
+| --- | --- |
+| `open` | nobody has decided anything yet, or the issue was reopened |
+| `in_progress` | someone is working on it |
+| `resolved` | it is fixed; `decided_by` says whether a `person` or a `production_check` found so |
+| `not_an_issue` | it is not a problem; `list_issues` leaves it out |
+
+Say five sessions match an issue and you mark it `not_an_issue`. Three more
+match the next day. `list_issues(client)` still leaves the issue out, and
+`agent_issues_summary` shows it with 8 sessions. Pass
+`include_not_an_issue=True` to list it too.
+
+**`deployed_at` is when the change reached production, not when it was
+merged.** A change can wait for days between the two, and sessions that fail
+in that time ran without the fix. With the merge time they would look like
+failures of the fix. The SDK can't tell the two apart, so take the time from
+your deployment, not from the pull request. Without `deployed_at` the call is
+refused.
+
+`agent_issue_events` has one row per event:
+
+| Column | Holds |
+| --- | --- |
+| `event_id`, `issue_id`, `event_type` | a hash of the event, its issue, and `status` or `fix` |
+| `status`, `reason`, `decided_by`, `person_name`, `decided_at` | a status event; null for a fix |
+| `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event |
+| `created_at` | when the call that wrote the row was made |
+
+- **Which status counts.** The one with the latest `decided_at`, which
+  defaults to the time of the call. On equal times it is the first of `open`,
+  `in_progress`, `resolved` and `not_an_issue`, regardless of which was stored
+  first. So a tie never hides an issue. To correct a decision, record a later
+  one.
+- **Whose clock.** The time of the call is read from the computer that makes
+  it, not from BigQuery. If the clocks of two computers differ, the earlier of
+  two decisions can count as the latest. Pass `decided_at` from one clock when
+  the order matters.
+- **The same event twice.** An event is the same when all its values are,
+  `decided_at` or `deployed_at` included. Recording it again writes nothing.
+  Two calls at the same moment can each store a row, and it still counts once.
+  Pass `decided_at` if you may repeat a call: without it, each call is a
+  decision of its own.
+- **Several fixes.** An issue can have many, and `deployment` selects one. A
+  second fix of the issue under the same name is refused if any value differs.
+  If two such calls run at the same moment, both can be stored. `list_issues`
+  then shows the one with the earlier `created_at`, which is also the time of
+  the call. One deployment can fix several issues.
+- **A fix does not change the status.** Nothing is closed or reopened for you.
+- **What is refused.** An issue ID that `create_issue` did not store, a blank
+  reason, a status that is not in the table above, a time without a time zone,
+  a time in the future, and a `url` that is not an `https://` or `http://` link
+  with a host.
+- **Names.** `person_name` is never read from credentials. BigQuery's own job
+  history still shows which account ran a query. `reason` is stored as given.
+- **An older view.** If `agent_issues_summary` was created before it had a
+  `status`, both functions log a warning and leave it as it is. `list_issues`
+  doesn't read the view, so it shows the status either way.
+- **What it sends.** `list_issues` only reads, so it needs no right to create
+  tables. It sends one query. If the dataset has no `agent_issue_events` yet,
+  it sends a second one without that table, and every issue is `open` and has
+  no fix. The other two first create what is missing and look up the view's
+  columns, and then send one `INSERT`. If that adds no row, they ask why, and
+  try once more if the issue was created in the meantime.
+  The tables have no partitions, so each query reads the columns it needs in
+  full.
 
 ## Record every checked session
 
@@ -568,7 +670,8 @@ the same figures with the issue IDs.
   ranking, so run it again later. Issues without a failure in the period are
   not listed.
 - **Issues.** A session belongs to the issue of its newest diagnosis, as in
-  `agent_issues_summary`, so it counts for one issue at most.
+  `agent_issues_summary`, so it counts for one issue at most. The status plays
+  no part: issues marked `not_an_issue` are ranked too.
 - **Rejected rows.** `basis` is anything but `observed` or `projected`, or
   `happened` is null.
 - **Unclear rows.** The row fits several diagnosed sessions, such as two

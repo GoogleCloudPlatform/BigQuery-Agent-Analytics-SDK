@@ -531,8 +531,13 @@ def _stub_bq_client(discovered_rows):
   return client
 
 
-@pytest.mark.parametrize("job_kind", ["load", "insert"])
-def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
+@pytest.mark.parametrize(
+    "job_kind, location",
+    [("load", "score"), ("load", None), ("insert", "query")],
+)
+def test_window_reports_specific_bigquery_job_error(
+    fixture_paths, job_kind, location
+):
   ontology_yaml, binding_yaml = fixture_paths
   now = _dt.datetime(2026, 5, 16, 12, tzinfo=_dt.timezone.utc)
   client = _stub_bq_client(
@@ -556,6 +561,17 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
         "JSON parsing error in row starting at position 42: "
         "Could not convert value to integer. Field: score"
     )
+    reason = "invalid"
+    top_error = {"reason": reason, "message": summary}
+    detail_error = {"reason": reason, "message": detail}
+    if location is not None:
+      detail_error["location"] = location
+    errors = [
+        {"reason": reason, "message": summary + " Max bad: 0."},
+        {"reason": reason, "message": "\x00\x1b"},
+        detail_error,
+        {"reason": reason, "message": "Processing aborted"},
+    ]
     job_cls = bigquery.LoadJob
     config = {
         "load": {
@@ -565,20 +581,17 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
         }
     }
   else:
-    summary = (
-        f"Could not insert data from staging table {staging} into target "
-        "table test-proj.test_ds.entity. The types of the columns in the "
-        "source do not match the destination schema. See the errors[] "
-        "collection for the full list of column type mismatches."
-    )
     detail = (
-        "Query column score has type STRING which cannot be inserted into INT64"
+        "Query column 2 has type STRING which cannot be inserted into column"
+        " score, which has type INT64 at [1:1]"
     )
+    reason = "invalidQuery"
+    top_error = {"reason": reason, "location": location, "message": detail}
+    errors = [top_error]
     job_cls = bigquery.QueryJob
     config = {
         "query": {"query": f"INSERT INTO entity SELECT * FROM `{staging}`"}
     }
-  top_error = {"reason": "invalid", "message": summary}
   job = job_cls.from_api_repr(
       {
           "jobReference": {"projectId": "test-proj", "jobId": "failed-job"},
@@ -586,25 +599,15 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
           "status": {
               "state": "DONE",
               "errorResult": top_error,
-              "errors": [
-                  {
-                      "reason": "invalid",
-                      "message": summary + " Max bad: 0."
-                      if job_kind == "load"
-                      else summary,
-                  },
-                  {"reason": "invalid", "location": "score", "message": detail},
-                  {"reason": "invalid", "message": "Processing aborted"},
-              ],
+              "errors": errors,
           },
       },
       bigquery.Client(project="test-proj", credentials=AnonymousCredentials()),
   )
-  with pytest.raises(BadRequest) as exc:
-    job.result()
-  assert str(exc.value).index(detail) >= 500
-
   if job_kind == "load":
+    with pytest.raises(BadRequest) as exc:
+      job.result()
+    assert detail not in str(exc.value)[:500]
     client.load_table_from_json.return_value = job
   else:
     client.load_table_from_json.return_value.output_rows = 2
@@ -653,12 +656,15 @@ def test_window_reports_specific_bigquery_job_error(fixture_paths, job_kind):
     )
 
   (status,) = statuses
-  assert status.insert_error == detail
+  expected = (
+      f"{reason} {location} {detail}" if location else f"{reason} {detail}"
+  )
+  assert status.insert_error == expected
   report = json.loads(json.dumps(result.to_json()))
-  assert report["table_statuses"][status.table_ref]["insert_error"] == detail
+  assert report["table_statuses"][status.table_ref]["insert_error"] == expected
   (failure,) = report["failures"]
   assert failure["error_code"] == "materialization_failed"
-  assert detail in failure["error_detail"]
+  assert expected in failure["error_detail"]
 
 
 def test_merge_table_status_normalizes_empty_insert_errors():
