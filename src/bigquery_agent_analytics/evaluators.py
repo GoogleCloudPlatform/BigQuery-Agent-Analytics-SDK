@@ -22,7 +22,7 @@ import logging
 import math
 import numbers
 import re
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 import warnings
 
 from ._ci_log import escape_log_text
@@ -156,11 +156,30 @@ class LLMAsJudge:
   def __init__(
       self,
       name: str = "llm_judge",
-      criteria: Optional[list[_JudgeCriterion]] = None,
+      criteria: Optional[Iterable[_JudgeCriterion]] = None,
       model: Optional[str] = None,
   ) -> None:
+    """Creates a judge.
+
+    Args:
+        name: Evaluator name.
+        criteria: Criteria to judge. Each needs a different name. The
+            judge keeps its own copy.
+        model: LLM model to use for judging.
+
+    Raises:
+        ValueError: If two criteria have the same name.
+    """
+    # Copy so a generator is read only once and later changes to the
+    # caller's list (or add_criterion here) don't reach the other side.
+    criteria_list = list(criteria) if criteria is not None else []
+    seen: set[str] = set()
+    for criterion in criteria_list:
+      if criterion.name in seen:
+        raise ValueError(f"Duplicate criterion name {criterion.name!r}.")
+      seen.add(criterion.name)
     self.name = name
-    self._criteria: list[_JudgeCriterion] = criteria or []
+    self._criteria: list[_JudgeCriterion] = criteria_list
     self.model = model or DEFAULT_ENDPOINT
 
   @property
@@ -181,19 +200,28 @@ class LLMAsJudge:
   ) -> LLMAsJudge:
     """Adds a custom evaluation criterion.
 
+    The judge's reply should give the score under ``score_key`` as a
+    number from 0 to 10. It is divided by 10 before it is compared with
+    ``threshold``, so a threshold of 0.7 needs a score of at least 7.
+
     Args:
-        name: Criterion name.
+        name: Criterion name. It must differ from the names of the
+            criteria already added, since scores are reported by name.
         prompt_template: Prompt with {trace_text} and
             {final_response} placeholders.
-        score_key: JSON key in LLM response containing score.
+        score_key: JSON key in LLM response containing the score
+            (0-10 scale).
         threshold: Pass/fail threshold (0-1 scale).
 
     Returns:
         Self for chaining.
 
     Raises:
-        ValueError: If threshold is not a finite number in [0.0, 1.0].
+        ValueError: If threshold is not a finite number in [0.0, 1.0],
+            or a criterion with this name was already added.
     """
+    if any(c.name == name for c in self._criteria):
+      raise ValueError(f"Duplicate criterion name {name!r}.")
     validated_threshold = PerformanceEvaluator._validated_threshold(
         threshold, "threshold", unit_interval=True
     )
@@ -280,14 +308,14 @@ class LLMAsJudge:
         return 0.0, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
-      if result and criterion.score_key in result:
+      if isinstance(result, dict) and criterion.score_key in result:
         value = result[criterion.score_key]
         if isinstance(value, bool):
           return 0.0, "Invalid judge score: expected a number from 0 to 10"
         raw = float(value)
         if not math.isfinite(raw) or not 0 <= raw <= 10:
           return 0.0, "Invalid judge score: expected a number from 0 to 10"
-        score = raw / 10.0  # Normalize 1-10 to 0-1
+        score = raw / 10.0  # Normalize 0-10 to 0-1
         justification = result.get("justification", "")
         return score, justification
 

@@ -2935,6 +2935,16 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     3. (Optional) Extract decision points and create decision edges
     4. Create the Property Graph
 
+    With the default ``include_decisions=False``, this publishes cross-links
+    once, with up to 4 minutes 30 seconds of retry waits at the default delay
+    or 22 minutes 30 seconds with the maximum delay.
+    With ``include_decisions=True``, this can run three publishes in
+    sequence: cross-links, decision points and candidates (when present),
+    and decision edges. Retry waits can add up to 13 minutes 30 seconds
+    with the default delay or 67 minutes 30 seconds with the maximum
+    delay. ``ContextGraphConfig.publish_retry_delay_seconds`` sets the
+    base delay for these waits. BigQuery job time is additional.
+
     Args:
         session_ids: Sessions to include.
         graph_name: Override graph name.

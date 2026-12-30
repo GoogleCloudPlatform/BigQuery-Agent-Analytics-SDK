@@ -48,6 +48,13 @@ function assertScopeNoteWraps(css) {
     ["all", /(?!)/],
   ]);
   for (const [, selector, rule] of rules) {
+    const override = [...rule.matchAll(/(?:^|;)\s*([\w-]+)\s*:\s*([^;]+)/g)]
+      .find(([, property, value]) => {
+        const allowed = wrappingValues.get(property.toLowerCase().replace(/^-webkit-(?=flex-)/, ""));
+        return allowed && !allowed.test(value.replace(/!\s*important\s*$/i, "").trim());
+      });
+    if (!override) continue;
+
     // Keep attribute-only compounds and hide escaped selector punctuation.
     let subject = selector.replace(
       /(\\[\s\S])|\[(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\\[\s\S]|[^\]"'\\])*\]/g,
@@ -57,7 +64,7 @@ function assertScopeNoteWraps(css) {
         assert.doesNotMatch(
           escape,
           /^\\[0-9a-f]/i,
-          `${selector.trim()} — the scope-note wrapping check cannot follow hex escapes. Spell out the selector name.`,
+          `${selector.trim()} — the scope-note wrapping check cannot follow hex escapes. Use the unescaped name or, for a class that starts with a digit, an attribute selector such as [class~="2xl"].`,
         );
         return /[\w-]/.test(escape[1]) ? escape[1] : "_";
       },
@@ -80,16 +87,8 @@ function assertScopeNoteWraps(css) {
     }
     // Match the scope note itself and skip pseudo-elements.
     if (/[.#]scope-note(?![\w-])(?:(?!::|:(?:before|after|first-line|first-letter)(?![\w-]))[^,\s>+~])*(?=\s*(?:,|$))/i.test(subject)) {
-      for (const [, property, value] of rule.matchAll(/(?:^|;)\s*([\w-]+)\s*:\s*([^;]+)/g)) {
-        const allowed = wrappingValues.get(property.toLowerCase().replace(/^-webkit-(?=flex-)/, ""));
-        if (allowed) {
-          assert.match(
-            value.replace(/!\s*important\s*$/i, "").trim(),
-            allowed,
-            `${selector.trim()} { ${property}: ${value.trim()} }`,
-          );
-        }
-      }
+      const [, property, value] = override;
+      assert.fail(`${selector.trim()} { ${property}: ${value.trim()} }`);
     }
   }
 }
@@ -125,6 +124,9 @@ test("the scope note CSS guard accepts wrapping rules and rejects wrapping overr
         "div:not(.x\\,y, .scope-note)", '[data-x="\\2e scope-note"]',
         "div:HAS(> .scope-note)", "div:not(\n\t.scope-note\r\n\f)",
       ].map(nowrap),
+      ":is(.scope-note, .other) { color: red; }",
+      ".\\31 0px { color: red; }",
+      ":is(.scope-note, .other) { white-space: normal; }",
       ".scope-note { color: red; WHITE-SPACE : NORMAL ! IMPORTANT }",
       ".scope-note { white-space: pre-wrap; white-space: pre-line; white-space: break-spaces; }",
       ".scope-note { text-wrap: wrap; text-wrap: balance; text-wrap: pretty; text-wrap: stable; text-wrap-mode: wrap; }",
@@ -167,6 +169,7 @@ test("the scope note CSS guard accepts wrapping rules and rejects wrapping overr
       ".scope-note { color: red; text-wrap: nowrap; }",
       ".scope-note { text-wrap-mode: nowrap; }",
       ".scope-note { flex-wrap: nowrap; }",
+      ".scope-note { white-space: normal; flex-wrap: nowrap; }",
       ".scope-note { flex-flow: row nowrap; }",
       ".scope-note { flex-flow: nowrap column; }",
       ".scope-note { -webkit-flex-wrap: nowrap ! important; }",
@@ -186,9 +189,19 @@ test("the scope note CSS guard accepts wrapping rules and rejects wrapping overr
       else assert.throws(() => assertScopeNoteWraps(css), assert.AssertionError, css);
     }
   }
+  for (const declarations of ["white-space: normal; flex-wrap: nowrap;", "flex-wrap: nowrap; white-space: nowrap;"]) {
+    assert.throws(() => assertScopeNoteWraps(`.scope-note { ${declarations} }`), {
+      name: "AssertionError",
+      message: ".scope-note { flex-wrap: nowrap }",
+    });
+  }
   assert.throws(() => assertScopeNoteWraps(nowrap(".brand:not(:has(.scope-note))")), {
     name: "AssertionError",
     message: /\.brand:not\(:has\(\.scope-note\)\).*Target the intended elements directly with a class\./,
+  });
+  assert.throws(() => assertScopeNoteWraps(nowrap(".\\32 xl")), {
+    name: "AssertionError",
+    message: /cannot follow hex escapes\. Use the unescaped name or, for a class that starts with a digit, an attribute selector such as \[class~="2xl"\]\./,
   });
 });
 

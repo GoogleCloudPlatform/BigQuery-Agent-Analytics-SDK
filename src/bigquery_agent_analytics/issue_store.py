@@ -39,6 +39,9 @@ business results, such as lost orders, and only reads (#1009).
 issue, and the change that fixed it, to ``agent_issue_events`` (#1003). The
 summary view shows each issue's current status, and ``list_issues`` leaves out
 the issues marked ``not_an_issue`` unless asked.
+
+``issues_after_fix`` compares each issue's share of the checked sessions
+before and after the deployment of a fix, and only reads (#1007).
 """
 
 from __future__ import annotations
@@ -46,11 +49,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
+from fractions import Fraction
 import hashlib
 from importlib import metadata
 import json
 import logging
+import math
 import re
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -135,6 +141,11 @@ _ISSUE_STATUSES = (
 DECIDED_BY_PERSON = "person"
 DECIDED_BY_PRODUCTION_CHECK = "production_check"
 _DECIDERS = (DECIDED_BY_PERSON, DECIDED_BY_PRODUCTION_CHECK)
+
+MARK_NOT_ENOUGH_DATA = "not_enough_data"
+MARK_NEW = "new"
+MARK_WORSE = "worse"
+MARK_NOT_WORSE = "not_worse"
 
 _MATCH_RESULTS = {
     MATCH_MATCHABLE: RESULT_FAILED_CLEAR,
@@ -664,6 +675,103 @@ FROM ranked_checks
 WHERE check_rank = 1
 """
 
+# Another judge can be the reason that a session is excluded, so its versions
+# count too. COUNT skips nulls: a session that passed has no judge and no
+# categories. An unnamed version of the rules or the SDK counts as one.
+#
+# Diagnoses can be older than the table of checks, so without a check ``is_new``
+# goes by the failure time. With a check that is no longer ``failed_clear``, the
+# session is not one of the issue, here as in the counts.
+_AFTER_FIX_SQL = f"""\
+{_RANKED_CTES},
+agent_checks AS (
+  SELECT
+    COLLATE(identity_key, '') AS identity_key,
+    COLLATE(result, '') AS result,
+    COLLATE(taxonomy_version, '') AS taxonomy_version,
+    COLLATE(rules_version, '') AS rules_version,
+    COLLATE(judge_id, '') AS judge_id,
+    COLLATE(sdk_version, '') AS sdk_version,
+    session_time
+  FROM `{{project}}.{{dataset}}.agent_checked_sessions`
+  WHERE COLLATE(root_agent_name, '') = @root_agent_name
+),
+checked AS (
+  SELECT *, session_time >= @deployed_at AS is_after
+  FROM agent_checks
+  WHERE session_time >= @period_start AND session_time < @period_end
+),
+totals AS (
+  SELECT
+    COUNT(
+      CASE
+        WHEN NOT is_after AND result IN ('passed', 'failed_clear') THEN 1
+      END
+    ) AS checked_before,
+    COUNT(
+      CASE WHEN is_after AND result IN ('passed', 'failed_clear') THEN 1 END
+    ) AS checked_after,
+    COUNT(CASE WHEN NOT is_after AND result = 'failed_unclear' THEN 1 END)
+      AS unclear_before,
+    COUNT(CASE WHEN is_after AND result = 'failed_unclear' THEN 1 END)
+      AS unclear_after,
+    COUNT(CASE WHEN NOT is_after AND result = 'not_finished' THEN 1 END)
+      AS not_finished_before,
+    COUNT(CASE WHEN is_after AND result = 'not_finished' THEN 1 END)
+      AS not_finished_after
+  FROM checked
+),
+versions AS (
+  SELECT
+    COUNT(DISTINCT taxonomy_version) AS taxonomy_version,
+    COUNT(DISTINCT COALESCE(rules_version, '')) AS rules_version,
+    COUNT(DISTINCT judge_id) AS judge_id,
+    COUNT(DISTINCT COALESCE(sdk_version, '')) AS sdk_version
+  FROM checked
+  WHERE result != 'not_finished'
+),
+issue_counts AS (
+  SELECT
+    issues.issue_id,
+    issues.title,
+    MIN(
+      CASE
+        WHEN newest.result IS NULL THEN evidence.failure_time
+        WHEN newest.result = 'failed_clear' THEN newest.session_time
+      END
+    ) >= @deployed_at AS is_new,
+    COUNT(CASE WHEN NOT checked.is_after THEN 1 END) AS affected_before,
+    COUNT(CASE WHEN checked.is_after THEN 1 END) AS affected_after,
+    COUNT(
+      CASE
+        WHEN checked.is_after AND evidence.failure_time < @deployed_at THEN 1
+      END
+    ) AS prior_failure_sessions
+  FROM ranked_issues AS issues
+  LEFT JOIN ranked_evidence AS evidence
+{_EVIDENCE_OF_ISSUE}
+  LEFT JOIN agent_checks AS newest
+    ON newest.identity_key = evidence.identity_key
+  LEFT JOIN checked
+    ON checked.identity_key = evidence.identity_key
+    AND checked.result = 'failed_clear'
+  WHERE issues.issue_rank = 1
+    AND issues.root_agent_name = @root_agent_name
+  GROUP BY issues.issue_id, issues.title
+)
+SELECT *
+FROM issue_counts
+CROSS JOIN totals
+CROSS JOIN versions
+"""
+
+_CHECK_VERSIONS = (
+    "taxonomy_version",
+    "rules_version",
+    "judge_id",
+    "sdk_version",
+)
+
 # The view reads all three tables, so it comes last.
 _ISSUE_OBJECTS = (_EVIDENCE_DDL, _ISSUES_DDL, _EVENTS_DDL, _SUMMARY_VIEW_SQL)
 _CHECK_OBJECTS = (_CHECKS_DDL, _CHECKED_SESSIONS_VIEW_SQL)
@@ -974,6 +1082,121 @@ class ListedIssue:
   last_seen: Optional[datetime]
   session_count: int
   fixes: tuple[IssueFix, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckedPeriod:
+  """The checked sessions of one agent on one side of a deployment.
+
+  Attributes:
+    start: the first moment of the period.
+    end: the first moment after it.
+    checked_sessions: those with the result ``passed`` or ``failed_clear``,
+      which every rate is out of.
+    unclear_sessions: those that failed with an unclear cause.
+    not_finished_sessions: those that failed and whose check did not finish.
+  """
+
+  start: datetime
+  end: datetime
+  checked_sessions: int
+  unclear_sessions: int
+  not_finished_sessions: int
+
+
+@dataclasses.dataclass(frozen=True)
+class IssueChange:
+  """One issue before and after a deployment.
+
+  Attributes:
+    issue_id: the issue's ID in ``agent_issues``.
+    title: its title.
+    affected_before: its sessions among the checked ones before.
+    affected_after: its sessions among the checked ones after.
+    prior_failure_sessions: those of ``affected_after`` that failed before the
+      deployment. They stay in the rate.
+    rate_before: percent of the checked sessions before. None when there are
+      none.
+    rate_after: the same after.
+    change: ``rate_after`` minus ``rate_before``, in percentage points. None
+      when either is.
+    mark: see ``issues_after_fix``. None for the fixed issue, and when the
+      periods can't be compared.
+  """
+
+  issue_id: str
+  title: str
+  affected_before: int
+  affected_after: int
+  prior_failure_sessions: int
+  rate_before: Optional[float]
+  rate_after: Optional[float]
+  change: Optional[float]
+  mark: Optional[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class IssuesAfterFix:
+  """The issues of one agent before and after a fix of one of them.
+
+  Attributes:
+    deployment: the name of the fix's deployment.
+    before: the period that ends with the deployment.
+    after: the period of the same length that starts with it.
+    fixed: the fixed issue.
+    others: every other issue of the agent, the largest increase first.
+    changed_versions: what was not the same for all checks of both periods:
+      ``taxonomy_version``, ``rules_version``, ``judge_id`` or
+      ``sdk_version``. If there is any, the periods can't be compared.
+  """
+
+  deployment: str
+  before: CheckedPeriod
+  after: CheckedPeriod
+  fixed: IssueChange
+  others: tuple[IssueChange, ...]
+  changed_versions: tuple[str, ...]
+
+  def summary(self) -> str:
+    """The comparison as text."""
+    lines = [f"Issues after the fix in {self.deployment!r}"]
+    for name, period in (("Before", self.before), ("After", self.after)):
+      lines.append(
+          f"{name}: from {_utc(period.start)} until before"
+          f" {_utc(period.end)}, {period.checked_sessions} checked,"
+          f" {period.unclear_sessions} unclear,"
+          f" {period.not_finished_sessions} not finished"
+      )
+    if self.changed_versions:
+      lines.append(
+          "The periods can't be compared. Not the same for all checks: "
+          + ", ".join(self.changed_versions)
+      )
+    for issue in (self.fixed, *self.others):
+      place = "fixed" if issue is self.fixed else issue.mark or "-"
+      sides = [
+          f"{affected} of {period.checked_sessions}"
+          + ("" if rate is None else f" ({rate:.1f}%)")
+          for affected, period, rate in (
+              (issue.affected_before, self.before, issue.rate_before),
+              (issue.affected_after, self.after, issue.rate_after),
+          )
+      ]
+      change = "" if issue.change is None else f", {issue.change:+.2f} points"
+      prior = (
+          f", {issue.prior_failure_sessions} of the sessions after it had"
+          " already failed before the deployment"
+          if issue.prior_failure_sessions
+          else ""
+      )
+      lines.append(
+          f"{place}: {issue.title}: {' -> '.join(sides)}{change}{prior}"
+      )
+    lines.append(
+        "After the fix does not mean because of it. Traffic may have changed"
+        " too."
+    )
+    return "\n".join(lines)
 
 
 def record_diagnoses(
@@ -1415,6 +1638,171 @@ def rank_issues_by_outcome(
   )
 
 
+def issues_after_fix(
+    client: Client,
+    issue_id: str,
+    deployment: str,
+    window_days: float = 7,
+    *,
+    min_sessions: int = 20,
+    min_increase: float = 1,
+) -> IssuesAfterFix:
+  """Compare every issue of an agent before and after a fix of one of them.
+
+  The two periods have the same length and meet at the fix's ``deployed_at``.
+  A session is in the period in which it ended. See
+  ``docs/failure_diagnosis.md``.
+
+  A rate is the share of an issue's sessions among those with the result
+  ``passed`` or ``failed_clear`` in ``agent_checked_sessions``. The other issues
+  get the first mark that applies:
+
+  * ``not_enough_data``: a period has fewer than ``min_sessions`` of them
+  * ``new``: it affects sessions after the deployment, and none of its known
+    sessions ended before it
+  * ``worse``: its rate rose by at least ``min_increase`` percentage points
+  * ``not_worse``: everything else
+
+  This sends the queries of ``list_issues`` and one more, and writes nothing.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    issue_id: the fixed issue.
+    deployment: the name that ``record_fix`` was given.
+    window_days: the length of each period. If less time has passed since the
+      deployment, both have that length.
+    min_sessions: see ``not_enough_data``.
+    min_increase: see ``worse``.
+
+  Raises:
+    ValueError: the issue does not exist or has no fix with this deployment,
+      an ID or name is blank, or a number is not finite and above 0.
+      ``min_sessions`` must be whole.
+
+  Errors of BigQuery are raised as the client's own exceptions.
+  """
+  if not _is_name(issue_id):
+    raise ValueError("issue_id must be the ID that create_issue returned")
+  if not _is_name(deployment):
+    raise ValueError("deployment must be a non-blank name")
+  for name, value, kinds in (
+      ("window_days", window_days, (int, float)),
+      ("min_sessions", min_sessions, int),
+      ("min_increase", min_increase, (int, float)),
+  ):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, kinds)
+        or not 0 < value < math.inf
+    ):
+      kind = "whole" if kinds is int else "finite"
+      raise ValueError(f"{name} must be a {kind} number above 0")
+  # A longer window than timedelta can hold is cut to the time that has passed.
+  window = timedelta(days=min(window_days, timedelta.max.days))
+  listed = {
+      issue.issue_id: issue
+      for issue in list_issues(client, include_not_an_issue=True)
+  }
+  if issue_id not in listed:
+    raise ValueError(
+        f"issue {issue_id!r} does not exist; pass the ID that create_issue"
+        " returned"
+    )
+  fixes = {fix.deployment: fix for fix in listed[issue_id].fixes}
+  if deployment not in fixes:
+    raise ValueError(
+        f"issue {issue_id} has no fix with the deployment {deployment!r};"
+        " record it with record_fix"
+    )
+  deployed_at = fixes[deployment].deployed_at
+  # The clock that recorded the fix can be ahead of this one.
+  elapsed = max(datetime.now(timezone.utc) - deployed_at, timedelta(0))
+  length = min(window, elapsed)
+  start, end = deployed_at - length, deployed_at + length
+  job = _run(
+      client,
+      _AFTER_FIX_SQL,
+      [
+          bigquery.ScalarQueryParameter(
+              "root_agent_name", "STRING", listed[issue_id].root_agent_name
+          ),
+          bigquery.ScalarQueryParameter("period_start", "TIMESTAMP", start),
+          bigquery.ScalarQueryParameter(
+              "deployed_at", "TIMESTAMP", deployed_at
+          ),
+          bigquery.ScalarQueryParameter("period_end", "TIMESTAMP", end),
+      ],
+  )
+  rows = list(job.result())
+  # Every row has the same totals and versions, and the fixed issue has a row.
+  totals = rows[0]
+  before, after = (
+      CheckedPeriod(
+          start=first,
+          end=last,
+          checked_sessions=totals[f"checked_{side}"],
+          unclear_sessions=totals[f"unclear_{side}"],
+          not_finished_sessions=totals[f"not_finished_{side}"],
+      )
+      for side, first, last in (
+          ("before", start, deployed_at),
+          ("after", deployed_at, end),
+      )
+  )
+  changed = tuple(name for name in _CHECK_VERSIONS if totals[name] > 1)
+  enough = min(before.checked_sessions, after.checked_sessions) >= min_sessions
+  fixed, others = None, []
+  for row in rows:
+    # Exact: in floats, equal changes can differ and be sorted by that. Only
+    # the results are made floats, because a limit such as 0.8 is one too.
+    rates = [
+        Fraction(100 * affected, period.checked_sessions)
+        if period.checked_sessions
+        else None
+        for affected, period in (
+            (row["affected_before"], before),
+            (row["affected_after"], after),
+        )
+    ]
+    change = None if None in rates else rates[1] - rates[0]
+    rate_before, rate_after, points = (
+        None if x is None else float(x) for x in (*rates, change)
+    )
+    if row["issue_id"] == issue_id or changed:
+      mark = None
+    elif not enough:
+      mark = MARK_NOT_ENOUGH_DATA
+    elif row["affected_after"] and row["is_new"]:
+      mark = MARK_NEW
+    elif points >= min_increase:
+      mark = MARK_WORSE
+    else:
+      mark = MARK_NOT_WORSE
+    issue = IssueChange(
+        issue_id=row["issue_id"],
+        title=row["title"],
+        affected_before=row["affected_before"],
+        affected_after=row["affected_after"],
+        prior_failure_sessions=row["prior_failure_sessions"],
+        rate_before=rate_before,
+        rate_after=rate_after,
+        change=points,
+        mark=mark,
+    )
+    if issue.issue_id == issue_id:
+      fixed = issue
+    else:
+      others.append((-(change or 0), issue.issue_id, issue))
+  return IssuesAfterFix(
+      deployment=deployment,
+      before=before,
+      after=after,
+      fixed=fixed,
+      others=tuple(issue for *_, issue in sorted(others)),
+      changed_versions=changed,
+  )
+
+
 def _append_event(
     client: Client,
     now: datetime,
@@ -1514,10 +1902,17 @@ def _is_events_table_missing(
 def _warn_of_old_summary(client: Client) -> None:
   """Say so when an earlier version created the view without a status.
 
-  The view is not replaced, because its definition may have been edited.
+  The view is not replaced, because its definition may have been edited. The
+  event does not depend on the view, so a failed look at it is only logged.
   """
   view = f"{client.project_id}.{client.dataset_id}.{SUMMARY_VIEW}"
-  columns = {field.name for field in client.bq_client.get_table(view).schema}
+  try:
+    columns = {field.name for field in client.bq_client.get_table(view).schema}
+  except gcp_exceptions.GoogleAPIError as error:
+    logger.warning(
+        "Could not check the columns of the view %s: %s", view, error
+    )
+    return
   if "status" not in columns:
     logger.warning(
         "The view %s was created by an earlier version and has no status"
@@ -1709,7 +2104,7 @@ def _past(name: str, value: Any, now: datetime) -> datetime:
     raise TypeError(f"{name} must be a datetime")
   if value.utcoffset() is None:
     raise ValueError(f"{name} must have a time zone")
-  value = value.astimezone(timezone.utc)
+  value = _in_utc(value)
   if value > now:
     raise ValueError(f"{name} must not be in the future")
   return value
@@ -1971,5 +2366,14 @@ def _session_time(facts: SessionFacts) -> Optional[datetime]:
   return max((time for time in times if time is not None), default=None)
 
 
+def _in_utc(value: datetime) -> datetime:
+  """The time in UTC, to the microsecond, as BigQuery keeps it.
+
+  A pandas ``Timestamp`` is a datetime that can also hold nanoseconds.
+  """
+  value = value.astimezone(timezone.utc)
+  return datetime.combine(value.date(), value.time(), timezone.utc)
+
+
 def _utc(value: datetime) -> str:
-  return value.astimezone(timezone.utc).isoformat()
+  return _in_utc(value).isoformat()
