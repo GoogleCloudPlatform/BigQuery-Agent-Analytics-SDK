@@ -14,6 +14,7 @@
 """Offline tests for portable failure evidence."""
 
 import dataclasses
+import decimal
 import json
 import re
 
@@ -444,6 +445,26 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("1e3", "Total...1e3"),
         (1000, "Total 1E3"),
         (500, "order_id,amount\n1001,500"),
+        (500, "row 500,200 ok"),
+        (500, "500,123 total"),
+        (500, "500,100 rows"),
+        (101, "order_id,amount\n101,500 USD"),
+        (101, "ids 101,205,333 matched"),
+        (425, "col,val 425,100 items"),
+        (500, "500,100 mm"),
+        ("order_id,amount\n101,500", "Order ID 101"),
+        ("order_id,amount\n101,500", "Expected 500"),
+        ("day,rain\n.75,100", "Expected 100"),
+        ("5,000", "Paid Rs.5,000"),
+        (".75", ".75,100 units"),
+        (".75", "100,.75,200"),
+        (".75", "WHERE x IN (100,.75,200)"),
+        (".75", '"v":[100,.75,200]'),
+        ("5,000", "WHERE x IN (100,5,000,200)"),
+        ("5,000", '"v":[100,5,000,200]'),
+        ("5,000", "5,000,100"),
+        ("123,456", "values 101,123,456,789"),
+        ("$5,000", "Paid 5,000.00"),
         (425.5, '"payments":[100,425.50]'),
         (300, "day,rain 1,300"),
         (300, "SUBSTR(note,1,300)"),
@@ -466,6 +487,15 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         (0.5, 'Observed ".5"'),
         (0.5, "Observed '.5'"),
         (500, 'Field "total".500'),
+        (500, 'Field "a(1)".500'),
+        (500, "Field 'a)'.500"),
+        (500, 'Field "a%".500'),
+        (500, "Total (approx).500"),
+        (500, "Field “total”.500"),
+        (500, "Item#.500"),
+        (500, "Ref§.500"),
+        (500, "Note!.500"),
+        (500, "Note?.500"),
         (500, "Field 'total'.500"),
         ("Answer:42.5", "Observed 42.50"),
         ("42.5, then stop", "Observed 42.50"),
@@ -514,6 +544,18 @@ def test_private_amount_after_punctuation(reference, quote):
         ("$1,234.50", "Paid 1,234.50", "Check 234.50"),
         ("5,000 mm", "Read 5,000 entries", "Read 5 files"),
         ("5 mm", "Read 5.0 mm", "Read 5,000 mm"),
+        ("5 mm", "Read 5.0 mm", "Read 5,000 mm."),
+        ("5 mm", "Read 5.0 mm", "Read 5,000 mm today"),
+        ("day,rain\n.75,100", "Expected 0.75", "Check 75 rows"),
+        ({"total": "1,234.50"}, "Paid 1,234.5", "Step 1 failed"),
+        ({"total": "1,234.50"}, "Paid 1,234.5", "Check 234.50"),
+        ("Paid 5,000", "Paid 5,000.00", "Read 5 files"),
+        ("Paid Rs.5,000", "Total 5,000", "Read 5 files"),
+        ('day,rain\nMon,"5,000"', "Total 5,000", "Read 5 files"),
+        ("Measured 5,000 mm", "Read 5,000 mm", "Read 5 files"),
+        ("Paid 5,000.00", "Total 5,000", "Check 0 errors"),
+        ("id_1,234", "Check id_1,234", "Check 234 rows"),
+        ("Range 1,000-2,000", "Range 1,000-2,000", "Step 1 failed"),
     ],
 )
 def test_decimal_and_grouped_answers_do_not_supply_fragments(
@@ -526,6 +568,25 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
   assert packet["issue"]["title"] == "withheld"
   assert packet["fix"]["test_steps"] == other
   assert amount not in md and other in md
+
+
+def test_bare_reference_takes_precedence_over_unit():
+  example = _example(reference_answer="5 mm", context={"value": 5})
+  title = "Read 5,000 mm today"
+  raw, md = build_evidence_packet([example], title=title)
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert title not in md
+
+
+def test_leading_dot_overflow_with_untrapped_invalid_operation():
+  amount = ".5e99999999999999999999"
+  with decimal.localcontext() as ctx:
+    ctx.traps[decimal.InvalidOperation] = False
+    raw, md = build_evidence_packet(
+        [_example(reference_answer=f"${amount}")], title=f"Paid {amount}"
+    )
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert amount not in md
 
 
 def test_json_escape_digits_do_not_count_as_amounts():

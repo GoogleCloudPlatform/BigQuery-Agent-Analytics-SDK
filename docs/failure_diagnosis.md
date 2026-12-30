@@ -240,13 +240,19 @@ check can withhold a field that repeats the same amount in a different
 context. A leading dot at the start of a value makes `.75` match `0.75`.
 After an abbreviation or a dot leader, `руб.500` and `Total...500`
 match `500`. Quotes and mathematical symbols can introduce fractions.
-After a slash or currency symbol the check considers both readings.
+After a slash, currency symbol or a marker such as `#` the check considers
+both readings.
 
-The check compares comma-separated fields individually, including the
-first column, which can hide an unrelated row number. Three-digit groups
-are ambiguous. A standalone private `1,234.50` matches `1,234.5` but
-does not supply `1`, `234.50` or `1234.50` as separate amounts. A trailing
-unit can also indicate grouping, so `5 mm` leaves `5,000 mm` visible.
+In quotes, the check compares comma-separated fields individually, even
+in `500,100 rows`. This can hide an unrelated row number. A private `5 mm`
+leaves `Read 5,000 mm today` visible because the unit matches. A separate
+private `5` still hides that quote.
+
+Three-digit groups are ambiguous. In private prose and JSON, `1,234.50`
+matches `1,234.5` but does not supply `1`, `234.50` or `1234.50` as separate
+amounts. A CSV header such as `order_id,amount` identifies `101,500` as
+two fields. A quote can also repeat a grouped amount inside a longer list,
+so a private `5,000` hides `100,5,000,200`.
 
 Versions with multiple dots, IPv4 addresses, dotted dates and hexadecimal
 values match as whole tokens. For ordinary decimals, the private input
