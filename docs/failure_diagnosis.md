@@ -562,6 +562,82 @@ record it: the newer result replaces it.
 - **Table and view.** Each call creates them when they are missing and never
   changes them. Pass many sessions in one call rather than one at a time.
 
+## Compare issues before and after a fix
+
+A fix can solve one problem and feed another. `issues_after_fix` compares
+every issue of the agent before and after the deployment that you recorded
+with `record_fix`. It writes nothing.
+
+**Record both the check and the diagnosis of a failed session**, with
+`record_checked_sessions` and `record_diagnoses`. With the check alone, the
+session is checked but affects no issue. With the diagnosis alone, it is not
+counted. If you diagnose a session again, record both again.
+
+In this made-up example, 50 sessions were checked in the week before the
+deployment and 100 in the week after:
+
+```python
+from bigquery_agent_analytics.issue_store import issues_after_fix
+
+result = issues_after_fix(client, issue_id, "support-2026-03-02")
+print(result.summary())
+```
+
+```text
+Issues after the fix in 'support-2026-03-02'
+Before: from 2026-02-23T09:30:00+00:00 until before 2026-03-02T09:30:00+00:00, 50 checked, 2 unclear, 0 not finished
+After: from 2026-03-02T09:30:00+00:00 until before 2026-03-09T09:30:00+00:00, 100 checked, 3 unclear, 0 not finished
+fixed: Fetch gives up: 10 of 50 (20.0%) -> 0 of 100 (0.0%), -20.00 points
+worse: Search finds nothing: 1 of 50 (2.0%) -> 6 of 100 (6.0%), +4.00 points
+not_worse: Order tool times out: 2 of 50 (4.0%) -> 4 of 100 (4.0%), +0.00 points
+After the fix does not mean because of it. Traffic may have changed too.
+```
+
+The affected sessions fell from 13 to 10, and still one issue grew.
+
+| Mark | The first that applies |
+| --- | --- |
+| `not_enough_data` | fewer than 20 checked sessions in either period (`min_sessions`) |
+| `new` | it affects sessions after the deployment, and none of its known sessions ended before it |
+| `worse` | its rate rose by at least one percentage point (`min_increase`) |
+| `not_worse` | everything else |
+
+The two limits are starting values and have not been tested on real traffic.
+With 20 sessions, a single one is five points.
+
+- **Periods.** Seven days on each side (`window_days`). If less time has
+  passed since the deployment, both periods are that short.
+- **Which side.** `session_time` decides, for every count. A session that
+  failed before the deployment and ended after it counts as after, so a fixed
+  issue can look as if it still happened. This matters most soon after a
+  deployment, when both periods are short. `prior_failure_sessions` has the
+  number of these sessions for each issue, and the text shows it when there
+  are any. They stay in the rate and don't change the mark.
+- **When it failed.** The time of the step that the session's newest diagnosis
+  blames, or of the run's last row if it blames none. The second can be later
+  than the failure itself, so the number can be too low.
+- **Rates.** Out of the sessions whose newest check is `passed` or
+  `failed_clear`. All others are in no rate. The numbers of `failed_unclear`
+  and `not_finished` are shown for each period. A new kind of failure
+  often shows up as unclear first. Many unfinished checks can make every rate
+  look better than it is.
+- **What `new` can miss.** Only a session's newest diagnosis counts. If a
+  session failed before the deployment, went on and was diagnosed again after
+  it, the earlier failure is not counted, so an old issue can be marked `new`.
+  The same happens if the earlier failures were never recorded.
+- **Which issues.** All issues of the same root agent, also those marked
+  `not_an_issue`. A clear failure that has no issue yet is in the checked
+  sessions but in no line.
+- **Order.** The fixed issue first, then the largest increase. Equal changes
+  are sorted by issue ID.
+- **Periods that can't be compared.** If `rules_version`, `judge_id`,
+  `taxonomy_version` or `sdk_version` is not the same for all finished checks
+  of both periods, the result names it in `changed_versions` and gives no
+  marks. The versions are those of the recorded checks, excluded sessions
+  included. An unnamed `rules_version` differs from a named one. To compare
+  anyway, check and diagnose the sessions of both periods again with one
+  setup.
+
 ## Rank issues by business result
 
 The failure that happens most often is not always the one that matters most.
