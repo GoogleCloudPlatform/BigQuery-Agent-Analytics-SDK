@@ -1196,6 +1196,56 @@ class TestAIGenerateJudge:
     assert report.passed_sessions == 0
     assert report.aggregate_scores == aggregate
 
+  def test_legacy_judge_leaves_a_non_object_reply_unscored(self):
+    # A reply that parses to a list or a scalar holds no scores. It is left unscored
+    # instead of raising and sending the whole batch to the API fallback.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {
+            "session_id": "s1",
+            "evaluation": 'Here are the scores: [{"correctness": 1}]',
+            "gen_status": "",
+        },
+        {
+            "session_id": "s2",
+            "evaluation": "I cannot score this session, see step [2].",
+            "gen_status": "",
+        },
+        {"session_id": "s3", "evaluation": '["correctness"]', "gen_status": ""},
+        {"session_id": "s4", "evaluation": "1", "gen_status": ""},
+        {"session_id": "s5", "evaluation": "true", "gen_status": ""},
+        {
+            "session_id": "s6",
+            "evaluation": '"correctness"',
+            "gen_status": "",
+        },
+        {
+            "session_id": "s7",
+            "evaluation": '{"correctness": 9}',
+            "gen_status": "",
+        },
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(
+        client, "_api_judge", side_effect=AssertionError("API fallback")
+    ):
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    assert report.details["execution_mode"] == "ml_generate_text"
+    by_id = {s.session_id: s for s in report.session_scores}
+    for sid in ("s1", "s2", "s3", "s4", "s5", "s6"):
+      assert by_id[sid].scores == {}
+      assert by_id[sid].passed is False
+    assert by_id["s7"].scores == {"correctness": 0.9}
+    assert report.aggregate_scores == {"correctness": 0.9}
+
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""
     mock_bq = _mock_bq_client()

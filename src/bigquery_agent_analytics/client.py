@@ -3315,8 +3315,8 @@ class Client:
       eval_text = row.get("evaluation", "")
       parsed = _parse_json_from_text(eval_text or "")
       if not isinstance(parsed, dict):
-        # A reply that is valid JSON but not an object ([9], 9, true) has
-        # no scores to read.
+        # A reply that is valid JSON but not an object ([9], 9, true, a list)
+        # has no scores to read.
         parsed = None
 
       scores: dict[str, float] = {}

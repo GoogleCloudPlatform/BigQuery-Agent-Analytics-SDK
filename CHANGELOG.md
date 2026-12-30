@@ -163,6 +163,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own reply: a field in one criterion's reply that names another criterion
   no longer fills in a missing score or overwrites a real one.
 
+- **A JSON array after prose in a model reply now comes back whole
+  (#1194)** — when a reply had text before a JSON array, such as
+  `Here are the scores: [{...}, {...}]`, `_parse_json_from_text` returned
+  only the array's first object. It now returns the whole array, the same
+  as for a reply that is just the array. Brackets in the prose that end
+  before the first `{`, such as `[1]`, `tool_calls[0]` or `- [ ]`, are
+  skipped, so they can't hide the object after them. A judge reply that is a
+  list rather than an object no longer breaks the judges: `LLMAsJudge`
+  handles it like any other unreadable reply (a score of 0, with the reply
+  as feedback) instead of failing with a `TypeError`, and the
+  `ML.GENERATE_TEXT` batch judge leaves that session unscored instead of
+  raising and sending the whole batch to the API fallback. The same goes
+  for a reply that is a single scalar, such as `1`, `true` or `"correctness"`.
+  This also changes one case that used to be scored: a single verdict
+  wrapped in an array after some text, such as
+  `Here is my evaluation: [{"correctness": 9, "justification": "ok"}]`,
+  used to score 0.9 from the array's first object. It now comes back as the
+  list and is treated like a bare `[{"correctness": 9}]` reply, which was
+  already left unscored (a score of 0 from `LLMAsJudge`). Elsewhere the same
+  reply shape now matches a bare array too: `parse_facet_response` returns a
+  default facet, and `PerformanceEvaluator._judge_scores` raises its
+  "must contain a JSON score object" error, so that rubric is reported as
+  failed.
 - **A judge reply with an unreadable score no longer fails the batch (#1184)** —
   the `ML.GENERATE_TEXT` judge path read scores with `float()`, so a score
   that was a word, `null` or an integer too large for a float raised, and
