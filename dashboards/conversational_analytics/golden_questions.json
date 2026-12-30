@@ -40,7 +40,7 @@
     "prompt_completion_tokens": "prompt_token_count + candidates_token_count. Excludes thinking tokens. For streams, takes the largest reading per call, which assumes chunks report cumulative counts, not deltas.",
     "thinking_tokens": "thoughts_token_count: tokens the model used for reasoning. Reported separately and never part of prompt_completion_tokens.",
     "provider_total_tokens": "The provider's own total_token_count. It can include thinking tokens, so it may be larger than prompt_completion_tokens.",
-    "missing_token_count": "A call that did not report every count needed for the total. Its usage is unknown and must be shown as missing, not as 0.",
+    "missing_token_count": "A call that did not report every count needed for the total. Its usage is unknown and must be shown as missing, not as 0. A producer that logs 0 when usage is absent cannot be told apart from a real 0.",
     "estimated_cost": "Prompt and completion tokens multiplied by prices the caller supplies, in USD. Not a bill: it leaves out thinking tokens, cached-token discounts, and other charges."
   },
   "questions": [
@@ -71,9 +71,9 @@
         ],
         "rows": [
           [
-            36,
+            37,
             6,
-            16.67
+            16.22
           ]
         ]
       }
@@ -188,7 +188,7 @@
         "error_event"
       ],
       "extra_parameters": [],
-      "result_semantics": "One row per UTC day in the window, including days with no events. First and last days can be partial.",
+      "result_semantics": "One row per UTC day in the window, including days with no events. Counts error events, not failed calls: one failed call can log more than one. First and last days can be partial.",
       "sql": [
         "WITH days AS (",
         "  SELECT day",
@@ -228,7 +228,7 @@
           ],
           [
             "2026-01-03",
-            13,
+            14,
             4
           ]
         ]
@@ -650,7 +650,7 @@
         {
           "name": "prices",
           "type": "ARRAY<STRUCT<model STRING, input_usd_per_million FLOAT64, output_usd_per_million FLOAT64>>",
-          "description": "USD prices per million tokens, at most one entry per model. 0 means free. Entries with a missing or negative price, or for '(unknown)', are ignored.",
+          "description": "USD prices per million tokens, at most one entry per model. 0 means free. Entries with a missing, negative, or infinite price, or for '(unknown)', are ignored.",
           "synthetic_value": [
             {
               "model": "alpha",
@@ -722,6 +722,8 @@
         "LEFT JOIN UNNEST(@prices) AS price",
         "  ON price.model = usage.model AND usage.model != '(unknown)'",
         "  AND price.input_usd_per_million >= 0 AND price.output_usd_per_million >= 0",
+        "  AND NOT IS_INF(price.input_usd_per_million)",
+        "  AND NOT IS_INF(price.output_usd_per_million)",
         "ORDER BY estimated_cost_usd DESC, usage.model"
       ],
       "expected": {

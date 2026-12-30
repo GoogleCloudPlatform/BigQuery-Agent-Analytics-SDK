@@ -34,6 +34,11 @@ each session once, with its newest result.
 
 ``rank_issues_by_outcome`` joins the issues to a table of the caller's own
 business results, such as lost orders, and only reads (#1009).
+
+``set_issue_status`` and ``record_fix`` append what people decided about an
+issue, and the change that fixed it, to ``agent_issue_events`` (#1003). The
+summary view shows each issue's current status, and ``list_issues`` leaves out
+the issues marked ``not_an_issue`` unless asked.
 """
 
 from __future__ import annotations
@@ -46,8 +51,11 @@ import hashlib
 from importlib import metadata
 import json
 import logging
+import re
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
+from google.api_core import exceptions as gcp_exceptions
 from google.cloud import bigquery
 
 from ._telemetry import with_sdk_labels
@@ -83,6 +91,7 @@ ISSUES_TABLE = "agent_issues"
 SUMMARY_VIEW = "agent_issues_summary"
 CHECKS_TABLE = "agent_session_checks"
 CHECKED_SESSIONS_VIEW = "agent_checked_sessions"
+EVENTS_TABLE = "agent_issue_events"
 
 MATCH_MATCHABLE = "matchable"
 MATCH_WAITING = "waiting"
@@ -107,6 +116,25 @@ RESULT_FAILED_CLEAR = "failed_clear"
 RESULT_FAILED_UNCLEAR = "failed_unclear"
 RESULT_EXCLUDED = "excluded"
 RESULT_NOT_FINISHED = "not_finished"
+
+EVENT_STATUS = "status"
+EVENT_FIX = "fix"
+
+ISSUE_OPEN = "open"
+ISSUE_IN_PROGRESS = "in_progress"
+ISSUE_RESOLVED = "resolved"
+ISSUE_NOT_AN_ISSUE = "not_an_issue"
+_ISSUE_STATUSES = (
+    ISSUE_OPEN,
+    ISSUE_IN_PROGRESS,
+    ISSUE_RESOLVED,
+    ISSUE_NOT_AN_ISSUE,
+)
+
+# Who decided that an issue is resolved.
+DECIDED_BY_PERSON = "person"
+DECIDED_BY_PRODUCTION_CHECK = "production_check"
+_DECIDERS = (DECIDED_BY_PERSON, DECIDED_BY_PRODUCTION_CHECK)
 
 _MATCH_RESULTS = {
     MATCH_MATCHABLE: RESULT_FAILED_CLEAR,
@@ -181,6 +209,26 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issues` (
 )
 """
 
+# A status event has ``decided_at`` and a fix has ``deployed_at``. The columns
+# of the other kind are null.
+_EVENTS_DDL = """\
+CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_events` (
+  event_id STRING,
+  issue_id STRING,
+  event_type STRING,
+  status STRING,
+  reason STRING,
+  decided_by STRING,
+  person_name STRING,
+  decided_at TIMESTAMP,
+  change_url STRING,
+  deployment STRING,
+  deployed_at TIMESTAMP,
+  agent_version STRING,
+  created_at TIMESTAMP
+)
+"""
+
 # A session's newest diagnosis is picked over all its rows, before the
 # matchable ones are kept: a session diagnosed again as waiting or excluded
 # leaves the issue. Two writers can both insert a new issue, so only one row
@@ -236,9 +284,30 @@ _EVIDENCE_OF_ISSUE = """\
   AND evidence.tool_status = issues.tool_status
   AND COALESCE(evidence.tool, '') = COALESCE(issues.tool, '')"""
 
-_SUMMARY_VIEW_SQL = f"""\
-CREATE VIEW IF NOT EXISTS `{{project}}.{{dataset}}.agent_issues_summary` AS
-{_RANKED_CTES}
+# One row per issue, so that its events can't multiply its sessions. On equal
+# times the status that comes first in this list counts: a tie never hides an
+# issue, and nothing depends on which row was stored first or stored twice.
+_RANKED_STATUSES_CTE = """\
+ranked_statuses AS (
+  SELECT
+    COLLATE(issue_id, '') AS issue_id,
+    COLLATE(status, '') AS status,
+    ROW_NUMBER() OVER (
+      PARTITION BY COLLATE(issue_id, '')
+      ORDER BY
+        decided_at DESC,
+        CASE COLLATE(status, '')
+          WHEN 'open' THEN 1
+          WHEN 'in_progress' THEN 2
+          WHEN 'resolved' THEN 3
+          ELSE 4
+        END
+    ) AS status_rank
+  FROM `{project}.{dataset}.agent_issue_events`
+  WHERE COLLATE(event_type, '') = 'status'
+)"""
+
+_SUMMARY_SELECT = f"""\
 SELECT
   issues.issue_id,
   issues.title,
@@ -251,10 +320,14 @@ SELECT
   issues.created_at,
   MIN(evidence.failure_time) AS first_seen,
   MAX(evidence.failure_time) AS last_seen,
-  COUNT(evidence.identity_key) AS session_count
+  COUNT(evidence.identity_key) AS session_count,
+  COALESCE(statuses.status, 'open') AS status
 FROM ranked_issues AS issues
 LEFT JOIN ranked_evidence AS evidence
 {_EVIDENCE_OF_ISSUE}
+LEFT JOIN ranked_statuses AS statuses
+  ON statuses.issue_id = issues.issue_id
+  AND statuses.status_rank = 1
 WHERE issues.issue_rank = 1
 GROUP BY
   issues.issue_id,
@@ -265,8 +338,82 @@ GROUP BY
   issues.rule_id,
   issues.tool_status,
   issues.tool,
-  issues.created_at
+  issues.created_at,
+  statuses.status
 """
+
+_SUMMARY_VIEW_SQL = f"""\
+CREATE VIEW IF NOT EXISTS `{{project}}.{{dataset}}.agent_issues_summary` AS
+{_RANKED_CTES},
+{_RANKED_STATUSES_CTE}
+{_SUMMARY_SELECT}"""
+
+# Two writers can both store a fix under one deployment name, so only the first
+# is kept, whichever change it links to.
+_RANKED_FIXES_CTE = """\
+ranked_fixes AS (
+  SELECT
+    COLLATE(issue_id, '') AS issue_id,
+    COLLATE(change_url, '') AS change_url,
+    COLLATE(deployment, '') AS deployment,
+    deployed_at,
+    COLLATE(agent_version, '') AS agent_version,
+    ROW_NUMBER() OVER (
+      PARTITION BY COLLATE(issue_id, ''), COLLATE(deployment, '')
+      ORDER BY created_at, COLLATE(event_id, '')
+    ) AS fix_rank
+  FROM `{project}.{dataset}.agent_issue_events`
+  WHERE COLLATE(event_type, '') = 'fix'
+)"""
+
+# These stand in for the two parts above when there is no events table. Their
+# issue ID is null, which matches no issue, so each issue is open and has no
+# fix. The types are those of the table.
+_NO_EVENTS_CTES = """\
+ranked_statuses AS (
+  SELECT
+    CAST(NULL AS STRING) AS issue_id,
+    CAST(NULL AS STRING) AS status,
+    1 AS status_rank
+),
+ranked_fixes AS (
+  SELECT
+    CAST(NULL AS STRING) AS issue_id,
+    CAST(NULL AS STRING) AS change_url,
+    CAST(NULL AS STRING) AS deployment,
+    CAST(NULL AS TIMESTAMP) AS deployed_at,
+    CAST(NULL AS STRING) AS agent_version,
+    1 AS fix_rank
+)"""
+
+# This does not read the view, which an earlier version may have created
+# without a status.
+_LISTED_SELECT = f"""\
+summary AS (
+{_SUMMARY_SELECT})
+SELECT
+  summary.*,
+  fixes.change_url,
+  fixes.deployment,
+  fixes.deployed_at,
+  fixes.agent_version
+FROM summary
+LEFT JOIN ranked_fixes AS fixes
+  ON fixes.issue_id = summary.issue_id
+  AND fixes.fix_rank = 1
+WHERE @include_not_an_issue OR summary.status != 'not_an_issue'
+"""
+
+_LIST_ISSUES_SQL = f"""\
+{_RANKED_CTES},
+{_RANKED_STATUSES_CTE},
+{_RANKED_FIXES_CTE},
+{_LISTED_SELECT}"""
+
+_LIST_WITHOUT_EVENTS_SQL = f"""\
+{_RANKED_CTES},
+{_NO_EVENTS_CTES},
+{_LISTED_SELECT}"""
 
 # Outcome rows have no experiment or labels, so one row can fit several
 # sessions. It is compared with every diagnosed session, whatever its issue
@@ -517,7 +664,8 @@ FROM ranked_checks
 WHERE check_rank = 1
 """
 
-_ISSUE_OBJECTS = (_EVIDENCE_DDL, _ISSUES_DDL, _SUMMARY_VIEW_SQL)
+# The view reads all three tables, so it comes last.
+_ISSUE_OBJECTS = (_EVIDENCE_DDL, _ISSUES_DDL, _EVENTS_DDL, _SUMMARY_VIEW_SQL)
 _CHECK_OBJECTS = (_CHECKS_DDL, _CHECKED_SESSIONS_VIEW_SQL)
 
 _INSERT_ISSUE_SQL = """\
@@ -533,6 +681,51 @@ WHERE NOT EXISTS (
   SELECT 1 FROM `{project}.{dataset}.agent_issues`
   WHERE issue_id = @issue_id
 )
+"""
+
+# A deployment names one fix of an issue. A status event has no deployment,
+# and a comparison with null is never true.
+_INSERT_EVENT_SQL = """\
+INSERT INTO `{project}.{dataset}.agent_issue_events` (
+  event_id, issue_id, event_type, status, reason, decided_by, person_name,
+  decided_at, change_url, deployment, deployed_at, agent_version, created_at
+)
+SELECT
+  @event_id, @issue_id, @event_type, @status, @reason, @decided_by,
+  @person_name, @decided_at, @change_url, @deployment, @deployed_at,
+  @agent_version, @created_at
+FROM (SELECT 1 AS one_row)
+WHERE EXISTS (
+  SELECT 1 FROM `{project}.{dataset}.agent_issues`
+  WHERE COLLATE(issue_id, '') = @issue_id
+)
+AND NOT EXISTS (
+  SELECT 1 FROM `{project}.{dataset}.agent_issue_events`
+  WHERE COLLATE(event_id, '') = @event_id
+    OR (
+      COLLATE(issue_id, '') = @issue_id
+      AND COLLATE(deployment, '') = @deployment
+    )
+)
+"""
+
+# Asked only when the insert above did not say that it wrote a row.
+_STORED_SQL = """\
+SELECT
+  (
+    SELECT COUNT(*) FROM `{project}.{dataset}.agent_issues`
+    WHERE COLLATE(issue_id, '') = @issue_id
+  ) AS issue_rows,
+  (
+    SELECT COUNT(*) FROM `{project}.{dataset}.agent_issue_events`
+    WHERE COLLATE(event_id, '') = @event_id
+  ) AS event_rows,
+  (
+    SELECT COUNT(*) FROM `{project}.{dataset}.agent_issue_events`
+    WHERE COLLATE(event_type, '') = 'fix'
+      AND COLLATE(issue_id, '') = @issue_id
+      AND COLLATE(deployment, '') = @deployment
+  ) AS deployment_rows
 """
 
 
@@ -747,6 +940,42 @@ class OutcomeRanking:
     return "\n".join(lines)
 
 
+@dataclasses.dataclass(frozen=True)
+class IssueFix:
+  """One change that was meant to fix an issue.
+
+  ``deployment`` is unique among the fixes of an issue, so it selects one.
+  """
+
+  url: str
+  deployment: str
+  deployed_at: datetime
+  agent_version: Optional[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class ListedIssue:
+  """One issue, as in ``agent_issues_summary``, with its fixes.
+
+  ``tool`` is None when the failure is not on a tool call. ``first_seen`` and
+  ``last_seen`` are None when no session matches. ``fixes`` are sorted by
+  ``deployed_at``, then by deployment name.
+  """
+
+  issue_id: str
+  title: str
+  definition: str
+  root_agent_name: str
+  failure_category: str
+  rule_id: str
+  tool: Optional[str]
+  status: str
+  first_seen: Optional[datetime]
+  last_seen: Optional[datetime]
+  session_count: int
+  fixes: tuple[IssueFix, ...]
+
+
 def record_diagnoses(
     client: Client, sessions: Sequence[DiagnosedSession]
 ) -> tuple[RecordedDiagnosis, ...]:
@@ -883,6 +1112,212 @@ def create_issue(
   return issue_id
 
 
+def set_issue_status(
+    client: Client,
+    issue_id: str,
+    status: str,
+    *,
+    reason: str,
+    decided_by: Optional[str] = None,
+    decided_at: Optional[datetime] = None,
+    person_name: Optional[str] = None,
+) -> None:
+  """Append a status event to ``agent_issue_events``.
+
+  The issue's status is that of its latest ``decided_at``. On equal times it
+  is the first of ``open``, ``in_progress``, ``resolved`` and
+  ``not_an_issue``, so a tie never hides an issue.
+
+  An event with the same issue, values and ``decided_at`` as a stored one
+  writes nothing. Pass ``decided_at`` if you may repeat the call: without it
+  each call is a decision of its own, at the time of this computer's clock.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    issue_id: the ID that ``create_issue`` returned.
+    status: ``open``, ``in_progress``, ``resolved`` or ``not_an_issue``.
+    reason: why. It is stored as given.
+    decided_by: ``person`` or ``production_check``. Required for
+      ``resolved``, and only allowed there.
+    decided_at: when it was decided, with a time zone. Defaults to now.
+    person_name: who decided it. It is stored only if it is passed, and never
+      read from credentials.
+
+  Raises:
+    TypeError: ``decided_at`` is not a datetime.
+    ValueError: a value is not one of those above or is blank, ``decided_at``
+      has no time zone or is in the future, or the issue does not exist.
+    RuntimeError: BigQuery stored nothing, twice, and there is no reason for
+      it in the tables. The call can be repeated.
+
+  Errors of BigQuery are raised as the client's own exceptions.
+  """
+  if status not in _ISSUE_STATUSES:
+    raise ValueError(f"status {status!r} is not one of {_ISSUE_STATUSES!r}")
+  if not _is_name(reason):
+    raise ValueError("reason must be non-blank text")
+  if status == ISSUE_RESOLVED:
+    if decided_by not in _DECIDERS:
+      raise ValueError(
+          f"a resolved issue needs decided_by, one of {_DECIDERS!r}"
+      )
+  elif decided_by is not None:
+    raise ValueError("decided_by is only for the status 'resolved'")
+  if person_name is not None:
+    if not _is_name(person_name):
+      raise ValueError("person_name must be non-blank text or None")
+    if decided_by == DECIDED_BY_PRODUCTION_CHECK:
+      raise ValueError("a production check has no person_name")
+  now = datetime.now(timezone.utc)
+  _append_event(
+      client,
+      now,
+      issue_id=issue_id,
+      event_type=EVENT_STATUS,
+      status=status,
+      reason=reason,
+      decided_by=decided_by,
+      person_name=person_name,
+      decided_at=(
+          now if decided_at is None else _past("decided_at", decided_at, now)
+      ),
+  )
+
+
+def record_fix(
+    client: Client,
+    issue_id: str,
+    *,
+    url: str,
+    deployment: str,
+    deployed_at: Optional[datetime] = None,
+    agent_version: Optional[str] = None,
+) -> None:
+  """Append a fix that reached production to ``agent_issue_events``.
+
+  This does not change the issue's status. Recording the same fix again
+  writes nothing.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    issue_id: the ID that ``create_issue`` returned.
+    url: a link to the change, starting with ``https://`` or ``http://`` and
+      a host.
+    deployment: your name for the deployment. It selects this fix among those
+      of the issue, so another fix of the issue can't have it.
+    deployed_at: required: when the change reached production, with a time
+      zone. That is not when it was merged, and the SDK can't tell the two
+      apart.
+    agent_version: the version of the agent that was deployed, if known.
+
+  Raises:
+    TypeError: ``deployed_at`` is not a datetime.
+    ValueError: ``deployed_at`` is missing, has no time zone or is in the
+      future, another value is blank or not a link, the issue does not exist,
+      or its deployment of that name has other values.
+    RuntimeError: BigQuery stored nothing, twice, and there is no reason for
+      it in the tables. The call can be repeated.
+
+  Errors of BigQuery are raised as the client's own exceptions.
+  """
+  if deployed_at is None:
+    raise ValueError(
+        "deployed_at is required: the time the change reached production, not"
+        " the time it was merged"
+    )
+  if not _is_link(url):
+    raise ValueError(
+        "url must be a link that starts with https:// or http:// and names a"
+        " host"
+    )
+  if not _is_name(deployment):
+    raise ValueError("deployment must be a non-blank name")
+  if agent_version is not None and not _is_name(agent_version):
+    raise ValueError("agent_version must be non-blank text or None")
+  now = datetime.now(timezone.utc)
+  _append_event(
+      client,
+      now,
+      issue_id=issue_id,
+      event_type=EVENT_FIX,
+      change_url=url,
+      deployment=deployment,
+      deployed_at=_past("deployed_at", deployed_at, now),
+      agent_version=agent_version,
+  )
+
+
+def list_issues(
+    client: Client, *, include_not_an_issue: bool = False
+) -> tuple[ListedIssue, ...]:
+  """The issues with their status, sessions and fixes, most sessions first.
+
+  Issues marked ``not_an_issue`` are left out unless
+  ``include_not_an_issue`` is true. ``agent_issues_summary`` always has them.
+  Equal counts are sorted by issue ID.
+
+  This only reads. It sends one query. If BigQuery answers that
+  ``agent_issue_events`` is missing, as in a dataset whose issues are older
+  than that table, it sends a second one without it: every issue is ``open``
+  and has no fix. It creates no table: ``record_diagnoses`` and
+  ``create_issue`` do.
+
+  Errors of BigQuery are raised as the client's own exceptions.
+  """
+  if not isinstance(include_not_an_issue, bool):
+    raise TypeError("include_not_an_issue must be True or False")
+  parameters = [
+      bigquery.ScalarQueryParameter(
+          "include_not_an_issue", "BOOL", include_not_an_issue
+      )
+  ]
+  try:
+    job = _run(client, _LIST_ISSUES_SQL, parameters)
+  except gcp_exceptions.NotFound as error:
+    if not _is_events_table_missing(client, error):
+      raise
+    job = _run(client, _LIST_WITHOUT_EVENTS_SQL, parameters)
+  # An issue has one row per fix, or one row without a fix.
+  issues, fixes = {}, {}
+  for row in job.result():
+    issue_id = row["issue_id"]
+    issues[issue_id] = row
+    found = fixes.setdefault(issue_id, [])
+    if row["deployment"] is not None:
+      found.append(
+          IssueFix(
+              url=row["change_url"],
+              deployment=row["deployment"],
+              deployed_at=row["deployed_at"],
+              agent_version=row["agent_version"],
+          )
+      )
+  listed = [
+      ListedIssue(
+          issue_id=issue_id,
+          title=row["title"],
+          definition=row["definition"],
+          root_agent_name=row["root_agent_name"],
+          failure_category=row["failure_category"],
+          rule_id=row["rule_id"],
+          tool=row["tool"],
+          status=row["status"],
+          first_seen=row["first_seen"],
+          last_seen=row["last_seen"],
+          session_count=row["session_count"],
+          fixes=tuple(
+              sorted(
+                  fixes[issue_id],
+                  key=lambda fix: (fix.deployed_at, fix.deployment),
+              )
+          ),
+      )
+      for issue_id, row in issues.items()
+  ]
+  listed.sort(key=lambda issue: (-issue.session_count, issue.issue_id))
+  return tuple(listed)
+
+
 def rank_issues_by_outcome(
     client: Client,
     outcomes_table: str,
@@ -901,6 +1336,8 @@ def rank_issues_by_outcome(
   whenever they happened, so a result that arrives later changes the ranking
   of an earlier period. Equal counts are sorted by issue ID. Issues without
   a failed session in the period are not listed.
+
+  Issues marked ``not_an_issue`` are ranked too.
 
   This sends one query and writes nothing. It does not create the issue
   tables either: ``record_diagnoses`` and ``create_issue`` do.
@@ -976,6 +1413,118 @@ def rank_issues_by_outcome(
       rejected_rows=found[0]["rejected_rows"] if found else 0,
       unclear_rows=found[0]["unclear_rows"] if found else 0,
   )
+
+
+def _append_event(
+    client: Client,
+    now: datetime,
+    *,
+    issue_id: str,
+    event_type: str,
+    decided_at: Optional[datetime] = None,
+    deployed_at: Optional[datetime] = None,
+    **texts: Optional[str],
+) -> None:
+  """Store one event, unless it is stored already.
+
+  Two calls at the same moment can each store a row. The queries that read
+  events count them once.
+  """
+  if not _is_name(issue_id):
+    raise ValueError("issue_id must be the ID that create_issue returned")
+  strings = {
+      "issue_id": issue_id,
+      "event_type": event_type,
+      **{
+          name: texts.get(name)
+          for name in (
+              "status",
+              "reason",
+              "decided_by",
+              "person_name",
+              "change_url",
+              "deployment",
+              "agent_version",
+          )
+      },
+  }
+  times = {"decided_at": decided_at, "deployed_at": deployed_at}
+  # The time the row is written is not part of the event, so a repeated call
+  # has the same ID.
+  event_id = _hash(
+      {**strings, **{name: time and _utc(time) for name, time in times.items()}}
+  )
+  parameters = [
+      bigquery.ScalarQueryParameter(name, "STRING", value)
+      for name, value in {"event_id": event_id, **strings}.items()
+  ] + [
+      bigquery.ScalarQueryParameter(name, "TIMESTAMP", value)
+      for name, value in {**times, "created_at": now}.items()
+  ]
+  _create_objects(client, _ISSUE_OBJECTS)
+  _warn_of_old_summary(client)
+  asked = [
+      bigquery.ScalarQueryParameter("event_id", "STRING", event_id),
+      bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id),
+      bigquery.ScalarQueryParameter(
+          "deployment", "STRING", strings["deployment"]
+      ),
+  ]
+  # create_issue can store the issue between the two statements. Nothing then
+  # speaks against the event any more, so it is inserted once more.
+  for _ in range(2):
+    job = _run(client, _INSERT_EVENT_SQL, parameters)
+    # None says nothing about the row, so the tables are asked, as for 0.
+    if job.num_dml_affected_rows:
+      return
+    (stored,) = _run(client, _STORED_SQL, asked).result()
+    if not stored["issue_rows"]:
+      raise ValueError(
+          f"issue {issue_id!r} does not exist; pass the ID that create_issue"
+          " returned"
+      )
+    if stored["event_rows"]:
+      logger.info("Event %s is stored; it is not added again.", event_id)
+      return
+    if event_type == EVENT_FIX and stored["deployment_rows"]:
+      raise ValueError(
+          f"issue {issue_id} already has another fix with the deployment"
+          f" {strings['deployment']!r}; give this one a name of its own"
+      )
+  raise RuntimeError(
+      f"BigQuery did not store the {event_type} event of issue {issue_id};"
+      " repeat the call with the same values"
+  )
+
+
+def _is_events_table_missing(
+    client: Client, error: gcp_exceptions.NotFound
+) -> bool:
+  """Whether the error names this dataset's events table as the missing one.
+
+  BigQuery writes ``Table project:dataset.table was not found``. The name
+  alone is not enough: a project or a dataset can contain it, and some
+  versions of the client add the whole query to the message.
+  """
+  project, dataset = re.escape(client.project_id), re.escape(client.dataset_id)
+  table = rf"{project}[:.]{dataset}\.{EVENTS_TABLE}"
+  return bool(re.search(rf"\bTable {table} was not found\b", str(error)))
+
+
+def _warn_of_old_summary(client: Client) -> None:
+  """Say so when an earlier version created the view without a status.
+
+  The view is not replaced, because its definition may have been edited.
+  """
+  view = f"{client.project_id}.{client.dataset_id}.{SUMMARY_VIEW}"
+  columns = {field.name for field in client.bq_client.get_table(view).schema}
+  if "status" not in columns:
+    logger.warning(
+        "The view %s was created by an earlier version and has no status"
+        " column. Drop it, and the next call creates the new one; a view holds"
+        " no rows. list_issues shows the status either way.",
+        view,
+    )
 
 
 def _outcomes_path(client: Client, table: str) -> str:
@@ -1089,6 +1638,18 @@ def _is_name(value: Any) -> bool:
   return isinstance(value, str) and bool(value.strip())
 
 
+def _is_link(value: Any) -> bool:
+  if not _is_name(value) or not value.startswith(("https://", "http://")):
+    return False
+  try:
+    host = urlsplit(value).hostname
+  except ValueError:  # As for a bracket that is not closed.
+    return False
+  # urlsplit drops a tab or a line break, so the text itself is looked at.
+  authority = re.split(r"[/?#]", value.split("://", 1)[1], maxsplit=1)[0]
+  return bool(host) and not re.search(r"\s", authority)
+
+
 def _issue_id(fields: MatchingFields) -> str:
   return _hash(list(dataclasses.astuple(fields)))
 
@@ -1140,6 +1701,18 @@ def _time_or_now(name: str, value: Any, now: datetime) -> str:
   if value.utcoffset() is None:
     raise ValueError(f"{name} must have a time zone")
   return _utc(value)
+
+
+def _past(name: str, value: Any, now: datetime) -> datetime:
+  """The time in UTC. One in the future would outrank every later event."""
+  if not isinstance(value, datetime):
+    raise TypeError(f"{name} must be a datetime")
+  if value.utcoffset() is None:
+    raise ValueError(f"{name} must have a time zone")
+  value = value.astimezone(timezone.utc)
+  if value > now:
+    raise ValueError(f"{name} must not be in the future")
+  return value
 
 
 def _evidence_row(
