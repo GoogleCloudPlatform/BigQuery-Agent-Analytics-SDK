@@ -1441,25 +1441,29 @@ This eliminates JSON parsing fragility — BigQuery returns typed columns direct
 
 ### 8.3 JSON Parsing Strategy (for Tier 2 & 3)
 
-When structured output is not available, multi-strategy JSON extraction is used:
+When structured output is not available, `_parse_json_from_text` (in
+`utils.py`) reads the judge's reply text with `json.JSONDecoder` rather than
+regular expressions:
 
-```python
-def _parse_json_from_text(text: str) -> dict | None:
-    # Strategy 1: Extract from markdown code fence
-    match = re.search(r'```json\s*(.*?)\s*```', text, re.DOTALL)
-    if match:
-        return json.loads(match.group(1))
+1. Strip a markdown code fence, then try to parse the whole text.
+2. Otherwise look for JSON inside the prose. A `[` before the first `{` is
+   returned as a whole array only when it holds that `{`; brackets in the prose
+   that end before it (`[1]`, `tool_calls[0]`, `- [ ]`) are skipped, and only
+   the first 32 that fail to decode are tried. Otherwise the object that
+   starts at the first `{` is returned, or with no `{`, the first array.
+3. Return `None` when nothing usable is found, including replies that can't be
+   decoded (an integer over Python's digit limit, nesting too deep) and an
+   array that is cut off before it closes, so a single element is never
+   returned as the whole reply. A cut can land between values, inside a
+   string, or partway through a number, literal or `\uXXXX` escape (`0.`,
+   `1e+`, `-`, `tru`, `nul`, `\u20`), and the decoder reports some of these
+   differently across Python versions; all of them count as cut off. A
+   closing fence after the cut (when prose comes before the fence, so it
+   isn't stripped) still counts as the end of the reply.
 
-    # Strategy 2: Find JSON object in raw text
-    match = re.search(r'\{.*\}', text, re.DOTALL)
-    if match:
-        return json.loads(match.group(0))
-
-    # Strategy 3: Regex extraction of specific fields
-    # ... pattern-specific extraction ...
-
-    return None
-```
+The result is usually a dict, but can be a list or another JSON value, so
+callers that need scores check for a dict and treat anything else as
+unscored.
 
 ---
 
