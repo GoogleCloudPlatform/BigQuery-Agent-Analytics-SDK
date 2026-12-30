@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Status, "not an issue" and the shipped fix on each issue (#1003)** —
+  `issue_store.set_issue_status()` marks an issue `open`, `in_progress`,
+  `resolved` or `not_an_issue`, with a reason. `record_fix()` links the change
+  that fixed it, with the time it reached production and a name for that
+  deployment. Both only add rows to the new table `agent_issue_events`.
+  `agent_issues_summary` gains a `status` column and keeps every issue, while
+  `list_issues()` leaves out `not_an_issue` unless asked. A view that already
+  exists is not changed: drop it to get the column. See
+  `docs/failure_diagnosis.md`.
+
 - **Rank issues by business result (#1009)** —
   `issue_store.rank_issues_by_outcome()` joins the issues to your own table of
   session outcomes, such as lost orders, and ranks them by the sessions in
@@ -127,6 +137,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kept memories stay in the order of the input, and the others are summarized
   from oldest to newest.
 
+- **Reading JSON from a model reply no longer raises on huge numbers or deep
+  nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
+  performance judge use to read model replies, raised `ValueError` on a
+  reply with an integer longer than Python's integer string conversion limit
+  (4,300 digits by default; it can be changed with `sys.set_int_max_str_digits`
+  or `PYTHONINTMAXSTRDIGITS`) and `RecursionError` on one
+  nested too deeply to decode. It now returns `None`, like any other reply
+  without usable JSON.
+
 - **More judge replies are left unscored instead of failing or passing (#1188)** —
   on the `ML.GENERATE_TEXT` judge path, a reply that is valid JSON but not an
   object (`[9]`, `9`, `true`) or has a non-string `justification` raised and
@@ -147,8 +166,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was a word, `null` or an integer too large for a float raised, and
   the run fell back to judging every session through the Gemini API, while
   a boolean or NaN was scored (as `0.1` or `nan`). Such a reply is now left
-  unscored. A reply whose JSON holds an integer longer than Python's digit
-  limit still can't be parsed and falls back as before (#1179 covers that).
+  unscored, and so is a reply whose JSON holds an integer longer than
+  Python's digit limit, which can't be parsed since #1179.
   `parse_classifications` in the categorical evaluator also reports a parse
   error, instead of raising, for an integer longer than Python's digit limit.
 
@@ -178,8 +197,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
   before the first retry and defaults to 60 seconds. The second wait has twice
   the base delay, and jitter can add up to 50% to each wait. Each attempt
-  uses a fresh job config to avoid duplicate SDK label warnings. The call
-  returns `False` if all attempts fail.
+  uses a fresh job config to avoid duplicate SDK label warnings. Retries log
+  at `WARNING`, and the delay setting rejects boolean values. The call returns
+  `False` if all attempts fail.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
@@ -192,6 +212,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   number is read as the total. `latency_ms` and `time_to_first_token_ms`
   keep only finite numbers (a `Decimal` as a `float`); anything else, such
   as NaN, infinity, a bool or text, is `None`.
+
+- **`TraceEvent.from_bigquery_row()` reads malformed rows like
+  `Span.from_bigquery_row()` (#631)** — a non-string `agent` or `status` is
+  `None`. A missing `error_message` (such as NaN) is `None` and any other
+  non-string one becomes text. `latency_ms` keeps only finite numbers (a
+  `Decimal` as a `float`). A bare number in JSON text (such as `"42"`) is now
+  read as the total instead of `None`, and a `total_ms` given as text is
+  `None`.
 
 - **Ontology materialization reports insert failure reasons (#1164)** —
   `TableStatus.insert_error` and window reports show why a table's insert
@@ -212,6 +240,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-string keys (such as `[{1: 2}]`) now renders as a table instead of
   raising a `TypeError`.
 
+- **A `(str, Enum)` key shows its value in a flat dict table too
+  (#1193)** — a key such as `EvalCategory.CAPABILITY` showed as
+  `capability` in the header of a list-of-dicts table but as
+  `EvalCategory.CAPABILITY` in a flat dict table. Both now show
+  `capability`. `StrEnum` keys already showed their value in both, and a
+  plain `Enum` key still shows as `Class.NAME`.
+
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as
@@ -223,8 +258,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message was an event's only error signal, and **Top errors** no longer lists
   these messages.
 - **Latency reports include zero-duration samples** — the text and JSON
-  summaries now count sessions and agent spans measured at 0 ms. Only
-  missing measurements are excluded from latency statistics.
+  summaries count 0 ms spans and sessions, including single-event sessions.
+  Text and Markdown reports now show per-agent averages even when all
+  session totals are missing.
 - **Tracing drainer quarantines malformed spool envelopes (#1118)** — a
   spool file that is valid JSON but the wrong shape (a non-object
   envelope, `config` or `row`, or non-string destination fields), as
@@ -390,8 +426,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `thresholds` as a mapping of finite non-boolean real numbers before trace or
   judge calls (so `NaN` thresholds no longer pass failing scores) while
   rejecting boolean, non-real, and overflowing `custom_metrics` returns as
-  per-metric errors. `TraceEvent.from_bigquery_row()` now returns `None`
-  instead of raising `AttributeError` or `RecursionError` when a JSON-string
+  per-metric errors. `TraceEvent.from_bigquery_row()` no longer
+  raises `AttributeError` or `RecursionError` when a JSON-string
   `latency_ms` decodes to a non-object or overflows recursion, and
   `llm_judge_evaluate()` passes `default=str` when serializing actual and
   expected trajectories.

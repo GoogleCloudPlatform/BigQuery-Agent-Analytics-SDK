@@ -140,13 +140,13 @@ def _is_job_error_summary(message: str) -> bool:
   return bool(
       re.match(
           r"(?:Error while reading data, error message: )?"
-          r"[\w ]+ encountered too many errors\b",
+          r"(?:[\w ]+ encountered too many errors\b"
+          r"|Too many errors encountered\.?(?: Limit is: \d+\.?)?\Z)",
           message,
       )
       or re.search(
-          r"(?:^|[.;] )(?:Please look into the errors\[\] collection for more"
-          r" details|See the errors\[\] collection for the full list of column"
-          r" type mismatches)\.(?: File: [^\s\"']+)?$",
+          r"(?:^|[.;] )Please look into the errors\[\] collection for more"
+          r" details\.(?: File: [^\s\"']+)?$",
           message,
       )
   )
@@ -155,11 +155,11 @@ def _is_job_error_summary(message: str) -> bool:
 def _format_error_entry(entry: dict, message: str) -> str:
   reason = _single_line(str(entry.get("reason") or ""))
   location = _single_line(str(entry.get("location") or ""))
-  if reason and (
-      message == reason or message.startswith((f"{reason} ", f"{reason}:"))
-  ):
+  if reason and (message == reason or message.startswith(f"{reason}:")):
     message = message[len(reason) :].lstrip(": ")
-  return " ".join(part for part in (reason, location, message) if part)
+  return " ".join(
+      part for part in (reason[:64], location[:128], message) if part
+  )
 
 
 def _format_insert_error(
@@ -178,11 +178,7 @@ def _format_insert_error(
       # Look past job summaries for the detail that explains the failure.
       for entry in errors:
         message = _error_message(entry)
-        if (
-            message
-            and message != top_message
-            and not _is_job_error_summary(message)
-        ):
+        if message and not _is_job_error_summary(message):
           detail = _format_error_entry(entry, message)
           break
     detail = detail or str(error)
