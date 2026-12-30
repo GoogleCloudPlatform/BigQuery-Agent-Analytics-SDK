@@ -624,7 +624,8 @@ With 20 sessions, a single one is five points.
 - **What `new` can miss.** Only a session's newest diagnosis counts. If a
   session failed before the deployment, went on and was diagnosed again after
   it, the earlier failure is not counted, so an old issue can be marked `new`.
-  The same happens if the earlier failures were never recorded.
+  The same happens if the earlier failures were never recorded, or if the
+  newest check of those sessions is not `failed_clear`.
 - **Which issues.** All issues of the same root agent, also those marked
   `not_an_issue`. A clear failure that has no issue yet is in the checked
   sessions but in no line.
@@ -634,9 +635,9 @@ With 20 sessions, a single one is five points.
   `taxonomy_version` or `sdk_version` is not the same for all finished checks
   of both periods, the result names it in `changed_versions` and gives no
   marks. The versions are those of the recorded checks, excluded sessions
-  included. An unnamed `rules_version` differs from a named one. To compare
-  anyway, check and diagnose the sessions of both periods again with one
-  setup.
+  included. An unnamed `rules_version` or `sdk_version` differs from a named
+  one. To compare anyway, check and diagnose the sessions of both periods again
+  with one setup.
 
 ## Rank issues by business result
 

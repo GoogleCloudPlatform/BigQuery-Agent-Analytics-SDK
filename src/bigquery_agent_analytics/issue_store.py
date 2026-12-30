@@ -56,6 +56,7 @@ import hashlib
 from importlib import metadata
 import json
 import logging
+import math
 import re
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -679,10 +680,11 @@ WHERE check_rank = 1
 # categories. An unnamed version of the rules or the SDK counts as one.
 #
 # Diagnoses can be older than the table of checks, so without a check ``is_new``
-# goes by the failure time.
+# goes by the failure time. With a check that is no longer ``failed_clear``, the
+# session is not one of the issue, here as in the counts.
 _AFTER_FIX_SQL = f"""\
 {_RANKED_CTES},
-checked AS (
+agent_checks AS (
   SELECT
     COLLATE(identity_key, '') AS identity_key,
     COLLATE(result, '') AS result,
@@ -690,11 +692,14 @@ checked AS (
     COLLATE(rules_version, '') AS rules_version,
     COLLATE(judge_id, '') AS judge_id,
     COLLATE(sdk_version, '') AS sdk_version,
-    session_time >= @deployed_at AS is_after
+    session_time
   FROM `{{project}}.{{dataset}}.agent_checked_sessions`
   WHERE COLLATE(root_agent_name, '') = @root_agent_name
-    AND session_time >= @period_start
-    AND session_time < @period_end
+),
+checked AS (
+  SELECT *, session_time >= @deployed_at AS is_after
+  FROM agent_checks
+  WHERE session_time >= @period_start AND session_time < @period_end
 ),
 totals AS (
   SELECT
@@ -725,16 +730,16 @@ versions AS (
   FROM checked
   WHERE result != 'not_finished'
 ),
-session_ends AS (
-  SELECT COLLATE(identity_key, '') AS identity_key, session_time
-  FROM `{{project}}.{{dataset}}.agent_checked_sessions`
-),
 issue_counts AS (
   SELECT
     issues.issue_id,
     issues.title,
-    MIN(COALESCE(ends.session_time, evidence.failure_time)) >= @deployed_at
-      AS is_new,
+    MIN(
+      CASE
+        WHEN newest.result IS NULL THEN evidence.failure_time
+        WHEN newest.result = 'failed_clear' THEN newest.session_time
+      END
+    ) >= @deployed_at AS is_new,
     COUNT(CASE WHEN NOT checked.is_after THEN 1 END) AS affected_before,
     COUNT(CASE WHEN checked.is_after THEN 1 END) AS affected_after,
     COUNT(
@@ -745,8 +750,8 @@ issue_counts AS (
   FROM ranked_issues AS issues
   LEFT JOIN ranked_evidence AS evidence
 {_EVIDENCE_OF_ISSUE}
-  LEFT JOIN session_ends AS ends
-    ON ends.identity_key = evidence.identity_key
+  LEFT JOIN agent_checks AS newest
+    ON newest.identity_key = evidence.identity_key
   LEFT JOIN checked
     ON checked.identity_key = evidence.identity_key
     AND checked.result = 'failed_clear'
@@ -1671,17 +1676,29 @@ def issues_after_fix(
 
   Raises:
     ValueError: the issue does not exist or has no fix with this deployment,
-      or a number is not above 0.
+      an ID or name is blank, or a number is not finite and above 0.
+      ``min_sessions`` must be whole.
 
   Errors of BigQuery are raised as the client's own exceptions.
   """
-  for name, value in (
-      ("window_days", window_days),
-      ("min_sessions", min_sessions),
-      ("min_increase", min_increase),
+  if not _is_name(issue_id):
+    raise ValueError("issue_id must be the ID that create_issue returned")
+  if not _is_name(deployment):
+    raise ValueError("deployment must be a non-blank name")
+  for name, value, kinds in (
+      ("window_days", window_days, (int, float)),
+      ("min_sessions", min_sessions, int),
+      ("min_increase", min_increase, (int, float)),
   ):
-    if not value > 0:
-      raise ValueError(f"{name} must be above 0")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, kinds)
+        or not 0 < value < math.inf
+    ):
+      kind = "whole" if kinds is int else "finite"
+      raise ValueError(f"{name} must be a {kind} number above 0")
+  # A longer window than timedelta can hold is cut to the time that has passed.
+  window = timedelta(days=min(window_days, timedelta.max.days))
   listed = {
       issue.issue_id: issue
       for issue in list_issues(client, include_not_an_issue=True)
@@ -1698,9 +1715,9 @@ def issues_after_fix(
         " record it with record_fix"
     )
   deployed_at = fixes[deployment].deployed_at
-  length = min(
-      timedelta(days=window_days), datetime.now(timezone.utc) - deployed_at
-  )
+  # The clock that recorded the fix can be ahead of this one.
+  elapsed = max(datetime.now(timezone.utc) - deployed_at, timedelta(0))
+  length = min(window, elapsed)
   start, end = deployed_at - length, deployed_at + length
   job = _run(
       client,

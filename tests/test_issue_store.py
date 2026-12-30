@@ -29,6 +29,7 @@ from importlib import metadata
 import inspect
 import json
 import logging
+import math
 import pathlib
 import re
 import sqlite3
@@ -3806,15 +3807,28 @@ class TestIssuesAfterFix:
     )
     assert sum("failed before" in line for line in lines) == 1
 
-  def test_both_periods_are_shortened(self, monkeypatch, client, fixed):
+  @pytest.mark.parametrize("window_days", [7, 1e12])
+  def test_both_periods_are_shortened(
+      self, monkeypatch, client, fixed, window_days
+  ):
     _finish(client, "a", DAY_1 - timedelta(days=3), passed=1)
     _finish(client, "b", BEFORE, passed=1)
     now = DAY_1 + timedelta(days=2)
     _stop_clock(monkeypatch, now)
-    result = issues_after_fix(client, fixed, "march-2")
+    result = issues_after_fix(client, fixed, "march-2", window_days)
     assert result.before.start == DAY_1 - timedelta(days=2)
     assert result.after.end == now
     assert result.before.checked_sessions == 1
+
+  def test_a_deployment_ahead_of_this_clock_has_empty_periods(
+      self, monkeypatch, client, fixed
+  ):
+    _finish(client, "a", BEFORE, passed=1)
+    _stop_clock(monkeypatch, DAY_1 - timedelta(seconds=2))
+    result = issues_after_fix(client, fixed, "march-2")
+    for period in (result.before, result.after):
+      assert (period.start, period.end) == (DAY_1, DAY_1)
+      assert period.checked_sessions == 0
 
   def test_only_sessions_and_issues_of_the_same_agent(self, client, fixed):
     _issue(client, "search", root_agent_name="sales")
@@ -3900,6 +3914,19 @@ class TestIssuesAfterFix:
     result = issues_after_fix(client, fixed, "march-2")
     assert _marks(result) == {"search": "worse"}
 
+  @pytest.mark.parametrize("newest", ["passed", "excluded"])
+  def test_a_session_that_is_no_longer_a_clear_failure_is_no_earlier_one(
+      self, client, fixed, newest
+  ):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=20, search=1)
+    checked_again = _check("a-search0", newest, ended=BEFORE)
+    record_checked_sessions(client, [checked_again])
+    # Half a point, so only ``new`` can show it.
+    _finish(client, "b", AFTER, passed=199, search=1)
+    result = issues_after_fix(client, fixed, "march-2")
+    assert _marks(result) == {"search": "new"}
+
   def test_an_issue_first_seen_after_both_periods_is_not_new(
       self, client, fixed
   ):
@@ -3984,9 +4011,21 @@ class TestIssuesAfterFix:
     for issue_id, deployment in ((fixed, "March-2"), (other, "march-2")):
       with pytest.raises(ValueError, match="has no fix with the deployment"):
         issues_after_fix(client, issue_id, deployment)
+
+  def test_bad_input_is_refused_before_any_query(self, bq, client, fixed):
+    bq.queries.clear()
+    for bad in (" ", None, []):
+      with pytest.raises(ValueError, match="issue_id must be"):
+        issues_after_fix(client, bad, "march-2")
+      with pytest.raises(ValueError, match="deployment must be"):
+        issues_after_fix(client, fixed, bad)
     for name in ("window_days", "min_sessions", "min_increase"):
-      with pytest.raises(ValueError, match=f"{name} must be above 0"):
-        issues_after_fix(client, fixed, "march-2", **{name: 0})
+      for bad in (0, -1, True, "1", None, math.inf, math.nan):
+        with pytest.raises(ValueError, match=f"{name} must be a"):
+          issues_after_fix(client, fixed, "march-2", **{name: bad})
+    with pytest.raises(ValueError, match="min_sessions must be a whole"):
+      issues_after_fix(client, fixed, "march-2", min_sessions=1.5)
+    assert bq.queries == []
 
   def test_it_only_reads(self, bq, client, fixed):
     _finish(client, "b", AFTER, passed=1)
@@ -4001,14 +4040,11 @@ class TestIssuesAfterFix:
 
   def test_no_text_column_of_a_check_keeps_its_collation(self):
     sql = issue_store._AFTER_FIX_SQL
-    for first, following in (
-        ("checked", "totals"),
-        ("session_ends", "issue_counts"),
-    ):
-      cte = sql[sql.index(f"{first} AS (") : sql.index(f"{following} AS (")]
-      _check_collation(
-          issue_store._CHECKS_DDL, re.sub(r"@\w+|`[^`]+`", "", cte)
-      )
+    checks = sql[sql.index("agent_checks AS (") : sql.index("checked AS (")]
+    _check_collation(
+        issue_store._CHECKS_DDL, re.sub(r"@\w+|`[^`]+`", "", checks)
+    )
+    assert sql.count("agent_checked_sessions") == 1
 
   def test_the_guide(self, client, fetch, capsys):
     """Its example runs on the sessions it describes and prints its text."""
