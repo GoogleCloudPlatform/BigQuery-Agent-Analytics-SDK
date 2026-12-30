@@ -672,6 +672,136 @@ class TestParseJson:
     )
     assert _parse_json_from_text(text) is None
 
+  @pytest.mark.parametrize(
+      "text",
+      [
+          '[{"score": 9}, {"score":',
+          '[{"score": 9}',
+          '[{"score": 9},',
+          '[{"score": 9}, {"score": 8',
+          '[{"score": 9}, {"justification": "cut',
+          'Here are the scores: [{"score": 9}, {"score":',
+          'Scores:\n[\n  {"score": 9},\n  {"score":',
+          '```json\n[{"score": 9}, {"score":\n```',
+          '[[{"score": 9}, {"score":',
+          '[1, {"score": 9}, {"score":',
+          'Notes [1]: [{"score": 9}, {"score":',
+          # Prose before the fence leaves the closing fence in place.
+          'Here is my answer:\n```json\n[{"score": 9}, {"score":\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, "cut off...\n```',
+          'Here is my answer:\n```\n[{"score": 9}, {"score": 8```',
+          'Scores: [{"score": 9}, {"score":\n```',
+      ],
+  )
+  def test_array_cut_off_before_it_closes_returns_none(self, text):
+    # Not the first object, as if it were the whole reply.
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # The decoder reports these just before the end of the text, at
+          # the start of the value that was cut off.
+          '[{"score": 9}, {"score": 0.',
+          '[{"score": 9}, {"score": -0.',
+          '[{"score": 9}, {"exp": 1e',
+          '[{"score": 9}, {"exp": 1e+',
+          '[{"score": 9}, {"exp": 1.5E-',
+          '[{"score": 9}, {"delta": -',
+          '[{"score": 9}, {"passed": t',
+          '[{"score": 9}, {"passed": tru',
+          '[{"score": 9}, {"passed": fals',
+          '[{"score": 9}, {"err": nul',
+          '[{"score": 9}, {"flags": [true, f',
+          '[{"score": 9}, {"note": "ok \\u',
+          '[{"score": 9}, {"note": "ok \\u20',
+          '[{"score": 9}, {"note": "\\ud83d\\ude0',
+          'Scores: [{"score": 9}, {"score": 7.',
+          '```json\n[{"score": 9}, {"passed": fal\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, {"passed": tru\n```',
+          # A complete escape at the end: Python 3.10-3.12 report it as an
+          # invalid escape just before the end, 3.13 as an unterminated string.
+          '[{"score": 9}, {"note": "ok \\u0041',
+          '[{"score": 9}, {"note": "fine \\u20ac',
+          '[{"score": 9}, {"note": "fine \\u20ac ',
+          '[{"score": 9}, {"note": "\\uD83D',
+          '[{"score": 9}, {"note": "\\uD83D\\uDE00',
+          '[{"score": 9}, {"\\u0041',
+          '```json\n[{"score": 9}, {"note": "ok \\u0041\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, {"note": "\\u0041\n```',
+      ],
+  )
+  def test_array_cut_off_partway_through_a_value_returns_none(self, text):
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # Invalid rather than cut off: something follows the first object
+          # that can't start or continue a value, so it is still returned.
+          '[{"score": 9},]',
+          '[{"score": 9}x',
+          '[{"score": 9}, {"v": 1.5.',
+          '[{"score": 9}, {"v": 1e5e',
+          '[{"score": 9}, {"v": 1e5.',
+          '[{"score": 9}.',
+          '[{"score": 9}, {"v": true.',
+          '[{"score": 9}, {"v": .',
+          '[{"score": 9}, {"v": trux',
+          '[{"score": 9}, {"v": --',
+          '[{"score": 9}, {"note": "\\uZZ',
+          '[{"score": 9}, {"note": "\\u004Z',
+          '[{"score": 9}, {"v": 1E5.',
+          '[{"score": 9}, {"v": 1E5e',
+          'Here is my answer:\n```json\n[{"score": 9},]\n```',
+          'Here is my answer:\n```json\n[{"score": 9}x\n```',
+      ],
+  )
+  def test_invalid_array_that_is_not_cut_off(self, text):
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("Scores: ", ""),
+          ("```json\n", "\n```"),
+          ("Here is my answer:\n```json\n", "\n```"),
+      ],
+  )
+  def test_every_cut_inside_an_array_returns_none(self, prefix, suffix):
+    # A complete object comes first, so every cut inside the second one
+    # would otherwise fall back to returning the first.
+    array = (
+        '[{"score": 9}, {"score": 0.5, "passed": true, "err": null,'
+        ' "ok": false, "delta": -1.5e+10, "ratio": 2E-3, "big": 1E5,'
+        ' "note": "fine \\u20ac \\uD83D\\uDE00 \\ud83d\\ude00 \\"q\\"",'
+        ' "\\u0041": [1, -0, 0.25]}]'
+    )
+    cuts = [prefix + array[:end] + suffix for end in range(1, len(array))]
+    assert [c for c in cuts if _parse_json_from_text(c) is not None] == []
+    assert _parse_json_from_text(prefix + array + suffix)[1]["score"] == 0.5
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # The "[" doesn't run to the end of the text, so it is prose.
+          'He said ["hi] {"score": 9}',
+          'a [ b [ c {"score": 9}',
+          '[1, 2 {"score": 9}',
+          '[{"score": 9} and more text',
+          # Prose that ends like a cut-off value is still prose when an
+          # object follows it.
+          'Refer to [1. {"score": 9}',
+          'Value [tru {"score": 9}',
+          'Value [\\u0041 {"score": 9}',
+          # Brackets in prose before a fenced object.
+          'Step [1]:\n```json\n{"score": 9}\n```',
+          'Step [1:\n```json\n{"score": 9}\n```',
+      ],
+  )
+  def test_unclosed_bracket_in_prose_before_an_object(self, text):
+    assert _parse_json_from_text(text) == {"score": 9}
+
   def test_empty_input(self):
     assert _parse_json_from_text("") is None
     assert _parse_json_from_text(None) is None
