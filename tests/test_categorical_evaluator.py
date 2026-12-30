@@ -19,6 +19,7 @@ from datetime import datetime
 from datetime import timezone
 import json
 import logging
+import sys
 from unittest.mock import AsyncMock
 from unittest.mock import call
 from unittest.mock import MagicMock
@@ -530,6 +531,17 @@ class TestParseClassifications:
     config = _make_config()
     deeply_nested = "[" * 2000 + "]" * 2000
     results = parse_classifications(deeply_nested, config)
+    assert len(results) == 2
+    assert all(r.parse_error is True for r in results)
+    assert all(r.passed_validation is False for r in results)
+
+  def test_integer_over_digit_limit_returns_parse_errors(self):
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+      pytest.skip("Python integer string conversion limit is disabled")
+    config = _make_config()
+    raw = '[{"metric_name": "tone", "category": %s}]' % ("9" * (limit + 1))
+    results = parse_classifications(raw, config)
     assert len(results) == 2
     assert all(r.parse_error is True for r in results)
     assert all(r.passed_validation is False for r in results)
