@@ -160,6 +160,9 @@ class _SqliteDecisionTables:
     sql = sql.replace(
         "UNNEST(@session_ids)", "(SELECT value FROM json_each(:session_ids))"
     )
+    # Older SQLite versions lack IS NOT DISTINCT FROM.
+    # SQLite IS is the equivalent null-safe comparison.
+    sql = sql.replace("IS NOT DISTINCT FROM", "IS")
     return sql.replace("CURRENT_TIMESTAMP()", "CURRENT_TIMESTAMP")
 
 
