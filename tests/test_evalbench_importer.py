@@ -3396,9 +3396,9 @@ def test_materialize_reports_failed_view_policy_update(
     assert str(info.value) == (
         f"{prefix} BigQuery cancelled the policy update"
         " because a concurrent import or sync claimed the import lock"
-        " ('analytics-project.bqaa.evalbench_import_lock') first; the view"
-        " policy was not changed. Re-run materialize() to retry the policy"
-        " update"
+        " ('analytics-project.bqaa.evalbench_import_lock') first; this"
+        " call did not change the view policy. Re-run materialize() to retry"
+        " the policy update"
     )
     assert info.value.__cause__.__cause__ is error
   else:

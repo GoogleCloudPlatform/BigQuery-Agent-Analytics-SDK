@@ -2303,8 +2303,8 @@ def _record_view_policy(
     if _is_concurrent_update_error(exc):
       raise _ViewPolicyLockConflict(
           "BigQuery cancelled the policy update because a concurrent import"
-          f" or sync claimed the import lock ({lock_ref!r}) first; the view"
-          " policy was not changed"
+          f" or sync claimed the import lock ({lock_ref!r}) first; this call"
+          " did not change the view policy"
       ) from exc
     raise
 
