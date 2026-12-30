@@ -15,6 +15,7 @@
 """Tests for the SDK evaluators module."""
 
 import json
+import sys
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -575,6 +576,29 @@ class TestParseJson:
 
   def test_no_json(self):
     assert _parse_json_from_text("no json here") is None
+
+  @staticmethod
+  def _over_digit_limit():
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+      pytest.skip("Python integer string conversion limit is disabled")
+    return "9" * (limit + 1)
+
+  @pytest.mark.parametrize("prefix", ["", "Here is my analysis: "])
+  def test_integer_over_digit_limit_returns_none(self, prefix):
+    digits = self._over_digit_limit()
+    assert _parse_json_from_text(f'{prefix}{{"score": {digits}}}') is None
+
+  def test_array_with_an_undecodable_element_returns_none(self):
+    # Not just the first object of the array.
+    text = f'[{{"score": 1}}, {{"score": {self._over_digit_limit()}}}]'
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize("prefix", ["", "Here is my analysis: "])
+  def test_json_nested_too_deeply_returns_none(self, prefix):
+    depth = 1_000_000
+    text = prefix + '{"a": ' * depth + "1" + "}" * depth
+    assert _parse_json_from_text(text) is None
 
 
 class TestDefaultEndpoint:
