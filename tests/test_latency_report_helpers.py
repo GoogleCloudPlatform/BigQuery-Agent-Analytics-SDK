@@ -445,6 +445,7 @@ class TestRenderSummaryTable:
         total_latency_ms=0.0,
     )
     result = render_summary_table([trace, _FakeTrace([], session_id="s2")])
+    assert "Sessions with measured latency: 1" in result
     assert "Avg:  0ms" in result
     assert "worker" in result and "0ms  (n=1)" in result
 
