@@ -2215,7 +2215,7 @@ def _sync_failed_sessions_view(
     )
   except Exception as exc:  # noqa: BLE001
     if isinstance(exc, _ViewPolicyLockConflict):
-      advice = "Re-run materialize() to retry the policy update."
+      advice = "Re-run materialize() to retry the policy update"
     else:
       advice = (
           "Re-run materialize() to retry the view; the import itself then"
