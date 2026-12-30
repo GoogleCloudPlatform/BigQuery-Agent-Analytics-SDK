@@ -399,6 +399,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SDK responses are read as before; a custom `catalog_client` that
   returns `entry_links=None` for a page with no links should return `[]`.
 
+- **`gm import-dataplex-glossary` fails on malformed list pages
+  (#833)** — A category or term page whose `categories` or `terms` is present
+  but isn't a collection of items now fails with `import-api-error`. A string
+  or a mapping does not count as a collection. A falsy value (`None`, `0`,
+  `""`) used to be read as an empty page, so categories or terms could be left
+  out without an error. The Google client is
+  not affected: it returns an empty repeated field. A custom client that
+  returns `None` for a page with no categories or terms should return `[]`.
+
 - **`gm import-dataplex-glossary` fails on prematurely exhausted
   entry-link pagers (#833)** — A `LookupEntryLinks` pager that ends with a
   non-empty `next_page_token` now fails the import with the term and
@@ -406,8 +415,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`gm import-dataplex-glossary` fails on prematurely exhausted
   list pagers** — A category or term response pager whose pages end with
-  a non-empty page token now fails the import instead of emitting a
-  partial ontology.
+  a non-empty string page token now fails the import instead of emitting
+  a partial ontology.
 
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
