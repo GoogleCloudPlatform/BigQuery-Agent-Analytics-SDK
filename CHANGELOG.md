@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rate, and the sessions that say nothing certain. An unfinished check, a
   diagnosis that was not recorded or a changed judge never counts as good news.
   It only reads. See `docs/failure_diagnosis.md`.
+
 - **Every other issue before and after a fix (#1007)** —
   `issue_store.issues_after_fix()` compares the share of checked sessions that
   each issue of an agent affects in two equal periods around a deployment. The

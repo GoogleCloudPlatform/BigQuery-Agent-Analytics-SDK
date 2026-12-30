@@ -2382,6 +2382,11 @@ class TestCaseInsensitiveColumns:
     ddl = issue_store._EVIDENCE_DDL + issue_store._ISSUES_DDL
     _check_collation(ddl, issue_store._RANKED_CTES)
 
+  def test_no_text_column_of_a_check_keeps_its_collation(self):
+    sql = issue_store._CHECK_ISSUE_SQL
+    checks = sql[sql.index("ranked_checks AS") : sql.index("diagnoses AS")]
+    _check_collation(issue_store._CHECKS_DDL, checks)
+
   def test_no_text_column_of_an_event_keeps_its_collation(self):
     listed = issue_store._LIST_ISSUES_SQL
     fixes = listed[listed.index("ranked_fixes AS") : listed.index("summary AS")]
@@ -3054,8 +3059,13 @@ class TestFixes:
     deployed_at = pd.Timestamp("2026-03-01T12:00:00.123456789Z")
     _fix(client, fetch, deployed_at=deployed_at)
     # The client gets the time that was hashed, not one it has to cut itself.
-    # Asked here, because the client cuts its query parameters as well.
-    sent = issue_store._past("deployed_at", deployed_at, DAY_1 + HOUR)
+    (sent,) = [
+        p.value
+        for sql, config in bq.queries
+        if _is_event_insert(sql)
+        for p in config.query_parameters
+        if p.name == "deployed_at"
+    ]
     assert type(sent) is datetime
     assert sent == DAY_1 + timedelta(microseconds=123456)
     # Diagnoses and checks hash their times through this one.
@@ -4491,6 +4501,185 @@ class TestCheckIssue:
     assert found.summary().startswith(
         f"not_enough_data (checks_changed: {column})"
     )
+
+  @pytest.mark.parametrize(
+      ("result", "expected"),
+      [
+          ("passed", {"checked": 1}),
+          ("not_finished", {"unfinished_sessions": 1}),
+          ("failed_unclear", {"unclear_sessions": 1}),
+          ("excluded", {"excluded_sessions": 1}),
+      ],
+  )
+  @pytest.mark.parametrize("after", [False, True])
+  def test_a_newer_check_replaces_an_older_diagnosis(
+      self, client, april, result, expected, after
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    again = {"after": after, "checked_at": now + HOUR, "rules_version": "2"}
+    _record(
+        client, _run_of("s", 1, "failed_clear", after=after, checked_at=now)
+    )
+    _record(client, _run_of("s", 1, result, **again))
+    found = check_issue(client, april, "april")
+    period = _period(**expected)
+    assert (found.before, found.after) == (
+        (_period(), period) if after else (period, _period())
+    )
+    assert found.answer == "not_enough_data"
+    # Only the newest check has versions, and there is one.
+    assert found.changed == ()
+
+  def test_sessions_that_pass_now_do_not_raise_the_earlier_rate(
+      self, client, april
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    first = _baseline(affected=20, clean=80)
+    _record(client, [dataclasses.replace(s, checked_at=now) for s in first])
+    second = {"checked_at": now + HOUR, "rules_version": "2"}
+    _record(
+        client,
+        _run_of("bad", 19, **second),
+        _run_of("good", 80, **second),
+        _run_of("new", 20, after=True, **second),
+    )
+    bad = _run_of("bad", 20, "failed_clear", **second)[19:]
+    _record(client, bad)
+    found = check_issue(client, april, "april")
+    assert (found.before, found.sessions_needed) == (_period(100, 1), 299)
+    assert found.reasons == ("too_few_sessions",)
+
+  def test_an_older_diagnosis_does_not_cover_a_later_failure(
+      self, bq, client, april
+  ):
+    """The session went on and failed again, and that diagnosis was lost."""
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    seen = DEPLOYED + HOUR
+    _record(
+        client,
+        _run_of("on", 1, "failed_clear", after=True, checked_at=seen),
+    )
+    table = "`test-project.analytics.agent_issue_evidence`"
+    where = "WHERE session_id = 'on0'"
+    # The first failure was another issue.
+    bq.db.execute(f"UPDATE {table} SET tool = 'search' {where}")
+    assert check_issue(client, april, "april").after == _period(21)
+    later = {"ended": seen + HOUR, "checked_at": seen + HOUR}
+    again = [_check("on0", "failed_clear", **later)]
+    _record(client, again, diagnose=False)
+    found = check_issue(client, april, "april")
+    assert found.after == _period(20, undiagnosed_sessions=1)
+    assert found.reasons == ("diagnoses_not_recorded",)
+    record_diagnoses(client, _diagnosed(again))
+    assert check_issue(client, april, "april").answer == "still_happening"
+
+  @pytest.mark.parametrize("column", ["judge_id", "taxonomy_version"])
+  def test_a_diagnosis_of_another_judge_is_not_that_of_the_check(
+      self, bq, client, april, column
+  ):
+    _record(
+        client,
+        _baseline(),
+        _run_of("still", 1, "failed_clear", after=True),
+    )
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        f" SET {column} = 'other' WHERE session_id = 'still0'"
+    )
+    found = check_issue(client, april, "april")
+    assert found.after == _period(undiagnosed_sessions=1)
+    assert "diagnoses_not_recorded" in found.reasons
+
+  @pytest.mark.parametrize("result", ["passed", "failed_clear"])
+  def test_a_failure_after_the_last_row_that_was_checked(
+      self, client, april, result
+  ):
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    _record(client, _run_of("on", 1, result, after=True))
+    late = [_check("on0", "failed_clear", ended=DEPLOYED + 2 * HOUR)]
+    record_diagnoses(client, _diagnosed(late))
+    found = check_issue(client, april, "april")
+    assert found.answer == "still_happening"
+    assert found.after == _period(20, unchecked_sessions=1)
+
+  @pytest.mark.parametrize("status", ["waiting", "excluded"])
+  def test_a_diagnosis_that_is_not_matchable_names_no_issue(
+      self, bq, client, april, status
+  ):
+    _record(client, _run_of("still", 1, "failed_clear", after=True))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET match_status = ?",
+        (status,),
+    )
+    found = check_issue(client, april, "april")
+    assert found.after == _period(undiagnosed_sessions=1)
+
+  def test_a_missing_older_diagnosis_is_only_shown(self, client, april):
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    _record(client, _run_of("lost", 1, "failed_clear"), diagnose=False)
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.reasons) == ("stopped", ())
+    assert found.before == _period(20, 5, undiagnosed_sessions=1)
+
+  def test_the_newest_check_is_the_one_made_last(self, bq, client, april):
+    """Not the one stored last."""
+    now = DEPLOYED + timedelta(days=1)
+    _record(client, _run_of("s", 1, after=True, checked_at=now + HOUR))
+    _record(client, _run_of("s", 1, "not_finished", after=True, checked_at=now))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET created_at = created_at + 1 WHERE result = 'not_finished'"
+    )
+    assert check_issue(client, april, "april").after == _period(1)
+
+  def test_a_fix_of_another_issue_with_the_same_name(self, client, april):
+    other = create_issue(client, dataclasses.replace(FETCH, tool="search"))
+    _record(client, _baseline())
+    late = DEPLOYED + timedelta(days=9)
+    _fix(client, other, deployment="april", deployed_at=late)
+    assert check_issue(client, april, "april").fix.deployed_at == DEPLOYED
+    assert check_issue(client, other, "april").fix.deployed_at == late
+
+  def test_a_failure_since_is_the_answer_whatever_changed(self, client, april):
+    _record(
+        client,
+        _baseline(),
+        _run_of("still", 1, "failed_clear", after=True, rules_version="2"),
+    )
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.reasons, found.changed) == (
+        "still_happening",
+        (),
+        (),
+    )
+
+  def test_the_summary_names_every_reason_and_number(self, client, april):
+    _record(
+        client,
+        _run_of("a", 1, "not_finished", after=True),
+        _run_of("b", 2, "excluded", after=True),
+        _run_of("c", 3, "failed_unclear", after=True),
+    )
+    _record(client, _run_of("d", 4, "failed_clear", after=True), diagnose=False)
+    record_diagnoses(client, _diagnosed(_run_of("e", 5, "failed_clear")))
+    lines = check_issue(client, april, "april").summary().splitlines()
+    assert lines[0] == (
+        "not_enough_data (no_baseline; checks_not_finished;"
+        " diagnoses_not_recorded)"
+    )
+    assert lines[2:5] == [
+        (
+            "Before: 0 of 0 checked sessions (no rate); left out: 5 with the"
+            " issue but no check"
+        ),
+        (
+            "After: 0 of 0 checked sessions (no rate); left out: 3 with an"
+            " unclear cause, 1 not finished, 4 without a stored diagnosis, 2"
+            " excluded"
+        ),
+        "Sessions needed after the fix: unknown without an earlier rate",
+    ]
 
   def test_a_second_check_name_is_a_change(self, client, april):
     _record(

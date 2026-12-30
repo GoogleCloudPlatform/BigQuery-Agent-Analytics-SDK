@@ -282,7 +282,10 @@ WITH ranked_evidence AS (
     COLLATE(rule_id, '') AS rule_id,
     COLLATE(tool_status, '') AS tool_status,
     COLLATE(tool, '') AS tool,
+    COLLATE(taxonomy_version, '') AS taxonomy_version,
+    COLLATE(judge_id, '') AS judge_id,
     failure_time,
+    diagnosed_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(identity_key, '')
       ORDER BY diagnosed_at DESC, created_at DESC,
@@ -706,12 +709,17 @@ WHERE issue_id = @issue_id
   AND fix_rank = 1
 """
 
-# Each session is counted once, on one side of the deployment: one with the
-# issue by the time it failed, any other by the time of its last row.
+# Each session is counted once, by its newest check, on one side of the
+# deployment: one with the issue by the time it failed, any other by the time
+# of its last row.
 #
 # A check row does not say which failure it found, so that comes from the
-# evidence. A clear failure without a matchable diagnosis there could be this
-# issue. It is kept apart, never taken for a session without the issue.
+# newest diagnosis, if that belongs to the check: the same judge and
+# categories, and made after the session's last row. A clear failure without
+# one could be this issue. It is kept apart, never taken for a session without
+# the issue.
+#
+# A failure after the last row that the check saw is one that has no check.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
 ranked_checks AS (
@@ -730,56 +738,86 @@ ranked_checks AS (
     ) AS check_rank
   FROM `{{project}}.{{dataset}}.agent_session_checks`
 ),
-affected AS (
-  SELECT evidence.identity_key, evidence.failure_time
-  FROM ranked_issues AS issues
-  INNER JOIN ranked_evidence AS evidence
-{_EVIDENCE_OF_ISSUE}
-  WHERE issues.issue_rank = 1
-    AND issues.issue_id = @issue_id
-),
-sessions AS (
+diagnoses AS (
   SELECT
-    COALESCE(affected.failure_time, checks.session_time) AS counted_at,
-    CASE
-      WHEN affected.identity_key IS NOT NULL THEN 'affected'
-      WHEN checks.result = 'passed' THEN 'other'
-      WHEN checks.result = 'failed_clear'
-        AND evidence.match_status = 'matchable'
-      THEN 'other'
-      WHEN checks.result = 'failed_clear' THEN 'not_diagnosed'
-      WHEN checks.result = 'failed_unclear' THEN 'unclear'
-      WHEN checks.result = 'excluded' THEN 'excluded'
-      ELSE 'not_finished'
-    END AS kind,
-    checks.rules_version,
-    checks.sdk_version,
-    checks.taxonomy_version,
-    checks.judge_id
+    evidence.identity_key,
+    evidence.match_status,
+    evidence.taxonomy_version,
+    evidence.judge_id,
+    evidence.failure_time,
+    evidence.diagnosed_at,
+    issues.issue_id IS NOT NULL AS has_issue
+  FROM ranked_evidence AS evidence
+  LEFT JOIN ranked_issues AS issues
+{_EVIDENCE_OF_ISSUE}
+    AND issues.issue_rank = 1
+    AND issues.issue_id = @issue_id
+  WHERE evidence.evidence_rank = 1
+),
+checked AS (
+  SELECT
+    checks.*,
+    diagnoses.failure_time,
+    COALESCE(diagnoses.has_issue, FALSE) AS has_issue,
+    COALESCE(
+      diagnoses.match_status = 'matchable'
+        AND diagnoses.diagnosed_at >= checks.session_time
+        AND COALESCE(diagnoses.judge_id, '') = COALESCE(checks.judge_id, '')
+        AND COALESCE(diagnoses.taxonomy_version, '')
+          = COALESCE(checks.taxonomy_version, ''),
+      FALSE
+    ) AS is_diagnosed
   FROM ranked_issues AS issues
   INNER JOIN ranked_checks AS checks
     ON checks.root_agent_name = issues.root_agent_name
     AND checks.check_rank = 1
-  LEFT JOIN ranked_evidence AS evidence
-    ON evidence.identity_key = checks.identity_key
-    AND evidence.evidence_rank = 1
-  LEFT JOIN affected
-    ON affected.identity_key = checks.identity_key
+  LEFT JOIN diagnoses
+    ON diagnoses.identity_key = checks.identity_key
   WHERE issues.issue_rank = 1
     AND issues.issue_id = @issue_id
+),
+kinds AS (
+  SELECT
+    *,
+    CASE
+      WHEN has_issue AND failure_time > session_time THEN 'not_checked'
+      WHEN result = 'passed' THEN 'other'
+      WHEN result = 'failed_clear' AND is_diagnosed AND has_issue
+      THEN 'affected'
+      WHEN result = 'failed_clear' AND is_diagnosed THEN 'other'
+      WHEN result = 'failed_clear' THEN 'not_diagnosed'
+      WHEN result = 'failed_unclear' THEN 'unclear'
+      WHEN result = 'excluded' THEN 'excluded'
+      ELSE 'not_finished'
+    END AS kind
+  FROM checked
+),
+sessions AS (
+  SELECT
+    CASE
+      WHEN kind IN ('affected', 'not_checked') THEN failure_time
+      ELSE session_time
+    END AS counted_at,
+    kind,
+    rules_version,
+    sdk_version,
+    taxonomy_version,
+    judge_id
+  FROM kinds
   UNION ALL
   SELECT
-    affected.failure_time AS counted_at,
+    diagnoses.failure_time AS counted_at,
     'not_checked' AS kind,
     CAST(NULL AS STRING) AS rules_version,
     CAST(NULL AS STRING) AS sdk_version,
     CAST(NULL AS STRING) AS taxonomy_version,
     CAST(NULL AS STRING) AS judge_id
-  FROM affected
+  FROM diagnoses
   LEFT JOIN ranked_checks AS checks
-    ON checks.identity_key = affected.identity_key
+    ON checks.identity_key = diagnoses.identity_key
     AND checks.check_rank = 1
-  WHERE checks.identity_key IS NULL
+  WHERE diagnoses.has_issue
+    AND checks.identity_key IS NULL
 )
 SELECT
   CASE WHEN counted_at < @deployed_at THEN 'before' ELSE 'after' END AS period,
@@ -1217,11 +1255,11 @@ class IssuePeriod:
     affected_sessions: those of them that have the issue.
     unclear_sessions: failed, and the cause is not clear.
     unfinished_sessions: failed, and the check did not finish.
-    undiagnosed_sessions: failed with a clear cause, but ``record_diagnoses``
-      did not store it, so nothing says which issue it is.
+    undiagnosed_sessions: failed with a clear cause, but no stored diagnosis
+      belongs to the newest check, so nothing says which issue it is.
     excluded_sessions: the judge excluded them.
-    unchecked_sessions: have the issue, but ``record_checked_sessions`` did
-      not store them.
+    unchecked_sessions: have the issue, but no check that saw the failure is
+      stored.
   """
 
   checked_sessions: int
@@ -2027,7 +2065,7 @@ def _changed_versions(rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
       r for r in rows if r["kind"] not in ("not_finished", "not_checked")
   ]
   changed = []
-  for name in ("rules_version", "sdk_version", "taxonomy_version", "judge_id"):
+  for name in _CHECK_VERSIONS:
     values = {row[name] for row in finished}
     if name in ("taxonomy_version", "judge_id"):
       values.discard(None)

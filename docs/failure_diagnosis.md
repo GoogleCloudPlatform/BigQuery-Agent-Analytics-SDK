@@ -595,10 +595,10 @@ first answer that applies:
 
 | In `reasons` | Meaning | What to do |
 | --- | --- | --- |
-| `no_baseline` | no session was checked before, or none had the issue | record older sessions, or raise `baseline_days` |
+| `no_baseline` | no session was checked before, or none had the issue | record older sessions and their missing diagnoses, or raise `baseline_days` |
 | `too_few_sessions` | fewer than `sessions_needed` were checked since | wait, or check more sessions |
 | `checks_not_finished` | a session that failed since is `not_finished` | run its check again and record it |
-| `diagnoses_not_recorded` | a session is `failed_clear` since, without a `matchable` diagnosis | record the diagnosis |
+| `diagnoses_not_recorded` | a session is `failed_clear` since, and no `matchable` diagnosis belongs to its newest check | record the diagnosis |
 | `checks_changed` | a column in `changed` has more than one value | check the older sessions again with the new version |
 
 In this made-up example, 5 of 100 sessions had the issue before the fix:
@@ -620,14 +620,23 @@ Stopped after a fix does not mean stopped by it.
   also assumes that sessions fail independently of each other.
 - **Which sessions count.** Those of the issue's root agent, each once, by its
   newest check. A rate is made of sessions that `passed` or are `failed_clear`,
-  so a clear failure with another issue counts as one without this issue.
+  so a clear failure with another issue counts as one without this issue. If a
+  session is checked again and passes, or its new check does not finish, an
+  older diagnosis no longer counts.
+- **Which diagnosis belongs to a check.** The session's newest one, if it has
+  the same `judge_id` and `taxonomy_version` as the check and was made after
+  the session's last row. So when a session goes on, fails again and the new
+  diagnosis is not stored, the older one does not stand in for it. One case
+  can't be seen: the same rows checked again with the same judge, when only the
+  new diagnosis is missing. Record both again.
 - **What is left out.** Sessions that are `failed_unclear`, `not_finished` or
   `excluded`, or `failed_clear` without a stored diagnosis. They could have the
   issue or say nothing about it, so they are shown apart. Look at the unclear
   ones since the fix before you rely on `stopped`.
 - **Failures without a check.** Sessions with a diagnosis but no check are in no
-  rate, since nothing says how many clean ones there were beside them. One since
-  the deployment still means `still_happening`.
+  rate, since nothing says how many clean ones there were beside them. The same
+  goes for a failure later than the last row that the check saw. One since the
+  deployment still means `still_happening`.
 - **Before or after.** A session with the issue counts by the time it failed, any
   other by its `session_time`. One without a time is in neither period. If
   the fix reached users step by step, take the time at which it had reached all
@@ -640,6 +649,7 @@ Stopped after a fix does not mean stopped by it.
   `agent_version` is not compared, since a fix changes it.
 - **What it sends.** Two queries that only read. The issue's status stays as it
   is.
+
 ## Compare issues before and after a fix
 
 A fix can solve one problem and feed another. `issues_after_fix` compares
