@@ -71,6 +71,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import logging
+import math
 import random
 import time
 from typing import Any, Optional
@@ -649,6 +650,72 @@ WHERE decision_id IN (
 )
 """
 
+# The same deletes, but they leave alone the decisions of spans whose
+# extraction failed in this build, plus those decisions' candidates and
+# edges. Candidates have no span_id, so they are kept by decision_id.
+# NOT EXISTS rather than NOT IN, so a NULL decision_id can't block a delete.
+_DELETE_DECISION_POINTS_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{decision_points_table}` dp
+WHERE dp.session_id IN UNNEST(@session_ids)
+  AND NOT EXISTS (
+    SELECT 1 FROM UNNEST(@keep_spans) k
+    WHERE k.session_id = dp.session_id
+      AND k.span_id IS NOT DISTINCT FROM dp.span_id
+  )
+"""
+
+_DELETE_CANDIDATES_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{candidates_table}` c
+WHERE c.session_id IN UNNEST(@session_ids)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = c.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+_DELETE_MADE_DECISION_EDGES_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{made_decision_edges_table}` e
+WHERE e.decision_id IN (
+  SELECT decision_id
+  FROM `{project}.{dataset}.{decision_points_table}`
+  WHERE session_id IN UNNEST(@session_ids)
+)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = e.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+_DELETE_CANDIDATE_EDGES_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{candidate_edges_table}` e
+WHERE e.decision_id IN (
+  SELECT decision_id
+  FROM `{project}.{dataset}.{decision_points_table}`
+  WHERE session_id IN UNNEST(@session_ids)
+)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = e.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+_KEEP_SPANS_STRUCT_TYPE = bigquery.StructQueryParameterType(
+    bigquery.ScalarQueryParameterType("STRING", name="session_id"),
+    bigquery.ScalarQueryParameterType("STRING", name="span_id"),
+)
+
 _INSERT_MADE_DECISION_EDGES_QUERY = """\
 INSERT INTO `{project}.{dataset}.{made_decision_edges_table}`
   (edge_id, span_id, decision_id, created_at)
@@ -1039,6 +1106,26 @@ def _dedupe_rows_by_key(
 # ------------------------------------------------------------------ #
 
 
+def _candidate_score(value: Any) -> float:
+  """Reads a candidate's score, or 0.0 if it's null, unreadable or not finite.
+
+  A bool is not a score. NaN and infinity are dropped because the
+  newline-delimited JSON load that stores candidates can't take them.
+  """
+  if value is None or isinstance(value, bool):
+    return 0.0
+  try:
+    score = float(value)
+  except (TypeError, ValueError, OverflowError):
+    return 0.0
+  return score if math.isfinite(score) else 0.0
+
+
+def _text_or(value: Any, default: Optional[str]) -> Optional[str]:
+  """Returns ``value`` if it's a string, else ``default`` (null included)."""
+  return value if isinstance(value, str) else default
+
+
 class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
   """Manages the Context Graph linking technical traces to business entities.
 
@@ -1171,13 +1258,14 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       statements: list[str],
       session_ids: list[str] | None,
       operation: str,
+      extra_params: Optional[list[Any]] = None,
   ) -> bool:
     """Publish the statements in one transaction."""
     job_config = bigquery.QueryJobConfig()
     if session_ids is not None:
       job_config.query_parameters = [
           bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids)
-      ]
+      ] + list(extra_params or [])
     job_config = with_sdk_labels(job_config, feature="context-graph")
     query = _PUBLISH_ROWS_QUERY.format(
         statements=";\n  ".join(statements) + ";",
@@ -1222,6 +1310,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           tuple[str, list[dict[str, Any]], list[bigquery.SchemaField]]
       ],
       ensure_tables: Callable[[], None],
+      extra_params: Optional[list[Any]] = None,
   ) -> bool:
     """Stage and verify each batch before publishing all changes together."""
     staging_refs = []
@@ -1276,6 +1365,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           statements,
           session_ids if deletes else None,
           "replace context graph rows",
+          extra_params=extra_params,
       ):
         return False
       for target, rows, _ in replacements:
@@ -2172,9 +2262,17 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     return self._extract_decisions_for_client(session_ids)
 
   def _extract_decisions_via_ai_generate(
-      self, session_ids: list[str]
+      self,
+      session_ids: list[str],
+      failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
   ) -> tuple[list[DecisionPoint], list[Candidate]]:
     """Server-side decision extraction using AI.GENERATE.
+
+    A row whose generation failed (``NULL`` decisions, or a reply that is
+    missing or can't be parsed) is skipped, unlike a row that returns
+    ``[]``, which is a success with no decisions. If *failed_spans* is
+    given, the ``(session_id, span_id)`` of each failed row is appended to
+    it, so the caller can keep that span's earlier records.
 
     The query uses AI.GENERATE's SQL-style ``output_schema`` to return
     a typed ``decisions`` array, then ``TO_JSON_STRING`` converts that
@@ -2210,6 +2308,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
 
     all_dps: list[DecisionPoint] = []
     all_candidates: list[Candidate] = []
+    failed: list[tuple[str, Optional[str]]] = []
 
     for row in rows:
       span_id = row.get("span_id", "")
@@ -2217,42 +2316,73 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       raw_json = row.get("decisions_json", "")
 
       if not raw_json:
+        failed.append((session_id, span_id))
         continue
 
       try:
         decisions = _json.loads(raw_json)
-      except (_json.JSONDecodeError, TypeError):
+      except (ValueError, TypeError, RecursionError):
+        # ValueError covers JSONDecodeError and an integer literal longer
+        # than Python's digit limit.
         logger.debug("Could not parse decisions JSON for span %s", span_id)
+        failed.append((session_id, span_id))
         continue
 
-      if not isinstance(decisions, list):
+      if isinstance(decisions, dict):
         decisions = [decisions]
+      elif not isinstance(decisions, list):
+        # "null" means AI.GENERATE failed for this row, so its typed
+        # `decisions` is NULL. A bare number, string or bool isn't a reply
+        # the output schema allows either.
+        failed.append((session_id, span_id))
+        continue
 
       for idx, dec in enumerate(decisions):
+        if not isinstance(dec, dict):
+          continue
         decision_id = f"{session_id}:dp:{span_id}:{idx}"
         dp = DecisionPoint(
             decision_id=decision_id,
             session_id=session_id,
             span_id=span_id,
-            decision_type=dec.get("decision_type", "unknown"),
-            description=dec.get("description", ""),
+            # The typed output gives null for a field the model left out, so
+            # a null or non-string value gets the same default as a missing
+            # key.
+            decision_type=_text_or(dec.get("decision_type"), "unknown"),
+            description=_text_or(dec.get("description"), ""),
         )
         all_dps.append(dp)
 
-        for cidx, cand in enumerate(dec.get("candidates", [])):
+        candidates = dec.get("candidates", [])
+        if not isinstance(candidates, list):
+          candidates = []
+        for cidx, cand in enumerate(candidates):
+          if not isinstance(cand, dict):
+            continue
           candidate_id = f"{decision_id}:c:{cidx}"
-          status = cand.get("status", "SELECTED").upper()
+          status = _text_or(cand.get("status"), "SELECTED").upper()
           c = Candidate(
               candidate_id=candidate_id,
               decision_id=decision_id,
               session_id=session_id,
-              name=cand.get("name", ""),
-              score=float(cand.get("score", 0.0)),
+              name=_text_or(cand.get("name"), ""),
+              score=_candidate_score(cand.get("score")),
               status=status,
-              rejection_rationale=cand.get("rejection_rationale"),
+              rejection_rationale=_text_or(
+                  cand.get("rejection_rationale"), None
+              ),
           )
           all_candidates.append(c)
 
+    if failed:
+      logger.warning(
+          "AI.GENERATE decision extraction failed for %d of %d rows; those"
+          " spans were skipped.",
+          len(failed),
+          len(rows),
+      )
+      if failed_spans is not None:
+        failed_spans.extend(failed)
     logger.info(
         "AI.GENERATE extracted %d decision points, %d candidates",
         len(all_dps),
@@ -2309,12 +2439,18 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       self,
       decision_points: list[DecisionPoint],
       candidates: list[Candidate],
+      keep_spans: Optional[list[tuple[str, Optional[str]]]] = None,
   ) -> bool:
     """Stores pre-extracted decision points and candidates.
 
     Once all supplied rows have been staged and verified, a single
     transaction deletes prior decision data for those sessions and
     inserts the new points and candidates.
+
+    Prior decisions of the ``(session_id, span_id)`` pairs in
+    *keep_spans*, with their candidates and edges, are not deleted. Pass
+    the spans whose extraction failed, so a rerun after a transient
+    failure doesn't lose their history.
 
     If BigQuery aborts the publish due to a concurrent update, the call
     tries again, up to 3 times in total. The call blocks between attempts
@@ -2324,6 +2460,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Args:
         decision_points: List of DecisionPoint objects.
         candidates: List of Candidate objects.
+        keep_spans: ``(session_id, span_id)`` pairs whose stored decisions
+            should be kept.
 
     Returns:
         True if successful.
@@ -2344,16 +2482,41 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         "made_decision_edges_table": self.config.made_decision_edges_table,
         "candidate_edges_table": self.config.candidate_edges_table,
     }
+    keep = sorted(
+        {(s, span) for s, span in keep_spans or () if s in session_ids},
+        key=str,
+    )
+    if keep:
+      templates = (
+          _DELETE_MADE_DECISION_EDGES_KEEPING_SPANS_QUERY,
+          _DELETE_CANDIDATE_EDGES_KEEPING_SPANS_QUERY,
+          _DELETE_CANDIDATES_KEEPING_SPANS_QUERY,
+          _DELETE_DECISION_POINTS_KEEPING_SPANS_QUERY,
+      )
+      extra_params = [
+          bigquery.ArrayQueryParameter(
+              "keep_spans",
+              _KEEP_SPANS_STRUCT_TYPE,
+              [
+                  bigquery.StructQueryParameter(
+                      None,
+                      bigquery.ScalarQueryParameter("session_id", "STRING", s),
+                      bigquery.ScalarQueryParameter("span_id", "STRING", span),
+                  )
+                  for s, span in keep
+              ],
+          )
+      ]
+    else:
+      templates = (
+          _DELETE_MADE_DECISION_EDGES_FOR_SESSIONS_QUERY,
+          _DELETE_CANDIDATE_EDGES_FOR_SESSIONS_QUERY,
+          _DELETE_CANDIDATES_FOR_SESSIONS_QUERY,
+          _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY,
+      )
+      extra_params = None
     # Edge deletes look up decision IDs in the old points table.
-    deletes = [
-        tmpl.format(**fmt).strip()
-        for tmpl in (
-            _DELETE_MADE_DECISION_EDGES_FOR_SESSIONS_QUERY,
-            _DELETE_CANDIDATE_EDGES_FOR_SESSIONS_QUERY,
-            _DELETE_CANDIDATES_FOR_SESSIONS_QUERY,
-            _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY,
-        )
-    ]
+    deletes = [tmpl.format(**fmt).strip() for tmpl in templates]
     dp_rows = [
         {
             "decision_id": dp.decision_id,
@@ -2393,6 +2556,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
             ),
         ],
         self._ensure_decision_tables,
+        extra_params=extra_params,
     )
 
   def create_decision_edges(
@@ -2608,7 +2772,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
               decision_id=row.get("decision_id", ""),
               session_id=row.get("session_id", ""),
               name=row.get("name", ""),
-              score=float(row.get("score", 0.0)),
+              score=_candidate_score(row.get("score")),
               status=row.get("status", ""),
               rejection_rationale=row.get("rejection_rationale"),
           )
@@ -2703,7 +2867,10 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
             semantics (DecisionPoints, Candidates, edges).
 
     Returns:
-        Dict with results of each step.
+        Dict with results of each step. With *include_decisions*,
+        ``decision_spans_failed`` lists the ``(session_id, span_id)`` of
+        spans whose AI.GENERATE extraction failed; their earlier decisions,
+        candidates and edges are kept rather than replaced.
     """
     results: dict[str, Any] = {}
 
@@ -2718,12 +2885,22 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
 
     # Step 3: Decision Semantics (if enabled)
     if include_decisions:
-      dps, cands = self.extract_decision_points(
-          session_ids, use_ai_generate=use_ai_generate
-      )
+      failed_spans: list[tuple[str, Optional[str]]] = []
+      if use_ai_generate:
+        dps, cands = self._extract_decisions_via_ai_generate(
+            session_ids, failed_spans=failed_spans
+        )
+      else:
+        dps, cands = self.extract_decision_points(
+            session_ids, use_ai_generate=False
+        )
       results["decision_points_count"] = len(dps)
+      # Spans whose extraction failed; their earlier decisions are kept.
+      results["decision_spans_failed"] = failed_spans
       if dps or cands:
-        store_ok = self.store_decision_points(dps, cands)
+        store_ok = self.store_decision_points(
+            dps, cands, keep_spans=failed_spans
+        )
         results["decision_points_stored"] = store_ok
       edges_ok = self.create_decision_edges(session_ids)
       results["decision_edges_created"] = edges_ok

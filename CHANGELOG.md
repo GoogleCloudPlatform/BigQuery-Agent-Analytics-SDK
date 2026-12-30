@@ -129,6 +129,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A null in one row's decision extraction no longer fails the whole run
+  (#1225)** — `ContextGraphManager.extract_decision_points` (the
+  `AI.GENERATE` path, and so `build_context_graph(include_decisions=True)`)
+  raised on a row whose typed output held a null: `decisions` (which
+  `AI.GENERATE` returns when that row fails), a null decision or candidate, a
+  null `candidates` list, or a null `score` or `status`. One such row lost the
+  decision points of every row and stopped the pipeline before the property
+  graph was created. The same happened for a wrong-typed value (a number where
+  a decision, candidate or `candidates` list belongs) and for text `json.loads`
+  can't parse, such as an integer longer than Python's digit limit. Now such a
+  row or entry is skipped, and the entries after it keep their position in the
+  ids. A null or wrong-typed `decision_type`, `description`, `name`, `status`
+  or `rejection_rationale` gets the same default as a missing one. A `score`
+  that is null, unreadable, a bool, `NaN` or infinite becomes `0.0`; a
+  non-finite score used to reach the newline-delimited JSON load of the
+  candidates table and fail it for the whole batch.
+  `get_candidates_for_decision` (and so `export_audit_trail`) reads a null
+  `score` as `0.0` too, instead of returning no candidates.
+  A rebuild no longer deletes the stored decisions of a span whose extraction
+  failed (`AI.GENERATE` returned null, or a reply that is empty or can't be
+  parsed), since that's often a rate limit or a timeout. Those decisions, their
+  candidates and their edges are kept, while the rest of the session is
+  replaced as before; a span that returns `[]` still clears its old decisions.
+  `build_context_graph` lists the failed spans under `decision_spans_failed`
+  and logs one warning with their count, and `store_decision_points` takes the
+  spans to keep as `keep_spans`.
+
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of
   `get_session_context` it kept the oldest ones and summarized the most
