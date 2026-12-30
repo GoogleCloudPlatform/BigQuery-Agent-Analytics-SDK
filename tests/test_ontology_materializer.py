@@ -1394,6 +1394,24 @@ class TestMaterialize:
             id="legacy_summary",
         ),
         pytest.param(
+            "Too many errors encountered",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_without_period",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 0.",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_with_limit",
+        ),
+        pytest.param(
+            "Too many errors encountered. Field: score has type STRING",
+            "No such field: score",
+            "Too many errors encountered. Field: score has type STRING",
+            id="specific_error_starts_with_legacy_summary",
+        ),
+        pytest.param(
             "Error while reading table: p.d.ext, error message: JSON table"
             " encountered too many errors, giving up. Rows: 1; errors: 1."
             " Please look into the errors[] collection for more details.",
@@ -1470,6 +1488,14 @@ def test_format_job_insert_error_ignores_non_list_errors():
             "invalid value for field",
             "invalid score invalid value for field",
         ),
+        ("invalid", "", "invalid value for field", "invalid value for field"),
+        (
+            "invalid",
+            "",
+            "invalidated value",
+            "invalid invalidated value",
+        ),
+        ("r" * 600, "", "r" * 600 + " value", "r" * 64 + " value"),
         (
             "r" * 600,
             "score",
@@ -1488,6 +1514,9 @@ def test_format_job_insert_error_ignores_non_list_errors():
         "reason_prefix",
         "reason_only",
         "leading_word",
+        "leading_word_without_location",
+        "partial_word_without_location",
+        "long_leading_word_without_location",
         "long_reason",
         "long_location",
     ],
