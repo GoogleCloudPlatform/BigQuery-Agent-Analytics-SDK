@@ -1331,16 +1331,21 @@ def test_legacy_demo_display_options():
   assert "use_container_width" not in source
 
   charts = [
-      call for call in calls if ast.unparse(call.func) == "st.plotly_chart"
+      call
+      for call in calls
+      if isinstance(call.func, ast.Attribute)
+      and call.func.attr == "plotly_chart"
   ]
-  assert charts
+  assert len(charts) == 3
   for chart in charts:
+    # The second positional argument is the deprecated use_container_width.
+    assert len(chart.args) == 1
     assert any(
         keyword.arg == "width"
         and isinstance(keyword.value, ast.Constant)
         and keyword.value.value == "stretch"
         for keyword in chart.keywords
-    ), f'st.plotly_chart on line {chart.lineno} must set width="stretch"'
+    ), f'plotly_chart on line {chart.lineno} must set width="stretch"'
 
 
 def assert_displayed_error_messages(sql, event_type, **columns):
