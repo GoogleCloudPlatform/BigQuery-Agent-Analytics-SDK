@@ -213,6 +213,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-string keys (such as `[{1: 2}]`) now renders as a table instead of
   raising a `TypeError`.
 
+- **A `(str, Enum)` key shows its value in a flat dict table too
+  (#1193)** — a key such as `EvalCategory.CAPABILITY` showed as
+  `capability` in the header of a list-of-dicts table but as
+  `EvalCategory.CAPABILITY` in a flat dict table. Both now show
+  `capability`. `StrEnum` keys already showed their value in both, and a
+  plain `Enum` key still shows as `Class.NAME`.
+
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as

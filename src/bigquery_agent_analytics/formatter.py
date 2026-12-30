@@ -24,6 +24,7 @@ Supports three modes:
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 import contextlib
 import io
 import json
@@ -105,22 +106,25 @@ def _cell(value: Any) -> str:
   return str(value).translate(_CELL_WHITESPACE)
 
 
-def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
+def _key_label(key: Hashable) -> str:
+  # A str key shows its string value in both table shapes, including a
+  # `(str, Enum)` member, whose `str()` is `Class.NAME`. Other keys, such as
+  # a plain `Enum` member, keep their `str()` form.
+  return _cell(str.__str__(key) if isinstance(key, str) else key)
+
+
+def _dict_list_to_table(rows: list[dict[Any, Any]]) -> str:
   """Render a list of dicts as a text table."""
   if not rows:
     return ""
   # Collect all keys across all rows to handle heterogeneous dicts.
-  seen: dict[str, None] = {}
+  seen: dict[Hashable, None] = {}
   for row in rows:
     for k in row:
       seen.setdefault(k, None)
   headers = list(seen)
-  # A str key such as a str-valued enum member shows its string value, as
-  # the header did before line breaks were replaced.
-  labels = {
-      h: _cell(str.__str__(h) if isinstance(h, str) else h) for h in headers
-  }
-  col_widths: dict[str, int] = {}
+  labels = {h: _key_label(h) for h in headers}
+  col_widths: dict[Hashable, int] = {}
   for h in headers:
     max_val = max(
         (len(_cell(r.get(h, ""))) for r in rows),
@@ -143,12 +147,12 @@ def _dict_list_to_table(rows: list[dict[str, Any]]) -> str:
   return "\n".join(lines)
 
 
-def _dict_to_table(data: dict[str, Any]) -> str:
+def _dict_to_table(data: dict[Any, Any]) -> str:
   """Render a flat dict as key-value pairs."""
   if not data:
     return ""
-  max_key = max(len(_cell(k)) for k in data)
+  max_key = max(len(_key_label(k)) for k in data)
   lines = []
   for k, v in data.items():
-    lines.append(f"{_cell(k).ljust(max_key)}  {_cell(v)}")
+    lines.append(f"{_key_label(k).ljust(max_key)}  {_cell(v)}")
   return "\n".join(lines)
