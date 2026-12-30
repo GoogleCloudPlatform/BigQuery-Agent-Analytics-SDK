@@ -3719,8 +3719,9 @@ class TestAfterFixAcceptanceCriteria:
     assert result.changed_versions == (name,)
     assert _marks(result) == {"search": None}
     assert result.others[0].change == 45
-    assert f"can't be compared. Not the same for all checks: {name}" in (
-        result.summary()
+    assert (
+        f"can't be compared. Not the same for all checks and diagnoses: {name}"
+        in result.summary()
     )
 
   def test_a_later_issue_leaves_the_unclear_number_alone(self, client, fixed):
@@ -3745,6 +3746,7 @@ class TestAfterFixAcceptanceCriteria:
     assert (result.fixed.issue_id, result.fixed.mark) == (fixed, None)
     assert (result.fixed.rate_before, result.fixed.rate_after) == (50, 0)
     assert result.fixed.change == -50
+    assert "fewer than" not in result.summary()
     (search,) = result.others
     assert (search.rate_before, search.rate_after) == (5, 20)
     assert (search.change, search.mark) == (15, "worse")
@@ -3784,6 +3786,7 @@ class TestIssuesAfterFix:
     assert _marks(stricter)["new"] == "new"
     few = issues_after_fix(client, fixed, "march-2", min_sessions=101)
     assert set(_marks(few).values()) == {"not_enough_data"}
+    assert "fewer than 101 checked sessions" in few.summary()
 
   def test_an_increase_of_exactly_the_limit_is_worse(self, client, fixed):
     # From 4 to 7 of 30 is a little less than 10 points in floats.
@@ -3809,6 +3812,9 @@ class TestIssuesAfterFix:
     _finish(client, "b", AFTER, passed=after - 5, search=5)
     result = issues_after_fix(client, fixed, "march-2")
     assert _marks(result) == {"search": "not_enough_data"}
+    lines = result.summary().splitlines()
+    (line,) = [line for line in lines if "fewer than 20 checked" in line]
+    assert line.startswith("fixed: ")
     if not before:
       (search,) = result.others
       assert (search.rate_before, search.rate_after) == (None, 25)
@@ -3908,6 +3914,8 @@ class TestIssuesAfterFix:
         [
             _check("s1", ended=AFTER),
             _check("s2", "excluded", ended=AFTER),
+            _check("s5", "excluded", ended=AFTER),
+            _check("s6", "excluded", ended=BEFORE),
             # Not finished, so its other rules change nothing.
             _check("s3", "not_finished", ended=AFTER, rules_version="2"),
             _check("s4", "not_finished", ended=AFTER, rules_version="2"),
@@ -3917,6 +3925,9 @@ class TestIssuesAfterFix:
     assert result.after.checked_sessions == 1
     assert result.before.not_finished_sessions == 0
     assert result.after.not_finished_sessions == 2
+    assert result.before.excluded_sessions == 1
+    assert result.after.excluded_sessions == 2
+    assert ", 1 excluded, 0 not finished" in result.summary()
     assert result.after.unclear_sessions == 0
     assert result.changed_versions == ()
 
@@ -4048,6 +4059,72 @@ class TestIssuesAfterFix:
     )
     result = issues_after_fix(client, fixed, "march-2")
     assert result.changed_versions == ("judge_id",)
+
+  @pytest.mark.parametrize("name", ["judge_id", "taxonomy_version"])
+  def test_a_diagnosis_recorded_again_without_a_check_is_noticed(
+      self, bq, client, fixed, name
+  ):
+    _issue(client, "search")
+    _finish(client, "a", BEFORE, passed=19, search=1)
+    _finish(client, "b", AFTER, passed=10, search=10)
+    table = "`test-project.analytics.agent_issue_evidence`"
+    bq.db.execute(
+        f"UPDATE {table} SET {name} = 'other' WHERE session_id = 'b-search0'"
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.changed_versions == (name,)
+    assert _marks(result) == {"search": None}
+
+  def test_a_diagnosis_that_leaves_an_issue_is_noticed(self, bq, client, fixed):
+    """Another judge may be why the session is in no issue now."""
+    _finish(client, "b", AFTER, fetch=2)
+    table = "`test-project.analytics.agent_issue_evidence`"
+    bq.db.execute(
+        f"UPDATE {table} SET judge_id = 'other', match_status = 'waiting'"
+        " WHERE session_id = 'b-fetch0'"
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.fixed.affected_after == 1
+    assert result.changed_versions == ("judge_id",)
+
+  def test_a_diagnosis_that_decides_nothing_can_have_another_judge(
+      self, bq, client, fixed
+  ):
+    _finish(client, "b", AFTER, fetch=3)
+    table = "`test-project.analytics.agent_issue_evidence`"
+    bq.db.execute(
+        f"UPDATE {table} SET judge_id = 'other', diagnosed_at = 0"
+        " WHERE session_id != 'b-fetch0'"
+    )
+    # b-fetch1 has a newer diagnosis, and b-fetch2 has passed since.
+    _finish(client, "b", AFTER, fetch=2)
+    record_checked_sessions(client, [_check("b-fetch2", ended=AFTER)])
+    # Diagnoses have no rules_version, which is not another version.
+    table = "`test-project.analytics.agent_session_checks`"
+    bq.db.execute(f"UPDATE {table} SET rules_version = '2'")
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.fixed.affected_after == 2
+    assert result.changed_versions == ()
+
+  def test_clear_failures_in_no_issue_are_shown(self, bq, client, fixed):
+    _finish(client, "a", BEFORE, passed=1, unclear=1, fetch=2, search=1)
+    _finish(client, "b", AFTER, passed=1, unclear=1, fetch=2, search=1)
+    record_checked_sessions(
+        client, [_check("undiagnosed", "failed_clear", ended=AFTER)]
+    )
+    table = "`test-project.analytics.agent_issue_evidence`"
+    bq.db.execute(
+        f"UPDATE {table} SET match_status = 'waiting'"
+        " WHERE session_id = 'b-fetch0'"
+    )
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.before.unmatched_sessions == 1
+    assert result.after.unmatched_sessions == 3
+    assert "5 checked (3 failed without a matching issue)," in result.summary()
+    _issue(client, "search")
+    result = issues_after_fix(client, fixed, "march-2")
+    assert result.before.unmatched_sessions == 0
+    assert result.after.unmatched_sessions == 2
 
   def test_the_deployment_selects_the_fix(self, client, fixed):
     _fix(client, fixed, deployment="march-9", deployed_at=AFTER)
