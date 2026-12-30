@@ -36,6 +36,7 @@ import sqlite3
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+from google.api_core.exceptions import Forbidden
 from google.api_core.exceptions import NotFound
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
@@ -3044,6 +3045,45 @@ class TestFixes:
     _fix(client, search, **change)
     assert [len(i.fixes) for i in list_issues(client)] == [1, 1]
 
+  def test_a_fix_with_nanoseconds_can_be_recorded_as_it_was_read(
+      self, bq, client, fetch
+  ):
+    pd = pytest.importorskip("pandas")
+    deployed_at = pd.Timestamp("2026-03-01T12:00:00.123456789Z")
+    _fix(client, fetch, deployed_at=deployed_at)
+    # The client gets the time that was hashed, not one it has to cut itself.
+    (sent,) = [
+        p.value
+        for sql, config in bq.queries
+        if _is_event_insert(sql)
+        for p in config.query_parameters
+        if p.name == "deployed_at"
+    ]
+    assert type(sent) is datetime
+    assert sent == DAY_1 + timedelta(microseconds=123456)
+    (issue,) = list_issues(client)
+    (fix,) = issue.fixes
+    assert fix.deployed_at == sent
+    _fix(client, fetch, deployed_at=fix.deployed_at)
+    _fix(client, fetch, deployed_at=deployed_at)
+    assert len(_events(bq)) == 1
+
+  def test_a_time_without_nanoseconds_keeps_its_event_id(
+      self, bq, client, fetch
+  ):
+    # These IDs are stored already, so they must not change.
+    _fix(client, fetch)
+    _fix(
+        client,
+        fetch,
+        deployment="march-3",
+        deployed_at=DAY_1 + timedelta(microseconds=5),
+    )
+    assert {e["deployment"]: e["event_id"] for e in _events(bq)} == {
+        "march-2": "v1:7ff4f8d251771dea6dcef976751ce3c4633b72a00053531cd23aa2d0eaf9f759",
+        "march-3": "v1:cad20207eb09449e30b7bfa4c4b10885083fd4fe91f05038735a8f4043e4d9a4",
+    }
+
   @pytest.mark.parametrize(
       "url",
       ["http://git.acme.example/7", "http://git/7", "https://[::1]:8443/7"],
@@ -3391,6 +3431,18 @@ class TestUpgrade:
     set_issue_status(client, issue_id, "in_progress", reason="b")
     assert _status(bq) == "in_progress"
     assert caplog.records == []
+
+  def test_a_failed_look_at_the_view_does_not_lose_the_event(
+      self, bq, client, issue_id, caplog, monkeypatch
+  ):
+    def refused(path):
+      raise Forbidden("no bigquery.tables.get")
+
+    monkeypatch.setattr(bq, "get_table", refused)
+    with caplog.at_level(logging.WARNING):
+      _fix(client, issue_id)
+    assert "no bigquery.tables.get" in caplog.text
+    assert len(_events(bq)) == 1
 
 
 def _affected(bq, *counts):

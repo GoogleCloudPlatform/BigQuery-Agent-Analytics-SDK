@@ -472,6 +472,11 @@ refused.
   If two such calls run at the same moment, both can be stored. `list_issues`
   then shows the one with the earlier `created_at`, which is also the time of
   the call. One deployment can fix several issues.
+- **A fix with a wrong value.** Events are never changed, so a fix recorded
+  with the wrong `deployed_at` stays, and its name is taken. Record it again
+  with the right time and a new name, such as `support-2026-03-02-corrected`,
+  and select it by that name. `fixes` still has the wrong one too, so don't
+  take the first or the last of them.
 - **A fix does not change the status.** Nothing is closed or reopened for you.
 - **What is refused.** An issue ID that `create_issue` did not store, a blank
   reason, a status that is not in the table above, a time without a time zone,
