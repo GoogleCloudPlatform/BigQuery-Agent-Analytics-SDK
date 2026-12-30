@@ -1406,6 +1406,18 @@ class TestMaterialize:
             id="legacy_summary_with_limit",
         ),
         pytest.param(
+            "Too many errors encountered. Limit is: 0. Field: score",
+            "No such field: score",
+            "Too many errors encountered. Limit is: 0. Field: score",
+            id="specific_error_starts_with_legacy_summary_with_limit",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 100",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_with_multi_digit_limit_without_period",
+        ),
+        pytest.param(
             "Too many errors encountered. Field: score has type STRING",
             "No such field: score",
             "Too many errors encountered. Field: score has type STRING",
