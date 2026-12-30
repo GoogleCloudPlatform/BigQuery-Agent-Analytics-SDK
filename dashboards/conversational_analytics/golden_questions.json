@@ -31,9 +31,9 @@
   "glossary": {
     "error_event": "An event whose type ends in _ERROR, or whose error_message holds real text, or whose status is exactly 'ERROR'. Placeholder messages such as 'None' or 'NaN' do not count. Matches ERROR_SQL_PREDICATE in src/bigquery_agent_analytics/event_semantics.py.",
     "call_key": "An opaque hash of trace_id and span_id that identifies one LLM or tool call. Rows missing either ID have no key and are left out of per-call results.",
-    "llm_call": "One call_key with at least one LLM_RESPONSE. A streamed call can log several LLM_RESPONSE rows and still counts once. A request that only logged LLM_ERROR is not counted.",
+    "llm_call": "One call_key with at least one LLM_RESPONSE. A streamed call can log several LLM_RESPONSE rows and still counts once. A request that only logged LLM_ERROR is not counted. A second final response that a producer logs under a new span_id can count as a second call. A call that crosses a window boundary can be counted in both windows, or have its rows split between them, so don't add up per-call results from adjacent windows.",
     "successful_llm_call": "An LLM call with no error_event on any of its rows. A streamed call that fails partway is not successful, even if its first chunks were fine.",
-    "tool_call": "One call_key with a TOOL_COMPLETED or TOOL_ERROR event. For a long-running tool this covers its first run only: the row logged when it resumes shares the invocation's span, so it is left out.",
+    "tool_call": "One call_key with a TOOL_COMPLETED or TOOL_ERROR event. For a long-running tool this covers its first run only: the row logged when it resumes shares the invocation's span, so it is left out. A call that crosses a window boundary can be counted in both windows, or have its rows split between them, so don't add up per-call results from adjacent windows.",
     "zero_ms_tool_call": "A tool call with 0 ms latency. Fast local tools can finish in under 1 ms, so 0 is valid data, not an error or a missing value.",
     "p50_p95": "50% or 95% of calls took this long or less. BigQuery computes these with APPROX_QUANTILES, so results on large tables are approximate.",
     "time_to_first_token": "Milliseconds from sending an LLM request to receiving the first token.",
@@ -650,7 +650,7 @@
         {
           "name": "prices",
           "type": "ARRAY<STRUCT<model STRING, input_usd_per_million FLOAT64, output_usd_per_million FLOAT64>>",
-          "description": "USD prices per million tokens, at most one entry per model. 0 means free. Entries with a missing, negative, or infinite price, or for '(unknown)', are ignored.",
+          "description": "USD prices per million tokens, at most one entry per model. 0 means free. Entries with a missing, negative, or non-finite price, or for '(unknown)', are ignored.",
           "synthetic_value": [
             {
               "model": "alpha",

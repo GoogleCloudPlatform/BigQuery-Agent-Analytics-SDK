@@ -3295,6 +3295,9 @@ class Client:
         continue
       eval_text = row.get("evaluation", "")
       parsed = _parse_json_from_text(eval_text or "")
+      if not isinstance(parsed, dict):
+        # A list or other non-object reply holds no scores.
+        parsed = None
 
       scores: dict[str, float] = {}
       if parsed and criterion.score_key in parsed:

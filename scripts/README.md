@@ -718,7 +718,9 @@ The script produces three views for each trace:
 When multiple traces are fetched (`--limit > 1`), a **summary table**
 shows session latency statistics (avg, P50, P95, min, max) and a
 per-agent breakdown. Session latency is the time between the first and
-last event timestamps, so a single-event session contributes 0 ms.
+last event timestamps, so a session with one timestamped event contributes
+0 ms. When only some sessions have timestamps, the summary shows how
+many contribute to the session statistics.
 Per-agent averages use measured span durations, including 0 ms, even
 when session totals are unavailable.
 
