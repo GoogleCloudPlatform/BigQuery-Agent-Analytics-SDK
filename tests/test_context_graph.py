@@ -79,6 +79,13 @@ class _SqliteDecisionTables:
 
   def __init__(self):
     self.db = sqlite3.connect(":memory:")
+    # SQLite before 3.44, as on the CI runners, has no built-in CONCAT.
+    if sqlite3.sqlite_version_info < (3, 44, 0):
+      self.db.create_function(
+          "CONCAT",
+          -1,
+          lambda *parts: "".join(str(p) for p in parts if p is not None),
+      )
     for table, columns in self._TABLES.items():
       self.db.execute(f"CREATE TABLE {table} ({columns})")
     self.replies = {}
