@@ -189,6 +189,12 @@ test("the scope note CSS guard accepts wrapping rules and rejects wrapping overr
       else assert.throws(() => assertScopeNoteWraps(css), assert.AssertionError, css);
     }
   }
+  for (const declarations of ["white-space: normal; flex-wrap: nowrap;", "flex-wrap: nowrap; white-space: nowrap;"]) {
+    assert.throws(() => assertScopeNoteWraps(`.scope-note { ${declarations} }`), {
+      name: "AssertionError",
+      message: ".scope-note { flex-wrap: nowrap }",
+    });
+  }
   assert.throws(() => assertScopeNoteWraps(nowrap(".brand:not(:has(.scope-note))")), {
     name: "AssertionError",
     message: /\.brand:not\(:has\(\.scope-note\)\).*Target the intended elements directly with a class\./,
