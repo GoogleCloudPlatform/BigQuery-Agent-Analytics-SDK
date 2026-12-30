@@ -280,7 +280,7 @@ class LLMAsJudge:
         return 0.0, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
-      if result and criterion.score_key in result:
+      if isinstance(result, dict) and criterion.score_key in result:
         value = result[criterion.score_key]
         if isinstance(value, bool):
           return 0.0, "Invalid judge score: expected a number from 0 to 10"
