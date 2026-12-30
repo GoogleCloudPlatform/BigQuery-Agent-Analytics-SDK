@@ -2307,9 +2307,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     empty, so a non-empty ``status`` counts as a failure, as do ``NULL``
     decisions and a reply that is missing or can't be parsed. When one row
     of a span fails, the decisions from the span's other rows are dropped
-    too, so the span is either kept as stored or fully replaced. If
-    *failed_spans* is given, each failed ``(session_id, span_id)`` is
-    appended to it once, so the caller can keep that span's earlier
+    too, so the span is either kept as stored or fully replaced. Each
+    failed ``(session_id, span_id)`` is listed once in the returned
+    list's ``failed_spans``, so the store can keep that span's earlier
     records.
 
     The query uses AI.GENERATE's SQL-style ``output_schema`` to return
