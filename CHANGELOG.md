@@ -159,8 +159,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `justification` (such as `9` or a list) raised and sent the whole batch to
   the Gemini API fallback. The justification is now kept as text.
   A score outside 0-10 is left unscored too, as the Gemini API judge
-  treats it as invalid, and a numeric `justification` is no longer read as
-  a score when the score key is missing. A session with no score for a
+  treats it as invalid. A session with no score for a
   criterion now fails even when that criterion's threshold is 0, as long as
   it has some other score: a reply that put its score under a different key
   (with one criterion or several), or a criterion left unscored while
