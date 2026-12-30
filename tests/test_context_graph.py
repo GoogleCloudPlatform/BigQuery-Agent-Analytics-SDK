@@ -82,6 +82,8 @@ class _SqliteDecisionTables:
     for table, columns in self._TABLES.items():
       self.db.execute(f"CREATE TABLE {table} ({columns})")
     self.replies = {}
+    # Raised by the extraction query when set, as for a timeout.
+    self.extraction_error = None
     self.client = MagicMock()
     self.client.query.side_effect = self._query
     self.client.load_table_from_json.side_effect = self._load
@@ -104,6 +106,11 @@ class _SqliteDecisionTables:
   def _query(self, sql, job_config=None):
     job = MagicMock()
     job.result.return_value = []
+    is_extraction = "decisions_json" in sql or (
+        "AS payload_text" in sql and "HITL_CONFIRMATION_REQUEST" in sql
+    )
+    if self.extraction_error is not None and is_extraction:
+      raise self.extraction_error
     if "decisions_json" in sql:
       replies = self.replies
       if isinstance(replies, dict):
@@ -2032,6 +2039,7 @@ class TestDecisionSemantics:
     dps, cands = mgr.extract_decision_points(["sess-1"])
     assert dps == []
     assert cands == []
+    assert dps.extraction_failed is False
 
   def test_extract_decision_points_client_path_returns_stubs(self):
     """use_ai_generate=False returns raw_payload stubs, no candidates."""
@@ -2650,6 +2658,121 @@ class TestDecisionSemantics:
           "session_ids"
       ]
 
+  def _extract_and_store(self, mgr, keep_spans=None):
+    """The separate public calls, as in the context graph v3 workflow."""
+    dps, cands = mgr.extract_decision_points(["sess-1"])
+    if keep_spans is None:
+      assert mgr.store_decision_points(dps, cands)
+    else:
+      assert mgr.store_decision_points(dps, cands, keep_spans=keep_spans)
+    assert mgr.create_decision_edges(["sess-1"])
+    return dps
+
+  @pytest.mark.parametrize(
+      "second_reply, kept",
+      [
+          ("null", True),
+          ({"decisions_json": "[]", "status": "RESOURCE_EXHAUSTED"}, True),
+          ("not json", True),
+          ("[]", False),
+      ],
+  )
+  def test_extract_then_store_keeps_a_failed_span(self, second_reply, kept):
+    """Extract, then store the result as is: a failed span keeps its rows.
+
+    The decision-points list carries the failed spans, so
+    ``store_decision_points`` keeps them without being told.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    self._extract_and_store(mgr)
+    before = self._snapshot(fake)
+
+    fake.replies = {"sA": second_reply, "sB": self._one_decision("B2")}
+    dps = self._extract_and_store(mgr)
+
+    assert dps.failed_spans == ([("sess-1", "sA")] if kept else [])
+    assert dps.extraction_failed is False
+    after = self._snapshot(fake)
+    for table, rows in after.items():
+      a_rows = [r for r in before[table] if "sA" in r]
+      assert [r for r in rows if "sA" in r] == (a_rows if kept else []), table
+    assert fake.rows("decision_points", "description") == (
+        ["A", "B2"] if kept else ["B2"]
+    )
+
+  def test_failed_spans_belong_to_the_list_they_came_with(self):
+    """Each extraction's list carries only its own failures.
+
+    A later successful extraction replaces the span, an explicit
+    ``keep_spans`` overrides the list's, and a list built by the caller
+    keeps nothing.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    self._extract_and_store(mgr)
+
+    fake.replies = {"sA": "null", "sB": self._one_decision("B2")}
+    failed = self._extract_and_store(mgr)
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+
+    # The next extraction succeeds for sA, so its list keeps nothing.
+    fake.replies = {
+        "sA": self._one_decision("A3"),
+        "sB": self._one_decision("B3"),
+    }
+    self._extract_and_store(mgr)
+    assert fake.rows("decision_points", "description") == ["A3", "B3"]
+
+    # The earlier list still carries only its own failure.
+    assert failed.failed_spans == [("sess-1", "sA")]
+
+    # keep_spans=[] overrides the failed spans the list carries.
+    fake.replies = {"sA": "null", "sB": self._one_decision("B4")}
+    self._extract_and_store(mgr, keep_spans=[])
+    assert fake.rows("decision_points", "description") == ["B4"]
+
+    # A list the caller builds carries no failed spans.
+    assert mgr.store_decision_points(
+        [DecisionPoint("dp-x", "sess-1", "sB", "test", "X")], []
+    )
+    assert fake.rows("decision_points", "description") == ["X"]
+
+  @pytest.mark.parametrize("use_ai_generate", [True, False])
+  def test_a_failed_extraction_query_replaces_nothing(self, use_ai_generate):
+    """If the whole query fails, nothing is deleted, and the build says so."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    first = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert first["decision_extraction_failed"] is False
+    before = self._snapshot(fake)
+
+    fake.extraction_error = RuntimeError("Timeout")
+    dps, cands = mgr.extract_decision_points(
+        ["sess-1"], use_ai_generate=use_ai_generate
+    )
+    assert (dps, cands) == ([], [])
+    assert dps.extraction_failed is True
+    assert mgr.store_decision_points(dps, cands)
+
+    second = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert second["decision_extraction_failed"] is True
+    assert second["decision_spans_failed"] == []
+    assert "decision_points_stored" not in second
+    assert self._snapshot(fake) == before
+
   def test_extract_decision_points_failure(self):
     mock_client = MagicMock()
     mock_client.query.side_effect = Exception("BQ error")
@@ -2658,6 +2781,7 @@ class TestDecisionSemantics:
     dps, cands = mgr.extract_decision_points(["sess-1"])
     assert dps == []
     assert cands == []
+    assert dps.extraction_failed is True
 
   @pytest.mark.parametrize("short_load", [False, True])
   def test_store_decision_points_second_stage_failure_preserves_targets(

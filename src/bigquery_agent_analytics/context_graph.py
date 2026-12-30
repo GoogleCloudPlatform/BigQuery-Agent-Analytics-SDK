@@ -63,7 +63,7 @@ Example usage::
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import copy
 from dataclasses import dataclass
 from dataclasses import field
@@ -1130,6 +1130,29 @@ def _candidate_score(value: Any) -> float:
 def _text_or(value: Any, default: Optional[str]) -> Optional[str]:
   """Returns ``value`` if it's a string, else ``default`` (null included)."""
   return value if isinstance(value, str) else default
+
+
+class _ExtractedDecisionPoints(list):
+  """The decision points ``extract_decision_points`` returns.
+
+  A plain list that also carries what the extraction couldn't read, so
+  ``store_decision_points`` called with this same list keeps the stored
+  decisions of the spans that failed. ``failed_spans`` holds those
+  ``(session_id, span_id)`` pairs; ``extraction_failed`` is True when the
+  whole query failed and nothing was read.
+  """
+
+  def __init__(
+      self,
+      decision_points: Iterable[DecisionPoint] = (),
+      failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
+      extraction_failed: bool = False,
+  ) -> None:
+    super().__init__(decision_points)
+    self.failed_spans: list[tuple[str, Optional[str]]] = list(
+        failed_spans or ()
+    )
+    self.extraction_failed = extraction_failed
 
 
 class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
@@ -2267,7 +2290,11 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
             those spans' earlier decisions.
 
     Returns:
-        A tuple of (decision_points, candidates) lists.
+        A tuple of (decision_points, candidates) lists. The
+        decision-points list also carries ``failed_spans`` (the spans
+        above) and ``extraction_failed`` (True when the whole query
+        failed), so passing it unchanged to ``store_decision_points``
+        keeps the stored decisions of the failed spans.
     """
     if use_ai_generate:
       return self._extract_decisions_via_ai_generate(
@@ -2324,7 +2351,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       rows = list(job.result())
     except Exception as e:
       logger.warning("AI.GENERATE decision extraction failed: %s", e)
-      return [], []
+      return _ExtractedDecisionPoints(extraction_failed=True), []
 
     all_dps: list[DecisionPoint] = []
     all_candidates: list[Candidate] = []
@@ -2425,7 +2452,10 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         len(all_dps),
         len(all_candidates),
     )
-    return all_dps, all_candidates
+    return (
+        _ExtractedDecisionPoints(all_dps, failed_spans=failed),
+        all_candidates,
+    )
 
   def _extract_decisions_for_client(
       self, session_ids: list[str]
@@ -2449,7 +2479,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       rows = list(job.result())
     except Exception as e:
       logger.warning("Decision point extraction failed: %s", e)
-      return [], []
+      return _ExtractedDecisionPoints(extraction_failed=True), []
 
     all_dps: list[DecisionPoint] = []
     for row in rows:
@@ -2470,7 +2500,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           )
       )
 
-    return all_dps, []
+    return _ExtractedDecisionPoints(all_dps), []
 
   def store_decision_points(
       self,
@@ -2500,11 +2530,16 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         decision_points: List of DecisionPoint objects.
         candidates: List of Candidate objects.
         keep_spans: ``(session_id, span_id)`` pairs whose stored decisions
-            should be kept.
+            should be kept. When omitted, the failed spans that
+            ``extract_decision_points`` recorded on *decision_points* are
+            used, so its result can be passed straight in. Pass a list
+            (``[]`` to keep nothing) to override that.
 
     Returns:
         True if successful.
     """
+    if keep_spans is None:
+      keep_spans = getattr(decision_points, "failed_spans", None)
     if not decision_points and not candidates:
       return True
 
@@ -2923,6 +2958,8 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         ``decision_spans_failed`` lists the ``(session_id, span_id)`` of
         spans whose AI.GENERATE extraction failed; their earlier decisions,
         candidates and edges are kept rather than replaced.
+        ``decision_extraction_failed`` is True when the whole extraction
+        query failed, in which case no stored decisions are replaced.
     """
     results: dict[str, Any] = {}
 
@@ -2946,6 +2983,10 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       results["decision_points_count"] = len(dps)
       # Spans whose extraction failed; their earlier decisions are kept.
       results["decision_spans_failed"] = failed_spans
+      # The whole extraction query failed, so nothing was read or replaced.
+      results["decision_extraction_failed"] = bool(
+          getattr(dps, "extraction_failed", False)
+      )
       if dps or cands:
         store_ok = self.store_decision_points(
             dps, cands, keep_spans=failed_spans

@@ -152,15 +152,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where `AI.GENERATE` set `status` (it then returns an empty `decisions`
   array, so the query now reads `status` too), returned null, or gave a reply
   that is empty or can't be parsed. Those decisions, their candidates and
-  their edges are kept, while the rest of the session is replaced as before;
-  a span that returns `[]` with no `status` still clears its old decisions.
+  their edges are kept, while the rest of the session is replaced as before.
+  A span that returns `[]` with no `status` still clears its old decisions
+  when another span of its session produced a decision; a session where no
+  span produced one isn't replaced at all, as before.
   When several events share a span and one of them fails, the span is kept
   whole rather than mixing in the others' new rows under the same ids, and
   `store_decision_points` likewise leaves out supplied rows of a kept span.
   `build_context_graph` lists the failed spans under `decision_spans_failed`
-  and logs one warning with their count, `extract_decision_points` takes a
-  `failed_spans` list to fill, and `store_decision_points` takes the spans to
-  keep as `keep_spans`.
+  and logs one warning with their count, and reports a failed extraction
+  query as `decision_extraction_failed`. The decision-points list that
+  `extract_decision_points` returns carries the failed spans
+  (`failed_spans`, plus `extraction_failed` when the whole query failed), so
+  passing it straight to `store_decision_points` keeps them too;
+  `store_decision_points` also takes the spans to keep as `keep_spans`, and
+  `extract_decision_points` takes a `failed_spans` list to fill.
 
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of

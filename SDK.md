@@ -2422,6 +2422,35 @@ decision edges. Retry waits can add up to 13 minutes 30 seconds with the
 default delay or 67 minutes 30 seconds with the maximum delay. BigQuery job
 time is additional.
 
+#### When decision extraction fails
+
+`AI.GENERATE` can fail for a single row, for example on a quota limit or a
+timeout. A rebuild keeps the stored decisions, candidates and edges of a span
+whose extraction failed, instead of deleting them, and replaces the rest of
+the session as usual. With `include_decisions=True`, the results report what
+happened:
+
+| Key | Meaning |
+|-----|---------|
+| `decision_spans_failed` | `(session_id, span_id)` of each span whose extraction failed; its stored decisions were kept |
+| `decision_extraction_failed` | `True` when the whole extraction query failed; no stored decisions were replaced |
+
+When you call the steps yourself, pass the lists `extract_decision_points`
+returns straight to `store_decision_points`. The decision-points list carries
+the failed spans, so the store keeps them:
+
+```python
+dps, cands = cgm.extract_decision_points(session_ids)
+print(dps.failed_spans, dps.extraction_failed)
+cgm.store_decision_points(dps, cands)  # keeps the failed spans' decisions
+cgm.create_decision_edges(session_ids)
+```
+
+If you build or filter the lists yourself, pass the spans to keep as
+`store_decision_points(dps, cands, keep_spans=...)`. Passing `keep_spans=[]`
+replaces every span. `extract_decision_points(..., failed_spans=...)` also
+appends the failed spans to a list you supply.
+
 ### Extract Business Entities (BizNodes)
 
 Extract business-domain entities from agent traces using `AI.GENERATE` with structured `output_schema`:
