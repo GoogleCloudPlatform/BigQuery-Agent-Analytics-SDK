@@ -218,12 +218,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `False` if all attempts fail.
 
 - **Import-lock errors for `Concurrent conflicting update` (#1205, #1212)** —
-  when BigQuery reports this error during publish, `EvalBenchRun.materialize()` raises the
-  import-lock `ValueError`. Native imports use the same publish code, and
-  native span-label sync includes the import-lock message in its
-  synchronization error for the same conflict. View policy updates on unchanged
-  re-imports also report import-lock conflicts. The importers surface these
-  errors without retrying the transaction.
+  when BigQuery reports this error during publish,
+  `EvalBenchRun.materialize()` raises the import-lock `ValueError`. Native
+  imports use the same publish code, and native span-label sync includes the
+  import-lock message in its synchronization error for the same conflict. View
+  policy updates on unchanged re-imports also report import-lock conflicts.
+  The importers surface these errors without retrying the transaction.
 
 - **`Span.from_bigquery_row()` reads malformed text and latency columns
   (#631)** — a non-string `agent`, `status`, `session_id`, `user_id` or
