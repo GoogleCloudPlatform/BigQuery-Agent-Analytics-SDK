@@ -200,6 +200,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kept memories stay in the order of the input, and the others are summarized
   from oldest to newest.
 
+- **A model reply cut off inside a JSON array is no longer read as its first
+  element (#1201)** — when a reply ended before its array closed, such as
+  `[{"correctness": 9}, {"correctness":` after hitting the output token
+  limit, or partway through a value such as `0.`, `tru` or `\u20` (also
+  inside a fenced block that follows prose), `_parse_json_from_text` returned the first object as if it were the
+  whole reply, so a judge could score a session from part of an answer. It
+  now returns `None`, like any other reply without usable JSON: `LLMAsJudge`
+  gives a score of 0 with the reply as feedback, the `ML.GENERATE_TEXT` batch
+  judge leaves the session unscored, and the performance judges and insights
+  facets treat it as unreadable. Brackets in prose before an object, such as
+  `[1]` or `[see below]`, are still skipped.
+
 - **Reading JSON from a model reply no longer raises on huge numbers or deep
   nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
   performance judge use to read model replies, raised `ValueError` on a

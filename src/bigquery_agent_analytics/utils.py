@@ -47,6 +47,66 @@ def strip_markdown_fences(text: Optional[str]) -> Optional[str]:
 # to linear on replies with many unclosed brackets.
 _MAX_ARRAY_STARTS = 32
 
+# Partial tokens a reply can end with when it is cut off mid-value: a number
+# that stops after "-", "." or an exponent mark, a literal that stops partway
+# ("tru", "fals", "nul"), or a "\u" escape at the end of a string that never
+# closes. The decoder reports these just before the end of the text rather
+# than at it. For an escape it depends on the Python version: 3.13 reports a
+# complete escape such as "\u0041" at the end as an unterminated string, but
+# 3.10-3.12 report it as an invalid escape, so up to 4 hex digits can follow.
+_PARTIAL_LITERAL_RE = re.compile(
+    r"-|t(?:r(?:u)?)?|f(?:a(?:l(?:s)?)?)?|n(?:u(?:l)?)?"
+)
+_PARTIAL_NUMBER_END_RE = re.compile(r"\.|[eE][+-]?")
+_PARTIAL_ESCAPE_RE = re.compile(r"u[0-9a-fA-F]{0,4}")
+# The longest of those tails: "u" and 4 hex digits.
+_MAX_PARTIAL_TAIL = 5
+
+
+def _is_cut_off(text: str, error: json.JSONDecodeError) -> bool:
+  """Tells whether a decode error means the text ended partway through JSON.
+
+  True when the decoder ran out of text, or when what is left from the error
+  to the end of the text is one value that was cut off partway, as in
+  '[{"a": 1}, {"b": tru' or '[{"a": 1}, {"b": 0.'.
+  """
+  if error.pos >= len(text) or error.msg.startswith("Unterminated string"):
+    return True
+  if len(text) - error.pos > _MAX_PARTIAL_TAIL:
+    return False
+  tail = text[error.pos :]
+  if error.msg == "Expecting value":
+    return _PARTIAL_LITERAL_RE.fullmatch(tail) is not None
+  if error.msg.startswith("Invalid \\uXXXX escape"):
+    return _PARTIAL_ESCAPE_RE.fullmatch(tail) is not None
+  if (
+      error.msg == "Expecting ',' delimiter"
+      and _PARTIAL_NUMBER_END_RE.fullmatch(tail)
+  ):
+    # Only a cut-off number if the number before it could go on: "1." or
+    # "1e" can, but "1.5." or "1e5e" are just invalid.
+    start = error.pos
+    while start > 0 and text[start - 1] in "0123456789+-.eE":
+      start -= 1
+    number = text[start : error.pos].lower()
+    if not number[-1:].isdigit():
+      return False
+    if tail == ".":
+      return "." not in number and "e" not in number
+    return "e" not in number
+  return False
+
+
+def _is_cut_off_at(text: str, start: int) -> bool:
+  """Tells whether the JSON value starting at ``start`` is cut off."""
+  try:
+    json.JSONDecoder().raw_decode(text, start)
+  except json.JSONDecodeError as e:
+    return _is_cut_off(text, e)
+  except (ValueError, RecursionError):
+    return False
+  return False
+
 
 def _parse_json_from_text(text: str) -> Optional[Any]:
   """Extracts and parses JSON from LLM response text.
@@ -78,14 +138,33 @@ def _parse_json_from_text(text: str) -> Optional[Any]:
   # "{", e.g. 'Here are the scores: [{...}, {...}]'. Brackets in the prose
   # that end before it, like "[1]", "tool_calls[0]" or "- [ ]", are skipped
   # so they can't hide the object that follows. With no "{" at all, the
-  # first array found is returned.
+  # first array found is returned. An array that is cut off before it
+  # closes makes the reply unusable.
   end_of_scan = brace if brace != -1 else len(stripped)
+  # strip_markdown_fences only removes fences that start the reply, so after
+  # prose ('Here it is:\n```json\n[...]\n```') the closing fence is still
+  # there. An array that was cut off before it fails on the fence rather than
+  # at the end of the text, so it is checked again without the fence.
+  before_fence = (
+      stripped[: len(stripped) - 3].rstrip()
+      if stripped.endswith("```")
+      else None
+  )
   bracket = stripped.find("[", 0, end_of_scan)
   failed = 0
   while bracket != -1 and failed < _MAX_ARRAY_STARTS:
     try:
       result, end = decoder.raw_decode(stripped, bracket)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as e:
+      if _is_cut_off(stripped, e) or (
+          before_fence is not None and _is_cut_off_at(before_fence, bracket)
+      ):
+        # The array was cut off before it closed, as in '[{"a": 1}, {"b":'
+        # or '[{"a": 1}, {"b": tru'.
+        # Everything after the "[" was read as part of it, so falling back to
+        # the first "{" would return one element as if it were the whole
+        # reply.
+        return None
       failed += 1
       next_start = bracket + 1
     except (ValueError, RecursionError):
