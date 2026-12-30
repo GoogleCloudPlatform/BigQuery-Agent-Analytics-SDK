@@ -1330,15 +1330,18 @@ def test_legacy_demo_display_options():
   assert options.get("width") == "stretch"
   assert "use_container_width" not in source
 
-  charts = [
-      call
-      for call in calls
-      if isinstance(call.func, ast.Attribute)
-      and call.func.attr == "plotly_chart"
-  ]
+  charts = sorted(
+      (
+          call
+          for call in calls
+          if isinstance(call.func, ast.Attribute)
+          and call.func.attr == "plotly_chart"
+      ),
+      key=lambda chart: (chart.lineno, chart.col_offset),
+  )
   assert len(charts) == 3, (
       "Expected 3 plotly_chart calls, "
-      f"found {len(charts)} at lines {sorted(chart.lineno for chart in charts)}"
+      f"found {len(charts)} at lines {[chart.lineno for chart in charts]}"
   )
   for chart in charts:
     # The second positional argument is the deprecated use_container_width.
