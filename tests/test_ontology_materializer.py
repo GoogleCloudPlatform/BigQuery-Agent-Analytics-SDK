@@ -1394,6 +1394,24 @@ class TestMaterialize:
             id="legacy_summary",
         ),
         pytest.param(
+            "Too many errors encountered",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_without_period",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 0.",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_with_limit",
+        ),
+        pytest.param(
+            "Too many errors encountered. Field: score has type STRING",
+            "No such field: score",
+            "Too many errors encountered. Field: score has type STRING",
+            id="specific_error_starts_with_legacy_summary",
+        ),
+        pytest.param(
             "Error while reading table: p.d.ext, error message: JSON table"
             " encountered too many errors, giving up. Rows: 1; errors: 1."
             " Please look into the errors[] collection for more details.",
