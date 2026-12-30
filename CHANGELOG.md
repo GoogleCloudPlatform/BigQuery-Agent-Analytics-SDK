@@ -137,6 +137,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kept memories stay in the order of the input, and the others are summarized
   from oldest to newest.
 
+- **Reading JSON from a model reply no longer raises on huge numbers or deep
+  nesting (#1179)** — `_parse_json_from_text`, which evaluators, insights and the
+  performance judge use to read model replies, raised `ValueError` on a
+  reply with an integer longer than Python's integer string conversion limit
+  (4,300 digits by default; it can be changed with `sys.set_int_max_str_digits`
+  or `PYTHONINTMAXSTRDIGITS`) and `RecursionError` on one
+  nested too deeply to decode. It now returns `None`, like any other reply
+  without usable JSON.
+
 - **A judge reply with an unreadable score no longer fails the batch (#1184)** —
   the `ML.GENERATE_TEXT` judge path read scores with `float()`, so a score
   that was a word, `null` or an integer too large for a float raised, and

@@ -51,6 +51,12 @@ def _parse_json_from_text(text: str) -> Optional[dict[str, Any]]:
     return json.loads(stripped)
   except (json.JSONDecodeError, TypeError):
     pass
+  except (ValueError, RecursionError):
+    # Decoding hit an integer longer than Python's digit limit or nesting
+    # too deep to decode. The decoder raises these before it reaches the end,
+    # so the text may not even be valid JSON. Either way it isn't usable, and
+    # retrying from the first "{" could return just one element of it.
+    return None
 
   # Try raw JSON extraction from the first object in surrounding prose.
   if "{" in stripped:
@@ -58,7 +64,7 @@ def _parse_json_from_text(text: str) -> Optional[dict[str, Any]]:
       start = stripped.index("{")
       result, _ = json.JSONDecoder().raw_decode(stripped[start:])
       return result
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
       pass
 
   return None
