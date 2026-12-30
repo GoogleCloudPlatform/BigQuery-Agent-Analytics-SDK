@@ -1510,6 +1510,7 @@ def test_format_job_insert_error_ignores_non_list_errors():
         ("r" * 600, "", "r" * 600 + " value", "r" * 64 + " value"),
         ("invalid", "", "invalid ::1", "invalid ::1"),
         ("invalid", "score", "invalid: ::1", "invalid score ::1"),
+        ("invalid", "score", "invalid:::1", "invalid score ::1"),
         ("invalid", "  ", "invalid value for field", "invalid value for field"),
         (
             "r" * 600,
@@ -1534,6 +1535,7 @@ def test_format_job_insert_error_ignores_non_list_errors():
         "long_leading_word_without_location",
         "leading_colons_after_space",
         "leading_colons_after_separator_colon",
+        "leading_colons_after_separator_colon_without_space",
         "leading_word_with_blank_location",
         "long_reason",
         "long_location",
