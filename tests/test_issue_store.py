@@ -4642,6 +4642,87 @@ class TestCheckIssue:
     assert found.answer == "still_happening"
     assert found.after == _period(20, unchecked_sessions=1)
 
+  def test_another_issue_and_a_check_without_a_time(self, bq, client, april):
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    _record(client, _run_of("on", 1, "failed_clear", after=True))
+    for change in (
+        "agent_issue_evidence` SET tool = 'search'",
+        "agent_session_checks` SET session_time = NULL",
+    ):
+      bq.db.execute(
+          f"UPDATE `test-project.analytics.{change} WHERE session_id = 'on0'"
+      )
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.after) == ("stopped", _period(20))
+
+  @pytest.mark.parametrize(
+      "result", ["passed", "not_finished", "failed_unclear", "excluded"]
+  )
+  @pytest.mark.parametrize("after", [False, True])
+  def test_a_diagnosis_newer_than_a_check_that_found_nothing(
+      self, client, april, result, after
+  ):
+    """The session was looked at again, and only the diagnosis was stored."""
+    now = DEPLOYED + timedelta(days=1)
+    first = _run_of("again", 1, result, after=after, checked_at=now)
+    _record(client, _baseline(), _run_of("new", 20, after=True), first)
+    second = _run_of(
+        "again", 1, "failed_clear", after=after, checked_at=now + HOUR
+    )
+    record_diagnoses(client, _diagnosed(second))
+    found = check_issue(client, april, "april")
+    if after:
+      assert found.answer == "still_happening"
+      assert found.after == _period(20, unchecked_sessions=1)
+    else:
+      assert found.before == _period(20, 5, unchecked_sessions=1)
+      assert found.after == _period(20)
+    # A later check that passes takes the place of that diagnosis.
+    third = {"after": after, "checked_at": now + 2 * HOUR}
+    _record(client, _run_of("again", 1, **third))
+    found = check_issue(client, april, "april")
+    assert found.answer != "still_happening"
+    assert found.before == _period(20 if after else 21, 5)
+    assert found.after == _period(21 if after else 20)
+
+  def test_of_a_check_and_a_diagnosis_made_at_once_the_check_counts(
+      self, client, april
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    when = {"after": True, "checked_at": now}
+    _record(client, _baseline(), _run_of("again", 1, "failed_unclear", **when))
+    failed = _run_of("again", 1, "failed_clear", **when)
+    record_diagnoses(client, _diagnosed(failed))
+    found = check_issue(client, april, "april")
+    assert found.after == _period(unclear_sessions=1)
+
+  def test_a_newer_diagnosis_of_another_issue_changes_nothing(
+      self, bq, client, april
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    first = _run_of("again", 1, "failed_unclear", after=True, checked_at=now)
+    _record(client, _baseline(), first)
+    second = _run_of(
+        "again", 1, "failed_clear", after=True, checked_at=now + HOUR
+    )
+    record_diagnoses(client, _diagnosed(second))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET tool = 'search' WHERE session_id = 'again0'"
+    )
+    found = check_issue(client, april, "april")
+    assert found.after == _period(unclear_sessions=1)
+
+  def test_a_diagnosis_newer_than_a_check_that_found_the_failure(
+      self, client, april
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    failed = _run_of("again", 1, "failed_clear", after=True, checked_at=now)
+    _record(client, _baseline(), failed, diagnose=False)
+    later = [dataclasses.replace(s, checked_at=now + HOUR) for s in failed]
+    record_diagnoses(client, _diagnosed(later))
+    assert check_issue(client, april, "april").after == _period(1, 1)
+
   def test_a_failure_in_the_last_row_was_checked(self, bq, client, april):
     _record(client, _baseline(), _run_of("new", 20, after=True))
     _record(client, _run_of("on", 1, "failed_clear", after=True))

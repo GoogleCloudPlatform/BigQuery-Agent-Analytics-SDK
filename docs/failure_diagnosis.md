@@ -624,8 +624,8 @@ Stopped after a fix does not mean stopped by it.
   session is checked again and passes, or its new check does not finish, an
   older diagnosis no longer counts.
 - **Which diagnosis belongs to a check.** The session's newest one, if it has
-  the same `judge_id` and `taxonomy_version` as the check and was made after
-  the session's last row. So when a session goes on, fails again and the new
+  the same `judge_id` and `taxonomy_version` as the check, was made after the
+  session's last row and is for a failure no later than that row. So when a session goes on, fails again and the new
   diagnosis is not stored, the older one does not stand in for it. One case
   can't be seen: the same rows checked again with the same judge, when only the
   new diagnosis is missing. Record both again. Another is a session that fails,
@@ -638,9 +638,17 @@ Stopped after a fix does not mean stopped by it.
   ones since the fix before you rely on `stopped`.
 - **Failures without a check.** Sessions with a diagnosis but no check are in no
   rate, since nothing says how many clean ones there were beside them. The same
-  goes for a failure later than the last row that the check saw, and for one
-  whose check has no `session_time`. One since the deployment still means
+  goes for a failure later than the last row that the check saw, for one whose
+  check has no `session_time`, and for one that was diagnosed after a check
+  that isn't `failed_clear`, for example when you look at an unclear session
+  again and record only the diagnosis. One since the deployment still means
   `still_happening`.
+- **Older failures without a diagnosis.** A session that was `failed_clear`
+  before the deployment and has no diagnosis is not in the earlier rate. If
+  such sessions failed for other reasons, the rate comes out too high and
+  `sessions_needed` too low. If they had this issue, it is the other way round.
+  When `undiagnosed_sessions` in `before` isn't 0, record those diagnoses
+  before you rely on `stopped`.
 - **Before or after.** A session with the issue counts by the time it failed, any
   other by its `session_time`. One without a time is in neither period. If
   the fix reached users step by step, take the time at which it had reached all

@@ -721,6 +721,8 @@ WHERE issue_id = @issue_id
 #
 # A failure after the last row that the check saw is one that has no check. So
 # is any failure if the check has no time, since nothing says that it saw it.
+# And so is one that was diagnosed after a check that did not find it: the
+# session was looked at again, and the check of that look was not recorded.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
 ranked_checks AS (
@@ -733,6 +735,7 @@ ranked_checks AS (
     COLLATE(sdk_version, '') AS sdk_version,
     COLLATE(taxonomy_version, '') AS taxonomy_version,
     COLLATE(judge_id, '') AS judge_id,
+    checked_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(identity_key, '')
       ORDER BY checked_at DESC, created_at DESC, COLLATE(check_id, '') DESC
@@ -759,6 +762,7 @@ checked AS (
   SELECT
     checks.*,
     diagnoses.failure_time,
+    diagnoses.diagnosed_at,
     COALESCE(diagnoses.has_issue, FALSE) AS has_issue,
     COALESCE(
       diagnoses.match_status = 'matchable'
@@ -783,6 +787,8 @@ kinds AS (
     *,
     CASE
       WHEN has_issue AND (session_time IS NULL OR failure_time > session_time)
+      THEN 'not_checked'
+      WHEN has_issue AND result != 'failed_clear' AND diagnosed_at > checked_at
       THEN 'not_checked'
       WHEN result = 'passed' THEN 'other'
       WHEN result = 'failed_clear' AND is_diagnosed AND has_issue
