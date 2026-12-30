@@ -148,13 +148,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_candidates_for_decision` (and so `export_audit_trail`) reads a null
   `score` as `0.0` too, instead of returning no candidates.
   A rebuild no longer deletes the stored decisions of a span whose extraction
-  failed (`AI.GENERATE` returned null, or a reply that is empty or can't be
-  parsed), since that's often a rate limit or a timeout. Those decisions, their
-  candidates and their edges are kept, while the rest of the session is
-  replaced as before; a span that returns `[]` still clears its old decisions.
+  failed, since that's often a rate limit or a timeout. A failure is a row
+  where `AI.GENERATE` set `status` (it then returns an empty `decisions`
+  array, so the query now reads `status` too), returned null, or gave a reply
+  that is empty or can't be parsed. Those decisions, their candidates and
+  their edges are kept, while the rest of the session is replaced as before;
+  a span that returns `[]` with no `status` still clears its old decisions.
+  When several events share a span and one of them fails, the span is kept
+  whole rather than mixing in the others' new rows under the same ids, and
+  `store_decision_points` likewise leaves out supplied rows of a kept span.
   `build_context_graph` lists the failed spans under `decision_spans_failed`
-  and logs one warning with their count, and `store_decision_points` takes the
-  spans to keep as `keep_spans`.
+  and logs one warning with their count, `extract_decision_points` takes a
+  `failed_spans` list to fill, and `store_decision_points` takes the spans to
+  keep as `keep_spans`.
 
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of

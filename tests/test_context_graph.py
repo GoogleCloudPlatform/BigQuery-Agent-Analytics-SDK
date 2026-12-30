@@ -57,7 +57,9 @@ class _SqliteDecisionTables:
 
   A stand-in for BigQuery that applies the real DELETE and INSERT
   statements, so a test can check which stored rows survive a rebuild.
-  *replies* maps span_id to the decisions_json AI.GENERATE returns.
+  *replies* maps span_id to what AI.GENERATE returns for it: the
+  decisions_json text, or a dict of row fields such as ``status``. A list
+  of ``(span_id, reply)`` pairs gives several rows for one span.
   """
 
   _TABLES = {
@@ -103,9 +105,16 @@ class _SqliteDecisionTables:
     job = MagicMock()
     job.result.return_value = []
     if "decisions_json" in sql:
+      replies = self.replies
+      if isinstance(replies, dict):
+        replies = list(replies.items())
       job.result.return_value = [
-          {"span_id": span, "session_id": "sess-1", "decisions_json": raw}
-          for span, raw in self.replies.items()
+          {
+              "span_id": span,
+              "session_id": "sess-1",
+              **(raw if isinstance(raw, dict) else {"decisions_json": raw}),
+          }
+          for span, raw in replies
       ]
     elif sql.startswith("BEGIN TRANSACTION") and "decision" in sql:
       params = {}
@@ -1984,7 +1993,11 @@ class TestDecisionSemantics:
     assert "decisions ARRAY<STRUCT<" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert "candidates ARRAY<STRUCT<" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert "TO_JSON_STRING(" in _EXTRACT_DECISION_POINTS_AI_QUERY
-    assert ").decisions" in _EXTRACT_DECISION_POINTS_AI_QUERY
+    assert "TO_JSON_STRING(gen.decisions) AS decisions_json" in (
+        _EXTRACT_DECISION_POINTS_AI_QUERY
+    )
+    # A failed row comes back with `status` set and empty `decisions`.
+    assert "gen.status AS status" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert "model_params => JSON" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert '"temperature": 0.0' in _EXTRACT_DECISION_POINTS_AI_QUERY
     for field in (
@@ -2358,8 +2371,20 @@ class TestDecisionSemantics:
           ("null", True),
           ("", True),
           ("not valid json {{{", True),
+          # A per-row AI.GENERATE failure: `status` is set and the typed
+          # `decisions` array comes back empty.
+          (
+              {
+                  "decisions_json": "[]",
+                  "status": "RESOURCE_EXHAUSTED: quota exceeded",
+              },
+              True,
+          ),
           # A reply with no decisions replaces them.
           ("[]", False),
+          ({"decisions_json": "[]", "status": ""}, False),
+          ({"decisions_json": "[]", "status": None}, False),
+          ({"decisions_json": "[]", "status": "  "}, False),
       ],
   )
   def test_rebuild_keeps_decisions_of_a_span_that_failed(
@@ -2458,6 +2483,143 @@ class TestDecisionSemantics:
     assert fake.rows("candidates", "candidate_id") == ["c-a"]
     assert fake.rows("made_decision_edges", "decision_id") == ["dp-a"]
     assert fake.rows("candidate_edges", "candidate_id") == ["c-a"]
+
+  @staticmethod
+  def _one_decision(name, status="SELECTED"):
+    return json.dumps(
+        [
+            {
+                "decision_type": "audience",
+                "description": name,
+                "candidates": [{"name": name, "score": 0.9, "status": status}],
+            }
+        ]
+    )
+
+  _ID_COLUMNS = {
+      "decision_points": "decision_id",
+      "candidates": "candidate_id",
+      "made_decision_edges": "edge_id",
+      "candidate_edges": "edge_id",
+  }
+
+  def _snapshot(self, fake):
+    return {
+        table: fake.rows(table, column)
+        for table, column in self._ID_COLUMNS.items()
+    }
+
+  @pytest.mark.parametrize("failure_first", [False, True])
+  def test_rebuild_keeps_a_span_whose_other_row_failed(self, failure_first):
+    """One failed row of a span keeps the span whole, without duplicates.
+
+    Several events can share a span id. If one of them fails while another
+    succeeds, the span's stored rows are kept and the new partial result is
+    dropped, so the same ids aren't stored twice.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    mgr.build_context_graph(["sess-1"], include_decisions=True)
+    before = self._snapshot(fake)
+
+    a_rows = [
+        ("sA", "null"),
+        ("sA", {"decisions_json": "[]", "status": "DEADLINE_EXCEEDED"}),
+    ]
+    if not failure_first:
+      a_rows.reverse()
+    a_rows.insert(
+        0 if not failure_first else 2, ("sA", self._one_decision("A2"))
+    )
+    fake.replies = [*a_rows, ("sB", self._one_decision("B2"))]
+
+    failed_spans = []
+    dps, cands = mgr.extract_decision_points(
+        ["sess-1"], failed_spans=failed_spans
+    )
+    assert failed_spans == [("sess-1", "sA")]
+    assert [dp.decision_id for dp in dps] == ["sess-1:dp:sB:0"]
+    assert [c.candidate_id for c in cands] == ["sess-1:dp:sB:0:c:0"]
+
+    result = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert result["decision_spans_failed"] == [("sess-1", "sA")]
+    assert self._snapshot(fake) == before
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+    assert fake.rows("candidates", "name") == ["A", "B2"]
+
+  def test_store_decision_points_leaves_out_rows_of_kept_spans(self):
+    """A caller passing rows for a kept span can't duplicate its ids."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    assert mgr.store_decision_points(
+        [
+            DecisionPoint("dp-a", "sess-1", "sA", "test", "old"),
+            DecisionPoint("dp-b", "sess-1", "sB", "test", "old"),
+        ],
+        [
+            Candidate("c-a", "dp-a", "sess-1", "A"),
+            Candidate("c-b", "dp-b", "sess-1", "B"),
+        ],
+    )
+    assert mgr.create_decision_edges(["sess-1"])
+    before = self._snapshot(fake)
+
+    assert mgr.store_decision_points(
+        [
+            DecisionPoint("dp-a", "sess-1", "sA", "test", "new"),
+            DecisionPoint("dp-a2", "sess-1", "sA", "test", "new"),
+            DecisionPoint("dp-b", "sess-1", "sB", "test", "new"),
+        ],
+        [
+            Candidate("c-a", "dp-a", "sess-1", "A"),
+            Candidate("c-a2", "dp-a2", "sess-1", "A2"),
+            Candidate("c-b", "dp-b", "sess-1", "B"),
+        ],
+        keep_spans=[("sess-1", "sA")],
+    )
+    assert mgr.create_decision_edges(["sess-1"])
+
+    assert self._snapshot(fake) == before
+    assert sorted(
+        fake.db.execute(
+            "SELECT decision_id, description FROM decision_points"
+        ).fetchall()
+    ) == [("dp-a", "old"), ("dp-b", "new")]
+
+  def test_rebuild_keeps_a_failed_span_with_no_span_id(self):
+    """A failed row whose span_id is NULL keeps that span's rows too."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        None: self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    mgr.build_context_graph(["sess-1"], include_decisions=True)
+    before = self._snapshot(fake)
+    null_span = {
+        table: [r for r in rows if "dp:None:" in r]
+        for table, rows in before.items()
+    }
+    assert null_span["decision_points"] == ["sess-1:dp:None:0"]
+    assert null_span["candidates"] == ["sess-1:dp:None:0:c:0"]
+
+    fake.replies = {None: "null", "sB": self._one_decision("B2")}
+    result = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert result["decision_spans_failed"] == [("sess-1", None)]
+    assert self._snapshot(fake) == before
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+
+    # A reply with no decisions clears them.
+    fake.replies = {None: "[]", "sB": self._one_decision("B3")}
+    mgr.build_context_graph(["sess-1"], include_decisions=True)
+    after = self._snapshot(fake)
+    for table, rows in after.items():
+      assert not [r for r in rows if "dp:None:" in r], table
+    assert fake.rows("decision_points", "description") == ["B3"]
 
   def test_store_decision_points_without_failed_spans_is_unchanged(self):
     """No failed span: the same deletes and parameters as before."""

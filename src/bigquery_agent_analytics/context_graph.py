@@ -584,9 +584,15 @@ ORDER BY base.timestamp ASC
 
 _EXTRACT_DECISION_POINTS_AI_QUERY = """\
 SELECT
-  base.span_id,
-  base.session_id,
-  TO_JSON_STRING(
+  span_id,
+  session_id,
+  TO_JSON_STRING(gen.decisions) AS decisions_json,
+  gen.status AS status
+FROM (
+  SELECT
+    base.span_id,
+    base.session_id,
+    base.timestamp,
     AI.GENERATE(
       CONCAT(
         'Extract agent decision points from the payload. ',
@@ -608,18 +614,18 @@ SELECT
       endpoint => '{endpoint}',
       model_params => JSON '{{"generationConfig": {{"temperature": 0.0, "topP": 0.1, "maxOutputTokens": 2048}}}}',
       output_schema => 'decisions ARRAY<STRUCT<decision_type STRING, description STRING, candidates ARRAY<STRUCT<name STRING, score FLOAT64, status STRING, rejection_rationale STRING>>>>'
-    ).decisions
-  ) AS decisions_json
-FROM `{project}.{dataset}.{table}` AS base
-WHERE base.session_id IN UNNEST(@session_ids)
-  AND base.event_type IN (
-    'LLM_RESPONSE',
-    'TOOL_COMPLETED',
-    'AGENT_COMPLETED',
-    'HITL_CONFIRMATION_REQUEST_COMPLETED'
-  )
-  AND base.content IS NOT NULL
-ORDER BY base.timestamp ASC
+    ) AS gen
+  FROM `{project}.{dataset}.{table}` AS base
+  WHERE base.session_id IN UNNEST(@session_ids)
+    AND base.event_type IN (
+      'LLM_RESPONSE',
+      'TOOL_COMPLETED',
+      'AGENT_COMPLETED',
+      'HITL_CONFIRMATION_REQUEST_COMPLETED'
+    )
+    AND base.content IS NOT NULL
+)
+ORDER BY timestamp ASC
 """
 
 _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY = """\
@@ -2236,6 +2242,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       self,
       session_ids: list[str],
       use_ai_generate: bool = True,
+      failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
   ) -> tuple[list[DecisionPoint], list[Candidate]]:
     """Extracts decision points and candidates from agent traces.
 
@@ -2253,12 +2260,19 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Args:
         session_ids: Sessions to extract decision points from.
         use_ai_generate: Whether to use server-side extraction.
+        failed_spans: Optional list. With *use_ai_generate*, the
+            ``(session_id, span_id)`` of each span whose generation failed
+            is appended to it, once per span. Pass it to
+            ``store_decision_points(..., keep_spans=...)`` so a rebuild keeps
+            those spans' earlier decisions.
 
     Returns:
         A tuple of (decision_points, candidates) lists.
     """
     if use_ai_generate:
-      return self._extract_decisions_via_ai_generate(session_ids)
+      return self._extract_decisions_via_ai_generate(
+          session_ids, failed_spans=failed_spans
+      )
     return self._extract_decisions_for_client(session_ids)
 
   def _extract_decisions_via_ai_generate(
@@ -2268,11 +2282,17 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
   ) -> tuple[list[DecisionPoint], list[Candidate]]:
     """Server-side decision extraction using AI.GENERATE.
 
-    A row whose generation failed (``NULL`` decisions, or a reply that is
-    missing or can't be parsed) is skipped, unlike a row that returns
-    ``[]``, which is a success with no decisions. If *failed_spans* is
-    given, the ``(session_id, span_id)`` of each failed row is appended to
-    it, so the caller can keep that span's earlier records.
+    A row whose generation failed is skipped, unlike a row that returns
+    ``[]`` with no ``status``, which is a success with no decisions.
+    AI.GENERATE reports a per-row failure (quota, timeout, safety block,
+    truncated output) in ``status`` and leaves the typed ``decisions``
+    empty, so a non-empty ``status`` counts as a failure, as do ``NULL``
+    decisions and a reply that is missing or can't be parsed. When one row
+    of a span fails, the decisions from the span's other rows are dropped
+    too, so the span is either kept as stored or fully replaced. If
+    *failed_spans* is given, each failed ``(session_id, span_id)`` is
+    appended to it once, so the caller can keep that span's earlier
+    records.
 
     The query uses AI.GENERATE's SQL-style ``output_schema`` to return
     a typed ``decisions`` array, then ``TO_JSON_STRING`` converts that
@@ -2314,6 +2334,13 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       span_id = row.get("span_id", "")
       session_id = row.get("session_id", "")
       raw_json = row.get("decisions_json", "")
+
+      # AI.GENERATE sets `status` when the row failed and returns an empty
+      # `decisions` array, so "[]" alone doesn't mean "no decisions".
+      status = row.get("status")
+      if isinstance(status, str) and status.strip():
+        failed.append((session_id, span_id))
+        continue
 
       if not raw_json:
         failed.append((session_id, span_id))
@@ -2381,6 +2408,16 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           len(failed),
           len(rows),
       )
+      # Several events can share a span. If any of them failed, leave the
+      # whole span to its stored records instead of mixing in a partial
+      # result whose ids would collide with the kept ones.
+      failed = list(dict.fromkeys(failed))
+      failed_set = set(failed)
+      all_dps = [
+          dp for dp in all_dps if (dp.session_id, dp.span_id) not in failed_set
+      ]
+      kept_ids = {dp.decision_id for dp in all_dps}
+      all_candidates = [c for c in all_candidates if c.decision_id in kept_ids]
       if failed_spans is not None:
         failed_spans.extend(failed)
     logger.info(
@@ -2450,7 +2487,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     Prior decisions of the ``(session_id, span_id)`` pairs in
     *keep_spans*, with their candidates and edges, are not deleted. Pass
     the spans whose extraction failed, so a rerun after a transient
-    failure doesn't lose their history.
+    failure doesn't lose their history. Supplied decision points of a kept
+    span, and the candidates of those decision points, are left out, so
+    they can't be inserted next to the kept rows with the same ids.
 
     If BigQuery aborts the publish due to a concurrent update, the call
     tries again, up to 3 times in total. The call blocks between attempts
@@ -2487,6 +2526,19 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         key=str,
     )
     if keep:
+      keep_set = set(keep)
+      dropped = {
+          dp.decision_id
+          for dp in decision_points
+          if (dp.session_id, dp.span_id) in keep_set
+      }
+      if dropped:
+        decision_points = [
+            dp
+            for dp in decision_points
+            if (dp.session_id, dp.span_id) not in keep_set
+        ]
+        candidates = [c for c in candidates if c.decision_id not in dropped]
       templates = (
           _DELETE_MADE_DECISION_EDGES_KEEPING_SPANS_QUERY,
           _DELETE_CANDIDATE_EDGES_KEEPING_SPANS_QUERY,
@@ -2886,14 +2938,11 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     # Step 3: Decision Semantics (if enabled)
     if include_decisions:
       failed_spans: list[tuple[str, Optional[str]]] = []
-      if use_ai_generate:
-        dps, cands = self._extract_decisions_via_ai_generate(
-            session_ids, failed_spans=failed_spans
-        )
-      else:
-        dps, cands = self.extract_decision_points(
-            session_ids, use_ai_generate=False
-        )
+      dps, cands = self.extract_decision_points(
+          session_ids,
+          use_ai_generate=use_ai_generate,
+          failed_spans=failed_spans,
+      )
       results["decision_points_count"] = len(dps)
       # Spans whose extraction failed; their earlier decisions are kept.
       results["decision_spans_failed"] = failed_spans
