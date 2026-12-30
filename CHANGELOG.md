@@ -401,12 +401,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`gm import-dataplex-glossary` fails on malformed list pages
   (#833)** — A category or term page whose `categories` or `terms` is present
-  but isn't a collection of items now fails with `import-api-error`. A string
-  or a mapping does not count as a collection. A falsy value (`None`, `0`,
-  `""`) used to be read as an empty page, so categories or terms could be left
-  out without an error. The Google client is
-  not affected: it returns an empty repeated field. A custom client that
-  returns `None` for a page with no categories or terms should return `[]`.
+  but isn't a collection of items now fails with `import-api-error`. A
+  string, bytes or a mapping does not count as a collection. A falsy value
+  (`None`, `0`, `""`) used to be read as an empty page, so categories or terms
+  could be left out without an error. The Google client is not affected: it
+  returns an empty repeated field. A custom client that returns `None` for a
+  page with no categories or terms should return `[]`.
 
 - **`gm import-dataplex-glossary` fails on prematurely exhausted
   entry-link pagers (#833)** — A `LookupEntryLinks` pager that ends with a
