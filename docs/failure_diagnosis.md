@@ -486,7 +486,9 @@ refused.
   history still shows which account ran a query. `reason` is stored as given.
 - **An older view.** If `agent_issues_summary` was created before it had a
   `status`, both functions log a warning and leave it as it is. `list_issues`
-  doesn't read the view, so it shows the status either way.
+  doesn't read the view, so it shows the status either way. If the view can't
+  be looked up, for example without `bigquery.tables.get`, that is also only
+  logged, and the event is stored.
 - **What it sends.** `list_issues` only reads, so it needs no right to create
   tables. It sends one query. If the dataset has no `agent_issue_events` yet,
   it sends a second one without that table, and every issue is `open` and has

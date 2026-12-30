@@ -3052,15 +3052,12 @@ class TestFixes:
     deployed_at = pd.Timestamp("2026-03-01T12:00:00.123456789Z")
     _fix(client, fetch, deployed_at=deployed_at)
     # The client gets the time that was hashed, not one it has to cut itself.
-    (sent,) = [
-        p.value
-        for sql, config in bq.queries
-        if _is_event_insert(sql)
-        for p in config.query_parameters
-        if p.name == "deployed_at"
-    ]
+    # Asked here, because the client cuts its query parameters as well.
+    sent = issue_store._past("deployed_at", deployed_at, DAY_1 + HOUR)
     assert type(sent) is datetime
     assert sent == DAY_1 + timedelta(microseconds=123456)
+    # Diagnoses and checks hash their times through this one.
+    assert issue_store._utc(deployed_at) == sent.isoformat()
     (issue,) = list_issues(client)
     (fix,) = issue.fixes
     assert fix.deployed_at == sent
