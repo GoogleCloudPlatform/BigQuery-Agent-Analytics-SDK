@@ -773,8 +773,14 @@ def test_concurrent_same_pin_syncs_cannot_duplicate_rows(
             )
         ),
     )
-  with pytest.raises(ValueError, match="concurrent"):
+  with pytest.raises(ValueError, match="claimed the import lock"):
     _materialize(_acceptance_run(), second)
+  syncs = [
+      sql
+      for sql, _ in second.queries
+      if native_events._SPAN_STALE_PIN_MESSAGE in sql
+  ]
+  assert len(syncs) == 1
   assert len(shared) == 3
   assert {row["import_version"] for row in shared} == {"v1"}
 
