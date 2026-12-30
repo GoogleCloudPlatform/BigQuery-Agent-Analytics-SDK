@@ -570,6 +570,108 @@ class TestParseJson:
     result = _parse_json_from_text(text)
     assert result == {"score": 9, "justification": justification}
 
+  def test_array_after_prose_comes_back_whole(self):
+    text = 'Here are the scores: [{"score": 1}, {"score": 2}] Done.'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_object_after_a_bracket_that_is_not_json(self):
+    text = 'Scores [see below]: {"score": 9} Done.'
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          'Note [1]: {"score": 9}',
+          'The agent called tool_calls[0] correctly. {"score": 9}',
+          'Scale [1, 10]: {"score": 9}',
+          '- [ ] facts checked\n{"score": 9}',
+          'Step [1]:\n```json\n{"score": 9}\n```',
+          'Required ["score"]: {"score": 9}',
+          '[1] [2] [3] {"score": 9}',
+          'Empty [] list: {"score": 9}',
+          # The bracket ends right where the object starts.
+          '[1]{"score": 9}',
+      ],
+  )
+  def test_brackets_in_prose_before_an_object_are_skipped(self, text):
+    # A JSON-looking bracket that ends before the object can't hide it.
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  def test_array_after_a_bracket_that_is_not_json_comes_back_whole(self):
+    text = 'Scores [see below]: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_array_after_a_closed_bracket_comes_back_whole(self):
+    # The scan goes on past "[1]" to the array that holds the first "{".
+    text = 'Per [1]: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  @pytest.mark.parametrize("bracket", ["[1] ", "- [ ] checked\n"])
+  def test_array_after_many_closed_brackets_comes_back_whole(self, bracket):
+    # Brackets that decode don't count toward the limit on tries.
+    text = bracket * 40 + '[{"a": 1}, {"a": 2}]'
+    assert _parse_json_from_text(text) == [{"a": 1}, {"a": 2}]
+
+  def test_array_nested_too_deeply_after_prose_returns_none(self):
+    depth = 1_000_000
+    text = "Here: " + "[" * depth + "]" * depth
+    assert _parse_json_from_text(text) is None
+
+  def test_array_after_a_brace_that_is_not_json_returns_none(self):
+    # Unchanged: nothing after a "{" that doesn't parse is tried, since in
+    # a cut-off reply that would return just a piece of it.
+    text = 'Note {format}: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) is None
+
+  def test_object_with_a_nested_array_after_prose(self):
+    text = 'Analysis: {"tags": ["a"], "score": 9}'
+    assert _parse_json_from_text(text) == {"tags": ["a"], "score": 9}
+
+  def test_array_after_prose_without_objects(self):
+    assert _parse_json_from_text("Scores: [1, 2, 3]") == [1, 2, 3]
+
+  def test_many_brackets_before_an_object(self):
+    # Only the first _MAX_ARRAY_STARTS failed "[" are tried, so this stays
+    # fast, and the object is still found.
+    from bigquery_agent_analytics import utils
+
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = "Notes: " + "[x] " * 5000 + '{"score": 9}'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == utils._MAX_ARRAY_STARTS
+    assert starts.count("{") == 1
+
+  def test_scan_skips_past_an_array_that_decodes(self):
+    # An array that decodes but ends before the "{" is skipped as a whole,
+    # so the "[" inside it are not tried one by one.
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = 'Refs: [1, [2], [3, [4]]] {"score": 9}'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == 1
+    assert starts.count("{") == 1
+
+  def test_array_after_prose_with_an_undecodable_element_returns_none(self):
+    # Not just the first object of the array.
+    text = (
+        'Here are the scores: [{"score": 1}, '
+        f'{{"score": {self._over_digit_limit()}}}]'
+    )
+    assert _parse_json_from_text(text) is None
+
   def test_empty_input(self):
     assert _parse_json_from_text("") is None
     assert _parse_json_from_text(None) is None
