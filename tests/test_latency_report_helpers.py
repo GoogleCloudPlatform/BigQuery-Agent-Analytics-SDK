@@ -37,6 +37,7 @@ try:
   from latency_report import _build_json_output  # noqa: E402
   from latency_report import _extract_text
   from latency_report import _span_label
+  from latency_report import _write_md_report
   from latency_report import format_ms
   from latency_report import render_summary_table
   from latency_report import render_timing_tree
@@ -416,6 +417,24 @@ class TestRenderSummaryTable:
     assert "Summary" in result
     assert "Avg" in result
     assert "P50" in result
+    assert "Sessions with measured latency" not in result
+
+  def test_partial_session_latency_coverage(self, tmp_path, monkeypatch):
+    traces = [
+        _FakeTrace([], total_latency_ms=ms, session_id=f"s{i}")
+        for i, ms in enumerate((0.0, None, 80.0))
+    ]
+    result = render_summary_table(traces)
+    assert "Sessions: 3" in result
+    assert "Sessions with measured latency: 2" in result
+    assert "Avg:  40ms" in result
+    assert "Min:  0ms" in result
+    assert "P95:  80ms" in result
+
+    monkeypatch.setattr("latency_report._script_dir", str(tmp_path))
+    report = _write_md_report(traces, "project", "dataset", "table", "US")
+    with open(report, encoding="utf-8") as f:
+      assert result in f.read()
 
   def test_zero_latency_is_reported(self):
     trace = _FakeTrace(
@@ -442,7 +461,8 @@ class TestRenderSummaryTable:
     assert "Sessions: 3" in result
     assert "worker" in result and "40ms  (n=2)" in result
     assert "No session latency data" in result
-    assert "Avg:" not in result and "P50:" not in result
+    for label in ("Avg:", "P50:", "P95:", "Min:", "Max:"):
+      assert label not in result
     output = _build_json_output(traces)
     assert output["summary"] == {"sessions": 3}
     assert output["per_agent"]["worker"] == {"count": 2, "avg_ms": 40}
