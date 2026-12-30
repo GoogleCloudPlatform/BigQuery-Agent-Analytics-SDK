@@ -100,7 +100,8 @@ class TableStatus:
       idempotent: True only if cleanup succeeded before insert.
       insert_error: Short reason for an insert failure, or None on success.
           BigQuery error messages can quote rejected cell values, which may
-          also appear in the propagated ``error_detail`` and ``report_json``.
+          also appear in the propagated ``error_detail`` and ``report_json``
+          and in the job logs.
   """
 
   table_ref: str
@@ -155,7 +156,11 @@ def _is_job_error_summary(message: str) -> bool:
 def _format_error_entry(entry: dict, message: str) -> str:
   reason = _single_line(str(entry.get("reason") or ""))
   location = _single_line(str(entry.get("location") or ""))
-  if reason and (message == reason or message.startswith(f"{reason}:")):
+  if reason and (
+      message == reason
+      or message.startswith(f"{reason}:")
+      or (not location and message.startswith(f"{reason} "))
+  ):
     message = message[len(reason) :].lstrip(": ")
   return " ".join(
       part for part in (reason[:64], location[:128], message) if part
