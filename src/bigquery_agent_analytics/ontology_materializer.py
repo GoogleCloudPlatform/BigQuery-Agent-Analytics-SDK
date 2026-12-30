@@ -141,7 +141,7 @@ def _is_job_error_summary(message: str) -> bool:
       re.match(
           r"(?:Error while reading data, error message: )?"
           r"(?:[\w ]+ encountered too many errors\b"
-          r"|Too many errors encountered\.?\Z)",
+          r"|Too many errors encountered\.?(?: Limit is: \d+\.?)?\Z)",
           message,
       )
       or re.search(
