@@ -648,6 +648,22 @@ class TestParseJson:
     assert starts.count("[") == utils._MAX_ARRAY_STARTS
     assert starts.count("{") == 1
 
+  def test_scan_skips_past_an_array_that_decodes(self):
+    # An array that decodes but ends before the "{" is skipped as a whole,
+    # so the "[" inside it are not tried one by one.
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = 'Refs: [1, [2], [3, [4]]] {"score": 9}'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == 1
+    assert starts.count("{") == 1
+
   def test_array_after_prose_with_an_undecodable_element_returns_none(self):
     # Not just the first object of the array.
     text = (
