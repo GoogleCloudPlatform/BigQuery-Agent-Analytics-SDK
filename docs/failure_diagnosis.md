@@ -243,16 +243,19 @@ match `500`. Quotes and mathematical symbols can introduce fractions.
 After a slash, currency symbol or a marker such as `#` the check considers
 both readings.
 
-In quotes, the check compares comma-separated fields individually, even
-in `500,100 rows`. This can hide an unrelated row number. A private `5 mm`
-leaves `Read 5,000 mm today` visible because the unit matches. A separate
-private `5` still hides that quote.
+A private `500` can hide either `500,100 rows` or `15,500 rows` because
+a comma can separate columns. A CSV header such as `order_id,amount`
+identifies `101,500` as two fields. Without a header, the check avoids
+splitting ambiguous groups on both sides. For example, `2026-11-15,500`
+hides `Observed 500` but leaves `Total 15,500 rows` visible.
 
-Three-digit groups are ambiguous. In private prose and JSON, `1,234.50`
-matches `1,234.5` but does not supply `1`, `234.50` or `1234.50` as separate
-amounts. A CSV header such as `order_id,amount` identifies `101,500` as
-two fields. A quote can also repeat a grouped amount inside a longer list,
-so a private `5,000` hides `100,5,000,200`.
+Grouping stays significant. A private `1234567` does not match `1,234,567`.
+In prose and JSON, `1,234.50` matches `1,234.5` without supplying `1` or
+`234.50` separately. A grouped amount can also occur inside a longer
+list on either side. For example, `100,500` matches `.75,100,500`.
+A matching unit helps distinguish a measurement from the first column.
+Both `5 mm` and `-5 mm` leave `Read 5,000 mm today` visible, including
+when supplied as JSON or CSV values. A separate private `5` still hides it.
 
 Versions with multiple dots, IPv4 addresses, dotted dates and hexadecimal
 values match as whole tokens. For ordinary decimals, the private input

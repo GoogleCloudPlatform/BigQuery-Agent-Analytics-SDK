@@ -460,6 +460,20 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         (".75", "100,.75,200"),
         (".75", "WHERE x IN (100,.75,200)"),
         (".75", '"v":[100,.75,200]'),
+        ("123,456", ".75,123,456"),
+        ("123,456", '{"row": ".75,123,456"}'),
+        ("100,000", "WHERE x IN (.5,100,000)"),
+        ("Paid $.75,100", "Expected 100"),
+        ("Item#.75,100", "Expected 100"),
+        ("Ratio 1/.75,100", "Expected 100"),
+        ("100,5,000,200", "Paid 5,000"),
+        ("100,123,456,789", "Paid 123,456"),
+        ("2026-11-15,500", "Observed 500"),
+        ("2026-11-15,500", "Recorded 2026-11-15,500"),
+        (500, "Total 15,500 rows"),
+        ("Price 500 USD", "Observed 100,500"),
+        ("Order total $500", "Observed 100,500"),
+        ("Totals 100,2500", "Observed 2500"),
         ("5,000", "WHERE x IN (100,5,000,200)"),
         ("5,000", '"v":[100,5,000,200]'),
         ("5,000", "5,000,100"),
@@ -492,6 +506,13 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         (500, 'Field "a%".500'),
         (500, "Total (approx).500"),
         (500, "Field “total”.500"),
+        (500, "Feld „total“.500"),
+        (".75", "Observed ”.75”"),
+        (".75", 'Table |1|".75"|'),
+        (".05", 'Table |1|".05"|'),
+        (".75", '<val>".75"</val>'),
+        (".75", 'WHERE x>".75"'),
+        (".75", 'delta -".75"'),
         (500, "Item#.500"),
         (500, "Ref§.500"),
         (500, "Note!.500"),
@@ -520,6 +541,7 @@ def test_private_amount_after_punctuation(reference, quote):
     ("reference", "amount", "other"),
     [
         (".75", "Expected 0.75", "Check 75 rows"),
+        (".75", 'Field "a(1)"..75', "Read 12.75 mm"),
         (".05", "Expected 0.05", "Check 5 rows"),
         (0.05, "Paid $.05", "Time 10:05"),
         (".50", "Threshold 0.50", "Check 50 rows"),
@@ -556,6 +578,19 @@ def test_private_amount_after_punctuation(reference, quote):
         ("Paid 5,000.00", "Total 5,000", "Check 0 errors"),
         ("id_1,234", "Check id_1,234", "Check 234 rows"),
         ("Range 1,000-2,000", "Range 1,000-2,000", "Step 1 failed"),
+        ("rate,total\n.75,123,456", "Paid 123,456", "Step 123 failed"),
+        ("rate,total\n.75,123,456", "Expected 0.75", "Check 456 rows"),
+        ("id_1,234", "Check id_1,234", "Processed 1,234 rows"),
+        ("2026-11-15,500", "Observed 500", "Total 15,500 rows"),
+        ({"width": "5 mm"}, "Read 5.0 mm", "Read 5,000 mm today"),
+        (["5 mm"], "Read 5.0 mm", "Read 5,000 mm"),
+        ('day,rain\n1,"5 mm"', "Read 5.0 mm", "Read 5,000 mm"),
+        ("5 mm", "Read 5,000 mm2", "Read 5,000 mm"),
+        ("-5 mm", "Read -5.0 mm", "Read 5,000 mm"),
+        ("+5 mm", "Read 5.0 mm", "Read 5,000 mm"),
+        ('|1|".75"|', "Read 0.75", "Check 75 values"),
+        ('x>".05"', "Read 0.05", "Check 5 values"),
+        (1234567, "Total 1234567", "Total 1,234,567"),
     ],
 )
 def test_decimal_and_grouped_answers_do_not_supply_fragments(
@@ -568,6 +603,25 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
   assert packet["issue"]["title"] == "withheld"
   assert packet["fix"]["test_steps"] == other
   assert amount not in md and other in md
+
+
+@pytest.mark.parametrize("rate", [".75", "0.75"])
+def test_grouped_context_after_decimal_field(rate):
+  example = _example(context={"quantity limits": "100,500"})
+  title = f"{rate},100,500"
+  raw, md = build_evidence_packet([example], title=title)
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert title not in md
+
+
+@pytest.mark.parametrize("amount", [".75", ".05"])
+def test_quoted_fraction_after_table_separator(amount):
+  title = f'|1|"{amount}"|'
+  raw, md = build_evidence_packet(
+      [_example(reference_answer=amount)], title=title
+  )
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert json.dumps(title) not in md
 
 
 def test_bare_reference_takes_precedence_over_unit():
