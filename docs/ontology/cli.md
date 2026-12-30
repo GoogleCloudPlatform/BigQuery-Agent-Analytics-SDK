@@ -335,8 +335,9 @@ as before.
   A failed lookup fails the import too. A response-page token fails
   the lookup if set to a non-string value or if it repeats. When the
   pager runs out of pages, a non-empty string token on the final page
-  fails the lookup. If the pager yielded no pages, the check instead
-  rejects only a non-empty string token on the pager itself.
+  fails the lookup. If the pager yields no pages, its own token fails
+  the lookup if it is a non-empty string or a non-string value other
+  than `None`.
 - `LookupEntryLinks` finds only the links stored in the location it is
   asked about. A `definition` link is stored in its data asset's
   location, and a `synonym` or `related` link in the location of the

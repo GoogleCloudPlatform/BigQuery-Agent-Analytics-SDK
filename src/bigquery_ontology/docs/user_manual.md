@@ -1219,14 +1219,16 @@ Writes `table_ddl.sql` and `binding.yaml` to the output directory. Refuses to ov
 Dataplex glossary import reports `import-api-error` in these cases.
 
 - An API, transport, credential or response-decoding failure.
-- A list response reports unreachable locations or a page lacks its items.
+- A list response reports unreachable locations, a page lacks its items, or
+  its item field is not a collection.
   A list pager also fails when it ends with a non-empty string token.
 - An entry-link lookup cannot be read or finds more links for a term in one
   location than `--max-links-per-term`. A response-page token fails the lookup
   if set to a non-string value or if it repeats.
 - When an entry-link pager runs out of pages, a non-empty string token on the
-  final page fails the lookup. If the pager yielded no pages, the check
-  instead rejects only a non-empty string token on the pager itself.
+  final page fails the lookup. If the pager yields no pages, its own token
+  fails the lookup if it is a non-empty string or a non-string value other
+  than `None`.
 
 ---
 
