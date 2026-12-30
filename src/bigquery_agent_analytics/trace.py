@@ -273,6 +273,11 @@ def _parse_model_turn(value: str) -> Optional[_ModelTurn]:
   return _TurnParser(text).parse()
 
 
+def _row_event_type(value: Any) -> str:
+  """Returns a non-blank event type or the unknown-type default."""
+  return value if isinstance(value, str) and value.strip() else "UNKNOWN"
+
+
 def _event_type_of(event: Any) -> str:
   """Returns an event's type text, or the loader's unknown-type default."""
   event_type = getattr(event, "event_type", None)
@@ -1251,21 +1256,22 @@ class Span:
     adk_dict = attrs.get("adk")
     if not isinstance(adk_dict, dict):
       adk_dict = {}
-    otel_span_id = _str_or_none(row.get("otel_span_id")) or _str_or_none(
-        otel_dict.get("span_id")
+    otel_span_id = (
+        _str_or_none(row.get("otel_span_id"))
+        or _str_or_none(otel_dict.get("span_id"))
+        or None
     )
-    otel_trace_id = _str_or_none(row.get("otel_trace_id")) or _str_or_none(
-        otel_dict.get("trace_id")
+    otel_trace_id = (
+        _str_or_none(row.get("otel_trace_id"))
+        or _str_or_none(otel_dict.get("trace_id"))
+        or None
     )
     source_event_id = (
         _str_or_none(row.get("source_event_id"))
         or _str_or_none(adk_dict.get("source_event_id"))
         or _str_or_none(attrs.get("source_event_id"))
+        or None
     )
-
-    event_type = row.get("event_type", "UNKNOWN")
-    if not isinstance(event_type, str):
-      event_type = "UNKNOWN"
 
     latency_ms, time_to_first_token_ms = _latency_numbers(row.get("latency_ms"))
 
@@ -1313,7 +1319,7 @@ class Span:
         )
 
     return cls(
-        event_type=event_type,
+        event_type=_row_event_type(row.get("event_type")),
         agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
