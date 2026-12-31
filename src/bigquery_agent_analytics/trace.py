@@ -1790,6 +1790,9 @@ class TraceFilter:
   def to_sql_conditions(self) -> tuple[str, list]:
     """Converts filter to SQL WHERE clauses and query parameters.
 
+    Event types match stored values literally, including empty strings and
+    ``"UNKNOWN"``.
+
     Returns:
         Tuple of (SQL conditions string, list of BQ query params).
     """
