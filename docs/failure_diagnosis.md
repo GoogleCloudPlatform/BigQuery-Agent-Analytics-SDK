@@ -579,17 +579,17 @@ sessions before the deployment with those since:
 from bigquery_agent_analytics.issue_store import check_issue
 
 found = check_issue(client, issue_id, "support-2026-03-02")
-print(found.answer, found.reasons)
 print(found.summary())
 ```
 
 It needs the fix from `record_fix`, and for every session both
-`record_checked_sessions` and, if it failed, `record_diagnoses`. It returns the
-first answer that applies:
+`record_checked_sessions` and, if it failed, `record_diagnoses`. Before the
+first `record_checked_sessions` it raises `NotFound`. It returns the first
+answer that applies:
 
 | `answer` | When |
 | --- | --- |
-| `still_happening` | a session failed with the issue after the deployment |
+| `still_happening` | a session failed with the issue after the deployment, by its newest check |
 | `not_enough_data` | one of the reasons below |
 | `stopped` | none of them |
 
@@ -619,19 +619,19 @@ Stopped after a fix does not mean stopped by it.
   itself an estimate: after one failure in 20 sessions it is a rough one. It
   also assumes that sessions fail independently of each other.
 - **Which sessions count.** Those of the issue's root agent, each once, by its
-  newest check. A rate is made of sessions that `passed` or are `failed_clear`,
+  newest check. If two batches overlap and one saw only the start of a session,
+  the check that saw more of it counts, whichever finished last. A rate is made of sessions that `passed` or are `failed_clear`,
   so a clear failure with another issue counts as one without this issue. If a
   session is checked again and passes, or its new check does not finish, an
   older diagnosis no longer counts.
 - **Which diagnosis belongs to a check.** The session's newest one, if it has
-  the same `judge_id` and `taxonomy_version` as the check, was made after the
-  session's last row and is for a failure no later than that row. So when a session goes on, fails again and the new
-  diagnosis is not stored, the older one does not stand in for it. One case
-  can't be seen: the same rows checked again with the same judge, when only the
-  new diagnosis is missing. Record both again. Another is a session that fails,
-  goes on and fails again before the first failure is diagnosed. If the second
-  diagnosis is missing, the first one stands in for it. Diagnose sessions soon
-  after they end.
+  the same `judge_id` and `taxonomy_version` as the check, is for a failure no
+  later than the last row that the check saw, and was itself made from the
+  session up to that row or further. So when a session goes on, fails again and
+  the new diagnosis is not stored, the older one does not stand in for it, also
+  if it is recorded late. One case can't be seen: the same rows checked again
+  with the same judge, when only the new diagnosis is missing. Record both
+  again.
 - **What is left out.** Sessions that are `failed_unclear`, `not_finished` or
   `excluded`, or `failed_clear` without a stored diagnosis. They could have the
   issue or say nothing about it, so they are shown apart. Look at the unclear
@@ -651,9 +651,8 @@ Stopped after a fix does not mean stopped by it.
   before you rely on `stopped`.
 - **Before or after.** A session with the issue counts by the time it failed, any
   other by its `session_time`. One without a time is in neither period. A
-  `not_finished` check of a session that ended since the deployment stays
-  unfinished when only a failure from before it is diagnosed: a later one may
-  still be missing. If
+  `not_finished` check stays unfinished when only a failure from an earlier
+  period than its session is diagnosed: a later one may still be missing. If
   the fix reached users step by step, take the time at which it had reached all
   of them as `deployed_at`: failures in the old version would count against it.
 - **Several fixes.** `after` has no end, so a later fix is part of it. Check the

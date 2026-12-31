@@ -4529,11 +4529,12 @@ class TestCheckIssue:
   ):
     _record(client, _baseline(), _run_of("new", 20, after=True))
     # It failed before the deployment and logged its last row after it.
-    bq.db.execute(
-        "UPDATE `test-project.analytics.agent_session_checks`"
-        " SET session_time = ? WHERE session_id = 'bad0'",
-        (_micros(DEPLOYED + HOUR),),
-    )
+    for table in ("agent_session_checks", "agent_issue_evidence"):
+      bq.db.execute(
+          f"UPDATE `test-project.analytics.{table}`"
+          " SET session_time = ? WHERE session_id = 'bad0'",
+          (_micros(DEPLOYED + HOUR),),
+      )
     found = check_issue(client, april, "april")
     assert (found.before, found.after) == (_period(20, 5), _period(20))
 
@@ -4649,6 +4650,52 @@ class TestCheckIssue:
     assert found.reasons == ("diagnoses_not_recorded",)
     record_diagnoses(client, _diagnosed(again))
     assert check_issue(client, april, "april").answer == "still_happening"
+
+  @pytest.mark.parametrize("first_ends_last", [False, True])
+  @pytest.mark.parametrize("after", [False, True])
+  def test_overlapping_batches_each_diagnose_what_they_saw(
+      self, bq, client, april, after, first_ends_last
+  ):
+    """One batch saw a session's first failure, the other one both."""
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    clean = check_issue(client, april, "april")
+    ended = DEPLOYED + (HOUR if after else -3 * HOUR)
+    seen = DEPLOYED + timedelta(days=1)
+    minute = timedelta(minutes=1)
+    [first] = [_check("on0", "failed_clear", ended=ended, checked_at=seen)]
+    [both] = [
+        _check(
+            "on0",
+            "failed_clear",
+            ended=ended + HOUR,
+            checked_at=seen + (-minute if first_ends_last else minute),
+        )
+    ]
+    _record(client, [first, both], diagnose=False)
+    pending = check_issue(client, april, "april")
+    late = dataclasses.replace(first, checked_at=seen + 2 * minute)
+    record_diagnoses(client, _diagnosed([late]))
+    # The first failure was another issue.
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET tool = 'search' WHERE session_id = 'on0'"
+    )
+    found = check_issue(client, april, "april")
+    assert found == pending
+    counted = found.after if after else found.before
+    assert counted.undiagnosed_sessions == 1
+    if after:
+      assert (found.answer, found.reasons) == (
+          "not_enough_data",
+          ("diagnoses_not_recorded",),
+      )
+
+    later = dataclasses.replace(both, checked_at=seen + 3 * minute)
+    record_diagnoses(client, _diagnosed([later]))
+    found = check_issue(client, april, "april")
+    assert found.answer == ("still_happening" if after else clean.answer)
+    counted = found.after if after else found.before
+    assert counted == (_period(21, 1) if after else _period(21, 6))
 
   @pytest.mark.parametrize("column", ["judge_id", "taxonomy_version"])
   def test_a_diagnosis_of_another_judge_is_not_that_of_the_check(
@@ -5126,7 +5173,7 @@ class TestCheckIssue:
     )
     assert check_issue(client, april, "april").answer == "stopped"
 
-  def test_the_guide(self, client, fetch):
+  def test_the_guide(self, client, fetch, capsys):
     """Its example gives the text that it shows."""
     guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
     text = guide.read_text(encoding="utf-8")
@@ -5153,7 +5200,7 @@ class TestCheckIssue:
     )
     given = {"client": client, "issue_id": fetch}
     exec(code, given)
-    assert given["found"].summary() == shown.strip()
+    assert capsys.readouterr().out == shown
     for reason in given["found"].reasons:
       assert f"| `{reason}` |" in section
 

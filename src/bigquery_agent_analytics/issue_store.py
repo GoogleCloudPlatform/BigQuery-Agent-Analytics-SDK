@@ -205,6 +205,7 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_evidence` (
   app_name STRING,
   experiment_id STRING,
   scope_key STRING,
+  session_time TIMESTAMP,
   failure_time TIMESTAMP,
   diagnosed_at TIMESTAMP,
   outcome STRING,
@@ -284,6 +285,7 @@ WITH ranked_evidence AS (
     COLLATE(tool, '') AS tool,
     COLLATE(judge_id, '') AS judge_id,
     COLLATE(taxonomy_version, '') AS taxonomy_version,
+    session_time,
     failure_time,
     diagnosed_at,
     ROW_NUMBER() OVER (
@@ -709,15 +711,16 @@ WHERE issue_id = @issue_id
   AND fix_rank = 1
 """
 
-# Each session is counted once, by its newest check, on one side of the
-# deployment: one with the issue by the time it failed, any other by the time
-# of its last row.
+# Each session is counted once, by the check that saw the most of it and, of
+# those, by the newest. It is on one side of the deployment: one with the issue
+# by the time it failed, any other by the time of its last row.
 #
 # A check row does not say which failure it found, so that comes from the
 # newest diagnosis, if that belongs to the check: the same judge and
-# categories, a failure that the check saw, and made after the session's last
-# row. A clear failure without one could be this issue. It is kept apart, never
-# taken for a session without the issue.
+# categories, a failure that the check saw, and made from no fewer rows of the
+# session. When it was made does not tell: a diagnosis that saw only an earlier
+# failure can be stored after the check. A clear failure without one could be
+# this issue. It is kept apart, never taken for a session without the issue.
 #
 # A failure after the last row that the check saw is one that has no check. So
 # is any failure if the check has no time, since nothing says that it saw it.
@@ -745,7 +748,8 @@ ranked_checks AS (
     checked_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(identity_key, '')
-      ORDER BY checked_at DESC, created_at DESC, COLLATE(check_id, '') DESC
+      ORDER BY session_time DESC, checked_at DESC, created_at DESC,
+        COLLATE(check_id, '') DESC
     ) AS check_rank
   FROM `{{project}}.{{dataset}}.agent_session_checks`
 ),
@@ -755,6 +759,7 @@ diagnoses AS (
     evidence.match_status,
     evidence.taxonomy_version,
     evidence.judge_id,
+    evidence.session_time,
     evidence.failure_time,
     evidence.diagnosed_at,
     issues.issue_id IS NOT NULL AS has_issue
@@ -774,7 +779,7 @@ checked AS (
     COALESCE(
       diagnoses.match_status = 'matchable'
         AND diagnoses.failure_time <= checks.session_time
-        AND diagnoses.diagnosed_at >= checks.session_time
+        AND diagnoses.session_time >= checks.session_time
         AND COALESCE(diagnoses.judge_id, '') = COALESCE(checks.judge_id, '')
         AND COALESCE(diagnoses.taxonomy_version, '')
           = COALESCE(checks.taxonomy_version, ''),
@@ -1893,7 +1898,7 @@ def check_issue(
   the first answer that applies:
 
   * ``still_happening``: a session failed with the issue after the
-    deployment, whether its check was recorded or not.
+    deployment, by its newest check, or its check was not recorded.
   * ``not_enough_data``: there is no earlier rate, too few sessions were
     checked since, a failed one has a check that did not finish or a diagnosis
     that was not recorded, or the checks are not the same in both periods.
@@ -2641,6 +2646,7 @@ def _evidence_row(
   diagnosed_at = _time_or_now("diagnosed_at", session.diagnosed_at, now)
   facts = _session_facts(session)
   match = _match(diagnosis, identity, facts)
+  session_time = _session_time(facts)
   engine = diagnosis.engine
   judge = diagnosis.judge
   label = judge.label if judge is not None else None
@@ -2664,6 +2670,7 @@ def _evidence_row(
   show_judge = label is not None and not context_applied
   row = {
       **_identity_columns(session, facts),
+      "session_time": _utc(session_time) if session_time else None,
       "failure_time": _utc(_failure_time(facts, match.anchor)),
       "diagnosed_at": diagnosed_at,
       "outcome": diagnosis.outcome,
