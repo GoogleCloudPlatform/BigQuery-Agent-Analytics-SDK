@@ -1304,3 +1304,59 @@ class TestAggregateGraderWeightsAndValidation:
         "scores",
         "passed",
     }
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_counts_an_unscored_criterion_as_zero():
+  """The judge leaves an unscored criterion out of its scores; the grader
+  still averages it as 0.0, so the weighted score doesn't go up."""
+  judge = LLMAsJudge.correctness(threshold=0.0).add_criterion(
+      "helpfulness",
+      "H {trace_text} {final_response}",
+      "helpfulness",
+      threshold=0.0,
+  )
+  replies = {"H": "No score, sorry."}
+
+  async def generate(model, contents, config):
+    text = replies.get(contents.split(" ", 1)[0], '{"correctness": 9}')
+    return MagicMock(text=text, candidates=[])
+
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(side_effect=generate)
+  with patch("google.genai.Client", return_value=client):
+    verdict = (
+        await AggregateGrader(WeightedStrategy(threshold=0.5))
+        .add_llm_grader(judge)
+        .evaluate(trace_text="trace", final_response="response")
+    )
+
+  [result] = verdict.grader_results
+  assert result.scores == {"correctness": 0.9, "helpfulness": 0.0}
+  assert result.passed is False
+  assert verdict.final_score == pytest.approx(0.45)
+  assert verdict.passed is False
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_keeps_a_score_for_a_name_it_did_not_ask_for():
+  """A score under a name that isn't one of the judge's criteria is kept
+  next to the criteria's scores."""
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  judge.evaluate_session = AsyncMock(
+      return_value=SessionScore(
+          session_id="",
+          scores={"correctness": 0.8, "extra": 0.3},
+          passed=True,
+      )
+  )
+
+  verdict = (
+      await AggregateGrader(WeightedStrategy(threshold=0.5))
+      .add_llm_grader(judge)
+      .evaluate(trace_text="trace", final_response="response")
+  )
+
+  [result] = verdict.grader_results
+  assert result.scores == {"correctness": 0.8, "extra": 0.3}
+  assert result.passed is True

@@ -846,8 +846,7 @@ def _judge_score(value: Any) -> Optional[float]:
   A boolean, a value ``float()`` can't read, an integer too large for a float,
   NaN or infinity, and a number outside 0-10 give None, so one bad reply is
   left unscored instead of failing the whole batch. The Gemini API judge
-  also treats a score outside 0-10 as invalid, though it records 0.0 for
-  it rather than leaving the session unscored.
+  also leaves a criterion with such a score unscored.
   """
   if isinstance(value, bool):
     return None

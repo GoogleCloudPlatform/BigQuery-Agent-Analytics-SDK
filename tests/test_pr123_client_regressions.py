@@ -20,6 +20,7 @@ from datetime import timezone
 import json
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 import warnings
 
 import pytest
@@ -528,3 +529,66 @@ def test_performance_does_not_enter_legacy_bigquery_tiers(monkeypatch):
   assert report.passed_sessions == 1
   ai.assert_not_called()
   bqml.assert_not_called()
+
+
+def _strict_legacy_report(monkeypatch, generate_content):
+  client = _client()
+  monkeypatch.setattr(
+      client, "_fetch_filtered_traces", lambda **kwargs: [_trace()]
+  )
+  _force_legacy_api(client, monkeypatch)
+  genai = MagicMock()
+  genai.aio.models.generate_content = generate_content
+  with patch("google.genai.Client", return_value=genai):
+    return client.evaluate(
+        evaluator=LLMAsJudge.correctness(threshold=0.0), strict=True
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("503 Service Unavailable"), TimeoutError()],
+    ids=["service-error", "timeout"],
+)
+def test_strict_mode_does_not_count_a_failed_api_judge_call(monkeypatch, error):
+  """A judge call that raises stays a failed 0.0 score, as SDK.md says,
+  so strict mode doesn't count it as a parse error."""
+  report = _strict_legacy_report(monkeypatch, AsyncMock(side_effect=error))
+
+  [score] = report.session_scores
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is False
+  assert "parse_error" not in score.details
+  assert report.details["parse_errors"] == 0
+  assert report.failed_sessions == 1
+
+
+def test_strict_mode_does_not_count_a_missing_google_genai(monkeypatch):
+  client = _client()
+  monkeypatch.setattr(
+      client, "_fetch_filtered_traces", lambda **kwargs: [_trace()]
+  )
+  _force_legacy_api(client, monkeypatch)
+  with patch.dict("sys.modules", {"google.genai": None}):
+    report = client.evaluate(
+        evaluator=LLMAsJudge.correctness(threshold=0.0), strict=True
+    )
+
+  [score] = report.session_scores
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is False
+  assert "parse_error" not in score.details
+  assert report.details["parse_errors"] == 0
+
+
+def test_strict_mode_counts_an_api_judge_reply_without_a_score(monkeypatch):
+  """A reply with no usable score leaves the session unscored, which
+  strict mode counts as a parse error."""
+  reply = MagicMock(text="I cannot score this session.", candidates=[])
+  report = _strict_legacy_report(monkeypatch, AsyncMock(return_value=reply))
+
+  [score] = report.session_scores
+  assert score.scores == {}
+  assert score.passed is False
+  assert score.details["parse_error"] is True
+  assert report.details["parse_errors"] == 1
