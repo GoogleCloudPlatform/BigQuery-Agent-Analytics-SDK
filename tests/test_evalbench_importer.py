@@ -3367,7 +3367,7 @@ def test_materialize_policy_change_on_the_same_version_rerenders_the_view() -> (
             True,
             id="dml-conflict",
         ),
-        pytest.param("403 permission denied", False, id="unrelated-error"),
+        pytest.param("403 permission denied", False, id="permission-denied"),
     ],
 )
 def test_materialize_reports_failed_view_policy_update(
@@ -3403,9 +3403,8 @@ def test_materialize_reports_failed_view_policy_update(
     assert info.value.__cause__.__cause__ is error
   else:
     assert str(info.value) == (
-        f"{prefix} {error_message}. Re-run"
-        " materialize() to retry the view; the import itself then reports"
-        " 'unchanged'"
+        f"{prefix} {error_message}. Re-run materialize() to retry the policy"
+        " update"
     )
     assert info.value.__cause__ is error
   (script,) = _transaction_queries(reimport)
