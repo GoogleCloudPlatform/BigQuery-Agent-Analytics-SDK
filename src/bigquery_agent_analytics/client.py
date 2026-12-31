@@ -828,6 +828,31 @@ def _judge_score(value: Any) -> Optional[float]:
   return raw if math.isfinite(raw) and 0 <= raw <= 10 else None
 
 
+_MAX_SHOWN_SCORE_CHARS = 40
+
+
+def _shown_judge_value(value: Any) -> str:
+  """Renders a judge reply value as JSON for feedback, cut to a short length."""
+  try:
+    text = json.dumps(value)
+  except (TypeError, ValueError):
+    # ValueError: an integer longer than Python's digit limit.
+    text = "an unreadable value"
+  if len(text) > _MAX_SHOWN_SCORE_CHARS:
+    text = text[:_MAX_SHOWN_SCORE_CHARS] + "..."
+  return text
+
+
+def _judge_feedback_text(value: Any) -> Optional[str]:
+  """Returns a judge's justification as text, writing a list or object as JSON."""
+  if value is None or isinstance(value, str):
+    return value
+  try:
+    return json.dumps(value)
+  except (TypeError, ValueError):
+    return str(value)
+
+
 class Client:
   """BigQuery Agent Analytics SDK client.
 
@@ -3320,10 +3345,18 @@ class Client:
         parsed = None
 
       scores: dict[str, float] = {}
+      rejected = None
       if parsed and criterion.score_key in parsed:
         raw = _judge_score(parsed[criterion.score_key])
         if raw is not None:
           scores[criterion.name] = raw / 10.0
+        else:
+          # Same message as the Gemini API judge, plus the value it got.
+          rejected = (
+              f"Invalid judge score for {criterion.name}: expected a number"
+              " from 0 to 10, got"
+              f" {_shown_judge_value(parsed[criterion.score_key])}."
+          )
       elif parsed:
         for k, v in parsed.items():
           if k == "justification":
@@ -3333,20 +3366,18 @@ class Client:
           if raw is not None:
             scores[k] = raw / 10.0
 
-      if not scores:
-        logger.debug(
-            "LLM judge: session %s left unscored, no readable 0-10 score in"
-            " the reply.",
-            escape_log_text(str(sid)),
-        )
       passed = bool(scores) and all(
           s >= criterion.threshold for s in scores.values()
       )
       if parsed:
-        feedback = parsed.get("justification", "")
-        if feedback is not None and not isinstance(feedback, str):
-          feedback = str(feedback)
+        feedback = _judge_feedback_text(parsed.get("justification", ""))
+        if rejected:
+          feedback = f"{rejected} {feedback}" if feedback else rejected
       else:
+        # Not a JSON object, including a list around a score object such as
+        # [{"correctness": 9}]: the Gemini API judge doesn't read those
+        # either, so the session is left unscored and the reply is kept as
+        # the feedback.
         feedback = eval_text
       session_scores.append(
           SessionScore(
@@ -5252,7 +5283,8 @@ def _merge_criterion_reports(
   pair.  Scores from all criteria are combined per session, each
   criterion's score taken only from its own report, and ``passed`` is
   recalculated requiring every criterion to meet
-  its threshold.
+  its threshold. A session left without a score for some criteria lists
+  them in ``details["unscored_criteria"]``.
   """
   # Merge on the ATTRIBUTED evaluation unit, not session_id alone
   # (PR #371 review round 8, P2-7): per-scope expanded traces emit
@@ -5309,6 +5341,14 @@ def _merge_criterion_reports(
         c.name in scores and scores[c.name] >= thresholds.get(c.name, 0.5)
         for c in criteria
     )
+    unscored = [c.name for c in criteria if c.name not in scores]
+    if unscored:
+      data["details"]["unscored_criteria"] = unscored
+      logger.debug(
+          "LLM judge: session %s has no readable 0-10 score for %s.",
+          escape_log_text(str(data["session_id"])),
+          escape_log_text(", ".join(unscored)),
+      )
     session_scores.append(
         SessionScore(
             session_id=data["session_id"],
