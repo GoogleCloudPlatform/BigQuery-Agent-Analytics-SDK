@@ -657,7 +657,8 @@ Required JSON format:
     included = set(include_event_types)
     # The row loader reads a blank type as UNKNOWN, so a blank name selects
     # UNKNOWN spans as well.
-    included.update(_row_event_type(name) for name in include_event_types)
+    if any(isinstance(name, str) and not name.strip() for name in included):
+      included.add("UNKNOWN")
     events = [
         TraceEvent(
             event_type=span.event_type,
