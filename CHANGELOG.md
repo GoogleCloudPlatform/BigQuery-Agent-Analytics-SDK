@@ -137,6 +137,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A cut-off JSON array is caught when a string in it has a raw newline
+  (#1229 follow-up)** — a judge reply such as
+  `[{"score": 9}, {"note": "line one` followed by a raw line break and more
+  text, then cut off, was still read as its first object, because strict JSON
+  rejects the raw newline and decoding stopped there instead of at the cut.
+  `_parse_json_from_text` now reads through raw control characters when
+  checking whether an array was cut off, so these replies return `None` too.
+  A complete array with a raw newline is read as before. A fenced reply after
+  prose also no longer decodes each failed bracket twice.
+
 - **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
   `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
   `ValueError` when a criterion name is already used, as
