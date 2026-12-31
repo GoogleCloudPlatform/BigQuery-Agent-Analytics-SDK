@@ -23,7 +23,8 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
 2. Token sums read ``content.usage`` and fall back to
    ``attributes.usage_metadata``, under the direct logger's key names and
    then the Gemini API's ``*_token_count`` names, counting a row that
-   carries more than one shape once.
+   carries more than one shape once. The public demo's token queries are
+   also checked for fallback order.
 3. Panels 12 and 20 reuse the merged LLM calls query through the Dashboard
    data source, and every BigQuery query stays time-bounded.
 4. Every panel and variable query runs, as Grafana would send it, in SQLite
@@ -38,6 +39,7 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
 import ast
 import contextlib
 import datetime
+import importlib.util
 import itertools
 import json
 import pathlib
@@ -101,8 +103,18 @@ def _sql(panel_id):
   return target["rawSql"]
 
 
-def _strip_comments(sql):
-  return re.sub(r"--[^\n]*", "", sql)
+def _load_check():
+  spec = importlib.util.spec_from_file_location(
+      "check_grafana_queries_sync",
+      ROOT / "scripts" / "check_grafana_queries_sync.py",
+  )
+  assert spec is not None and spec.loader is not None
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+_strip_comments = _load_check().strip_comments
 
 
 # --------------------------------------------------------------------------- #
@@ -311,6 +323,15 @@ def _assert_view_token_fallbacks(sql, fields):
   # Every read of a usage column is the first argument of a fallback.
   reads = re.findall(r"\busage_(?:prompt|completion|total)_tokens\b", sql)
   assert len(reads) == len(fallbacks)
+
+
+def test_view_token_fallback_in_block_comment_is_ignored():
+  sql = """SELECT NULL /* COALESCE(usage_total_tokens,
+    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),
+    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64)) */
+  """
+  with pytest.raises(AssertionError):
+    _assert_view_token_fallbacks(sql, ("total",))
 
 
 @pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
