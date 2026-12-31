@@ -30,8 +30,8 @@ deterministic, SKOS-aligned ``ontology.yaml``. The module has two layers:
   resource name is rejected) before listing anything, and fails instead
   of emitting a partial ontology when a list page reports unreachable
   locations or can't be read, a category or term response pager's pages
-  end with a non-empty page token, or a lookup fails, reports invalid
-  or incomplete pagination, or finds more links than allowed.
+  end with a non-empty string page token, or a lookup fails, reports
+  invalid or incomplete pagination, or finds more links than allowed.
 
 Mapping:
 
