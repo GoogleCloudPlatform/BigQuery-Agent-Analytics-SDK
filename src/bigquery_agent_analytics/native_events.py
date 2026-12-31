@@ -863,13 +863,13 @@ class NativeAgentEventsRun(EvalBenchRun):
     existed gains its rows on the next call. The sync stages the rows into
     an expiring staging table and replaces the pin's slice — and the
     binding row — in one lock-serialized transaction keyed to the exact
-    manifest generation AND canonical ``view_policy`` it derived from, so
-    a failed or concurrent sync leaves the previously published span rows
-    and binding in place (never a half-replaced or duplicated slice, and
-    never rows derived under another generation's content or gate);
-    re-running heals it. A companion view named
-    ``{span_labels_table}_pinned`` (``SPAN_LABELS_VIEW_SUFFIX``) is kept
-    pinned to the exact generation whose span rows were synchronized, and
+    manifest generation AND canonical ``view_policy`` it derived from.
+    The transaction commits the slice and binding together, and a rollback
+    discards only this call's changes. A companion view named
+    ``{span_labels_table}_pinned`` (``SPAN_LABELS_VIEW_SUFFIX``) is reconciled
+    after the transaction commits, so the view update can fail after this
+    call has replaced the span rows and binding. The view is kept pinned
+    to the exact generation whose span rows were synchronized, and
     its rendered guard exposes rows only while that generation is still
     the job's latest publication — the same manifest row the
     failed-sessions view pins — so any base/span skew (a span sync that
