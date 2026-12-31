@@ -399,6 +399,37 @@ def test_referenced_include_all_variable_requires_all_value(
   assert errors == 1
 
 
+def test_shipped_agent_filter_requires_all_value(main_dashboard_copy, capsys):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  errors = check.check_main_dashboard()
+  assert errors == 1
+  assert capsys.readouterr().err == (
+      "ERROR: template variable agent with includeAll enabled "
+      "must set allValue for canonical query overview_totals.sql\n"
+  )
+
+
+def test_all_value_is_optional_for_plain_column_name(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  # The shipped panel SQL uses status only as a column name.
+  dashboard["templating"]["list"].append(
+      {"name": "status", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
 def test_all_value_is_optional_without_include_all(main_dashboard_copy):
   dashboard_path, _ = main_dashboard_copy
   dashboard = _read_dashboard(dashboard_path)
