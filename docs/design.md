@@ -1638,6 +1638,7 @@ BigQueryAIClient(project_id="...", dataset_id="...", client=mock_client)
 | BigQuery query failure | Catch `Exception`, log WARNING | Empty result set |
 | Schema verification failure | Log WARNING, continue | No enforcement |
 | LLM call failure | Catch `Exception`, log WARNING | Score 0.0, `passed=False` |
+| LLM judge reply without a usable score | Leave the criterion out of `scores` | `passed=False` at any threshold |
 | JSON parse failure | Multi-strategy parser, then default | `SessionFacet` with default values |
 | Import error (optional deps) | Catch `ImportError` in `__init__.py` | Feature unavailable, DEBUG log |
 | Single metric failure | Catch in metric loop | Score 0.0 for that metric |

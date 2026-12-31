@@ -703,7 +703,12 @@ threshold. A 100% pass rate can therefore cover only part of the batch.
 Check the unevaluated count in `report.summary()` or use `--exit-code` with
 `evaluate` or `evalbench-score` to fail the gate on any inference error.
 These errors do not count toward strict-mode `parse_errors`. The Gemini
-API fallback still records judge exceptions as failed zero scores.
+API fallback still records judge exceptions (an API error, a timeout, or
+`google-genai` not installed) as failed zero scores, which fail the session
+at any threshold. A Gemini API reply with no usable score (empty, unreadable
+or outside 0-10) leaves that criterion out of `scores`. The `ML.GENERATE_TEXT`
+path does the same. `AI.GENERATE` also leaves a session with no score
+unscored, but clamps a score outside 0-10 into range.
 
 ```python
 from bigquery_agent_analytics import LLMAsJudge
@@ -734,7 +739,11 @@ An empty-score result already fails during normal evaluation. Strict mode
 makes those failures easy to count. It does not classify every judge error:
 legacy criterion failures represented as a populated zero score remain
 low-score results, while performance judge errors are also described in
-per-session `details["errors"]` and judge feedback.
+per-session `details["errors"]` and judge feedback. On the Gemini API
+judge path, a judge call that raises is such a zero score and is not
+counted. A session counts as a parse error there only when `scores` is
+empty: no criterion got a usable score or recorded a failed-call zero
+score.
 
 Operational counters are placed in `report.details` (not
 `aggregate_scores`) so downstream consumers can treat scores as

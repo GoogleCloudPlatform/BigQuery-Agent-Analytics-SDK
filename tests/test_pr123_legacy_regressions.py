@@ -50,7 +50,8 @@ async def test_invalid_legacy_scores_cannot_pass(raw):
   )
   with patch("google.genai.Client", return_value=client):
     result = await LLMAsJudge.correctness().evaluate_session("trace", "answer")
-  assert result.scores == {"correctness": 0.0}
+  # An invalid score is left unscored, not recorded as 0.0.
+  assert result.scores == {}
   assert not result.passed
 
 
