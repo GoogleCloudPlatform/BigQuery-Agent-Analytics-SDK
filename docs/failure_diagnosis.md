@@ -656,7 +656,8 @@ Stopped after a fix does not mean stopped by it.
 - **Several fixes.** `after` has no end, so a later fix is part of it. Check the
   later one by its own name.
 - **Versions.** `rules_version`, `sdk_version`, `taxonomy_version` and
-  `judge_id` are compared over all finished checks of both periods. Name your
+  `judge_id` are compared over all finished checks of both periods, also those
+  of sessions that are in no rate because of a newer diagnosis. Name your
   own check in `rules_version`: a change that has no name can't be seen.
   `agent_version` is not compared, since a fix changes it.
 - **What it sends.** Two queries that only read. The issue's status stays as it

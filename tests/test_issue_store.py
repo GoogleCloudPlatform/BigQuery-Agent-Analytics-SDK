@@ -4762,6 +4762,43 @@ class TestCheckIssue:
     assert found.before == _period(20 if after else 21, 5)
     assert found.after == _period(21 if after else 20)
 
+  @pytest.mark.parametrize("result", ["passed", "failed_unclear", "excluded"])
+  @pytest.mark.parametrize("column", ["rules_version", "judge_id"])
+  def test_a_newer_diagnosis_does_not_hide_a_changed_check(
+      self, bq, client, april, column, result
+  ):
+    now = DEPLOYED + timedelta(days=1)
+    first = _run_of("again", 1, result, checked_at=now)
+    _record(client, _baseline(), _run_of("new", 20, after=True), first)
+    bq.db.execute(
+        f"UPDATE `test-project.analytics.agent_session_checks`"
+        f" SET {column} = 'older' WHERE session_id = 'again0'"
+    )
+    expected = ("not_enough_data", ("checks_changed",), (column,))
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.reasons, found.changed) == expected
+    second = _run_of("again", 1, "failed_clear", checked_at=now + HOUR)
+    record_diagnoses(client, _diagnosed(second))
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.reasons, found.changed) == expected
+    assert found.before == _period(20, 5, unchecked_sessions=1)
+
+  def test_a_newer_diagnosis_does_not_finish_a_check(self, bq, client, april):
+    now = DEPLOYED + timedelta(days=1)
+    first = _run_of("again", 1, "not_finished", checked_at=now)
+    _record(client, _baseline(), _run_of("new", 20, after=True), first)
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET rules_version = 'older' WHERE session_id = 'again0'"
+    )
+    second = _run_of("again", 1, "failed_clear", checked_at=now + HOUR)
+    record_diagnoses(client, _diagnosed(second))
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.before) == (
+        "stopped",
+        _period(20, 5, unchecked_sessions=1),
+    )
+
   def test_of_a_check_and_a_diagnosis_made_at_once_the_check_counts(
       self, client, april
   ):

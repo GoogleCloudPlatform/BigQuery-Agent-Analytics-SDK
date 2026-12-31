@@ -723,6 +723,7 @@ WHERE issue_id = @issue_id
 # is any failure if the check has no time, since nothing says that it saw it.
 # And so is one that was diagnosed after a check that did not find it: the
 # session was looked at again, and the check of that look was not recorded.
+# ``check_finished`` keeps the versions of such a check in the comparison.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
 ranked_checks AS (
@@ -808,6 +809,8 @@ sessions AS (
       ELSE session_time
     END AS counted_at,
     kind,
+    result IN ('passed', 'failed_clear', 'failed_unclear', 'excluded')
+      AS check_finished,
     rules_version,
     sdk_version,
     taxonomy_version,
@@ -817,6 +820,7 @@ sessions AS (
   SELECT
     diagnoses.failure_time AS counted_at,
     'not_checked' AS kind,
+    FALSE AS check_finished,
     CAST(NULL AS STRING) AS rules_version,
     CAST(NULL AS STRING) AS sdk_version,
     CAST(NULL AS STRING) AS taxonomy_version,
@@ -831,6 +835,7 @@ sessions AS (
 SELECT
   CASE WHEN counted_at < @deployed_at THEN 'before' ELSE 'after' END AS period,
   kind,
+  check_finished,
   rules_version,
   sdk_version,
   taxonomy_version,
@@ -839,7 +844,13 @@ SELECT
 FROM sessions
 WHERE counted_at >= @baseline_start
 GROUP BY
-  period, kind, rules_version, sdk_version, taxonomy_version, judge_id
+  period,
+  kind,
+  check_finished,
+  rules_version,
+  sdk_version,
+  taxonomy_version,
+  judge_id
 """
 
 # Another judge can be the reason that a session is excluded, so its versions
@@ -2110,10 +2121,11 @@ def _changed_versions(rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
   Every check has its rules and SDK version, so there a missing one differs
   from a named one. The other two come from a diagnosis, and a session that
   passed has none.
+
+  A finished check counts here even if a newer diagnosis keeps its session out
+  of the rates.
   """
-  finished = [
-      r for r in rows if r["kind"] not in ("not_finished", "not_checked")
-  ]
+  finished = [r for r in rows if r["check_finished"]]
   changed = []
   for name in _CHECK_VERSIONS:
     values = {row[name] for row in finished}
