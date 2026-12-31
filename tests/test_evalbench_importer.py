@@ -3273,6 +3273,7 @@ def test_materialize_reports_a_view_failure_after_publishing() -> None:
   ) as exc:
     _scored_run().materialize(**_TARGET, import_version="v1", bq_client=fake)
   assert "403 no bigquery.tables.update" in str(exc.value)
+  assert str(exc.value).endswith("Re-run materialize() to retry the view")
   assert len(fake.manifest_rows) == 1
   assert _VIEW_REF not in fake.store.views
   # The retry path: the import is a no-op and the view gets created.
@@ -3443,10 +3444,7 @@ def test_materialize_reports_concurrent_view_failure_after_policy_update() -> (
         **_TARGET, import_version="v1", policy=policy, bq_client=reimport
     )
 
-  assert str(info.value).endswith(
-      "Re-run materialize() to retry the view; the import itself then reports"
-      " 'unchanged'"
-  )
+  assert str(info.value).endswith("Re-run materialize() to retry the view")
   assert info.value.__cause__ is error
   assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
   generation = _generation(fake)
