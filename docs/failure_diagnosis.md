@@ -589,7 +589,7 @@ answer that applies:
 
 | `answer` | When |
 | --- | --- |
-| `still_happening` | a session failed with the issue after the deployment, by its newest check |
+| `still_happening` | a session failed with the issue after the deployment, by the check that counts, or without a check that saw the failure |
 | `not_enough_data` | one of the reasons below |
 | `stopped` | none of them |
 
@@ -598,7 +598,7 @@ answer that applies:
 | `no_baseline` | no session was checked before, or none had the issue | record older sessions and their missing diagnoses, or raise `baseline_days` |
 | `too_few_sessions` | fewer than `sessions_needed` were checked since | wait, or check more sessions |
 | `checks_not_finished` | a session that failed since is `not_finished` | run its check again and record it |
-| `diagnoses_not_recorded` | a session is `failed_clear` since, and no `matchable` diagnosis belongs to its newest check | record the diagnosis |
+| `diagnoses_not_recorded` | a session is `failed_clear` since, and no `matchable` diagnosis belongs to the check that counts | record the diagnosis |
 | `checks_changed` | a column in `changed` has more than one value | check the older sessions again with the new version |
 
 In this made-up example, 5 of 100 sessions had the issue before the fix:
@@ -618,20 +618,30 @@ Stopped after a fix does not mean stopped by it.
   enough, not that the fix worked with a chance of 95%. The earlier rate is
   itself an estimate: after one failure in 20 sessions it is a rough one. It
   also assumes that sessions fail independently of each other.
-- **Which sessions count.** Those of the issue's root agent, each once, by its
-  newest check. If two batches overlap and one saw only the start of a session,
-  the check that saw more of it counts, whichever finished last. A rate is made of sessions that `passed` or are `failed_clear`,
-  so a clear failure with another issue counts as one without this issue. If a
-  session is checked again and passes, or its new check does not finish, an
-  older diagnosis no longer counts.
-- **Which diagnosis belongs to a check.** The session's newest one, if it has
-  the same `judge_id` and `taxonomy_version` as the check, is for a failure no
-  later than the last row that the check saw, and was itself made from the
-  session up to that row or further. So when a session goes on, fails again and
-  the new diagnosis is not stored, the older one does not stand in for it, also
-  if it is recorded late. One case can't be seen: the same rows checked again
-  with the same judge, when only the new diagnosis is missing. Record both
-  again.
+- **Which sessions count.** Those of the issue's root agent, each once. The
+  check that counts is the one with the latest `session_time` and, of those, the
+  newest. So if two batches overlap and one saw only the start of a session, the
+  other one counts, whichever finished last. A rate is made of sessions that
+  `passed` or are `failed_clear`, so a clear failure with another issue counts
+  as one without this issue. If a session is checked again and passes, or its
+  new check does not finish, an older diagnosis no longer counts.
+- **Which diagnosis belongs to a check.** The session's diagnosis is picked in
+  the same way as its check. It belongs to the check if it has the same
+  `judge_id` and `taxonomy_version` as the check, is for a failure no later than
+  the last row that the check saw, and was itself made from the session up to
+  that row or further. So when a session goes on, fails again and the new
+  diagnosis is not stored, the older one does not stand in for it, also if it is
+  recorded late. Only the time of the last row is compared. So two cases can't
+  be seen: the same rows checked again with the same judge, and more rows with
+  the same last time, when only the new diagnosis is missing. Record both again.
+- **Tables from before `session_time`.** An `agent_issue_evidence` table made
+  from `main` before this column existed needs it once, or reading and recording
+  fail: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`. Its
+  older rows have no value there. They still count in the list of issues, but
+  belong to no check, so their sessions are in `undiagnosed_sessions` until you
+  record the diagnoses again. The views `agent_issues_summary` and
+  `agent_checked_sessions` keep their old order until you drop them. They are
+  made again with the next record.
 - **What is left out.** Sessions that are `failed_unclear`, `not_finished` or
   `excluded`, or `failed_clear` without a stored diagnosis. They could have the
   issue or say nothing about it, so they are shown apart. Look at the unclear

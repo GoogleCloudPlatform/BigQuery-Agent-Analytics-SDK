@@ -263,10 +263,11 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_events` (
 )
 """
 
-# A session's newest diagnosis is picked over all its rows, before the
-# matchable ones are kept: a session diagnosed again as waiting or excluded
-# leaves the issue. Two writers can both insert a new issue, so only one row
-# per issue ID is kept too.
+# A session's diagnosis is the one that saw the most of it and, of those, the
+# newest: if two batches overlap, the one that saw less can finish last. It is
+# picked over all its rows, before the matchable ones are kept: a session
+# diagnosed again as waiting or excluded leaves the issue. Two writers can both
+# insert a new issue, so only one row per issue ID is kept too.
 #
 # A dataset with the default collation ``und:ci`` gives it to these tables, and
 # a comparison ignores case when either side does. Issue IDs are made with
@@ -290,7 +291,7 @@ WITH ranked_evidence AS (
     diagnosed_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(identity_key, '')
-      ORDER BY diagnosed_at DESC, created_at DESC,
+      ORDER BY session_time DESC, diagnosed_at DESC, created_at DESC,
         COLLATE(evidence_id, '') DESC
     ) AS evidence_rank
   FROM `{project}.{dataset}.agent_issue_evidence`
@@ -677,7 +678,8 @@ WITH ranked_checks AS (
     *,
     ROW_NUMBER() OVER (
       PARTITION BY identity_key
-      ORDER BY checked_at DESC, created_at DESC, check_id DESC
+      ORDER BY session_time DESC, checked_at DESC, created_at DESC,
+        check_id DESC
     ) AS check_rank
   FROM `{project}.{dataset}.agent_session_checks`
 )
@@ -716,16 +718,19 @@ WHERE issue_id = @issue_id
 # by the time it failed, any other by the time of its last row.
 #
 # A check row does not say which failure it found, so that comes from the
-# newest diagnosis, if that belongs to the check: the same judge and
-# categories, a failure that the check saw, and made from no fewer rows of the
-# session. When it was made does not tell: a diagnosis that saw only an earlier
-# failure can be stored after the check. A clear failure without one could be
-# this issue. It is kept apart, never taken for a session without the issue.
+# session's diagnosis, if that belongs to the check: the same judge and
+# categories, a failure that the check saw, and made from the session up to the
+# check's last row or further. When it was made does not tell: a diagnosis that
+# saw only an earlier failure can be stored after the check. A clear failure
+# without one could be this issue. It is kept apart, never taken for a session
+# without the issue. Only the time of the last row is compared, so two batches
+# that saw different rows up to the same time look the same.
 #
 # A failure after the last row that the check saw is one that has no check. So
 # is any failure if the check has no time, since nothing says that it saw it.
 # And so is one that was diagnosed after a check that did not find it: the
-# session was looked at again, and the check of that look was not recorded.
+# session was looked at again, and the check of that look was not recorded. A
+# diagnosis that saw less of the session than the check is no such look.
 # A check that did not finish stays pending, though, if that failure is from an
 # earlier period than its session: a later failure may still be undiagnosed.
 #
@@ -775,6 +780,7 @@ checked AS (
     checks.*,
     diagnoses.failure_time,
     diagnoses.diagnosed_at,
+    diagnoses.session_time AS diagnosis_session_time,
     COALESCE(diagnoses.has_issue, FALSE) AS has_issue,
     COALESCE(
       diagnoses.match_status = 'matchable'
@@ -807,7 +813,10 @@ kinds AS (
           OR (failure_time < @deployed_at AND session_time >= @deployed_at)
         )
       THEN 'not_finished'
-      WHEN has_issue AND result != 'failed_clear' AND diagnosed_at > checked_at
+      WHEN has_issue
+        AND result != 'failed_clear'
+        AND diagnosed_at > checked_at
+        AND COALESCE(diagnosis_session_time >= session_time, TRUE)
       THEN 'not_checked'
       WHEN result = 'passed' THEN 'other'
       WHEN result = 'failed_clear' AND is_diagnosed AND has_issue
@@ -1322,7 +1331,7 @@ class IssuePeriod:
     unclear_sessions: failed, and the cause is not clear.
     unfinished_sessions: failed, and the check did not finish.
     undiagnosed_sessions: failed with a clear cause, but no stored diagnosis
-      belongs to the newest check, so nothing says which issue it is.
+      belongs to the check that counts, so nothing says which issue it is.
     excluded_sessions: the judge excluded them.
     unchecked_sessions: have the issue, but no check that saw the failure is
       stored.
@@ -1898,7 +1907,7 @@ def check_issue(
   the first answer that applies:
 
   * ``still_happening``: a session failed with the issue after the
-    deployment, by its newest check, or its check was not recorded.
+    deployment, by the check that counts, or its check was not recorded.
   * ``not_enough_data``: there is no earlier rate, too few sessions were
     checked since, a failed one has a check that did not finish or a diagnosis
     that was not recorded, or the checks are not the same in both periods.

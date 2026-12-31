@@ -4690,12 +4690,75 @@ class TestCheckIssue:
           ("diagnoses_not_recorded",),
       )
 
-    later = dataclasses.replace(both, checked_at=seen + 3 * minute)
+    # Whichever diagnosis is newer, the one that saw both failures counts.
+    made = seen + (minute if first_ends_last else 3 * minute)
+    later = dataclasses.replace(both, checked_at=made)
     record_diagnoses(client, _diagnosed([later]))
     found = check_issue(client, april, "april")
     assert found.answer == ("still_happening" if after else clean.answer)
     counted = found.after if after else found.before
     assert counted == (_period(21, 1) if after else _period(21, 6))
+
+  @pytest.mark.parametrize(
+      "result", ["passed", "not_finished", "failed_unclear", "excluded"]
+  )
+  @pytest.mark.parametrize("after", [False, True])
+  def test_a_shorter_batch_that_ends_last_changes_nothing(
+      self, client, april, result, after
+  ):
+    """The other batch saw more of the session, and no clear failure."""
+    _record(client, _baseline(), _run_of("new", 20, after=True))
+    ended = DEPLOYED + (HOUR if after else -3 * HOUR)
+    seen = DEPLOYED + timedelta(days=1)
+    more = _check("on0", result, ended=ended + HOUR, checked_at=seen)
+    _record(client, [more], diagnose=False)
+    alone = check_issue(client, april, "april")
+    less = _check("on0", "failed_clear", ended=ended, checked_at=seen + HOUR)
+    _record(client, [less])
+    assert check_issue(client, april, "april") == alone
+
+  def test_the_view_takes_the_check_that_saw_more(self, bq, client, april):
+    seen = DEPLOYED + timedelta(days=1)
+    more = _check("on0", "passed", ended=DEPLOYED + HOUR, checked_at=seen)
+    less = _check("on0", "excluded", ended=DEPLOYED, checked_at=seen + HOUR)
+    _record(client, [more, less], diagnose=False)
+    rows = bq.db.execute(
+        "SELECT result FROM `test-project.analytics.agent_checked_sessions`"
+        " WHERE session_id = 'on0'"
+    )
+    assert [tuple(row) for row in rows] == [("passed",)]
+
+  def test_a_diagnosis_from_before_the_column_belongs_to_no_check(
+      self, bq, client, april
+  ):
+    _record(
+        client, _baseline(), _run_of("still", 1, "failed_clear", after=True)
+    )
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET session_time = NULL WHERE session_id = 'still0'"
+    )
+    found = check_issue(client, april, "april")
+    assert found.after == _period(undiagnosed_sessions=1)
+
+  def test_a_later_diagnosis_from_before_the_column_still_counts(
+      self, bq, client, april
+  ):
+    """It does not say how much it saw, so a passed check does not outweigh it."""
+    seen = DEPLOYED + timedelta(days=1)
+    ended = DEPLOYED + HOUR
+    passed = _check("on0", "passed", ended=ended + HOUR, checked_at=seen)
+    _record(client, _baseline(), [passed])
+    failed = _check("on0", "failed_clear", ended=ended, checked_at=seen + HOUR)
+    record_diagnoses(client, _diagnosed([failed]))
+    assert check_issue(client, april, "april").after == _period(1)
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET session_time = NULL WHERE session_id = 'on0'"
+    )
+    found = check_issue(client, april, "april")
+    assert found.answer == "still_happening"
+    assert found.after == _period(unchecked_sessions=1)
 
   @pytest.mark.parametrize("column", ["judge_id", "taxonomy_version"])
   def test_a_diagnosis_of_another_judge_is_not_that_of_the_check(
