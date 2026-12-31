@@ -148,7 +148,7 @@ class TestHitlMetricsGlobalSessions:
 
 
 class TestMergeCriterionMissingCriteria:
-  """Missing criteria default to 0.0 and should fail."""
+  """A session with no score for a criterion fails."""
 
   def test_missing_criterion_fails_session(self):
     from bigquery_agent_analytics.evaluators import _JudgeCriterion
@@ -198,9 +198,117 @@ class TestMergeCriterionMissingCriteria:
         [(c1, report1), (c2, report2)],
     )
 
-    # s1 should FAIL because helpfulness is missing (defaults to 0.0)
+    # s1 should FAIL because it has no helpfulness score
     assert merged.total_sessions == 1
     assert merged.session_scores[0].passed is False
+
+  def test_missing_criterion_with_zero_threshold_fails(self):
+    # A criterion left unscored (for example a NaN score) used to count as
+    # 0.0, which meets a threshold of 0, so the session passed on the other
+    # criterion alone.
+    from bigquery_agent_analytics.evaluators import _JudgeCriterion
+
+    c1 = _JudgeCriterion(
+        name="correctness",
+        prompt_template="",
+        score_key="correctness",
+        threshold=0.5,
+    )
+    c2 = _JudgeCriterion(
+        name="helpfulness",
+        prompt_template="",
+        score_key="helpfulness",
+        threshold=0.0,
+    )
+    scored = EvaluationReport(
+        dataset="test",
+        evaluator_name="judge",
+        total_sessions=1,
+        passed_sessions=1,
+        failed_sessions=0,
+        session_scores=[
+            SessionScore(
+                session_id="s1",
+                scores={"correctness": 0.8},
+                passed=True,
+            )
+        ],
+    )
+    unscored = EvaluationReport(
+        dataset="test",
+        evaluator_name="judge",
+        total_sessions=1,
+        passed_sessions=0,
+        failed_sessions=1,
+        session_scores=[SessionScore(session_id="s1", scores={}, passed=False)],
+    )
+
+    merged = _merge_criterion_reports(
+        "judge",
+        "test",
+        [c1, c2],
+        [(c1, scored), (c2, unscored)],
+    )
+
+    assert merged.session_scores[0].passed is False
+
+  def test_zero_score_with_zero_threshold_passes(self):
+    # The scored twin of the test above: a real 0.0 meets a threshold of 0.
+    from bigquery_agent_analytics.evaluators import _JudgeCriterion
+
+    c1 = _JudgeCriterion(
+        name="correctness",
+        prompt_template="",
+        score_key="correctness",
+        threshold=0.5,
+    )
+    c2 = _JudgeCriterion(
+        name="helpfulness",
+        prompt_template="",
+        score_key="helpfulness",
+        threshold=0.0,
+    )
+    report1 = EvaluationReport(
+        dataset="test",
+        evaluator_name="judge",
+        total_sessions=1,
+        passed_sessions=1,
+        failed_sessions=0,
+        session_scores=[
+            SessionScore(
+                session_id="s1",
+                scores={"correctness": 0.8},
+                passed=True,
+            )
+        ],
+    )
+    report2 = EvaluationReport(
+        dataset="test",
+        evaluator_name="judge",
+        total_sessions=1,
+        passed_sessions=1,
+        failed_sessions=0,
+        session_scores=[
+            SessionScore(
+                session_id="s1",
+                scores={"helpfulness": 0.0},
+                passed=True,
+            )
+        ],
+    )
+
+    merged = _merge_criterion_reports(
+        "judge",
+        "test",
+        [c1, c2],
+        [(c1, report1), (c2, report2)],
+    )
+
+    assert merged.session_scores[0].scores == {
+        "correctness": 0.8,
+        "helpfulness": 0.0,
+    }
+    assert merged.session_scores[0].passed is True
 
   def test_all_criteria_present_passes(self):
     from bigquery_agent_analytics.evaluators import _JudgeCriterion
@@ -861,7 +969,7 @@ class TestQuickStartSnippetsRun:
     listed, _ = self._run(self.SNIPPETS[name](), traces=[])
     listed.assert_called_once()
     # autospec passes the bound instance through as the first argument.
-    (client, filters) = listed.call_args.args
+    client, filters = listed.call_args.args
     assert isinstance(client, Client)
     assert isinstance(filters, TraceFilter)
     assert filters.limit == 1

@@ -159,6 +159,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `add_criterion()` no longer appends to the caller's list. The `add_criterion` docstring also says the judge's score is expected on a 0-10
   scale and is divided by 10 before it is compared with `threshold`.
 
+- **A null in one row's decision extraction no longer fails the whole run
+  (#1225)** — `ContextGraphManager.extract_decision_points` (the
+  `AI.GENERATE` path, and so `build_context_graph(include_decisions=True)`)
+  raised on a row whose typed output held a null: `decisions` (which
+  `AI.GENERATE` returns when that row fails), a null decision or candidate, a
+  null `candidates` list, or a null `score` or `status`. One such row lost the
+  decision points of every row and stopped the pipeline before the property
+  graph was created. The same happened for a wrong-typed value (a number where
+  a decision, candidate or `candidates` list belongs) and for text `json.loads`
+  can't parse, such as an integer longer than Python's digit limit. Now such a
+  row or entry is skipped, and the entries after it keep their position in the
+  ids. A null or wrong-typed `decision_type`, `description`, `name`, `status`
+  or `rejection_rationale` gets the same default as a missing one. A `score`
+  that is null, unreadable, a bool, `NaN` or infinite becomes `0.0`; a
+  non-finite score used to reach the newline-delimited JSON load of the
+  candidates table and fail it for the whole batch.
+  `get_candidates_for_decision` (and so `export_audit_trail`) reads a null
+  `score` as `0.0` too, instead of returning no candidates.
+  A rebuild no longer deletes the stored decisions of a span whose extraction
+  failed, since that's often a rate limit or a timeout. A failure is a row
+  where `AI.GENERATE` set `status` (it then returns an empty `decisions`
+  array, so the query now reads `status` too), returned null, or gave a reply
+  that is empty or can't be parsed. Those decisions, their candidates and
+  their edges are kept, while the rest of the session is replaced as before.
+  A span that returns `[]` with no `status` still clears its old decisions
+  when another span of its session produced a decision; a session where no
+  span produced one isn't replaced at all, as before.
+  When several events share a span and one of them fails, the span is kept
+  whole rather than mixing in the others' new rows under the same ids, and
+  `store_decision_points` likewise leaves out supplied rows of a kept span.
+  `build_context_graph` lists the failed spans under `decision_spans_failed`
+  and logs one warning with their count, and reports a failed extraction
+  query as `decision_extraction_failed`. The decision-points list that
+  `extract_decision_points` returns carries the failed spans
+  (`failed_spans`, plus `extraction_failed` when the whole query failed), so
+  passing it straight to `store_decision_points` keeps them too;
+  `store_decision_points` also takes the spans to keep as `keep_spans`.
+  `extract_decision_points` keeps its signature, and `build_context_graph`
+  calls both methods with their original arguments, so subclasses that
+  override them still work.
+
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of
   `get_session_context` it kept the oldest ones and summarized the most
@@ -187,6 +228,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `PYTHONINTMAXSTRDIGITS`) and `RecursionError` on one
   nested too deeply to decode. It now returns `None`, like any other reply
   without usable JSON.
+
+- **More judge replies are left unscored instead of failing or passing (#1188)** —
+  on the `ML.GENERATE_TEXT` judge path, a reply with a non-string
+  `justification` (such as `9` or a list) raised and sent the whole batch to
+  the Gemini API fallback. The justification is now kept as text.
+  A score outside 0-10 is left unscored too, as the Gemini API judge
+  treats it as invalid. A session with no score for a
+  criterion now fails even when that criterion's threshold is 0, as long as
+  it has some other score: a reply that put its score under a different key
+  (with one criterion or several), or a criterion left unscored while
+  another was scored. Before, the missing score counted as 0.0 and passed.
+  A session with no score at all, such as when `AI.GENERATE` returns
+  `NULL`, already failed. Each criterion now takes its score only from its
+  own reply: a field in one criterion's reply that names another criterion
+  no longer fills in a missing score or overwrites a real one.
 
 - **A JSON array after prose in a model reply now comes back whole
   (#1194)** — when a reply had text before a JSON array, such as
@@ -407,6 +463,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SDK responses are read as before; a custom `catalog_client` that
   returns `entry_links=None` for a page with no links should return `[]`.
 
+- **`gm import-dataplex-glossary` fails on malformed list pages
+  (#833)** — A category or term page whose `categories` or `terms` is present
+  but isn't a collection of items now fails with `import-api-error`. A
+  string, bytes or a mapping does not count as a collection. A falsy value
+  (`None`, `0`, `""`) used to be read as an empty page, so categories or terms
+  could be left out without an error. The Google client is not affected: it
+  returns an empty repeated field. A custom client that returns `None` for a
+  page with no categories or terms should return `[]`.
+
 - **`gm import-dataplex-glossary` fails on prematurely exhausted
   entry-link pagers (#833)** — A `LookupEntryLinks` pager that ends with a
   non-empty `next_page_token` now fails the import with the term and
@@ -414,8 +479,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`gm import-dataplex-glossary` fails on prematurely exhausted
   list pagers** — A category or term response pager whose pages end with
-  a non-empty page token now fails the import instead of emitting a
-  partial ontology.
+  a non-empty string page token now fails the import instead of emitting
+  a partial ontology.
 
 - **Hardened categorical evaluation parsing, report distributions, and config
   validation (#1000)** — `build_categorical_report()` now counts only
