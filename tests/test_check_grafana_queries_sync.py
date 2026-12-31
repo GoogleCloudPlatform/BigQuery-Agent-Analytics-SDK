@@ -372,17 +372,18 @@ def test_referenced_include_all_variable_requires_all_value(
     main_dashboard_copy, formatter, omit_all_value, capsys
 ):
   dashboard_path, _ = main_dashboard_copy
-  filename = "errors_over_time.sql"
+  first_filename = "errors_over_time.sql"
   branch = (
       _json_branch("error_message")
       if formatter == "json"
       else _sqlstring_branch("error_message")
   )
-  _edit_panel_query(
-      main_dashboard_copy,
-      filename,
-      lambda query: query.replace(_json_branch("agent"), branch),
-  )
+  for filename in (first_filename, "tool_errors.sql"):
+    _edit_panel_query(
+        main_dashboard_copy,
+        filename,
+        lambda query: query.replace(_json_branch("agent"), branch),
+    )
   dashboard = _read_dashboard(dashboard_path)
   variable = {"name": "error_message", "type": "custom", "includeAll": True}
   if not omit_all_value:
@@ -390,11 +391,43 @@ def test_referenced_include_all_variable_requires_all_value(
   dashboard["templating"]["list"].append(variable)
   _write_dashboard(dashboard_path, dashboard)
 
-  assert check.check_main_dashboard() == 1
+  errors = check.check_main_dashboard()
   assert capsys.readouterr().err.splitlines() == [
       "ERROR: template variable error_message with includeAll enabled "
-      f"must set allValue for canonical query {filename}"
+      f"must set allValue for canonical query {first_filename}"
   ]
+  assert errors == 1
+
+
+def test_shipped_agent_filter_requires_all_value(main_dashboard_copy, capsys):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  errors = check.check_main_dashboard()
+  assert errors == 1
+  assert capsys.readouterr().err == (
+      "ERROR: template variable agent with includeAll enabled "
+      "must set allValue for canonical query overview_totals.sql\n"
+  )
+
+
+def test_all_value_is_optional_for_plain_column_name(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  # The shipped panel SQL uses status only as a column name.
+  dashboard["templating"]["list"].append(
+      {"name": "status", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
 
 
 def test_all_value_is_optional_without_include_all(main_dashboard_copy):
