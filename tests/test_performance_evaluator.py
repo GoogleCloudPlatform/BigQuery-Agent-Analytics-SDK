@@ -170,15 +170,43 @@ class TestTraceEvent:
     trace = Trace(
         trace_id="trace-1",
         session_id="session-1",
-        spans=[Span.from_bigquery_row(row) for row in rows],
+        spans=[
+            *(Span.from_bigquery_row(row) for row in rows),
+            Span(
+                event_type="",
+                agent=None,
+                timestamp=datetime.now(timezone.utc),
+                span_id="direct-empty",
+            ),
+        ],
     )
 
     def selected(names):
       converted = PerformanceEvaluator._to_session_trace(trace, names)
       return [event.span_id for event in converted.events]
 
-    assert selected([""]) == ["empty", "spaces", "missing", "unknown"]
+    normalized = ["empty", "spaces", "missing", "unknown"]
+    assert selected(["  "]) == normalized
+    assert selected([""]) == [*normalized, "direct-empty"]
     assert selected(["LLM_RESPONSE"]) == ["response"]
+
+  @pytest.mark.parametrize(
+      ("names", "expected"),
+      [
+          pytest.param(iter(["  "]), ["UNKNOWN"], id="one-pass-iterator"),
+          pytest.param([None], [], id="non-string"),
+      ],
+  )
+  def test_unknown_event_type_filter(self, names, expected):
+    trace = Trace(
+        trace_id="trace-1",
+        session_id="session-1",
+        spans=[Span.from_bigquery_row({"event_type": "UNKNOWN"})],
+    )
+
+    converted = PerformanceEvaluator._to_session_trace(trace, names)
+
+    assert [event.event_type for event in converted.events] == expected
 
   @staticmethod
   def _read_with_both(field, value):
