@@ -863,13 +863,13 @@ class NativeAgentEventsRun(EvalBenchRun):
     existed gains its rows on the next call. The sync stages the rows into
     an expiring staging table and replaces the pin's slice — and the
     binding row — in one lock-serialized transaction keyed to the exact
-    manifest generation AND canonical ``view_policy`` it derived from, so
-    a failed or concurrent sync leaves the previously published span rows
-    and binding in place (never a half-replaced or duplicated slice, and
-    never rows derived under another generation's content or gate);
-    re-running heals it. A companion view named
-    ``{span_labels_table}_pinned`` (``SPAN_LABELS_VIEW_SUFFIX``) is kept
-    pinned to the exact generation whose span rows were synchronized, and
+    manifest generation AND canonical ``view_policy`` it derived from.
+    The transaction commits the slice and binding together, and a rollback
+    discards only this call's changes. A companion view named
+    ``{span_labels_table}_pinned`` (``SPAN_LABELS_VIEW_SUFFIX``) is reconciled
+    after the transaction commits, so the view update can fail after this
+    call has replaced the span rows and binding. The view is kept pinned
+    to the exact generation whose span rows were synchronized, and
     its rendered guard exposes rows only while that generation is still
     the job's latest publication — the same manifest row the
     failed-sessions view pins — so any base/span skew (a span sync that
@@ -1123,7 +1123,7 @@ class NativeAgentEventsRun(EvalBenchRun):
       observed_binding: Optional[Mapping[str, Any]],
       status: str,
   ) -> None:
-    """Converge one pin's span rows, binding, and view — or change nothing.
+    """Publish one pin's span rows and binding, then reconcile its view.
 
     Runs only after the inherited publish succeeded, so the pin it keys on
     is committed manifest state. The rows are a deterministic function of
@@ -1157,11 +1157,10 @@ class NativeAgentEventsRun(EvalBenchRun):
       raise ValueError(
           f"native job {self.job_id!r} import_version {import_version!r} is"
           f" published (status {status!r}) but its span labels could not be"
-          f" synchronized: {exc}. Previously published span rows for this"
-          " pin are unchanged (and the pinned view exposes rows only for"
-          " the manifest generation they were synchronized under); re-run"
-          " materialize() to retry the sync (the import itself then"
-          " reports 'unchanged')"
+          f" synchronized: {exc}. The pinned view exposes span rows only"
+          " for the manifest generation they were synchronized under;"
+          " re-run materialize() to retry the sync (the import itself"
+          " then reports 'unchanged')"
       ) from exc
 
   def _publish_span_labels(
@@ -1344,8 +1343,8 @@ class NativeAgentEventsRun(EvalBenchRun):
           raise ValueError(
               "BigQuery cancelled this span-label sync because a concurrent"
               f" import into {lock_ref.rsplit('.', 1)[0]!r} claimed the"
-              f" import lock ({lock_ref!r}) first; span rows were not"
-              " changed"
+              f" import lock ({lock_ref!r}) first; this call did not change"
+              " the span rows"
           ) from exc
         raise
     finally:

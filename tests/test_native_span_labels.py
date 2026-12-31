@@ -773,8 +773,31 @@ def test_concurrent_same_pin_syncs_cannot_duplicate_rows(
             )
         ),
     )
-  with pytest.raises(ValueError, match="claimed the import lock"):
+  with pytest.raises(ValueError) as caught:
     _materialize(_acceptance_run(), second)
+  dataset_ref = f"{_SOURCE_PROJECT}.bqaa_native"
+  lock_ref = f"{dataset_ref}.evalbench_import_lock"
+  assert str(caught.value) == (
+      f"native job {_JOB_ID!r} import_version 'v1' is published (status"
+      " 'unchanged') but its span labels could not be synchronized:"
+      " BigQuery cancelled this span-label sync because a concurrent"
+      f" import into {dataset_ref!r} claimed the import lock ({lock_ref!r})"
+      " first; this call did not change the span rows. The pinned view"
+      " exposes span rows only for the manifest generation they were"
+      " synchronized under; re-run materialize() to retry the sync (the"
+      " import itself then reports 'unchanged')"
+  )
+  cause = caught.value.__cause__.__cause__
+  assert isinstance(cause, RuntimeError)
+  if dml_conflict:
+    assert str(cause) == (
+        "400 Concurrent conflicting update to DML transaction conflict"
+    )
+  else:
+    assert str(cause) == (
+        "400 Transaction is aborted due to concurrent update against"
+        f" table {lock_ref}. Transaction ID: fake"
+    )
   syncs = [
       sql
       for sql, _ in second.queries
@@ -1184,6 +1207,45 @@ def test_failed_span_sync_after_changed_source_replace_closes_the_view() -> (
   rows = _active_view_rows(healed)
   assert {r["span_id"] for r in rows} == {"ffff0000ffff0000"}
   assert {r["generation_id"] for r in rows} == {row["generation_id"]}
+
+
+def test_failed_view_write_after_span_replace_keeps_new_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  store, shared, bindings = _dataset()
+  first = _materialize(_acceptance_run(), _fake(store, shared, bindings))
+  old_view = store.views[_SPAN_VIEW_REF]
+  assert {r["span_id"] for r in shared} == {_AGENT_STARTING_SPAN}
+
+  broken = _fake(store, shared, bindings)
+  error = RuntimeError("span view write failed")
+  update_table = broken.update_table
+
+  def fail_span_view(table, fields):
+    if table.table_id == _SPAN_VIEW_REF.rsplit(".", 1)[1]:
+      broken.view_error = error
+    return update_table(table, fields)
+
+  monkeypatch.setattr(broken, "update_table", fail_span_view)
+  changed = _acceptance_run(_changed_events())
+  with pytest.raises(ValueError, match="span view write failed") as caught:
+    _materialize(changed, broken, replace=True)
+  assert caught.value.__cause__ is error
+  # This call already replaced the span rows, so the message must not say
+  # that they are unchanged.
+  assert "unchanged (and" not in str(caught.value)
+  assert "exposes span rows only for the manifest" in str(caught.value)
+  (manifest,) = store.rows
+  generation = manifest["generation_id"]
+  assert generation != first.manifest["generation_id"]
+  assert {r["generation_id"] for r in shared} == {generation}
+  assert {r["span_id"] for r in shared} == {"ffff0000ffff0000"}
+  assert store.views[_SPAN_VIEW_REF] == old_view
+  assert _active_view_rows(broken) == []
+
+  healed = _fake(store, shared, bindings)
+  assert _materialize(changed, healed).status == "unchanged"
+  assert _active_view_rows(healed) == shared
 
 
 def test_labelled_v1_then_unlabelled_v2_moves_the_boundary_together() -> None:
