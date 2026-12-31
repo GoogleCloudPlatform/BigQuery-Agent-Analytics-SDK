@@ -166,6 +166,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checking whether an array was cut off, so these replies return `None` too.
   A complete array with a raw newline is read as before. A fenced reply after
   prose also no longer decodes each failed bracket twice.
+- **`Client.evaluate` reads the most recent sessions (#55)** — with more
+  sessions than `limit` (100 by default), the `SystemEvaluator` query and the
+  `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an
+  `ORDER BY`, so BigQuery was free to return any of them. Two runs over the
+  same data could score different sessions, and a judge with several criteria,
+  which runs one query per criterion, could miss a criterion for a session and
+  fail it. All three now take the newest sessions first, with `session_id` as
+  the tiebreaker, as `list_traces` and `evaluate_categorical` do.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
