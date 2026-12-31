@@ -461,6 +461,18 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("date,amount\n2026-11-15,500", "Total 15,500 rows"),
         (75, "Values .75,100"),
         (500, "order_id,amount\n21,5e2 USD"),
+        ("$500", "500,192.168.1.1"),
+        ("$500", "Paid ₹.500"),
+        ("500 mm", "Paid S/.500"),
+        ("500 mm", "Paid $.500"),
+        ("500 mm", 'Field "A+".500'),
+        ("500 mm", 'Field "root/".500'),
+        ("500 mm", 'Field "total".500'),
+        ("$500", "Field “total”.500"),
+        ("$500", "Item#.500"),
+        ("$42", "Invoice №.42"),
+        ("42 mm", "See ….42"),
+        ("$500", "कुल रु.500 भुगतान"),
         (500, "500,192.168.1.1"),
         (500, "500,100.2.3"),
         (".75", ".75,192.168.1.1"),
@@ -588,6 +600,23 @@ def test_private_amount_after_punctuation(reference, quote):
         ("0.1", "Observed .1", "Version .1.2"),
         ("1,234.50", "Paid 1,234.50", "Step 1 failed at 234.50"),
         ("5,000", "Read 5,000 entries", "Read 5 files"),
+        ("Paid ₹.500", "Total 500 USD", "Expected 0.5"),
+        ("कुल रु.500 भुगतान", "Total 500 USD", "Expected 0.5"),
+        ("0.50", "Expected .5", "Paid ₹.500"),
+        ("0.50", "Expected .5", 'Field "total".500'),
+        ("0.50", "Expected .5", "कुल रु.500 भुगतान"),
+        ("Paid 75,100", "Total 75,100", 'Values ".75,100"'),
+        ("Paid 75,100", "Total 75,100", "Values 1,.75,100"),
+        ("Paid 75,100", "Total 75,100", "Values .75,100"),
+        (".75,100-200", "Expected 0.75", "Paid 75,100"),
+        (".75,100_id", "Expected 0.75", "Paid 75,100"),
+        ("day,rain\n.75,100", "Expected 0.75", "Paid 75,100"),
+        ('Returned r".75,100"', "Expected 0.75", "Paid 75,100"),
+        ("Paid ₹.5,000", "Total 5,000", "Expected 0.5"),
+        ("Paid ₹.5,100", "Total 5,100", "Check 100 rows"),
+        ("Paid ₹.5,000.25", "Total 5,000.25", "Expected 0.25"),
+        ("day,rain\n1,500 mm", "Read 500.0 mm", "Read 3 files"),
+        ("low,high\n$1,500 mm", "Read 500.0 mm", "Total 1,500 mm"),
         ("Paid ₹.5,000", "Total 5,000 mm", "Read 5 files"),
         ('Returned r".75"', "Expected 0.75", "Read 75 files"),
         (".75 mm", "Expected 0.75", "Invoice No.75"),
@@ -644,7 +673,7 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
   packet = json.loads(raw)
   assert packet["issue"]["title"] == "withheld"
   assert packet["fix"]["test_steps"] == other
-  assert amount not in md and other in md
+  assert amount not in md and json.dumps(other, ensure_ascii=False) in md
 
 
 @pytest.mark.parametrize("rate", [".75", "0.75"])
@@ -732,6 +761,13 @@ def test_private_numeric_literals_survive_other_amounts(note, detail):
         ("12:30:45.25", "Expected 0.25"),
         ("Ratio 1:2.5", "Expected 0.5"),
         ("1.2026-11-15", "Step 1 failed"),
+        ("2026-11-15.1.2", "Version 15.1.2"),
+        ("2026-11-15 10:30:45.123456-10", "Read 10 files"),
+        ("2026-11-15 10:30:45.123456+1000", "Read 1000 files"),
+        ("2026-11-15 10:30:45.123456+10:30", "Read 10 files"),
+        ("1.10:30:45", "Expected 1.10"),
+        ("10:30:45...50", "Read 45 files"),
+        ("Scale 1,000:1", "Read 1 file"),
         ("2026-11-15.1.2", "Step 1 failed"),
     ],
 )
