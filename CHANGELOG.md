@@ -137,6 +137,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
+  When an LLM judge's reply has no readable score for a criterion,
+  `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
+  `evalbench-score --exit-code` now print
+  `FAIL session=... metric=<criterion> unscored threshold=...` for it, with
+  the feedback snippet. Before, such a session got only
+  `FAIL session=...` with its feedback or `(no per-metric detail available)`,
+  which looked like a session with no detail rather than a judge reply with no
+  score, and a criterion missing next to a scored one wasn't named at all.
+  Sessions whose evaluation raised keep the old line. A scored judge
+  criterion is now checked against its own threshold, so one that passed no
+  longer gets a FAIL line next to the criterion that failed, and a failing
+  one shows `threshold=...`.
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more
