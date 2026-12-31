@@ -3396,9 +3396,9 @@ def test_materialize_reports_failed_view_policy_update(
     assert str(info.value) == (
         f"{prefix} BigQuery cancelled the policy update"
         " because a concurrent import or sync claimed the import lock"
-        " ('analytics-project.bqaa.evalbench_import_lock') first; the view"
-        " policy was not changed. Re-run materialize() to retry the policy"
-        " update."
+        " ('analytics-project.bqaa.evalbench_import_lock') first; this"
+        " call did not change the view policy. Re-run materialize() to retry"
+        " the policy update"
     )
     assert info.value.__cause__.__cause__ is error
   else:
@@ -3423,6 +3423,43 @@ def test_materialize_reports_failed_view_policy_update(
   assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
   assert _generation(fake) != generation
   assert _full_pin(fake)["generation_id"] == _generation(fake)
+  assert "0.5 AS min_score" in fake.store.views[_VIEW_REF]
+
+
+def test_materialize_reports_concurrent_view_failure_after_policy_update() -> (
+    None
+):
+  fake = _FakeWriteClient()
+  run = _scored_run()
+  run.materialize(**_TARGET, import_version="v1", bq_client=fake)
+  original_view = fake.store.views[_VIEW_REF]
+
+  error = RuntimeError(_CONCURRENT_UPDATE_ERROR.format(lock_table=_VIEW_REF))
+  reimport = _FakeWriteClient(store=fake.store, view_error=error)
+  policy = EvalScorePolicy({"goal_completion": 0.5})
+  with pytest.raises(
+      ValueError, match="is published .status 'unchanged'."
+  ) as info:
+    run.materialize(
+        **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+    )
+
+  assert str(info.value).endswith(
+      "Re-run materialize() to retry the view; the import itself then reports"
+      " 'unchanged'"
+  )
+  assert info.value.__cause__ is error
+  assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
+  generation = _generation(fake)
+  assert fake.store.views[_VIEW_REF] == original_view
+
+  reimport.view_error = None
+  result = run.materialize(
+      **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+  )
+  assert result.status == "unchanged"
+  assert _generation(fake) == generation
+  assert _full_pin(fake)["generation_id"] == generation
   assert "0.5 AS min_score" in fake.store.views[_VIEW_REF]
 
 
