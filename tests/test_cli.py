@@ -35,6 +35,7 @@ from bigquery_agent_analytics.feedback import QuestionDistribution
 from bigquery_agent_analytics.insights import AggregatedInsights
 from bigquery_agent_analytics.insights import InsightsReport
 from bigquery_agent_analytics.insights import SessionMetadata
+from bigquery_agent_analytics.system_evaluator import SystemEvaluator
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import Span
@@ -790,6 +791,26 @@ class TestEvaluate:
     assert "budget=5000" in combined
     # No feedback field should be emitted for code-based metrics.
     assert "feedback=" not in combined
+
+  def test_emit_evaluate_failures_includes_known_cost(self, capsys):
+    evaluator = SystemEvaluator.cost_per_session()
+    score = evaluator.evaluate_session(
+        {"session_id": "partial", "output_tokens": 1_000_000}
+    )
+    report = EvaluationReport(
+        dataset="test",
+        evaluator_name="cost_evaluator",
+        total_sessions=1,
+        passed_sessions=0,
+        failed_sessions=1,
+        created_at=_NOW,
+        session_scores=[score],
+    )
+    _emit_evaluate_failures(report)
+    err = capsys.readouterr().err
+    assert "cost_state=missing_token_counts" in err
+    assert "known_cost_usd=1.25" in err
+    assert "observed=" not in err
 
   def test_emit_evaluate_failures_includes_cache_state(self, capsys):
     report = EvaluationReport(

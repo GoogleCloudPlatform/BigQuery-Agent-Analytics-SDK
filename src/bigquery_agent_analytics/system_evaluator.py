@@ -676,16 +676,22 @@ class SystemEvaluator:
       max_cost_usd: float = 1.0,
       input_cost_per_1k: float = 0.00025,
       output_cost_per_1k: float = 0.00125,
+      fail_on_missing_telemetry: bool = False,
   ) -> SystemEvaluator:
     """Pre-built evaluator that fails when per-session cost exceeds the budget.
 
-    Pass/fail is a raw comparison: ``estimated_cost_usd <= max_cost_usd``
-    passes, strictly greater fails.
+    With both counts present, ``cost_state`` is ``estimated``. Missing counts
+    leave the observed cost unknown and report the unrounded subtotal as
+    ``known_cost_usd``. A subtotal over budget always fails. If both counts
+    are absent and the session explicitly records zero model requests,
+    ``cost_state`` is ``no_model_calls`` and the observed cost is zero.
 
     Args:
         max_cost_usd: Maximum acceptable cost in USD.
         input_cost_per_1k: Cost per 1K input tokens.
         output_cost_per_1k: Cost per 1K output tokens.
+        fail_on_missing_telemetry: Fail sessions with ``missing_token_counts``
+            even when the known subtotal is within budget.
 
     Returns:
         SystemEvaluator configured for cost checking.
@@ -698,21 +704,55 @@ class SystemEvaluator:
         output_cost_per_1k, "output_cost_per_1k"
     )
 
-    def _observed(s: dict[str, Any]) -> Optional[float]:
+    def _cost(s: dict[str, Any]) -> tuple[str, Optional[float]]:
+      """Return the state and unrounded cost of the counts we have."""
       input_tokens = _finite_observed_number(s.get("input_tokens"))
       output_tokens = _finite_observed_number(s.get("output_tokens"))
-      if input_tokens is None or output_tokens is None:
-        return None
+      calls = _finite_observed_number(s.get("llm_calls"))
+      if (
+          input_tokens is None
+          or output_tokens is None
+          or calls is None
+          or min(input_tokens, output_tokens, calls) < 0
+      ):
+        return "invalid_telemetry", None
       cost = (input_tokens / 1000.0) * input_rate + (
           output_tokens / 1000.0
       ) * output_rate
-      return cost if math.isfinite(cost) else None
+      if not math.isfinite(cost):
+        return "invalid_telemetry", None
+      # Requests and token counts come from different events. A zero
+      # request count cannot erase usage reported on a response.
+      if s.get("input_tokens") is None and s.get("output_tokens") is None:
+        if s.get("llm_calls") is not None and calls == 0:
+          return "no_model_calls", 0.0
+      if s.get("input_tokens") is None or s.get("output_tokens") is None:
+        return "missing_token_counts", cost
+      return "estimated", cost
 
     def _score(s: dict[str, Any]) -> float:
-      cost = _observed(s)
-      if cost is None:
+      state, cost = _cost(s)
+      if cost is None or cost > max_cost_val:
         return 0.0
-      return 1.0 if cost <= max_cost_val else 0.0
+      if state == "missing_token_counts" and fail_on_missing_telemetry:
+        return 0.0
+      return 1.0
+
+    def _observed(s: dict[str, Any]) -> Optional[float]:
+      state, cost = _cost(s)
+      return None if state == "missing_token_counts" else cost
+
+    def _details(s: dict[str, Any]) -> dict[str, Any]:
+      state, cost = _cost(s)
+      if state == "missing_token_counts":
+        return {
+            "cost_state": state,
+            "known_cost_usd": cost,
+            "missing_token_counts": [
+                k for k in ("input_tokens", "output_tokens") if s.get(k) is None
+            ],
+        }
+      return {"cost_state": state}
 
     evaluator = SystemEvaluator(name="cost_evaluator")
     evaluator.add_metric(
@@ -721,6 +761,7 @@ class SystemEvaluator:
         threshold=1.0,
         observed_fn=_observed,
         budget=max_cost_val,
+        detail_fn=_details,
     )
     return evaluator
 
