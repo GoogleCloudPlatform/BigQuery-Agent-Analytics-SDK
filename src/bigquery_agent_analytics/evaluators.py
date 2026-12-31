@@ -478,6 +478,7 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
 )
 SELECT
@@ -675,6 +676,7 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
 )
 SELECT
