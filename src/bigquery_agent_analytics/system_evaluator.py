@@ -835,6 +835,7 @@ SELECT
 FROM `{project}.{dataset}.{table}`
 WHERE {where}
 GROUP BY session_id
+ORDER BY MAX(timestamp) DESC, session_id
 LIMIT @trace_limit
 """
 )
