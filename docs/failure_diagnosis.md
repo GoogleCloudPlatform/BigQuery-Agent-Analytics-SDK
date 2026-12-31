@@ -232,33 +232,25 @@ punctuation other than underscores. Plain schema keys like `mean` and
 nested booleans and nulls are skipped. A top-level boolean answer still
 counts. In both private inputs and quoted JSON, the check covers the
 original and parsed spellings of numbers, including in newline-delimited
-JSON. The check compares decimal amounts in longer private values with
-those in free text, including partial quotes. For example, a reference of
-`1234.5 mm` matches `1234.50` and `1.2345e3`. A leading dot can start a
-fraction (`.75`) or end a label (`Rs.500`). The check considers both
-readings after ambiguous punctuation such as a quote or currency symbol.
-In ordinary text, `5 mm` leaves `12.5 mm` visible.
+JSON. It also compares numeric tokens in partial quotes and records
+joined by whitespace, so a reference of `1234.5` matches `1234.50` and
+`1.2345e3`.
 
-A comma can separate columns. The packet still checks literals and
-individual numbers in any text containing a comma. For example, a private
-`734.50,USD` hides `21,734.50,USD`, and a private `500` can hide either
-`500,100 rows` or `15,500 rows`. This can also hide an unrelated field.
-A header such as `order_id,amount` identifies separate private CSV cells.
+A private value can also contain an amount. For example, `42.5 mm` and
+`$42.5` both hide `Observed 42.50`. The packet still checks every private
+literal, including timestamps, addresses and text containing a comma.
+This can hide extra evidence. For example, `5 mm` occurs literally in
+`12.5 mm`. A separate bare `5` can also hide the first column of `5,000`.
 
-Grouping stays significant. A private `1234567` does not match `1,234,567`.
-In prose and JSON, `1,234.50` matches `1,234.5` without supplying `1` and
-`234.50` separately. A private measurement of `5 mm` leaves
-`Read 5,000 mm today` visible, even in a multi-row CSV. A separate
-private `5` still hides that text.
-
-In private inputs the decimal check skips components of dates, times,
-compact ranges such as `42.5-50.2`, and identifiers such as `row_42`.
-A hyphen in a quote can start a range or separate a label from an
+A hyphen can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
 can match. Exponent signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles
-`0012.50`, but does not normalize Unicode exponent signs.
-The check follows up to two embedded JSON layers in partial quotes.
+`0012.50` and leading-dot fractions such as `.50`. Grouping remains
+significant. A private `1,234.50` matches `1,234.5`, while `1234567`
+does not match `1,234,567`. A CSV header can identify separate columns.
+The check does not normalize Unicode signs. It follows up to two embedded
+JSON layers in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
 ASCII letters and digits stay together, so user ID `42` matches `case-42`
 but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for

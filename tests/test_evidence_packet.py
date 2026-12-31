@@ -365,23 +365,25 @@ def test_signed_answer_still_matches_the_amount_after_a_hyphen():
   assert "0012.50" not in md
 
 
-@pytest.mark.parametrize("reference", [5, "5 mm", "$5"])
-def test_numeric_answer_does_not_match_part_of_another_amount(reference):
-  quote = "Observed 12.5 mm"
-  example = _example(
-      session=Session().start().tool("run_code", {}, quote),
-      step=1,
-      quote=quote,
-      reference_answer=reference,
-  )
+@pytest.mark.parametrize(
+    ("reference", "quote"),
+    [
+        (5, "Observed 12.5 mm"),
+        ("5 mm", "Observed 12.5 mm"),
+        ("$5", "Check $5.2"),
+        (5, "Use 1e-5 as the tolerance"),
+        (".75", "Read 12.75 mm"),
+        (5317, r'City: "\u5317"'),
+    ],
+)
+def test_extra_amount_checks_preserve_conservative_literal_matches(
+    reference, quote
+):
   raw, md = build_evidence_packet(
-      [example], title="Check $5.2", test_steps="Use 1e-5 as the tolerance"
+      [_example(reference_answer=reference)], title=quote
   )
-  packet = json.loads(raw)
-  assert packet["examples"][0]["quote"] == quote
-  assert packet["issue"]["title"] == "Check $5.2"
-  assert packet["fix"]["test_steps"] == "Use 1e-5 as the tolerance"
-  assert quote in md
+  assert json.loads(raw)["issue"]["title"] == "withheld"
+  assert json.dumps(quote) not in raw + md
 
 
 def test_amount_in_private_context_is_withheld_without_matching_ids():
@@ -400,6 +402,8 @@ def test_amount_in_private_context_is_withheld_without_matching_ids():
         ("row_42", "Check 42 rows"),
         ("7c9e6679-7425-40de-944b-e07fc1f90ae7", "Check 7 rows"),
         ("Range 1,000-2,500", "Check 500 rows"),
+        ("Range 1,000-2,500", "Check 1,000 rows"),
+        ("7c9e6679-7425-40de-944b-e07fc1f90ae7", "Check 944 rows"),
         ("Range 100-1,234.50", "Check 234.50"),
         ("42_row", "Check 42 rows"),
         ("5_000", "Check 5 rows"),
@@ -464,6 +468,12 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         (".75,100-200", "Expected 0.75"),
         (".75,100_id", "Expected 0.75"),
         ("5,000", "Paid ₹.5,000"),
+        ("5,000.50", "Paid ₹.5,000.5"),
+        ("5,000.50", 'Field "total".5,000.5'),
+        ("5,000.50", "Paid $.5,000.5"),
+        ("5,000.50", "Paid S/.5,000.5"),
+        ("1,234.50", "Item#.1,234.5"),
+        ("5,000.00", "WHERE x IN (100,5,000,200)"),
         (101, "order_id,amount\n101,500 USD"),
         (101, "ids 101,205,333 matched"),
         (425, "col,val 425,100 items"),
@@ -563,7 +573,7 @@ def test_private_amount_after_punctuation(reference, quote):
     ("reference", "amount", "other"),
     [
         (".75", "Expected 0.75", "Check 75 rows"),
-        (".75", 'Field "a(1)"..75', "Read 12.75 mm"),
+        (".75", 'Field "a(1)"..75', "Read 12.76 mm"),
         (".05", "Expected 0.05", "Check 5 rows"),
         (0.05, "Paid $.05", "Time 10:05"),
         (".50", "Threshold 0.50", "Check 50 rows"),
@@ -578,6 +588,9 @@ def test_private_amount_after_punctuation(reference, quote):
         ("0.1", "Observed .1", "Version .1.2"),
         ("1,234.50", "Paid 1,234.50", "Step 1 failed at 234.50"),
         ("5,000", "Read 5,000 entries", "Read 5 files"),
+        ("Paid ₹.5,000", "Total 5,000 mm", "Read 5 files"),
+        ('Returned r".75"', "Expected 0.75", "Read 75 files"),
+        (".75 mm", "Expected 0.75", "Invoice No.75"),
         ("Range 1-.5", "Observed 0.5", "Step 1 failed"),
         ("day,rain\n1,.75", "Observed 0.75", "Step 2 failed"),
         ("day,rain\n1,42.5", "Observed 42.50", "Step 2 failed"),
@@ -672,15 +685,6 @@ def test_leading_dot_overflow_with_untrapped_invalid_operation():
   assert amount not in md
 
 
-def test_json_escape_digits_do_not_count_as_amounts():
-  detail = r'City: "\u5317"'
-  raw, md = build_evidence_packet(
-      [_example(reference_answer=5317)], title=detail
-  )
-  assert json.loads(raw)["issue"]["title"] == detail
-  assert json.dumps(detail) in md
-
-
 @pytest.mark.parametrize(
     ("note", "detail"),
     [
@@ -691,6 +695,12 @@ def test_json_escape_digits_do_not_count_as_amounts():
         ("2 orders totaling $5,000", "Total $5,000"),
         ("Totals 1500,2500", "Observed 1500"),
         ("Secret phrase #42", "Secret phrase #42,192.168.1.1"),
+        ("Secret phrase #42", "Secret phrase #42.1"),
+        ("Secret phrase #42", "Secret phrase #42.0.1"),
+        ("500 Main Street", "1.500 Main Street"),
+        ("500 Main Street", "See .500 Main Street"),
+        ("Private note 734.50", "Note Private note 734.50.1"),
+        ("10.0.0.1:443", "Endpoint 10.0.0.1:443"),
         ("1,500,100-200", "Paid 1,500"),
         ("Scores: 85,92,78", "Observed 85"),
         ("Color 0xFF", "Value 0xff"),
@@ -706,6 +716,39 @@ def test_private_numeric_literals_survive_other_amounts(note, detail):
   assert packet["fix"]["test_steps"] == "withheld"
   assert packet["issue"]["title"] == title
   assert detail not in md and title in md
+
+
+@pytest.mark.parametrize(
+    ("value", "other"),
+    [
+        ("2026-11-15 10:30:45.123456 UTC", "Expected 0.123456"),
+        ("2026-11-15T10:30:45.000Z", "Found 0 errors"),
+        (
+            "alice@example.com last seen 2026-11-15T12:34:56.789Z",
+            "Expected 0.789",
+        ),
+        ("2026-11-15 12:30:45.500\tAlice", "Expected 0.5"),
+        ("2026-11-15 12:30:45.500|Alice", "Expected 0.5"),
+        ("12:30:45.25", "Expected 0.25"),
+        ("Ratio 1:2.5", "Expected 0.5"),
+        ("1.2026-11-15", "Step 1 failed"),
+        ("2026-11-15.1.2", "Step 1 failed"),
+    ],
+)
+def test_private_time_and_label_still_match_literally(value, other):
+  quote = f"Row {value}"
+  example = _example(
+      session=Session().start().tool("run_code", {}, quote),
+      step=1,
+      quote=quote,
+      context={"note": value},
+  )
+  raw, md = build_evidence_packet([example], title=quote, test_steps=other)
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == "withheld"
+  assert packet["examples"][0]["quote"] == "withheld"
+  assert packet["fix"]["test_steps"] == other
+  assert json.dumps(quote) not in raw + md and other in md
 
 
 def test_newline_delimited_json_context_protects_each_record():
