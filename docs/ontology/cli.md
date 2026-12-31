@@ -267,10 +267,10 @@ gm import-dataplex-glossary <glossary> [--ontology-name <name>]
   glossary's canonical resource name. A list page that reports any
   unreachable location (even a blank entry), a response page whose
   `categories` or `terms` field is missing or is not a collection of
-  items (a string or a mapping does not count as one), or a category or
-  term response pager whose pages end with a non-empty string page token
-  fails the import (`import-api-error`) instead of producing a partial
-  ontology.
+  items (a string, bytes or a mapping does not count as one), or a
+  category or term response pager whose pages end with a non-empty string
+  page token fails the import (`import-api-error`) instead of producing a
+  partial ontology.
 - The glossary becomes the concept scheme: the root `ontology`, named
   after the glossary ID unless `--ontology-name` is given, with
   `dataplex:glossary` and `dataplex:uid` annotations. Every category
