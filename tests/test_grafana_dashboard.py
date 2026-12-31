@@ -705,6 +705,19 @@ _RESPONSES = {
             "usage_metadata": PLUGIN_USAGE,
         },
     },
+    # With no content.usage, the logger's names win over the Gemini API's.
+    "both_metadata_names": {
+        "content": {"response": "ok"},
+        "attributes": {
+            "model_version": "gemini-2.5-flash",
+            "usage_metadata": {
+                **LOGGER_USAGE,
+                "prompt_token_count": 7,
+                "candidates_token_count": 11,
+                "total_token_count": 18,
+            },
+        },
+    },
     # Both shapes with different numbers: content.usage wins, counted once.
     "both_shapes": {
         "content": {"response": "ok", "usage": _CONTENT_USAGE},
@@ -779,7 +792,7 @@ def test_headline_returns_calls_cost_and_tokens(shape):
 
 def test_headline_adds_up_mixed_producers():
   events = [_response(shape) for shape in sorted(_RESPONSES)]
-  assert _run(_sql(23), events)[1] == [(4, pytest.approx(15.0), 6_000_000)]
+  assert _run(_sql(23), events)[1] == [(5, pytest.approx(18.75), 7_500_000)]
 
 
 def test_headline_counts_calls_per_span():
@@ -827,10 +840,11 @@ def test_token_usage_over_time_reads_every_usage_shape():
       _response("direct_logger"),
       _response("plugin"),
       _response("token_count_only"),
+      _response("both_metadata_names"),
   ]
   assert _run(_sql(9), events) == (
       ["time", "prompt_tokens", "completion_tokens", "total_tokens"],
-      [("2026-01-01T01:00:00Z", 3_000_000, 1_500_000, 4_500_000)],
+      [("2026-01-01T01:00:00Z", 4_000_000, 2_000_000, 6_000_000)],
   )
 
 
@@ -839,6 +853,7 @@ def test_tokens_by_model_reads_every_usage_shape():
       _response("direct_logger"),
       _response("plugin"),
       _response("token_count_only"),
+      _response("both_metadata_names"),
   ]
   columns, rows = _run(_sql(11), events)
   assert columns == [
@@ -850,7 +865,7 @@ def test_tokens_by_model_reads_every_usage_shape():
   ]
   # The logger writes attributes.model, which the view does not expose.
   assert sorted(rows) == [
-      ("gemini-2.5-flash", 2_000_000, 1_000_000, 3_000_000, 2),
+      ("gemini-2.5-flash", 3_000_000, 1_500_000, 4_500_000, 3),
       ("unknown", 1_000_000, 500_000, 1_500_000, 1),
   ]
 
@@ -863,9 +878,9 @@ def test_session_rollup_counts_each_response_once():
   )
   columns, (row,) = _run(_sql(18), events)
   session = dict(zip(columns, row))
-  assert session["session_events_in_window"] == 5
-  assert session["session_input_tokens_in_window"] == 4_000_000
-  assert session["session_output_tokens_in_window"] == 2_000_000
+  assert session["session_events_in_window"] == 6
+  assert session["session_input_tokens_in_window"] == 5_000_000
+  assert session["session_output_tokens_in_window"] == 2_500_000
 
 
 @pytest.mark.parametrize("name", sorted(ALL_QUERIES))
