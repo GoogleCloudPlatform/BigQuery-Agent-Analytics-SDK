@@ -23,7 +23,8 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
 2. Token sums read ``content.usage`` and fall back to
    ``attributes.usage_metadata``, under the direct logger's key names and
    then the Gemini API's ``*_token_count`` names, counting a row that
-   carries more than one shape once.
+   carries more than one shape once. The public demo's token queries are
+   also checked for fallback order.
 3. Panels 12 and 20 reuse the merged LLM calls query through the Dashboard
    data source, and every BigQuery query stays time-bounded.
 4. Every panel and variable query runs, as Grafana would send it, in SQLite
@@ -38,6 +39,7 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
 import ast
 import contextlib
 import datetime
+import importlib.util
 import itertools
 import json
 import pathlib
@@ -101,8 +103,18 @@ def _sql(panel_id):
   return target["rawSql"]
 
 
-def _strip_comments(sql):
-  return re.sub(r"--[^\n]*", "", sql)
+def _load_check():
+  spec = importlib.util.spec_from_file_location(
+      "check_grafana_queries_sync",
+      ROOT / "scripts" / "check_grafana_queries_sync.py",
+  )
+  assert spec is not None and spec.loader is not None
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+_strip_comments = _load_check().strip_comments
 
 
 # --------------------------------------------------------------------------- #
@@ -300,15 +312,10 @@ _RAW_FALLBACK = re.compile(
 )
 
 
-@pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
-def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
-  sql = _strip_comments(_sql(panel_id))
+def _assert_view_token_fallbacks(sql, fields):
+  sql = _strip_comments(sql)
   fallbacks = _VIEW_FALLBACK.findall(sql)
-  assert {field for field, _, _ in fallbacks} == {
-      "prompt",
-      "completion",
-      "total",
-  }
+  assert {field for field, _, _ in fallbacks} == set(fields)
   assert all(
       (logger, gemini) == (f"{field}_tokens", TOKEN_COUNT_KEYS[field])
       for field, logger, gemini in fallbacks
@@ -318,8 +325,44 @@ def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
   assert len(reads) == len(fallbacks)
 
 
-def test_session_token_sums_fall_back_to_usage_metadata():
-  sql = _strip_comments(_sql(18))
+def test_view_token_fallback_in_block_comment_is_ignored():
+  sql = """SELECT NULL /* COALESCE(usage_total_tokens,
+    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),
+    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64)) */
+  """
+  with pytest.raises(AssertionError):
+    _assert_view_token_fallbacks(sql, ("total",))
+
+
+@pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
+def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
+  _assert_view_token_fallbacks(_sql(panel_id), TOKEN_COUNT_KEYS)
+
+
+@pytest.mark.parametrize(
+    "filename,fields",
+    [
+        ("llm_tokens_over_time.sql", TOKEN_COUNT_KEYS),
+        ("tokens_by_model.sql", TOKEN_COUNT_KEYS),
+        ("estimated_cost.sql", ("prompt", "completion")),
+        ("total_tokens.sql", ("total",)),
+    ],
+)
+def test_public_demo_view_token_fallback_order(filename, fields):
+  path = PUBLIC_DEMO_PATH.parent / "queries" / "public-demo" / filename
+  _assert_view_token_fallbacks(path.read_text(encoding="utf-8"), fields)
+
+
+@pytest.mark.parametrize(
+    "public_demo", [False, True], ids=["main", "public-demo"]
+)
+def test_session_token_sums_fall_back_to_usage_metadata(public_demo):
+  if public_demo:
+    path = PUBLIC_DEMO_PATH.parent / "queries/public-demo/recent_sessions.sql"
+    sql = path.read_text(encoding="utf-8")
+  else:
+    sql = _sql(18)
+  sql = _strip_comments(sql)
   fallbacks = _RAW_FALLBACK.findall(sql)
   assert sorted(fallbacks) == [
       ("completion", "completion_tokens", "candidates_token_count"),
@@ -705,6 +748,19 @@ _RESPONSES = {
             "usage_metadata": PLUGIN_USAGE,
         },
     },
+    # With no content.usage, the logger's names win over the Gemini API's.
+    "both_metadata_names": {
+        "content": {"response": "ok"},
+        "attributes": {
+            "model_version": "gemini-2.5-flash",
+            "usage_metadata": {
+                **LOGGER_USAGE,
+                "prompt_token_count": 7,
+                "candidates_token_count": 11,
+                "total_token_count": 18,
+            },
+        },
+    },
     # Both shapes with different numbers: content.usage wins, counted once.
     "both_shapes": {
         "content": {"response": "ok", "usage": _CONTENT_USAGE},
@@ -779,7 +835,7 @@ def test_headline_returns_calls_cost_and_tokens(shape):
 
 def test_headline_adds_up_mixed_producers():
   events = [_response(shape) for shape in sorted(_RESPONSES)]
-  assert _run(_sql(23), events)[1] == [(4, pytest.approx(15.0), 6_000_000)]
+  assert _run(_sql(23), events)[1] == [(5, pytest.approx(18.75), 7_500_000)]
 
 
 def test_headline_counts_calls_per_span():
@@ -823,23 +879,15 @@ def test_headline_filter_matches_a_quoted_agent_name():
 
 
 def test_token_usage_over_time_reads_every_usage_shape():
-  events = [
-      _response("direct_logger"),
-      _response("plugin"),
-      _response("token_count_only"),
-  ]
+  events = [_response(shape) for shape in sorted(_RESPONSES)]
   assert _run(_sql(9), events) == (
       ["time", "prompt_tokens", "completion_tokens", "total_tokens"],
-      [("2026-01-01T01:00:00Z", 3_000_000, 1_500_000, 4_500_000)],
+      [("2026-01-01T01:00:00Z", 5_000_000, 2_500_000, 7_500_000)],
   )
 
 
 def test_tokens_by_model_reads_every_usage_shape():
-  events = [
-      _response("direct_logger"),
-      _response("plugin"),
-      _response("token_count_only"),
-  ]
+  events = [_response(shape) for shape in sorted(_RESPONSES)]
   columns, rows = _run(_sql(11), events)
   assert columns == [
       "model",
@@ -848,10 +896,11 @@ def test_tokens_by_model_reads_every_usage_shape():
       "total_tokens",
       "responses",
   ]
-  # The logger writes attributes.model, which the view does not expose.
+  # The logger writes attributes.model, which the view does not expose, and the
+  # both_shapes event names no model.
   assert sorted(rows) == [
-      ("gemini-2.5-flash", 2_000_000, 1_000_000, 3_000_000, 2),
-      ("unknown", 1_000_000, 500_000, 1_500_000, 1),
+      ("gemini-2.5-flash", 3_000_000, 1_500_000, 4_500_000, 3),
+      ("unknown", 2_000_000, 1_000_000, 3_000_000, 2),
   ]
 
 
@@ -863,9 +912,9 @@ def test_session_rollup_counts_each_response_once():
   )
   columns, (row,) = _run(_sql(18), events)
   session = dict(zip(columns, row))
-  assert session["session_events_in_window"] == 5
-  assert session["session_input_tokens_in_window"] == 4_000_000
-  assert session["session_output_tokens_in_window"] == 2_000_000
+  assert session["session_events_in_window"] == 6
+  assert session["session_input_tokens_in_window"] == 5_000_000
+  assert session["session_output_tokens_in_window"] == 2_500_000
 
 
 @pytest.mark.parametrize("name", sorted(ALL_QUERIES))

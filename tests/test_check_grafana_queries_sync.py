@@ -364,6 +364,109 @@ def test_interpolation_only_in_a_comment_is_not_a_use(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
+@pytest.mark.parametrize(
+    ("formatter", "omit_all_value", "panel_count"),
+    [
+        ("json", True, 2),
+        ("sqlstring", True, 2),
+        ("json", False, 2),
+        ("sqlstring", False, 2),
+        pytest.param("json", True, 1, id="single-panel"),
+    ],
+)
+def test_referenced_include_all_variable_requires_all_value(
+    main_dashboard_copy, formatter, omit_all_value, panel_count, capsys
+):
+  dashboard_path, _ = main_dashboard_copy
+  first_filename = "errors_over_time.sql"
+  branch = (
+      _json_branch("error_message")
+      if formatter == "json"
+      else _sqlstring_branch("error_message")
+  )
+  for filename in (first_filename, "tool_errors.sql")[:panel_count]:
+    _edit_panel_query(
+        main_dashboard_copy,
+        filename,
+        lambda query: query.replace(_json_branch("agent"), branch),
+    )
+  dashboard = _read_dashboard(dashboard_path)
+  variable = {"name": "error_message", "type": "custom", "includeAll": True}
+  if not omit_all_value:
+    variable["allValue"] = None
+  dashboard["templating"]["list"].append(variable)
+  _write_dashboard(dashboard_path, dashboard)
+
+  errors = check.check_main_dashboard()
+  assert capsys.readouterr().err.splitlines() == [
+      "ERROR: template variable error_message with includeAll enabled "
+      f"must set allValue for canonical query {first_filename}"
+  ]
+  assert errors == 1
+
+
+def test_shipped_agent_filter_requires_all_value(main_dashboard_copy, capsys):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  errors = check.check_main_dashboard()
+  assert errors == 1
+  assert capsys.readouterr().err == (
+      "ERROR: template variable agent with includeAll enabled "
+      "must set allValue for canonical query overview_totals.sql\n"
+  )
+
+
+def test_all_value_is_optional_for_plain_column_name(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  # The shipped panel SQL uses status only as a column name.
+  dashboard["templating"]["list"].append(
+      {"name": "status", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
+def test_all_value_is_optional_without_include_all(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  agent["includeAll"] = False
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
+def test_all_value_is_optional_for_comment_only_use(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  _edit_panel_query(
+      main_dashboard_copy,
+      "errors_over_time.sql",
+      lambda query: query + "\n-- ${extra_filter:json}\n",
+  )
+  dashboard = _read_dashboard(dashboard_path)
+  dashboard["templating"]["list"].append(
+      {"name": "extra_filter", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
 def test_each_use_needs_an_all_branch(main_dashboard_copy, capsys):
   filename = "tool_errors.sql"
   branch = _json_branch("agent")
@@ -420,6 +523,7 @@ def test_sentinel_half_must_use_the_same_variable(main_dashboard_copy, capsys):
       if variable["name"] == "user_id"
   )
   user_id["allValue"] = None
+  user_id["includeAll"] = False
   _write_dashboard(dashboard_path, dashboard)
 
   assert check.check_main_dashboard() == 1

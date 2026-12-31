@@ -151,6 +151,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
+  When an LLM judge's reply has no readable score for a criterion,
+  `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
+  `evalbench-score --exit-code` now print
+  `FAIL session=... metric=<criterion> unscored threshold=...` for it, with
+  the feedback snippet. Before, such a session got only
+  `FAIL session=...` with its feedback or `(no per-metric detail available)`,
+  which looked like a session with no detail rather than a judge reply with no
+  score, and a criterion missing next to a scored one wasn't named at all.
+  Sessions whose evaluation raised keep the old line. A scored judge
+  criterion is now checked against its own threshold, so one that passed no
+  longer gets a FAIL line next to the criterion that failed, and a failing
+  one shows `threshold=...`.
+- **A cut-off JSON array is caught when a string in it has a raw newline
+  (#1229 follow-up)** — a judge reply such as
+  `[{"score": 9}, {"note": "line one` followed by a raw line break and more
+  text, then cut off, was still read as its first object, because strict JSON
+  rejects the raw newline and decoding stopped there instead of at the cut.
+  `_parse_json_from_text` now reads through raw control characters when
+  checking whether an array was cut off, so these replies return `None` too.
+  A complete array with a raw newline is read as before. A fenced reply after
+  prose also no longer decodes each failed bracket twice.
+- **A context graph rebuild clears decisions a session no longer has, and keeps
+  a kept span's candidates unique (#1242, #1201)** — when the decision
+  extraction read rows for a session but they now give no decisions (every
+  span returned `[]`), `build_context_graph(include_decisions=True)` used to
+  skip the store, or leave that session out of it when another session had
+  decisions, so its old decision points, candidates and edges stayed. The list
+  `extract_decision_points` returns now also carries `sessions_read`, the
+  sessions the query returned rows for, and `store_decision_points` replaces
+  those sessions even with no new rows. Spans whose extraction failed are still
+  kept, a session the query returned no rows for (for example, expired traces)
+  keeps its decisions, and a failed query replaces nothing. Lists you build
+  or filter yourself behave as before: changing the returned list in place
+  clears `sessions_read`, and it isn't used when you pass `keep_spans`. Separately, when `keep_spans` is in use, a
+  supplied candidate whose decision is one of the kept decisions is no longer
+  inserted next to the stored copy, even when that decision isn't among the
+  supplied points, so the candidate and its edge stay unique.
+- **The Gemini API judge fails a criterion it couldn't score, even at a
+  threshold of 0 (#1201)** — `LLMAsJudge.evaluate_session` recorded `0.0` for
+  a criterion whose reply had no usable score (no text, a reply that isn't a
+  JSON object, a missing score key, or a score outside 0-10 or not a number)
+  and failed it only when `0.0` was below the threshold, so with
+  `threshold=0.0` such a session passed. That criterion is now left out of
+  `scores` and fails the session at any threshold, as on the
+  `ML.GENERATE_TEXT` path (`AI.GENERATE` also leaves a reply with no score
+  unscored, but clamps a score outside 0-10 into range); the reply is still
+  its feedback, and report
+  averages no longer include those synthetic `0.0`s. A judge call that
+  raises (an API error, a timeout, or `google-genai` not installed) is still
+  recorded as a `0.0` score, so strict mode doesn't count it as a parse
+  error, but it now fails at any threshold too. An exception with no message
+  uses its type name as feedback. An `AggregateGrader` LLM grader still
+  counts an unscored criterion as `0.0` when it averages the judge's scores.
+
+- **Blank trace event types and empty correlation IDs (#1251, #1253)** —
+  `Span.from_bigquery_row()` and `TraceEvent.from_bigquery_row()` read empty
+  or whitespace-only event types as `UNKNOWN`. `Span.from_bigquery_row()`
+  returns `None` for empty `otel_span_id`, `otel_trace_id` and
+  `source_event_id` when no fallback supplies a value. Session and selector
+  reads match `NULL`, empty, whitespace-only and `UNKNOWN` event types when
+  the filter includes `UNKNOWN` or a blank string.
+
 - **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
   `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
   `ValueError` when a criterion name is already used, as
@@ -221,8 +284,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside a fenced block that follows prose), `_parse_json_from_text` returned the first object as if it were the
   whole reply, so a judge could score a session from part of an answer. It
   now returns `None`, like any other reply without usable JSON: `LLMAsJudge`
-  gives a score of 0 with the reply as feedback, the `ML.GENERATE_TEXT` batch
-  judge leaves the session unscored, and the performance judges and insights
+  leaves the criterion unscored with the reply as feedback, the
+  `ML.GENERATE_TEXT` batch judge leaves the session unscored, and the
+  performance judges and insights
   facets treat it as unreadable. Brackets in prose before an object, such as
   `[1]` or `[see below]`, are still skipped.
 
@@ -258,8 +322,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the first `{`, such as `[1]`, `tool_calls[0]` or `- [ ]`, are
   skipped, so they can't hide the object after them. A judge reply that is a
   list rather than an object no longer breaks the judges: `LLMAsJudge`
-  handles it like any other unreadable reply (a score of 0, with the reply
-  as feedback) instead of failing with a `TypeError`, and the
+  handles it like any other unreadable reply (the criterion is left
+  unscored, with the reply as feedback) instead of failing with a `TypeError`, and the
   `ML.GENERATE_TEXT` batch judge leaves that session unscored instead of
   raising and sending the whole batch to the API fallback. The same goes
   for a reply that is a single scalar, such as `1`, `true` or `"correctness"`.
@@ -268,7 +332,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Here is my evaluation: [{"correctness": 9, "justification": "ok"}]`,
   used to score 0.9 from the array's first object. It now comes back as the
   list and is treated like a bare `[{"correctness": 9}]` reply, which was
-  already left unscored (a score of 0 from `LLMAsJudge`). Elsewhere the same
+  already left unscored. Elsewhere the same
   reply shape now matches a bare array too: `parse_facet_response` returns a
   default facet, and `PerformanceEvaluator._judge_scores` raises its
   "must contain a JSON score object" error, so that rubric is reported as
@@ -566,9 +630,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example when thinking used up `max_output_tokens`), the criterion
   scored 0 with the feedback "'NoneType' object has no attribute
   'strip'"; an empty or whitespace-only reply scored 0 with no
-  explanation. Both still score 0, and the feedback and a warning now say
-  the model returned no text, with the finish reason or the prompt's
-  block reason.
+  explanation. Both now leave the criterion unscored, and the feedback and
+  a warning say the model returned no text, with the finish reason or the
+  prompt's block reason.
 
 - **Insights API fallbacks report empty or cut-off replies (#769)** —
   `extract_facets_via_api`, `run_analysis_prompt` and
@@ -1190,8 +1254,9 @@ change (#663).
   `tool_outcome`, `label_failed_session_spans`, and EvalBench
   `classify_sessions` paths no longer count or raise on nullable/non-string
   statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
-  missing-text error messages; tool outcomes, `label_failed_session_spans()`
-  labels, and EvalBench session classification check status only.
+  missing-text error messages. Tool outcomes give `TOOL_ERROR` precedence and
+  otherwise check only status for errors. `label_failed_session_spans()` labels
+  and EvalBench session classification check status only.
   Generated BigQuery Python UDF bodies match this behavior; redeploy
   existing UDFs to pick it up (#621 / #622).
 - **`label_failed_session_rules()` / `collect_session_facts()` error-message

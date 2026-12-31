@@ -273,6 +273,11 @@ def _parse_model_turn(value: str) -> Optional[_ModelTurn]:
   return _TurnParser(text).parse()
 
 
+def _row_event_type(value: Any) -> str:
+  """Returns a non-blank event type or the unknown-type default."""
+  return value if isinstance(value, str) and value.strip() else "UNKNOWN"
+
+
 def _event_type_of(event: Any) -> str:
   """Returns an event's type text, or the loader's unknown-type default."""
   event_type = getattr(event, "event_type", None)
@@ -1174,8 +1179,8 @@ class Span:
      ``attributes.source_event_id``). It matches entries of the ADK
      span attribute ``gcp.vertex.agent.associated_event_ids``.
 
-  Fields of layers 2 and 3 are ``None`` when the producer did not
-  record them or recorded a non-string value in ``attributes``.
+  When a span is loaded from a row, each field of layers 2 and 3 is
+  ``None`` if none of its sources holds a non-empty string.
 
   ``is_truncated`` is the producer's row-level flag from the events
   table: True when the producer marked the row as clipped, for example a
@@ -1251,21 +1256,22 @@ class Span:
     adk_dict = attrs.get("adk")
     if not isinstance(adk_dict, dict):
       adk_dict = {}
-    otel_span_id = _str_or_none(row.get("otel_span_id")) or _str_or_none(
-        otel_dict.get("span_id")
+    otel_span_id = (
+        _str_or_none(row.get("otel_span_id"))
+        or _str_or_none(otel_dict.get("span_id"))
+        or None
     )
-    otel_trace_id = _str_or_none(row.get("otel_trace_id")) or _str_or_none(
-        otel_dict.get("trace_id")
+    otel_trace_id = (
+        _str_or_none(row.get("otel_trace_id"))
+        or _str_or_none(otel_dict.get("trace_id"))
+        or None
     )
     source_event_id = (
         _str_or_none(row.get("source_event_id"))
         or _str_or_none(adk_dict.get("source_event_id"))
         or _str_or_none(attrs.get("source_event_id"))
+        or None
     )
-
-    event_type = row.get("event_type", "UNKNOWN")
-    if not isinstance(event_type, str):
-      event_type = "UNKNOWN"
 
     latency_ms, time_to_first_token_ms = _latency_numbers(row.get("latency_ms"))
 
@@ -1313,7 +1319,7 @@ class Span:
         )
 
     return cls(
-        event_type=event_type,
+        event_type=_row_event_type(row.get("event_type")),
         agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
@@ -1340,8 +1346,8 @@ class Span:
     """Returns True if this span indicates an error.
 
     Uses the canonical error detection predicate: the event type
-    ends with ``_ERROR``, the ``error_message`` field is populated,
-    or the ``status`` column is ``'ERROR'``.
+    ends with ``_ERROR``, the ``error_message`` is neither blank nor a
+    missing-value placeholder, or the ``status`` column is ``'ERROR'``.
     """
     return (
         isinstance(self.event_type, str) and self.event_type.endswith("_ERROR")
@@ -1356,9 +1362,9 @@ class Span:
   def is_error(self) -> bool:
     """Returns True if this span represents an error.
 
-    Uses the canonical predicate: event type ends with
-    ``_ERROR``, ``error_message`` is set, or ``status`` is
-    ``'ERROR'``.
+    Uses the canonical predicate: event type ends with ``_ERROR``,
+    ``error_message`` is neither blank nor a missing-value placeholder,
+    or ``status`` is ``'ERROR'``.
     """
     return self.has_error
 
@@ -1783,6 +1789,9 @@ class TraceFilter:
 
   def to_sql_conditions(self) -> tuple[str, list]:
     """Converts filter to SQL WHERE clauses and query parameters.
+
+    Event types match stored values literally, including empty strings and
+    ``"UNKNOWN"``.
 
     Returns:
         Tuple of (SQL conditions string, list of BQ query params).

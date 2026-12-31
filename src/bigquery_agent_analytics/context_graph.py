@@ -717,6 +717,19 @@ WHERE e.decision_id IN (
   )
 """
 
+# Leaves out staged candidates (aliased ``s``) whose decision is one of the
+# kept decisions, so a kept candidate isn't inserted a second time.
+_SKIP_CANDIDATES_OF_KEPT_SPANS_FILTER = """\
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = s.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
 _KEEP_SPANS_STRUCT_TYPE = bigquery.StructQueryParameterType(
     bigquery.ScalarQueryParameterType("STRING", name="session_id"),
     bigquery.ScalarQueryParameterType("STRING", name="span_id"),
@@ -1139,7 +1152,10 @@ class _ExtractedDecisionPoints(list):
   ``store_decision_points`` called with this same list keeps the stored
   decisions of the spans that failed. ``failed_spans`` holds those
   ``(session_id, span_id)`` pairs; ``extraction_failed`` is True when the
-  whole query failed and nothing was read.
+  whole query failed and nothing was read. ``sessions_read`` lists the
+  sessions the query returned rows for, so a session whose rows now give
+  no decisions has its old ones cleared, while a session with no rows at
+  all (for example, expired traces) keeps them.
   """
 
   def __init__(
@@ -1147,12 +1163,44 @@ class _ExtractedDecisionPoints(list):
       decision_points: Iterable[DecisionPoint] = (),
       failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
       extraction_failed: bool = False,
+      sessions_read: Iterable[str] = (),
   ) -> None:
     super().__init__(decision_points)
     self.failed_spans: list[tuple[str, Optional[str]]] = list(
         failed_spans or ()
     )
     self.extraction_failed = extraction_failed
+    self.sessions_read: list[str] = list(dict.fromkeys(sessions_read))
+
+  # ``sessions_read`` only describes the list as returned. A change that can
+  # drop a point (for example ``dps[:] = [...]``) clears it, so the store
+  # can't replace a session the caller filtered out.
+  def _forget_sessions_read(self) -> None:
+    self.sessions_read = []
+
+  def __setitem__(self, index, value):
+    self._forget_sessions_read()
+    super().__setitem__(index, value)
+
+  def __delitem__(self, index):
+    self._forget_sessions_read()
+    super().__delitem__(index)
+
+  def __imul__(self, count):
+    self._forget_sessions_read()
+    return super().__imul__(count)
+
+  def pop(self, index=-1):
+    self._forget_sessions_read()
+    return super().pop(index)
+
+  def remove(self, value):
+    self._forget_sessions_read()
+    super().remove(value)
+
+  def clear(self):
+    self._forget_sessions_read()
+    super().clear()
 
 
 class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
@@ -1340,8 +1388,13 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       ],
       ensure_tables: Callable[[], None],
       extra_params: Optional[list[Any]] = None,
+      insert_filters: Optional[dict[str, str]] = None,
   ) -> bool:
-    """Stage and verify each batch before publishing all changes together."""
+    """Stage and verify each batch before publishing all changes together.
+
+    *insert_filters* maps a target table to a ``WHERE`` clause for its
+    insert; the clause refers to the staged rows as ``s``.
+    """
     staging_refs = []
     statements = list(deletes)
     try:
@@ -1383,10 +1436,14 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           )
 
         columns = ", ".join(field.name for field in schema)
-        statements.append(
+        insert = (
             f"INSERT INTO `{target}` ({columns})\n"
             f"  SELECT {columns} FROM `{staging_ref}`"
         )
+        insert_filter = (insert_filters or {}).get(target)
+        if insert_filter:
+          insert += f" s\n  {insert_filter}"
+        statements.append(insert)
 
       # Permanent table DDL must run outside the publish transaction.
       ensure_tables()
@@ -2287,9 +2344,11 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         A tuple of (decision_points, candidates) lists. The
         decision-points list also carries ``failed_spans`` (the
         ``(session_id, span_id)`` of each span whose generation failed,
-        once per span) and ``extraction_failed`` (True when the whole query
-        failed), so passing it unchanged to ``store_decision_points``
-        keeps the stored decisions of the failed spans.
+        once per span), ``extraction_failed`` (True when the whole query
+        failed) and ``sessions_read`` (the sessions the query returned rows
+        for), so passing it unchanged to ``store_decision_points`` keeps
+        the stored decisions of the failed spans and clears those of a
+        session whose rows now give no decisions.
     """
     if use_ai_generate:
       return self._extract_decisions_via_ai_generate(session_ids)
@@ -2442,7 +2501,11 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         len(all_candidates),
     )
     return (
-        _ExtractedDecisionPoints(all_dps, failed_spans=failed),
+        _ExtractedDecisionPoints(
+            all_dps,
+            failed_spans=failed,
+            sessions_read=(row.get("session_id", "") for row in rows),
+        ),
         all_candidates,
     )
 
@@ -2489,7 +2552,13 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           )
       )
 
-    return _ExtractedDecisionPoints(all_dps), []
+    return (
+        _ExtractedDecisionPoints(
+            all_dps,
+            sessions_read=(row.get("session_id", "") for row in rows),
+        ),
+        [],
+    )
 
   def store_decision_points(
       self,
@@ -2501,13 +2570,16 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
 
     Once all supplied rows have been staged and verified, a single
     transaction deletes prior decision data for those sessions and
-    inserts the new points and candidates.
+    inserts the new points and candidates. When *decision_points* is the
+    list ``extract_decision_points`` returned, the sessions it read rows
+    for are replaced too, even if they gave no new rows.
 
     Prior decisions of the ``(session_id, span_id)`` pairs in
     *keep_spans*, with their candidates and edges, are not deleted. Pass
     the spans whose extraction failed, so a rerun after a transient
     failure doesn't lose their history. Supplied decision points of a kept
-    span, and the candidates of those decision points, are left out, so
+    span, and every supplied candidate whose decision is one of the kept
+    decisions (even if that decision isn't supplied), are left out, so
     they can't be inserted next to the kept rows with the same ids.
 
     If BigQuery aborts the publish due to a concurrent update, the call
@@ -2522,21 +2594,33 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
             should be kept. When omitted, the failed spans that
             ``extract_decision_points`` recorded on *decision_points* are
             used, so its result can be passed straight in. Pass a list
-            (``[]`` to keep nothing) to override that.
+            (``[]`` to keep nothing) to override that; then only the
+            sessions in the supplied lists are replaced, and the
+            ``sessions_read`` the extraction recorded is ignored.
 
     Returns:
         True if successful.
     """
+    # Sessions the extraction read rows for. Their old decisions are
+    # replaced even when the rows gave no new ones. Only used when the
+    # extracted list is passed as it is: with explicit *keep_spans*, only
+    # the sessions in the supplied lists are replaced.
+    sessions_read = []
     if keep_spans is None:
       keep_spans = getattr(decision_points, "failed_spans", None)
-    if not decision_points and not candidates:
+      sessions_read = list(
+          getattr(decision_points, "sessions_read", None) or ()
+      )
+    if not decision_points and not candidates and not sessions_read:
       return True
 
     # Preserve every input session, even if dedupe replaces one of its rows.
-    session_ids = list(
-        {dp.session_id for dp in decision_points}
-        | {c.session_id for c in candidates}
-    )
+    input_sessions = {dp.session_id for dp in decision_points} | {
+        c.session_id for c in candidates
+    }
+    session_ids = list(input_sessions) + [
+        s for s in dict.fromkeys(sessions_read) if s not in input_sessions
+    ]
     fmt = {
         "project": self.project_id,
         "dataset": self.dataset_id,
@@ -2591,6 +2675,18 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY,
       )
       extra_params = None
+    insert_filters = None
+    if keep:
+      # A candidate whose decision is kept stays as stored, even when its
+      # decision isn't among the supplied points (a caller can filter the
+      # points and not the candidates). Candidates have no span_id, so
+      # the check runs against the kept decisions in the table.
+      insert_filters = {
+          f"{self.project_id}.{self.dataset_id}"
+          f".{self.config.candidates_table}": (
+              _SKIP_CANDIDATES_OF_KEPT_SPANS_FILTER.format(**fmt).strip()
+          )
+      }
     # Edge deletes look up decision IDs in the old points table.
     deletes = [tmpl.format(**fmt).strip() for tmpl in templates]
     dp_rows = [
@@ -2633,6 +2729,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         ],
         self._ensure_decision_tables,
         extra_params=extra_params,
+        insert_filters=insert_filters,
     )
 
   def create_decision_edges(
@@ -2958,7 +3055,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         spans whose AI.GENERATE extraction failed; their earlier decisions,
         candidates and edges are kept rather than replaced.
         ``decision_extraction_failed`` is True when the whole extraction
-        query failed, in which case no stored decisions are replaced.
+        query failed, in which case no stored decisions are replaced. A
+        session whose rows now give no decisions has its stored decisions
+        cleared; a session with no rows keeps them.
     """
     results: dict[str, Any] = {}
 
@@ -2987,7 +3086,9 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       results["decision_extraction_failed"] = bool(
           getattr(dps, "extraction_failed", False)
       )
-      if dps or cands:
+      # Store even with no new rows when the extraction read sessions, so a
+      # session whose decisions are now gone has its old ones cleared.
+      if dps or cands or getattr(dps, "sessions_read", None):
         store_ok = self.store_decision_points(dps, cands)
         results["decision_points_stored"] = store_ok
       edges_ok = self.create_decision_edges(session_ids)

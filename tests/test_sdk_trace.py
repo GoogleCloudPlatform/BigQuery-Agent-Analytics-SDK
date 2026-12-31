@@ -199,6 +199,20 @@ class TestSpan:
     assert span.event_type == "UNKNOWN"
     assert span.has_error is False
 
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [
+          ("", "UNKNOWN"),
+          ("  ", "UNKNOWN"),
+          ("\n", "UNKNOWN"),
+          (" TOOL_STARTING ", " TOOL_STARTING "),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_blank_event_type(self, value, expected):
+    span = Span.from_bigquery_row({"event_type": value})
+
+    assert span.event_type == expected
+
   def test_from_bigquery_row_normalizes_nullable_correlation_ids(self):
     pd = pytest.importorskip("pandas")
 
@@ -2387,6 +2401,14 @@ class TestTraceFilter:
     assert where == "TRUE"
     assert len(params) == 1  # trace_limit
 
+  def test_event_types_match_literally(self):
+    where, params = TraceFilter(event_types=["", "UNKNOWN"]).to_sql_conditions()
+    assert where == "event_type IN UNNEST(@event_types)"
+    assert next(p for p in params if p.name == "event_types").values == [
+        "",
+        "UNKNOWN",
+    ]
+
   def test_time_range_filter(self):
     filt = TraceFilter(
         start_time=datetime(2024, 1, 1, tzinfo=timezone.utc),
@@ -2836,6 +2858,34 @@ class TestSpanOtelCorrelation:
     span = Span.from_bigquery_row(row)
 
     assert getattr(span, field) == expected
+
+  @pytest.mark.parametrize(
+      "field", ["otel_span_id", "otel_trace_id", "source_event_id"]
+  )
+  def test_empty_correlation_ids_become_none(self, field):
+    row = self._row(
+        otel_span_id="",
+        otel_trace_id="",
+        source_event_id="",
+        attributes={
+            "otel": {"span_id": "", "trace_id": ""},
+            "adk": {"source_event_id": ""},
+            "source_event_id": "",
+        },
+    )
+
+    assert getattr(Span.from_bigquery_row(row), field) is None
+
+  def test_empty_source_event_ids_fall_back_to_legacy_key(self):
+    row = self._row(
+        source_event_id="",
+        attributes={
+            "adk": {"source_event_id": ""},
+            "source_event_id": "evt-legacy",
+        },
+    )
+
+    assert Span.from_bigquery_row(row).source_event_id == "evt-legacy"
 
   @pytest.mark.parametrize(
       "attributes",

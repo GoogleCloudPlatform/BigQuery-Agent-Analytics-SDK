@@ -2160,10 +2160,6 @@ def _failed_sessions_view_description(manifest: Mapping[str, Any]) -> str:
   )
 
 
-class _ViewPolicyLockConflict(Exception):
-  """BigQuery cancelled the view policy transaction on the import lock."""
-
-
 def _sync_failed_sessions_view(
     client: Any,
     *,
@@ -2193,10 +2189,12 @@ def _sync_failed_sessions_view(
   version -- which refreshes ``imported_at`` -- does; see
   ``_reconcile_failed_sessions_view``.
   """
+  updating_policy = False
   try:
     if status == "unchanged" and _policy_column(policy) != manifest.get(
         "view_policy"
     ):
+      updating_policy = True
       _record_view_policy(
           client,
           manifest_ref=manifest_ref,
@@ -2206,6 +2204,7 @@ def _sync_failed_sessions_view(
           location=location,
           span_binding=span_binding,
       )
+      updating_policy = False
     _reconcile_failed_sessions_view(
         client,
         view_ref=view_ref,
@@ -2214,13 +2213,10 @@ def _sync_failed_sessions_view(
         location=location,
     )
   except Exception as exc:  # noqa: BLE001
-    if isinstance(exc, _ViewPolicyLockConflict):
+    if updating_policy:
       advice = "Re-run materialize() to retry the policy update"
     else:
-      advice = (
-          "Re-run materialize() to retry the view; the import itself then"
-          " reports 'unchanged'"
-      )
+      advice = "Re-run materialize() to retry the view"
     raise ValueError(
         f"EvalBench job {job_id!r} import_version {import_version!r} is"
         f" published (status {status!r}) but the failed_sessions view"
@@ -2301,7 +2297,7 @@ def _record_view_policy(
     client.query(script, **query_args).result()
   except Exception as exc:  # noqa: BLE001
     if _is_concurrent_update_error(exc):
-      raise _ViewPolicyLockConflict(
+      raise ValueError(
           "BigQuery cancelled the policy update because a concurrent import"
           f" or sync claimed the import lock ({lock_ref!r}) first; this call"
           " did not change the view policy"

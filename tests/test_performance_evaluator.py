@@ -145,6 +145,69 @@ class TestTraceEvent:
     assert event.parent_span_id is None
     assert event.invocation_id is None
 
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [
+          ("", "UNKNOWN"),
+          ("  ", "UNKNOWN"),
+          ("\n", "UNKNOWN"),
+          (" TOOL_STARTING ", " TOOL_STARTING "),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_blank_event_type(self, value, expected):
+    event = TraceEvent.from_bigquery_row({"event_type": value})
+
+    assert event.event_type == expected
+
+  def test_blank_name_selects_blank_and_unknown_rows(self):
+    rows = [
+        {"event_type": "", "span_id": "empty"},
+        {"event_type": "  ", "span_id": "spaces"},
+        {"event_type": None, "span_id": "missing"},
+        {"event_type": "UNKNOWN", "span_id": "unknown"},
+        {"event_type": "LLM_RESPONSE", "span_id": "response"},
+    ]
+    trace = Trace(
+        trace_id="trace-1",
+        session_id="session-1",
+        spans=[
+            *(Span.from_bigquery_row(row) for row in rows),
+            Span(
+                event_type="",
+                agent=None,
+                timestamp=datetime.now(timezone.utc),
+                span_id="direct-empty",
+            ),
+        ],
+    )
+
+    def selected(names):
+      converted = PerformanceEvaluator._to_session_trace(trace, names)
+      return [event.span_id for event in converted.events]
+
+    normalized = ["empty", "spaces", "missing", "unknown"]
+    assert selected(["  "]) == normalized
+    assert selected([""]) == [*normalized, "direct-empty"]
+    assert selected(["LLM_RESPONSE"]) == ["response"]
+
+  @pytest.mark.parametrize(
+      ("names", "expected"),
+      [
+          pytest.param(iter(["  "]), ["UNKNOWN"], id="one-pass-iterator"),
+          pytest.param([None], [], id="non-string"),
+      ],
+  )
+  def test_unknown_event_type_filter(self, names, expected):
+    trace = Trace(
+        trace_id="trace-1",
+        session_id="session-1",
+        spans=[Span.from_bigquery_row({"event_type": "UNKNOWN"})],
+    )
+
+    converted = PerformanceEvaluator._to_session_trace(trace, names)
+
+    assert [event.event_type for event in converted.events] == expected
+
   @staticmethod
   def _read_with_both(field, value):
     """Reads a one-column row with ``TraceEvent`` and with ``Span``."""

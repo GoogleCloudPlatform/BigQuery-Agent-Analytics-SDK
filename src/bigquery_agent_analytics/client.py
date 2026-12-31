@@ -129,6 +129,7 @@ from .system_evaluator import SessionScore
 from .system_evaluator import SystemEvaluator
 from .trace import _is_unaddressable_label_key
 from .trace import _jsonpath_member_segment
+from .trace import _row_event_type
 from .trace import AmbiguousSessionError
 from .trace import ResolvedTraceSelector
 from .trace import Span
@@ -521,6 +522,35 @@ WHERE e.session_id = @session_id
 # outside U2.
 
 
+def _event_type_filter(event_types: list[str], params: list) -> str:
+  """Binds the selected types and returns the row-fetch predicate."""
+  params.append(
+      bigquery.ArrayQueryParameter(
+          "selected_event_types", "STRING", event_types
+      )
+  )
+  exact_match = "e.event_type IN UNNEST(@selected_event_types)"
+  if not any(_row_event_type(name) == "UNKNOWN" for name in event_types):
+    return exact_match
+
+  # Pass Python str.strip()'s code points explicitly, including U+001C–U+001F.
+  # BigQuery TRIM with a second argument removes exactly the supplied set.
+  whitespace = (
+      "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+      "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+      "\u2028\u2029\u202f\u205f\u3000"
+  )
+  params.append(
+      bigquery.ScalarQueryParameter(
+          "event_type_whitespace", "STRING", whitespace
+      )
+  )
+  return (
+      f"({exact_match} OR e.event_type = 'UNKNOWN' OR e.event_type IS NULL "
+      "OR TRIM(e.event_type, @event_type_whitespace) = '')"
+  )
+
+
 def _error_history_time(
     name: str, value: Optional[datetime]
 ) -> Optional[datetime]:
@@ -816,8 +846,7 @@ def _judge_score(value: Any) -> Optional[float]:
   A boolean, a value ``float()`` can't read, an integer too large for a float,
   NaN or infinity, and a number outside 0-10 give None, so one bad reply is
   left unscored instead of failing the whole batch. The Gemini API judge
-  also treats a score outside 0-10 as invalid, though it records 0.0 for
-  it rather than leaving the session unscored.
+  also leaves a criterion with such a score unscored.
   """
   if isinstance(value, bool):
     return None
@@ -2306,13 +2335,7 @@ class Client:
         raise ValueError(
             f"No events found for session_id={identity.session_id}"
         )
-      event_where = "e.event_type IN UNNEST(@selected_event_types)"
-      params = [
-          *params,
-          bigquery.ArrayQueryParameter(
-              "selected_event_types", "STRING", event_types
-          ),
-      ]
+      event_where = _event_type_filter(event_types, params)
 
     fetch_query = _GET_SESSION_TRACE_QUERY.format(
         project=self.project_id,
@@ -2595,12 +2618,7 @@ class Client:
     )
     event_where = "TRUE"
     if event_types is not None:
-      event_where = "e.event_type IN UNNEST(@selected_event_types)"
-      params.append(
-          bigquery.ArrayQueryParameter(
-              "selected_event_types", "STRING", event_types
-          )
-      )
+      event_where = _event_type_filter(event_types, params)
 
     fetch_query = _GET_SESSION_TRACE_QUERY.format(
         project=self.project_id,

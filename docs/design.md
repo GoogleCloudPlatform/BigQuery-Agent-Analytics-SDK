@@ -1453,17 +1453,29 @@ regular expressions:
    starts at the first `{` is returned, or with no `{`, the first array.
 3. Return `None` when nothing usable is found, including replies that can't be
    decoded (an integer over Python's digit limit, nesting too deep) and an
-   array that is cut off before it closes, so a single element is never
-   returned as the whole reply. A cut can land between values, inside a
-   string, or partway through a number, literal or `\uXXXX` escape (`0.`,
+   array that is cut off before it closes, so a cut-off array's first element
+   is not returned as the whole reply. A cut can land between values, inside
+   a string, or partway through a number, literal or `\uXXXX` escape (`0.`,
    `1e+`, `-`, `tru`, `nul`, `\u20`), and the decoder reports some of these
-   differently across Python versions; all of them count as cut off. A
-   closing fence after the cut (when prose comes before the fence, so it
-   isn't stripped) still counts as the end of the reply.
+   differently across Python versions; all of them count as cut off. So does
+   a cut after a raw newline or tab inside a string, which strict JSON
+   doesn't allow. A closing fence after the cut (when prose comes before the
+   fence, so it isn't stripped) still counts as the end of the reply.
+
+   An array that runs to its end but isn't valid JSON still falls back to
+   the object at the first `{`, which is the array's first element. That
+   covers a trailing comma (`[{"score": 9},]`), text after the first element
+   (`[{"score": 9} and more`), a malformed value (`1.5.`), and a raw newline
+   inside a string of an otherwise complete array. With no `{` at all, the
+   first `[` that decodes is returned, even one that belongs to the prose
+   (`Notes [1]: [` gives `[1]`).
 
 The result is usually a dict, but can be a list or another JSON value, so
-callers that need scores check for a dict and treat anything else as
-unscored.
+callers that need scores check for a dict. What they do with anything else
+differs: the `ML.GENERATE_TEXT` batch judge leaves the session unscored,
+`LLMAsJudge` records a score of 0.0 with the reply as feedback, the
+performance and custom-rubric judges report the reply as unreadable, and
+facet parsing falls back to its defaults.
 
 ---
 
@@ -1626,6 +1638,7 @@ BigQueryAIClient(project_id="...", dataset_id="...", client=mock_client)
 | BigQuery query failure | Catch `Exception`, log WARNING | Empty result set |
 | Schema verification failure | Log WARNING, continue | No enforcement |
 | LLM call failure | Catch `Exception`, log WARNING | Score 0.0, `passed=False` |
+| LLM judge reply without a usable score | Leave the criterion out of `scores` | `passed=False` at any threshold |
 | JSON parse failure | Multi-strategy parser, then default | `SessionFacet` with default values |
 | Import error (optional deps) | Catch `ImportError` in `__init__.py` | Feature unavailable, DEBUG log |
 | Single metric failure | Catch in metric loop | Score 0.0 for that metric |

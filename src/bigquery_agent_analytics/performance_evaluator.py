@@ -74,6 +74,7 @@ from .trace import _is_json_text
 from .trace import _is_missing
 from .trace import _latency_numbers
 from .trace import _loads_row_content
+from .trace import _row_event_type
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -139,14 +140,10 @@ class TraceEvent:
 
     attributes = _decode_row_attributes(row.get("attributes"))
 
-    event_type = row.get("event_type", "UNKNOWN")
-    if not isinstance(event_type, str):
-      event_type = "UNKNOWN"
-
     latency_ms, _ = _latency_numbers(row.get("latency_ms"))
 
     return cls(
-        event_type=event_type,
+        event_type=_row_event_type(row.get("event_type")),
         agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now()),
         content=content,
@@ -658,6 +655,10 @@ Required JSON format:
   ) -> SessionTrace:
     """Converts the U2 trace model without weakening its attribution."""
     included = set(include_event_types)
+    # The row loader reads a blank type as UNKNOWN, so a blank name selects
+    # UNKNOWN spans as well.
+    if any(isinstance(name, str) and not name.strip() for name in included):
+      included.add("UNKNOWN")
     events = [
         TraceEvent(
             event_type=span.event_type,
