@@ -784,8 +784,7 @@ def test_concurrent_same_pin_syncs_cannot_duplicate_rows(
       f" import into {dataset_ref!r} claimed the import lock ({lock_ref!r})"
       " first; this call did not change the span rows. The pinned view"
       " exposes span rows only for the manifest generation they were"
-      " synchronized under; re-run materialize() to retry the sync (the"
-      " import itself then reports 'unchanged')"
+      " synchronized under; re-run materialize() to retry the sync"
   )
   cause = caught.value.__cause__.__cause__
   assert isinstance(cause, RuntimeError)
@@ -1233,7 +1232,7 @@ def test_failed_view_write_after_span_replace_keeps_new_rows(
   assert caught.value.__cause__ is error
   # This call already replaced the span rows, so the message must not say
   # that they are unchanged.
-  assert "unchanged (and" not in str(caught.value)
+  assert "Previously published span rows" not in str(caught.value)
   assert "exposes span rows only for the manifest" in str(caught.value)
   (manifest,) = store.rows
   generation = manifest["generation_id"]
