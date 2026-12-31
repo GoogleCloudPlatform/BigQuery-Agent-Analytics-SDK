@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An `agent_issue_evidence` table made from `main` before this needs a new
   column once: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`.
   Its older rows belong to no check until their diagnoses are recorded again.
+  Existing `agent_issues_summary` and `agent_checked_sessions` views keep their
+  old order until you drop them. The next record makes them again.
 
 - **Every other issue before and after a fix (#1007)** —
   `issue_store.issues_after_fix()` compares the share of checked sessions that
@@ -54,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
   `excluded` or `not_finished`, with the time of the session and the versions
   of the check. The view `agent_checked_sessions` counts each session once, by
-  its newest result, so running the check again after a judge outage repairs
+  the check that saw the most of it and, of those, the newest, so running the
+  check again after a judge outage repairs
   the record. A failed session without a finished judge is `not_finished`,
   never `passed`. See `docs/failure_diagnosis.md`.
 

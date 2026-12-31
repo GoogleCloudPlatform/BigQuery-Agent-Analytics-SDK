@@ -366,10 +366,12 @@ before treating them as one problem.
   compared. Rows with neither an experiment
   nor tags are shared by all runs of the identity. Rows with tags but no
   experiment belong to a run without an experiment.
-- **Which diagnosis counts.** The one with the latest `diagnosed_at`, then
-  the one stored last. If the newest one is waiting or excluded, the
-  session leaves its issue. `diagnosed_at` defaults to the time of the
-  call, so set it when you record older diagnoses.
+- **Which diagnosis counts.** The one made from the most of the session: the
+  latest `session_time`, then the latest `diagnosed_at`, then the one stored
+  last. So a batch that saw only the start of a session doesn't replace one
+  that saw more, even if it finishes last. If the one that counts is waiting
+  or excluded, the session leaves its issue. `diagnosed_at` defaults to the
+  time of the call, so set it when you record older diagnoses.
 - **Times.** `first_seen` and `last_seen` are failure times, not diagnosis
   times: when the blamed tool call ended, or the run's last row when no
   step is blamed. All are stored in UTC, and a row time without a time zone
@@ -532,7 +534,7 @@ print(checked.result)
 | Name | Holds |
 | --- | --- |
 | `agent_session_checks` | one row per check; rows are only added |
-| `agent_checked_sessions` (view) | one row per session, with its newest result |
+| `agent_checked_sessions` (view) | one row per session, with the result of the check that counts |
 
 Count sessions in the view. This gives those since a deployment:
 
@@ -545,15 +547,15 @@ GROUP BY result
 
 **Read `not_finished` before you read zero failures as good news.** After a
 judge outage every failed session is `not_finished`. Run the check again and
-record it: the newer result replaces it.
+record it: the newer result replaces it, unless it saw less of the session.
 
 - **You choose.** The store does not pick sessions or decide which ones
   failed. Leave out a session whose own check did not run.
-- **Which check counts.** The one with the latest `checked_at`, then the later
-  call, then the higher `check_id`, so two calls in the same instant have a
-  fixed order too. `checked_at` defaults to the time of the call, so set it
-  when you record an older check. The newest check counts even when it did not
-  finish.
+- **Which check counts.** The one that saw the most of the session: the latest
+  `session_time`, then the latest `checked_at`, then the later call, then the
+  higher `check_id`, so two calls in the same instant have a fixed order too.
+  `checked_at` defaults to the time of the call, so set it when you record an
+  older check. The check that counts can be one that did not finish.
 - **Which session.** The key and the row checks are those of
   `agent_issue_evidence`, so two users with one session ID are two sessions.
 - **`session_time`.** The time of the session's last row, for every result. A
@@ -649,10 +651,11 @@ Stopped after a fix does not mean stopped by it.
 - **Failures without a check.** Sessions with a diagnosis but no check are in no
   rate, since nothing says how many clean ones there were beside them. The same
   goes for a failure later than the last row that the check saw, for one whose
-  check has no `session_time`, and for one that was diagnosed after a check
-  that isn't `failed_clear`, for example when you look at an unclear session
-  again and record only the diagnosis. One since the deployment still means
-  `still_happening`.
+  check has no `session_time`, and for one that the check did not find. That is
+  when the check isn't `failed_clear` and the diagnosis saw more of the session,
+  whichever ended last, or as much and was made later. An example is an unclear
+  session that you look at again and record only the diagnosis of. One since the
+  deployment still means `still_happening`.
 - **Older failures without a diagnosis.** A session that was `failed_clear`
   before the deployment and has no diagnosis is not in the earlier rate. If
   such sessions failed for other reasons, the rate comes out too high and
@@ -730,19 +733,19 @@ sessions.
   deployment, when both periods are short. `prior_failure_sessions` has the
   number of these sessions for each issue, and the text shows it when there
   are any. They stay in the rate and don't change the mark.
-- **When it failed.** The time of the step that the session's newest diagnosis
+- **When it failed.** The time of the step that the session's diagnosis
   blames, or of the run's last row if it blames none. The second can be later
   than the failure itself, so the number can be too low.
-- **Rates.** Out of the sessions whose newest check is `passed` or
+- **Rates.** Out of the sessions whose check that counts is `passed` or
   `failed_clear`. All others are in no rate. The numbers of `failed_unclear`,
   `excluded` and `not_finished` are shown for each period. A new kind of failure
   often shows up as unclear first. Many unfinished checks can make every rate
   look better than it is.
-- **What `new` can miss.** Only a session's newest diagnosis counts. If a
+- **What `new` can miss.** Only one diagnosis of a session counts. If a
   session failed before the deployment, went on and was diagnosed again after
   it, the earlier failure is not counted, so an old issue can be marked `new`.
   The same happens if the earlier failures were never recorded, or if the
-  newest check of those sessions is not `failed_clear`.
+  check that counts for those sessions is not `failed_clear`.
 - **Diagnoses without a check.** They are in no count, but they can stop an
   issue from being `new`. There is no check to take a `session_time` from, so
   the failure time decides whether the session is an earlier one.
@@ -757,7 +760,7 @@ sessions.
   `taxonomy_version` or `sdk_version` is not the same for all finished checks
   of both periods, the result names it in `changed_versions` and gives no
   marks. The versions are those of the recorded checks, excluded sessions
-  included, and of the newest diagnosis of each clear failure. An unnamed
+  included, and of the diagnosis of each clear failure. An unnamed
   `rules_version` or `sdk_version` differs from a named one. To compare anyway,
   check and diagnose the sessions of both periods again with one setup.
 
@@ -852,7 +855,7 @@ the same figures with the issue IDs.
   `occurred_at` is not used. A ticket reopened next week changes this week's
   ranking, so run it again later. Issues without a failure in the period are
   not listed.
-- **Issues.** A session belongs to the issue of its newest diagnosis, as in
+- **Issues.** A session belongs to the issue of the diagnosis that counts, as in
   `agent_issues_summary`, so it counts for one issue at most. The status plays
   no part: issues marked `not_an_issue` are ranked too.
 - **Rejected rows.** `basis` is anything but `observed` or `projected`, or

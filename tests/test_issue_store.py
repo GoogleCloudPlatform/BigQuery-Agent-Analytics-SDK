@@ -3400,6 +3400,54 @@ class TestUpgrade:
       record_diagnoses(client, [_session()])
       return create_issue(client, FETCH)
 
+  @pytest.mark.parametrize(
+      "failed_at, diagnosed_at, replaced",
+      [
+          (DAY_1 - HOUR, DAY_1 + 2 * HOUR, False),
+          (DAY_1, DAY_1 - HOUR, True),
+          (DAY_1 + HOUR, DAY_1 - HOUR, True),
+      ],
+      ids=["an earlier failure", "the same failure", "a later failure"],
+  )
+  def test_a_table_from_before_session_time(
+      self, bq, client, monkeypatch, failed_at, diagnosed_at, replaced
+  ):
+    """It is upgraded as the guide says, and its rows keep their place."""
+    column = "  session_time TIMESTAMP,\n"
+    assert issue_store._EVIDENCE_DDL.count(column) == 1
+    table = "test-project.analytics.agent_issue_evidence"
+    insert = bq.insert_rows_json
+
+    def without_the_column(path, rows, row_ids=None):
+      rows = [
+          {k: v for k, v in row.items() if k != "session_time"} for row in rows
+      ]
+      return insert(path, rows, row_ids)
+
+    with monkeypatch.context() as patch:
+      old = (issue_store._EVIDENCE_DDL.replace(column, ""),)
+      patch.setattr(issue_store, "_ISSUE_OBJECTS", old)
+      patch.setattr(bq, "insert_rows_json", without_the_column)
+      record_diagnoses(client, [_session(diagnosed_at=DAY_1 + HOUR)])
+    assert "session_time" not in _evidence(bq)[0]
+
+    guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
+    (sql,) = re.findall(r"`(ALTER TABLE [^`]+)`", guide.read_text())
+    # SQLite adds a column without IF NOT EXISTS only.
+    sql = sql.replace("...", f"`{table}`").replace("IF NOT EXISTS ", "")
+    bq.db.execute(sql)
+    create_issue(client, FETCH)
+    assert [i.session_count for i in list_issues(client)] == [1]
+    assert _evidence(bq)[0]["session_time"] is None
+
+    newer = _session(
+        tool="search", failed_at=failed_at, diagnosed_at=diagnosed_at
+    )
+    record_diagnoses(client, [newer])
+    assert _evidence(bq)[1]["session_time"] is not None
+    counts = [i.session_count for i in list_issues(client)]
+    assert counts == [0 if replaced else 1]
+
   def test_the_list_works_before_the_first_event(self, bq, client, issue_id):
     bq.queries.clear()
     for _ in range(2):
@@ -4032,6 +4080,35 @@ class TestIssuesAfterFix:
     record_diagnoses(client, [_session("s1", rows=rows)])
     assert issues_after_fix(client, fixed, "march-2").fixed.affected_after == 0
 
+  def test_a_view_with_the_old_order_changes_nothing(self, bq, client, fixed):
+    """The queries read the checks, so nobody has to drop the view first."""
+    _finish(client, "a", BEFORE, passed=10, fetch=10)
+    _finish(client, "b", AFTER, passed=20)
+    seen = AFTER + timedelta(days=1)
+    more = _check("s1", "passed", ended=AFTER, checked_at=seen)
+    less = _check("s1", "excluded", ended=AFTER - HOUR, checked_at=seen + HOUR)
+    record_checked_sessions(client, [more, less])
+    result = issues_after_fix(client, fixed, "march-2")
+    assert (result.after.checked_sessions, result.after.excluded_sessions) == (
+        21,
+        0,
+    )
+
+    name = "`test-project.analytics.agent_checked_sessions`"
+    (sql,) = bq.db.execute(
+        "SELECT sql FROM sqlite_master"
+        " WHERE name = 'test-project.analytics.agent_checked_sessions'"
+    ).fetchone()
+    newest = "ORDER BY checked_at DESC"
+    assert sql.count("ORDER BY session_time DESC, checked_at DESC") == 1
+    bq.db.execute(f"DROP VIEW {name}")
+    bq.db.execute(
+        sql.replace("ORDER BY session_time DESC, checked_at DESC", newest)
+    )
+    rows = bq.db.execute(f"SELECT result FROM {name} WHERE session_id = 's1'")
+    assert [tuple(row) for row in rows] == [("excluded",)]
+    assert issues_after_fix(client, fixed, "march-2") == result
+
   def test_periods_without_a_failure_or_a_name_are_compared(
       self, client, fixed
   ):
@@ -4178,11 +4255,11 @@ class TestIssuesAfterFix:
 
   def test_no_text_column_of_a_check_keeps_its_collation(self):
     sql = issue_store._AFTER_FIX_SQL
-    checks = sql[sql.index("agent_checks AS (") : sql.index("checked AS (")]
+    checks = sql[sql.index("ranked_checks AS (") : sql.index("agent_checks AS")]
     _check_collation(
         issue_store._CHECKS_DDL, re.sub(r"@\w+|`[^`]+`", "", checks)
     )
-    assert sql.count("agent_checked_sessions") == 1
+    assert "agent_checked_sessions" not in sql
 
   def test_the_guide(self, client, fetch, capsys):
     """Its example runs on the sessions it describes and prints its text."""
@@ -4717,6 +4794,35 @@ class TestCheckIssue:
     _record(client, [less])
     assert check_issue(client, april, "april") == alone
 
+  @pytest.mark.parametrize(
+      "result", ["passed", "not_finished", "failed_unclear", "excluded"]
+  )
+  def test_a_shorter_check_that_ends_last_does_not_hide_the_issue(
+      self, client, april, result
+  ):
+    """Only the diagnosis of the batch that saw more was recorded."""
+    clean = 19 if result == "passed" else 20
+    _record(client, _baseline(), _run_of("new", clean, after=True))
+    seen = DEPLOYED + timedelta(days=1)
+    more = _check("on0", "failed_clear", ended=DEPLOYED + HOUR, checked_at=seen)
+    # The session went on for an hour after the step that failed.
+    last = {**more.session_events[-1], "event_id": "later", "content": {}}
+    last["timestamp"] = DEPLOYED + 2 * HOUR
+    more = dataclasses.replace(
+        more, session_events=[*more.session_events, last]
+    )
+    record_diagnoses(client, _diagnosed([more]))
+    less = _check(
+        "on0",
+        result,
+        ended=DEPLOYED + HOUR + timedelta(seconds=10),
+        checked_at=seen + HOUR,
+    )
+    _record(client, [less], diagnose=False)
+    found = check_issue(client, april, "april")
+    assert found.answer == "still_happening"
+    assert found.after == _period(clean, unchecked_sessions=1)
+
   def test_the_view_takes_the_check_that_saw_more(self, bq, client, april):
     seen = DEPLOYED + timedelta(days=1)
     more = _check("on0", "passed", ended=DEPLOYED + HOUR, checked_at=seen)
@@ -4740,6 +4846,10 @@ class TestCheckIssue:
     )
     found = check_issue(client, april, "april")
     assert found.after == _period(undiagnosed_sessions=1)
+    assert (found.answer, found.reasons) == (
+        "not_enough_data",
+        ("too_few_sessions", "diagnoses_not_recorded"),
+    )
 
   def test_a_later_diagnosis_from_before_the_column_still_counts(
       self, bq, client, april

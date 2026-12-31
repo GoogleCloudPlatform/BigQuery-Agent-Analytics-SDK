@@ -30,7 +30,7 @@ cause. See ``docs/failure_diagnosis.md``.
 The issue tables hold only failures. ``record_checked_sessions`` appends one
 row per session that was checked, the clean ones included, to
 ``agent_session_checks`` (#1004). The view ``agent_checked_sessions`` shows
-each session once, with its newest result.
+each session once, with the result of the check that saw the most of it.
 
 ``rank_issues_by_outcome`` joins the issues to a table of the caller's own
 business results, such as lost orders, and only reads (#1009).
@@ -264,7 +264,8 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_events` (
 """
 
 # A session's diagnosis is the one that saw the most of it and, of those, the
-# newest: if two batches overlap, the one that saw less can finish last. It is
+# newest: if two batches overlap, the one that saw less can finish last. A row
+# from before ``session_time`` was stored saw at least its failure. The one is
 # picked over all its rows, before the matchable ones are kept: a session
 # diagnosed again as waiting or excluded leaves the issue. Two writers can both
 # insert a new issue, so only one row per issue ID is kept too.
@@ -291,7 +292,8 @@ WITH ranked_evidence AS (
     diagnosed_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(identity_key, '')
-      ORDER BY session_time DESC, diagnosed_at DESC, created_at DESC,
+      ORDER BY COALESCE(session_time, failure_time) DESC, diagnosed_at DESC,
+        created_at DESC,
         COLLATE(evidence_id, '') DESC
     ) AS evidence_rank
   FROM `{project}.{dataset}.agent_issue_evidence`
@@ -704,6 +706,28 @@ FROM ranked_checks
 WHERE check_rank = 1
 """
 
+# The same order as the view above. The queries of this module don't read the
+# view: one that an earlier version created keeps its old order.
+_RANKED_CHECKS_CTE = """\
+ranked_checks AS (
+  SELECT
+    COLLATE(identity_key, '') AS identity_key,
+    COLLATE(root_agent_name, '') AS root_agent_name,
+    session_time,
+    COLLATE(result, '') AS result,
+    COLLATE(rules_version, '') AS rules_version,
+    COLLATE(sdk_version, '') AS sdk_version,
+    COLLATE(taxonomy_version, '') AS taxonomy_version,
+    COLLATE(judge_id, '') AS judge_id,
+    checked_at,
+    ROW_NUMBER() OVER (
+      PARTITION BY COLLATE(identity_key, '')
+      ORDER BY session_time DESC, checked_at DESC, created_at DESC,
+        COLLATE(check_id, '') DESC
+    ) AS check_rank
+  FROM `{project}.{dataset}.agent_session_checks`
+)"""
+
 _FIX_SQL = f"""\
 WITH {_RANKED_FIXES_CTE}
 SELECT change_url, deployment, deployed_at, agent_version
@@ -728,9 +752,10 @@ WHERE issue_id = @issue_id
 #
 # A failure after the last row that the check saw is one that has no check. So
 # is any failure if the check has no time, since nothing says that it saw it.
-# And so is one that was diagnosed after a check that did not find it: the
-# session was looked at again, and the check of that look was not recorded. A
-# diagnosis that saw less of the session than the check is no such look.
+# And so is one that a check did not find, if its diagnosis saw more of the
+# session, whichever was made last, or as much and was made later: the check of
+# that look was not recorded. A diagnosis that saw less than the check is no
+# such look.
 # A check that did not finish stays pending, though, if that failure is from an
 # earlier period than its session: a later failure may still be undiagnosed.
 #
@@ -740,24 +765,7 @@ WHERE issue_id = @issue_id
 # sides of the baseline's start.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
-ranked_checks AS (
-  SELECT
-    COLLATE(identity_key, '') AS identity_key,
-    COLLATE(root_agent_name, '') AS root_agent_name,
-    session_time,
-    COLLATE(result, '') AS result,
-    COLLATE(rules_version, '') AS rules_version,
-    COLLATE(sdk_version, '') AS sdk_version,
-    COLLATE(taxonomy_version, '') AS taxonomy_version,
-    COLLATE(judge_id, '') AS judge_id,
-    checked_at,
-    ROW_NUMBER() OVER (
-      PARTITION BY COLLATE(identity_key, '')
-      ORDER BY session_time DESC, checked_at DESC, created_at DESC,
-        COLLATE(check_id, '') DESC
-    ) AS check_rank
-  FROM `{{project}}.{{dataset}}.agent_session_checks`
-),
+{_RANKED_CHECKS_CTE},
 diagnoses AS (
   SELECT
     evidence.identity_key,
@@ -815,8 +823,13 @@ kinds AS (
       THEN 'not_finished'
       WHEN has_issue
         AND result != 'failed_clear'
-        AND diagnosed_at > checked_at
-        AND COALESCE(diagnosis_session_time >= session_time, TRUE)
+        AND (
+          COALESCE(diagnosis_session_time > session_time, FALSE)
+          OR (
+            COALESCE(diagnosis_session_time = session_time, TRUE)
+            AND diagnosed_at > checked_at
+          )
+        )
       THEN 'not_checked'
       WHEN result = 'passed' THEN 'other'
       WHEN result = 'failed_clear' AND is_diagnosed AND has_issue
@@ -887,7 +900,7 @@ GROUP BY
 # count too. COUNT skips nulls: a session that passed has no judge and no
 # categories. An unnamed version of the rules or the SDK counts as one.
 #
-# The newest diagnosis of a clear failure decides its issue, or that it has
+# The diagnosis that counts for a clear failure decides its issue, or that it has
 # none, and can be recorded without a new check. So its versions count too.
 #
 # Diagnoses can be older than the table of checks, so without a check ``is_new``
@@ -895,17 +908,12 @@ GROUP BY
 # session is not one of the issue, here as in the counts.
 _AFTER_FIX_SQL = f"""\
 {_RANKED_CTES},
+{_RANKED_CHECKS_CTE},
 agent_checks AS (
-  SELECT
-    COLLATE(identity_key, '') AS identity_key,
-    COLLATE(result, '') AS result,
-    COLLATE(taxonomy_version, '') AS taxonomy_version,
-    COLLATE(rules_version, '') AS rules_version,
-    COLLATE(judge_id, '') AS judge_id,
-    COLLATE(sdk_version, '') AS sdk_version,
-    session_time
-  FROM `{{project}}.{{dataset}}.agent_checked_sessions`
-  WHERE COLLATE(root_agent_name, '') = @root_agent_name
+  SELECT *
+  FROM ranked_checks
+  WHERE check_rank = 1
+    AND root_agent_name = @root_agent_name
 ),
 checked AS (
   SELECT *, session_time >= @deployed_at AS is_after
@@ -1125,7 +1133,7 @@ class DiagnosedSession:
       False does not override a diagnosis that says it was.
     diagnosed_at: when the diagnosis was made, with a time zone. Defaults to
       the time ``record_diagnoses`` is called. Set it when recording older
-      diagnoses, because a session's newest one counts.
+      diagnoses: of those that saw as much of a session, the newest counts.
   """
 
   diagnosis: SessionDiagnosis
@@ -1169,7 +1177,7 @@ class CheckedSession:
       of the ``checks`` and profile passed to the rules.
     checked_at: when the check ran, with a time zone. Defaults to the time
       ``record_checked_sessions`` is called. Set it when recording an older
-      check, because a session's newest one counts.
+      check: of those that saw as much of a session, the newest counts.
   """
 
   session_events: Sequence[Mapping[str, Any]]
@@ -1558,7 +1566,8 @@ def record_diagnoses(
 
   Every input is checked before anything is sent. Recording a diagnosis
   again adds a row but no session: the view counts each identity once, by
-  its newest diagnosis. A failed call can therefore be repeated.
+  the diagnosis that saw the most of it and, of those, by the newest. A failed
+  call can therefore be repeated.
 
   Returns:
     How each diagnosis was stored, in the order given.
@@ -1595,8 +1604,8 @@ def record_checked_sessions(
 
   Every input is checked before anything is sent. Checking a session again
   adds a row but no session: ``agent_checked_sessions`` shows each identity
-  once, with its newest result. That repairs the record after an outage, and
-  a failed call can be repeated.
+  once, by the check that saw the most of it and, of those, by the newest.
+  That repairs the record after an outage, and a failed call can be repeated.
 
   A failed session is stored as ``failed_clear`` when ``record_diagnoses``
   would store its diagnosis as matchable, and as ``failed_unclear`` when the
@@ -2182,7 +2191,7 @@ def issues_after_fix(
   ``docs/failure_diagnosis.md``.
 
   A rate is the share of an issue's sessions among those with the result
-  ``passed`` or ``failed_clear`` in ``agent_checked_sessions``. The other issues
+  ``passed`` or ``failed_clear`` in ``agent_session_checks``. The other issues
   get the first mark that applies:
 
   * ``not_enough_data``: a period has fewer than ``min_sessions`` of them
@@ -2206,7 +2215,7 @@ def issues_after_fix(
     ValueError: the issue does not exist or has no fix with this deployment,
       an ID or name is blank, or a number is not finite and above 0.
       ``min_sessions`` must be whole.
-    google.api_core.exceptions.NotFound: ``agent_checked_sessions`` does not
+    google.api_core.exceptions.NotFound: ``agent_session_checks`` does not
       exist, because no checks were recorded. ``record_checked_sessions``
       creates it.
 
