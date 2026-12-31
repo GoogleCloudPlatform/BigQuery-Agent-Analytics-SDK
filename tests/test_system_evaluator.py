@@ -997,6 +997,23 @@ class TestAIGenerateJudgeBatchQuery:
     assert "ml_generate_text_llm_result" in LLM_JUDGE_BATCH_QUERY
 
 
+class TestEvaluateOrdersSessionsBeforeLimit:
+  """``limit`` keeps the most recent sessions, the same ones on every run."""
+
+  @pytest.mark.parametrize(
+      "query",
+      [
+          SESSION_SUMMARY_QUERY,
+          AI_GENERATE_JUDGE_BATCH_QUERY,
+          LLM_JUDGE_BATCH_QUERY,
+      ],
+      ids=["session_summary", "ai_generate_judge", "ml_generate_text_judge"],
+  )
+  def test_latest_sessions_first_with_session_id_tiebreaker(self, query):
+    before_limit = query[: query.index("LIMIT @trace_limit")].rstrip()
+    assert before_limit.endswith("ORDER BY MAX(timestamp) DESC, session_id")
+
+
 class TestSessionSummaryQuery:
   """Tests for SESSION_SUMMARY_QUERY token fields."""
 
