@@ -630,6 +630,72 @@ class TestSingularReadResolution:
     )
     assert [span.span_id for span in trace.spans] == ["selected"]
 
+  @pytest.mark.parametrize("allow_mixed_scope", [False, True])
+  @pytest.mark.parametrize(
+      ("event_types", "includes_unknown"),
+      [
+          (["UNKNOWN", "TOOL_COMPLETED"], True),
+          ([""], True),
+          ([" \u2003 "], True),
+          ([" UNKNOWN "], False),
+          ([], False),
+      ],
+  )
+  def test_selector_event_type_filter_sql(
+      self, allow_mixed_scope, event_types, includes_unknown
+  ):
+    candidate_batch = [_mock_row(_candidate_row(tag_payload='{"run": "v1"}'))]
+    batches = [candidate_batch]
+    if allow_mixed_scope:
+      candidate_batch.append(
+          _mock_row(_candidate_row(tag_payload='{"run": "v2"}'))
+      )
+      batches.append(
+          [
+              _mock_row(_event_row(custom_tags={"run": "v1"})),
+              _mock_row(_event_row(custom_tags={"run": "v2"})),
+          ]
+      )
+    client, mock_bq = self._client([*batches, []])
+
+    client.get_trace_by_selector(
+        TraceSelector(session_id="sess-1"),
+        allow_mixed_scope=allow_mixed_scope,
+        event_types=event_types,
+    )
+
+    fetch_query = mock_bq.query.call_args.args[0]
+    fetch_params = {
+        param.name: param
+        for param in mock_bq.query.call_args.kwargs[
+            "job_config"
+        ].query_parameters
+    }
+    exact_match = "e.event_type IN UNNEST(@selected_event_types)"
+    assert fetch_params["selected_event_types"].values == event_types
+    if includes_unknown:
+      assert (
+          f"AND ({exact_match} OR e.event_type = 'UNKNOWN' "
+          "OR e.event_type IS NULL "
+          "OR TRIM(e.event_type, @event_type_whitespace) = '')\n"
+      ) in fetch_query
+      whitespace = fetch_params["event_type_whitespace"].value
+      assert set(whitespace) == {
+          chr(code_point)
+          for code_point in range(0x110000)
+          if not chr(code_point).strip()
+      }
+    else:
+      assert f"AND {exact_match}\n" in fetch_query
+      assert "event_type_whitespace" not in fetch_params
+    if allow_mixed_scope:
+      metadata_call = mock_bq.query.call_args_list[1]
+      assert "@selected_event_types" not in metadata_call.args[0]
+      assert {
+          param.name
+          for param in metadata_call.kwargs["job_config"].query_parameters
+      }.isdisjoint({"selected_event_types", "event_type_whitespace"})
+
   def test_null_identity_anchor_binds_null_parameters(self):
     candidate_batch = [_mock_row(_candidate_row(user_id=None))]
     fetch_batch = [_mock_row(_event_row(user_id=None))]
