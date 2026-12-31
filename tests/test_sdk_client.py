@@ -17,6 +17,7 @@
 import asyncio
 from datetime import datetime
 from datetime import timezone
+import json
 import re
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -1032,6 +1033,168 @@ class TestAIGenerateJudge:
     assert report.session_scores[0].scores == {
         "correctness": pytest.approx(expected)
     }
+
+  @pytest.mark.parametrize(
+      "evaluation",
+      [
+          # Valid JSON that is not an object.
+          "[9]",
+          "9",
+          "true",
+          # Scores outside 0-10, which the Gemini API judge rejects too.
+          '{"correctness": 11}',
+          '{"correctness": -1}',
+          '{"other": 11}',
+          # Without the score key, a numeric justification is not a score.
+          '{"justification": 9}',
+          '{"verdict": "fail", "justification": 8.5}',
+      ],
+  )
+  def test_legacy_judge_leaves_a_reply_without_a_0_to_10_score_unscored(
+      self, evaluation
+  ):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": evaluation, "gen_status": ""},
+        {
+            "session_id": "s2",
+            "evaluation": '{"correctness": 9}',
+            "gen_status": "",
+        },
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    api_judge.assert_not_called()
+    assert report.details["execution_mode"] == "ml_generate_text"
+    by_session = {s.session_id: s for s in report.session_scores}
+    assert by_session["s1"].scores == {}
+    assert by_session["s1"].passed is False
+    assert by_session["s2"].scores == {"correctness": 0.9}
+
+  @pytest.mark.parametrize("raw, score", [(0, 0.0), (10, 1.0)])
+  def test_legacy_judge_keeps_the_0_and_10_endpoints(self, raw, score):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {
+            "session_id": "s1",
+            "evaluation": json.dumps({"correctness": raw}),
+            "gen_status": "",
+        },
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    api_judge.assert_not_called()
+    assert report.details["execution_mode"] == "ml_generate_text"
+    assert report.session_scores[0].scores == {"correctness": score}
+
+  @pytest.mark.parametrize(
+      "justification, feedback",
+      [(9, "9"), (["short", "answer"], "['short', 'answer']"), (None, None)],
+  )
+  def test_legacy_judge_reads_a_non_string_justification(
+      self, justification, feedback
+  ):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {
+            "session_id": "s1",
+            "evaluation": json.dumps(
+                {"correctness": 9, "justification": justification}
+            ),
+            "gen_status": "",
+        },
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    api_judge.assert_not_called()
+    assert report.details["execution_mode"] == "ml_generate_text"
+    assert report.session_scores[0].scores == {"correctness": 0.9}
+    assert report.session_scores[0].llm_feedback == feedback
+
+  @pytest.mark.parametrize(
+      "first, second, aggregate",
+      [
+          # helpfulness's own reply is unreadable, so the helpfulness field
+          # in correctness's reply must not stand in for it.
+          (
+              '{"correctness": 9, "helpfulness": 8}',
+              '{"score": -1}',
+              {"correctness": 0.9},
+          ),
+          # Reverse: helpfulness's reply names a high correctness that
+          # must not overwrite correctness's own low score.
+          (
+              '{"score": 1}',
+              '{"helpfulness": 9, "correctness": 9}',
+              {"correctness": 0.1, "helpfulness": 0.9},
+          ),
+          (
+              '{"correctness": 1}',
+              '{"helpfulness": 9, "correctness": 9}',
+              {"correctness": 0.1, "helpfulness": 0.9},
+          ),
+      ],
+  )
+  def test_legacy_judge_keeps_each_criterion_to_its_own_reply(
+      self, first, second, aggregate
+  ):
+    # Each criterion is judged by its own query. A field in one criterion's
+    # reply that names another criterion must not fill in or overwrite that
+    # criterion's score.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.side_effect = [
+        [{"session_id": "s1", "evaluation": first, "gen_status": ""}],
+        [{"session_id": "s1", "evaluation": second, "gen_status": ""}],
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    judge = (
+        LLMAsJudge(name="custom")
+        .add_criterion("correctness", "{trace_text}", score_key="score")
+        .add_criterion("helpfulness", "{trace_text}", score_key="score")
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(judge)
+
+    api_judge.assert_not_called()
+    assert report.details["execution_mode"] == "ml_generate_text"
+    assert report.session_scores[0].scores == aggregate
+    assert report.session_scores[0].passed is False
+    assert report.passed_sessions == 0
+    assert report.aggregate_scores == aggregate
 
   def test_legacy_judge_leaves_a_non_object_reply_unscored(self):
     # A reply that parses to a list or a scalar holds no scores. It is left unscored
