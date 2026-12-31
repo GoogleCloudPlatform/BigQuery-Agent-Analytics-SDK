@@ -3273,6 +3273,10 @@ def test_materialize_reports_a_view_failure_after_publishing() -> None:
   ) as exc:
     _scored_run().materialize(**_TARGET, import_version="v1", bq_client=fake)
   assert "403 no bigquery.tables.update" in str(exc.value)
+  assert str(exc.value).endswith(
+      "Re-run materialize() to retry the view; the import itself then reports"
+      " 'unchanged'"
+  )
   assert len(fake.manifest_rows) == 1
   assert _VIEW_REF not in fake.store.views
   # The retry path: the import is a no-op and the view gets created.

@@ -224,10 +224,8 @@ WHERE job_id = @job_id
 # concurrent ``replace`` nor a concurrently re-committed score gate can
 # end up pinned to span rows derived under other source content or
 # another policy). The same transaction upserts the job's span-binding
-# registry row, keeping binding and rows atomically in step. A failure
-# anywhere before COMMIT — including a staging load that never ran —
-# rolls back and leaves the previously published span rows and binding in
-# place.
+# registry row, keeping binding and rows atomically in step. A rollback
+# before COMMIT discards only this call's changes.
 _SPAN_STALE_PIN_MESSAGE = (
     "evalbench span labels: the manifest row for this (job_id,"
     " import_version) no longer carries the generation and view_policy the"
@@ -1189,9 +1187,8 @@ class NativeAgentEventsRun(EvalBenchRun):
     serialize; BigQuery cancels the second), re-checks generation and
     ``view_policy`` inside the transaction, and only then deletes and
     re-inserts the keyed slice and upserts the job's binding row. A
-    failure anywhere rolls back, so the previously published span rows
-    and binding are preserved; staging is always cleaned up (and expires
-    regardless).
+    rollback discards only this call's changes. Deleting the staging table
+    is best effort; it expires regardless.
 
     ``observed_binding`` is the registry row this call's pre-read saw (or
     ``None``) — the decision input its span table and policy resolution

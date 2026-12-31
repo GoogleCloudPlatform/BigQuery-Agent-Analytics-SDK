@@ -1233,7 +1233,7 @@ def test_failed_view_write_after_span_replace_keeps_new_rows(
   assert caught.value.__cause__ is error
   # This call already replaced the span rows, so the message must not say
   # that they are unchanged.
-  assert "unchanged (and" not in str(caught.value)
+  assert "Previously published span rows" not in str(caught.value)
   assert "exposes span rows only for the manifest" in str(caught.value)
   (manifest,) = store.rows
   generation = manifest["generation_id"]

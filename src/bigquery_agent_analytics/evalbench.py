@@ -2160,10 +2160,6 @@ def _failed_sessions_view_description(manifest: Mapping[str, Any]) -> str:
   )
 
 
-class _ViewPolicyLockConflict(Exception):
-  """BigQuery cancelled the view policy transaction on the import lock."""
-
-
 def _sync_failed_sessions_view(
     client: Any,
     *,
@@ -2304,7 +2300,7 @@ def _record_view_policy(
     client.query(script, **query_args).result()
   except Exception as exc:  # noqa: BLE001
     if _is_concurrent_update_error(exc):
-      raise _ViewPolicyLockConflict(
+      raise ValueError(
           "BigQuery cancelled the policy update because a concurrent import"
           f" or sync claimed the import lock ({lock_ref!r}) first; this call"
           " did not change the view policy"
