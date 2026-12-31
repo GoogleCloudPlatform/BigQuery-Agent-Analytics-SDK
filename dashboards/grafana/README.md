@@ -247,9 +247,9 @@ data held one, instead of **All**. Events with blank values still count under
   sessions** and **Trace detail** let columns shrink to 80 px instead of
   Grafana's 150 px default. **Tool errors** and **Trace detail** list their
   readable columns before the identifiers, so those stay in view on a narrow
-  screen, and **Recent sessions** shows `duration_in_window_s` in seconds.
-- The auto-refresh picker offers 5m, 15m, 30m and 1h only: every refresh
-  reruns all 14 panel queries and the 4 dropdown queries.
+  screen, and **Recent sessions** shows `duration_in_window_s` as a duration.
+- The auto-refresh picker offers 5m, 15m, 30m and 1h only: a refresh can
+  rerun all 14 panel queries and the 4 dropdown queries.
 
 Every panel filters on `timestamp`, and `agent_events` is partitioned on it
 (`bqaa seed-events` sets this up — partition your own table the same way), so
@@ -424,18 +424,6 @@ fails when the two drift apart. It is published as
 [grafana.com dashboard 26278](https://grafana.com/grafana/dashboards/26278/); upload each regenerated export there as a
 new revision.
 
-[`gallery/GALLERY_README.md`](gallery/GALLERY_README.md) is the listing text
-on grafana.com. Edit it here, and paste it into the listing's README with each
-revision upload instead of editing the listing on the website.
-[`tests/test_grafana_gallery_readme.py`](../../tests/test_grafana_gallery_readme.py)
-keeps its constants, tested versions and query counts in step with the export,
-and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
-`&lt;` and `&gt;`.
-
-A new grafana.com listing takes its name, and the slug in its URL, from the
-dashboard title at the first upload. Renaming the listing later does not change
-the slug.
-
 1. Use Grafana 12.3.4 or later. The quick start pins 12.3.0, whose export
    fails on this dashboard with `Datasource ${DS_BIGQUERY} was not found`
    ([grafana/grafana#113319](https://github.com/grafana/grafana/pull/113319)
@@ -475,3 +463,15 @@ the slug.
    accident.
 6. Run `pytest tests/test_grafana_gallery_export.py
    tests/test_grafana_gallery_readme.py tests/test_grafana_dashboard.py`.
+
+[`gallery/GALLERY_README.md`](gallery/GALLERY_README.md) is the listing text
+on grafana.com. Edit it here, and paste it into the listing's README with each
+revision upload instead of editing the listing on the website.
+[`tests/test_grafana_gallery_readme.py`](../../tests/test_grafana_gallery_readme.py)
+keeps its constants, tested versions and query counts in step with the export,
+and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
+`&lt;` and `&gt;`.
+
+A new grafana.com listing takes its name, and the slug in its URL, from the
+dashboard title at the first upload. Renaming the listing later does not change
+the slug.

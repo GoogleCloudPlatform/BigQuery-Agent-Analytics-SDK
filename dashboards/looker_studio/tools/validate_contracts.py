@@ -1600,6 +1600,18 @@ _REPOSITORY_ISSUE_URL_RE = re.compile(
 )
 
 
+def _latest_calendar_date() -> datetime.date:
+  """Return today's date on the later of the local and the UTC calendars.
+
+  West of UTC, a date observed in UTC can be a day ahead of the local
+  calendar, so a bound on such a date takes the later of the two.
+  """
+  return max(
+      datetime.date.today(),
+      datetime.datetime.now(datetime.timezone.utc).date(),
+  )
+
+
 def _bqca_pending_live_sync_errors(live: dict[str, Any]) -> list[str]:
   """Check the record of a live template sync that is still to happen.
 
@@ -1623,10 +1635,7 @@ def _bqca_pending_live_sync_errors(live: dict[str, Any]) -> list[str]:
         f"{prefix}.sync_generation {live.get('sync_generation')!r} is not an"
         " integer of at least 1"
     )
-  today = max(
-      datetime.date.today(),
-      datetime.datetime.now(datetime.timezone.utc).date(),
-  )
+  today = _latest_calendar_date()
   verified_date = live.get("verified_date")
   verified_dt: datetime.date | None = None
   if isinstance(verified_date, str) and _ISO_DATE_RE.fullmatch(verified_date):
@@ -2402,6 +2411,283 @@ def bqca_sync_generation_progress_errors(
   return []
 
 
+# The two controls of an external-access attestation. The Permissions API
+# shows the link role but not whether viewers may copy the report, so only the
+# copy canary clears the whole path.
+_LINK_ROLE_CHECK = "permissions_api_link_role_check"
+_COPY_CANARY = "external_identity_link_access_check"
+# What the controls may record for each attestation status.
+_EXTERNAL_ACCESS_EVIDENCE = {
+    "PASSING": {
+        "link_role_results": ("LINK_VIEWER_ALLUSERS_PRESENT",),
+        "canary_results": ("PASSED",),
+        # Any other identity leaves a recipient-side policy possible.
+        "identity_classes": ("personal", "managed_verified_policy"),
+    },
+    "FAILING": {
+        "link_role_results": (
+            "LINK_VIEWER_ALLUSERS_PRESENT",
+            "LINK_VIEWER_ALLUSERS_ABSENT",
+        ),
+        "canary_results": ("FAILURE_REPORTED",),
+        "identity_classes": ("personal", "managed_verified_policy", "unknown"),
+    },
+    "PENDING_EXTERNAL_IDENTITY_CHECK": {
+        "link_role_results": (
+            "NOT_RUN",
+            "LINK_VIEWER_ALLUSERS_PRESENT",
+            "LINK_VIEWER_ALLUSERS_ABSENT",
+        ),
+        "canary_results": ("NOT_RUN",),
+        "identity_classes": ("unknown",),
+    },
+}
+# The longest time from one copy canary to the next, and from published_date to
+# the first one.
+_COPY_CANARY_MAX_INTERVAL = datetime.timedelta(days=35)
+
+
+def _parse_strict_iso_date(
+    value: Any,
+) -> tuple[datetime.date | None, str | None]:
+  """Return (date, None) for a quoted YYYY-MM-DD string, else (None, problem).
+
+  `date.fromisoformat` alone also takes other ISO 8601 forms, such as
+  `20261228`, which scripts/check_external_access_staleness.py does not read.
+  """
+  if isinstance(value, str) and _ISO_DATE_RE.fullmatch(value):
+    try:
+      return datetime.date.fromisoformat(value), None
+    except ValueError:
+      pass
+  return None, f"{value!r} is not a quoted YYYY-MM-DD date"
+
+
+def bqca_external_access_errors(binding: dict[str, Any]) -> list[str]:
+  """Check that the external-access attestation claims only what was observed.
+
+  - PASSING needs PUBLIC link access, both controls passing on the same date
+    and every tracked incident RESOLVED on that date.
+  - FAILING needs a dated canary failure, no verified date and an OPEN tracked
+    incident.
+  - PENDING_EXTERNAL_IDENTITY_CHECK is for a template whose copy canary has
+    never run. It needs an OPEN tracked incident too. The link role may have
+    been read already, but that verifies nothing.
+
+  The next canary is due at most 35 days after the last one, or after
+  published_date if none has run. No deadline is compared with today here,
+  because time passing must not fail unrelated changes:
+  scripts/check_external_access_staleness.py does that on a schedule.
+  """
+  ext = binding.get("external_access_verification")
+  if not isinstance(ext, dict):
+    return [f"bqca external_access_verification {ext!r} is not a mapping"]
+  status = ext.get("status")
+  if not isinstance(status, str) or status not in _EXTERNAL_ACCESS_EVIDENCE:
+    return [f"bqca external_access_verification.status {status!r} invalid"]
+  evidence = _EXTERNAL_ACCESS_EVIDENCE[status]
+  today = _latest_calendar_date()
+  errors: list[str] = []
+
+  def check(condition: bool, problem: str) -> None:
+    if not condition:
+      errors.append(
+          f"bqca external_access_verification.status is {status}, but {problem}"
+      )
+
+  def check_date(
+      name: str, value: Any, *, may_be_future: bool = False
+  ) -> datetime.date | None:
+    parsed, problem = _parse_strict_iso_date(value)
+    check(parsed is not None, f"{name} {problem}")
+    if parsed is not None and not may_be_future:
+      check(parsed <= today, f"{name} {value!r} is in the future")
+    return parsed
+
+  controls = ext.get("controls")
+  if not isinstance(controls, list):
+    controls = []
+  link_role_checks, canaries = (
+      [c for c in controls if isinstance(c, dict) and c.get("method") == method]
+      for method in (_LINK_ROLE_CHECK, _COPY_CANARY)
+  )
+  if len(controls) != 2 or len(link_role_checks) != 1 or len(canaries) != 1:
+    check(
+        False,
+        f"controls is not a list of one {_LINK_ROLE_CHECK} and one"
+        f" {_COPY_CANARY}",
+    )
+    return errors
+  link_role_check, canary = link_role_checks[0], canaries[0]
+
+  # What holds for every status.
+  limitation = link_role_check.get("limitation")
+  check(
+      limitation == "does_not_expose_viewer_copy_disable_control",
+      f"{_LINK_ROLE_CHECK}.limitation is {limitation!r}, not"
+      " 'does_not_expose_viewer_copy_disable_control'",
+  )
+  protocol = canary.get("protocol")
+  check(
+      isinstance(protocol, str) and "c.explain=true" in protocol,
+      f"{_COPY_CANARY}.protocol does not open a link with c.explain=true",
+  )
+  cadence = ext.get("cadence")
+  check(
+      cadence == "monthly_manual_until_automated",
+      f"cadence is {cadence!r}, not 'monthly_manual_until_automated'",
+  )
+  next_due = check_date(
+      "next_due_date", ext.get("next_due_date"), may_be_future=True
+  )
+  published = check_date("published_date", binding.get("published_date"))
+  tracking_issue = ext.get("tracking_issue")
+  check(
+      isinstance(tracking_issue, str)
+      and re.fullmatch(r"\S+", tracking_issue) is not None,
+      f"tracking_issue {tracking_issue!r} is not a non-empty string without"
+      " whitespace",
+  )
+  issues = binding.get("known_live_issues")
+  if not isinstance(issues, list) or not all(
+      isinstance(issue, dict) for issue in issues
+  ):
+    check(False, "known_live_issues is not a list of mappings")
+    issues = []
+  tracked = [issue for issue in issues if issue.get("issue") == tracking_issue]
+  check(
+      bool(tracked),
+      f"known_live_issues has no entry for {tracking_issue!r} (mark an"
+      " incident RESOLVED, never delete it)",
+  )
+  open_tracked = False
+  resolutions: list[datetime.date | None] = []
+  for issue in tracked:
+    issue_status = issue.get("status")
+    check(
+        issue_status in ("OPEN", "RESOLVED"),
+        f"the known_live_issues status {issue_status!r} is neither OPEN nor"
+        " RESOLVED",
+    )
+    reported = check_date(
+        "the known_live_issues reported_date", issue.get("reported_date")
+    )
+    resolution_date = issue.get("resolution_observed_date")
+    if issue_status == "OPEN":
+      open_tracked = True
+      check(
+          resolution_date is None,
+          "the known_live_issues resolution_observed_date"
+          f" {resolution_date!r} is not null although the incident is OPEN",
+      )
+    elif issue_status == "RESOLVED":
+      resolved = check_date(
+          "the known_live_issues resolution_observed_date", resolution_date
+      )
+      resolutions.append(resolved)
+      if reported is not None and resolved is not None:
+        check(
+            reported <= resolved,
+            f"the known_live_issues resolution_observed_date {resolved} is"
+            f" before reported_date {reported}",
+        )
+
+  # The results that this status needs.
+  for name, value, allowed in (
+      (
+          f"{_LINK_ROLE_CHECK}.last_result",
+          link_role_check.get("last_result"),
+          evidence["link_role_results"],
+      ),
+      (
+          f"{_COPY_CANARY}.last_result",
+          canary.get("last_result"),
+          evidence["canary_results"],
+      ),
+      (
+          f"{_COPY_CANARY}.last_identity_class",
+          canary.get("last_identity_class"),
+          evidence["identity_classes"],
+      ),
+  ):
+    check(value in allowed, f"{name} is {value!r}, not {' or '.join(allowed)}")
+
+  # The dates of those results. A control that has not run has no date.
+  link_role_date = link_role_check.get("last_observed_date")
+  canary_date = canary.get("last_observed_date")
+  verified_date = canary.get("link_access_verified_date")
+  link_role_observed = canary_observed = None
+  if link_role_check.get("last_result") == "NOT_RUN":
+    check(
+        link_role_date is None,
+        f"{_LINK_ROLE_CHECK}.last_observed_date {link_role_date!r} is not null"
+        " although the check has not run",
+    )
+  else:
+    link_role_observed = check_date(
+        f"{_LINK_ROLE_CHECK}.last_observed_date", link_role_date
+    )
+  if status == "PENDING_EXTERNAL_IDENTITY_CHECK":
+    check(
+        canary_date is None,
+        f"{_COPY_CANARY}.last_observed_date {canary_date!r} is not null",
+    )
+    interval_start, start_name = published, "published_date"
+  else:
+    canary_observed = check_date(
+        f"{_COPY_CANARY}.last_observed_date", canary_date
+    )
+    if canary_observed is not None and published is not None:
+      check(
+          published <= canary_observed,
+          f"{_COPY_CANARY}.last_observed_date {canary_observed} is before"
+          f" published_date {published}",
+      )
+    interval_start, start_name = canary_observed, "the copy canary of"
+  if interval_start is not None and next_due is not None:
+    check(
+        interval_start < next_due <= interval_start + _COPY_CANARY_MAX_INTERVAL,
+        f"next_due_date {next_due} is not 1 to"
+        f" {_COPY_CANARY_MAX_INTERVAL.days} days after {start_name}"
+        f" {interval_start}",
+    )
+
+  if status != "PASSING":
+    check(
+        verified_date is None,
+        f"{_COPY_CANARY}.link_access_verified_date {verified_date!r} is not"
+        " null",
+    )
+    check(
+        open_tracked,
+        f"known_live_issues has no OPEN entry for {tracking_issue!r}",
+    )
+    return errors
+
+  link_access = binding.get("link_access")
+  check(link_access == "PUBLIC", f"link_access is {link_access!r}, not PUBLIC")
+  check(not open_tracked, f"{tracking_issue!r} is still OPEN")
+  verified = check_date(
+      f"{_COPY_CANARY}.link_access_verified_date", verified_date
+  )
+  same_day = [
+      (f"{_LINK_ROLE_CHECK}.last_observed_date", link_role_observed),
+      (f"{_COPY_CANARY}.link_access_verified_date", verified),
+      *(
+          ("the known_live_issues resolution_observed_date", resolved)
+          for resolved in resolutions
+      ),
+  ]
+  for name, observed in same_day:
+    if observed is not None and canary_observed is not None:
+      check(
+          observed == canary_observed,
+          f"{name} {observed} is not the date of the copy canary"
+          f" ({canary_observed})",
+      )
+  return errors
+
+
 def validate_bqca(
     root: pathlib.Path = ROOT,
     *,
@@ -3094,42 +3380,7 @@ def validate_bqca(
 
   errors.extend(_validate_bqca_sql_behavioral_oracle(sql_text))
 
-  ext = binding.get("external_access_verification", {})
-  ext_status = ext.get("status")
-  if ext_status not in {
-      "PASSING",
-      "FAILING",
-      "PENDING_EXTERNAL_IDENTITY_CHECK",
-  }:
-    errors.append(
-        f"bqca external_access_verification.status {ext_status!r} invalid"
-    )
-  elif ext_status == "PASSING":
-    controls = {
-        c.get("method"): c
-        for c in ext.get("controls", [])
-        if isinstance(c, dict)
-    }
-    api_ctrl = controls.get("permissions_api_link_role_check", {})
-    canary_ctrl = controls.get("external_identity_link_access_check", {})
-    open_tracked = any(
-        isinstance(i, dict)
-        and i.get("issue") == ext.get("tracking_issue")
-        and i.get("status") == "OPEN"
-        for i in binding.get("known_live_issues", [])
-    )
-    if (
-        binding.get("link_access") != "PUBLIC"
-        or api_ctrl.get("last_result") != "LINK_VIEWER_ALLUSERS_PRESENT"
-        or canary_ctrl.get("last_result") not in {"PASSED", "PASSING"}
-        or not canary_ctrl.get("link_access_verified_date")
-        or open_tracked
-    ):
-      errors.append(
-          "bqca external_access_verification.status is PASSING without PUBLIC"
-          " link_access, passing controls, link_access_verified_date, and"
-          " resolved known_live_issues"
-      )
+  errors.extend(bqca_external_access_errors(binding))
 
   # 6. Forbidden unlogged event types check
   for rel in (
