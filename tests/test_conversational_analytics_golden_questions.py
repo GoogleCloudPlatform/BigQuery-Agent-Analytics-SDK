@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run the golden questions offline on their synthetic events, using SQLite."""
+"""Run the curated view and golden questions offline, using SQLite."""
 
 import contextlib
 import datetime
@@ -32,6 +32,29 @@ _ASSET_DIR = _ROOT / "dashboards/conversational_analytics"
 _ASSET = json.loads(
     (_ASSET_DIR / "golden_questions.json").read_text(encoding="utf-8")
 )
+_VIEW_SQL = (_ASSET_DIR / "sql/curated_events_v1.sql.tmpl").read_text(
+    encoding="utf-8"
+)
+_VIEW_HEADER, _VIEW_QUERY = _VIEW_SQL.split("\nAS\n")
+# Adding a column here exposes it to everyone who can query the data agent.
+_VIEW_COLUMNS = [
+    "timestamp",
+    "event_type",
+    "agent",
+    "session_key",
+    "call_key",
+    "is_error",
+    "tool",
+    "pause_kind",
+    "model",
+    "model_version",
+    "prompt_tokens",
+    "completion_tokens",
+    "thinking_tokens",
+    "provider_total_tokens",
+    "total_ms",
+    "time_to_first_token_ms",
+]
 _QUESTIONS = {q["id"]: q for q in _ASSET["questions"]}
 _WINDOW = {k: _ASSET["fixture"][k] for k in ("start_time", "end_time")}
 _EVENTS = [
@@ -126,7 +149,8 @@ class _Percentile:
 
 def _to_sqlite(sql):
   """Rewrites only the GoogleSQL syntax that SQLite cannot parse."""
-  sql = sql.replace(f"`{_ASSET['source_table']}`", "agent_events")
+  sql = sql.replace(f"`{_ASSET['source_view']}`", "curated_events")
+  sql = sql.replace("`{{PROJECT}}.{{DATASET}}.{{TABLE}}`", "agent_events")
   sql = re.sub(
       r"SAFE_CAST\((JSON_VALUE\([^()]*\)) AS (INT64|FLOAT64)\)",
       r"SAFE_\2(\1)",
@@ -149,9 +173,7 @@ def _to_sqlite(sql):
   return sql.replace("UNNEST(@prices)", "prices")
 
 
-def _run(
-    question, events=None, prices=None, sql=None, table_sql=None, window=None
-):
+def _run(question, events=None, prices=None, sql=None, window=None):
   if prices is None:
     prices = [
         price
@@ -178,7 +200,7 @@ def _run(
     db.create_function("IS_INF", 1, _null_safe(math.isinf))
     db.create_function("DATE_ARRAY", 2, _date_array)
     db.create_aggregate("PERCENTILE_NR", 2, _Percentile)
-    db.execute(f"CREATE TABLE raw_events ({', '.join(_COLUMNS)})")
+    db.execute(f"CREATE TABLE agent_events ({', '.join(_COLUMNS)})")
     for event in _EVENTS if events is None else events:
       event = {**event, "timestamp": _utc(event["timestamp"])}
       row = [
@@ -188,10 +210,9 @@ def _run(
           for c in _COLUMNS
       ]
       db.execute(
-          f"INSERT INTO raw_events VALUES ({','.join('?' * len(row))})", row
+          f"INSERT INTO agent_events VALUES ({','.join('?' * len(row))})", row
       )
-    source = table_sql or "SELECT * FROM raw_events"
-    db.execute(f"CREATE VIEW agent_events AS {_to_sqlite(source)}")
+    db.execute(f"CREATE VIEW curated_events AS {_to_sqlite(_VIEW_QUERY)}")
     db.execute(
         "CREATE TABLE prices "
         "(model, input_usd_per_million, output_usd_per_million)"
@@ -212,6 +233,15 @@ def _rows(question_id, **kwargs):
   return [dict(zip(columns, row)) for row in rows]
 
 
+def _view_rows(events=None):
+  columns, rows = _run(
+      {"extra_parameters": []},
+      events=events,
+      sql="SELECT * FROM curated_events",
+  )
+  return [dict(zip(columns, row)) for row in rows]
+
+
 def _response(at="2026-01-01T00:00:00Z", span="a", **fields):
   return {
       "timestamp": at,
@@ -220,12 +250,6 @@ def _response(at="2026-01-01T00:00:00Z", span="a", **fields):
       "span_id": span,
       **fields,
   }
-
-
-def _on_planned_view(sql):
-  for name, column in _ASSET["planned_view_columns"].items():
-    sql = sql.replace(f"{column['replaces']} AS {name}", name)
-  return sql
 
 
 @pytest.fixture(params=_QUESTIONS.values(), ids=lambda q: q["id"])
@@ -261,9 +285,9 @@ def test_empty_window_returns_no_false_values(question):
 
 def test_query_is_bounded_and_uses_declared_parameters(question):
   sql = "\n".join(question["sql"])
-  # Every read of the table needs its own partition filter.
-  assert sql.count(f"FROM `{_ASSET['source_table']}`") == 1
-  assert sql.count(_ASSET["source_table"]) == 1
+  # Every read of the view needs its own partition filter.
+  assert sql.count(f"FROM `{_ASSET['source_view']}`") == 1
+  assert sql.count(_ASSET["source_view"]) == 1
   assert "timestamp >= @start_time AND timestamp < @end_time" in sql
   declared = _ASSET["parameters"] + question["extra_parameters"]
   assert set(re.findall(r"@(\w+)", sql)) == {p["name"] for p in declared}
@@ -276,47 +300,103 @@ def test_glossary_terms_exist_and_are_all_used():
   assert used == set(_ASSET["glossary"])
 
 
-def test_error_definition_matches_the_sdk():
-  replaces = _ASSET["planned_view_columns"]["is_error"]["replaces"]
-  assert replaces == ERROR_SQL_PREDICATE
+def test_view_exposes_only_the_allowed_columns():
+  declared = re.findall(r"^  (\w+) OPTIONS \(", _VIEW_HEADER, re.MULTILINE)
+  # BigQuery matches the two lists by position, so the order matters too.
+  assert declared == _VIEW_COLUMNS
+  assert list(_view_rows()[0]) == _VIEW_COLUMNS
 
 
-def test_query_reads_only_safe_fields_after_the_planned_swap(question):
-  sql = _on_planned_view("\n".join(question["sql"]))
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "USER_MESSAGE_RECEIVED",
+        "LLM_REQUEST",
+        "LLM_RESPONSE",
+        "LLM_ERROR",
+        "TOOL_COMPLETED",
+        "TOOL_ERROR",
+        "CUSTOM_EVENT",
+        None,
+    ],
+)
+def test_view_does_not_leak_private_values(event_type):
+  secret = "PRIVATE"
+  content = {k: secret for k in ("text", "prompt", "response", "args")}
+  content["usage"] = {k: secret for k in ("prompt", "completion", "total")}
+  attributes = {"custom_tags": secret, "input_tokens": secret}
+  if event_type not in ("TOOL_COMPLETED", "TOOL_ERROR"):
+    content["tool"] = secret
+  if event_type not in ("LLM_REQUEST", "LLM_RESPONSE", "LLM_ERROR"):
+    attributes.update(model=secret, model_version=secret)
+  event = {
+      "timestamp": "2026-01-01T00:00:00Z",
+      "event_type": event_type,
+      "agent": "planner",
+      "content": content,
+      "attributes": attributes,
+      "latency_ms": {"total_ms": secret, "note": secret},
+  }
   for column in (
+      "session_id",
+      "user_id",
       "trace_id",
       "span_id",
+      "status",
       "error_message",
-      "user_id",
-      "session_id",
-      "content_parts",
   ):
-    assert column not in sql
-  # `content` holds prompts and responses. Remove the only reads allowed; no
-  # other mention may remain, such as an alias or JSON_QUERY.
-  for allowed in (
-      "JSON_VALUE(content, '$.tool')",
-      "JSON_VALUE(content, '$.usage.prompt')",
-      "JSON_VALUE(content, '$.usage.completion')",
-      "JSON_VALUE(content, '$.usage.total')",
-      "IF(event_type = 'LLM_RESPONSE', content, NULL) AS content",
-  ):
-    sql = sql.replace(allowed, "")
-  assert not re.search(r"\bcontent\b", sql)
+    event[column] = secret
+  (row,) = _view_rows([event])
+  assert secret not in json.dumps(row)
 
 
-def test_planned_view_gives_the_same_answer(question):
-  view = ", ".join(
-      f"{column['replaces']} AS {name}"
-      for name, column in _ASSET["planned_view_columns"].items()
-  )
-  safe = "timestamp, event_type, agent, status, attributes, content, latency_ms"
-  _, rows = _run(
-      question,
-      sql=_on_planned_view("\n".join(question["sql"])),
-      table_sql=f"SELECT {safe}, {view} FROM raw_events",
-  )
-  assert rows == question["expected"]["rows"]
+def test_view_error_flag_matches_the_sdk():
+  assert f"  {ERROR_SQL_PREDICATE} AS is_error,\n" in _VIEW_QUERY
+
+
+def test_view_keys_are_hashes_or_null():
+  def keys(**ids):
+    (row,) = _view_rows([_response(**ids)])
+    return row["session_key"], row["call_key"]
+
+  def sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+  assert keys(session_id=" s ") == (sha256("s"), sha256("t|a"))
+  for missing in (None, "", " "):
+    assert keys(session_id=missing)[0] is None
+  assert keys(trace_id="")[1] is None
+  assert keys(span="")[1] is None
+
+
+def test_view_reads_every_token_count_format():
+  names = ("prompt_tokens", "completion_tokens", "provider_total_tokens")
+  for event in (
+      {
+          "attributes": {
+              "usage_metadata": {
+                  "prompt_token_count": 3,
+                  "candidates_token_count": 2,
+                  "total_token_count": 5,
+              }
+          }
+      },
+      {"content": {"usage": {"prompt": 3, "completion": 2, "total": 5}}},
+      {
+          "attributes": {
+              "usage_metadata": {
+                  "prompt_tokens": 3,
+                  "completion_tokens": 2,
+                  "total_tokens": 5,
+              }
+          }
+      },
+  ):
+    (row,) = _view_rows([_response(**event)])
+    assert [row[name] for name in names] == [3, 2, 5]
+  attributes = {"input_tokens": 3, "output_tokens": 2}
+  (row,) = _view_rows([_response(attributes=attributes)])
+  assert [row[name] for name in names] == [3, 2, None]
 
 
 @pytest.mark.parametrize(
@@ -483,10 +563,14 @@ def test_request_usage_is_ignored():
           "usage_metadata": {
               "prompt_token_count": 9,
               "candidates_token_count": 9,
+              "thoughts_token_count": 9,
+              "total_token_count": 9,
           },
       }
   )
   request["event_type"] = "LLM_REQUEST"
+  (view_row,) = _view_rows([request])
+  assert {v for k, v in view_row.items() if k.endswith("_tokens")} == {None}
   row = _rows("tokens_by_model", events=[request, _response()])[0]
   assert row["model"] == "m"
   assert row["prompt_completion_tokens"] is None

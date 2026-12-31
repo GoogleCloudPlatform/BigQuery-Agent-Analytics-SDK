@@ -1,24 +1,53 @@
-# Golden questions for conversational analytics
+# Conversational analytics: curated view and golden questions
 
-Ten questions about `agent_events`, each with GoogleSQL and an expected result,
-plus a short glossary. They cover errors, latency, tokens, and estimated cost.
+A BigQuery view that gives a data agent only the safe columns of `agent_events`,
+and ten questions to ask of it. Each question has GoogleSQL and an expected
+result. They cover errors, latency, tokens, and estimated cost.
 
-Use them as example queries for a data agent, or as an
+Use the questions as example queries for a data agent, or as an
 [evaluation set](#run-as-an-evaluation).
 
 | File | Contents |
 | --- | --- |
+| [`sql/curated_events_v1.sql.tmpl`](sql/curated_events_v1.sql.tmpl) | The curated view, with a description of each column |
 | [`golden_questions.json`](golden_questions.json) | Questions, SQL, expected results, and glossary |
 | [`synthetic_events.jsonl`](synthetic_events.jsonl) | The synthetic events behind the expected results |
 
-This is a starter set. It does not include the curated view, IAM setup, agent
-provisioning, or dashboard links tracked in
+IAM setup, agent provisioning, and dashboard links are not included yet. They are
+tracked in
 [#418](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK/issues/418).
+
+## Create the view
+
+1. Create a dataset for the view in the same location as `agent_events`. Keep it
+   separate from the raw table, so that you can share only the view.
+2. In `sql/curated_events_v1.sql.tmpl`, replace `{{PROJECT}}`, `{{DATASET}}`, and
+   `{{TABLE}}` with the location of `agent_events`, and `{{VIEW_DATASET}}` with
+   the new dataset.
+3. Run the SQL. It replaces any view that already has this name.
+
+The view leaves out prompts, responses, tool arguments and results, user IDs,
+error text, and raw session, trace, and span IDs. It returns these instead:
+
+| Column | Meaning |
+| --- | --- |
+| `is_error` | `BOOL` that matches `ERROR_SQL_PREDICATE` in the SDK |
+| `call_key` | Hash of `trace_id` and `span_id`, NULL if either is missing |
+| `session_key` | Hash of `session_id`, NULL if it is missing |
+
+- **The view alone does not protect the raw table.** People who can read
+  `agent_events` can still query it. Give them access to the view only, for
+  example as an
+  [authorized view](https://docs.cloud.google.com/bigquery/docs/authorized-views).
+- **Hashes are not anonymous.** Someone who already knows or can guess a session
+  ID can hash it and find its rows.
+- **Agent, tool, and model names are shown as logged.** Check that yours don't
+  contain private data.
 
 ## Run a query
 
 1. Join the lines in the question's `sql` array with newlines.
-2. Replace `my-project.analytics.agent_events` with your table.
+2. Replace `my-project.analytics_curated.curated_events_v1` with your view.
 3. Bind `@start_time` (inclusive) and `@end_time` (exclusive) as `TIMESTAMP`.
    Bind anything listed in `extra_parameters` too.
 4. Dry-run the query, check the byte estimate, and set `maximum_bytes_billed`
@@ -36,13 +65,14 @@ in this directory.
 1. In a test project, create an empty `agent_events` table with the
    [standard schema](../../docs/design.md#51-bigquery-table-schema-agent_events).
    Before loading, check that `attributes`, `content`, and `latency_ms` are
-   `JSON` columns. The queries read them with `JSON_VALUE`, so some other types
-   can load but make the queries fail. Then load all of
+   `JSON` columns. Other types, such as the `RECORD` columns that schema
+   auto-detection creates, can load but make the view fail. Then load all of
    `synthetic_events.jsonl`: some rows fall outside the window on purpose.
-2. Give the agent the window in `fixture`: 2026-01-01 up to, but not including,
+2. [Create the view](#create-the-view) over that table.
+3. Give the agent the window in `fixture`: 2026-01-01 up to, but not including,
    2026-01-04, in UTC. For `estimated_cost_by_model`, also give it the prices in
    `synthetic_value`.
-3. Ask each question and compare the answer with `expected`, using
+4. Ask each question and compare the answer with `expected`, using
    `result_semantics` to judge differences in wording or column names.
 
 The BigQuery sandbox deletes partitions older than 60 days, so these January
@@ -53,8 +83,8 @@ or use a project with billing enabled.
 ## How calls and tokens are counted
 
 One streamed LLM call can log several `LLM_RESPONSE` rows. These queries group
-rows by `trace_id` and `span_id`, then take the largest token count and elapsed
-time for each call. This follows
+rows by `call_key`, then take the largest token count and elapsed time for each
+call. This follows
 [`tokens_by_model.sql`](../../skills/bqaa-query/queries/tokens_by_model.sql).
 
 - **Totals can be lower than on the dashboards.** Looker Studio
@@ -84,32 +114,14 @@ time for each call. This follows
 The cost estimate leaves out thinking tokens. If your provider bills them, the
 real cost is higher; `thinking_tokens_not_priced` shows how many were left out.
 
-## Moving to the curated view
-
-The queries read `agent_events` because the curated view does not exist yet.
-They never return prompts, responses, user IDs, error text, or raw trace IDs.
-
-`planned_view_columns` lists two expressions to replace once the view exists:
-
-| Planned column | Meaning |
-| --- | --- |
-| `is_error` | `BOOL` that matches `ERROR_SQL_PREDICATE` in the SDK |
-| `call_key` | Hash of `trace_id` and `span_id`, NULL if either is missing |
-
-In each query, replace `<expression> AS <column>` with the column name. The
-tests check that this gives the same answers without reading the hidden columns.
-
-The queries also read the tool name and token counts from `content`, and model
-names, token counts, and `adk.pause_kind` from `attributes`. The view must provide those values as
-well, for example as separate columns.
-
 ## Tests
 
 ```bash
 pytest tests/test_conversational_analytics_golden_questions.py
 ```
 
-The tests run offline by translating the SQL to SQLite, so they check the logic
-but not BigQuery syntax or cost. Percentiles use the nearest rank offline;
-BigQuery's `APPROX_QUANTILES` is approximate on large tables. Dry-run any query
-you change.
+The tests create the view over the synthetic events and run every question
+against it. They also fail if the view gains a column. They run offline by
+translating the SQL to SQLite, so they check the logic but not BigQuery syntax
+or cost. Percentiles use the nearest rank offline; BigQuery's
+`APPROX_QUANTILES` is approximate on large tables. Dry-run any query you change.
