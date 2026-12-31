@@ -1248,8 +1248,9 @@ change (#663).
   `tool_outcome`, `label_failed_session_spans`, and EvalBench
   `classify_sessions` paths no longer count or raise on nullable/non-string
   statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
-  missing-text error messages; tool outcomes, `label_failed_session_spans()`
-  labels, and EvalBench session classification check status only.
+  missing-text error messages. Tool outcomes give `TOOL_ERROR` precedence and
+  otherwise check only status for errors. `label_failed_session_spans()` labels
+  and EvalBench session classification check status only.
   Generated BigQuery Python UDF bodies match this behavior; redeploy
   existing UDFs to pick it up (#621 / #622).
 - **`label_failed_session_rules()` / `collect_session_facts()` error-message

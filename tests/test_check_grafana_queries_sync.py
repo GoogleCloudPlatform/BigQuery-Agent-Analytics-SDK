@@ -364,12 +364,18 @@ def test_interpolation_only_in_a_comment_is_not_a_use(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
-@pytest.mark.parametrize("formatter", ["json", "sqlstring"])
 @pytest.mark.parametrize(
-    "omit_all_value", [True, False], ids=["absent", "null"]
+    ("formatter", "omit_all_value", "panel_count"),
+    [
+        ("json", True, 2),
+        ("sqlstring", True, 2),
+        ("json", False, 2),
+        ("sqlstring", False, 2),
+        pytest.param("json", True, 1, id="single-panel"),
+    ],
 )
 def test_referenced_include_all_variable_requires_all_value(
-    main_dashboard_copy, formatter, omit_all_value, capsys
+    main_dashboard_copy, formatter, omit_all_value, panel_count, capsys
 ):
   dashboard_path, _ = main_dashboard_copy
   first_filename = "errors_over_time.sql"
@@ -378,7 +384,7 @@ def test_referenced_include_all_variable_requires_all_value(
       if formatter == "json"
       else _sqlstring_branch("error_message")
   )
-  for filename in (first_filename, "tool_errors.sql"):
+  for filename in (first_filename, "tool_errors.sql")[:panel_count]:
     _edit_panel_query(
         main_dashboard_copy,
         filename,
