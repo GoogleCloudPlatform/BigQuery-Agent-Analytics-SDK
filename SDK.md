@@ -2446,9 +2446,18 @@ cgm.store_decision_points(dps, cands)  # keeps the failed spans' decisions
 cgm.create_decision_edges(session_ids)
 ```
 
+The list also carries `dps.sessions_read`, the sessions the query returned
+rows for. The store replaces those sessions even when they gave no new
+decisions, so a session whose spans now all return `[]` has its old decisions
+cleared. A session the query returned no rows for, for example because its
+traces expired, keeps its decisions. Changing the list in place (for example
+`dps[:] = [...]`) clears `sessions_read`.
+
 If you build or filter the lists yourself, pass the spans to keep as
 `store_decision_points(dps, cands, keep_spans=...)`. Passing `keep_spans=[]`
-replaces every span.
+replaces every span. Only sessions that appear in the lists you pass are
+replaced; `dps.sessions_read` is not used then. A supplied candidate whose decision is kept is left out, even if you
+removed that decision from the decision points.
 
 ### Extract Business Entities (BizNodes)
 

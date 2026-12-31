@@ -848,6 +848,18 @@ def check_main_dashboard() -> int:
   for variable_name, variable in variables_by_name.items():
     all_value = variable.get("allValue")
     if all_value is None:
+      if variable.get("includeAll"):
+        json_use = "${" + variable_name + ":json}"
+        sqlstring_use = "${" + variable_name + ":sqlstring}"
+        for filename in PANEL_QUERIES.values():
+          query = strip_comments(check.canonical_queries.get(filename, ""))
+          if json_use in query or sqlstring_use in query:
+            fail(
+                f"template variable {variable_name} with includeAll enabled "
+                f"must set allValue for canonical query {filename}"
+            )
+            errors += 1
+            break
       continue
     if not isinstance(all_value, str) or not all_value.strip():
       fail(
