@@ -1346,8 +1346,8 @@ class Span:
     """Returns True if this span indicates an error.
 
     Uses the canonical error detection predicate: the event type
-    ends with ``_ERROR``, the ``error_message`` field is populated,
-    or the ``status`` column is ``'ERROR'``.
+    ends with ``_ERROR``, the ``error_message`` is neither blank nor a
+    missing-value placeholder, or the ``status`` column is ``'ERROR'``.
     """
     return (
         isinstance(self.event_type, str) and self.event_type.endswith("_ERROR")
@@ -1362,9 +1362,9 @@ class Span:
   def is_error(self) -> bool:
     """Returns True if this span represents an error.
 
-    Uses the canonical predicate: event type ends with
-    ``_ERROR``, ``error_message`` is set, or ``status`` is
-    ``'ERROR'``.
+    Uses the canonical predicate: event type ends with ``_ERROR``,
+    ``error_message`` is neither blank nor a missing-value placeholder,
+    or ``status`` is ``'ERROR'``.
     """
     return self.has_error
 
