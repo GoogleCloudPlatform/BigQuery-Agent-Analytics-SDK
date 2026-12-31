@@ -300,15 +300,10 @@ _RAW_FALLBACK = re.compile(
 )
 
 
-@pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
-def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
-  sql = _strip_comments(_sql(panel_id))
+def _assert_view_token_fallbacks(sql, fields):
+  sql = _strip_comments(sql)
   fallbacks = _VIEW_FALLBACK.findall(sql)
-  assert {field for field, _, _ in fallbacks} == {
-      "prompt",
-      "completion",
-      "total",
-  }
+  assert {field for field, _, _ in fallbacks} == set(fields)
   assert all(
       (logger, gemini) == (f"{field}_tokens", TOKEN_COUNT_KEYS[field])
       for field, logger, gemini in fallbacks
@@ -318,8 +313,35 @@ def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
   assert len(reads) == len(fallbacks)
 
 
-def test_session_token_sums_fall_back_to_usage_metadata():
-  sql = _strip_comments(_sql(18))
+@pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
+def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
+  _assert_view_token_fallbacks(_sql(panel_id), TOKEN_COUNT_KEYS)
+
+
+@pytest.mark.parametrize(
+    "filename,fields",
+    [
+        ("llm_tokens_over_time.sql", TOKEN_COUNT_KEYS),
+        ("tokens_by_model.sql", TOKEN_COUNT_KEYS),
+        ("estimated_cost.sql", ("prompt", "completion")),
+        ("total_tokens.sql", ("total",)),
+    ],
+)
+def test_public_demo_view_token_fallback_order(filename, fields):
+  path = PUBLIC_DEMO_PATH.parent / "queries" / "public-demo" / filename
+  _assert_view_token_fallbacks(path.read_text(encoding="utf-8"), fields)
+
+
+@pytest.mark.parametrize(
+    "public_demo", [False, True], ids=["main", "public-demo"]
+)
+def test_session_token_sums_fall_back_to_usage_metadata(public_demo):
+  if public_demo:
+    path = PUBLIC_DEMO_PATH.parent / "queries/public-demo/recent_sessions.sql"
+    sql = path.read_text(encoding="utf-8")
+  else:
+    sql = _sql(18)
+  sql = _strip_comments(sql)
   fallbacks = _RAW_FALLBACK.findall(sql)
   assert sorted(fallbacks) == [
       ("completion", "completion_tokens", "candidates_token_count"),
