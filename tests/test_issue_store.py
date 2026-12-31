@@ -4799,6 +4799,105 @@ class TestCheckIssue:
         _period(20, 5, unchecked_sessions=1),
     )
 
+  @pytest.mark.parametrize("after", [False, True])
+  def test_a_failure_before_the_baseline_does_not_hide_a_changed_check(
+      self, bq, client, april, after
+  ):
+    """The session ended in a period, so its check still counts."""
+    now = DEPLOYED + timedelta(days=1)
+    when = {"after": after, "checked_at": now}
+    first = _run_of("again", 1, "failed_unclear", **when)
+    _record(client, _baseline(), _run_of("new", 20, after=True), first)
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET rules_version = 'older' WHERE session_id = 'again0'"
+    )
+    expected = ("not_enough_data", ("checks_changed",), ("rules_version",))
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.reasons, found.changed) == expected
+    second = _run_of(
+        "again", 1, "failed_clear", after=after, checked_at=now + HOUR
+    )
+    record_diagnoses(client, _diagnosed(second))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET failure_time = ? WHERE session_id = 'again0'",
+        (_micros(DEPLOYED - timedelta(days=60)),),
+    )
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.reasons, found.changed) == expected
+    # Its failure is in neither period, so neither counts the session.
+    assert (found.before, found.after) == (_period(20, 5), _period(20))
+
+  @pytest.mark.parametrize("ended", [DEPLOYED - timedelta(days=60), None])
+  def test_a_check_in_neither_period_is_not_compared(
+      self, bq, client, april, ended
+  ):
+    """Not even when a later failure of its session is diagnosed."""
+    now = DEPLOYED + timedelta(days=1)
+    first = _run_of("again", 1, checked_at=now)
+    _record(client, _baseline(), _run_of("new", 20, after=True), first)
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET rules_version = 'older', session_time = ?"
+        " WHERE session_id = 'again0'",
+        (ended and _micros(ended),),
+    )
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.before) == ("stopped", _period(20, 5))
+    second = _run_of("again", 1, "failed_clear", checked_at=now + HOUR)
+    record_diagnoses(client, _diagnosed(second))
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.changed) == ("stopped", ())
+    assert found.before == _period(20, 5, unchecked_sessions=1)
+
+  def test_a_failure_without_a_check_has_no_versions_to_compare(
+      self, client, april
+  ):
+    """Also beside a finished check that a newer diagnosis replaced."""
+    now = DEPLOYED + timedelta(days=1)
+    named = {"rules_version": "r1"}
+    _record(
+        client,
+        _run_of("bad", 5, "failed_clear", **named),
+        _run_of("good", 15, **named),
+        _run_of("new", 20, after=True, **named),
+        _run_of("again", 1, "failed_unclear", checked_at=now, **named),
+    )
+    again = _run_of("again", 1, "failed_clear", checked_at=now + HOUR)
+    record_diagnoses(client, _diagnosed(again))
+    record_diagnoses(client, _diagnosed(_run_of("lone", 1, "failed_clear")))
+    found = check_issue(client, april, "april")
+    assert (found.answer, found.changed) == ("stopped", ())
+    assert found.before == _period(20, 5, unchecked_sessions=2)
+
+  def test_a_failure_without_a_check_does_not_hide_a_finished_check(
+      self, bq, client, april
+  ):
+    """Both have no versions, but only the check is one to compare."""
+    now = DEPLOYED + timedelta(days=1)
+    named = {"rules_version": "r1"}
+    _record(
+        client,
+        _run_of("bad", 5, "failed_clear", **named),
+        _run_of("good", 15, **named),
+        _run_of("new", 20, after=True, **named),
+        _run_of("again", 1, checked_at=now),
+    )
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_session_checks`"
+        " SET sdk_version = NULL"
+    )
+    again = _run_of("again", 1, "failed_clear", checked_at=now + HOUR)
+    record_diagnoses(client, _diagnosed(again))
+    record_diagnoses(client, _diagnosed(_run_of("lone", 1, "failed_clear")))
+    found = check_issue(client, april, "april")
+    assert (found.reasons, found.changed) == (
+        ("checks_changed",),
+        ("rules_version",),
+    )
+    assert found.before == _period(20, 5, unchecked_sessions=2)
+
   def test_of_a_check_and_a_diagnosis_made_at_once_the_check_counts(
       self, client, april
   ):

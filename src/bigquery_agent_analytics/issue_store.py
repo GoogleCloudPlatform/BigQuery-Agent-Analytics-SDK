@@ -723,7 +723,9 @@ WHERE issue_id = @issue_id
 # is any failure if the check has no time, since nothing says that it saw it.
 # And so is one that was diagnosed after a check that did not find it: the
 # session was looked at again, and the check of that look was not recorded.
-# ``check_finished`` keeps the versions of such a check in the comparison.
+# ``check_finished`` keeps the versions of such a check in the comparison. It
+# goes by the time of the check's session, not by that of the failure: the two
+# can lie on different sides of the baseline's start.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
 ranked_checks AS (
@@ -809,8 +811,11 @@ sessions AS (
       ELSE session_time
     END AS counted_at,
     kind,
-    result IN ('passed', 'failed_clear', 'failed_unclear', 'excluded')
-      AS check_finished,
+    COALESCE(
+      session_time >= @baseline_start
+        AND result IN ('passed', 'failed_clear', 'failed_unclear', 'excluded'),
+      FALSE
+    ) AS check_finished,
     rules_version,
     sdk_version,
     taxonomy_version,
@@ -840,9 +845,9 @@ SELECT
   sdk_version,
   taxonomy_version,
   judge_id,
-  COUNT(*) AS session_count
+  COUNT(CASE WHEN counted_at >= @baseline_start THEN 1 END) AS session_count
 FROM sessions
-WHERE counted_at >= @baseline_start
+WHERE counted_at >= @baseline_start OR check_finished
 GROUP BY
   period,
   kind,
