@@ -145,6 +145,41 @@ class TestTraceEvent:
     assert event.parent_span_id is None
     assert event.invocation_id is None
 
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [
+          ("", "UNKNOWN"),
+          ("  ", "UNKNOWN"),
+          ("\n", "UNKNOWN"),
+          (" TOOL_STARTING ", " TOOL_STARTING "),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_blank_event_type(self, value, expected):
+    event = TraceEvent.from_bigquery_row({"event_type": value})
+
+    assert event.event_type == expected
+
+  def test_blank_name_selects_blank_and_unknown_rows(self):
+    rows = [
+        {"event_type": "", "span_id": "empty"},
+        {"event_type": "  ", "span_id": "spaces"},
+        {"event_type": None, "span_id": "missing"},
+        {"event_type": "UNKNOWN", "span_id": "unknown"},
+        {"event_type": "LLM_RESPONSE", "span_id": "response"},
+    ]
+    trace = Trace(
+        trace_id="trace-1",
+        session_id="session-1",
+        spans=[Span.from_bigquery_row(row) for row in rows],
+    )
+
+    def selected(names):
+      converted = PerformanceEvaluator._to_session_trace(trace, names)
+      return [event.span_id for event in converted.events]
+
+    assert selected([""]) == ["empty", "spaces", "missing", "unknown"]
+    assert selected(["LLM_RESPONSE"]) == ["response"]
+
   @staticmethod
   def _read_with_both(field, value):
     """Reads a one-column row with ``TraceEvent`` and with ``Span``."""
