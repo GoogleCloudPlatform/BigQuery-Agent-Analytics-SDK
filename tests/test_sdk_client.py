@@ -1105,6 +1105,8 @@ class TestAIGenerateJudge:
     api_judge.assert_not_called()
     assert report.details["execution_mode"] == "ml_generate_text"
     assert report.session_scores[0].scores == {"correctness": score}
+    # 0 is a real score, not a missing one.
+    assert "unscored_criteria" not in report.session_scores[0].details
 
   @pytest.mark.parametrize(
       "justification, feedback",
@@ -1287,6 +1289,12 @@ class TestAIGenerateJudge:
               "Invalid judge score for correctness: expected a number from 0"
               " to 10, got %s...." % ("9" * 40),
           ),
+          # A blank justification adds nothing after the reason.
+          (
+              '{"correctness": 11, "justification": "   "}',
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got 11.",
+          ),
           (
               '{"correctness": [9], "justification": ["too", "short"]}',
               "Invalid judge score for correctness: expected a number from 0"
@@ -1450,6 +1458,93 @@ class TestAIGenerateJudge:
     assert unscored_logs == [
         "LLM judge: session s2 has no readable 0-10 score for helpfulness."
     ]
+
+  def test_legacy_judge_names_two_unscored_criteria_in_one_log_line(
+      self, caplog
+  ):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.side_effect = [
+        [{"session_id": "s1", "evaluation": '{"score": 11}', "gen_status": ""}],
+        [{"session_id": "s1", "evaluation": "no score", "gen_status": ""}],
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    judge = (
+        LLMAsJudge(name="custom")
+        .add_criterion("correctness", "{trace_text}", score_key="score")
+        .add_criterion("helpfulness", "{trace_text}", score_key="score")
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="bigquery_agent_analytics"):
+      with patch.object(client, "_api_judge") as api_judge:
+        report = client.evaluate(judge)
+
+    api_judge.assert_not_called()
+    session = report.session_scores[0]
+    assert session.scores == {}
+    assert session.passed is False
+    assert session.details["unscored_criteria"] == [
+        "correctness",
+        "helpfulness",
+    ]
+    unscored_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "no readable 0-10 score" in r.getMessage()
+    ]
+    assert unscored_logs == [
+        "LLM judge: session s1 has no readable 0-10 score for"
+        " correctness, helpfulness."
+    ]
+
+  def test_ai_generate_judge_names_a_null_score_as_unscored(self):
+    # AI.GENERATE returns score=None when the model gives no score. That
+    # session is listed as unscored; a session scored 0 is not.
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "score": None,
+                "gen_status": "",
+                "justification": "no score",
+            }
+        ),
+        _make_mock_row(
+            {
+                "session_id": "s2",
+                "score": 0,
+                "gen_status": "",
+                "justification": "wrong",
+            }
+        ),
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client._evaluate_llm_judge(
+        LLMAsJudge.correctness(threshold=0.0), "agent_events", "TRUE", []
+    )
+
+    assert report.details["execution_mode"] == "ai_generate"
+    by_id = {s.session_id: s for s in report.session_scores}
+    assert by_id["s1"].scores == {}
+    assert by_id["s1"].passed is False
+    assert by_id["s1"].details["unscored_criteria"] == ["correctness"]
+    assert by_id["s2"].scores == {"correctness": 0.0}
+    assert by_id["s2"].passed is True
+    assert "unscored_criteria" not in by_id["s2"].details
 
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""

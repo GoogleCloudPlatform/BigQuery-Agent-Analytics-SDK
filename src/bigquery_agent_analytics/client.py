@@ -3372,7 +3372,11 @@ class Client:
       if parsed:
         feedback = _judge_feedback_text(parsed.get("justification", ""))
         if rejected:
-          feedback = f"{rejected} {feedback}" if feedback else rejected
+          feedback = (
+              f"{rejected} {feedback}"
+              if feedback and feedback.strip()
+              else rejected
+          )
       else:
         # Not a JSON object, including a list around a score object such as
         # [{"correctness": 9}]: the Gemini API judge doesn't read those
