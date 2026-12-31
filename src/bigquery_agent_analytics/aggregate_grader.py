@@ -685,9 +685,18 @@ class AggregateGrader:
             scores={},
             passed=False,
         )
+      # A criterion the judge couldn't score is left out of score.scores.
+      # Here it still counts as 0.0 evidence, so the grader's average
+      # doesn't rise just because one criterion went unscored.
+      scores = {
+          criterion.name: score.scores.get(criterion.name, 0.0)
+          for criterion in evaluator._criteria
+      }
+      for name, value in score.scores.items():
+        scores.setdefault(name, value)
       return GraderResult(
           grader_name=entry.name,
-          scores=score.scores,
+          scores=scores,
           passed=score.passed,
       )
 

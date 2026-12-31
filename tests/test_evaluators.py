@@ -308,7 +308,7 @@ async def test_llm_as_judge_treats_a_non_object_reply_as_unscored(text):
         final_response="hello",
     )
 
-  assert score.scores["correctness"] == 0.0
+  assert "correctness" not in score.scores
   assert score.passed is False
   # The reply itself is the feedback, not a TypeError message.
   assert score.llm_feedback == f"correctness: {text}"
@@ -330,7 +330,7 @@ async def test_llm_as_judge_reports_an_empty_reply(text, caplog):
           final_response="hello",
       )
 
-  assert score.scores["correctness"] == 0.0
+  assert "correctness" not in score.scores
   assert score.passed is False
   assert "correctness: The judge model returned no text" in (score.llm_feedback)
   assert "MAX_TOKENS" in score.llm_feedback
@@ -355,7 +355,7 @@ async def test_llm_as_judge_reports_a_blocked_prompt(caplog):
           final_response="hello",
       )
 
-  assert score.scores["correctness"] == 0.0
+  assert "correctness" not in score.scores
   assert "block_reason=" in score.llm_feedback
   assert "SAFETY" in score.llm_feedback
   assert "LLM judge: the model returned no text (block_reason=" in (caplog.text)
@@ -375,7 +375,7 @@ async def test_llm_as_judge_escapes_the_reason_in_its_warning(caplog):
           final_response="hello",
       )
 
-  assert score.scores["correctness"] == 0.0
+  assert "correctness" not in score.scores
   [record] = [
       r
       for r in caplog.records
@@ -386,6 +386,244 @@ async def test_llm_as_judge_escapes_the_reason_in_its_warning(caplog):
   assert "\x1b" not in message
   assert "##[" not in message
   assert "finish_reason=STOP\\n##\\x5berror]forged\\x1b[31m" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I cannot score this session.",
+        "{}",
+        '{"helpfulness": 9}',
+        '{"correctness": 11}',
+        '{"correctness": -1}',
+        '{"correctness": true}',
+        '{"correctness": NaN}',
+        '{"correctness": "n/a"}',
+        '{"correctness": null}',
+        # An integer too large for a float: float() raises OverflowError.
+        '{"correctness": 1' + "0" * 400 + "}",
+        "",
+    ],
+)
+async def test_llm_as_judge_fails_an_unscored_criterion_at_threshold_zero(
+    text,
+):
+  """With a threshold of 0 a missing or unusable score still fails, as it
+  does on the BigQuery judge paths, and no 0.0 is recorded for it."""
+  judge = LLMAsJudge.correctness(threshold=0.0)
+  with patch("google.genai.Client", return_value=_judge_genai(text)):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert score.scores == {}
+  assert score.passed is False
+  assert score.llm_feedback
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_fails_when_the_judge_call_raises():
+  judge = LLMAsJudge.correctness(threshold=0.0)
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(
+      side_effect=RuntimeError("quota exceeded")
+  )
+  with patch("google.genai.Client", return_value=client):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  # A failed call is still a recorded 0.0, but it fails at any threshold.
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is False
+  assert score.llm_feedback == "correctness: quota exceeded"
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_names_an_exception_without_a_message():
+  judge = LLMAsJudge.correctness(threshold=0.0)
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(side_effect=TimeoutError())
+  with patch("google.genai.Client", return_value=client):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is False
+  assert score.llm_feedback == "correctness: TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_fails_without_google_genai():
+  judge = LLMAsJudge.correctness(threshold=0.0)
+  # A None entry in sys.modules makes the import raise ImportError.
+  with patch.dict("sys.modules", {"google.genai": None}):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is False
+  assert score.llm_feedback == "correctness: google-genai not installed"
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_keeps_a_real_zero_score_at_threshold_zero():
+  judge = LLMAsJudge.correctness(threshold=0.0)
+  client = _judge_genai('{"correctness": 0, "justification": "Wrong."}')
+  with patch("google.genai.Client", return_value=client):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is True
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_leaves_only_the_unscored_criterion_out():
+  judge = LLMAsJudge(
+      criteria=[
+          _JudgeCriterion(
+              "correctness", "C {trace_text} {final_response}", "correctness"
+          ),
+          _JudgeCriterion(
+              "helpfulness",
+              "H {trace_text} {final_response}",
+              "helpfulness",
+              threshold=0.0,
+          ),
+      ]
+  )
+  replies = {"C": '{"correctness": 9}', "H": "No score, sorry."}
+
+  async def generate(model, contents, config):
+    return MagicMock(text=replies[contents[0]], candidates=[])
+
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(side_effect=generate)
+  with patch("google.genai.Client", return_value=client):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert score.scores == {"correctness": 0.9}
+  assert score.passed is False
+  assert "helpfulness: No score, sorry." in score.llm_feedback
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_escapes_a_failed_call_in_its_warning(caplog):
+  """The warning for a judge call that raises stays on one line."""
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(
+      side_effect=RuntimeError("503\n##[error]forged\x1b[31m")
+  )
+  with caplog.at_level(logging.WARNING):
+    with patch("google.genai.Client", return_value=client):
+      score = await judge.evaluate_session(
+          trace_text="User: hi\nAgent: hello",
+          final_response="hello",
+      )
+
+  assert score.scores == {"correctness": 0.0}
+  [record] = [r for r in caplog.records if "LLM judge failed" in r.getMessage()]
+  message = record.getMessage()
+  assert "\n" not in message
+  assert "\x1b" not in message
+  assert "##[" not in message
+  assert "503\\n##\\x5berror]forged\\x1b[31m" in message
+
+
+class _NotebookValidatedScore(float):
+  """Stands in for the customer notebook's tagged score floats."""
+
+
+class _NotebookErroredScore(float):
+  """Stands in for the customer notebook's tagged error score."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result,threshold,scores,passed",
+    [
+        ((_NotebookValidatedScore(0.9), "ok"), 0.5, {"correctness": 0.9}, True),
+        (
+            (_NotebookValidatedScore(0.2), "weak"),
+            0.5,
+            {"correctness": 0.2},
+            False,
+        ),
+        (
+            (_NotebookErroredScore(0.0), "JUDGE_ERROR: Empty response"),
+            0.5,
+            {"correctness": 0.0},
+            False,
+        ),
+    ],
+)
+async def test_llm_as_judge_accepts_a_two_value_judge_criterion_wrapper(
+    monkeypatch, result, threshold, scores, passed
+):
+  """The BQCA customer notebook replaces _judge_criterion with a wrapper
+  that returns (score, feedback). Copies of it are already in use."""
+
+  async def notebook_judge_criterion(
+      self, criterion, trace_text, final_response
+  ):
+    return result
+
+  monkeypatch.setattr(LLMAsJudge, "_judge_criterion", notebook_judge_criterion)
+  judge = LLMAsJudge.correctness(threshold=threshold)
+  score = await judge.evaluate_session(
+      trace_text="User: hi\nAgent: hello",
+      final_response="hello",
+  )
+
+  assert score.scores == scores
+  assert score.passed is passed
+  assert score.llm_feedback == f"correctness: {result[1]}"
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_wrapper_can_unpack_the_original_result(
+    monkeypatch,
+):
+  """A wrapper that calls the original method gets two values back."""
+  original = LLMAsJudge._judge_criterion
+  seen = []
+
+  async def wrapper(self, criterion, trace_text, final_response):
+    score, feedback = await original(
+        self, criterion, trace_text, final_response
+    )
+    seen.append((score, feedback))
+    return score, feedback
+
+  monkeypatch.setattr(LLMAsJudge, "_judge_criterion", wrapper)
+  judge = LLMAsJudge.correctness(threshold=0.0)
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(
+      side_effect=RuntimeError("quota exceeded")
+  )
+  with patch("google.genai.Client", return_value=client):
+    score = await judge.evaluate_session(
+        trace_text="User: hi\nAgent: hello",
+        final_response="hello",
+    )
+
+  assert seen == [(0.0, "quota exceeded")]
+  assert score.scores == {"correctness": 0.0}
+  assert score.passed is False
 
 
 @pytest.mark.asyncio
