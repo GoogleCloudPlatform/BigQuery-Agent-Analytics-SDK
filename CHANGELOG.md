@@ -137,6 +137,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
+  `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
+  function and its CLI. Both now use the deployed job's default. Standard
+  pay-as-you-go serves it from `global`, `us` and `eu`, so change a
+  `GOOGLE_CLOUD_LOCATION` of `us-central1` or pass `--location`. Explicit models
+  work as before.
+
 - **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
   When an LLM judge's reply has no readable score for a criterion,
   `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
