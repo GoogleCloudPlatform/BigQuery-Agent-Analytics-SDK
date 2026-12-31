@@ -19,7 +19,8 @@ listing's README on grafana.com. grafana.com stores &, < and > as HTML escapes
 and then shows those escapes literally inside code spans, so the file avoids
 the three characters. These tests also pin the intro and its standard
 disclaimer and keep the constants, tested versions and query counts in step
-with the export.
+with the export. They also check the supported Grafana range and query counts
+in dashboards/grafana/README.md.
 """
 
 import copy
@@ -42,7 +43,7 @@ GRAFANA_README_LINES = (
 GRAFANA_README_WORDS = " ".join(
     word
     for line in GRAFANA_README_LINES
-    for word in line.removeprefix("> ").split()
+    for word in line.removeprefix("> ").replace("**", "").split()
 )
 GALLERY = json.loads(
     (GALLERY_DIRECTORY / "bqaa-dashboard.gallery.json").read_text(
@@ -147,7 +148,7 @@ def test_readme_pins_the_supported_grafana_range():
       f"- Grafana {', '.join(versions[:-1])} or {versions[-1]}," in README_WORDS
   )
   assert (
-      f"Grafana ≥ {versions[0].removesuffix('+')}** (its"
+      f"Grafana ≥ {versions[0].removesuffix('+')} (its"
       f" `grafanaDependency` also accepts {'/'.join(versions[1:])})"
       in GRAFANA_README_WORDS
   )

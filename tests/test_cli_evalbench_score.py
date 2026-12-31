@@ -402,6 +402,24 @@ def test_exit_code_flag_returns_1_and_emits_fail_lines_on_failure(
   assert 'feedback="Wrong table joined."' in result.output
 
 
+def test_exit_code_flag_names_an_unscored_criterion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  report = _report(1, 2)
+  report.session_scores[1].scores = {}
+  report.session_scores[1].llm_feedback = "No score in the reply."
+  _patch(monkeypatch, report=report)
+
+  result = runner.invoke(app, _BASE_ARGS + ["--exit-code"])
+
+  assert result.exit_code == 1
+  assert (
+      "FAIL session=evalbench-import:job-123:v2:scenario-b"
+      " metric=correctness unscored threshold=0.5"
+      ' feedback="No score in the reply."' in result.output
+  )
+
+
 def test_exit_code_flag_returns_0_when_all_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

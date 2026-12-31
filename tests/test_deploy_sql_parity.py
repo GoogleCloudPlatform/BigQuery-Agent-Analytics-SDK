@@ -50,13 +50,24 @@ _UDF_BLOCK_RE = re.compile(
     r"CREATE OR REPLACE FUNCTION "
     r"`PROJECT\.UDF_DATASET\.(?P<name>bqaa_[a-z0-9_]+)`\(.*?^\"\"\";)$"
 )
+# Comments, string literals and backticked names, read in one pass so that a
+# marker inside one of them does not start another.
+_SQL_OPAQUE_RE = re.compile(
+    r"(?:--|#)[^\r\n]*|/\*.*?\*/"
+    r"""|(?:rb|br|r|b)?(?P<quote>'{3}|"{3}|'|")"""
+    r"(?:\\.|(?!\\|(?P=quote)).)*(?P=quote)"
+    r"|(?P<identifier>`(?:\\.|[^`\\])*`)",
+    re.IGNORECASE | re.DOTALL,
+)
+_UDF_NAME_PART = r"(?:`(?:\\.|[^`\\])*`|[A-Za-z_][A-Za-z0-9_-]*)"
+# The first alternative skips backticked names that are not being declared.
 _UDF_DECLARATION_RE = re.compile(
-    r"(?:^|;)\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
-    r"(?:(?:TEMP|TEMPORARY)\s+)?(?:(?:TABLE|AGGREGATE)\s+)?FUNCTION\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?"
-    r"(?P<name>(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*)"
-    r"(?:\s*\.\s*(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*))*)\s*\(",
-    re.IGNORECASE | re.MULTILINE,
+    r"`(?:\\.|[^`\\])*`"
+    r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:TEMP|TEMPORARY)\s+)?(?:(?:TABLE|AGGREGATE)\s+)?FUNCTION\b\s*"
+    r"(?:\bIF\s+NOT\s+EXISTS\s*)?"
+    rf"(?P<name>{_UDF_NAME_PART}(?:\s*\.\s*{_UDF_NAME_PART})*)\s*\(",
+    re.IGNORECASE | re.DOTALL,
 )
 _OLD_ERROR_PREDICATE_RE = re.compile(
     r"error_message\s+IS\s+NOT\s+NULL", re.IGNORECASE
@@ -751,14 +762,11 @@ def _extract_udf_blocks(sql):
 
 
 def _extract_udf_declarations(sql):
-  code = re.sub(r'(?is)\bAS\s*r?""".*?""";', ";", sql)
-  code = re.sub(r"(?s)/\*.*?\*/", "", code)
-  code = re.sub(r"(?m)--[^\n]*$", "", code)
-  matches = list(_UDF_DECLARATION_RE.finditer(code))
-  assert matches, "No UDF declarations found in deploy/python_udf/register.sql"
+  code = _SQL_OPAQUE_RE.sub(lambda match: match["identifier"] or " ", sql)
   return Counter(
-      match.group("name").replace("`", "").split(".")[-1].lower()
-      for match in matches
+      match["name"].replace("`", "").split(".")[-1].strip()
+      for match in _UDF_DECLARATION_RE.finditer(code)
+      if match["name"]
   )
 
 
@@ -807,6 +815,101 @@ def test_shipped_udfs_match_generated_spec():
 def test_register_sql_declares_each_udf_once():
   declarations = _extract_udf_declarations(_read_required(_REGISTER_SQL))
   assert declarations == Counter({name: 1 for name in UDF_NAMES})
+
+
+_ERROR_UDF_DDL = "CREATE FUNCTION bqaa_is_error_event() AS (TRUE);"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    (
+        pytest.param(
+            "SELECT '; CREATE FUNCTION bqaa_is_error_event(...)';",
+            {},
+            id="declaration-in-string",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT '--'; " + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 2},
+            id="dash-marker-in-string",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT '/*'; " + _ERROR_UDF_DDL + "/* tail */",
+            {"bqaa_is_error_event": 2},
+            id="block-marker-in-string",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT '#'; " + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 2},
+            id="control-hash-marker-in-string",
+        ),
+        pytest.param(
+            "-- comment with a quote '\r" + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 1},
+            id="dash-comment-with-quote-ends-at-cr",
+        ),
+        pytest.param(
+            "# comment with a quote '; CREATE FUNCTION decoy()\r"
+            + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 1},
+            id="hash-comment-with-quote-ends-at-cr",
+        ),
+        pytest.param(
+            'CREATE FUNCTION body() AS Br"""'
+            'print("x"); CREATE FUNCTION bqaa_is_error_event()'
+            "\nprint('y')"
+            '""";' + _ERROR_UDF_DDL,
+            {"body": 1, "bqaa_is_error_event": 1},
+            id="triple-quoted-body",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL
+            + r"""SELECT r"escaped \"; CREATE FUNCTION fake()";""",
+            {"bqaa_is_error_event": 1},
+            id="raw-string-escaped-quote",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + r"SELECT b'it\'; CREATE FUNCTION fake()';",
+            {"bqaa_is_error_event": 1},
+            id="bytes-literal-escaped-quote",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT `x; CREATE FUNCTION fake()`;",
+            {"bqaa_is_error_event": 1},
+            id="semicolon-in-backticks",
+        ),
+        pytest.param(
+            r"CREATE FUNCTION `P\`Q` . `D` . `Name`() AS (1);",
+            {"Name": 1},
+            id="escaped-backtick",
+        ),
+        pytest.param(
+            "CREATE FUNCTION `P.D.Name`() AS (1);"
+            "CREATE FUNCTION `P` . `D` . `Name`() AS (2);"
+            "CREATE FUNCTION P . D . name() AS (3);",
+            {"Name": 2, "name": 1},
+            id="mixed-case-and-spaced-dots",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "BEGIN " + _ERROR_UDF_DDL + " END;",
+            {"bqaa_is_error_event": 2},
+            id="declaration-in-begin-block",
+        ),
+        pytest.param(
+            "CREATE FUNCTION/* note */`Name`() AS (1);"
+            "CREATE FUNCTION my-project.d.other() AS (2);",
+            {"Name": 1, "other": 1},
+            id="comment-before-name-and-dashed-project",
+        ),
+        pytest.param(
+            "/* outer /* ' */" + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 1},
+            id="control-block-comments-do-not-nest",
+        ),
+    ),
+)
+def test_extract_udf_declarations(sql, expected):
+  assert _extract_udf_declarations(sql) == Counter(expected)
 
 
 @pytest.mark.parametrize("source_index", (0, 1), ids=("shipped", "generated"))
