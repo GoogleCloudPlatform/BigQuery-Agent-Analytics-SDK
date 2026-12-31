@@ -97,14 +97,51 @@ def _is_cut_off(text: str, error: json.JSONDecodeError) -> bool:
   return False
 
 
+# Accepts raw control characters such as newlines inside strings. Those make
+# the text invalid JSON, so the strict decoder stops at the first one, but a
+# judge can still write them; this decoder reads on to see whether the value
+# was cut off.
+_LENIENT_DECODER = json.JSONDecoder(strict=False)
+
+
 def _is_cut_off_at(text: str, start: int) -> bool:
-  """Tells whether the JSON value starting at ``start`` is cut off."""
+  """Tells whether the JSON value starting at ``start`` is cut off.
+
+  Raw control characters inside strings are read through, so a value that
+  holds one is still checked to its end. A value that can't be decoded at
+  all (an integer past Python's digit limit, or nesting too deep) counts as
+  cut off too, so the caller doesn't fall back to one element of it.
+  """
   try:
-    json.JSONDecoder().raw_decode(text, start)
+    _LENIENT_DECODER.raw_decode(text, start)
   except json.JSONDecodeError as e:
     return _is_cut_off(text, e)
   except (ValueError, RecursionError):
+    return True
+  return False
+
+
+def _is_cut_off_on_recheck(
+    stripped: str,
+    before_fence: Optional[str],
+    bracket: int,
+    error: json.JSONDecodeError,
+) -> bool:
+  """Checks again, in two cases, whether the array at ``bracket`` is cut off.
+
+  The strict decode of ``stripped`` can stop before the real end of the
+  reply: at a raw control character inside a string, or at a closing fence
+  that comes after the cut. In those cases the array is decoded again,
+  without the fence and reading through control characters. Any other error
+  sits well before the fence, and decoding again would only repeat it.
+  """
+  control_character = error.msg.startswith("Invalid control character")
+  if before_fence is not None:
+    if control_character or error.pos >= len(before_fence) - _MAX_PARTIAL_TAIL:
+      return _is_cut_off_at(before_fence, bracket)
     return False
+  if control_character:
+    return _is_cut_off_at(stripped, bracket)
   return False
 
 
@@ -156,8 +193,8 @@ def _parse_json_from_text(text: str) -> Optional[Any]:
     try:
       result, end = decoder.raw_decode(stripped, bracket)
     except json.JSONDecodeError as e:
-      if _is_cut_off(stripped, e) or (
-          before_fence is not None and _is_cut_off_at(before_fence, bracket)
+      if _is_cut_off(stripped, e) or _is_cut_off_on_recheck(
+          stripped, before_fence, bracket, e
       ):
         # The array was cut off before it closed, as in '[{"a": 1}, {"b":'
         # or '[{"a": 1}, {"b": tru'.
