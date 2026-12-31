@@ -167,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which runs one query per criterion, could miss a criterion for a session and
   fail it. All three now take the newest sessions first, with `session_id` as
   the tiebreaker, as `list_traces` and `evaluate_categorical` do.
+- **`LLMAsJudge` sees what the agent's tools returned** — through
+  `Client.evaluate`, the judge's transcript showed a tool call as an empty
+  line (`TOOL_COMPLETED: `), so the hallucination and correctness judges could
+  not check an answer against the tool results their prompts mention. The
+  `AI.GENERATE` and `ML.GENERATE_TEXT` queries read only
+  `content.text_summary`, which also left out model replies and remote (A2A)
+  agents' replies. They now add those, and a tool event's name, arguments and
+  result as JSON. The Gemini API fallback builds the same transcript; it used
+  to cut every message at 120 characters. Judge prompts get longer, so token
+  use rises with the size of the tool results.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every

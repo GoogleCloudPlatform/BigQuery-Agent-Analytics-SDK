@@ -452,6 +452,20 @@ _JUDGE_FINAL_RESPONSES = _final_response_sql(
     "`{project}.{dataset}.{table}`", "{where}"
 )
 
+# One event's text in the judge's transcript: the message, the model's or a
+# remote agent's reply, or a tool event's name, arguments and result as JSON.
+_JUDGE_EVENT_TEXT_SQL = """\
+COALESCE(
+          JSON_VALUE(content, '$.text_summary'),
+          JSON_VALUE(content, '$.response'),
+          JSON_VALUE(content, '$.artifacts[0].parts[0].text'),
+          CASE
+            WHEN JSON_VALUE(content, '$.tool') IS NOT NULL
+              THEN TO_JSON_STRING(content)
+          END,
+          ''
+        )"""
+
 _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE = (
     """\
 WITH """
@@ -463,9 +477,9 @@ session_traces AS (
     STRING_AGG(
       CONCAT(
         event_type, ': ',
-        COALESCE(
-          JSON_VALUE(content, '$.text_summary'), ''
-        )
+        """
+    + _JUDGE_EVENT_TEXT_SQL
+    + """
       ),
       '\\n' ORDER BY timestamp
     ) AS trace_text,
@@ -661,9 +675,9 @@ session_traces AS (
     STRING_AGG(
       CONCAT(
         event_type, ': ',
-        COALESCE(
-          JSON_VALUE(content, '$.text_summary'), ''
-        )
+        """
+    + _JUDGE_EVENT_TEXT_SQL
+    + """
       ),
       '\\n' ORDER BY timestamp
     ) AS trace_text,

@@ -73,6 +73,7 @@ from .categorical_evaluator import _build_evaluation_inputs_parameter
 from .categorical_evaluator import _CategoricalEvaluationInput
 from .categorical_evaluator import _normalize_categorical_evaluation_inputs
 from .categorical_evaluator import _spans_to_categorical_transcript
+from .categorical_evaluator import _trace_content_text
 from .categorical_evaluator import _validated_context_mapping
 from .categorical_evaluator import build_ai_classify_query
 from .categorical_evaluator import build_ai_generate_query
@@ -130,6 +131,7 @@ from .system_evaluator import SystemEvaluator
 from .trace import _is_unaddressable_label_key
 from .trace import _jsonpath_member_segment
 from .trace import _row_event_type
+from .trace import _unwrap_text_field
 from .trace import AmbiguousSessionError
 from .trace import ResolvedTraceSelector
 from .trace import Span
@@ -838,6 +840,23 @@ class ErrorHistoryResult:
   max_bytes_billed: int
   summary: str
   error: Optional[str] = None
+
+
+def _judge_event_text(span: Span) -> str:
+  """One span's text in the Gemini API judge's transcript.
+
+  Reads the content the way the BigQuery judges' SQL does, so a tool event
+  keeps its arguments and result. ``Span.summary`` is for display: it is
+  empty for a tool event and cuts everything at 120 characters. It is only
+  the fallback, for content that has none of the fields below.
+  """
+  if span.error_message:
+    return span.error_message
+  content = span.content if isinstance(span.content, Mapping) else {}
+  text = _trace_content_text({**content, "tool": None})
+  if not text and content.get("tool") is not None:
+    text = json.dumps(content, ensure_ascii=False, default=str)
+  return _unwrap_text_field(text) or span.summary
 
 
 def _judge_score(value: Any) -> Optional[float]:
@@ -3445,7 +3464,7 @@ class Client:
     async def evaluate_trace(trace):
       trace_lines = []
       for span in trace.spans:
-        trace_lines.append(f"{span.event_type}: {span.summary}")
+        trace_lines.append(f"{span.event_type}: {_judge_event_text(span)}")
       trace_text = "\n".join(trace_lines)
       final = trace.final_response or ""
 
