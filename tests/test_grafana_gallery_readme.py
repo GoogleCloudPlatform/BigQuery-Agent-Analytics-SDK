@@ -141,7 +141,7 @@ def test_readme_pins_the_supported_grafana_range():
   pin = re.search(r'^PLUGIN_VERSION = "([^"]+)"', runner, re.M).group(1)
   # This guards the documented range and pin. Offline we cannot verify the
   # plugin's grafanaDependency.
-  assert pin == "3.3.1", "Recheck the listing README against grafanaDependency"
+  assert pin == "3.3.1", "Recheck both READMEs against grafanaDependency"
   versions = ["11.6.11+", "12.0.10+", "12.1.7+", "12.2.5+"]
   assert (
       f"- Grafana {', '.join(versions[:-1])} or {versions[-1]}," in README_WORDS
