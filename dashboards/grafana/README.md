@@ -468,9 +468,10 @@ new revision.
 on grafana.com. Edit it here, and paste it into the listing's README with each
 revision upload instead of editing the listing on the website.
 [`tests/test_grafana_gallery_readme.py`](../../tests/test_grafana_gallery_readme.py)
-keeps its constants, tested versions and query counts in step with the export,
-and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
-`&lt;` and `&gt;`.
+keeps its constants, tested versions and query counts in step with the export.
+It also checks the documented Grafana range in both READMEs and flags changes
+to the `PLUGIN_VERSION` pin in `run_local.py`. It keeps out `&`, `<` and `>`,
+which grafana.com shows as literal `&amp;`, `&lt;` and `&gt;`.
 
 A new grafana.com listing takes its name, and the slug in its URL, from the
 dashboard title at the first upload. Renaming the listing later does not change
