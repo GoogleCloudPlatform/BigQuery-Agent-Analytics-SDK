@@ -37,6 +37,7 @@ and fail on any difference that the export does not explain:
 """
 
 import collections
+import copy
 import json
 import pathlib
 import re
@@ -51,7 +52,11 @@ DASHBOARD = json.loads(DASHBOARD_PATH.read_text(encoding="utf-8"))
 GALLERY_TEXT = GALLERY_PATH.read_text(encoding="utf-8")
 GALLERY = json.loads(GALLERY_TEXT)
 BIGQUERY_PLUGIN = "grafana-bigquery-datasource"
-BUILT_IN_UIDS = {"-- Dashboard --", "-- Grafana --"}
+DATASOURCE_TYPES = {
+    "${datasource}": BIGQUERY_PLUGIN,
+    "-- Dashboard --": "datasource",
+    "-- Grafana --": "grafana",
+}
 # The exporter names and labels the input after the exporting data source, so
 # anything else would publish that instance's data source name.
 DATASOURCE_INPUT = {
@@ -234,15 +239,45 @@ def _datasource_refs(node):
       ref = node["datasource"]
       assert isinstance(ref, dict), f"expected a datasource object: {ref!r}"
       uid = ref.get("uid")
-      assert isinstance(uid, str) and (
-          uid == "${datasource}" or uid in BUILT_IN_UIDS
+      assert (
+          isinstance(uid, str) and uid in DATASOURCE_TYPES
       ), f"invalid datasource uid: {uid!r}"
+      expected = DATASOURCE_TYPES[uid]
+      kind = ref.get("type")
+      assert isinstance(kind, str) and kind == expected, (
+          f"invalid datasource type for uid {uid!r}: "
+          f"expected {expected!r}, got {kind!r}"
+      )
       yield uid
     for value in node.values():
       yield from _datasource_refs(value)
   elif isinstance(node, list):
     for value in node:
       yield from _datasource_refs(value)
+
+
+def _runtime_datasource_refs(dashboard):
+  """Requires data sources on runtime entries and checks every reference."""
+  for _, panel in _walk(dashboard["panels"]):
+    panel_id = panel["id"]
+    if "targets" in panel:
+      assert "datasource" in panel, f"missing datasource on panel {panel_id}"
+    for index, target in enumerate(panel.get("targets", [])):
+      assert (
+          "datasource" in target
+      ), f"missing datasource on panel {panel_id} target {index}"
+  for variable in dashboard["templating"]["list"]:
+    if variable["type"] == "query":
+      assert (
+          "datasource" in variable
+      ), f"missing datasource on query variable {variable['name']!r}"
+  for index, annotation in enumerate(
+      dashboard.get("annotations", {}).get("list", [])
+  ):
+    assert (
+        "datasource" in annotation
+    ), f"missing datasource on annotation {index}"
+  yield from _datasource_refs(dashboard)
 
 
 def _footer_migrated(source, gallery):
@@ -481,7 +516,7 @@ def test_diff_compares_leaf_types(source, gallery, kind):
         ("${datasource}", None),
         ({}, None),
         ({"uid": "other"}, None),
-        ({"uid": "${datasource}"}, "${datasource}"),
+        ({"uid": "${datasource}", "type": BIGQUERY_PLUGIN}, "${datasource}"),
     ],
     ids=["null", "string", "missing-uid", "unknown-uid", "valid"],
 )
@@ -495,8 +530,82 @@ def test_datasource_refs_require_an_object_with_an_allowed_uid(ref, uid):
 
 
 def test_gallery_keeps_every_runtime_datasource_reference():
-  gallery = collections.Counter(_datasource_refs(GALLERY))
-  assert gallery == collections.Counter(_datasource_refs(DASHBOARD))
+  gallery = collections.Counter(_runtime_datasource_refs(GALLERY))
+  assert gallery == collections.Counter(_runtime_datasource_refs(DASHBOARD))
+
+
+@pytest.mark.parametrize(
+    "dashboard", [DASHBOARD, GALLERY], ids=["source", "gallery"]
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(("panels", 1), id="panel"),
+        pytest.param(("panels", 1, "targets", 0), id="target"),
+        pytest.param(("panels", 0, "panels", 0), id="nested-panel"),
+        pytest.param(
+            ("panels", 0, "panels", 0, "targets", 0), id="nested-target"
+        ),
+        pytest.param(("annotations", "list", 0), id="annotation"),
+    ],
+)
+def test_runtime_datasource_refs_reject_missing_datasource(dashboard, path):
+  dashboard = copy.deepcopy(dashboard)
+  # Move a panel into the first row and collapse it.
+  row = dashboard["panels"][0]
+  row["collapsed"] = True
+  row["panels"] = [dashboard["panels"].pop()]
+  entry = dashboard
+  for key in path:
+    entry = entry[key]
+  del entry["datasource"]
+  with pytest.raises(AssertionError, match="missing datasource"):
+    list(_runtime_datasource_refs(dashboard))
+
+
+@pytest.mark.parametrize(
+    "dashboard", [DASHBOARD, GALLERY], ids=["source", "gallery"]
+)
+def test_runtime_datasource_refs_reject_missing_agent_datasource(dashboard):
+  dashboard = copy.deepcopy(dashboard)
+  del _variables(dashboard)["agent"]["datasource"]
+  with pytest.raises(
+      AssertionError, match="missing datasource on query variable 'agent'"
+  ):
+    list(_runtime_datasource_refs(dashboard))
+
+
+def test_runtime_datasource_refs_allow_text_panel_without_datasource():
+  dashboard = {
+      "panels": [{"id": 1, "type": "text"}],
+      "templating": {"list": []},
+  }
+  assert list(_runtime_datasource_refs(dashboard)) == []
+
+
+@pytest.mark.parametrize(
+    "dashboard", [DASHBOARD, GALLERY], ids=["source", "gallery"]
+)
+@pytest.mark.parametrize(
+    "kind", [None, "wrong", 42], ids=["missing", "wrong", "int"]
+)
+@pytest.mark.parametrize(
+    "uid", DATASOURCE_TYPES, ids=["bigquery", "dashboard", "grafana"]
+)
+def test_runtime_datasource_refs_reject_invalid_type(dashboard, kind, uid):
+  dashboard = copy.deepcopy(dashboard)
+  refs = [
+      dashboard["panels"][1]["datasource"],
+      dashboard["panels"][2]["datasource"],
+      dashboard["annotations"]["list"][0]["datasource"],
+  ]
+  (ref,) = [ref for ref in refs if ref["uid"] == uid]
+  if kind is None:
+    del ref["type"]
+  else:
+    ref["type"] = kind
+  with pytest.raises(AssertionError, match="invalid datasource type"):
+    list(_runtime_datasource_refs(dashboard))
 
 
 def test_gallery_holds_no_urls_credentials_or_hosts():
