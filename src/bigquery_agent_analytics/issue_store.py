@@ -723,9 +723,13 @@ WHERE issue_id = @issue_id
 # is any failure if the check has no time, since nothing says that it saw it.
 # And so is one that was diagnosed after a check that did not find it: the
 # session was looked at again, and the check of that look was not recorded.
-# ``check_finished`` keeps the versions of such a check in the comparison. It
-# goes by the time of the check's session, not by that of the failure: the two
-# can lie on different sides of the baseline's start.
+# A check that did not finish stays pending, though, if that failure is from an
+# earlier period than its session: a later failure may still be undiagnosed.
+#
+# ``check_finished`` keeps the versions of a finished check in the comparison,
+# also if a newer diagnosis replaced its result. It goes by the time of the
+# check's session, not by that of the failure: the two can lie on different
+# sides of the baseline's start.
 _CHECK_ISSUE_SQL = f"""\
 {_RANKED_CTES},
 ranked_checks AS (
@@ -791,6 +795,13 @@ kinds AS (
     CASE
       WHEN has_issue AND (session_time IS NULL OR failure_time > session_time)
       THEN 'not_checked'
+      WHEN has_issue
+        AND result = 'not_finished'
+        AND (
+          failure_time < @baseline_start
+          OR (failure_time < @deployed_at AND session_time >= @deployed_at)
+        )
+      THEN 'not_finished'
       WHEN has_issue AND result != 'failed_clear' AND diagnosed_at > checked_at
       THEN 'not_checked'
       WHEN result = 'passed' THEN 'other'

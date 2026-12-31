@@ -4799,6 +4799,47 @@ class TestCheckIssue:
         _period(20, 5, unchecked_sessions=1),
     )
 
+  @pytest.mark.parametrize(
+      ("after", "failed"),
+      [
+          (True, DEPLOYED - HOUR),
+          (True, DEPLOYED - timedelta(days=60)),
+          (False, DEPLOYED - timedelta(days=60)),
+      ],
+  )
+  def test_an_earlier_failure_does_not_hide_an_unfinished_check(
+      self, bq, client, april, after, failed
+  ):
+    """The session failed twice, and the first failure is diagnosed first."""
+    now = DEPLOYED + timedelta(days=1)
+    first = _run_of("again", 1, "not_finished", after=after, checked_at=now)
+    _record(client, _baseline(), _run_of("new", 20, after=True), first)
+    pending = check_issue(client, april, "april")
+    unfinished = pending.after if after else pending.before
+    assert unfinished.unfinished_sessions == 1
+    assert pending.reasons == (("checks_not_finished",) if after else ())
+
+    second = _run_of(
+        "again", 1, "failed_clear", after=after, checked_at=now + HOUR
+    )
+    record_diagnoses(client, _diagnosed(second))
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_evidence`"
+        " SET failure_time = ? WHERE session_id = 'again0'",
+        (_micros(failed),),
+    )
+    assert check_issue(client, april, "april") == pending
+
+    # The later failure is diagnosed too.
+    third = _run_of(
+        "again", 1, "failed_clear", after=after, checked_at=now + 2 * HOUR
+    )
+    record_diagnoses(client, _diagnosed(third))
+    found = check_issue(client, april, "april")
+    counted = found.after if after else found.before
+    assert (counted.unfinished_sessions, counted.unchecked_sessions) == (0, 1)
+    assert found.answer == ("still_happening" if after else "stopped")
+
   @pytest.mark.parametrize("after", [False, True])
   def test_a_failure_before_the_baseline_does_not_hide_a_changed_check(
       self, bq, client, april, after

@@ -650,7 +650,10 @@ Stopped after a fix does not mean stopped by it.
   When `undiagnosed_sessions` in `before` isn't 0, record those diagnoses
   before you rely on `stopped`.
 - **Before or after.** A session with the issue counts by the time it failed, any
-  other by its `session_time`. One without a time is in neither period. If
+  other by its `session_time`. One without a time is in neither period. A
+  `not_finished` check of a session that ended since the deployment stays
+  unfinished when only a failure from before it is diagnosed: a later one may
+  still be missing. If
   the fix reached users step by step, take the time at which it had reached all
   of them as `deployed_at`: failures in the old version would count against it.
 - **Several fixes.** `after` has no end, so a later fix is part of it. Check the
