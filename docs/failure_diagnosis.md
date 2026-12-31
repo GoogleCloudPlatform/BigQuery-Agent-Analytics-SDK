@@ -594,7 +594,9 @@ with `record_fix`. It writes nothing.
 **Record both the check and the diagnosis of a failed session**, with
 `record_checked_sessions` and `record_diagnoses`. With the check alone, the
 session is checked but affects no issue. With the diagnosis alone, it is not
-counted. If you diagnose a session again, record both again.
+counted. If you diagnose a session again, record both again. These are two
+writes, and a comparison that runs between them mixes the new record with the
+old one, so run it after both.
 
 In this made-up example, 50 sessions were checked in the week before the
 deployment and 100 in the week after:
@@ -608,8 +610,8 @@ print(result.summary())
 
 ```text
 Issues after the fix in 'support-2026-03-02'
-Before: from 2026-02-23T09:30:00+00:00 until before 2026-03-02T09:30:00+00:00, 50 checked, 2 unclear, 0 not finished
-After: from 2026-03-02T09:30:00+00:00 until before 2026-03-09T09:30:00+00:00, 100 checked, 3 unclear, 0 not finished
+Before: from 2026-02-23T09:30:00+00:00 until before 2026-03-02T09:30:00+00:00, 50 checked (0 failed without a matching issue), 2 unclear, 0 excluded, 0 not finished
+After: from 2026-03-02T09:30:00+00:00 until before 2026-03-09T09:30:00+00:00, 100 checked (0 failed without a matching issue), 3 unclear, 0 excluded, 0 not finished
 fixed: Fetch gives up: 10 of 50 (20.0%) -> 0 of 100 (0.0%), -20.00 points
 worse: Search finds nothing: 1 of 50 (2.0%) -> 6 of 100 (6.0%), +4.00 points
 not_worse: Order tool times out: 2 of 50 (4.0%) -> 4 of 100 (4.0%), +0.00 points
@@ -626,7 +628,9 @@ The affected sessions fell from 13 to 10, and still one issue grew.
 | `not_worse` | everything else |
 
 The two limits are starting values and have not been tested on real traffic.
-With 20 sessions, a single one is five points.
+With 20 sessions, a single one is five points. The fixed issue never gets a
+mark, but its line says when a period has fewer than `min_sessions` checked
+sessions.
 
 - **Periods.** Seven days on each side (`window_days`). If less time has
   passed since the deployment, both periods are that short.
@@ -640,8 +644,8 @@ With 20 sessions, a single one is five points.
   blames, or of the run's last row if it blames none. The second can be later
   than the failure itself, so the number can be too low.
 - **Rates.** Out of the sessions whose newest check is `passed` or
-  `failed_clear`. All others are in no rate. The numbers of `failed_unclear`
-  and `not_finished` are shown for each period. A new kind of failure
+  `failed_clear`. All others are in no rate. The numbers of `failed_unclear`,
+  `excluded` and `not_finished` are shown for each period. A new kind of failure
   often shows up as unclear first. Many unfinished checks can make every rate
   look better than it is.
 - **What `new` can miss.** Only a session's newest diagnosis counts. If a
@@ -649,18 +653,23 @@ With 20 sessions, a single one is five points.
   it, the earlier failure is not counted, so an old issue can be marked `new`.
   The same happens if the earlier failures were never recorded, or if the
   newest check of those sessions is not `failed_clear`.
+- **Diagnoses without a check.** They are in no count, but they can stop an
+  issue from being `new`. There is no check to take a `session_time` from, so
+  the failure time decides whether the session is an earlier one.
 - **Which issues.** All issues of the same root agent, also those marked
-  `not_an_issue`. A clear failure that has no issue yet is in the checked
-  sessions but in no line.
+  `not_an_issue`. A clear failure that is in none of them is in the checked
+  sessions but in no issue's line. `unmatched_sessions` gives their number for
+  each period. It includes sessions whose diagnosis was not recorded or is no
+  longer `matchable`.
 - **Order.** The fixed issue first, then the largest increase. Equal changes
   are sorted by issue ID.
 - **Periods that can't be compared.** If `rules_version`, `judge_id`,
   `taxonomy_version` or `sdk_version` is not the same for all finished checks
   of both periods, the result names it in `changed_versions` and gives no
   marks. The versions are those of the recorded checks, excluded sessions
-  included. An unnamed `rules_version` or `sdk_version` differs from a named
-  one. To compare anyway, check and diagnose the sessions of both periods again
-  with one setup.
+  included, and of the newest diagnosis of each clear failure. An unnamed
+  `rules_version` or `sdk_version` differs from a named one. To compare anyway,
+  check and diagnose the sessions of both periods again with one setup.
 
 ## Rank issues by business result
 

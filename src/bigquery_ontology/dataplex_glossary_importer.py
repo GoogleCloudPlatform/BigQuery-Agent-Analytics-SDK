@@ -30,8 +30,8 @@ deterministic, SKOS-aligned ``ontology.yaml``. The module has two layers:
   resource name is rejected) before listing anything, and fails instead
   of emitting a partial ontology when a list page reports unreachable
   locations or can't be read, a category or term response pager's pages
-  end with a non-empty page token, or a lookup fails, reports invalid
-  or incomplete pagination, or finds more links than allowed.
+  end with a non-empty string page token, or a lookup fails, reports
+  invalid or incomplete pagination, or finds more links than allowed.
 
 Mapping:
 
@@ -237,9 +237,9 @@ class CatalogServiceClientProtocol(Protocol):
   no links; ``None`` fails the import as an unreadable page.
   A response-page token fails the lookup if set to a non-string value
   or if it repeats. At pager exhaustion, a non-empty string token on
-  the final page fails the lookup. If the pager yielded no pages, the
-  check instead rejects only a non-empty string token on the pager
-  itself.
+  the final page fails the lookup. If the pager yields no pages, its
+  own token fails the lookup if it is a non-empty string or a
+  non-string value other than ``None``.
   """
 
   def lookup_entry_links(self, request: Any = None, **kwargs: Any) -> Any:
@@ -1561,6 +1561,24 @@ def _check_pager_token(operation: str, pager: Any) -> None:
     _raise_unfinished_pager(operation)
 
 
+def _response_page_items(
+    operation: str, page: Any, items_attr: str
+) -> Iterable[Any]:
+  """Read the collection in a response page's item field."""
+  if not hasattr(page, items_attr):
+    raise DataplexImportError(
+        f"Dataplex {operation} returned an unexpected page object "
+        f"without {items_attr!r}; refusing to emit a partial ontology."
+    )
+  try:
+    return _plain_page_items(operation, getattr(page, items_attr))
+  except DataplexImportError:
+    raise DataplexImportError(
+        f"Dataplex {operation} returned a page whose {items_attr!r} is not "
+        "a collection of items; refusing to emit a partial ontology."
+    ) from None
+
+
 def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   """Read every item of a list call, refusing partial results.
 
@@ -1572,10 +1590,10 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   kept by google.api_core as an object or decoded JSON mapping, is checked
   too. The pages are read as such responses when the result exposes
   response fields itself, as a GAPIC pager does, or its first page has
-  ``items_attr`` or ``unreachable_locations``: then
-  a page without ``items_attr`` is an error, never an empty page. A
-  result without ``pages`` is read item by item, and one whose pages are
-  plain collections of items is read page by page.
+  ``items_attr`` or ``unreachable_locations``: then ``items_attr`` must
+  be present and hold a collection. A result without ``pages`` is read
+  item by item, and one whose pages are plain collections of items is
+  read page by page.
 
   ``pages`` is iterated once. The first page, read to tell the two shapes
   apart, is kept and read with the rest of the same iterator, so no page
@@ -1588,9 +1606,10 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
 
   Raises:
       DataplexImportError: A page reports unreachable locations, a
-          response page lacks ``items_attr``, a plain page is not a
-          collection of items, or a non-empty string token remains on the
-          final page, its raw response, or the pager after iteration.
+          response page lacks a collection in ``items_attr``, a plain
+          page is not a collection of items, or a non-empty string token
+          remains on the final page, its raw response, or the pager after
+          iteration.
   """
   pages_attr = getattr(pager, "pages", _NO_PAGES)
   if pages_attr is _NO_PAGES:
@@ -1627,13 +1646,8 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
     _check_reachable(operation, page)
     if plain:
       items.extend(_plain_page_items(operation, page))
-    elif not hasattr(page, items_attr):
-      raise DataplexImportError(
-          f"Dataplex {operation} returned an unexpected page object "
-          f"without {items_attr!r}; refusing to emit a partial ontology."
-      )
     else:
-      items.extend(getattr(page, items_attr) or ())
+      items.extend(_response_page_items(operation, page, items_attr))
     next_page = next(pages, _NO_PAGE)
     if next_page is _NO_PAGE:
       break
@@ -1642,25 +1656,6 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
     _raise_unfinished_pager(operation)
   _check_pager_token(operation, pager)
   return items
-
-
-def _page_entry_links(page: Any) -> Iterable[Any]:
-  """The ``entry_links`` of one ``LookupEntryLinksResponse`` page."""
-  if not hasattr(page, "entry_links"):
-    raise DataplexImportError(
-        "Dataplex LookupEntryLinks returned an unexpected page object "
-        "without 'entry_links'; refusing to emit a partial ontology."
-    )
-  # Passed as it is: a falsy value that isn't a collection (``None``,
-  # ``0``, ``""``) is an unreadable page, not an empty one. An empty
-  # repeated field is still an iterable, so real pages read as before.
-  try:
-    return _plain_page_items("LookupEntryLinks", page.entry_links)
-  except DataplexImportError:
-    raise DataplexImportError(
-        "Dataplex LookupEntryLinks returned a page whose 'entry_links' is "
-        "not a collection of items; refusing to emit a partial ontology."
-    ) from None
 
 
 def _next_page_token(page: Any, tokens: set[str]) -> str:
@@ -1711,13 +1706,14 @@ def _entry_link_pages(
   its links are read: a token that repeats fails the lookup before it is
   requested again (a pager would follow it forever), and before the
   repeated links could be mistaken for more links than the limit.
+  When a pager yields no pages, its own token is checked instead.
 
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
           ``entry_links`` or its ``entry_links`` is not a collection of
-          links, a page token repeats or is set but isn't a string, a
-          non-empty string token remains on the final page (or on the
-          pager itself if it yields no pages), or the result is not a
+          links, a page token repeats, a token on a page or empty pager
+          is set but isn't a string, a non-empty string token remains
+          on the final page or empty pager, or the result is not a
           collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
@@ -1736,23 +1732,18 @@ def _entry_link_pages(
     for page in pages:
       saw_page = True
       token = _next_page_token(page, tokens)
-      yield _page_entry_links(page)
+      yield _response_page_items("LookupEntryLinks", page, "entry_links")
     if not saw_page:
-      # No page to read a token from: check the pager's own token, as
-      # list pagers do.
-      _check_pager_token("LookupEntryLinks", result)
+      token = _next_page_token(result, tokens)
     if token:
-      raise DataplexImportError(
-          "Dataplex LookupEntryLinks pager ended with a non-empty next "
-          "page token; refusing to emit a partial ontology."
-      )
+      _raise_unfinished_pager("LookupEntryLinks")
     return
   if not hasattr(result, "entry_links"):
     yield _plain_page_items("LookupEntryLinks", result)
     return
   while True:
     token = _next_page_token(result, tokens)
-    yield _page_entry_links(result)
+    yield _response_page_items("LookupEntryLinks", result, "entry_links")
     if not token:
       return
     result = client.lookup_entry_links(request={**request, "page_token": token})

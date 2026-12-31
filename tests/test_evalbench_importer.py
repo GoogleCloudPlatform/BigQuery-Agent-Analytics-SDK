@@ -3352,6 +3352,116 @@ def test_materialize_policy_change_on_the_same_version_rerenders_the_view() -> (
   assert _full_pin(fake)["policy"]["missing_score_fails"] is False
 
 
+@pytest.mark.parametrize(
+    ("error_message", "lock_conflict"),
+    [
+        pytest.param(
+            _CONCURRENT_UPDATE_ERROR.format(
+                lock_table="analytics-project.bqaa.evalbench_import_lock"
+            ),
+            True,
+            id="transaction-abort",
+        ),
+        pytest.param(
+            "400 Concurrent conflicting update to DML transaction conflict",
+            True,
+            id="dml-conflict",
+        ),
+        pytest.param("403 permission denied", False, id="permission-denied"),
+    ],
+)
+def test_materialize_reports_failed_view_policy_update(
+    error_message: str, lock_conflict: bool
+) -> None:
+  fake = _FakeWriteClient()
+  run = _scored_run()
+  run.materialize(**_TARGET, import_version="v1", bq_client=fake)
+  generation = _generation(fake)
+  original_view = fake.store.views[_VIEW_REF]
+
+  error = RuntimeError(error_message)
+  reimport = _FakeWriteClient(store=fake.store, transaction_error=error)
+  policy = EvalScorePolicy({"goal_completion": 0.5})
+  with pytest.raises(ValueError) as info:
+    run.materialize(
+        **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+    )
+
+  prefix = (
+      "EvalBench job 'job-123' import_version 'v1' is published (status"
+      " 'unchanged') but the failed_sessions view"
+      f" {_VIEW_REF!r} could not be created or updated:"
+  )
+  if lock_conflict:
+    assert str(info.value) == (
+        f"{prefix} BigQuery cancelled the policy update"
+        " because a concurrent import or sync claimed the import lock"
+        " ('analytics-project.bqaa.evalbench_import_lock') first; this"
+        " call did not change the view policy. Re-run materialize() to retry"
+        " the policy update"
+    )
+    assert info.value.__cause__.__cause__ is error
+  else:
+    assert str(info.value) == (
+        f"{prefix} {error_message}. Re-run materialize() to retry the policy"
+        " update"
+    )
+    assert info.value.__cause__ is error
+  (script,) = _transaction_queries(reimport)
+  assert "SET view_policy = @view_policy" in script
+  assert _row(fake, "v1")["view_policy"] is None
+  assert _generation(fake) == generation
+  assert fake.store.views[_VIEW_REF] == original_view
+  assert not _view_writes(reimport)
+
+  reimport.transaction_error = None
+  result = run.materialize(
+      **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+  )
+  assert result.status == "unchanged"
+  assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
+  assert _generation(fake) != generation
+  assert _full_pin(fake)["generation_id"] == _generation(fake)
+  assert "0.5 AS min_score" in fake.store.views[_VIEW_REF]
+
+
+def test_materialize_reports_concurrent_view_failure_after_policy_update() -> (
+    None
+):
+  fake = _FakeWriteClient()
+  run = _scored_run()
+  run.materialize(**_TARGET, import_version="v1", bq_client=fake)
+  original_view = fake.store.views[_VIEW_REF]
+
+  error = RuntimeError(_CONCURRENT_UPDATE_ERROR.format(lock_table=_VIEW_REF))
+  reimport = _FakeWriteClient(store=fake.store, view_error=error)
+  policy = EvalScorePolicy({"goal_completion": 0.5})
+  with pytest.raises(
+      ValueError, match="is published .status 'unchanged'."
+  ) as info:
+    run.materialize(
+        **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+    )
+
+  assert str(info.value).endswith(
+      "Re-run materialize() to retry the view; the import itself then reports"
+      " 'unchanged'"
+  )
+  assert info.value.__cause__ is error
+  assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
+  generation = _generation(fake)
+  assert fake.store.views[_VIEW_REF] == original_view
+
+  reimport.view_error = None
+  result = run.materialize(
+      **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+  )
+  assert result.status == "unchanged"
+  assert _generation(fake) == generation
+  assert _full_pin(fake)["generation_id"] == generation
+  assert "0.5 AS min_score" in fake.store.views[_VIEW_REF]
+
+
 def test_materialize_same_job_create_race_keeps_the_newer_pin() -> None:
   """Two first imports of one job: the loser of the create race must not
   overwrite the winner's newer pin, and both must report success."""

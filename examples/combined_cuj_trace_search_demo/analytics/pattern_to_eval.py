@@ -688,11 +688,11 @@ def compute_eval_cost_cascade(
     l1_fraction = 0.40
     l1_avg_input_tokens = 128.0
 
-  # Uniform reference pricing (per 1M tokens) across all arms:
+  # Illustrative reference pricing per 1M tokens (not a published price list):
   # Frontier baseline judge (Arm 1: $3.00 in / $15.00 out).
-  # Compact verifier model across Arms 2, 3, and 4: $0.30 in / $2.50 out
-  # (gemini-4-hydrogen pricing; savings between Arms 2->3->4 come purely from
-  # fewer escalated turns and lower thinking_level="LOW" output token budgets).
+  # Compact judge across Arms 2, 3, and 4: $0.30 in / $2.50 out. Arm 1 -> Arm 2
+  # changes both token budgets and unit prices. Savings between Arms 2->3->4
+  # come from fewer escalated turns and smaller output token budgets.
   # Layer 1 prefill router rate: $0.36 / 1M input tokens (0 output tokens) is an
   # illustrative assumed estimate (not a published billing list price).
   # Arm 4 models expanded L0 rules / router caching halving L1 invocations
@@ -820,7 +820,7 @@ def compute_eval_cost_cascade(
       },
       {
           "arm_id": "arm_2_scoped_s3_trim",
-          "name": "Arm 2: Turn Scope + Deterministic S3 Trim (Modeled)",
+          "name": "Arm 2: Turn Scope + S3 Trim + Compact Judge (Modeled)",
           "estimation_mode": "MODELED_PROJECTION",
           "levers_applied": [
               "1_code_first",
