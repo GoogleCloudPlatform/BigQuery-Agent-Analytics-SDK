@@ -137,6 +137,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fence inside a multiline string no longer cuts a fenced JSON reply
+  short (#1201)** — in a reply that starts with a fence, such as
+  ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
+  `strip_markdown_fences` reads strings only within a line, so it took the
+  fence inside the note for the closing one and the array looked cut off.
+  `_parse_json_from_text` now reads such a reply again with strings running
+  across lines, and uses that reading only when it is one complete JSON
+  value, so the reply gives what the same JSON gives without the fences.
+  A reply cut off inside a string still returns `None`.
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more
@@ -144,8 +153,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects the raw newline and decoding stopped there instead of at the cut.
   `_parse_json_from_text` now reads through raw control characters when
   checking whether an array was cut off, so these replies return `None` too.
-  A complete array with a raw newline is read as before. A fenced reply after
-  prose also no longer decodes each failed bracket twice.
+  A complete array with a raw newline is read as before, unless reading
+  through it reaches an integer past Python's digit limit or nesting too
+  deep to decode, which now returns `None` too. A fenced reply after prose
+  also no longer decodes each failed bracket twice.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
