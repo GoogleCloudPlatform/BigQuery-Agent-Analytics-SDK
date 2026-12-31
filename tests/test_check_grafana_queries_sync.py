@@ -364,6 +364,70 @@ def test_interpolation_only_in_a_comment_is_not_a_use(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
+@pytest.mark.parametrize("formatter", ["json", "sqlstring"])
+@pytest.mark.parametrize(
+    "omit_all_value", [True, False], ids=["absent", "null"]
+)
+def test_referenced_include_all_variable_requires_all_value(
+    main_dashboard_copy, formatter, omit_all_value, capsys
+):
+  dashboard_path, _ = main_dashboard_copy
+  filename = "errors_over_time.sql"
+  branch = (
+      _json_branch("error_message")
+      if formatter == "json"
+      else _sqlstring_branch("error_message")
+  )
+  _edit_panel_query(
+      main_dashboard_copy,
+      filename,
+      lambda query: query.replace(_json_branch("agent"), branch),
+  )
+  dashboard = _read_dashboard(dashboard_path)
+  variable = {"name": "error_message", "type": "custom", "includeAll": True}
+  if not omit_all_value:
+    variable["allValue"] = None
+  dashboard["templating"]["list"].append(variable)
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 1
+  assert capsys.readouterr().err.splitlines() == [
+      "ERROR: template variable error_message with includeAll enabled "
+      f"must set allValue for canonical query {filename}"
+  ]
+
+
+def test_all_value_is_optional_without_include_all(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  agent["includeAll"] = False
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
+def test_all_value_is_optional_for_comment_only_use(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  _edit_panel_query(
+      main_dashboard_copy,
+      "errors_over_time.sql",
+      lambda query: query + "\n-- ${extra_filter:json}\n",
+  )
+  dashboard = _read_dashboard(dashboard_path)
+  dashboard["templating"]["list"].append(
+      {"name": "extra_filter", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
 def test_each_use_needs_an_all_branch(main_dashboard_copy, capsys):
   filename = "tool_errors.sql"
   branch = _json_branch("agent")
@@ -420,6 +484,7 @@ def test_sentinel_half_must_use_the_same_variable(main_dashboard_copy, capsys):
       if variable["name"] == "user_id"
   )
   user_id["allValue"] = None
+  user_id["includeAll"] = False
   _write_dashboard(dashboard_path, dashboard)
 
   assert check.check_main_dashboard() == 1
