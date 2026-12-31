@@ -17,8 +17,10 @@
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import json
 import logging
 import re
+import sqlite3
 from unittest.mock import call
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -48,6 +50,120 @@ def _load_job_with_count(output_rows):
 
   job.result.side_effect = finish_load
   return job
+
+
+class _SqliteDecisionTables:
+  """Runs the decision tables' publish SQL against sqlite.
+
+  A stand-in for BigQuery that applies the real DELETE and INSERT
+  statements, so a test can check which stored rows survive a rebuild.
+  *replies* maps span_id to what AI.GENERATE returns for it: the
+  decisions_json text, or a dict of row fields such as ``status``. A list
+  of ``(span_id, reply)`` pairs gives several rows for one span.
+  """
+
+  _TABLES = {
+      "decision_points": (
+          "decision_id, session_id, span_id, decision_type, description"
+      ),
+      "candidates": (
+          "candidate_id, decision_id, session_id, name, score, status,"
+          " rejection_rationale"
+      ),
+      "made_decision_edges": "edge_id, span_id, decision_id, created_at",
+      "candidate_edges": (
+          "edge_id, decision_id, candidate_id, edge_type,"
+          " rejection_rationale, created_at"
+      ),
+  }
+
+  def __init__(self):
+    self.db = sqlite3.connect(":memory:")
+    # SQLite before 3.44, as on the CI runners, has no built-in CONCAT.
+    if sqlite3.sqlite_version_info < (3, 44, 0):
+      self.db.create_function(
+          "CONCAT",
+          -1,
+          lambda *parts: "".join(str(p) for p in parts if p is not None),
+      )
+    for table, columns in self._TABLES.items():
+      self.db.execute(f"CREATE TABLE {table} ({columns})")
+    self.replies = {}
+    # Raised by the extraction query when set, as for a timeout.
+    self.extraction_error = None
+    self.client = MagicMock()
+    self.client.query.side_effect = self._query
+    self.client.load_table_from_json.side_effect = self._load
+
+  def rows(self, table, column):
+    return sorted(
+        r[0] for r in self.db.execute(f"SELECT {column} FROM {table}")
+    )
+
+  def _load(self, rows, staging_ref, job_config):
+    name = staging_ref.split(".")[-1]
+    columns = [f.name for f in job_config.schema]
+    self.db.execute(f"CREATE TABLE {name} ({', '.join(columns)})")
+    self.db.executemany(
+        f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})",
+        [[row[c] for c in columns] for row in rows],
+    )
+    return _load_job_with_count(len(rows))
+
+  def _query(self, sql, job_config=None):
+    job = MagicMock()
+    job.result.return_value = []
+    is_extraction = "decisions_json" in sql or (
+        "AS payload_text" in sql and "HITL_CONFIRMATION_REQUEST" in sql
+    )
+    if self.extraction_error is not None and is_extraction:
+      raise self.extraction_error
+    if "decisions_json" in sql:
+      replies = self.replies
+      if isinstance(replies, dict):
+        replies = list(replies.items())
+      job.result.return_value = [
+          {
+              "span_id": span,
+              "session_id": "sess-1",
+              **(raw if isinstance(raw, dict) else {"decisions_json": raw}),
+          }
+          for span, raw in replies
+      ]
+    elif sql.startswith("BEGIN TRANSACTION") and "decision" in sql:
+      params = {}
+      for p in job_config.query_parameters:
+        if p.name == "keep_spans":
+          params[p.name] = json.dumps(
+              [
+                  [v.struct_values["session_id"], v.struct_values["span_id"]]
+                  for v in p.values
+              ]
+          )
+        else:
+          params[p.name] = json.dumps(p.values)
+      body = sql.split("BEGIN\n", 1)[1].split("\n  COMMIT TRANSACTION;")[0]
+      for statement in body.split(";\n  "):
+        self.db.execute(self._to_sqlite(statement.rstrip(";")), params)
+    return job
+
+  @staticmethod
+  def _to_sqlite(sql):
+    sql = re.sub(r"`[^`]*\.([^`.]+)`", r"\1", sql)
+    sql = re.sub(r"(DELETE FROM \w+) (\w+)\n", r"\1 AS \2\n", sql)
+    sql = sql.replace(
+        "UNNEST(@keep_spans) k",
+        "(SELECT json_extract(value, '$[0]') AS session_id,"
+        " json_extract(value, '$[1]') AS span_id"
+        " FROM json_each(:keep_spans)) k",
+    )
+    sql = sql.replace(
+        "UNNEST(@session_ids)", "(SELECT value FROM json_each(:session_ids))"
+    )
+    # Older SQLite versions lack IS NOT DISTINCT FROM.
+    # SQLite IS is the equivalent null-safe comparison.
+    sql = sql.replace("IS NOT DISTINCT FROM", "IS")
+    return sql.replace("CURRENT_TIMESTAMP()", "CURRENT_TIMESTAMP")
 
 
 def _assert_staging_dropped(client):
@@ -1751,6 +1867,39 @@ class TestDecisionSemantics:
     assert candidates[1].status == "DROPPED"
     assert candidates[1].rejection_rationale == "Budget constraint"
 
+  def test_get_candidates_for_decision_null_score(self):
+    """A null score (a nullable FLOAT64 column) doesn't lose every row."""
+    mock_client = MagicMock()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        {
+            "candidate_id": "c-1",
+            "decision_id": "dp-1",
+            "session_id": "sess-1",
+            "name": "Athletes 18-35",
+            "score": None,
+            "status": "SELECTED",
+            "rejection_rationale": None,
+        },
+        {
+            "candidate_id": "c-2",
+            "decision_id": "dp-1",
+            "session_id": "sess-1",
+            "name": "Fitness Enthusiasts",
+            "score": 0.78,
+            "status": "DROPPED",
+            "rejection_rationale": "Budget constraint",
+        },
+    ]
+    mock_client.query.return_value = mock_job
+    mgr = self._make_manager(mock_client)
+
+    candidates = mgr.get_candidates_for_decision("dp-1")
+    assert [(c.candidate_id, c.score) for c in candidates] == [
+        ("c-1", 0.0),
+        ("c-2", 0.78),
+    ]
+
   def test_get_candidates_for_decision_failure(self):
     mock_client = MagicMock()
     mock_client.query.side_effect = Exception("BQ error")
@@ -1861,7 +2010,11 @@ class TestDecisionSemantics:
     assert "decisions ARRAY<STRUCT<" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert "candidates ARRAY<STRUCT<" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert "TO_JSON_STRING(" in _EXTRACT_DECISION_POINTS_AI_QUERY
-    assert ").decisions" in _EXTRACT_DECISION_POINTS_AI_QUERY
+    assert "TO_JSON_STRING(gen.decisions) AS decisions_json" in (
+        _EXTRACT_DECISION_POINTS_AI_QUERY
+    )
+    # A failed row comes back with `status` set and empty `decisions`.
+    assert "gen.status AS status" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert "model_params => JSON" in _EXTRACT_DECISION_POINTS_AI_QUERY
     assert '"temperature": 0.0' in _EXTRACT_DECISION_POINTS_AI_QUERY
     for field in (
@@ -1896,6 +2049,7 @@ class TestDecisionSemantics:
     dps, cands = mgr.extract_decision_points(["sess-1"])
     assert dps == []
     assert cands == []
+    assert dps.extraction_failed is False
 
   def test_extract_decision_points_client_path_returns_stubs(self):
     """use_ai_generate=False returns raw_payload stubs, no candidates."""
@@ -2027,6 +2181,643 @@ class TestDecisionSemantics:
     assert dps == []
     assert cands == []
 
+  @staticmethod
+  def _ai_generate_rows(*decisions_json):
+    """One AI.GENERATE result row per decisions_json, spans s1, s2, ..."""
+    return [
+        {
+            "span_id": f"s{i}",
+            "session_id": "sess-1",
+            "decisions_json": raw,
+        }
+        for i, raw in enumerate(decisions_json, start=1)
+    ]
+
+  @pytest.mark.parametrize(
+      "decisions_json, s2_decision_ids, s2_candidate_ids, s2_failed",
+      [
+          # AI.GENERATE failed for the row: the typed `decisions` is NULL.
+          ("null", [], [], True),
+          ("", [], [], True),
+          (None, [], [], True),
+          # Not a list of decision objects.
+          ("1", [], [], True),
+          ("true", [], [], True),
+          ('"text"', [], [], True),
+          # A list that holds no decision is still a reply.
+          ("[]", [], [], False),
+          ("[null]", [], [], False),
+          ("[1]", [], [], False),
+          # One decision object on its own is read as a list of one.
+          ('{"candidates": [{"name": "B"}]}', ["s2:0"], ["s2:0:c:0"], False),
+          # A bad decision doesn't stop the ones after it, which keep their
+          # position in the id.
+          (
+              '[null, {"candidates": [{"name": "B"}]}]',
+              ["s2:1"],
+              ["s2:1:c:0"],
+              False,
+          ),
+          (
+              '[1, {"candidates": [{"name": "B"}]}]',
+              ["s2:1"],
+              ["s2:1:c:0"],
+              False,
+          ),
+          # A decision with no readable candidates list keeps the decision.
+          ('[{"candidates": null}]', ["s2:0"], [], False),
+          ('[{"candidates": 1}]', ["s2:0"], [], False),
+          ('[{"candidates": "ab"}]', ["s2:0"], [], False),
+          ('[{"candidates": {"name": "B"}}]', ["s2:0"], [], False),
+          # A bad candidate doesn't stop the ones after it either.
+          ('[{"candidates": [null]}]', ["s2:0"], [], False),
+          ('[{"candidates": [1]}]', ["s2:0"], [], False),
+          (
+              '[{"candidates": [null, {"name": "B"}]}]',
+              ["s2:0"],
+              ["s2:0:c:1"],
+              False,
+          ),
+          (
+              '[{"candidates": [1, {"name": "B"}]}]',
+              ["s2:0"],
+              ["s2:0:c:1"],
+              False,
+          ),
+          # Text json.loads can't parse.
+          ("not valid json {{{", [], [], True),
+          pytest.param(
+              '[{"candidates": [{"score": 1%s}]}]' % ("0" * 5000),
+              [],
+              [],
+              True,
+              id="int_over_digit_limit",
+          ),
+          # Python 3.14's parser goes far deeper than the recursion limit
+          # before it raises, so this needs more than a few thousand levels.
+          pytest.param(
+              "[" * 1_000_000 + "]" * 1_000_000,
+              [],
+              [],
+              True,
+              id="deep_nesting",
+          ),
+      ],
+  )
+  def test_extract_decision_points_ai_generate_skips_bad_values(
+      self, decisions_json, s2_decision_ids, s2_candidate_ids, s2_failed
+  ):
+    """A bad value in one row's output doesn't fail the other rows."""
+    import json
+
+    good = json.dumps(
+        [
+            {
+                "decision_type": "audience_selection",
+                "description": "Select target audience",
+                "candidates": [
+                    {
+                        "name": "Athletes 18-35",
+                        "score": 0.91,
+                        "status": "SELECTED",
+                        "rejection_rationale": None,
+                    }
+                ],
+            }
+        ]
+    )
+    mock_client = MagicMock()
+    mock_job = MagicMock()
+    # The good row comes after the bad one too, so skipping the bad row
+    # can't stop the loop.
+    mock_job.result.return_value = self._ai_generate_rows(
+        good, decisions_json, good.replace("Athletes", "Runners")
+    )
+    mock_client.query.return_value = mock_job
+    mgr = self._make_manager(mock_client)
+
+    dps, cands = mgr._extract_decisions_via_ai_generate(["sess-1"])
+
+    assert dps.failed_spans == ([("sess-1", "s2")] if s2_failed else [])
+    assert (dps, cands) == mgr.extract_decision_points(
+        ["sess-1"], use_ai_generate=True
+    )
+    prefix = "sess-1:dp:"
+    assert [dp.decision_id for dp in dps] == [
+        prefix + "s1:0",
+        *(prefix + i for i in s2_decision_ids),
+        prefix + "s3:0",
+    ]
+    assert [c.candidate_id for c in cands] == [
+        prefix + "s1:0:c:0",
+        *(prefix + i for i in s2_candidate_ids),
+        prefix + "s3:0:c:0",
+    ]
+    assert cands[0].name == "Athletes 18-35"
+    assert cands[-1].name == "Runners 18-35"
+
+  def test_extract_decision_points_ai_generate_bad_fields(self):
+    """A null or wrong-typed field gets the same default as a missing one."""
+    candidates = [
+        # (score, status, name, rejection_rationale) as the model gave them.
+        ("null", "null", "null", "null"),
+        ('"high"', "123", "5", "5"),
+        ("[]", '"dropped"', '"A"', '"Lower engagement"'),
+        # Not finite, so the NDJSON load of the candidates can't take it.
+        ('"NaN"', "true", '"B"', "null"),
+        ('"Infinity"', "[]", '"C"', "null"),
+        ("NaN", '"selected"', '"D"', "null"),
+        ("1e400", "null", '"E"', "null"),
+        ("-1e400", "null", '"F"', "null"),
+        # float() of an int this big raises OverflowError.
+        ("1" + "0" * 400, "null", '"G"', "null"),
+        # A bool is not a score.
+        ("true", "null", '"H"', "null"),
+        # Readable scores are kept.
+        ("0.7", "null", '"I"', "null"),
+        ('"0.5"', "null", '"J"', "null"),
+        ("1", "null", '"K"', "null"),
+    ]
+    decisions_json = (
+        '[{"decision_type": null, "description": 7, "candidates": [%s]},'
+        ' {"decision_type": 9, "description": null},'
+        ' {"decision_type": "budget", "description": "Split budget"}]'
+        % ", ".join(
+            '{"score": %s, "status": %s, "name": %s,'
+            ' "rejection_rationale": %s}' % c
+            for c in candidates
+        )
+    )
+    mock_client = MagicMock()
+    mock_job = MagicMock()
+    mock_job.result.return_value = self._ai_generate_rows(decisions_json)
+    mock_client.query.return_value = mock_job
+    mgr = self._make_manager(mock_client)
+
+    dps, cands = mgr.extract_decision_points(["sess-1"], use_ai_generate=True)
+
+    assert [(dp.decision_type, dp.description) for dp in dps] == [
+        ("unknown", ""),
+        ("unknown", ""),
+        ("budget", "Split budget"),
+    ]
+    assert [
+        (c.name, c.score, c.status, c.rejection_rationale) for c in cands
+    ] == [
+        ("", 0.0, "SELECTED", None),
+        ("", 0.0, "SELECTED", None),
+        ("A", 0.0, "DROPPED", "Lower engagement"),
+        ("B", 0.0, "SELECTED", None),
+        ("C", 0.0, "SELECTED", None),
+        ("D", 0.0, "SELECTED", None),
+        ("E", 0.0, "SELECTED", None),
+        ("F", 0.0, "SELECTED", None),
+        ("G", 0.0, "SELECTED", None),
+        ("H", 0.0, "SELECTED", None),
+        ("I", 0.7, "SELECTED", None),
+        ("J", 0.5, "SELECTED", None),
+        ("K", 1.0, "SELECTED", None),
+    ]
+
+  @pytest.mark.parametrize(
+      "second_reply, kept",
+      [
+          # The generation failed, so span A's earlier records stay.
+          ("null", True),
+          ("", True),
+          ("not valid json {{{", True),
+          # A per-row AI.GENERATE failure: `status` is set and the typed
+          # `decisions` array comes back empty.
+          (
+              {
+                  "decisions_json": "[]",
+                  "status": "RESOURCE_EXHAUSTED: quota exceeded",
+              },
+              True,
+          ),
+          # A reply with no decisions replaces them.
+          ("[]", False),
+          ({"decisions_json": "[]", "status": ""}, False),
+          ({"decisions_json": "[]", "status": None}, False),
+          ({"decisions_json": "[]", "status": "  "}, False),
+      ],
+  )
+  def test_rebuild_keeps_decisions_of_a_span_that_failed(
+      self, second_reply, kept, caplog
+  ):
+    """A failed AI.GENERATE row doesn't delete that span's stored rows."""
+
+    def reply(name, status="SELECTED"):
+      return json.dumps(
+          [
+              {
+                  "decision_type": "audience",
+                  "description": name,
+                  "candidates": [
+                      {"name": name, "score": 0.9, "status": status}
+                  ],
+              }
+          ]
+      )
+
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+
+    fake.replies = {"sA": reply("A"), "sB": reply("B")}
+    first = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert first["decision_spans_failed"] == []
+    a_rows = {
+        "decision_points": ["sess-1:dp:sA:0"],
+        "candidates": ["sess-1:dp:sA:0:c:0"],
+        "made_decision_edges": ["sA:MADE_DECISION:sess-1:dp:sA:0"],
+        "candidate_edges": ["sess-1:dp:sA:0:SELECTED:sess-1:dp:sA:0:c:0"],
+    }
+    ids = {
+        "decision_points": "decision_id",
+        "candidates": "candidate_id",
+        "made_decision_edges": "edge_id",
+        "candidate_edges": "edge_id",
+    }
+    for table, rows in a_rows.items():
+      assert set(rows) <= set(fake.rows(table, ids[table]))
+
+    # Span B's decision is replaced by a new one in both cases.
+    fake.replies = {"sA": second_reply, "sB": reply("B2", "DROPPED")}
+    with caplog.at_level(logging.WARNING):
+      second = mgr.build_context_graph(["sess-1"], include_decisions=True)
+
+    assert second["decision_points_stored"] is True
+    assert second["decision_edges_created"] is True
+    assert second["decision_spans_failed"] == (
+        [("sess-1", "sA")] if kept else []
+    )
+    assert ("failed for 1 of 2 rows" in caplog.text) is kept
+    for table, rows in a_rows.items():
+      b_rows = [r.replace("sA", "sB") for r in rows]
+      if table == "candidate_edges":
+        b_rows = [r.replace("SELECTED", "DROPPED") for r in b_rows]
+      assert fake.rows(table, ids[table]) == sorted(
+          (rows if kept else []) + b_rows
+      )
+    assert fake.rows("decision_points", "description") == sorted(
+        (["A"] if kept else []) + ["B2"]
+    )
+
+  def test_store_decision_points_keeps_the_edges_of_kept_spans(self):
+    """Called on its own, the store keeps a kept span's edges too."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    points = [
+        DecisionPoint("dp-a", "sess-1", "sA", "test"),
+        DecisionPoint("dp-b", "sess-1", "sB", "test"),
+        DecisionPoint("dp-c", "sess-2", "sA", "test"),
+    ]
+    candidates = [
+        Candidate("c-a", "dp-a", "sess-1", "A"),
+        Candidate("c-b", "dp-b", "sess-1", "B"),
+        Candidate("c-c", "dp-c", "sess-2", "C"),
+    ]
+    assert mgr.store_decision_points(points, candidates)
+    assert mgr.create_decision_edges(["sess-1", "sess-2"])
+
+    # Span sA failed in sess-1 only; the same span id in sess-2 is replaced.
+    assert mgr.store_decision_points(
+        [
+            DecisionPoint("dp-b2", "sess-1", "sB", "test"),
+            DecisionPoint("dp-c2", "sess-2", "sA", "test"),
+        ],
+        [],
+        keep_spans=[("sess-1", "sA")],
+    )
+
+    assert fake.rows("decision_points", "decision_id") == [
+        "dp-a",
+        "dp-b2",
+        "dp-c2",
+    ]
+    assert fake.rows("candidates", "candidate_id") == ["c-a"]
+    assert fake.rows("made_decision_edges", "decision_id") == ["dp-a"]
+    assert fake.rows("candidate_edges", "candidate_id") == ["c-a"]
+
+  @staticmethod
+  def _one_decision(name, status="SELECTED"):
+    return json.dumps(
+        [
+            {
+                "decision_type": "audience",
+                "description": name,
+                "candidates": [{"name": name, "score": 0.9, "status": status}],
+            }
+        ]
+    )
+
+  _ID_COLUMNS = {
+      "decision_points": "decision_id",
+      "candidates": "candidate_id",
+      "made_decision_edges": "edge_id",
+      "candidate_edges": "edge_id",
+  }
+
+  def _snapshot(self, fake):
+    return {
+        table: fake.rows(table, column)
+        for table, column in self._ID_COLUMNS.items()
+    }
+
+  @pytest.mark.parametrize("failure_first", [False, True])
+  def test_rebuild_keeps_a_span_whose_other_row_failed(self, failure_first):
+    """One failed row of a span keeps the span whole, without duplicates.
+
+    Several events can share a span id. If one of them fails while another
+    succeeds, the span's stored rows are kept and the new partial result is
+    dropped, so the same ids aren't stored twice.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    mgr.build_context_graph(["sess-1"], include_decisions=True)
+    before = self._snapshot(fake)
+
+    a_rows = [
+        ("sA", "null"),
+        ("sA", {"decisions_json": "[]", "status": "DEADLINE_EXCEEDED"}),
+    ]
+    if not failure_first:
+      a_rows.reverse()
+    a_rows.insert(
+        0 if not failure_first else 2, ("sA", self._one_decision("A2"))
+    )
+    fake.replies = [*a_rows, ("sB", self._one_decision("B2"))]
+
+    dps, cands = mgr.extract_decision_points(["sess-1"])
+    assert dps.failed_spans == [("sess-1", "sA")]
+    assert [dp.decision_id for dp in dps] == ["sess-1:dp:sB:0"]
+    assert [c.candidate_id for c in cands] == ["sess-1:dp:sB:0:c:0"]
+
+    result = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert result["decision_spans_failed"] == [("sess-1", "sA")]
+    assert self._snapshot(fake) == before
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+    assert fake.rows("candidates", "name") == ["A", "B2"]
+
+  def test_store_decision_points_leaves_out_rows_of_kept_spans(self):
+    """A caller passing rows for a kept span can't duplicate its ids."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    assert mgr.store_decision_points(
+        [
+            DecisionPoint("dp-a", "sess-1", "sA", "test", "old"),
+            DecisionPoint("dp-b", "sess-1", "sB", "test", "old"),
+        ],
+        [
+            Candidate("c-a", "dp-a", "sess-1", "A"),
+            Candidate("c-b", "dp-b", "sess-1", "B"),
+        ],
+    )
+    assert mgr.create_decision_edges(["sess-1"])
+    before = self._snapshot(fake)
+
+    assert mgr.store_decision_points(
+        [
+            DecisionPoint("dp-a", "sess-1", "sA", "test", "new"),
+            DecisionPoint("dp-a2", "sess-1", "sA", "test", "new"),
+            DecisionPoint("dp-b", "sess-1", "sB", "test", "new"),
+        ],
+        [
+            Candidate("c-a", "dp-a", "sess-1", "A"),
+            Candidate("c-a2", "dp-a2", "sess-1", "A2"),
+            Candidate("c-b", "dp-b", "sess-1", "B"),
+        ],
+        keep_spans=[("sess-1", "sA")],
+    )
+    assert mgr.create_decision_edges(["sess-1"])
+
+    assert self._snapshot(fake) == before
+    assert sorted(
+        fake.db.execute(
+            "SELECT decision_id, description FROM decision_points"
+        ).fetchall()
+    ) == [("dp-a", "old"), ("dp-b", "new")]
+
+  def test_rebuild_keeps_a_failed_span_with_no_span_id(self):
+    """A failed row whose span_id is NULL keeps that span's rows too."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        None: self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    mgr.build_context_graph(["sess-1"], include_decisions=True)
+    before = self._snapshot(fake)
+    null_span = {
+        table: [r for r in rows if "dp:None:" in r]
+        for table, rows in before.items()
+    }
+    assert null_span["decision_points"] == ["sess-1:dp:None:0"]
+    assert null_span["candidates"] == ["sess-1:dp:None:0:c:0"]
+
+    fake.replies = {None: "null", "sB": self._one_decision("B2")}
+    result = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert result["decision_spans_failed"] == [("sess-1", None)]
+    assert self._snapshot(fake) == before
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+
+    # A reply with no decisions clears them.
+    fake.replies = {None: "[]", "sB": self._one_decision("B3")}
+    mgr.build_context_graph(["sess-1"], include_decisions=True)
+    after = self._snapshot(fake)
+    for table, rows in after.items():
+      assert not [r for r in rows if "dp:None:" in r], table
+    assert fake.rows("decision_points", "description") == ["B3"]
+
+  def test_store_decision_points_without_failed_spans_is_unchanged(self):
+    """No failed span: the same deletes and parameters as before."""
+    client = MagicMock()
+    client.load_table_from_json.side_effect = [
+        _load_job_with_count(1) for _ in range(4)
+    ]
+    mgr = self._make_manager(client)
+    points = [DecisionPoint("dp-1", "sess-1", "s1", "test")]
+
+    # A failed span in a session this call doesn't store changes nothing.
+    assert mgr.store_decision_points(points, [])
+    assert mgr.store_decision_points(points, [], keep_spans=[("sess-2", "s1")])
+
+    plain, other_session = [
+        c for c in client.query.call_args_list if "DELETE" in c.args[0]
+    ]
+
+    def without_staging(sql):
+      return re.sub(r"_staging_\w+", "_staging_", sql)
+
+    assert without_staging(plain.args[0]) == without_staging(
+        other_session.args[0]
+    )
+    assert "keep_spans" not in plain.args[0]
+    for c in (plain, other_session):
+      assert [p.name for p in c.kwargs["job_config"].query_parameters] == [
+          "session_ids"
+      ]
+
+  def _extract_and_store(self, mgr, keep_spans=None):
+    """The separate public calls, as in the context graph v3 workflow."""
+    dps, cands = mgr.extract_decision_points(["sess-1"])
+    if keep_spans is None:
+      assert mgr.store_decision_points(dps, cands)
+    else:
+      assert mgr.store_decision_points(dps, cands, keep_spans=keep_spans)
+    assert mgr.create_decision_edges(["sess-1"])
+    return dps
+
+  @pytest.mark.parametrize(
+      "second_reply, kept",
+      [
+          ("null", True),
+          ({"decisions_json": "[]", "status": "RESOURCE_EXHAUSTED"}, True),
+          ("not json", True),
+          ("[]", False),
+      ],
+  )
+  def test_extract_then_store_keeps_a_failed_span(self, second_reply, kept):
+    """Extract, then store the result as is: a failed span keeps its rows.
+
+    The decision-points list carries the failed spans, so
+    ``store_decision_points`` keeps them without being told.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    self._extract_and_store(mgr)
+    before = self._snapshot(fake)
+
+    fake.replies = {"sA": second_reply, "sB": self._one_decision("B2")}
+    dps = self._extract_and_store(mgr)
+
+    assert dps.failed_spans == ([("sess-1", "sA")] if kept else [])
+    assert dps.extraction_failed is False
+    after = self._snapshot(fake)
+    for table, rows in after.items():
+      a_rows = [r for r in before[table] if "sA" in r]
+      assert [r for r in rows if "sA" in r] == (a_rows if kept else []), table
+    assert fake.rows("decision_points", "description") == (
+        ["A", "B2"] if kept else ["B2"]
+    )
+
+  def test_failed_spans_belong_to_the_list_they_came_with(self):
+    """Each extraction's list carries only its own failures.
+
+    A later successful extraction replaces the span, an explicit
+    ``keep_spans`` overrides the list's, and a list built by the caller
+    keeps nothing.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    self._extract_and_store(mgr)
+
+    fake.replies = {"sA": "null", "sB": self._one_decision("B2")}
+    failed = self._extract_and_store(mgr)
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+
+    # The next extraction succeeds for sA, so its list keeps nothing.
+    fake.replies = {
+        "sA": self._one_decision("A3"),
+        "sB": self._one_decision("B3"),
+    }
+    self._extract_and_store(mgr)
+    assert fake.rows("decision_points", "description") == ["A3", "B3"]
+
+    # The earlier list still carries only its own failure.
+    assert failed.failed_spans == [("sess-1", "sA")]
+
+    # keep_spans=[] overrides the failed spans the list carries.
+    fake.replies = {"sA": "null", "sB": self._one_decision("B4")}
+    self._extract_and_store(mgr, keep_spans=[])
+    assert fake.rows("decision_points", "description") == ["B4"]
+
+    # A list the caller builds carries no failed spans.
+    assert mgr.store_decision_points(
+        [DecisionPoint("dp-x", "sess-1", "sB", "test", "X")], []
+    )
+    assert fake.rows("decision_points", "description") == ["X"]
+
+  @pytest.mark.parametrize("use_ai_generate", [True, False])
+  def test_a_failed_extraction_query_replaces_nothing(self, use_ai_generate):
+    """If the whole query fails, nothing is deleted, and the build says so."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    first = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert first["decision_extraction_failed"] is False
+    before = self._snapshot(fake)
+
+    fake.extraction_error = RuntimeError("Timeout")
+    dps, cands = mgr.extract_decision_points(
+        ["sess-1"], use_ai_generate=use_ai_generate
+    )
+    assert (dps, cands) == ([], [])
+    assert dps.extraction_failed is True
+    assert mgr.store_decision_points(dps, cands)
+
+    second = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert second["decision_extraction_failed"] is True
+    assert second["decision_spans_failed"] == []
+    assert "decision_points_stored" not in second
+    assert self._snapshot(fake) == before
+
+  def test_build_works_with_overrides_that_use_the_original_signatures(self):
+    """A subclass with the original two-argument methods still builds.
+
+    ``build_context_graph`` reads the failed spans from the returned list
+    rather than passing extra arguments, so an override written against
+    the earlier signatures neither breaks nor loses a failed span's rows.
+    """
+    calls = []
+
+    class _Manager(ContextGraphManager):
+
+      def extract_decision_points(self, session_ids, use_ai_generate=True):
+        calls.append("extract")
+        return super().extract_decision_points(session_ids, use_ai_generate)
+
+      def store_decision_points(self, decision_points, candidates):
+        calls.append("store")
+        return super().store_decision_points(decision_points, candidates)
+
+    fake = _SqliteDecisionTables()
+    mgr = _Manager(
+        project_id="test-project",
+        dataset_id="test_dataset",
+        table_id="agent_events",
+        client=fake.client,
+    )
+    fake.replies = {
+        "sA": self._one_decision("A"),
+        "sB": self._one_decision("B"),
+    }
+    first = mgr.build_context_graph(["sess-1"], include_decisions=True)
+    assert first["decision_points_stored"] is True
+
+    fake.replies = {"sA": "null", "sB": self._one_decision("B2")}
+    second = mgr.build_context_graph(["sess-1"], include_decisions=True)
+
+    assert calls == ["extract", "store", "extract", "store"]
+    assert second["decision_spans_failed"] == [("sess-1", "sA")]
+    assert second["decision_points_stored"] is True
+    assert fake.rows("decision_points", "description") == ["A", "B2"]
+
   def test_extract_decision_points_failure(self):
     mock_client = MagicMock()
     mock_client.query.side_effect = Exception("BQ error")
@@ -2035,6 +2826,7 @@ class TestDecisionSemantics:
     dps, cands = mgr.extract_decision_points(["sess-1"])
     assert dps == []
     assert cands == []
+    assert dps.extraction_failed is True
 
   @pytest.mark.parametrize("short_load", [False, True])
   def test_store_decision_points_second_stage_failure_preserves_targets(
