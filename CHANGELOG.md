@@ -221,6 +221,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested too deeply to decode. It now returns `None`, like any other reply
   without usable JSON.
 
+- **More judge replies are left unscored instead of failing or passing (#1188)** —
+  on the `ML.GENERATE_TEXT` judge path, a reply with a non-string
+  `justification` (such as `9` or a list) raised and sent the whole batch to
+  the Gemini API fallback. The justification is now kept as text.
+  A score outside 0-10 is left unscored too, as the Gemini API judge
+  treats it as invalid. A session with no score for a
+  criterion now fails even when that criterion's threshold is 0, as long as
+  it has some other score: a reply that put its score under a different key
+  (with one criterion or several), or a criterion left unscored while
+  another was scored. Before, the missing score counted as 0.0 and passed.
+  A session with no score at all, such as when `AI.GENERATE` returns
+  `NULL`, already failed. Each criterion now takes its score only from its
+  own reply: a field in one criterion's reply that names another criterion
+  no longer fills in a missing score or overwrites a real one.
+
 - **A JSON array after prose in a model reply now comes back whole
   (#1194)** — when a reply had text before a JSON array, such as
   `Here are the scores: [{...}, {...}]`, `_parse_json_from_text` returned
