@@ -52,10 +52,13 @@ _AMOUNT = re.compile(
     r"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+(?![0-9])|[0-9]+)"
     r"(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
 )
+_STRING_PREFIX = re.compile(r"(?:^|[\s([{,:=])(?:[rfbu]|[fb]r|r[bf])$")
 _UNIT = re.compile(r"\s*[a-z]+\b")
 _JOINED = re.compile(r"[-/:]\.?[0-9]|[a-z]+[0-9-]|_")
 _DATE_OR_TIME = re.compile(
-    r"(?<![0-9.:/,-])[0-9]+(?:[-/][0-9]+(?:[-/][0-9]+)+|(?::[0-9]+)+)"
+    # A comma can precede a time or separate digits in a ratio (1,000:1).
+    r"(?<![0-9.:/-])(?!(?<=,)[0-9]{3}[:/-])"
+    r"[0-9]+(?:[-/][0-9]+(?:[-/][0-9]+)+|(?::[0-9]+)+)"
     r"(?:\.[0-9]+)?(?:z|[+-][0-9]{2}(?::?[0-9]{2})?)?(?![0-9.:/-])"
 )
 _JSON_ESCAPES = re.compile(r'(?:\\(?:u[0-9a-fA-F]{4}|[bfnrt"/\\]))+')
@@ -205,9 +208,8 @@ def _example(example: EvidenceExample) -> dict[str, str]:
 
 def _literals(
     text: str, *, embedded: int = _EMBEDDED_JSON_DEPTH
-) -> Iterator[str]:
-  """Keep the complete text, plus values in JSON and embedded JSON strings."""
-  yield text
+) -> Iterator[tuple[str, bool]]:
+  """Yield literals and flag JSON whose decoded contents follow separately."""
   # A quote can repeat either 1234.50 from the source or 1234.5 after parsing.
   numbers: set[str] = set()
 
@@ -218,6 +220,7 @@ def _literals(
   try:
     pending = [json.loads(text, parse_float=parse_float)]
   except (ValueError, RecursionError):
+    yield text, False
     # Try complete JSON documents first so pretty-printed arrays and
     # objects stay intact. A stream can also have one record per line.
     if "\n" in text:
@@ -225,13 +228,17 @@ def _literals(
         if line.strip():
           yield from _literals(line, embedded=embedded)
     return
-  yield from numbers
+  yield text, isinstance(pending[0], (list, dict, str))
+  for number in numbers:
+    yield number, False
   while pending:
     value = pending.pop()
     if isinstance(value, dict):
       # Keep customer identifiers in grouped answers, but avoid matching
       # ordinary schema names like "mean" throughout the packet.
-      yield from (key for key in value if not re.fullmatch(r"[A-Za-z_]+", key))
+      for key in value:
+        if not re.fullmatch(r"[A-Za-z_]+", key):
+          yield key, False
       pending.extend(value.values())
     elif isinstance(value, list):
       pending.extend(value)
@@ -248,7 +255,7 @@ def _literals(
     else:
       literal = value if isinstance(value, str) else json.dumps(value)
       if literal != text:
-        yield literal
+        yield literal, False
 
 
 def _forms(value: str) -> set[str]:
@@ -264,10 +271,13 @@ def _forms(value: str) -> set[str]:
   } - {""}
 
 
-def _candidate_forms(text: str) -> Iterator[str]:
+def _candidate_forms(text: str, *, identifier: bool) -> Iterator[str]:
   """Check the original text, decoded JSON values and partial JSON quotes."""
-  for literal in _literals(text):
+  for literal, _ in _literals(text):
     yield _normalized_quote(literal).casefold()
+    if not identifier:
+      for cell, _ in _csv_cells(literal):
+        yield cell
     # A fragment can cut through an embedded JSON string. Check each
     # layer up to the same nesting limit as complete JSON documents.
     for _ in range(_EMBEDDED_JSON_DEPTH + 1):
@@ -303,16 +313,31 @@ def _decimal_prefixes(text: str, start: int, token: str) -> tuple[str, ...]:
   category = unicodedata.category(prefix)
   if prefix in "'\"" or category in ("Pi", "Pf"):
     before = text[start - 3] if start >= 3 else " "
-    # A quoted fraction can have a string prefix, as in r".75,100".
-    end = start + len(token)
-    if end < len(text) and (
-        text[end] in "'\"" or unicodedata.category(text[end]) in ("Pi", "Pf")
+    # A label can end in punctuation ("key:".500) even when another
+    # quote follows the amount. Check the opening delimiter first.
+    opening = {"”": "“", "’": "‘"}.get(prefix, prefix)
+    left = text.rfind(opening, 0, start - 2)
+    if (
+        left >= 0
+        and (
+            left == 0 or text[left - 1].isspace() or text[left - 1] in "([{,:="
+        )
+        and any(c.isalnum() for c in text[left + 1 : start - 2])
     ):
-      return (".",)
-    if before.isalnum() or unicodedata.category(before) == "Pe":
       return ("",)
+    # A string prefix such as r or fr can introduce a quoted fraction.
+    if _STRING_PREFIX.search(text, max(0, start - 5), start - 2):
+      return (".",)
+    kind = unicodedata.category(before)
+    if before.isalnum() or kind.startswith("M") or kind == "Pe":
+      return ("",)
+    if before.isspace() or kind == "Ps" or before in ":,=":
+      return (".",)
+    end = start + len(token)
+    if end < len(text) and text[end] == prefix:
+      return (".",)
     # The quote might close a label ending in punctuation ("A+".500).
-    return (".",) if before.isspace() else (".", "")
+    return (".", "")
   if (
       prefix.isalnum()
       or prefix in "._"
@@ -322,12 +347,12 @@ def _decimal_prefixes(text: str, start: int, token: str) -> tuple[str, ...]:
   ):
     return ("",)
   if category in ("Sc", "So") or (category == "Po" and prefix not in ".,:;"):
-    # A three-digit currency group in ₹.500 is an amount in its own
-    # right. Shorter spellings such as $.50 can also express cents.
+    # Rupee labels such as ₹.500 indicate hundreds. A price like
+    # $.125 can also be a fraction, even with three decimal places.
     if (
-        category == "Sc"
+        prefix in "₹₨"
         and token.isdigit()
-        and len(token) == 3
+        and len(token) >= 3
         and token[0] != "0"
     ):
       return ("",)
@@ -335,10 +360,24 @@ def _decimal_prefixes(text: str, start: int, token: str) -> tuple[str, ...]:
   return (".",)
 
 
+def _group_spelling(token: str) -> str:
+  if "." in token and "e" not in token:
+    return token.rstrip("0").rstrip(".")
+  return token
+
+
 def _amounts(
-    text: str, *, private: bool = False, split_groups: bool = True
-) -> Iterator[Decimal | str]:
-  """Additional matches for amounts embedded in longer values like 42.5 mm."""
+    text: str, *, private: bool = False, previous: str = ""
+) -> Iterator[tuple[Decimal | str, str]]:
+  """Yield each amount and any grouping inferred from adjacent fields.
+
+  For .75,100 the second value is 100, but 75,100 is not evidence of
+  that value. Keep this ambiguity local to that pair of fields.
+  """
+  fraction = (
+      previous[1:] if re.fullmatch(r"\.[1-9][0-9]{0,2}", previous) else ""
+  )
+  following = 0
   if private:
     text = _DATE_OR_TIME.sub(" ", text)
   pos = 0
@@ -356,7 +395,7 @@ def _amounts(
       token = token.rpartition(",")[0]
       pos = start + len(token)
     if token.startswith("0x") or token.count(".") > 1:
-      yield token
+      yield token, ""
       continue
     if private and start and text[start - 1] in string.ascii_letters + "_":
       continue
@@ -367,21 +406,23 @@ def _amounts(
         if private and _JOINED.match(text, pos):
           # The last field may start a range, as in 1,500,100-200.
           token = token.rpartition(",")[0]
-        if "," in token:
-          if "." in token and "e" not in token:
-            token = token.rstrip("0").rstrip(".")
-          yield token
-        if "." not in prefixes:
-          if not private and split_groups:
-            if not _UNIT.match(text, pos):
-              yield from _numbers(token)
-            elif "." in token:
-              yield from _numbers(token.rpartition(",")[2])
+        group = _group_spelling(token)
+        if "," in group:
+          yield group, ""
+        # Two-place prices like $.75,100 can also contain two fields.
+        if "." not in prefixes or len(first) != 2 or "." in token:
+          if not private:
+            # Test for a decimal point before stripping trailing zeroes.
+            # _numbers skips padded tails such as 000 in 5,000.00 mm.
+            fields = group
+            if _UNIT.match(text, pos):
+              fields = group.rpartition(",")[2] if "." in token else ""
+            for field in _numbers(fields):
+              yield field, group
           continue
-        # Keep a private group like ₹.5,100 intact. A two-place price
-        # like $.75,100 can also be cents followed by another field.
-        if private and (len(first) != 2 or "." in token):
-          continue
+      if private and prefixes == (".",):
+        fraction = first
+        following = start + len(first) + 1
       token = first
       pos = start + len(token)
       prefixes = (".",)
@@ -393,24 +434,35 @@ def _amounts(
         continue
       try:
         amount = Decimal(spelling)
-        yield amount if amount.is_finite() else spelling
+        pair = ""
+        if (
+            fraction
+            and start == following
+            and len(token.partition(".")[0]) == 3
+        ):
+          pair = f"{fraction},{_group_spelling(token)}"
+        yield amount if amount.is_finite() else spelling, pair
       except InvalidOperation:
-        yield spelling
+        yield spelling, ""
 
 
-def _csv_cells(text: str) -> set[str]:
-  """Check 101,500 as two values when a CSV header identifies two columns."""
+def _csv_cells(text: str) -> set[tuple[str, str]]:
+  """Return cells and their left neighbors when the header identifies columns."""
   if "\n" not in text or "," not in text:
     return set()
-  cells: set[str] = set()
+  cells: set[tuple[str, str]] = set()
   try:
-    rows = csv.reader(text.splitlines())
+    rows = csv.reader(text.splitlines(keepends=True))
     header = next(rows)
     if len(header) > 1 and all(key.strip().isidentifier() for key in header):
       for row in rows:
         # Keep an irregular row together if the header cannot separate it.
         fields = row if len(row) == len(header) else [",".join(row)]
-        cells.update(_normalized_quote(cell).casefold() for cell in fields)
+        previous = ""
+        for field in fields:
+          cell = _normalized_quote(field).casefold()
+          cells.add((cell, previous))
+          previous = cell
   except csv.Error:
     # Fall back to checking the complete text and each line.
     return set()
@@ -418,10 +470,15 @@ def _csv_cells(text: str) -> set[str]:
 
 
 def _repeats_amount(
-    text: str, amounts: set[Decimal | str], grouped: set[str]
+    text: str,
+    amounts: set[Decimal | str],
+    grouped: set[str],
+    pairs: dict[Decimal | str, set[str]],
 ) -> bool:
-  for value in _amounts(text):
-    if value in amounts:
+  for value, group in _amounts(text):
+    # Only discount a split if every occurrence of this private value
+    # came from exactly those adjacent fields (e.g. .75,100 vs 75,100).
+    if value in amounts or (value in pairs and pairs[value] != {group}):
       return True
     # Match a known comma-delimited spelling inside a longer list
     # without generating every possible grouping of the row.
@@ -473,7 +530,7 @@ def _withhold_repetitions(
   private: set[str] = set()
   amounts: set[Decimal | str] = set()
   cells: set[str] = set()
-  whole_amounts: set[Decimal | str] = set()
+  pairs: dict[Decimal | str, set[str]] = {}
   incomplete = False
   for item in examples:
     if item.identity.user_id:
@@ -483,24 +540,30 @@ def _withhold_repetitions(
         # Missing text (including JSON members) could recur in any example.
         incomplete = True
       for text in _values(item.dossier, section):
-        columns = _csv_cells(text)
-        # A field after a leading-dot fraction is an independent amount.
-        # Match 100 in ".75,100" against 100, but not a piece of 75,100.
-        separate = re.search(r"(?<![0-9])\.[0-9]+,[0-9]", text)
-        target = whole_amounts if separate else amounts
-        for literal in _literals(text):
-          for part in {literal, *literal.splitlines()}:
-            # Always retain the complete literal. An amount found inside
-            # a label or timestamp cannot stand in for the original text.
+        csv_lines: set[str] = set()
+        for literal, encoded in _literals(text):
+          parts = {literal, *literal.splitlines()}
+          for part in parts:
+            # Preserve all literal checks, including the original rows.
             private.update(_forms(part))
-            if not columns:
-              target.update(
-                  _amounts(_normalized_quote(part).casefold(), private=True)
-              )
-        for cell in columns:
-          target.update(_amounts(cell, private=True))
-        if not separate:
-          cells.update(columns)
+          # Look for amounts in decoded fields, so the n of an escaped
+          # newline cannot become a label in front of .75,500.
+          if encoded or literal in csv_lines:
+            continue
+          columns = _csv_cells(literal)
+          if columns:
+            csv_lines.update(literal.splitlines())
+          sources = columns or {
+              (_normalized_quote(part).casefold(), "") for part in parts
+          }
+          for field, previous in sources:
+            for value, pair in _amounts(field, private=True, previous=previous):
+              if pair:
+                pairs.setdefault(value, set()).add(pair)
+              else:
+                amounts.add(value)
+                if columns:
+                  cells.add(field)
   if not (users or private or incomplete):
     return
   grouped = {f",{n}," for n in amounts if isinstance(n, str) and "," in n}
@@ -537,17 +600,10 @@ def _withhold_repetitions(
           )
           or (
               not identifier
-              and amounts
-              and _repeats_amount(part, amounts, grouped)
+              and (amounts or pairs)
+              and _repeats_amount(part, amounts, grouped, pairs)
           )
-          or (
-              not identifier
-              and whole_amounts
-              and not whole_amounts.isdisjoint(
-                  _amounts(part, split_groups=False)
-              )
-          )
-          for part in _candidate_forms(value)
+          for part in _candidate_forms(value, identifier=identifier)
       ):
         fields[key] = "withheld"
         if "omitted" in fields:

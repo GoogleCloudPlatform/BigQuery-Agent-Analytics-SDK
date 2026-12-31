@@ -248,14 +248,15 @@ can match. Exponent signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles
 `0012.50` and leading-dot fractions such as `.50`. Grouping remains
 significant. A private `1,234.50` matches `1,234.5`, while `1234567`
-does not match `1,234,567`. In a CSV with a header, the check compares
-amounts in each cell separately. For example, the two values in
-`.75,100` do not imply an amount of `75,100`.
+does not match `1,234,567`. For CSV with a header, the check compares
+amounts in each cell, including quoted cells spanning multiple lines
+and CSV inside JSON strings. The fields in `.75,100` can match `0.75`
+and `100` in a list without implying an amount of `75,100`.
 
-Punctuation can be ambiguous. The extra check treats `रु.500` and
-`₹.500` as 500 and keeps the group in a private `₹.5,100` intact.
-A two-place price such as `$.75,100` can also be cents followed by
-another field, so both readings are checked.
+Punctuation can be ambiguous. The check treats `रु.500` and `₹.500`
+as 500 and keeps the group in `₹.5,100` intact. It also checks
+`$.125` as a fraction. A two-place price such as `$.75,100` can be
+cents followed by another field, so both readings are checked.
 The check does not normalize Unicode signs. It follows up to two embedded
 JSON layers in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
