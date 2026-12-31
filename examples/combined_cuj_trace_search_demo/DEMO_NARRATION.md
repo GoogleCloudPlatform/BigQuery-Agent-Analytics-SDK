@@ -1,4 +1,6 @@
-# Combined CUJ Demo Narration & 1080p@24fps Video Screenplay
+# Video Script: Search Agent Traces and Build Regression Evals
+
+This file is a script for recording a demo video. To learn or run the demo, start with [`README.md`](README.md).
 
 **Audience:** Engineering leaders, platform architects, and AI observability teams evaluating BigQuery as a unified warehouse for agent trace search, cost-aware evaluation, and regression suite generation.
 
@@ -48,7 +50,7 @@
 
 ### `s05` — Modeled 8-Lever Eval Cost Cascade (`2:30–3:10`)
 **Action:** Click `#tab-cost-cascade`, toggle checkboxes in `#lever-toggles` (`zoom_scale: 1.15`).
-> "Eval cost is a design choice, not a fixed tax. Parameterized from our live `S1` and `S3` byte counts and observed `60%`/`40%` `L0`/`L1` split under uniform `$0.30` input and `$2.50` output per-million judge pricing (assuming an illustrative `$0.36/1M` Decisions prefill rate and Arm 4 expanded `L0` rules / router caching halving `L1` invocations at `0.5x`), stacking code prefilters, turn scoping, `S3` trimming, decision routing, `thinking_level="LOW"`, and top-K cascade escalation projects a `99.65%` cost drop—from `$16.69` (`3,764,125` tokens) per thousand evals in Arm 1 down to `$0.52` (`401,375` tokens) in Arm 2, `$0.22` (`238,756` tokens) in Arm 3, and `$0.06` (`87,926` tokens) in Arm 4."
+> "Eval cost is a design choice, not a fixed tax. We model it from our live `S1` and `S3` byte counts and the observed split: rules routed 60% of queries and a model routed 40%. All prices are illustrative, per million tokens. Arm 1 uses a frontier judge at $3.00 in and $15.00 out. Arms 2 through 4 use a compact judge at $0.30 in and $2.50 out. We also assume $0.36 for router input, and that Arm 4 halves the router calls. Switching to the compact judge and stacking code prefilters, turn scoping, `S3` trimming, decision routing, `thinking_level="LOW"`, and top-K cascade escalation projects a 99.65% cost drop—from $16.69 (3,764,125 tokens) per thousand evals in Arm 1 down to $0.52 (401,375 tokens) in Arm 2, $0.22 (238,756 tokens) in Arm 3, and $0.06 (87,926 tokens) in Arm 4."
 
 ### `s06` & `s07` — Pattern Discovery & `EvalSuite` Export (`3:10–4:00`)
 **Action:** Click `#tab-patterns-eval`, inspect the 4 discovered cohorts, then click `#export-eval-btn` (`zoom_scale: 1.10`).
