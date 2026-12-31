@@ -137,6 +137,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A cut-off JSON array is caught when a string in it has a raw newline
+  (#1229 follow-up)** — a judge reply such as
+  `[{"score": 9}, {"note": "line one` followed by a raw line break and more
+  text, then cut off, was still read as its first object, because strict JSON
+  rejects the raw newline and decoding stopped there instead of at the cut.
+  `_parse_json_from_text` now reads through raw control characters when
+  checking whether an array was cut off, so these replies return `None` too.
+  A complete array with a raw newline is read as before. A fenced reply after
+  prose also no longer decodes each failed bracket twice.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
