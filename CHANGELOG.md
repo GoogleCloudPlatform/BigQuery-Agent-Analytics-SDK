@@ -151,6 +151,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `add_criterion()` no longer appends to the caller's list. The `add_criterion` docstring also says the judge's score is expected on a 0-10
   scale and is divided by 10 before it is compared with `threshold`.
 
+- **A null in one row's decision extraction no longer fails the whole run
+  (#1225)** — `ContextGraphManager.extract_decision_points` (the
+  `AI.GENERATE` path, and so `build_context_graph(include_decisions=True)`)
+  raised on a row whose typed output held a null: `decisions` (which
+  `AI.GENERATE` returns when that row fails), a null decision or candidate, a
+  null `candidates` list, or a null `score` or `status`. One such row lost the
+  decision points of every row and stopped the pipeline before the property
+  graph was created. The same happened for a wrong-typed value (a number where
+  a decision, candidate or `candidates` list belongs) and for text `json.loads`
+  can't parse, such as an integer longer than Python's digit limit. Now such a
+  row or entry is skipped, and the entries after it keep their position in the
+  ids. A null or wrong-typed `decision_type`, `description`, `name`, `status`
+  or `rejection_rationale` gets the same default as a missing one. A `score`
+  that is null, unreadable, a bool, `NaN` or infinite becomes `0.0`; a
+  non-finite score used to reach the newline-delimited JSON load of the
+  candidates table and fail it for the whole batch.
+  `get_candidates_for_decision` (and so `export_audit_trail`) reads a null
+  `score` as `0.0` too, instead of returning no candidates.
+  A rebuild no longer deletes the stored decisions of a span whose extraction
+  failed, since that's often a rate limit or a timeout. A failure is a row
+  where `AI.GENERATE` set `status` (it then returns an empty `decisions`
+  array, so the query now reads `status` too), returned null, or gave a reply
+  that is empty or can't be parsed. Those decisions, their candidates and
+  their edges are kept, while the rest of the session is replaced as before.
+  A span that returns `[]` with no `status` still clears its old decisions
+  when another span of its session produced a decision; a session where no
+  span produced one isn't replaced at all, as before.
+  When several events share a span and one of them fails, the span is kept
+  whole rather than mixing in the others' new rows under the same ids, and
+  `store_decision_points` likewise leaves out supplied rows of a kept span.
+  `build_context_graph` lists the failed spans under `decision_spans_failed`
+  and logs one warning with their count, and reports a failed extraction
+  query as `decision_extraction_failed`. The decision-points list that
+  `extract_decision_points` returns carries the failed spans
+  (`failed_spans`, plus `extraction_failed` when the whole query failed), so
+  passing it straight to `store_decision_points` keeps them too;
+  `store_decision_points` also takes the spans to keep as `keep_spans`.
+  `extract_decision_points` keeps its signature, and `build_context_graph`
+  calls both methods with their original arguments, so subclasses that
+  override them still work.
+
 - **`summarize_old_context` picks the recent memories by timestamp (#1190)**.
   It kept the end of the list, so with the newest-first episodes of
   `get_session_context` it kept the oldest ones and summarized the most
