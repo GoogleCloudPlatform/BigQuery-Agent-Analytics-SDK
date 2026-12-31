@@ -2216,10 +2216,7 @@ def _sync_failed_sessions_view(
     if updating_policy:
       advice = "Re-run materialize() to retry the policy update"
     else:
-      advice = (
-          "Re-run materialize() to retry the view; the import itself then"
-          " reports 'unchanged'"
-      )
+      advice = "Re-run materialize() to retry the view"
     raise ValueError(
         f"EvalBench job {job_id!r} import_version {import_version!r} is"
         f" published (status {status!r}) but the failed_sessions view"

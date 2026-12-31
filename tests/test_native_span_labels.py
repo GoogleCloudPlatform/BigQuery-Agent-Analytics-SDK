@@ -784,8 +784,7 @@ def test_concurrent_same_pin_syncs_cannot_duplicate_rows(
       f" import into {dataset_ref!r} claimed the import lock ({lock_ref!r})"
       " first; this call did not change the span rows. The pinned view"
       " exposes span rows only for the manifest generation they were"
-      " synchronized under; re-run materialize() to retry the sync (the"
-      " import itself then reports 'unchanged')"
+      " synchronized under; re-run materialize() to retry the sync"
   )
   cause = caught.value.__cause__.__cause__
   assert isinstance(cause, RuntimeError)

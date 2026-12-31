@@ -1157,8 +1157,7 @@ class NativeAgentEventsRun(EvalBenchRun):
           f" published (status {status!r}) but its span labels could not be"
           f" synchronized: {exc}. The pinned view exposes span rows only"
           " for the manifest generation they were synchronized under;"
-          " re-run materialize() to retry the sync (the import itself"
-          " then reports 'unchanged')"
+          " re-run materialize() to retry the sync"
       ) from exc
 
   def _publish_span_labels(
