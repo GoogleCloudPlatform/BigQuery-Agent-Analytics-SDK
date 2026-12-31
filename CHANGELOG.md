@@ -150,6 +150,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   criterion is now checked against its own threshold, so one that passed no
   longer gets a FAIL line next to the criterion that failed, and a failing
   one shows `threshold=...`.
+- **A context graph rebuild clears decisions a session no longer has, and keeps
+  a kept span's candidates unique (#1242, #1201)** — when the decision
+  extraction read rows for a session but they now give no decisions (every
+  span returned `[]`), `build_context_graph(include_decisions=True)` used to
+  skip the store, or leave that session out of it when another session had
+  decisions, so its old decision points, candidates and edges stayed. The list
+  `extract_decision_points` returns now also carries `sessions_read`, the
+  sessions the query returned rows for, and `store_decision_points` replaces
+  those sessions even with no new rows. Spans whose extraction failed are still
+  kept, a session the query returned no rows for (for example, expired traces)
+  keeps its decisions, and a failed query replaces nothing. Lists you build
+  or filter yourself behave as before: changing the returned list in place
+  clears `sessions_read`, and it isn't used when you pass `keep_spans`. Separately, when `keep_spans` is in use, a
+  supplied candidate whose decision is one of the kept decisions is no longer
+  inserted next to the stored copy, even when that decision isn't among the
+  supplied points, so the candidate and its edge stay unique.
 
 - **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
   `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
