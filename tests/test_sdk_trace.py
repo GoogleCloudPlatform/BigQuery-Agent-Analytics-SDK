@@ -2401,6 +2401,14 @@ class TestTraceFilter:
     assert where == "TRUE"
     assert len(params) == 1  # trace_limit
 
+  def test_event_types_match_literally(self):
+    where, params = TraceFilter(event_types=["", "UNKNOWN"]).to_sql_conditions()
+    assert where == "event_type IN UNNEST(@event_types)"
+    assert next(p for p in params if p.name == "event_types").values == [
+        "",
+        "UNKNOWN",
+    ]
+
   def test_time_range_filter(self):
     filt = TraceFilter(
         start_time=datetime(2024, 1, 1, tzinfo=timezone.utc),

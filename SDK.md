@@ -819,6 +819,15 @@ print(f"Response match: {result.scores.get('response_match')}")
 print(f"Step efficiency: {result.scores.get('step_efficiency')}")
 ```
 
+In a loaded trace, `include_event_types` with `"UNKNOWN"` or a blank string
+(empty or whitespace-only) selects `UNKNOWN` spans, including spans loaded
+from rows with `NULL` or blank event types. A blank filter also matches a
+manually constructed span with that exact blank type.
+In BigQuery, `get_session_trace()` and `get_trace_by_selector()` match stored
+`NULL`, empty, whitespace-only and `UNKNOWN` types for either filter value.
+`TraceFilter.to_sql_conditions()`, used by `list_traces()`, matches stored
+event types literally.
+
 ### Batch Evaluation
 
 ```python
