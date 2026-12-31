@@ -836,25 +836,15 @@ def test_headline_filter_matches_a_quoted_agent_name():
 
 
 def test_token_usage_over_time_reads_every_usage_shape():
-  events = [
-      _response("direct_logger"),
-      _response("plugin"),
-      _response("token_count_only"),
-      _response("both_metadata_names"),
-  ]
+  events = [_response(shape) for shape in sorted(_RESPONSES)]
   assert _run(_sql(9), events) == (
       ["time", "prompt_tokens", "completion_tokens", "total_tokens"],
-      [("2026-01-01T01:00:00Z", 4_000_000, 2_000_000, 6_000_000)],
+      [("2026-01-01T01:00:00Z", 5_000_000, 2_500_000, 7_500_000)],
   )
 
 
 def test_tokens_by_model_reads_every_usage_shape():
-  events = [
-      _response("direct_logger"),
-      _response("plugin"),
-      _response("token_count_only"),
-      _response("both_metadata_names"),
-  ]
+  events = [_response(shape) for shape in sorted(_RESPONSES)]
   columns, rows = _run(_sql(11), events)
   assert columns == [
       "model",
@@ -863,10 +853,11 @@ def test_tokens_by_model_reads_every_usage_shape():
       "total_tokens",
       "responses",
   ]
-  # The logger writes attributes.model, which the view does not expose.
+  # The logger writes attributes.model, which the view does not expose, and the
+  # both_shapes event names no model.
   assert sorted(rows) == [
       ("gemini-2.5-flash", 3_000_000, 1_500_000, 4_500_000, 3),
-      ("unknown", 1_000_000, 500_000, 1_500_000, 1),
+      ("unknown", 2_000_000, 1_000_000, 3_000_000, 2),
   ]
 
 
