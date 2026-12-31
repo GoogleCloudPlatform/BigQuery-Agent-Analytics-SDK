@@ -3,6 +3,17 @@
 This directory contains notebooks, SQL scripts, Python demos, and reference
 artifacts that demonstrate SDK capabilities.
 
+## Start Here
+
+| If you want to... | Open this | Needs Google Cloud? |
+|-------------------|-----------|---------------------|
+| Learn the SDK on a small, clean example: find out why an agent session failed | [failure_diagnosis_demo.ipynb](failure_diagnosis_demo.ipynb) | No. Runs offline by default |
+| Follow one failed support session from import to score on the command line | [evalbench_mvp_e2e.md](evalbench_mvp_e2e.md) | No, with `--fixture` |
+| Search traces by keyword or by meaning, then turn the failures into regression tests | [combined_cuj_trace_search_demo/](combined_cuj_trace_search_demo/) and its [notebook](combined_cuj_trace_search_demo/combined_cuj_trace_search_demo.ipynb) | No. Runs offline by default, with outputs saved in the notebook. Live mode is optional |
+| Run a sample agent, log its traces, and evaluate them with the SDK | [e2e_notebook_demo.ipynb](e2e_notebook_demo.ipynb) | Yes |
+| Chart agent latency, errors, and token use with SQL only | [dashboard_v2.ipynb](dashboard_v2.ipynb) | Yes |
+| Evaluate BigQuery Conversational Analytics logs | [bqca_prompt_response_logging_customer_notebook.ipynb](bqca_prompt_response_logging_customer_notebook.ipynb) | Yes |
+
 Note: the judge model is independent of the agent model by default — demos
 configure the agent via `MODEL_NAME` and all SDK-side LLM judging via a
 separate `JUDGE_MODEL`. When no explicit model/endpoint is passed, `Client`
@@ -19,6 +30,7 @@ and `LLMAsJudge` silently fall back to the SDK default (`gemini-3.8-flash`).
 | [ai_ml_integration_demo.ipynb](ai_ml_integration_demo.ipynb) | AI.GENERATE, AI.EMBED, anomaly detection |
 | [categorical_evaluation_demo.ipynb](categorical_evaluation_demo.ipynb) | Hatteras categorical evaluation |
 | [failure_diagnosis_demo.ipynb](failure_diagnosis_demo.ipynb) | Why failed sessions failed: built-in rules, writing benchmark checks, a scripted judge, and the agreement rule, on synthetic sessions (runs offline; the section for your own data and judge is off by default) |
+| [combined_cuj_trace_search_demo/combined_cuj_trace_search_demo.ipynb](combined_cuj_trace_search_demo/combined_cuj_trace_search_demo.ipynb) | Search agent traces by keyword or by meaning, check the top hits, and export the failures as an `EvalSuite`, one step at a time on eight sample support turns (offline by default, outputs saved; run it from a local clone) |
 | [context_graph_adcp_demo.ipynb](context_graph_adcp_demo.ipynb) | Agent Context Graph decision-trace use cases |
 | [ontology_graph_v5_demo.ipynb](ontology_graph_v5_demo.ipynb) | OWL import, mixed extraction, temporal lineage, GQL |
 | [_archive/context_graph_historical_notebook.ipynb](_archive/context_graph_historical_notebook.ipynb) | Archived: the original MAKO context-graph pipeline (explicit ontology + binding), kept as frozen evidence |
@@ -68,7 +80,7 @@ and `LLMAsJudge` silently fall back to the SDK default (`gemini-3.8-flash`).
 | [decision_lineage_demo/](decision_lineage_demo/) | Decision-lineage property graph (issue #98): live ADK media-planner agent + BQ AA Plugin running across 6 campaign sessions → SDK `build_context_graph(use_ai_generate=True, include_decisions=True)` → six GQL blocks pasted into BigQuery Studio (one renders an interactive graph diagram, one is a portfolio roll-up) |
 | [okf_bqaa_adapter/](okf_bqaa_adapter/) | Live ADK observe agent (`okf_rfc_observe_agent`, `gemini-3.8-flash`) + BQ AA plugin → committed **100+** `agent_events` export (multi-turn, one session) → derived OKF v0.2 bundle with PROFILE.md identities and a fail-closed `context_ref` lookup. Observer-only, derived/demo, nothing attested. |
 | [agent_memory/](agent_memory/) | Agent memory in three layers, read from `agent_events` with one `Client.list_traces` call. Short-term is conversations; long-term is ADK `user:` state history plus entities from tool arguments; reasoning is one trace per invocation with steps, tool calls, outcome and tool stats. Also builds a combined `get_context()` block with row provenance, and maps each part to neo4j-agent-memory. Runs offline on a synthetic fixture; live with `--project-id/--dataset-id`. |
-| [combined_cuj_trace_search_demo/](combined_cuj_trace_search_demo/) | Combined CUJ trace search & continuous eval discovery — deterministic `S1`/`S2`/`S3` trajectory extraction (`< 1,200` tokens, `$0` ingest LLM), BigQuery dual indexes (`SEARCH INDEX` + autonomous `AI.EMBED` + scale-aware `IVF` `STORING`), 4-layer cost-aware query router, scoped `AI.GENERATE` contradiction verification, 8-lever eval cost cascade, `EvalSuite` export, interactive Adaptive Workbench HTML showcase, and walkthrough `.ipynb` (supports `--offline` and live BigQuery). |
+| [combined_cuj_trace_search_demo/](combined_cuj_trace_search_demo/) | Find agent turns that went wrong and turn them into regression tests. The demo trims each trace with plain Python, searches it in BigQuery with `SEARCH` and `AI.SEARCH`, checks the top hits with `AI.GENERATE`, and exports an `EvalSuite`. It also builds a local HTML report and models what each approach would cost. Includes a step-by-step notebook. Runs offline with `--offline`, or live on BigQuery. |
 
 ### Skill Evolution Lab — a self-improving agent
 
