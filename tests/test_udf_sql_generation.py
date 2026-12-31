@@ -248,16 +248,22 @@ class TestBodyParity:
   def test_is_error_event_parity_pandas_values(self):
     from bigquery_agent_analytics.udf_kernels import is_error_event
 
-    np = pytest.importorskip("numpy")
     pd = pytest.importorskip("pandas")
     fn = self._exec_udf("bqaa_is_error_event")
     cases = [
         ("LLM_REQUEST", pd.NA, pd.NA),
         ("LLM_REQUEST", "", pd.NA),
-        ("LLM_REQUEST", None, np.str_("ERROR")),
     ]
     for et, em, st in cases:
       assert fn(et, em, st) == is_error_event(et, em, st)
+
+  def test_is_error_event_parity_numpy_status(self):
+    from bigquery_agent_analytics.udf_kernels import is_error_event
+
+    np = pytest.importorskip("numpy")
+    fn = self._exec_udf("bqaa_is_error_event")
+    row = ("LLM_REQUEST", None, np.str_("ERROR"))
+    assert fn(*row) == is_error_event(*row)
 
   def test_tool_outcome_parity(self):
     from bigquery_agent_analytics.udf_kernels import tool_outcome

@@ -137,6 +137,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
+  When an LLM judge's reply has no readable score for a criterion,
+  `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
+  `evalbench-score --exit-code` now print
+  `FAIL session=... metric=<criterion> unscored threshold=...` for it, with
+  the feedback snippet. Before, such a session got only
+  `FAIL session=...` with its feedback or `(no per-metric detail available)`,
+  which looked like a session with no detail rather than a judge reply with no
+  score, and a criterion missing next to a scored one wasn't named at all.
+  Sessions whose evaluation raised keep the old line. A scored judge
+  criterion is now checked against its own threshold, so one that passed no
+  longer gets a FAIL line next to the criterion that failed, and a failing
+  one shows `threshold=...`.
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more
@@ -1231,8 +1244,9 @@ change (#663).
   `tool_outcome`, `label_failed_session_spans`, and EvalBench
   `classify_sessions` paths no longer count or raise on nullable/non-string
   statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
-  missing-text error messages; tool outcomes, `label_failed_session_spans()`
-  labels, and EvalBench session classification check status only.
+  missing-text error messages. Tool outcomes give `TOOL_ERROR` precedence and
+  otherwise check only status for errors. `label_failed_session_spans()` labels
+  and EvalBench session classification check status only.
   Generated BigQuery Python UDF bodies match this behavior; redeploy
   existing UDFs to pick it up (#621 / #622).
 - **`label_failed_session_rules()` / `collect_session_facts()` error-message
