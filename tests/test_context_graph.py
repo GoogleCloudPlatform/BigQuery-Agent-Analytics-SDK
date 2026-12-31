@@ -32,6 +32,7 @@ from pydantic import ValidationError
 import pytest
 
 from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
+from bigquery_agent_analytics.context_graph import _ExtractedDecisionPoints
 from bigquery_agent_analytics.context_graph import BizNode
 from bigquery_agent_analytics.context_graph import Candidate
 from bigquery_agent_analytics.context_graph import ContextGraphConfig
@@ -58,8 +59,10 @@ class _SqliteDecisionTables:
   A stand-in for BigQuery that applies the real DELETE and INSERT
   statements, so a test can check which stored rows survive a rebuild.
   *replies* maps span_id to what AI.GENERATE returns for it: the
-  decisions_json text, or a dict of row fields such as ``status``. A list
-  of ``(span_id, reply)`` pairs gives several rows for one span.
+  decisions_json text, or a dict of row fields such as ``status`` (or
+  ``session_id``, which is ``sess-1`` otherwise). A list of
+  ``(span_id, reply)`` pairs gives several rows for one span. *payloads*
+  are the rows the client-side extraction query returns.
   """
 
   _TABLES = {
@@ -89,6 +92,7 @@ class _SqliteDecisionTables:
     for table, columns in self._TABLES.items():
       self.db.execute(f"CREATE TABLE {table} ({columns})")
     self.replies = {}
+    self.payloads = []
     # Raised by the extraction query when set, as for a timeout.
     self.extraction_error = None
     self.client = MagicMock()
@@ -130,6 +134,8 @@ class _SqliteDecisionTables:
           }
           for span, raw in replies
       ]
+    elif is_extraction:
+      job.result.return_value = list(self.payloads)
     elif sql.startswith("BEGIN TRANSACTION") and "decision" in sql:
       params = {}
       for p in job_config.query_parameters:
@@ -2817,6 +2823,361 @@ class TestDecisionSemantics:
     assert second["decision_spans_failed"] == [("sess-1", "sA")]
     assert second["decision_points_stored"] is True
     assert fake.rows("decision_points", "description") == ["A", "B2"]
+
+  @staticmethod
+  def _in_session(session_id, reply):
+    return {"session_id": session_id, "decisions_json": reply}
+
+  @pytest.mark.parametrize(
+      "second_replies, kept_spans",
+      [
+          # The session's only span now returns no decisions.
+          ([("sA", "[]")], []),
+          # Another session in the same build still has decisions.
+          (
+              [
+                  ("sA", "[]"),
+                  ("sX", {"session_id": "sess-2", "decisions_json": "B2"}),
+              ],
+              [],
+          ),
+          # A failed span in the same session keeps its rows.
+          ([("sA", "[]"), ("sB", "null")], ["sB"]),
+      ],
+      ids=["alone", "with_another_session", "with_a_failed_span"],
+  )
+  def test_rebuild_clears_a_session_that_now_has_no_decisions(
+      self, second_replies, kept_spans
+  ):
+    """A session whose rows now give no decisions loses its old ones.
+
+    The build stores even when there's nothing new, and replaces every
+    session the extraction read rows for, not only those with new rows.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    sessions = ["sess-1", "sess-2"]
+    fake.replies = [
+        ("sA", self._one_decision("A")),
+        ("sB", self._one_decision("B")),
+        ("sX", self._in_session("sess-2", self._one_decision("X"))),
+    ]
+    mgr.build_context_graph(sessions, include_decisions=True)
+    before = self._snapshot(fake)
+
+    fake.replies = [
+        (
+            span,
+            dict(raw, decisions_json=self._one_decision(raw["decisions_json"]))
+            if isinstance(raw, dict)
+            else raw,
+        )
+        for span, raw in second_replies
+    ]
+    result = mgr.build_context_graph(sessions, include_decisions=True)
+
+    assert result["decision_points_stored"] is True
+    assert result["decision_spans_failed"] == [
+        ("sess-1", span) for span in kept_spans
+    ]
+    after = self._snapshot(fake)
+    for table, rows in after.items():
+      sess1 = [r for r in rows if "sess-1" in r]
+      assert sess1 == [
+          r
+          for r in before[table]
+          if "sess-1" in r
+          and any(f":{s}:" in r or r.startswith(f"{s}:") for s in kept_spans)
+      ], table
+    sess2_descriptions = [
+        d
+        for d, s in fake.db.execute(
+            "SELECT description, session_id FROM decision_points"
+        )
+        if s == "sess-2"
+    ]
+    if any(span == "sX" for span, _ in second_replies):
+      assert sess2_descriptions == ["B2"]
+    else:
+      # sess-2 returned no rows this time, so it keeps what it had.
+      assert sess2_descriptions == ["X"]
+
+  @pytest.mark.parametrize("use_ai_generate", [True, False])
+  def test_rebuild_keeps_a_session_that_returned_no_rows(self, use_ai_generate):
+    """A session the query returned no rows for keeps its decisions.
+
+    Its traces may have expired, so there's nothing to replace them with.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    sessions = ["sess-1", "sess-2"]
+    fake.replies = [
+        ("sA", self._one_decision("A")),
+        ("sX", self._in_session("sess-2", self._one_decision("X"))),
+    ]
+    fake.payloads = [
+        {"span_id": "sA", "session_id": "sess-1", "payload_text": "A"},
+        {"span_id": "sX", "session_id": "sess-2", "payload_text": "X"},
+    ]
+    mgr.build_context_graph(
+        sessions, include_decisions=True, use_ai_generate=use_ai_generate
+    )
+    before = fake.rows("decision_points", "decision_id")
+    assert len(before) == 2
+
+    # Only sess-2 still has rows.
+    fake.replies = [
+        ("sX", self._in_session("sess-2", self._one_decision("X2"))),
+    ]
+    fake.payloads = [
+        {"span_id": "sX", "session_id": "sess-2", "payload_text": "X2"},
+    ]
+    dps, cands = mgr.extract_decision_points(
+        sessions, use_ai_generate=use_ai_generate
+    )
+    assert dps.sessions_read == ["sess-2"]
+    assert mgr.store_decision_points(dps, cands)
+    assert mgr.create_decision_edges(sessions)
+
+    assert [
+        r for r in fake.rows("decision_points", "decision_id") if "sess-1" in r
+    ] == [r for r in before if "sess-1" in r]
+    assert sorted(
+        d
+        for d, s in fake.db.execute(
+            "SELECT description, session_id FROM decision_points"
+        )
+        if s == "sess-2"
+    ) == ["X2"]
+
+  def test_extract_then_store_clears_a_session_with_no_decisions(self):
+    """The separate public calls clear an emptied session too."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {"sA": self._one_decision("A")}
+    self._extract_and_store(mgr)
+    assert fake.rows("decision_points", "description") == ["A"]
+
+    fake.replies = {"sA": "[]"}
+    dps = self._extract_and_store(mgr)
+
+    assert dps == [] and dps.sessions_read == ["sess-1"]
+    assert self._snapshot(fake) == {table: [] for table in self._ID_COLUMNS}
+
+  def test_store_with_nothing_read_runs_nothing(self):
+    """An empty plain list, or an empty extraction, publishes nothing."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    assert mgr.store_decision_points([], [])
+    fake.replies = {}
+    dps, cands = mgr.extract_decision_points(["sess-1"])
+    assert dps.sessions_read == []
+    assert mgr.store_decision_points(dps, cands)
+    assert not [
+        c
+        for c in fake.client.query.call_args_list
+        if c.args[0].startswith("BEGIN TRANSACTION")
+    ]
+
+  @pytest.mark.parametrize("parent_supplied", [False, True])
+  def test_kept_span_candidate_is_not_stored_twice(self, parent_supplied):
+    """A kept decision's candidate stays unique over two refreshes.
+
+    The caller keeps span sA but filters only the decision points, so the
+    candidates still include sA's. Whether or not sA's decision is among
+    the supplied points, its candidate and edge aren't inserted again.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    points = [
+        DecisionPoint("dp-a", "sess-1", "sA", "test", "A"),
+        DecisionPoint("dp-b", "sess-1", "sB", "test", "B"),
+    ]
+    candidates = [
+        Candidate("c-a", "dp-a", "sess-1", "A"),
+        Candidate("c-b", "dp-b", "sess-1", "B"),
+    ]
+    assert mgr.store_decision_points(points, candidates)
+    assert mgr.create_decision_edges(["sess-1"])
+
+    for refresh in ("B2", "B3"):
+      new_points = [DecisionPoint("dp-b", "sess-1", "sB", "test", refresh)]
+      if parent_supplied:
+        new_points.insert(0, points[0])
+      assert mgr.store_decision_points(
+          new_points, candidates, keep_spans=[("sess-1", "sA")]
+      )
+      assert mgr.create_decision_edges(["sess-1"])
+
+      assert fake.rows("candidates", "candidate_id") == ["c-a", "c-b"]
+      assert fake.rows("decision_points", "description") == ["A", refresh]
+      assert fake.rows("candidate_edges", "edge_id") == [
+          "dp-a:SELECTED:c-a",
+          "dp-b:SELECTED:c-b",
+      ]
+      assert fake.rows("made_decision_edges", "edge_id") == [
+          "sA:MADE_DECISION:dp-a",
+          "sB:MADE_DECISION:dp-b",
+      ]
+
+  @pytest.mark.parametrize(
+      "mutate",
+      [
+          lambda dps: dps.__setitem__(
+              slice(None), [p for p in dps if p.session_id == "sess-2"]
+          ),
+          lambda dps: dps.__delitem__(
+              [p.session_id for p in dps].index("sess-1")
+          ),
+          lambda dps: dps.pop([p.session_id for p in dps].index("sess-1")),
+          lambda dps: dps.remove(
+              next(p for p in dps if p.session_id == "sess-1")
+          ),
+      ],
+      ids=["slice_assign", "del", "pop", "remove"],
+  )
+  @pytest.mark.parametrize("keep_spans", [None, []], ids=["implicit", "empty"])
+  def test_store_after_filtering_in_place_keeps_excluded_sessions(
+      self, mutate, keep_spans
+  ):
+    """Filtering the extracted list in place doesn't replace other sessions.
+
+    The list keeps ``sessions_read`` only while it is unchanged, so a
+    session the caller filtered out keeps its stored decisions.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    sessions = ["sess-1", "sess-2"]
+    fake.replies = [
+        ("sA", self._one_decision("A")),
+        ("sX", self._in_session("sess-2", self._one_decision("X"))),
+    ]
+    mgr.build_context_graph(sessions, include_decisions=True)
+    before = self._snapshot(fake)
+
+    fake.replies = [
+        ("sA", self._one_decision("A2")),
+        ("sX", self._in_session("sess-2", self._one_decision("X2"))),
+    ]
+    dps, cands = mgr.extract_decision_points(sessions)
+    assert dps.sessions_read == ["sess-1", "sess-2"]
+    mutate(dps)
+    assert [p.session_id for p in dps] == ["sess-2"]
+    assert dps.sessions_read == []
+    cands = [c for c in cands if c.session_id == "sess-2"]
+    if keep_spans is None:
+      assert mgr.store_decision_points(dps, cands)
+    else:
+      assert mgr.store_decision_points(dps, cands, keep_spans=keep_spans)
+    assert mgr.create_decision_edges(["sess-2"])
+
+    after = self._snapshot(fake)
+    for table, rows in after.items():
+      assert [r for r in rows if "sess-1" in r] == [
+          r for r in before[table] if "sess-1" in r
+      ], table
+    assert sorted(
+        (s, d)
+        for d, s in fake.db.execute(
+            "SELECT description, session_id FROM decision_points"
+        )
+    ) == [("sess-1", "A"), ("sess-2", "X2")]
+
+  def test_explicit_keep_spans_ignores_sessions_read(self):
+    """With keep_spans given, only sessions in the lists are replaced."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    fake.replies = {"sA": self._one_decision("A")}
+    self._extract_and_store(mgr)
+
+    fake.replies = {"sA": "[]"}
+    dps = self._extract_and_store(mgr, keep_spans=[])
+
+    assert dps.sessions_read == ["sess-1"]
+    assert fake.rows("decision_points", "description") == ["A"]
+
+  def test_appending_keeps_sessions_read(self):
+    """Adding points can't drop a session, so sessions_read stays."""
+    dps = _ExtractedDecisionPoints([], sessions_read=["sess-1"])
+    point = DecisionPoint("dp-b", "sess-2", "sB", "test", "B")
+    dps.append(point)
+    dps.extend([point])
+    dps.insert(0, point)
+    dps += [point]
+    dps.sort(key=lambda p: p.decision_id)
+    dps.reverse()
+    assert dps.sessions_read == ["sess-1"]
+    dps.clear()
+    assert dps.sessions_read == []
+
+  def test_kept_span_filter_matches_the_kept_session_only(self):
+    """A kept span doesn't hide candidates of the same span in another session.
+
+    sess-1 and sess-2 both have a span ``sA``. Keeping sess-2's leaves
+    sess-1's refreshed candidate to be inserted.
+    """
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    points = [
+        DecisionPoint("dp-1", "sess-1", "sA", "test", "A1"),
+        DecisionPoint("dp-2", "sess-2", "sA", "test", "A2"),
+    ]
+    candidates = [
+        Candidate("c-1", "dp-1", "sess-1", "A1"),
+        Candidate("c-2", "dp-2", "sess-2", "A2"),
+    ]
+    assert mgr.store_decision_points(points, candidates)
+
+    # Both sessions are in the store, so both are being replaced.
+    assert mgr.store_decision_points(
+        [
+            DecisionPoint("dp-1", "sess-1", "sA", "test", "A1b"),
+            DecisionPoint("dp-3", "sess-2", "sB", "test", "B"),
+        ],
+        [
+            Candidate("c-1", "dp-1", "sess-1", "A1b"),
+            Candidate("c-3", "dp-3", "sess-2", "B"),
+        ],
+        keep_spans=[("sess-2", "sA")],
+    )
+
+    assert fake.rows("candidates", "candidate_id") == ["c-1", "c-2", "c-3"]
+    assert fake.rows("decision_points", "description") == ["A1b", "A2", "B"]
+
+  @pytest.mark.parametrize(
+      "kept_span, expected",
+      [
+          # A kept NULL span matches the stored NULL span, so the candidate
+          # isn't inserted a second time.
+          (None, ["c-n", "c-s"]),
+          # A kept named span doesn't match the NULL span, so that one is
+          # replaced and its supplied candidate is inserted once.
+          ("sA", ["c-n", "c-s"]),
+      ],
+      ids=["null_span_kept", "named_span_kept"],
+  )
+  def test_kept_span_filter_matches_null_span_ids(self, kept_span, expected):
+    """A kept span with no span_id matches only stored rows with none."""
+    fake = _SqliteDecisionTables()
+    mgr = self._make_manager(fake.client)
+    points = [
+        DecisionPoint("dp-n", "sess-1", None, "test", "N"),
+        DecisionPoint("dp-s", "sess-1", "sA", "test", "S"),
+    ]
+    candidates = [
+        Candidate("c-n", "dp-n", "sess-1", "N"),
+        Candidate("c-s", "dp-s", "sess-1", "S"),
+    ]
+    assert mgr.store_decision_points(points, candidates)
+
+    # Only the points are filtered; both candidates are supplied again.
+    other = [p for p in points if p.span_id != kept_span]
+    assert mgr.store_decision_points(
+        other, candidates, keep_spans=[("sess-1", kept_span)]
+    )
+
+    assert fake.rows("candidates", "candidate_id") == expected
+    assert fake.rows("decision_points", "decision_id") == ["dp-n", "dp-s"]
 
   def test_extract_decision_points_failure(self):
     mock_client = MagicMock()
