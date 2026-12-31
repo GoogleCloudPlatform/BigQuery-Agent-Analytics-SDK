@@ -163,6 +163,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inserted next to the stored copy, even when that decision isn't among the
   supplied points, so the candidate and its edge stay unique.
 
+- **Blank trace event types and empty correlation IDs (#1251, #1253)** —
+  `Span.from_bigquery_row()` and `TraceEvent.from_bigquery_row()` read empty
+  or whitespace-only event types as `UNKNOWN`. `Span.from_bigquery_row()`
+  returns `None` for empty `otel_span_id`, `otel_trace_id` and
+  `source_event_id` when no fallback supplies a value. Session and selector
+  reads match `NULL`, empty, whitespace-only and `UNKNOWN` event types when
+  the filter includes `UNKNOWN` or a blank string.
+
 - **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
   `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
   `ValueError` when a criterion name is already used, as

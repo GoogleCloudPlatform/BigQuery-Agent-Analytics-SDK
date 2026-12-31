@@ -1179,8 +1179,8 @@ class Span:
      ``attributes.source_event_id``). It matches entries of the ADK
      span attribute ``gcp.vertex.agent.associated_event_ids``.
 
-  Fields of layers 2 and 3 are ``None`` when the producer did not
-  record them or recorded a non-string value in ``attributes``.
+  When a span is loaded from a row, each field of layers 2 and 3 is
+  ``None`` if none of its sources holds a non-empty string.
 
   ``is_truncated`` is the producer's row-level flag from the events
   table: True when the producer marked the row as clipped, for example a
@@ -1789,6 +1789,9 @@ class TraceFilter:
 
   def to_sql_conditions(self) -> tuple[str, list]:
     """Converts filter to SQL WHERE clauses and query parameters.
+
+    Event types match stored values literally, including empty strings and
+    ``"UNKNOWN"``.
 
     Returns:
         Tuple of (SQL conditions string, list of BQ query params).
