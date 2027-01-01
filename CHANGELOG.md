@@ -151,6 +151,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The batch LLM judge says why a session was left unscored (#1201)** — On
+  the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
+  now gives the feedback "Invalid judge score for <criterion>: expected a
+  number from 0 to 10, got <value>.", the Gemini API judge's message plus the
+  value, followed by the judge's justification. Before, the feedback held only
+  the justification, often empty. A justification that is a list or an object
+  is written as JSON instead of a Python repr. After the replies for every
+  criterion are merged, a session left without a score for some criteria lists
+  them in `SessionScore.details["unscored_criteria"]`, on the `AI.GENERATE`
+  path too, and the debug log names them. A reply that isn't a JSON object,
+  including a list around a score object such as `[{"correctness": 9}]`, is
+  still left unscored, as the Gemini API judge leaves it, with the reply as the
+  feedback. Scores and pass results are unchanged.
 - **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
   When an LLM judge's reply has no readable score for a criterion,
   `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
