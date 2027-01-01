@@ -356,12 +356,22 @@ def test_batch_evaluator_reads_tools_errors_and_replies(connection):
   ]
 
 
-def test_batch_evaluator_transcript_has_a_total_limit(connection):
-  cut_sql = re.search(
-      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)",
-      _batch_evaluation_query(),
+def _total_limit_sql(query):
+  """The SQL that cuts the whole transcript, which the model has to read."""
+  cte = re.search(
+      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)\s*\)",
+      query,
       re.DOTALL,
-  )[1]
+  )
+  # Reading ``full_traces`` after the cut would skip the limit.
+  assert re.findall(r"FROM (\w+_traces)", query[cte.end() :]) == [
+      "session_traces"
+  ]
+  return cte[1]
+
+
+def test_batch_evaluator_transcript_has_a_total_limit(connection):
+  cut_sql = _total_limit_sql(_batch_evaluation_query())
   connection.execute("CREATE TABLE full_traces (session_id, trace_text)")
   connection.executemany(
       "INSERT INTO full_traces VALUES (?, ?)",
@@ -375,9 +385,7 @@ def test_batch_evaluator_transcript_has_a_total_limit(connection):
 
 @_TEMPLATES
 def test_bigquery_judge_transcript_has_a_total_limit(connection, template):
-  cut_sql = re.search(
-      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)", template, re.DOTALL
-  )[1]
+  cut_sql = _total_limit_sql(template)
   connection.execute(
       "CREATE TABLE full_traces (session_id, trace_text, final_response)"
   )
