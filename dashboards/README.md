@@ -16,4 +16,4 @@ Self-hosted observability and analytics dashboards for BigQuery Agent Analytics.
 | **MCP App (TypeScript)**    | Interactive Langfuse/Arize-style observability dashboard rendered inside MCP hosts via the MCP Apps extension (also serves as a standalone web app) | [MCP App Guide](mcp_app/README.md)                          |
 | **Demo Streamlit (Legacy)** | Original standalone demo app and Colab tutorial for raw ADK table logs                      | [Legacy Demo App](legacy_demo/README.md)                    |
 
-For natural-language questions over the same events, see the [golden questions for conversational analytics](conversational_analytics/README.md): ten questions with SQL, expected results, and a glossary.
+For natural-language questions over the same events, see [conversational analytics](conversational_analytics/README.md): a curated view for a data agent, and ten golden questions with SQL, expected results, and a glossary.

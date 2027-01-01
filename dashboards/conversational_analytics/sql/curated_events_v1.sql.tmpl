@@ -1,0 +1,67 @@
+/*
+curated_events_v1.sql.tmpl: the columns of agent_events that a data agent
+may read, one row per event.
+
+Replace PROJECT, DATASET, and TABLE with the location of agent_events, and
+VIEW_DATASET with the dataset for the view.
+
+Never add prompts, responses, user IDs, error text, raw session, trace, or
+span IDs, or the raw content, attributes, and latency_ms columns.
+
+Keep this a block comment. When this file is passed to bq query as an
+argument, a leading line comment can be read as a flag.
+*/
+CREATE OR REPLACE VIEW `{{PROJECT}}.{{VIEW_DATASET}}.curated_events_v1` (
+  timestamp OPTIONS (description = "When the event was created, in UTC. Always filter on it to limit cost."),
+  event_type OPTIONS (description = "Event category, such as LLM_RESPONSE or TOOL_COMPLETED."),
+  agent OPTIONS (description = "Agent name."),
+  session_key OPTIONS (description = "Hash of the session ID. NULL if the ID is missing or blank."),
+  call_key OPTIONS (description = "Hash of the trace and span IDs that identifies one LLM or tool call. NULL if either ID is missing or blank."),
+  is_error OPTIONS (description = "TRUE if the event type, status, or error message signals an error."),
+  tool OPTIONS (description = "Tool name. NULL unless this is a tool event."),
+  pause_kind OPTIONS (description = "Why a paused call was waiting. 'tool' marks a resumed long-running tool, whose row is not a separate call. NULL unless this is a TOOL_PAUSED or TOOL_COMPLETED event."),
+  model OPTIONS (description = "Requested model. NULL unless this is an LLM event."),
+  model_version OPTIONS (description = "Model version reported by the provider. Prefer it over model. NULL unless this is an LLM event."),
+  prompt_tokens OPTIONS (description = "Prompt tokens, on LLM_RESPONSE rows only. NULL means unknown, not 0. Take the largest value per call_key; don't add up rows."),
+  completion_tokens OPTIONS (description = "Completion tokens, without thinking tokens, on LLM_RESPONSE rows only. NULL means unknown, not 0. Take the largest value per call_key; don't add up rows."),
+  thinking_tokens OPTIONS (description = "Tokens used for reasoning, on LLM_RESPONSE rows only. Not part of prompt plus completion tokens. Take the largest value per call_key; don't add up rows."),
+  provider_total_tokens OPTIONS (description = "The provider's own total, on LLM_RESPONSE rows only. It can include thinking tokens. Take the largest value per call_key; don't add up rows."),
+  total_ms OPTIONS (description = "Elapsed milliseconds. 0 is valid for a fast local tool."),
+  time_to_first_token_ms OPTIONS (description = "Milliseconds from sending an LLM request to receiving the first token, on LLM_RESPONSE rows only.")
+)
+AS
+SELECT
+  timestamp,
+  event_type,
+  NULLIF(TRIM(agent), '') AS agent,
+  IF(NULLIF(TRIM(session_id), '') IS NOT NULL, TO_HEX(SHA256(TRIM(session_id))), NULL) AS session_key,
+  -- Each ID is hashed before the two are joined, so that no ID can imitate the
+  -- separator and share a key with a different pair of IDs.
+  IF(NULLIF(TRIM(trace_id), '') IS NOT NULL AND NULLIF(TRIM(span_id), '') IS NOT NULL, TO_HEX(SHA256(CONCAT(TO_HEX(SHA256(TRIM(trace_id))), ':', TO_HEX(SHA256(TRIM(span_id)))))), NULL) AS call_key,
+  -- ERROR_SQL_PREDICATE in src/bigquery_agent_analytics/event_semantics.py.
+  (COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE) OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE) OR COALESCE(status = 'ERROR', FALSE)) AS is_error,
+  IF(event_type IN ('TOOL_STARTING', 'TOOL_COMPLETED', 'TOOL_PAUSED', 'TOOL_ERROR'), NULLIF(TRIM(JSON_VALUE(content, '$.tool')), ''), NULL) AS tool,
+  IF(event_type IN ('TOOL_PAUSED', 'TOOL_COMPLETED'), NULLIF(TRIM(JSON_VALUE(attributes, '$.adk.pause_kind')), ''), NULL) AS pause_kind,
+  IF(event_type IN ('LLM_REQUEST', 'LLM_RESPONSE', 'LLM_ERROR'), NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), ''), NULL) AS model,
+  IF(event_type IN ('LLM_REQUEST', 'LLM_RESPONSE', 'LLM_ERROR'), NULLIF(TRIM(JSON_VALUE(attributes, '$.model_version')), ''), NULL) AS model_version,
+  IF(event_type = 'LLM_RESPONSE', COALESCE(
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64),
+    SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),
+    SAFE_CAST(JSON_VALUE(attributes, '$.input_tokens') AS INT64)
+  ), NULL) AS prompt_tokens,
+  IF(event_type = 'LLM_RESPONSE', COALESCE(
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64),
+    SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),
+    SAFE_CAST(JSON_VALUE(attributes, '$.output_tokens') AS INT64)
+  ), NULL) AS completion_tokens,
+  IF(event_type = 'LLM_RESPONSE', SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.thoughts_token_count') AS INT64), NULL) AS thinking_tokens,
+  IF(event_type = 'LLM_RESPONSE', COALESCE(
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64),
+    SAFE_CAST(JSON_VALUE(content, '$.usage.total') AS INT64),
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_tokens') AS INT64)
+  ), NULL) AS provider_total_tokens,
+  SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64) AS total_ms,
+  IF(event_type = 'LLM_RESPONSE', SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS FLOAT64), NULL) AS time_to_first_token_ms
+FROM `{{PROJECT}}.{{DATASET}}.{{TABLE}}`
