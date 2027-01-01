@@ -1849,6 +1849,74 @@ class TestSpan:
     )
     assert span.summary == "What is the weather?"
 
+  @pytest.mark.parametrize(
+      "content, expected",
+      [
+          pytest.param({"response": 0.93}, "0.93", id="number"),
+          pytest.param({"response": 0, "text": "later"}, "0", id="zero"),
+          pytest.param({"response": False}, "false", id="false"),
+          pytest.param({"response": ["a"]}, '["a"]', id="list"),
+          pytest.param({"response": {"score": 1}}, '{"score":1}', id="dict"),
+          pytest.param(
+              {"response": math.nan, "text": "later"}, "later", id="nan"
+          ),
+          pytest.param(None, "later", id="pandas-na"),
+          pytest.param(
+              {"response": {"text": "x" * 200}},
+              '{"text":"' + "x" * 108 + "...",
+              id="long-dict",
+          ),
+          pytest.param(
+              {
+                  "text_summary": "",
+                  "response": "text: 'hello'",
+                  "text": "later",
+              },
+              "hello",
+              id="wrapped-string",
+          ),
+          pytest.param(
+              {"text_summary": [], "response": "text: ''", "text": "later"},
+              "part",
+              id="empty-wrapper",
+          ),
+          pytest.param([], "[]", id="bare-empty-list"),
+          pytest.param({}, "part", id="bare-empty-dict"),
+          pytest.param({"response": []}, "", id="empty-list"),
+          pytest.param({"response": {}}, "part", id="empty-dict"),
+          pytest.param(
+              {"response": [], "text": "later"},
+              "later",
+              id="empty-list-then-text",
+          ),
+          pytest.param(
+              {"response": {}, "text": "later"},
+              "later",
+              id="empty-dict-then-text",
+          ),
+          pytest.param({"raw": []}, "part", id="empty-list-with-part"),
+          pytest.param(
+              {"response": {("a", 1): 2}}, "{('a', 1): 2}", id="key-not-json"
+          ),
+          pytest.param(
+              {"response": (), "text": "later"},
+              "later",
+              id="empty-tuple-then-text",
+          ),
+      ],
+  )
+  def test_summary_decoded_content(self, content, expected):
+    if content is None:
+      content = {"response": pytest.importorskip("pandas").NA, "text": "later"}
+    span = Span(
+        event_type="LLM_RESPONSE",
+        agent=None,
+        timestamp=datetime.now(timezone.utc),
+        content=content,
+        content_parts=[ContentPart(text="part")] if expected == "part" else [],
+    )
+    assert span.summary == expected
+
   def test_summary_truncation(self):
     long_text = "x" * 200
     span = Span(
