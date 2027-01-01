@@ -259,9 +259,11 @@ class LLMAsJudge:
         SessionScore with LLM-judged scores. A criterion whose reply has
         no usable score (empty, unreadable or out of range) is left out
         of ``scores`` and fails the session at any threshold, as on the
-        BigQuery judge paths. A judge call that raises (an API error, a
-        timeout, or ``google-genai`` not installed) is recorded as a
-        failed ``0.0`` score, and also fails at any threshold.
+        ``ML.GENERATE_TEXT`` judge path (``AI.GENERATE`` clamps an
+        out-of-range score into 0-10 instead). A judge call that raises
+        (an API error, a timeout, or ``google-genai`` not installed) is
+        recorded as a failed ``0.0`` score, and also fails at any
+        threshold.
     """
     scores: dict[str, float] = {}
     feedback_parts: list[str] = []
