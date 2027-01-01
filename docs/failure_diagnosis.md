@@ -252,8 +252,16 @@ does not match `1,234,567`. For CSV with a header of plain column names
 like `order_id`, the check compares amounts in each cell, including
 quoted cells spanning multiple lines and CSV inside JSON strings. The
 fields in `.75,100` can match `0.75` and `100` in a list without
-implying an amount of `75,100`. A first line such as `Paris, France`
-can be a header or prose, so the lines below it are read both ways.
+implying an amount of `75,100`.
+
+A price without quotes can give a row more fields than its header. In
+`101,000,$5,250` below `order_id, amount, total`, the check reads the price
+as one amount. In `$45,120` below `price, qty`, each column has a field, so
+`45` and `120` are private. A first line such as `Paris, France` can be a
+header or prose. Below it, `Total €5,250` is also read both ways, but
+`Total €5,000` is one amount because `000` is rarely a field of its own.
+A currency code in capitals can touch the number, as in `USD5,000`. Other
+prefixes, as in `SKU101`, make the number part of an identifier.
 
 Punctuation can be ambiguous. The check treats `रु.500` and `₹.500`
 as 500 and a private `₹.5,100` as 5,100. It also checks `$.125` as a

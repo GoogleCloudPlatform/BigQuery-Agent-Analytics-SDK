@@ -1042,6 +1042,198 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("price,qty\n$.500,100 mm", "Total 500,100"),
         ("price,qty\nरु.500,100 mm", "Total 500,100"),
         ('item,length\n"Field ""total"".500","100 in"', "row 500,100 ok"),
+        *(
+            pair
+            for text, *others in (
+                # A price and the next number can be two fields.
+                ("price, order_id\n$5,101", "Total $5", "Order 101"),
+                ("price, qty\n$45,120", "Paid $45", "Count 120"),
+                ("fee, qty\n$12,250", "Paid $12", "Count 250"),
+                ("fee, qty\n$12,000", "Paid $12"),
+                ("Paris, France\nTotal €5,250", "Total $5", "Count 250"),
+                ("Paris, France\nTotal €5,250.00", "Total $5", "Count 250"),
+                ("a, b, c\n$5,101", "Total $5", "Order 101"),
+                (
+                    '"order_id", "amount", "total"\n'
+                    "$101,625 mm,Paris, France",
+                    "Observed 101",
+                    "Read 625 mm",
+                ),
+                ("store, delta\nStore 42,000.50 mm", "In Store 42"),
+                ("store, delta\nStore 42,000.50 mm", "Delta 0.5"),
+                ("a, b\n$5,000,101,000", "Order 101"),
+                ("a, b, c\n$5,250,101,000", "Paid 5,250", "Order 101"),
+                # An earlier number leaves enough fields for a later price.
+                ("price,id,total\n$5,000,101,$2,000", "Paid 2,000"),
+                ("price, id, total\n$5,000,101,$2,000", "Order ID 101"),
+                ("price, id, total\n$5,000,101.50,$2,000", "Amount 101.5"),
+                ("order_id,amount,total\nNo.101,000,$5,000", "Paid 5,000"),
+                ("order_id,amount,total\nSKU101,000,$5,000", "Paid 5,000"),
+                ("order_id, amount, total\nNo.101,000,$5,000", "Order 101"),
+                ("order_id, amount, total\nFig.101,500,$5,000", "Read 500"),
+                ("a, b, c\nOrder 101,000,000", "Order ID 101"),
+                ("a, b, c\n18,500,$3,250,101", "Order 101"),
+                ("a, b, c\n101,$5,000,000.50", "Order 101", "Delta 0.5"),
+                ("a, b, c\n$101,625,Paris, France", "Order 101", "Count 625"),
+                ("a,b,c\n$101,625,Paris, France", "Order 101", "Count 625"),
+                ("a, b, c\nx,101,500,000-2", "Order 101"),
+                ("a, b, c\n1,500,000-2,$5,250", "Count 250"),
+                ("a, b, c\n€5,250,$5,000,000.50", "Delta 0.5"),
+                ("a, b, c\nx,y,No.101,000", "Order 101"),
+                ("a, b\n101,000 USD", "Order ID 101"),
+                ("a, b, c\n101,000 USD", "Order ID 101"),
+                ("a, b\n18,500,Order 101,000", "Order ID 101"),
+                ("a, b, c\n18,000,Order 101,600", "Order ID 101"),
+                ("a, b, c\n1,000,Store 42,000.50", "In Store 42"),
+                ("a, b, c\n1,000,Store 42,000.50", "Delta 0.5"),
+                ("a,b\nx,USD42.50", "Observed 42.5"),
+                ("a, b\nUsers 101,250,x", "Order ID 101"),
+                ("a, b\n$1234,101,x", "Order 101"),
+                ("a, b\n$12,000A,3", "Paid $12"),
+                ("A, B\n$12,000", "Paid $12"),
+                ("a,b\n101,000,000", "Order 101"),
+                ("a, b, c\n18,500,Order #101,000", "Order 101"),
+                ("Order_Id, Amount\nStore 101,000", "Order 101"),
+                ("a, b\nOrder 101,000", "Order ID 101"),
+                ("Order, Amount\nOrder 101,000", "Order ID 101"),
+                ("Order , Amount\nOrder 101,000", "Order ID 101"),
+                ("City, Fee, Qty\nStore 101,000,ok", "Order ID 101"),
+                ("City, Fee, Qty\nStore 101,000", "Order ID 101"),
+                ("City, Fee\nStore 101,000,5", "Order ID 101"),
+                ("Paris, France\nNo.101,000", "Order ID 101"),
+                ("Paris, France\nOrder # 101,000", "Order ID 101"),
+                ("City,Fee\n$12,000", "Paid $12"),
+                ("a, b, c\n7,$18,101 Main St,ok", "Order ID 101"),
+                ("a, b, c\n12,250,000-A,ok", "Paid $12"),
+                ("a, b, c\n101,500 USD", "Observed 101"),
+                ("a, b, c\n101,$5,250", "Total $5", "Order 101"),
+                (
+                    "order_id,amount,total\nUSD101,000,$5,000",
+                    "Paid 101,000",
+                    "Paid 5,000",
+                ),
+                # Two prices or ranges, and room for only one complete number.
+                ("price, fee, total\n$5,000,$2,000", "Total $2", "Total $5"),
+                ("price,fee,total\n$5,000,$2,000", "Total $2", "Total $5"),
+                (
+                    "price, fee, total\n$5,000,$2,000.50",
+                    "Total $2",
+                    "Delta 0.5",
+                ),
+                (
+                    "order_id, amount, total\nUSD 5,000 USD,€5,000€",
+                    "Total $5",
+                ),
+                ("a, b\n101,000,000 USD", "Order 101"),
+                ("price, fee, total\n101,000-2,$5,000", "Order 101"),
+                ("price, fee, total\n$5,000,101,000-2", "Order 101"),
+                (
+                    "price, fee, total\n101,000-2,202,000-3",
+                    "Order 101",
+                    "Order 202",
+                ),
+                ("a, b, c\n101,000-2,$5,250", "Order 101", "Count 250"),
+                ("a, b, c\n1,500,000-2,$5,250", "Read 500"),
+                ("a,b\n101,000-2,x,y", "Order 101"),
+                ("a, b, c\n$5,000,000-2", "Total $5"),
+                # With three columns, a capitalized line is not prose.
+                ("City, Fee, Qty\n$12,000,ok", "Paid $12"),
+                ("City, Fee, Qty\n€5,000,ok", "Total €5"),
+                ("City, Fee, Qty\nParis, $12,000", "Paid $12"),
+                # A comma in a note or date leaves no room for a price.
+                *(
+                    (f"{header}\n$101,500,{note}", "Order 101", "Count 500")
+                    for header in ("order_id, fee, note", "order_id,fee,note")
+                    for note in (
+                        "10 Main St, Apt 2",
+                        "Jan 1, 2026",
+                        "1 Jan, 2026 ok",
+                        "Room 2, Floor 3",
+                    )
+                ),
+                (
+                    '"order_id", "amount", "total"\r\n$101,625,Apt 2, France',
+                    "Observed 101",
+                    "Count 625",
+                ),
+                # The number after a label is not part of the next price.
+                (
+                    "order_id,total,note\nStore 101,500 USD,late,fee",
+                    "Order 101",
+                    "Paid 500 USD",
+                ),
+                ("id,total\nStore 101,500 USD,ok", "Order 101", "Paid 500 USD"),
+                ("a, b, c\n5,Total 2,101,000", "Order 101"),
+                # KR5 and 101USD5 are identifiers, so 250 is a field.
+                *(
+                    (f"a,b\n{name}5,{field},ok", other)
+                    for name in ("KR", "fr", "Rs", "101USD", "SKU1USD")
+                    for field, other in (
+                        ("250", "Count 250"),
+                        ("000.50", "Delta 0.5"),
+                    )
+                ),
+                ("a,b\n101USD 5,250,ok", "Count 250"),
+                # A currency that touches 5, -5 or T does not belong to 101,000.
+                *(
+                    (f"{header}\n101,000{code},x", "Order 101")
+                    for header in ("a,b", "a, b")
+                    for code in (
+                        "USDT",
+                        "USD5",
+                        "  USD5",
+                        "USD-5",
+                        "  USD-5",
+                        "kr5",
+                        ".50USD5",
+                        "€5",
+                        "$5",
+                    )
+                ),
+                ("a,b\n101,000USD5,x", "Paid 101,000"),
+                ("a,b\n101,000USD-5,x", "Paid 101,000"),
+                ("a,b\n5,000USD5,x", "Total $5", "Paid 5,000"),
+                # A currency code can be next to the number.
+                ("USD5,000", "Paid 5,000", "Total $5,000"),
+                ("XCG5,000", "Paid 5,000"),
+                ("CHF5,250.00", "Paid 5,250"),
+                ("Paid USD42.50", "Observed 42.5"),
+                (
+                    "order_id, amount, total\n101,000,USD5,000",
+                    "Paid 5,000",
+                    "Total $5,000",
+                ),
+                # Any quotes around key='.500' can also be marks in the text.
+                ('a="pipe 6" and b="key=\'.500\'"', "Paid $500"),
+                ("cfg=\"key='.500' in 6\"", "Paid $500"),
+                ("the users' b='key=\".500\"'", "Paid $500"),
+                ("a='foo `x=\".500\" y`'", "Paid $500"),
+                ("k='foo=\"bar\".500'", "Expected 0.5"),
+                ("k='foo=\"bar\".500)'", "Expected 0.5"),
+                ("a='key:\".500\"'", "Paid $500"),
+                ("Use 'x=\".500\"' ok", "Paid $500"),
+                ("Use 'a=\"b=`.500`\"' ok", "Paid $500"),
+                ("a='(key:\".500\")'", "Paid $500"),
+                ('a="key:`.500`"', "Paid $500"),
+                ("Use \"x='.500'\" ok", "Paid $500"),
+                ('Use "x=`.500`" ok', "Paid $500"),
+                ("Use '(x=\".500\")' ok", "Paid $500"),
+                ("Use \"a='x=`.500`'\" ok", "Paid $500"),
+                ("k='(foo=\"bar\".500)'", "Expected 0.5"),
+                ('k="foo «bar».500 ok"', "Expected 0.5"),
+                # These apostrophes can open a string.
+                ("O'key '.500'", "Paid $500"),
+                ("O'key, '.500'", "Paid $500"),
+                ("NO'Key '.500'", "Paid $500"),
+                ("O'KeyId '.500'", "Paid $500"),
+                ("DEFAULT's '.500'", "Paid $500"),
+            )
+            for other in others
+            for pair in ((text, other), (other, text))
+        ),
+        ("Order 101", "a, b, c\n1,2,SKU101,000"),
+        ("Order 101", "a, b, c\nSKU101,000,$5,000"),
+        ("Rated by O'Brien", "See rated by O'Brien"),
     ],
 )
 def test_private_amount_after_punctuation(reference, quote):
@@ -1310,7 +1502,6 @@ def test_private_amount_after_punctuation(reference, quote):
             "Order ID 101",
             "Step 5 failed",
         ),
-        ("Paris, France\nTotal €5,250.00", "Paid 5,250", "Step 5 failed"),
         (
             "order, amount, total\nOrder 101,000,$5,000",
             "Order ID 101",
@@ -1371,6 +1562,93 @@ def test_private_amount_after_punctuation(reference, quote):
         ),
         ("1,500\n2,500", "Observed 1,500", "Observed 500"),
         ("1,234.5e20", "Paid 1,234.5e20", "Paid 1,234.5e2"),
+        # A longer row has room for a complete price.
+        *(
+            (
+                f"order_id, amount, total\n101,000,{price}",
+                "Order ID 101",
+                "Step 5 failed",
+            )
+            for price in (
+                "£5,250",
+                "Rs.5,250",
+                "Rs. 5,000",
+                "Fr.5,250",
+                "kr 5,250",
+                "zł 5,250",
+                "руб.5,250",
+                "रु.5,250",
+                "USD -5,000",
+                "USD 5,250",
+                "$ +5,000",
+                "$ −5,000",
+                "($5,250.00)",
+                "$(5,250)",
+                "-5,000 USD",
+                "5,000€",
+                "5,000.00 USD",
+                "5,250.00€",
+                "5,000.50 USD",
+                "5,000,000 USD",
+                "5,000  USD",
+            )
+        ),
+        (
+            "order_id, amount, total\n101,000,1,234,567.89 USD",
+            "Order ID 101",
+            "Step 1 failed",
+        ),
+        (
+            "order_id, amount, total\n101,000,$5,000,000.50",
+            "Order ID 101",
+            "Delta 0.5",
+        ),
+        ("a, b\n5,000 USD,ok", "Paid 5,000", "Step 5 failed"),
+        ("price,id,total\n$5,000,101,$2,000", "Order 101", "Step 2 failed"),
+        ("a,b,c\n$1234,101,$5,101", "Paid 5,101", "Step 5 failed"),
+        ("a,b,c\n$5,250,,", "Paid 5,250", "Step 5 failed"),
+        ("a,b\n$5,250,101", "Order ID 101", "Step 5 failed"),
+        ("a, b, c\n$5,250,101,$2,300", "Order ID 101", "Step 2 failed"),
+        ("a, b, c\n7,$5,250,ok", "Paid 5,250", "Step 5 failed"),
+        ("a, b, c\nAnn,Rs.5,250,7", "Paid 5,250", "Step 5 failed"),
+        ("a,b,c\nAnn,Paris,$5,250", "Paid 5,250", "Step 5 failed"),
+        ("a, b, c\nAnn, Paris, $5,000", "Paid 5,000", "Step 5 failed"),
+        ("a,b,c\nx,$5,100,250,ok", "Paid 5,100,250", "Step 250 failed"),
+        (
+            "order_id,amount,total\nREF101,000,$5,000",
+            "Paid 5,000",
+            "Step 5 failed",
+        ),
+        ("a, b, c\n1,$5,000,000.50", "Paid 5,000", "Step 5 failed"),
+        ("a, b\nAnn, Total 5,000", "Paid 5,000", "Step 5 failed"),
+        ("a, b, c\nAnn, Paris, Total 5,000", "Paid 5,000", "Step 5 failed"),
+        *(
+            (row, "Paid 5,250", "Step 5 failed")
+            for row in (
+                "a, b\n$5,250 USD, x",
+                "a, b, c\nAnn, 2026, $5,250",
+                "a, b, c\nSKU1, 5000, $5,250",
+                "a, b, c\nSKU1, 20000, $5,250",
+            )
+        ),
+        ("Paris, France\nTotal 5,000", "Paid 5,000", "Step 5 failed"),
+        (
+            "Hello, world\nMeasured 5,000.00 mm.",
+            "Read 5,000 mm",
+            "Step 5 failed",
+        ),
+        # Other capitals before a number are part of an identifier.
+        *(
+            (name + number, f"Got {name}{number}", f"Step {number} failed")
+            for name, number in (
+                ("ERR", "500"),
+                ("SHA", "256"),
+                ("SKU", "101"),
+                ("ROW", "12"),
+                ("usd", "42"),
+                ("ID_USD", "42"),
+            )
+        ),
     ],
 )
 def test_decimal_and_grouped_answers_do_not_supply_fragments(
@@ -1428,6 +1706,7 @@ def test_long_grouped_amount_is_joined_once(monkeypatch):
         "id,amount,note",
         '"id", "amount", "note"',
         '"id","amount","note"',
+        '" id ", "amount", "note"',
     ],
 )
 def test_csv_cell_over_the_parser_limit_is_read_as_text(mark, header):
@@ -1454,7 +1733,8 @@ def test_keyword_before_a_quote_can_introduce_a_fraction():
       with yield bigdecimal bignumeric bytes date datetime decimal double float
       float64 int64 integer interval json jsonb money numeric range real string
       time timestamp timestamptz assert raise elif while await del bool boolean
-      geography struct array varchar char text uuid timetz
+      geography struct array varchar char text uuid timetz default bigint bytea
+      int smallint
   """
   for keyword in keywords.split():
     for reference, title in (

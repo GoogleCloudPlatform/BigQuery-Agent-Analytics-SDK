@@ -24,6 +24,7 @@ from dataclasses import replace
 from decimal import Decimal
 from decimal import InvalidOperation
 import io
+import itertools
 import json
 import re
 import string
@@ -89,32 +90,70 @@ _QUOTED_FRACTION = re.compile(
 _BEFORE_LIST = re.compile(rf"(?:^|\s){_PREFIX}$")
 # A word that a string can follow, as in r".75", IN'total' or NUMERIC".75".
 _KEYWORDS = (
-    "all and any assert await between case contains del distinct elif else "
-    "escape except from glob having ilike intersect into like limit not over "
-    "print qualify raise regexp return rlike select set some then union using "
-    "values when where while with yield "
-    "array bigdecimal bignumeric bool boolean bytes char date datetime decimal "
-    "double float float64 geography int64 integer interval json jsonb money "
-    "numeric range real string struct text time timestamp timestamptz timetz "
-    "uuid varchar"
+    "all and any assert await between case contains default del distinct elif "
+    "else escape except from glob having ilike intersect into like limit not "
+    "over print qualify raise regexp return rlike select set some then union "
+    "using values when where while with yield "
+    "array bigdecimal bigint bignumeric bool boolean bytea bytes char date "
+    "datetime decimal double float float64 geography int int64 integer "
+    "interval json jsonb money numeric range real smallint string struct text "
+    "time timestamp timestamptz timetz uuid varchar"
 )
 _STRING_WORD = rf"(?:[a-z]{{1,2}}|{_KEYWORDS.replace(' ', '|')})"
 _ENDS_STRING_WORD = re.compile(rf"(?<!\w){_STRING_WORD}$")
 # An operator shows that the text is code and not a label.
 _OPERATOR = re.compile(r"[=<>%|;*+]")
-# An apostrophe in prose, as in didn't or O'Brien. Any other quote can
-# delimit a string, as in IN's='.500' or L'key:'.500'.
+# An apostrophe in prose, as in didn't. Any other quote can delimit a
+# string, as in IN's='.500' or L'key:'.500'.
 _WORD_END = r"(?:[\s.,;!?)\"”]|$)"
 _APOSTROPHE = re.compile(
     rf"(?<!\w)((?!{_STRING_WORD}['’])[^\W\d_]+"
     rf"(?=['’](?:[dmst]|ll|re|ve){_WORD_END})"
     rf"|i(?=['’](?:[dm]|ll|ve){_WORD_END})"
     rf"|(?:he|it)(?=['’](?:[ds]|ll){_WORD_END})"
-    rf"|we(?=['’](?:d|ll|re|ve){_WORD_END})"
-    rf"|o(?=['’][^\W\d_]{{2,}}(?:['’]s)?{_WORD_END}))['’]"
+    rf"|we(?=['’](?:d|ll|re|ve){_WORD_END}))['’]"
+)
+# The apostrophe in O'Brien. The one in O'key can open a string.
+_NAME_APOSTROPHE = re.compile(
+    rf"(?<!\w)O['’](?=[A-Z][a-z]+(?:['’]s)?{_WORD_END})"
 )
 # An apostrophe before a space cannot open a string, as in the users' files.
 _TRAILING_APOSTROPHE = re.compile(r"['’](?=\s)")
+# ISO 4217 currency codes, including the recently retired ANG and BGN. Other
+# capitals before digits, as in SKU101 or ERR500, are part of an identifier.
+_CURRENCY_CODES = (
+    "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND "
+    "BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF "
+    "DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD "
+    "HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW "
+    "KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR "
+    "MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN "
+    "PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN "
+    "SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VED "
+    "VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG"
+).replace(" ", "|")
+_ATTACHED_CODE = re.compile(rf"(?<!\w)({_CURRENCY_CODES})(?=[0-9])")
+_CURRENCY_SIGN = (
+    r"[$¢-¥\u058f\u060b\u07fe\u07ff\u09f2\u09f3\u09fb\u0af1\u0bf9\u0e3f"
+    r"\u17db\u20a0-\u20cf\ua838\ufdfc\ufe69\uff04\uffe0\uffe1\uffe5\uffe6]"
+)
+_CURRENCY_WORD = r"(?i:fr|kr|rs|zł|руб|रु)"
+# A currency sign, code or abbreviation after a number, as in 5€ or 5 USD.
+_CURRENCY = rf"(?:{_CURRENCY_SIGN}|{_CURRENCY_CODES}|{_CURRENCY_WORD})"
+# The same before a number, as in $5, USD5 or Rs.5. But KR5 and 101USD5 are
+# identifiers.
+_BEFORE_PRICE = re.compile(
+    rf"(?:{_CURRENCY_SIGN}|(?<!\w)(?:{_CURRENCY_CODES}|"
+    rf"{_CURRENCY_WORD}(?=[.\s(+−-])))\.?[\s(+−-]*$"
+)
+# The text between a label and its number, as in Total 5.
+_BEFORE_LABELED = re.compile(r"[^\W\d_]\s+$")
+# The digits that can continue an amount after a comma. Text can follow 000,
+# as in 5,000 mm, but other digits must end the field, as in 5,250.00 USD.
+_NEXT_GROUP = re.compile(
+    rf"(?:000(?:\.[0-9]+)?|[0-9]{{3}}(?:\.[0-9]+)?(?=\s*(?:{_CURRENCY}\s*)?\)?$))"
+    rf"(?:\s*({_CURRENCY})(?![\w-])|(?![0-9A-Za-z_]))"
+)
 # The digits of a fraction right before the next field, as in .75,100.
 _FRACTION_FIELD = re.compile(r"(?:^|[^0-9.])\.([1-9][0-9]{0,2})[,\n]\Z")
 _JOINED = re.compile(r"[-/:]\.?[0-9]|[a-z]+[0-9-]|_")
@@ -393,15 +432,26 @@ def _candidate_forms(
     *escaped, plain = _unescaped(literal)
     for layer in escaped:
       yield _normalized_quote(layer).casefold(), False
-    yield _normalized_quote(plain).casefold(), readable
     if identifier or not readable:
+      yield _normalized_quote(plain).casefold(), False
       continue
     # An escaped quote can also be a character inside a longer string.
     quoted = _unescaped(literal, quotes=False)[-1]
-    if quoted != plain:
-      yield _normalized_quote(quoted).casefold(), True
-    for cell in {cell for row in _csv_rows(plain) for cell in row}:
-      yield cell, True
+    for cell in {plain, quoted}.union(*_csv_rows(plain)):
+      form, amounts = _normalized_quote(cell).casefold(), _amount_text(cell)
+      if amounts != form:
+        yield form, False
+      yield amounts, True
+
+
+def _amount_text(text: str) -> str:
+  """Normalize text to read its amounts, after using its capital letters.
+
+  Only the capitals show that USD5 is a price, and sku5 is not, or that
+  O'Brien is a name, and o'key can open a string.
+  """
+  text = _ATTACHED_CODE.sub(r"\1 ", _NAME_APOSTROPHE.sub("O ", text))
+  return _normalized_quote(text).casefold()
 
 
 def _numbers(text: str) -> Iterator[Decimal]:
@@ -467,19 +517,23 @@ def _quote_readings(text: str) -> dict[int, tuple[str, ...]]:
           and (text[start + 1].isalnum() or text[end - 1].isalnum())
       ):
         unclear[style].add(start)
-    # Pairs close inside out. Walk back from the right so an unclear
-    # enclosing pair also covers its contents, whatever their quote style.
-    boundary = cell.end()
+    # Pairs close inside out. Walk back from the right so each string comes
+    # after the strings around it, whatever their quote style.
+    enclosing: list[tuple[int, bool]] = []
     for start, end in reversed(pairs):
+      while enclosing and start < enclosing[-1][0]:
+        enclosing.pop()
       marks = unclear[_STYLE[text[end]]]
-      if start > boundary:
-        # In log='x=".75"' both strings start at explicit assignments.
-        if not boundary or text[boundary - 1] != "=" or text[start - 1] != "=":
-          continue
-      elif marks:
-        boundary = start
+      nested = bool(enclosing)
+      # In log='x=".75"' both strings start at explicit assignments.
+      clear = not nested or (enclosing[-1][1] and text[start - 1] == "=")
+      # The outer string must be the only unclear one of its style, and its
+      # last quote must not be an inch mark or apostrophe.
+      assigned = start > 0 and text[start - 1] == "="
+      sole = marks <= {start} and not text[end - 1].isalnum()
+      enclosing.append((start, clear and assigned and sole))
       # Another pair of this style can shift the quotes, before or after it.
-      if not marks <= {start}:
+      if not clear or not marks <= {start}:
         continue
       if _QUOTED_FRACTION.fullmatch(text, start + 1, end) and (
           "," not in text[start:end]
@@ -489,6 +543,7 @@ def _quote_readings(text: str) -> dict[int, tuple[str, ...]]:
       # A string prefix or keyword can also introduce a fraction.
       if (
           not marks
+          and not nested
           and _ends_label(text[end - 1])
           and not _OPERATOR.search(text, start, end)
           and not _ENDS_STRING_WORD.search(text, max(0, end - 12), end)
@@ -635,62 +690,138 @@ def _has_spaced_header(text: str) -> bool:
   return bool(re.match(r"[^\r\n]*[^\S\r\n]", text))
 
 
-def _splits_amount(cell: str) -> bool:
-  """Whether the last digits follow a currency prefix, as in Rs.5 or USD5."""
-  cell = cell.rstrip()
+def _splits_amount(cell: str) -> str:
+  """Return the kind of amount that the next cell can continue, if any.
+
+  The digits at the end can be a price, as in Total €5 or Rs.5, or follow a
+  label, as in Order 101. A bare number such as - 101 can be a field.
+  """
   before = cell.rstrip(string.digits)
-  if before == cell:
-    return False
-  prefix = before.rstrip().rstrip("+-−").rstrip()
-  return bool(prefix) and (
-      unicodedata.category(prefix[-1]) == "Sc"
-      or bool(re.search(r"[^\W\d_]\.$|(?<!\w)[A-Z]{3}$", before))
+  if not re.fullmatch("[1-9][0-9]{0,2}", cell[len(before) :]):
+    return ""
+  if _BEFORE_PRICE.search(before):
+    return "price"
+  if not re.search(r"\w", before):
+    return "bare"
+  # The digits in SKU101, No.101 or Order #101 identify something.
+  return "label" if _BEFORE_LABELED.search(before) else ""
+
+
+def _grouped_fields(row: list[str], width: int) -> list[tuple[str, list[int]]]:
+  """Find each amount and the fields that can continue it, as in $5,000."""
+  amounts: list[tuple[str, list[int]]] = []
+  for i, (left, cell) in enumerate(zip(row, row[1:]), 1):
+    group = _NEXT_GROUP.match(cell)
+    if not group:
+      continue
+    if amounts and amounts[-1][1][-1] == i - 1 and len(left) == 3:
+      kind, fields = amounts.pop()
+      fields.append(i)
+    else:
+      kind, fields = _splits_amount(left), [i]
+    if kind:
+      # Below order_id, amount the 101 in 101,000 USD can be a field.
+      if kind == "bare" and group[1] and len(row) > width:
+        kind = "price"
+      amounts.append((kind, fields))
+  return amounts
+
+
+def _divide_row(
+    row: list[str], width: int, spaced: bool, prose: set[str]
+) -> list[str]:
+  """Return the cells of a row, rejoining amounts such as Total €5,000.
+
+  Commas inside amounts give a row more fields than the header has columns.
+  A row with one field for each column is not changed. But below a line such
+  as Paris, France, which can be prose, the 000 in $5,000 is not a field. The
+  names in such a line are given in prose.
+  """
+  # Total 5,000 can be prose too, but not Order 101,000 below Order, Amount.
+  prose_label = (
+      prose
+      and len(row) == width
+      and prose.isdisjoint(re.findall(r"\w+", row[0].casefold()))
   )
-
-
-def _join_prose(row: list[str], width: int) -> list[str]:
-  """Join the groups of an unquoted price, reserving fields for its siblings."""
-  cells: list[list[str]] = []
+  # A comma between words, as in Paris, France or Main St, Apt 2, is not part
+  # of an amount. Neither is the one in Jan 1, 2026. Below a header without
+  # spaces, the one in Ann,Paris separates columns.
+  words = [
+      bool(re.search(r"[^\W\d_]", cell))
+      and _splits_amount(cell) != "price"
+      and not _NEXT_GROUP.match(cell)
+      for cell in row
+  ]
   extra = len(row) - width
-  joining = False
+  for i, cell in enumerate(row[1:], 1):
+    year = re.match(r"\s*(?:19|20)[0-9]{2}(?![0-9])", cell)
+    if (
+        words[i - 1]
+        and (words[i] or year and re.search("[0-9]", row[i - 1]))
+        and (spaced or cell[0].isspace())
+    ):
+      extra -= 1
+
+  joined: set[int] = set()
+  thousands: set[int] = set()
+  ranges: set[int] = set()
+  prices: set[int] = set()
+  likely: set[int] = set()
+  labels: set[int] = set()
+  others: set[int] = set()
+  unclear = False
+  for kind, fields in _grouped_fields(row, width):
+    zeros = [*itertools.takewhile(lambda i: row[i].startswith("000"), fields)]
+    # The 000.50 in $5,000,000.50 can be a field, and so can 000-2.
+    if len(zeros) > 1 and re.match("000[-./:]", row[zeros[-1]]):
+      zeros.pop()
+    if kind == "price":
+      if len(row) != width or prose or len(zeros) > 1:
+        thousands.update(zeros)
+      prices.update(fields)
+      if len(fields) > 1 and row[fields[-1]].isdigit():
+        unclear = True
+        # The last group can be a field too, as in $5,250,101, but not 000.
+        if not row[fields[-1]].startswith("000"):
+          fields = fields[:-1]
+      likely.update(fields)
+      continue
+    others.update(fields)
+    if kind == "label":
+      if prose_label:
+        joined.update(zeros)
+      labels.add(fields[0])
+    # A number such as 5,000,000 or a range such as 1,500,000-2,000 can
+    # explain the extra fields too.
+    if spaced and re.match("000[-/:]", row[fields[-1]]):
+      ranges.update(fields)
+    elif spaced and extra > 0 and len(zeros) == len(row) - 1:
+      joined.update(fields)
+  # In $5,000,$2,000 below three columns, one 000 must be a field.
+  if prose or len(row) <= width or len(thousands) <= len(row) - width:
+    joined |= thousands
+  # Other digits and ranges join only if the row has room for all of them. In
+  # 18,500,$3,250,101 the 101 can also be a field.
+  rivals = others if unclear else set()
+  for groups in (ranges | prices, ranges | likely):
+    if len(groups | rivals) <= extra:
+      joined |= groups
+  # The last field can complete a label, as in 101,000,Total 5,000.
+  last = len(row) - 1
+  if (
+      last in labels - joined
+      and len(row) - width - len(joined) == 1
+      and re.match(r"000(?!\.)", row[last])
+  ):
+    joined.add(last)
+
+  cells: list[list[str]] = []
   for i, cell in enumerate(row):
-    if i and re.match(r"[0-9]{3}(?![0-9A-Za-z_])", cell):
-      left = row[i - 1]
-      suffix = cell[3:].strip()
-      last = i == len(row) - 1
-      if extra > 0 and left.isdigit() and suffix:
-        # The currency can follow the price, as in 5,000 USD.
-        joining = (
-            joining
-            or unicodedata.category(suffix[0]) == "Sc"
-            or bool(re.fullmatch(r"[A-Z]{3}", suffix))
-        )
-      if extra > 0 and last and cell.startswith("000"):
-        # A trailing group can complete a label such as "Total 5,000".
-        joining = joining or bool(re.search(r"[^\W\d_]\s+[0-9]+$", left))
-      # A final price can also be prose, as in Paris, France\nTotal €5,250.
-      standalone = (
-          last
-          and len(cells) == 1
-          and (cell.startswith("000") or not suffix or suffix.startswith("."))
-      )
-      if joining and (extra > 0 or standalone or (extra < 0 and last)):
-        cells[-1].append(cell)
-        extra -= 1
-        # Stop before the 101 in $5,000,101,000 under a three-column header.
-        joining = (len(cell) == 3 and extra > 0) or _splits_amount(cell)
-        continue
-    cells.append([cell])
-    joining = _splits_amount(cell)
+    if i in joined:
+      cells[-1].append(cell)
+    else:
+      cells.append([cell])
   return [",".join(parts) for parts in cells]
-
-
-# A measurement, a range or a price can occupy a whole line of prose.
-_PROSE_AMOUNT = re.compile(
-    r"[^,]*[^\W\d_]\s+[0-9]+,000(?:\.[0-9]+)?\s+[^\W\d_]+"  # Measured 5,000 mm
-    r"|[^,]*[0-9](?:,[0-9]{3})*,000-[0-9]+(?:,[0-9]{3})+"  # 1,000-2,500
-    r"|[^,]*[^\d,][0-9]{1,3}(?:,000){2,}"  # Total €5,000,000
-)
 
 
 def _csv_rows(text: str) -> list[list[str]]:
@@ -705,22 +836,19 @@ def _csv_rows(text: str) -> list[list[str]]:
     header = next(rows)
     if len(header) < 2 or not all(key.strip().isidentifier() for key in header):
       return []
+    name = header[0].strip()
+    prose: set[str] = set()
+    if len(header) == 2 and len(name) > 1 and name.isalpha() and name.istitle():
+      prose.update(key.strip().casefold() for key in header)
     table = []
     for row in rows:
       cells = row
       if spaced or len(row) > len(header):
-        cells = _join_prose(row, len(header))
-      if spaced:
-        line = ",".join(row)
-        if _PROSE_AMOUNT.fullmatch(line) or (
-            len(row) > len(header)
-            and re.fullmatch(r"[0-9]{1,3}(?:,000)+", line)
-        ):
-          cells = [line]
-      elif len(cells) != len(header) and len(row) > 1:
+        cells = _divide_row(row, len(header), spaced, prose)
+      if not spaced and len(cells) != len(header) and len(row) > 1:
         # A ragged row can still disclose each field. Keep the complete
         # reading as well, including a grouped value after a fraction.
-        table.append([_normalized_quote(",".join(row)).casefold()])
+        table.append([",".join(row)])
         if (
             len(header) == 2
             and len(cells) > 2
@@ -728,7 +856,7 @@ def _csv_rows(text: str) -> list[list[str]]:
             and _AMOUNT.fullmatch(",".join(cells[1:]))
         ):
           continue
-      table.append([_normalized_quote(cell).casefold() for cell in cells])
+      table.append(cells)
     return table
   except csv.Error:
     # Fall back to checking the complete text.
@@ -751,7 +879,7 @@ def _add_amounts(
 ) -> None:
   """Add the private amounts in each CSV cell, or in the complete text."""
   text = text.lstrip("\ufeff")
-  rows = _csv_rows(text)
+  rows = [[_amount_text(cell) for cell in row] for row in _csv_rows(text)]
   spaced = _has_spaced_header(text)
   if spaced or not rows:
     # "Paris, France" can be a header or prose, so read a row like
@@ -761,7 +889,7 @@ def _add_amounts(
     names = re.split(r"[\r\n]", text, maxsplit=1)[0].split(",")
     split = bool(rows) or (
         len(names) > 1
-        and all(n.strip().strip('"').isidentifier() for n in names)
+        and all(n.strip().strip('"').strip().isidentifier() for n in names)
     )
     # The prose pass must not turn the price in a single cell back into
     # separate fields. Actual fields are still checked below.
@@ -773,9 +901,7 @@ def _add_amounts(
         for match in _AMOUNT.finditer(cell)
         if "," in match[0]
     }
-    for value, group in _amounts(
-        _normalized_quote(text).casefold(), private=True, split=split
-    ):
+    for value, group in _amounts(_amount_text(text), private=True, split=split):
       if group not in grouped:
         amounts.setdefault(value, set()).add(group)
   for row in rows:
