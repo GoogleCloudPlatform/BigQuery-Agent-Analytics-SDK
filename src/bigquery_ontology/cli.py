@@ -1197,8 +1197,10 @@ def import_dataplex_glossary_command(
         help=(
             "Most entry links read per term in each location searched, in "
             "pages of at most 10. A term with more in one location fails "
-            "the import instead of being cut short. Used only with "
-            "--include-links or --include-definitions."
+            "the import instead of being cut short. Affects only lookups "
+            "made with --include-links or --include-definitions. On every "
+            "run, the limit must be a positive integer or the import exits "
+            "with code 2."
         ),
     ),
     link_locations: list[str] | None = typer.Option(
@@ -1209,8 +1211,10 @@ def import_dataplex_glossary_command(
             "repeat for several. A lookup finds only the links stored in "
             "its location, and a definition link is stored in its data "
             "asset's location. Defaults to the glossary's location, which "
-            "is otherwise searched only if listed. Used only with "
-            "--include-links or --include-definitions."
+            "is otherwise searched only if listed. Affects only lookups "
+            "made with --include-links or --include-definitions. On every "
+            "run, each location must be a lowercase location ID or the "
+            "import exits with code 2."
         ),
     ),
     output_path: str | None = typer.Option(

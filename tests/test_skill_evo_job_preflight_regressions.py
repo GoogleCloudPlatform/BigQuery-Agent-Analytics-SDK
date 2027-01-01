@@ -36,7 +36,9 @@ from skill_evolution_job import tools
 
 
 @pytest.fixture(autouse=True)
-def _offline_job(monkeypatch):
+def _offline_job(monkeypatch, tmp_path):
+  # A run without run_dir makes its own folder under the temp directory.
+  monkeypatch.setattr(job_main.tempfile, "tempdir", str(tmp_path))
   # Register restoration even when the original variable is absent: main
   # binds the cap directly in os.environ during every asynchronous run.
   monkeypatch.setenv("EVOLUTION_MAX_ROUNDS", "")
@@ -266,6 +268,24 @@ def test_independent_agent_runs_have_separate_round_budgets(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("model", "temperature"),
+    [
+        ("gemini-3.8-flash", None),
+        ("publishers/google/models/gemini-3.8-flash", None),
+        ("gemini-2.5-pro", 0.1),
+    ],
+)
+def test_classifier_sampling_for_default_and_override(model, temperature):
+  client = Mock()
+  generate = client.models.generate_content
+  generate.return_value.text = '{"classification":"SKILL_FAILURE"}'
+  bottleneck.classify_failure(client, model, {}, classifier_prompt="Classify")
+  config = generate.call_args.kwargs["config"]
+  assert config.temperature == temperature
+  assert config.response_mime_type == "application/json"
+
+
+@pytest.mark.parametrize(
     "evidence_key", ["sub_trajectories", "execution_sub_trajectories"]
 )
 @pytest.mark.parametrize("category", ["meaningful", "declined"])
@@ -340,3 +360,52 @@ def test_bottleneck_skips_an_agent_named_with_a_non_string(
 
   assert len(result.skill_failures) == 3
   assert result.recommendation == "support"
+
+
+@pytest.mark.parametrize(
+    ("failure_type", "fallback"),
+    [("SKILL_FAILURE", "billing"), ("ROUTING_FAILURE", "support")],
+)
+def test_bottleneck_falls_back_when_no_agent_name_is_readable(
+    monkeypatch, caplog, failure_type, fallback
+):
+  # With every name unreadable, the recommendation falls back to the
+  # registry default for that failure type, and one warning says why.
+  sessions = [
+      {
+          "question": f"question {i}",
+          "metrics": {"response_usefulness": {"category": "meaningful"}},
+          "sub_trajectories": [{"outcome": "parroted"}],
+      }
+      for i in range(3)
+  ]
+  replies = iter([["support"], None, ""])
+  classifier = Mock(
+      side_effect=lambda *args, **kwargs: {
+          "classification": failure_type,
+          "agent_responsible": next(replies),
+          "confidence": 1.0,
+      }
+  )
+  monkeypatch.setattr(bottleneck, "classify_failure", classifier)
+  monkeypatch.setenv("BOTTLENECK_WORKERS", "1")
+
+  with caplog.at_level("WARNING", logger=bottleneck.logger.name):
+    result = bottleneck.detect_bottleneck(
+        {"sessions": sessions},
+        client=object(),
+        agents={
+            "support": {"label": "Support"},
+            "billing": {"label": "Billing"},
+        },
+    )
+
+  assert result.recommendation == fallback
+  skipped = [
+      r.getMessage()
+      for r in caplog.records
+      if "unreadable agent name" in r.getMessage()
+  ]
+  assert skipped == [
+      f"Skipped 3 of 3 {failure_type} replies with an unreadable agent name"
+  ]

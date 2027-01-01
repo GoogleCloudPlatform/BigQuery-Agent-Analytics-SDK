@@ -297,6 +297,23 @@ _LLM_JUDGES = {
 }
 
 
+def _check_judge_threshold(threshold: Optional[float]) -> None:
+  """Exit 2 on an LLM-judge ``--threshold`` no 0-1 score can be held to.
+
+  A NaN/inf or out-of-range threshold could otherwise reach the judge
+  and, with ``--exit-code``, green-gate CI or fail every session.
+  """
+  if threshold is not None and not (
+      math.isfinite(threshold) and 0.0 <= threshold <= 1.0
+  ):
+    typer.echo(
+        "Error: --threshold must be a finite value in [0.0, 1.0], got"
+        f" {threshold!r}.",
+        err=True,
+    )
+    raise typer.Exit(code=2)
+
+
 # ------------------------------------------------------------------ #
 # Commands                                                             #
 # ------------------------------------------------------------------ #
@@ -561,6 +578,7 @@ def evaluate(
             err=True,
         )
         raise typer.Exit(code=2)
+      _check_judge_threshold(threshold)
       with_t, without_t = entry
       ev = with_t(threshold) if threshold is not None else without_t()
     elif evaluator == "context_cache_hit_rate":
@@ -590,7 +608,7 @@ def evaluate(
         connection_id=connection_id,
     )
     report = client.evaluate(evaluator=ev, filters=filters, strict=strict)
-    _echo_report(report, fmt, exit_code)
+    _echo_report(report, fmt, exit_code, evaluator=ev)
   except typer.Exit:
     raise
   except Exception as exc:
@@ -598,7 +616,12 @@ def evaluate(
     raise typer.Exit(code=2)
 
 
-def _echo_report(report: EvaluationReport, fmt: str, exit_code: bool) -> None:
+def _echo_report(
+    report: EvaluationReport,
+    fmt: str,
+    exit_code: bool,
+    evaluator: Any = None,
+) -> None:
   """Print a CI-safe report and apply the optional exit-code gate.
 
   Session IDs, judge feedback and judge-chosen metric names come from
@@ -611,7 +634,9 @@ def _echo_report(report: EvaluationReport, fmt: str, exit_code: bool) -> None:
   if exit_code and (
       report.pass_rate < 1.0 or report.details.get("inference_errors", 0) > 0
   ):
-    _emit_evaluate_failures(report)
+    _emit_evaluate_failures(
+        report, judge_thresholds=_judge_thresholds(evaluator)
+    )
     raise typer.Exit(code=1)
 
 
@@ -668,8 +693,47 @@ def _format_feedback_snippet(
   return "".join(parts).rstrip() + "\u2026"
 
 
+def _judge_thresholds(evaluator: Any) -> Optional[dict[str, float]]:
+  """Each criterion's threshold, by name, for an LLM judge; otherwise None."""
+  if not isinstance(evaluator, LLMAsJudge):
+    return None
+  return {c.name: c.threshold for c in evaluator._criteria}
+
+
+def _unscored_criteria(
+    session: Any, judge_thresholds: Optional[dict[str, float]]
+) -> list[str]:
+  """Names of the judge criteria a failing session has no score for.
+
+  Uses the report's own ``details["unscored_criteria"]`` list when it has
+  one, and otherwise the judge's criteria missing from ``scores``. A
+  session whose evaluation raised was never judged, so it has none.
+  """
+  if session.details.get("evaluation_error") is not None:
+    return []
+  recorded = session.details.get("unscored_criteria")
+  if isinstance(recorded, list):
+    names = list(dict.fromkeys(str(name) for name in recorded))
+  else:
+    names = list(judge_thresholds or {})
+  return [name for name in names if name not in session.scores]
+
+
+def _usable_threshold(value: Any) -> Optional[float]:
+  """*value* when it is a finite number (not a bool), otherwise None."""
+  if (
+      isinstance(value, (int, float))
+      and not isinstance(value, bool)
+      and math.isfinite(value)
+  ):
+    return value
+  return None
+
+
 def _emit_evaluate_failures(
-    report: EvaluationReport, max_sessions: int = 10
+    report: EvaluationReport,
+    max_sessions: int = 10,
+    judge_thresholds: Optional[dict[str, float]] = None,
 ) -> None:
   """Report unevaluated sessions and threshold failures before --exit-code exits.
 
@@ -684,6 +748,15 @@ def _emit_evaluate_failures(
   metric name and the snippet are escaped with :func:`escape_log_text`,
   so event data and judge replies cannot break a FAIL line or put a
   workflow command in it.
+
+  A judge criterion that has no score for a failing session gets its
+  own ``unscored`` FAIL line, so a judge reply with no readable score
+  doesn't look like a low score or a session with no detail. The
+  criteria come from the session's ``details["unscored_criteria"]``
+  when the report records them, and otherwise from *judge_thresholds*
+  (each LLM-judge criterion's threshold, by name), which also supplies
+  the threshold shown. A scored judge criterion is checked against the
+  same threshold, so one that passed gets no FAIL line.
 
   A failing session is guaranteed to produce at least one FAIL line —
   never just the summary header. Capped at ``max_sessions`` most-recent
@@ -727,9 +800,13 @@ def _emit_evaluate_failures(
       detail = s.details.get(f"metric_{metric_name}") or {}
       passed_field = detail.get("passed")
       threshold = detail.get("threshold")
+      if threshold is None:
+        # LLM-judge criteria keep no per-metric detail; their threshold
+        # comes from the judge itself.
+        threshold = _usable_threshold((judge_thresholds or {}).get(metric_name))
       # Decide pass/fail for this metric. Prefer the stashed ``passed``
       # flag; fall back to score vs threshold when the detail isn't
-      # populated (older custom evaluators).
+      # populated (older custom evaluators, LLM judges).
       if passed_field is not None:
         if passed_field:
           continue
@@ -765,12 +842,28 @@ def _emit_evaluate_failures(
       # context even when observed / budget weren't declared (custom
       # metrics, LLM judges).
       parts.append(f"score={score:.4g}")
-      if threshold is not None and isinstance(threshold, (int, float)):
+      if _usable_threshold(threshold) is not None:
         parts.append(f"threshold={threshold:.4g}")
       # LLM judges populate ``SessionScore.llm_feedback`` with the
       # judge's justification. Surface a bounded snippet on the FAIL
       # line so CI logs explain *why* without dumping the full JSON.
       # Code-based metrics leave ``llm_feedback`` empty and skip this.
+      if feedback_snippet is not None:
+        parts.append(f'feedback="{feedback_snippet}"')
+      typer.echo("  " + " ".join(parts), err=True)
+      emitted_for_session = True
+
+    # A judge criterion with no score for this session: the judge's reply
+    # had no readable score for it, which fails the session. A session
+    # whose evaluation raised was never judged, so it keeps the line below.
+    for metric_name in _unscored_criteria(s, judge_thresholds):
+      parts = [
+          f"FAIL session={session_id} metric={escape_log_text(metric_name)}",
+          "unscored",
+      ]
+      threshold = _usable_threshold((judge_thresholds or {}).get(metric_name))
+      if threshold is not None:
+        parts.append(f"threshold={threshold:.4g}")
       if feedback_snippet is not None:
         parts.append(f'feedback="{feedback_snippet}"')
       typer.echo("  " + " ".join(parts), err=True)
@@ -2302,8 +2395,8 @@ def materialize_window(
   Exit codes:
       0 — every discovered session materialized cleanly.
       1 — expected failure. Either at least one session failed
-          (partial result; checkpoint advanced only to the last
-          successful session) OR --validate-binding detected
+          (only successes strictly before the first failure can
+          advance the checkpoint) OR --validate-binding detected
           schema drift against live BigQuery before extraction
           (no sessions materialized; drift recorded in the state
           table audit trail).
@@ -2954,17 +3047,7 @@ def evalbench_score(
       raise typer.Exit(code=2)
     # Reject the reserved ADK plugin table before any BigQuery call.
     _validate_destination_table("table_id", table_id)
-    # Judge scores are 0-1; a NaN/inf or out-of-range threshold would
-    # otherwise reach the judge and, with --exit-code, green-gate CI.
-    if threshold is not None and not (
-        math.isfinite(threshold) and 0.0 <= threshold <= 1.0
-    ):
-      typer.echo(
-          "Error: --threshold must be a finite value in [0.0, 1.0], got"
-          f" {threshold!r}.",
-          err=True,
-      )
-      raise typer.Exit(code=2)
+    _check_judge_threshold(threshold)
     with_t, without_t = entry
     judge = with_t(threshold) if threshold is not None else without_t()
 
@@ -3006,7 +3089,7 @@ def evalbench_score(
         "events_table": pinned.events_table,
         "pinned_sessions": pinned.session_count,
     }
-    _echo_report(report, fmt, exit_code)
+    _echo_report(report, fmt, exit_code, evaluator=judge)
   except typer.Exit:
     raise
   except Exception as exc:  # noqa: BLE001

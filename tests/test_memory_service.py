@@ -14,10 +14,13 @@
 
 """Tests for BigQuery memory service."""
 
+import copy
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import logging
+import re
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -826,7 +829,11 @@ class TestLLMModel:
     # Gemini 3.x ignores temperature; a low thinking level keeps room
     # under the cap for the answer.
     assert config.temperature is None
-    assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    # google-genai < 1.51.0 has no ThinkingLevel, so no thinking config.
+    if hasattr(types, "ThinkingLevel"):
+      assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    else:
+      assert config.thinking_config is None
 
   @pytest.mark.asyncio
   async def test_summarize_uses_current_model(self):
@@ -848,6 +855,97 @@ class TestLLMModel:
     kwargs = client.aio.models.generate_content.call_args.kwargs
     assert kwargs["model"] == "gemini-3.8-flash"
     self._assert_config(kwargs)
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_no_recent_memories_summarizes_all(self):
+    client = self._fake_genai("summary")
+    episodes = [
+        Episode(
+            session_id="1",
+            timestamp=datetime.now(timezone.utc),
+            user_message=f"message {i}",
+            agent_response=None,
+        )
+        for i in range(3)
+    ]
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=0
+      )
+    assert summary == "summary"
+    assert recent == []
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    assert all(f"User: message {i}" in prompt for i in range(3))
+
+  @staticmethod
+  def _numbered_episodes(n):
+    return [
+        Episode(
+            session_id="1",
+            timestamp=datetime.now(timezone.utc),
+            user_message=f"message {i}",
+            agent_response=None,
+        )
+        for i in range(n)
+    ]
+
+  @pytest.mark.asyncio
+  async def test_summarize_leaves_the_kept_recent_memory_out_of_the_prompt(
+      self,
+  ):
+    client = self._fake_genai("summary")
+    episodes = self._numbered_episodes(3)
+    expected_recent = list(episodes[2:])
+    # A deep copy, so an in-place edit of the caller's list or of any field
+    # of the episodes in it is caught below.
+    original = copy.deepcopy(episodes)
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=1
+      )
+    assert summary == "summary"
+    assert recent == expected_recent
+    # The caller's list and its episodes are left as they were.
+    assert episodes == original
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    assert "User: message 0" in prompt
+    assert "User: message 1" in prompt
+    assert "message 2" not in prompt
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_no_memories_does_not_call_the_model(self):
+    client = self._fake_genai("summary")
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          [], preserve_recent=0
+      )
+    assert summary is None
+    assert recent == []
+    client.aio.models.generate_content.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_fewer_memories_than_preserve_recent(self):
+    client = self._fake_genai("summary")
+    episodes = self._numbered_episodes(3)
+    expected = list(episodes)
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(episodes)
+    assert summary is None
+    assert recent == expected
+    client.aio.models.generate_content.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_summarize_with_negative_preserve_recent_summarizes_all(self):
+    client = self._fake_genai("summary")
+    episodes = self._numbered_episodes(3)
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          episodes, preserve_recent=-2
+      )
+    assert summary == "summary"
+    assert recent == []
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    assert all(f"User: message {i}" in prompt for i in range(3))
 
   @pytest.mark.asyncio
   async def test_profile_patterns_use_current_model(self):
@@ -904,25 +1002,28 @@ class TestLLMModel:
     assert (
         "Profile pattern extraction: the model returned no text" in caplog.text
     )
+    # The empty reply is reported once, not again as a parsing error.
+    assert "Failed to extract patterns" not in caplog.text
 
   @pytest.mark.asyncio
-  async def test_config_without_thinking_level_on_older_genai(self):
+  async def test_config_without_thinking_level_on_older_genai(
+      self, monkeypatch
+  ):
     # google-genai < 1.51.0 has no ThinkingLevel; the helpers must still
     # call the model, just without a thinking config.
     old_types = SimpleNamespace(
         GenerateContentConfig=types.GenerateContentConfig,
-        ThinkingConfig=types.ThinkingConfig,
     )
     config = memory_service._llm_config(old_types)
     assert config.max_output_tokens == 2048
     assert config.thinking_config is None
 
     client = self._fake_genai("summary")
-    with patch.object(types, "ThinkingLevel", None):
-      with patch("google.genai.Client", return_value=client):
-        summary, _ = await ContextManager().summarize_old_context(
-            self._episodes(), preserve_recent=1
-        )
+    monkeypatch.delattr(types, "ThinkingLevel", raising=False)
+    with patch("google.genai.Client", return_value=client):
+      summary, _ = await ContextManager().summarize_old_context(
+          self._episodes(), preserve_recent=1
+      )
     assert summary == "summary"
     kwargs = client.aio.models.generate_content.call_args.kwargs
     assert kwargs["config"].thinking_config is None
@@ -953,3 +1054,175 @@ class TestLLMModel:
         )
     assert [r.name for r in caplog.records] == [memory_service.logger.name]
     assert "the reply hit max_output_tokens=2048" in caplog.text
+
+
+class TestSummarizeOldContextOrder:
+  """summarize_old_context picks the recent memories by timestamp."""
+
+  _NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+
+  @classmethod
+  def _episode(cls, name, timestamp):
+    return Episode(
+        session_id=name,
+        timestamp=timestamp,
+        user_message=f"<{name}>",
+        agent_response=None,
+    )
+
+  @classmethod
+  def _days_ago(cls, *days):
+    return [cls._episode(f"day{d}", cls._NOW - timedelta(days=d)) for d in days]
+
+  @staticmethod
+  async def _summarize(memories, preserve_recent):
+    """Returns the names in the prompt and the names kept, both in order."""
+    original = [copy.copy(m) for m in memories]
+    client = TestLLMModel._fake_genai("summary")
+    with patch("google.genai.Client", return_value=client):
+      summary, recent = await ContextManager().summarize_old_context(
+          memories, preserve_recent=preserve_recent
+      )
+    assert summary == "summary"
+    # The caller's list and its episodes are left as they were.
+    # Comparing the fields as dicts also accepts an unchanged NaN or NaT.
+    assert [vars(m) for m in memories] == [vars(m) for m in original]
+    prompt = client.aio.models.generate_content.call_args.kwargs["contents"]
+    return re.findall(r"User: <(\w+)>", prompt), [m.session_id for m in recent]
+
+  @pytest.mark.asyncio
+  async def test_session_context_keeps_the_newest_episodes(self):
+    # The query returns the newest events first.
+    rows = [
+        {
+            "session_id": f"day{d}",
+            "event_type": "USER_MESSAGE_RECEIVED",
+            "timestamp": self._NOW - timedelta(days=d),
+            "content_summary": f"<day{d}>",
+        }
+        for d in (1, 2, 3, 4, 5)
+    ]
+    mock_client = MagicMock()
+    mock_client.query.return_value.result.return_value = rows
+    service = BigQueryMemoryService("project", "dataset", client=mock_client)
+    episodes = await service.get_session_context(
+        user_id="user", current_session_id="current"
+    )
+
+    old, recent = await self._summarize(episodes, preserve_recent=2)
+
+    assert old == ["day5", "day4", "day3"]
+    assert recent == ["day1", "day2"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "days, expected_recent",
+      [
+          ((5, 4, 3, 2, 1), ["day2", "day1"]),
+          ((3, 1, 5, 2, 4), ["day1", "day2"]),
+          ((3, 2, 5, 1, 4), ["day2", "day1"]),
+      ],
+  )
+  async def test_any_input_order(self, days, expected_recent):
+    old, recent = await self._summarize(self._days_ago(*days), 2)
+    assert old == ["day5", "day4", "day3"]
+    # The kept memories stay in the order of the input.
+    assert recent == expected_recent
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("preserve_recent", [0, -2])
+  async def test_preserve_none_summarizes_from_oldest_to_newest(
+      self, preserve_recent
+  ):
+    old, recent = await self._summarize(
+        self._days_ago(1, 2, 3), preserve_recent
+    )
+    assert old == ["day3", "day2", "day1"]
+    assert recent == []
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("preserve_recent", [3, 5])
+  async def test_short_list_is_returned_in_input_order(self, preserve_recent):
+    episodes = self._days_ago(1, 3, 2)
+    summary, recent = await ContextManager().summarize_old_context(
+        episodes, preserve_recent=preserve_recent
+    )
+    assert summary is None
+    assert [m.session_id for m in recent] == ["day1", "day3", "day2"]
+
+  @pytest.mark.asyncio
+  async def test_missing_timestamps_count_as_oldest(self):
+    day1, day2 = self._days_ago(1, 2)
+    missing_a = self._episode("missing_a", None)
+    missing_b = self._episode("missing_b", None)
+    memories = [day1, missing_a, day2, missing_b]
+
+    old, recent = await self._summarize(memories, preserve_recent=2)
+    assert old == ["missing_a", "missing_b"]
+    assert recent == ["day1", "day2"]
+
+    # Among themselves, the later one in the list is the more recent.
+    old, recent = await self._summarize(memories, preserve_recent=3)
+    assert old == ["missing_a"]
+    assert recent == ["day1", "day2", "missing_b"]
+
+    # Even a date before 1970 is more recent than a missing one.
+    ancient = self._episode("ancient", datetime(1, 1, 1, tzinfo=timezone.utc))
+    old, recent = await self._summarize([ancient, missing_a, missing_b], 1)
+    assert old == ["missing_a", "missing_b"]
+    assert recent == ["ancient"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("missing", ["NaN", "NaT"])
+  async def test_nan_and_nat_count_as_missing_timestamps(self, missing):
+    if missing == "NaT":
+      value = pytest.importorskip("pandas").NaT
+    else:
+      value = float("nan")
+    day1, day2 = self._days_ago(1, 2)
+    undated = self._episode("undated", value)
+    old, recent = await self._summarize(
+        [day1, undated, day2], preserve_recent=2
+    )
+    assert old == ["undated"]
+    assert recent == ["day1", "day2"]
+
+  @pytest.mark.asyncio
+  async def test_naive_timestamps_are_compared_as_utc(self, monkeypatch):
+    plus_two = timezone(timedelta(hours=2))
+    memories = [
+        self._episode("utc_12h", self._NOW),
+        self._episode("naive_11h", datetime(2026, 12, 20, 11, 0)),
+        # 10:30 UTC, although its wall time is the latest.
+        self._episode(
+            "utc_10h30", datetime(2026, 12, 20, 12, 30, tzinfo=plus_two)
+        ),
+        self._episode("naive_10h", datetime(2026, 12, 20, 10, 0)),
+    ]
+    # On a UTC machine, a naive timestamp read as local time would go unnoticed.
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    if hasattr(time, "tzset"):
+      time.tzset()
+    try:
+      old, recent = await self._summarize(memories, preserve_recent=2)
+    finally:
+      monkeypatch.undo()
+      if hasattr(time, "tzset"):
+        time.tzset()
+    assert old == ["naive_10h", "utc_10h30"]
+    assert recent == ["utc_12h", "naive_11h"]
+
+  @pytest.mark.asyncio
+  async def test_equal_timestamps_keep_the_order_of_the_list(self):
+    day2 = self._NOW - timedelta(days=2)
+    tied = [self._episode(name, day2) for name in ("a", "b", "c")]
+    (day1,) = self._days_ago(1)
+    (day3,) = self._days_ago(3)
+
+    old, recent = await self._summarize([day1, *tied, day3], 2)
+    assert old == ["day3", "a", "b"]
+    assert recent == ["day1", "c"]
+
+    old, recent = await self._summarize([day3, *tied, day1], 2)
+    assert old == ["day3", "a", "b"]
+    assert recent == ["c", "day1"]

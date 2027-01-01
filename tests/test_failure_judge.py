@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -995,6 +997,54 @@ class TestEndpoints:
     assert backend.max_output_tokens == 8192
 
   @pytest.mark.parametrize(
+      "client_location, kwargs, url_project",
+      [
+          ("asia-south1", {}, "p"),
+          ("asia-south1", {"project": "other"}, "other"),
+          (None, {"location": "asia-south1"}, "p"),
+          ("US", {"location": "asia-south1"}, "p"),
+          ("US", {}, None),
+          (None, {}, None),
+      ],
+  )
+  def test_endpoint_follows_the_bq_client(
+      self, client_location, kwargs, url_project
+  ):
+    bq = _client(_RecordingHttp(), location=client_location)
+    self._check_endpoint(fj.BigQueryJudgeBackend(bq, **kwargs), url_project)
+
+  @pytest.mark.parametrize(
+      "bq, kwargs, url_project",
+      [
+          (mock.MagicMock(), {}, None),
+          (mock.MagicMock(), {"location": "asia-south1"}, None),
+          (SimpleNamespace(project="p", location=123), {}, None),
+          (SimpleNamespace(project=123, location="asia-south1"), {}, None),
+          (SimpleNamespace(project="  ", location="asia-south1"), {}, None),
+          (None, {"location": "asia-south1"}, None),
+          (SimpleNamespace(project=" p ", location=" asia-south1 "), {}, "p"),
+          (None, {"project": " p ", "location": " asia-south1 "}, "p"),
+          (
+              SimpleNamespace(project="p", location="asia-south1"),
+              {"project": "  ", "location": "  "},
+              "p",
+          ),
+      ],
+  )
+  def test_endpoint_reads_only_text_values(self, bq, kwargs, url_project):
+    self._check_endpoint(fj.BigQueryJudgeBackend(bq, **kwargs), url_project)
+
+  @staticmethod
+  def _check_endpoint(backend, url_project):
+    expected = "gemini-3.8-flash"
+    if url_project:
+      expected = (
+          f"https://aiplatform.googleapis.com/v1/projects/{url_project}"
+          "/locations/global/publishers/google/models/gemini-3.8-flash"
+      )
+    assert f"endpoint => '{expected}'" in backend.query()
+
+  @pytest.mark.parametrize(
       "endpoint", ["p.d.m", "my-proj.ds.partner_model", "example.com:proj.ds.m"]
   )
   def test_remote_models(self, endpoint):
@@ -1701,6 +1751,124 @@ class TestIssue609:
     sizes, result = send(size - 1)
     assert sizes == [] and "over max_request_bytes" in result.reason
     assert f"{size} bytes" in result.reason
+
+  @pytest.mark.parametrize("stage", ["batch sizing", "final check"])
+  @pytest.mark.parametrize(
+      "helper", ["_fill_from_default", "_JobReference", "to_api_repr"]
+  )
+  def test_sizing_helper_failure_is_not_sent(self, monkeypatch, stage, helper):
+    from google.cloud import bigquery
+    from google.cloud.bigquery import job as bigquery_job
+
+    version = "3.40.1"
+    monkeypatch.setattr(bigquery, "__version__", version, raising=False)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(
+        _client(http, default_query_job_config=_external_default())
+    )
+    if stage == "final check":
+      size = backend.request_bytes(judge_system_prompt())
+      monkeypatch.setattr(backend, "request_bytes", lambda system: size)
+
+    def incompatible(*args, **kwargs):
+      raise TypeError("incompatible sizing helper")
+
+    cause_name = "TypeError"
+    if helper == "_fill_from_default":
+      owner = next(
+          cls for cls in bigquery.QueryJobConfig.__mro__ if helper in vars(cls)
+      )
+      monkeypatch.delattr(owner, helper)
+      cause_name = "AttributeError"
+    elif helper == "_JobReference":
+      monkeypatch.setattr(bigquery_job, helper, incompatible)
+    else:
+      monkeypatch.setattr(bigquery_job.QueryJob, helper, incompatible)
+
+    dossiers = [_named_dossier(k, k * 3000) for k in "ab"]
+    results = judge_failed_sessions(dossiers, backend, max_attempts=1)
+    assert http.bodies == []
+    assert [result.session_id for result in results] == ["a", "b"]
+    for result in results:
+      assert result.status == "error"
+      assert result.reason == (
+          "the request size could not be computed with this "
+          "google-cloud-bigquery version; it was not sent"
+          f" ({cause_name}; google-cloud-bigquery {version})"
+      )
+
+  @pytest.mark.parametrize(
+      ("version", "expected"),
+      [
+          pytest.param(..., "unknown", id="missing"),
+          pytest.param(None, "unknown", id="none"),
+          pytest.param("", "unknown", id="empty"),
+          pytest.param(" \t", "unknown", id="whitespace"),
+          pytest.param(123, "unknown", id="non-string"),
+          pytest.param(" 3.40.1 ", " 3.40.1 ", id="version-string"),
+      ],
+  )
+  def test_sizing_error_reports_client_version(
+      self, monkeypatch, version, expected
+  ):
+    from google.cloud import bigquery
+    from google.cloud.bigquery import job as bigquery_job
+
+    def incompatible(job):
+      raise TypeError("incompatible sizing helper")
+
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
+    if version is ...:
+      monkeypatch.delattr(bigquery, "__version__", raising=False)
+    else:
+      monkeypatch.setattr(bigquery, "__version__", version, raising=False)
+
+    (reply,) = backend.complete(
+        [fj.JudgeRequest("s", "system prompt", "prompt", {})]
+    )
+    assert reply.error == (
+        "the request size could not be computed with this "
+        "google-cloud-bigquery version; it was not sent"
+        f" (TypeError; google-cloud-bigquery {expected})"
+    )
+
+  @pytest.mark.parametrize("error_type", [AttributeError, TypeError])
+  def test_request_bytes_chains_sizing_helper_failure(
+      self, monkeypatch, error_type
+  ):
+    from google.cloud.bigquery import job as bigquery_job
+
+    original = error_type("incompatible sizing helper")
+
+    def incompatible(job):
+      raise original
+
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", incompatible)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    with pytest.raises(RuntimeError) as caught:
+      backend.request_bytes("system prompt")
+    assert type(caught.value) is fj._RequestSizingError
+    assert caught.value.__cause__ is original
+    assert http.bodies == []
+
+  def test_sizing_helper_value_error_propagates_unchanged(self, monkeypatch):
+    from google.cloud.bigquery import job as bigquery_job
+
+    original = ValueError("unexpected sizing helper failure")
+
+    def unexpected(job):
+      raise original
+
+    monkeypatch.setattr(bigquery_job.QueryJob, "to_api_repr", unexpected)
+    http = _RecordingHttp()
+    backend = fj.BigQueryJudgeBackend(_client(http))
+    with pytest.raises(ValueError) as caught:
+      backend.complete([fj.JudgeRequest("s", "system prompt", "prompt", {})])
+    assert caught.value is original
+    assert http.bodies == []
 
   def test_batches_split_by_the_body_sent(self):
     dossiers = [_named_dossier(k, k * 3000) for k in "abc"]

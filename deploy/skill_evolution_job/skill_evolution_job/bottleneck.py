@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from dataclasses import field
 import json
 import logging
+import math
 
 from google import genai
 from google.genai import types
@@ -145,6 +146,14 @@ class BottleneckResult:
     return len(self.skill_failures) / max(self.classified_count, 1) * 100
 
 
+def _finite(text: str) -> float:
+  """Parse a JSON number. NaN and Infinity are not valid JSON."""
+  value = float(text)
+  if not math.isfinite(value):
+    raise ValueError("number is not finite")
+  return value
+
+
 def classify_failure(
     client: genai.Client,
     model_id: str,
@@ -197,7 +206,11 @@ def classify_failure(
           contents=prompt,
           config=types.GenerateContentConfig(
               system_instruction=classifier_prompt,
-              temperature=0.1,
+              temperature=(
+                  None
+                  if model_id.rsplit("/", 1)[-1] == "gemini-3.8-flash"
+                  else 0.1
+              ),
               response_mime_type="application/json",
           ),
       )
@@ -214,13 +227,19 @@ def classify_failure(
       _time.sleep(delay)
 
   try:
-    return json.loads(response.text.strip())
-  except (json.JSONDecodeError, AttributeError):
+    reply = json.loads(
+        response.text.strip(), parse_constant=_finite, parse_float=_finite
+    )
+    if isinstance(reply, dict):
+      reply.pop("unreadable", None)  # Ours to set below, not the model's.
+    return reply
+  except (ValueError, AttributeError):
     return {
         "classification": "SKILL_FAILURE",
         "confidence": 0.3,
         "evidence": "Could not parse classifier output",
         "agent_responsible": default_agent,
+        "unreadable": True,
     }
 
 
@@ -231,13 +250,19 @@ def _find_dominant_agent(classifications: list[dict], failure_type: str) -> str:
   # A malformed reply can name the agent with a list, an object, a
   # number or null, or leave it empty; those are skipped (a list would
   # also make Counter raise TypeError).
-  agents = [
-      agent
+  named = [
+      c.get("classification", {}).get("agent_responsible", "")
       for c in classifications
       if c.get("classification", {}).get("classification") == failure_type
-      for agent in [c.get("classification", {}).get("agent_responsible", "")]
-      if isinstance(agent, str) and agent
   ]
+  agents = [agent for agent in named if isinstance(agent, str) and agent]
+  if len(agents) < len(named):
+    logger.warning(
+        "Skipped %d of %d %s replies with an unreadable agent name",
+        len(named) - len(agents),
+        len(named),
+        failure_type,
+    )
   if not agents:
     return ""
   return Counter(agents).most_common(1)[0][0]
@@ -295,6 +320,7 @@ def detect_bottleneck(
     )
     if not isinstance(classification, dict):
       classification = {}
+    readable = not classification.get("unreadable")
     if classification.get("classification") not in (
         "ROUTING_FAILURE",
         "SKILL_FAILURE",
@@ -303,8 +329,11 @@ def detect_bottleneck(
     ):
       logger.warning("Unexpected or missing failure label; using SKILL_FAILURE")
       classification = {**classification, "classification": "SKILL_FAILURE"}
+      readable = False
     return {
         "question": session.get("question", "")[:80],
+        "session": session,
+        "readable": readable,
         "classification": classification,
     }
 
@@ -313,9 +342,13 @@ def detect_bottleneck(
   with ThreadPoolExecutor(
       max_workers=config._env_int("BOTTLENECK_WORKERS", 4)
   ) as executor:
-    futures = {executor.submit(_classify_one, s): s for s in classify_set}
+    futures = {
+        executor.submit(_classify_one, s): position
+        for position, s in enumerate(classify_set)
+    }
     for future in as_completed(futures):
       entry = future.result()
+      entry["position"] = futures[future]
       all_classifications.append(entry)
       cat = entry["classification"]["classification"]
       if cat == "ROUTING_FAILURE":

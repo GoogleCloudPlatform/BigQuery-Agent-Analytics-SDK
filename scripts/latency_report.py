@@ -416,6 +416,16 @@ def render_waterfall(trace):
   return "\n".join(lines)
 
 
+def _collect_agent_latencies(traces):
+  """Group measured span durations independently of session totals."""
+  agent_latencies = {}
+  for trace in traces:
+    for span in trace.spans:
+      if span.latency_ms is not None and span.agent:
+        agent_latencies.setdefault(span.agent, []).append(span.latency_ms)
+  return agent_latencies
+
+
 def render_summary_table(traces):
   """Render a summary table across multiple traces."""
   if len(traces) <= 1:
@@ -427,31 +437,32 @@ def render_summary_table(traces):
   lines.append("Summary")
   lines.append("=" * 70)
 
-  latencies = [t.total_latency_ms for t in traces if t.total_latency_ms]
-  if not latencies:
+  latencies = [
+      t.total_latency_ms for t in traces if t.total_latency_ms is not None
+  ]
+  agent_latencies = _collect_agent_latencies(traces)
+  if not latencies and not agent_latencies:
     lines.append("  No latency data available")
     return "\n".join(lines)
 
-  latencies.sort()
-  avg = sum(latencies) / len(latencies)
-  p50 = latencies[len(latencies) // 2]
-  p95 = latencies[int(len(latencies) * 0.95)]
-  mn = latencies[0]
-  mx = latencies[-1]
-
   lines.append(f"  Sessions: {len(traces)}")
-  lines.append(f"  Avg:  {format_ms(avg)}")
-  lines.append(f"  P50:  {format_ms(p50)}")
-  lines.append(f"  P95:  {format_ms(p95)}")
-  lines.append(f"  Min:  {format_ms(mn)}")
-  lines.append(f"  Max:  {format_ms(mx)}")
+  if latencies:
+    if len(latencies) < len(traces):
+      lines.append(f"  Sessions with measured latency: {len(latencies)}")
+    latencies.sort()
+    avg = sum(latencies) / len(latencies)
+    p50 = latencies[len(latencies) // 2]
+    p95 = latencies[int(len(latencies) * 0.95)]
+    mn = latencies[0]
+    mx = latencies[-1]
 
-  # Per-agent breakdown
-  agent_latencies = {}
-  for trace in traces:
-    for span in trace.spans:
-      if span.latency_ms and span.agent:
-        agent_latencies.setdefault(span.agent, []).append(span.latency_ms)
+    lines.append(f"  Avg:  {format_ms(avg)}")
+    lines.append(f"  P50:  {format_ms(p50)}")
+    lines.append(f"  P95:  {format_ms(p95)}")
+    lines.append(f"  Min:  {format_ms(mn)}")
+    lines.append(f"  Max:  {format_ms(mx)}")
+  else:
+    lines.append("  No session latency data available")
 
   if agent_latencies:
     lines.append("")
@@ -467,7 +478,9 @@ def render_summary_table(traces):
 
 def _build_json_output(traces):
   """Build a structured dict for JSON output of latency results."""
-  latencies = [t.total_latency_ms for t in traces if t.total_latency_ms]
+  latencies = [
+      t.total_latency_ms for t in traces if t.total_latency_ms is not None
+  ]
   latencies.sort()
 
   summary = {"sessions": len(traces)}
@@ -482,14 +495,8 @@ def _build_json_output(traces):
         }
     )
 
-  agent_latencies = {}
-  for trace in traces:
-    for span in trace.spans:
-      if span.latency_ms and span.agent:
-        agent_latencies.setdefault(span.agent, []).append(span.latency_ms)
-
   per_agent = {}
-  for agent, lats in agent_latencies.items():
+  for agent, lats in _collect_agent_latencies(traces).items():
     per_agent[agent] = {
         "avg_ms": round(sum(lats) / len(lats), 1),
         "count": len(lats),

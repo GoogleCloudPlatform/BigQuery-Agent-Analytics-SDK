@@ -36,10 +36,12 @@ from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from decimal import Decimal
 from enum import Enum
 import functools
 import json
 import math
+import numbers
 import re
 import sys
 from types import MappingProxyType
@@ -269,6 +271,11 @@ def _parse_model_turn(value: str) -> Optional[_ModelTurn]:
   if text == _EMPTY_TURN:
     return _ModelTurn((), False)
   return _TurnParser(text).parse()
+
+
+def _row_event_type(value: Any) -> str:
+  """Returns a non-blank event type or the unknown-type default."""
+  return value if isinstance(value, str) and value.strip() else "UNKNOWN"
 
 
 def _event_type_of(event: Any) -> str:
@@ -1000,6 +1007,78 @@ def _str_or_none(value: Any) -> Optional[str]:
   return value if isinstance(value, str) else None
 
 
+def _error_message_or_none(value: Any) -> Optional[str]:
+  """Returns an ``error_message`` as text, or ``None`` if it is missing.
+
+  Unlike ``_str_or_none``, this keeps a malformed value (as JSON for a dict
+  or list), so that its row still counts as an error. It never raises. The
+  JSON is best effort: a Python NaN or infinity inside it is written as
+  ``NaN`` or ``Infinity``, which strict JSON readers reject.
+  """
+  try:
+    value = _from_numpy(value)
+  except Exception:  # Such as RecursionError: go on with the value as it is.
+    pass
+  if _is_missing(value):
+    return None
+  if isinstance(value, bytes):
+    return value.decode("utf-8", "replace")
+  if isinstance(value, str):
+    return value
+  for to_text in (_answer_text, str):
+    try:
+      return to_text(value)
+    except Exception:  # Too deeply nested, or a value without usable text.
+      continue
+  return f"<unreadable {type(value).__name__}>"
+
+
+def _finite_number_or_none(value: Any) -> Optional[float]:
+  """Returns a finite number, or ``None`` for anything else, bools included.
+
+  An ``int`` or ``float`` keeps its type and a NumPy scalar becomes the
+  matching one. Other real numbers and ``Decimal`` become a ``float``.
+  """
+  try:
+    number = _from_numpy(value)
+    if isinstance(number, bool):
+      return None
+    if not isinstance(number, (int, float)):
+      if not isinstance(number, (Decimal, numbers.Real)):
+        return None
+      number = float(number)
+    return number if math.isfinite(number) else None
+  except (ValueError, OverflowError, RecursionError):
+    return None
+
+
+def _latency_numbers(value: Any) -> tuple[Optional[float], Optional[float]]:
+  """Returns the total and the time to first token of a ``latency_ms`` value.
+
+  A bare number is the total. Each is ``None`` unless it is a finite number.
+  """
+  # Not _from_numpy: it would walk a whole dict to read two numbers.
+  latency_ms = value
+  if _is_zero_dimensional_numpy_array(value):
+    try:
+      latency_ms = value[()]
+    except Exception:  # NumPy subclasses can define arbitrary indexing.
+      latency_ms = None
+  time_to_first_token_ms = None
+  if _is_json_text(value, latency_ms):
+    try:
+      latency_ms = json.loads(latency_ms)
+    except (ValueError, RecursionError):
+      latency_ms = None
+  if isinstance(latency_ms, dict):
+    time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
+    latency_ms = latency_ms.get("total_ms")
+  return (
+      _finite_number_or_none(latency_ms),
+      _finite_number_or_none(time_to_first_token_ms),
+  )
+
+
 def _is_bigquery_row(value: Any) -> bool:
   """Returns whether value is a BigQuery Row without importing BigQuery."""
   table_module = sys.modules.get("google.cloud.bigquery.table")
@@ -1100,8 +1179,8 @@ class Span:
      ``attributes.source_event_id``). It matches entries of the ADK
      span attribute ``gcp.vertex.agent.associated_event_ids``.
 
-  Fields of layers 2 and 3 are ``None`` when the producer did not
-  record them or recorded a non-string value in ``attributes``.
+  When a span is loaded from a row, each field of layers 2 and 3 is
+  ``None`` if none of its sources holds a non-empty string.
 
   ``is_truncated`` is the producer's row-level flag from the events
   table: True when the producer marked the row as clipped, for example a
@@ -1118,7 +1197,7 @@ class Span:
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
   latency_ms: Optional[float] = None
-  status: str = "OK"
+  status: Optional[str] = "OK"
   error_message: Optional[str] = None
   content_parts: list[ContentPart] = field(default_factory=list)
   children: list[Span] = field(default_factory=list)
@@ -1177,34 +1256,24 @@ class Span:
     adk_dict = attrs.get("adk")
     if not isinstance(adk_dict, dict):
       adk_dict = {}
-    otel_span_id = _str_or_none(row.get("otel_span_id")) or _str_or_none(
-        otel_dict.get("span_id")
+    otel_span_id = (
+        _str_or_none(row.get("otel_span_id"))
+        or _str_or_none(otel_dict.get("span_id"))
+        or None
     )
-    otel_trace_id = _str_or_none(row.get("otel_trace_id")) or _str_or_none(
-        otel_dict.get("trace_id")
+    otel_trace_id = (
+        _str_or_none(row.get("otel_trace_id"))
+        or _str_or_none(otel_dict.get("trace_id"))
+        or None
     )
     source_event_id = (
         _str_or_none(row.get("source_event_id"))
         or _str_or_none(adk_dict.get("source_event_id"))
         or _str_or_none(attrs.get("source_event_id"))
+        or None
     )
 
-    event_type = row.get("event_type", "UNKNOWN")
-    if not isinstance(event_type, str):
-      event_type = "UNKNOWN"
-
-    latency_ms = row.get("latency_ms")
-    time_to_first_token_ms = None
-    if isinstance(latency_ms, str):
-      try:
-        latency_data = json.loads(latency_ms)
-        time_to_first_token_ms = latency_data.get("time_to_first_token_ms")
-        latency_ms = latency_data.get("total_ms")
-      except (json.JSONDecodeError, TypeError):
-        latency_ms = None
-    elif isinstance(latency_ms, dict):
-      time_to_first_token_ms = latency_ms.get("time_to_first_token_ms")
-      latency_ms = latency_ms.get("total_ms")
+    latency_ms, time_to_first_token_ms = _latency_numbers(row.get("latency_ms"))
 
     parts_raw = row.get("content_parts", [])
     content_parts = []
@@ -1250,21 +1319,21 @@ class Span:
         )
 
     return cls(
-        event_type=event_type,
-        agent=row.get("agent"),
+        event_type=_row_event_type(row.get("event_type")),
+        agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now(timezone.utc)),
         content=content,
         attributes=attributes,
         span_id=_str_or_none(row.get("span_id")),
         parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
-        status=row.get("status", "OK"),
-        error_message=row.get("error_message"),
+        status=_str_or_none(row.get("status", "OK")),
+        error_message=_error_message_or_none(row.get("error_message")),
         content_parts=content_parts,
-        session_id=row.get("session_id"),
+        session_id=_str_or_none(row.get("session_id")),
         invocation_id=_str_or_none(row.get("invocation_id")),
-        user_id=row.get("user_id"),
-        trace_id=row.get("trace_id"),
+        user_id=_str_or_none(row.get("user_id")),
+        trace_id=_str_or_none(row.get("trace_id")),
         time_to_first_token_ms=time_to_first_token_ms,
         otel_span_id=otel_span_id,
         otel_trace_id=otel_trace_id,
@@ -1277,8 +1346,8 @@ class Span:
     """Returns True if this span indicates an error.
 
     Uses the canonical error detection predicate: the event type
-    ends with ``_ERROR``, the ``error_message`` field is populated,
-    or the ``status`` column is ``'ERROR'``.
+    ends with ``_ERROR``, the ``error_message`` is neither blank nor a
+    missing-value placeholder, or the ``status`` column is ``'ERROR'``.
     """
     return (
         isinstance(self.event_type, str) and self.event_type.endswith("_ERROR")
@@ -1293,9 +1362,9 @@ class Span:
   def is_error(self) -> bool:
     """Returns True if this span represents an error.
 
-    Uses the canonical predicate: event type ends with
-    ``_ERROR``, ``error_message`` is set, or ``status`` is
-    ``'ERROR'``.
+    Uses the canonical predicate: event type ends with ``_ERROR``,
+    ``error_message`` is neither blank nor a missing-value placeholder,
+    or ``status`` is ``'ERROR'``.
     """
     return self.has_error
 
@@ -1720,6 +1789,9 @@ class TraceFilter:
 
   def to_sql_conditions(self) -> tuple[str, list]:
     """Converts filter to SQL WHERE clauses and query parameters.
+
+    Event types match stored values literally, including empty strings and
+    ``"UNKNOWN"``.
 
     Returns:
         Tuple of (SQL conditions string, list of BQ query params).

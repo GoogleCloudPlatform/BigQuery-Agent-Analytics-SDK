@@ -2,7 +2,8 @@
 
 A community dashboard for the agent events that the open-source
 [BigQuery Agent Analytics SDK](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK)
-(Apache-2.0) writes to BigQuery.
+(Apache-2.0) writes to BigQuery. This is not an officially supported Google
+product.
 
 It shows:
 
@@ -28,9 +29,9 @@ Filters: BigQuery data source, Agent, User ID, Event Type and Session.
   be partitioned on `timestamp`, so the dashboard's time range limits what
   each query reads.
 - A Google Cloud identity for the data source, either a service account or
-  Application Default Credentials, with the BigQuery API enabled,
-  `roles/bigquery.jobUser` on the project that runs the queries and
-  `roles/bigquery.dataViewer` on the dataset.
+  Application Default Credentials, with the BigQuery API and Cloud Resource
+  Manager API enabled, `roles/bigquery.jobUser` on the project that runs the
+  queries and `roles/bigquery.dataViewer` on the dataset.
 
 ## Try it with sample data
 
@@ -48,8 +49,8 @@ bq-agent-sdk views create-all --project-id YOUR_PROJECT \
 
 ## Import
 
-1. In Grafana, open **Dashboards**, then **New**, then **Import**, and enter
-   this dashboard's ID.
+1. In Grafana, open **Dashboards**, then **New**, then **Import**, enter
+   `26278`, and click **Load**.
 2. Pick your BigQuery data source.
 3. Fill in the six constants. You can change them later under **Dashboard
    settings**, then **Variables**.
@@ -71,10 +72,10 @@ anyone viewing the dashboard change the SQL that runs.
 
 ## BigQuery cost
 
-Each load or refresh runs 14 panel queries and 4 dropdown queries. Set
-**Max bytes billed** (`MaxBytesBilled` when you provision the data source) to
-cap what a single query can scan, and keep the time range no wider than you
-need.
+The dashboard has 14 panel queries and 4 dropdown queries, and a load or
+refresh can run all of them. Set **Max bytes billed** (`MaxBytesBilled` when
+you provision the data source) to cap what a single query can scan, and keep
+the time range no wider than you need.
 
 The estimated cost panel multiplies your token counts by your two prices. It
 is not your bill.

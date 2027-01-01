@@ -23,7 +23,8 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
 2. Token sums read ``content.usage`` and fall back to
    ``attributes.usage_metadata``, under the direct logger's key names and
    then the Gemini API's ``*_token_count`` names, counting a row that
-   carries more than one shape once.
+   carries more than one shape once. The public demo's token queries are
+   also checked for fallback order.
 3. Panels 12 and 20 reuse the merged LLM calls query through the Dashboard
    data source, and every BigQuery query stays time-bounded.
 4. Every panel and variable query runs, as Grafana would send it, in SQLite
@@ -35,8 +36,10 @@ queries/*.sql; these tests pin what that SQL and the panel wiring do:
    those events.
 """
 
+import ast
 import contextlib
 import datetime
+import importlib.util
 import itertools
 import json
 import pathlib
@@ -47,10 +50,12 @@ from urllib import parse
 import pytest
 
 from bigquery_agent_analytics.seed_events import _EVENT_SCHEMA_FIELDS
+from bigquery_agent_analytics.udf_kernels import has_error_signal
 from bigquery_agent_analytics.views import ViewManager
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboards" / "grafana" / "bqaa-dashboard.json"
+PUBLIC_DEMO_PATH = DASHBOARD_PATH.with_name("bqaa-public-demo.json")
 GALLERY_PATH = DASHBOARD_PATH.parent / "gallery" / "bqaa-dashboard.gallery.json"
 FILTER_VARIABLES = ("agent", "user_id", "event_type", "session_id")
 ALL_VALUE = '["___ALL___"]'
@@ -98,8 +103,18 @@ def _sql(panel_id):
   return target["rawSql"]
 
 
-def _strip_comments(sql):
-  return re.sub(r"--[^\n]*", "", sql)
+def _load_check():
+  spec = importlib.util.spec_from_file_location(
+      "check_grafana_queries_sync",
+      ROOT / "scripts" / "check_grafana_queries_sync.py",
+  )
+  assert spec is not None and spec.loader is not None
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+_strip_comments = _load_check().strip_comments
 
 
 # --------------------------------------------------------------------------- #
@@ -297,15 +312,10 @@ _RAW_FALLBACK = re.compile(
 )
 
 
-@pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
-def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
-  sql = _strip_comments(_sql(panel_id))
+def _assert_view_token_fallbacks(sql, fields):
+  sql = _strip_comments(sql)
   fallbacks = _VIEW_FALLBACK.findall(sql)
-  assert {field for field, _, _ in fallbacks} == {
-      "prompt",
-      "completion",
-      "total",
-  }
+  assert {field for field, _, _ in fallbacks} == set(fields)
   assert all(
       (logger, gemini) == (f"{field}_tokens", TOKEN_COUNT_KEYS[field])
       for field, logger, gemini in fallbacks
@@ -315,8 +325,44 @@ def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
   assert len(reads) == len(fallbacks)
 
 
-def test_session_token_sums_fall_back_to_usage_metadata():
-  sql = _strip_comments(_sql(18))
+def test_view_token_fallback_in_block_comment_is_ignored():
+  sql = """SELECT NULL /* COALESCE(usage_total_tokens,
+    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_tokens') AS INT64),
+    SAFE_CAST(JSON_VALUE(usage_metadata, '$.total_token_count') AS INT64)) */
+  """
+  with pytest.raises(AssertionError):
+    _assert_view_token_fallbacks(sql, ("total",))
+
+
+@pytest.mark.parametrize("panel_id", VIEW_USAGE_PANELS)
+def test_view_token_sums_fall_back_to_usage_metadata(panel_id):
+  _assert_view_token_fallbacks(_sql(panel_id), TOKEN_COUNT_KEYS)
+
+
+@pytest.mark.parametrize(
+    "filename,fields",
+    [
+        ("llm_tokens_over_time.sql", TOKEN_COUNT_KEYS),
+        ("tokens_by_model.sql", TOKEN_COUNT_KEYS),
+        ("estimated_cost.sql", ("prompt", "completion")),
+        ("total_tokens.sql", ("total",)),
+    ],
+)
+def test_public_demo_view_token_fallback_order(filename, fields):
+  path = PUBLIC_DEMO_PATH.parent / "queries" / "public-demo" / filename
+  _assert_view_token_fallbacks(path.read_text(encoding="utf-8"), fields)
+
+
+@pytest.mark.parametrize(
+    "public_demo", [False, True], ids=["main", "public-demo"]
+)
+def test_session_token_sums_fall_back_to_usage_metadata(public_demo):
+  if public_demo:
+    path = PUBLIC_DEMO_PATH.parent / "queries/public-demo/recent_sessions.sql"
+    sql = path.read_text(encoding="utf-8")
+  else:
+    sql = _sql(18)
+  sql = _strip_comments(sql)
   fallbacks = _RAW_FALLBACK.findall(sql)
   assert sorted(fallbacks) == [
       ("completion", "completion_tokens", "candidates_token_count"),
@@ -382,6 +428,16 @@ _REWRITES = (
     # Dialect: bare table names, and calls in place of the constructs that
     # take keywords as arguments.
     (_TABLE_REFERENCE, r"\1"),
+    (r"`YOUR_PROJECT_ID\.YOUR_DATASET_ID\.(\w+)`", r"\1"),
+    (
+        r"TIMESTAMP_SUB\(CURRENT_TIMESTAMP\(\), INTERVAL 72 HOUR\)",
+        f"'{_TIME_FROM}'",
+    ),
+    (r"CURRENT_TIMESTAMP\(\)", f"'{_TIME_TO}'"),
+    (
+        r'TIMESTAMP "(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\+00:00"',
+        r"'\1T\2Z'",
+    ),
     (
         r"SAFE_CAST\((JSON_VALUE\(\w+, '[^']*'\)) AS INT64\)",
         r"SAFE_CAST_INT64(\1)",
@@ -586,6 +642,8 @@ _SCALAR_FUNCTIONS = {
     "JSON_VALUE": (2, _json_value),
     "SAFE_CAST_INT64": (1, _safe_cast_int64),
     "SAFE_DIVIDE": (2, lambda x, y: None if x is None or not y else x / y),
+    # BigQuery TRIM strips whitespace. SQLite's default strips spaces.
+    "TRIM": (1, lambda value: None if value is None else value.strip()),
     "TIMESTAMP_DIFF": (3, _timestamp_diff),
     "TIMESTAMP_MILLIS": (1, _timestamp_millis),
     "UNIX_MILLIS": (1, _unix_millis),
@@ -690,6 +748,19 @@ _RESPONSES = {
             "usage_metadata": PLUGIN_USAGE,
         },
     },
+    # With no content.usage, the logger's names win over the Gemini API's.
+    "both_metadata_names": {
+        "content": {"response": "ok"},
+        "attributes": {
+            "model_version": "gemini-2.5-flash",
+            "usage_metadata": {
+                **LOGGER_USAGE,
+                "prompt_token_count": 7,
+                "candidates_token_count": 11,
+                "total_token_count": 18,
+            },
+        },
+    },
     # Both shapes with different numbers: content.usage wins, counted once.
     "both_shapes": {
         "content": {"response": "ok", "usage": _CONTENT_USAGE},
@@ -764,7 +835,7 @@ def test_headline_returns_calls_cost_and_tokens(shape):
 
 def test_headline_adds_up_mixed_producers():
   events = [_response(shape) for shape in sorted(_RESPONSES)]
-  assert _run(_sql(23), events)[1] == [(4, pytest.approx(15.0), 6_000_000)]
+  assert _run(_sql(23), events)[1] == [(5, pytest.approx(18.75), 7_500_000)]
 
 
 def test_headline_counts_calls_per_span():
@@ -808,23 +879,15 @@ def test_headline_filter_matches_a_quoted_agent_name():
 
 
 def test_token_usage_over_time_reads_every_usage_shape():
-  events = [
-      _response("direct_logger"),
-      _response("plugin"),
-      _response("token_count_only"),
-  ]
+  events = [_response(shape) for shape in sorted(_RESPONSES)]
   assert _run(_sql(9), events) == (
       ["time", "prompt_tokens", "completion_tokens", "total_tokens"],
-      [("2026-01-01T01:00:00Z", 3_000_000, 1_500_000, 4_500_000)],
+      [("2026-01-01T01:00:00Z", 5_000_000, 2_500_000, 7_500_000)],
   )
 
 
 def test_tokens_by_model_reads_every_usage_shape():
-  events = [
-      _response("direct_logger"),
-      _response("plugin"),
-      _response("token_count_only"),
-  ]
+  events = [_response(shape) for shape in sorted(_RESPONSES)]
   columns, rows = _run(_sql(11), events)
   assert columns == [
       "model",
@@ -833,10 +896,11 @@ def test_tokens_by_model_reads_every_usage_shape():
       "total_tokens",
       "responses",
   ]
-  # The logger writes attributes.model, which the view does not expose.
+  # The logger writes attributes.model, which the view does not expose, and the
+  # both_shapes event names no model.
   assert sorted(rows) == [
-      ("gemini-2.5-flash", 2_000_000, 1_000_000, 3_000_000, 2),
-      ("unknown", 1_000_000, 500_000, 1_500_000, 1),
+      ("gemini-2.5-flash", 3_000_000, 1_500_000, 4_500_000, 3),
+      ("unknown", 2_000_000, 1_000_000, 3_000_000, 2),
   ]
 
 
@@ -848,9 +912,9 @@ def test_session_rollup_counts_each_response_once():
   )
   columns, (row,) = _run(_sql(18), events)
   session = dict(zip(columns, row))
-  assert session["session_events_in_window"] == 5
-  assert session["session_input_tokens_in_window"] == 4_000_000
-  assert session["session_output_tokens_in_window"] == 2_000_000
+  assert session["session_events_in_window"] == 6
+  assert session["session_input_tokens_in_window"] == 5_000_000
+  assert session["session_output_tokens_in_window"] == 2_500_000
 
 
 @pytest.mark.parametrize("name", sorted(ALL_QUERIES))
@@ -1148,3 +1212,278 @@ def test_dashboard_is_the_main_build():
   # name, and the slug in its URL, from this title.
   assert DASHBOARD["uid"] == "bqaa-dashboard"
   assert DASHBOARD["title"] == "BigQuery Agent Analytics"
+
+
+@pytest.mark.parametrize(
+    "panel_id,event_type,count_column",
+    [
+        (14, "TOOL_STARTING", "invocations"),
+        (15, "TOOL_COMPLETED", "completions"),
+    ],
+)
+def test_tool_panels_group_unnamed_tools_under_unknown(
+    panel_id, event_type, count_column
+):
+  # An event without content.tool shares one row with a tool actually named
+  # "unknown", in SQLite as in BigQuery, instead of drawing a blank bar.
+  events = [
+      _event(event_type, content={"args": {}}, latency_ms={"total_ms": 100}),
+      _event(
+          event_type, content={"tool": "unknown"}, latency_ms={"total_ms": 200}
+      ),
+      _event(
+          event_type,
+          content={"tool": "lookup_order"},
+          latency_ms={"total_ms": 300},
+      ),
+  ]
+  columns, rows = _run(_sql(panel_id), events)
+  assert columns[:2] == ["tool_name", count_column]
+  assert sorted(row[:2] for row in rows) == [
+      ("lookup_order", 1),
+      ("unknown", 2),
+  ]
+
+
+_ERROR_QUERY_PATTERNS = {
+    "overview_totals": r"COUNTIF\((.+?)\),\s*COUNT\(\*\)",
+    "overview_error_rate": r"COUNTIF\((.+?)\),\s*COUNT\(\*\)",
+    "recent_sessions": r"COUNTIF\((.+)\) AS session_errors_in_window",
+    "errors_over_time": r"^  AND \((.*event_type.*'_ERROR'.*)\)$",
+    "tool_errors": r"^  AND \((.*error_message.*)\)$",
+    "top_errors": r"^  AND (.*error_message.*)$",
+}
+
+
+ERROR_MESSAGES = (
+    "",
+    " \t\n ",
+    " NuLL ",
+    " NaN ",
+    " NoNe ",
+    " NaT ",
+    " <NA> ",
+    None,
+)
+REAL_ERROR_MESSAGES = (" timeout ", " NaN in payload ", "null pointer")
+
+
+def assert_error_predicate(predicate, scope="events"):
+  rows = [
+      ("LLM_RESPONSE", "OK", message)
+      for message in ERROR_MESSAGES + REAL_ERROR_MESSAGES
+  ] + [
+      ("LLM_ERROR", "OK", None),
+      ("TOOL_ERROR", "OK", None),
+      ("LLMXERROR", "OK", None),
+      ("LLM_RESPONSE", "error", " null "),
+      ("LLM_RESPONSE", None, "timeout"),
+      ("LLM_RESPONSE", None, " null "),
+      ("LLM_ERROR", None, None),
+      (None, "OK", "timeout"),
+      (None, None, "timeout"),
+      (None, "ERROR", None),
+      (None, None, None),
+  ]
+  if scope == "bqca":
+    # The BQCA tab also trims and uppercases the status and the event type.
+    rows += [
+        ("LLM_RESPONSE", " error ", None),
+        (" llm_error ", "OK", None),
+    ]
+  with contextlib.closing(_connect()) as db:
+    db.execute("PRAGMA case_sensitive_like = ON")
+    for row in rows:
+      event_type, status, message = row
+      if scope == "bqca":
+        event_type = event_type and event_type.strip().upper()
+        status = status and status.strip().upper()
+      if scope == "top_errors":
+        expected = has_error_signal(None, message)
+      else:
+        expected = has_error_signal(
+            status.upper() if status else status, message
+        )
+        if scope != "tool_errors":
+          expected = expected or (event_type or "").endswith("_ERROR")
+      (actual,) = db.execute(
+          f"SELECT {predicate} FROM "
+          "(SELECT ? AS event_type, ? AS status, ? AS error_message) AS e",
+          row,
+      ).fetchone()
+      assert actual == expected, row
+
+
+def test_legacy_demo_error_predicate():
+  app = ROOT / "dashboards/legacy_demo/app.py"
+  (sql,) = (
+      ast.literal_eval(node.value)
+      for node in ast.parse(app.read_text()).body
+      if isinstance(node, ast.Assign)
+      and any(
+          isinstance(target, ast.Name) and target.id == "ENRICHED_EVENTS_CTE"
+          for target in node.targets
+      )
+  )
+  predicate = re.search(
+      r"^        (\([^;]*?\)) AS is_canonical_error", sql, re.M
+  )
+  assert predicate
+  assert_error_predicate(predicate[1])
+
+
+def test_legacy_demo_trace_explorer_masks_error_messages():
+  app = ROOT / "dashboards/legacy_demo/app.py"
+  (sql,) = (
+      ast.literal_eval(node.value.args[0])
+      for node in ast.walk(ast.parse(app.read_text()))
+      if isinstance(node, ast.Assign)
+      and any(
+          isinstance(target, ast.Name) and target.id == "trace_detail"
+          for target in node.targets
+      )
+  )
+  messages = ERROR_MESSAGES + REAL_ERROR_MESSAGES
+  table = _CONSTANTS["table"]
+  with contextlib.closing(_connect()) as db:
+    db.executemany(
+        f"INSERT INTO {table} (timestamp, session_id, error_message)"
+        " VALUES (?, 'session-1', ?)",
+        enumerate(messages),
+    )
+    cursor = db.execute(sql.format(table_ref=table), {"sid": "session-1"})
+    assert cursor.description[-1][0] == "error_message"
+    assert [(row[0], row[-1]) for row in cursor] == list(
+        enumerate((None,) * len(ERROR_MESSAGES) + REAL_ERROR_MESSAGES)
+    )
+
+
+def test_legacy_demo_display_options():
+  source = (ROOT / "dashboards/legacy_demo/app.py").read_text()
+  calls = [
+      node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+  ]
+  (dataframe,) = (
+      node
+      for node in calls
+      if ast.unparse(node.func) == "st.dataframe"
+      and node.args
+      and ast.unparse(node.args[0]) == "trace_detail"
+  )
+  options = {
+      keyword.arg: keyword.value.value
+      for keyword in dataframe.keywords
+      if isinstance(keyword.value, ast.Constant)
+  }
+  assert options.get("placeholder") == ""
+  assert options.get("width") == "stretch"
+  assert "use_container_width" not in source
+
+  charts = sorted(
+      (
+          call
+          for call in calls
+          if isinstance(call.func, ast.Attribute)
+          and call.func.attr == "plotly_chart"
+      ),
+      key=lambda chart: (chart.lineno, chart.col_offset),
+  )
+  assert len(charts) == 3, (
+      "Expected 3 plotly_chart calls, "
+      f"found {len(charts)} at lines {[chart.lineno for chart in charts]}"
+  )
+  for chart in charts:
+    # The second positional argument is the deprecated use_container_width.
+    assert len(chart.args) == 1 and not isinstance(
+        chart.args[0], ast.Starred
+    ), (
+        f"plotly_chart on line {chart.lineno} must pass only the figure"
+        " positionally, without unpacking"
+    )
+    assert any(
+        keyword.arg == "width"
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value == "stretch"
+        for keyword in chart.keywords
+    ), f'plotly_chart on line {chart.lineno} must set width="stretch"'
+
+
+def assert_displayed_error_messages(sql, event_type, **columns):
+  messages = ERROR_MESSAGES + REAL_ERROR_MESSAGES
+  events = [
+      _event(
+          event_type,
+          session_id=str(index),
+          status="ERROR",
+          error_message=message,
+          **columns,
+      )
+      for index, message in enumerate(messages)
+  ]
+  fields, rows = _run(sql, events)
+  session = fields.index("session_id")
+  message = fields.index("error_message")
+  assert len(rows) == len(events)
+  assert {row[session]: row[message] for row in rows} == {
+      event["session_id"]: value if value in REAL_ERROR_MESSAGES else None
+      for event, value in zip(events, messages)
+  }
+
+
+@pytest.mark.parametrize(
+    ("filename", "event_type"),
+    [
+        ("tool_errors.sql", "TOOL_ERROR"),
+        ("tool_errors.sql", "TOOL_COMPLETED"),
+        ("public-demo/tool_errors.sql", "TOOL_ERROR"),
+        ("public-demo/tool_errors.sql", "TOOL_COMPLETED"),
+        ("trace_detail.sql", "LLM_ERROR"),
+    ],
+)
+def test_canonical_error_message_display(filename, event_type):
+  sql = (DASHBOARD_PATH.parent / "queries" / filename).read_text()
+  assert_displayed_error_messages(sql, event_type)
+
+
+@pytest.mark.parametrize(
+    "path", [DASHBOARD_PATH, PUBLIC_DEMO_PATH, GALLERY_PATH]
+)
+def test_top_error_messages_empty_text(path):
+  dashboard = json.loads(path.read_text())
+  (panel,) = (
+      p
+      for p in _walk(dashboard["panels"])
+      if p.get("title") == "Top error messages"
+  )
+  assert (
+      panel["fieldConfig"]["defaults"]["noValue"]
+      == "No error messages in this range."
+  )
+
+
+def assert_error_query(sql, name):
+  match = re.search(_ERROR_QUERY_PATTERNS[name], sql, re.MULTILINE)
+  assert match, name
+  assert_error_predicate(match[1], name)
+
+
+@pytest.mark.parametrize(
+    "directory",
+    ["", "public-demo"],
+    ids=["interactive", "public-demo"],
+)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "overview",
+        "recent_sessions",
+        "errors_over_time",
+        "tool_errors",
+        "top_errors",
+    ],
+)
+def test_canonical_error_query_matches_sdk(directory, name):
+  if name == "overview":
+    name = "overview_error_rate" if directory else "overview_totals"
+  path = DASHBOARD_PATH.parent / "queries" / directory / f"{name}.sql"
+  assert_error_query(path.read_text(), name)

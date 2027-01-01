@@ -66,10 +66,13 @@
    - Architecture failure: multi-hop reasoning required, context
      overflow, etc.
 3. Count failures by source agent
-4. Decide which agent(s) to evolve, using the agent registry's names:
-   - If >70% skill failures: evolve the answering agent's skill
-   - If >70% routing failures: evolve the orchestrating agent's skill
-   - If mixed: evolve both (co-evolution)
+4. For automatic selection, use percentages of **classified** failures:
+   - With no failures, or less than 40% routing and skill failures
+     combined, return `none`. Skip evolution and do not publish a new version.
+   - Otherwise, if routing and skill failures each account for at least
+     10%, evolve both agents.
+   - Otherwise evolve the agent for the larger category (routing or skill).
+   An explicit `EVOLUTION_TARGET_AGENTS` binding bypasses classification.
 
 #### Phase 4: Evolution
 1. Run the evolution engine with configuration:

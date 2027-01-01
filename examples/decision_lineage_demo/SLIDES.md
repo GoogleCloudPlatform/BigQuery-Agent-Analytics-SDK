@@ -746,7 +746,7 @@ ORDER BY rejections DESC;
 <div class="step">
 <div class="step-num">3</div>
 <strong>SDK extraction</strong>
-<div class="small">Two <code>AI.GENERATE</code> calls — biz nodes (MERGE) + decisions (load job)</div>
+<div class="small">Two <code>AI.GENERATE</code> calls — biz nodes (MERGE) + decisions (staged load, then one transaction)</div>
 </div>
 <div class="arrow">▶</div>
 
@@ -919,14 +919,14 @@ The Python side parses each row's JSON, builds `DecisionPoint` + `Candidate` rec
 
 <div class="card">
 <div class="step-num">2</div>
-<strong>DELETE FROM ... WHERE session_id IN (...)</strong>
-<div class="small">Per-session reseat — guards against re-running</div>
+<strong>load_table_from_json</strong>
+<div class="small">Stage each batch and verify its row count</div>
 </div>
 
 <div class="card">
 <div class="step-num">3</div>
-<strong>load_table_from_json</strong>
-<div class="small">Load job to managed storage; visible to the just-issued DELETE (no streaming-buffer trap)</div>
+<strong>Publish in one transaction</strong>
+<div class="small">Delete prior rows for the sessions and insert the staged rows</div>
 </div>
 
 </div>
@@ -935,7 +935,7 @@ The Python side parses each row's JSON, builds `DecisionPoint` + `Candidate` rec
 
 # Step 3c — SQL-only edge derivation
 
-After the node tables exist, three pure-SQL `INSERT INTO` statements build the edges (no `AI.GENERATE`):
+Each edge builder deletes and rebuilds its edges for the requested sessions in one transaction. The three inserts are:
 
 ```sql
 -- Evaluated edge (BizNode ↔ TechNode lineage)
@@ -955,7 +955,7 @@ SELECT …, CASE c.status WHEN 'SELECTED' THEN 'SELECTED_CANDIDATE'
 FROM candidates c WHERE c.session_id IN UNNEST(@session_ids);
 ```
 
-Three tables, one statement each, all per-session-scoped. The `edge_type` on `candidate_edges` is what powers Block 4's `WHERE ce.edge_type = 'DROPPED_CANDIDATE'` filter.
+Three tables, one `DELETE` and one `INSERT` each, all per-session-scoped. The `edge_type` on `candidate_edges` is what powers Block 4's `WHERE ce.edge_type = 'DROPPED_CANDIDATE'` filter.
 
 ---
 
@@ -968,8 +968,8 @@ Three tables, one statement each, all per-session-scoped. The `edge_type` on `ca
 | `agent_events` | `span_id` | BQ AA Plugin | Plugin-recorded spans (162 rows = 6 sessions × 27 spans) |
 | `extracted_biz_nodes` | `biz_node_id` | SDK MERGE | Business entities from trace text |
 | `context_cross_links` | `link_id` | SDK DML | Span ↔ BizNode references |
-| `decision_points` | `decision_id` | SDK load job | Extracted decisions from `LLM_RESPONSE` text |
-| `candidates` | `candidate_id` | SDK load job | Extracted options per decision: selected or dropped |
+| `decision_points` | `decision_id` | SDK staged load + DML | Extracted decisions from `LLM_RESPONSE` text |
+| `candidates` | `candidate_id` | SDK staged load + DML | Extracted options per decision: selected or dropped |
 | `made_decision_edges` | `edge_id` | SDK DML | Span → Decision lineage |
 | `candidate_edges` | `edge_id` | SDK DML | Decision → Candidate, with selected / dropped edge type |
 

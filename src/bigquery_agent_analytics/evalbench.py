@@ -406,10 +406,6 @@ _PUBLISH_BINDING_GUARD_MESSAGE = (
     "evalbench import: the span-binding registry state for this job changed"
     " after it was read; nothing was written"
 )
-# Substring of the error BigQuery raises for the transaction it cancels when
-# two transactions mutate the same rows ("Transaction is aborted due to
-# concurrent update against table ...").
-_CONCURRENT_UPDATE_MARKER = "concurrent update"
 _DESTINATION_CONFLICT_PREDICATE = (
     "events_table != @events_table OR scores_table != @scores_table"
 )
@@ -1401,7 +1397,7 @@ class EvalBenchRun:
               "'unchanged', or pass a new import_version (or omit it to "
               "derive one from the source)"
           ) from exc
-        if _CONCURRENT_UPDATE_MARKER in str(exc).lower():
+        if _is_concurrent_update_error(exc):
           raise ValueError(
               f"EvalBench job {self.job_id!r} import_version "
               f"{import_version!r}: BigQuery cancelled this publish because a "
@@ -2193,10 +2189,12 @@ def _sync_failed_sessions_view(
   version -- which refreshes ``imported_at`` -- does; see
   ``_reconcile_failed_sessions_view``.
   """
+  updating_policy = False
   try:
     if status == "unchanged" and _policy_column(policy) != manifest.get(
         "view_policy"
     ):
+      updating_policy = True
       _record_view_policy(
           client,
           manifest_ref=manifest_ref,
@@ -2206,6 +2204,7 @@ def _sync_failed_sessions_view(
           location=location,
           span_binding=span_binding,
       )
+      updating_policy = False
     _reconcile_failed_sessions_view(
         client,
         view_ref=view_ref,
@@ -2214,12 +2213,14 @@ def _sync_failed_sessions_view(
         location=location,
     )
   except Exception as exc:  # noqa: BLE001
+    if updating_policy:
+      advice = "Re-run materialize() to retry the policy update"
+    else:
+      advice = "Re-run materialize() to retry the view"
     raise ValueError(
         f"EvalBench job {job_id!r} import_version {import_version!r} is"
         f" published (status {status!r}) but the failed_sessions view"
-        f" {view_ref!r} could not be created or updated: {exc}. Re-run"
-        " materialize() to retry the view; the import itself then reports"
-        " 'unchanged'"
+        f" {view_ref!r} could not be created or updated: {exc}. {advice}"
     ) from exc
   return view_ref
 
@@ -2292,7 +2293,16 @@ def _record_view_policy(
           else f"\n    AND NOT ({span_binding.predicate()})"
       ),
   )
-  client.query(script, **query_args).result()
+  try:
+    client.query(script, **query_args).result()
+  except Exception as exc:  # noqa: BLE001
+    if _is_concurrent_update_error(exc):
+      raise ValueError(
+          "BigQuery cancelled the policy update because a concurrent import"
+          f" or sync claimed the import lock ({lock_ref!r}) first; this call"
+          " did not change the view policy"
+      ) from exc
+    raise
 
 
 def _reconcile_failed_sessions_view(
@@ -3226,6 +3236,19 @@ def _ensure_import_tables(
   client.create_table(lock, exists_ok=True)
 
 
+def _is_concurrent_update_error(exc: Exception) -> bool:
+  """Recognize BigQuery transaction aborts and conflicting DML errors.
+
+  When two transactions mutate the same rows, BigQuery cancels one with
+  "Transaction is aborted due to concurrent update against table ...".
+  """
+  message = str(exc).lower()
+  return (
+      "concurrent update" in message
+      or "concurrent conflicting update" in message
+  )
+
+
 def _seed_import_lock(
     client: Any, *, lock_ref: str, location: Optional[str]
 ) -> None:
@@ -3308,9 +3331,21 @@ def _load_staging(
       source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
       autodetect=False,
       schema=schema,
+      # Override tolerant client defaults that can drop rows or values.
+      max_bad_records=0,
+      ignore_unknown_values=False,
   )
   job_config = with_sdk_labels(job_config, feature=_IMPORT_FEATURE)
-  client.load_table_from_json(rows, staging_ref, job_config=job_config).result()
+  load_job = client.load_table_from_json(
+      rows, staging_ref, job_config=job_config
+  )
+  load_job.result()
+
+  staged_rows = load_job.output_rows
+  if staged_rows != len(rows):
+    raise RuntimeError(
+        f"{staging_ref}: staged {staged_rows} of {len(rows)} rows"
+    )
 
 
 def _read_source_rows(

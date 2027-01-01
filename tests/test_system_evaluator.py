@@ -15,6 +15,7 @@
 """Tests for the SDK evaluators module."""
 
 import json
+import sys
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -569,12 +570,356 @@ class TestParseJson:
     result = _parse_json_from_text(text)
     assert result == {"score": 9, "justification": justification}
 
+  def test_array_after_prose_comes_back_whole(self):
+    text = 'Here are the scores: [{"score": 1}, {"score": 2}] Done.'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_object_after_a_bracket_that_is_not_json(self):
+    text = 'Scores [see below]: {"score": 9} Done.'
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          'Note [1]: {"score": 9}',
+          'The agent called tool_calls[0] correctly. {"score": 9}',
+          'Scale [1, 10]: {"score": 9}',
+          '- [ ] facts checked\n{"score": 9}',
+          'Step [1]:\n```json\n{"score": 9}\n```',
+          'Required ["score"]: {"score": 9}',
+          '[1] [2] [3] {"score": 9}',
+          'Empty [] list: {"score": 9}',
+          # The bracket ends right where the object starts.
+          '[1]{"score": 9}',
+      ],
+  )
+  def test_brackets_in_prose_before_an_object_are_skipped(self, text):
+    # A JSON-looking bracket that ends before the object can't hide it.
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  def test_array_after_a_bracket_that_is_not_json_comes_back_whole(self):
+    text = 'Scores [see below]: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  def test_array_after_a_closed_bracket_comes_back_whole(self):
+    # The scan goes on past "[1]" to the array that holds the first "{".
+    text = 'Per [1]: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) == [{"score": 1}, {"score": 2}]
+
+  @pytest.mark.parametrize("bracket", ["[1] ", "- [ ] checked\n"])
+  def test_array_after_many_closed_brackets_comes_back_whole(self, bracket):
+    # Brackets that decode don't count toward the limit on tries.
+    text = bracket * 40 + '[{"a": 1}, {"a": 2}]'
+    assert _parse_json_from_text(text) == [{"a": 1}, {"a": 2}]
+
+  def test_array_nested_too_deeply_after_prose_returns_none(self):
+    depth = 1_000_000
+    text = "Here: " + "[" * depth + "]" * depth
+    assert _parse_json_from_text(text) is None
+
+  def test_array_after_a_brace_that_is_not_json_returns_none(self):
+    # Unchanged: nothing after a "{" that doesn't parse is tried, since in
+    # a cut-off reply that would return just a piece of it.
+    text = 'Note {format}: [{"score": 1}, {"score": 2}]'
+    assert _parse_json_from_text(text) is None
+
+  def test_object_with_a_nested_array_after_prose(self):
+    text = 'Analysis: {"tags": ["a"], "score": 9}'
+    assert _parse_json_from_text(text) == {"tags": ["a"], "score": 9}
+
+  def test_array_after_prose_without_objects(self):
+    assert _parse_json_from_text("Scores: [1, 2, 3]") == [1, 2, 3]
+
+  def test_many_brackets_before_an_object(self):
+    # Only the first _MAX_ARRAY_STARTS failed "[" are tried, so this stays
+    # fast, and the object is still found.
+    from bigquery_agent_analytics import utils
+
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = "Notes: " + "[x] " * 5000 + '{"score": 9}'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == utils._MAX_ARRAY_STARTS
+    assert starts.count("{") == 1
+
+  def test_scan_skips_past_an_array_that_decodes(self):
+    # An array that decodes but ends before the "{" is skipped as a whole,
+    # so the "[" inside it are not tried one by one.
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = 'Refs: [1, [2], [3, [4]]] {"score": 9}'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == 1
+    assert starts.count("{") == 1
+
+  def test_array_after_prose_with_an_undecodable_element_returns_none(self):
+    # Not just the first object of the array.
+    text = (
+        'Here are the scores: [{"score": 1}, '
+        f'{{"score": {self._over_digit_limit()}}}]'
+    )
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          '[{"score": 9}, {"score":',
+          '[{"score": 9}',
+          '[{"score": 9},',
+          '[{"score": 9}, {"score": 8',
+          '[{"score": 9}, {"justification": "cut',
+          'Here are the scores: [{"score": 9}, {"score":',
+          'Scores:\n[\n  {"score": 9},\n  {"score":',
+          '```json\n[{"score": 9}, {"score":\n```',
+          '[[{"score": 9}, {"score":',
+          '[1, {"score": 9}, {"score":',
+          'Notes [1]: [{"score": 9}, {"score":',
+          # Prose before the fence leaves the closing fence in place.
+          'Here is my answer:\n```json\n[{"score": 9}, {"score":\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, "cut off...\n```',
+          'Here is my answer:\n```\n[{"score": 9}, {"score": 8```',
+          'Scores: [{"score": 9}, {"score":\n```',
+      ],
+  )
+  def test_array_cut_off_before_it_closes_returns_none(self, text):
+    # Not the first object, as if it were the whole reply.
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # The decoder reports these just before the end of the text, at
+          # the start of the value that was cut off.
+          '[{"score": 9}, {"score": 0.',
+          '[{"score": 9}, {"score": -0.',
+          '[{"score": 9}, {"exp": 1e',
+          '[{"score": 9}, {"exp": 1e+',
+          '[{"score": 9}, {"exp": 1.5E-',
+          '[{"score": 9}, {"delta": -',
+          '[{"score": 9}, {"passed": t',
+          '[{"score": 9}, {"passed": tru',
+          '[{"score": 9}, {"passed": fals',
+          '[{"score": 9}, {"err": nul',
+          '[{"score": 9}, {"flags": [true, f',
+          '[{"score": 9}, {"note": "ok \\u',
+          '[{"score": 9}, {"note": "ok \\u20',
+          '[{"score": 9}, {"note": "\\ud83d\\ude0',
+          'Scores: [{"score": 9}, {"score": 7.',
+          '```json\n[{"score": 9}, {"passed": fal\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, {"passed": tru\n```',
+          # A complete escape at the end: Python 3.10-3.12 report it as an
+          # invalid escape just before the end, 3.13 as an unterminated string.
+          '[{"score": 9}, {"note": "ok \\u0041',
+          '[{"score": 9}, {"note": "fine \\u20ac',
+          '[{"score": 9}, {"note": "fine \\u20ac ',
+          '[{"score": 9}, {"note": "\\uD83D',
+          '[{"score": 9}, {"note": "\\uD83D\\uDE00',
+          '[{"score": 9}, {"\\u0041',
+          '```json\n[{"score": 9}, {"note": "ok \\u0041\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, {"note": "\\u0041\n```',
+      ],
+  )
+  def test_array_cut_off_partway_through_a_value_returns_none(self, text):
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # Invalid rather than cut off: something follows the first object
+          # that can't start or continue a value, so it is still returned.
+          '[{"score": 9},]',
+          '[{"score": 9}x',
+          '[{"score": 9}, {"v": 1.5.',
+          '[{"score": 9}, {"v": 1e5e',
+          '[{"score": 9}, {"v": 1e5.',
+          '[{"score": 9}.',
+          '[{"score": 9}, {"v": true.',
+          '[{"score": 9}, {"v": .',
+          '[{"score": 9}, {"v": trux',
+          '[{"score": 9}, {"v": --',
+          '[{"score": 9}, {"note": "\\uZZ',
+          '[{"score": 9}, {"note": "\\u004Z',
+          '[{"score": 9}, {"v": 1E5.',
+          '[{"score": 9}, {"v": 1E5e',
+          'Here is my answer:\n```json\n[{"score": 9},]\n```',
+          'Here is my answer:\n```json\n[{"score": 9}x\n```',
+      ],
+  )
+  def test_invalid_array_that_is_not_cut_off(self, text):
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # A raw newline or tab inside a string is invalid JSON, so the
+          # strict decoder stops there, before the end of the text.
+          '[{"score": 9}, {"note": "line one\nline two',
+          '[{"score": 9}, {"note": "a\tb", "score":',
+          '[{"score": 9}, {"note": "a\nb", "passed": tru',
+          'Scores: [{"score": 9}, {"note": "x\ny"}, {"score":',
+          '```json\n[{"score": 9}, {"note": "a\nb", "score": 0.\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, {"note": "a\nb",'
+          ' "score":\n```',
+      ],
+  )
+  def test_array_cut_off_after_a_raw_control_character_returns_none(self, text):
+    assert _parse_json_from_text(text) is None
+
+  def test_complete_array_with_a_raw_control_character(self):
+    # Not cut off, just invalid JSON, so the first object is still
+    # returned, as it was before.
+    text = 'Scores: [{"score": 9}, {"note": "a\nb"}]'
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("Scores: ", ""),
+          ("```json\n", "\n```"),
+          ("Here is my answer:\n```json\n", "\n```"),
+      ],
+  )
+  @pytest.mark.parametrize(
+      "rest",
+      [
+          # Cut off, then the same array closed.
+          '"big": {big}',
+          '"big": {big}}]',
+          '"deep": ' + "[" * 50_000,
+      ],
+  )
+  def test_raw_control_character_then_undecodable_value_returns_none(
+      self, prefix, suffix, rest
+  ):
+    # Reading through the raw newline reaches an integer past Python's digit
+    # limit or nesting too deep to decode. The array still can't be used, so
+    # the first object isn't returned on its own, as without the newline.
+    big = "9" * (sys.get_int_max_str_digits() + 1)
+    text = (
+        prefix
+        + '[{"score": 9}, {"note": "a\nb", '
+        + rest.replace("{big}", big)
+        + suffix
+    )
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("Scores: ", ""),
+          ("```json\n", "\n```"),
+          ("Here is my answer:\n```json\n", "\n```"),
+      ],
+  )
+  def test_every_cut_through_raw_control_characters_returns_none(
+      self, prefix, suffix
+  ):
+    array = (
+        '[{"score": 9}, {"note": "line one\nline two\tend",'
+        ' "score": 0.5, "why": "a\n\n", "ok": true}]'
+    )
+    cuts = [prefix + array[:end] + suffix for end in range(1, len(array))]
+    assert [c for c in cuts if _parse_json_from_text(c) is not None] == []
+
+  def test_fence_after_prose_does_not_decode_brackets_twice(self):
+    # An array that fails well before the closing fence would fail the same
+    # way without it, so it is decoded only once.
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = 'Notes: [a [b [c\n```json\n{"score": 9}\n```'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == 3
+    assert starts.count("{") == 1
+
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("Scores: ", ""),
+          ("```json\n", "\n```"),
+          ("Here is my answer:\n```json\n", "\n```"),
+      ],
+  )
+  def test_every_cut_inside_an_array_returns_none(self, prefix, suffix):
+    # A complete object comes first, so every cut inside the second one
+    # would otherwise fall back to returning the first.
+    array = (
+        '[{"score": 9}, {"score": 0.5, "passed": true, "err": null,'
+        ' "ok": false, "delta": -1.5e+10, "ratio": 2E-3, "big": 1E5,'
+        ' "note": "fine \\u20ac \\uD83D\\uDE00 \\ud83d\\ude00 \\"q\\"",'
+        ' "\\u0041": [1, -0, 0.25]}]'
+    )
+    cuts = [prefix + array[:end] + suffix for end in range(1, len(array))]
+    assert [c for c in cuts if _parse_json_from_text(c) is not None] == []
+    assert _parse_json_from_text(prefix + array + suffix)[1]["score"] == 0.5
+
+  @pytest.mark.parametrize(
+      "text",
+      [
+          # The "[" doesn't run to the end of the text, so it is prose.
+          'He said ["hi] {"score": 9}',
+          'a [ b [ c {"score": 9}',
+          '[1, 2 {"score": 9}',
+          '[{"score": 9} and more text',
+          # Prose that ends like a cut-off value is still prose when an
+          # object follows it.
+          'Refer to [1. {"score": 9}',
+          'Value [tru {"score": 9}',
+          'Value [\\u0041 {"score": 9}',
+          # Brackets in prose before a fenced object.
+          'Step [1]:\n```json\n{"score": 9}\n```',
+          'Step [1:\n```json\n{"score": 9}\n```',
+      ],
+  )
+  def test_unclosed_bracket_in_prose_before_an_object(self, text):
+    assert _parse_json_from_text(text) == {"score": 9}
+
   def test_empty_input(self):
     assert _parse_json_from_text("") is None
     assert _parse_json_from_text(None) is None
 
   def test_no_json(self):
     assert _parse_json_from_text("no json here") is None
+
+  @staticmethod
+  def _over_digit_limit():
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+      pytest.skip("Python integer string conversion limit is disabled")
+    return "9" * (limit + 1)
+
+  @pytest.mark.parametrize("prefix", ["", "Here is my analysis: "])
+  def test_integer_over_digit_limit_returns_none(self, prefix):
+    digits = self._over_digit_limit()
+    assert _parse_json_from_text(f'{prefix}{{"score": {digits}}}') is None
+
+  def test_array_with_an_undecodable_element_returns_none(self):
+    # Not just the first object of the array.
+    text = f'[{{"score": 1}}, {{"score": {self._over_digit_limit()}}}]'
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize("prefix", ["", "Here is my analysis: "])
+  def test_json_nested_too_deeply_returns_none(self, prefix):
+    depth = 1_000_000
+    text = prefix + '{"a": ' * depth + "1" + "}" * depth
+    assert _parse_json_from_text(text) is None
 
 
 class TestDefaultEndpoint:
@@ -606,6 +951,23 @@ class TestAIGenerateJudgeBatchQuery:
   def test_legacy_template_uses_ml_generate_text(self):
     assert "ML.GENERATE_TEXT" in LLM_JUDGE_BATCH_QUERY
     assert "ml_generate_text_llm_result" in LLM_JUDGE_BATCH_QUERY
+
+
+class TestEvaluateOrdersSessionsBeforeLimit:
+  """``limit`` keeps the most recent sessions, the same ones on every run."""
+
+  @pytest.mark.parametrize(
+      "query",
+      [
+          SESSION_SUMMARY_QUERY,
+          AI_GENERATE_JUDGE_BATCH_QUERY,
+          LLM_JUDGE_BATCH_QUERY,
+      ],
+      ids=["session_summary", "ai_generate_judge", "ml_generate_text_judge"],
+  )
+  def test_latest_sessions_first_with_session_id_tiebreaker(self, query):
+    before_limit = query[: query.index("LIMIT @trace_limit")].rstrip()
+    assert before_limit.endswith("ORDER BY MAX(timestamp) DESC, session_id")
 
 
 class TestSessionSummaryQuery:

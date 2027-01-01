@@ -14,6 +14,10 @@ backend calls a model; everything else is offline and deterministic.
 | `failure_judge` | dossiers, a rubric, a backend (BigQuery built in) | a validated `JudgeFailureLabel` per session |
 | `failure_diagnosis` | both | a `SessionDiagnosis`: accepted when both agree |
 
+A fifth module, `issue_store`, stores diagnoses in BigQuery, and which
+sessions were checked. See [Track recurring failures](#track-recurring-failures)
+and [Record every checked session](#record-every-checked-session).
+
 ## Quick start
 
 ```python
@@ -40,7 +44,8 @@ if diagnosis.same_family:
 `label_failed_session_rules` takes them. For many sessions, build the
 dossiers with `dossier_from_events` and call `judge_failed_sessions`
 once; the backend sends them as one batch. Then call `combine_diagnosis`
-per session.
+per session, with `context_applied=True` if you passed a reference answer
+or private context.
 
 ## Backends
 
@@ -69,7 +74,10 @@ the same way on every backend.
     `max_request_bytes`. The body is sized as the client sends it,
     including the client's `default_query_job_config` and the SDK
     labels. A single request over the limit is not sent; it gets an
-    error reply.
+    error reply. If a BigQuery job-construction or serialization helper
+    raises `AttributeError` or `TypeError` during sizing, the affected
+    requests also get an error reply without being sent. The reply includes
+    the exception class name and installed `google-cloud-bigquery` version.
 - **`CallableJudgeBackend`** wraps `fn(system, prompt, output_schema)`
   for a judge outside BigQuery. It returns the text, or
   `(text, model_id)`. The SDK adds no provider dependency.
@@ -98,8 +106,9 @@ the same way on every backend.
   plugin joins the text parts and function response labels with ` | `;
   images and files, including an inline `text/plain` file, are only in
   the parts), the text parts are found in the summary and the labels
-  are outside the ranges; a summary that does not match its parts in
-  exactly one way (code entries, for example) is one value.
+  are outside the ranges. A `text` value that exactly matches `text_summary`
+  is also aligned against `content_parts`. A summary that does not match
+  its parts in exactly one way (code entries, for example) is one value.
 - The task defaults to the user message of the last turn: the run's own
   message, else the last one without an `invocation_id` between the
   previous run and the start of this one, so a message logged without an
@@ -174,6 +183,75 @@ family is known and the judge's is not among them, and None otherwise
 unknown). The flag
 is for review and does not change `accepted`.
 
+## Share failure evidence
+
+`build_evidence_packet` returns JSON and Markdown strings for one to three
+examples. It makes no model calls and writes nothing. Use the **same inputs**
+as the diagnosis, including the reference answer and any private context.
+If the diagnosis records private inputs but the dossier has neither section,
+the builder raises `ValueError`. A primary rule that requires a reference
+also needs the reference section.
+In this example, `trace` is the single resolved trace for the quick start's
+`rows`, obtained with `client.get_session_trace`.
+
+```python
+from bigquery_agent_analytics.evidence_packet import EvidenceExample
+from bigquery_agent_analytics.evidence_packet import build_evidence_packet
+from bigquery_agent_analytics.session_dossier import dossier_from_events
+
+dossier = dossier_from_events(rows, profile=profile, reference_answer="42.5")
+if trace.identity is None or trace.scope is None:
+  raise ValueError("Resolve one session and scope before exporting evidence")
+packet_json, packet_md = build_evidence_packet(
+    [EvidenceExample(diagnosis, dossier, trace.identity, scope=trace.scope)],
+    title="Wrong rainfall calculation",
+    test_steps="Replay the session against the same dataset.",
+)
+```
+
+The categorical results table's `identity_key` depends on the session ID,
+user ID, `root_agent_name` and exact scope. Reuse the resolved identity and
+scope to preserve experiment and custom labels. Omitting `scope` uses
+`TraceScope()`, suitable only for a run with no experiment or labels.
+The packet leaves out the user ID. `evaluate_categorical` only populates
+`identity_key` when you supply `per_session_context`. Rows with a null
+key cannot be joined to a packet by that field.
+
+`failure_step` describes the accepted diagnosis. `gap_after_span:2` means
+the failure followed step 2. A bare `gap_after_span` anchors the gap to
+the last row of the run. The quote is checked separately
+against the dossier and can come from another step or the final response.
+Missing fields read `not provided`. A reference or context section also
+withholds the judge's rationale and the rule's evidence, since either
+can repeat those inputs.
+
+**Both formats can contain customer data.** The packet checks free text
+for repetitions of known private values, including lines, JSON strings,
+numbers and keys containing digits, spaces, non-ASCII characters or
+punctuation other than underscores. Plain schema keys like `mean` and
+nested booleans and nulls are skipped. A top-level boolean answer still
+counts. In both private inputs and quoted JSON, the check covers the
+original and parsed spellings of numbers, including in newline-delimited
+JSON. It also compares numeric tokens in partial quotes and records
+joined by whitespace, so a reference of `1234.5` matches `1234.50` and
+`1.2345e3`. A hyphen can start a range or separate a label from an
+amount. The check conservatively compares magnitudes, so either sign
+can match. Exponent signs still matter. Padded integer fields like
+`05` in `10:05` are skipped by this numeric check. It handles
+`0012.50`, but does not normalize grouping commas (`1,234.50`),
+leading-dot fractions (`.50`) or Unicode signs. It follows up to two
+embedded JSON layers in partial quotes.
+In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
+ASCII letters and digits stay together, so user ID `42` matches `case-42`
+but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for
+repetitions of the user ID. If the producer or the dossier cut a reference
+or context short, the packet withholds free text across all examples,
+the issue title and fix notes. It still checks identifiers separately.
+It cannot detect paraphrases. Private details supplied
+only in the judge's `rubric` or custom `checks` are outside the dossier
+and can still appear in explanations. Review the packet before sharing it.
+Treat quoted values as untrusted data when passing it to an agent.
+
 ## How well it works
 
 Measured on 44 failed KramaBench runs with human gold labels (#435),
@@ -223,3 +301,471 @@ both scored:
   after the built-in rules and never replace their primary label; among
   checks, list order is precedence. The notebook's section 5 shows two,
   and a common pitfall.
+
+## Track recurring failures
+
+`issue_store` keeps diagnoses in BigQuery and gives a recurring failure an
+ID that stays the same across runs. It adds three tables and a view to the
+client's dataset:
+
+| Name | Holds |
+| --- | --- |
+| `agent_issue_evidence` | one row per recorded diagnosis; rows are only added |
+| `agent_issues` | one row per issue: ID, matching fields, title, definition |
+| `agent_issue_events` | what you decided about an issue, and its fixes; rows are only added |
+| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen`, `session_count` and `status` |
+
+```python
+from bigquery_agent_analytics.issue_store import create_issue
+from bigquery_agent_analytics.issue_store import DiagnosedSession
+from bigquery_agent_analytics.issue_store import record_diagnoses
+
+# The resolved trace of the quick start's `rows`. `get_session_trace` and
+# `get_trace_by_selector` set `identity` and `scope`; `get_trace` does not.
+trace = client.get_session_trace(diagnosis.session_id)
+(recorded,) = record_diagnoses(client, [
+    DiagnosedSession(
+        diagnosis,
+        rows,
+        identity=trace.identity,
+        scope=trace.scope,
+        context_applied=True,  # the quick start passes a reference answer
+    )
+])
+if recorded.fields:
+  issue_id = create_issue(client, recorded.fields, title="Fetch gives up")
+else:
+  print(recorded.match_status, recorded.match_reason)
+```
+
+**Four shared fields are a shared symptom, not a proven cause.** An issue
+collects sessions with the same root agent, failure category, rule ID and
+tool. Two different bugs can look alike in all four, so read the sessions
+before treating them as one problem.
+
+- **What can match.** Only a diagnosis that is `accepted` with
+  `anchors_agree` true. The others are stored with `match_status`
+  `waiting` and a `match_reason`: the outcome, `anchors_disagree`,
+  `root_agent_unknown`, `rule_unknown` or `tool_unknown`. Sessions the judge
+  excluded are `excluded`. Few failures match at first; custom `checks`
+  raise that.
+- **The tool.** `tool_status` is `tool` when the failure is on a tool call,
+  and `tool` holds its name. It is `none` when the step is not a tool call,
+  and for a `gap_after_span` failure, since a gap blames no step. When the
+  rules and the judge name the same step but not the same target kind, the
+  rule's counts, so the judge's choice cannot split one failure in two. It
+  is `unknown`, which never matches, when the rows do not have the step,
+  the call has no tool name, or calls of different tools share its span.
+- **Which session counts.** `identity_key` is the key of
+  `categorical_results`: session ID, user, root agent and scope. Pass the
+  resolved trace's identity and scope. The rows are checked by the rules
+  that resolved the trace, and the call is refused if one belongs to
+  another. A null or empty user or root agent is a value of its own, and
+  `attributes` without a `root_agent_name` means a null one, as in BigQuery.
+  Only a column the rows don't have, `user_id` or `attributes`, is not
+  compared. Rows with neither an experiment
+  nor tags are shared by all runs of the identity. Rows with tags but no
+  experiment belong to a run without an experiment.
+- **Which diagnosis counts.** The one with the latest `diagnosed_at`, then
+  the one stored last. If the newest one is waiting or excluded, the
+  session leaves its issue. `diagnosed_at` defaults to the time of the
+  call, so set it when you record older diagnoses.
+- **Times.** `first_seen` and `last_seen` are failure times, not diagnosis
+  times: when the blamed tool call ended, or the run's last row when no
+  step is blamed. All are stored in UTC, and a row time without a time zone
+  is read as UTC.
+- **Issues.** The ID is a hash of the four fields. The view matches issues
+  with evidence, so a new issue also covers failures recorded before it.
+  Creating an issue again writes nothing and returns the same ID; its
+  title and definition stay as they were. Two calls at the same moment can
+  each store a row for one new issue. The view shows only the first.
+- **Tables and view.** Both functions create them when they are missing and
+  never change them. Drop the view to get a newer SDK version's definition,
+  such as the `status` column. A view holds no rows, so no data is lost, but
+  access that was granted on the view itself has to be granted again.
+- **Text.** With `context_applied=True` the rule's evidence and the judge's
+  rationale and quote are not stored, because they can repeat the reference
+  answer or private context. `diagnose_failed_session` notes on the
+  diagnosis that it was given either, and `False` does not override that.
+  Set it when you call `combine_diagnosis` yourself, and as well when
+  `task`, `rubric` or `checks` hold private details. Otherwise these
+  columns can hold customer data. Default titles and definitions use only
+  the matching fields; text you pass to `create_issue` is stored as given.
+
+## Record what you decided
+
+An issue that is not a problem should not come back in every list, and a fix
+can only be judged if you know when it reached production. Record both on the
+issue:
+
+```python
+from datetime import datetime, timezone
+
+from bigquery_agent_analytics.issue_store import list_issues
+from bigquery_agent_analytics.issue_store import record_fix
+from bigquery_agent_analytics.issue_store import set_issue_status
+
+set_issue_status(
+    client,
+    issue_id,
+    "in_progress",
+    reason="The page host drops slow requests.",
+    person_name="Ana",  # stored only because it is passed
+)
+record_fix(
+    client,
+    issue_id,
+    url="https://github.com/acme/agent/pull/7",
+    deployment="support-2026-03-02",
+    deployed_at=datetime(2026, 3, 2, 9, 30, tzinfo=timezone.utc),
+    agent_version="2.1",  # if you know it
+)
+for issue in list_issues(client):
+  print(issue.status, issue.session_count, issue.title)
+  fixes = {fix.deployment: fix for fix in issue.fixes}
+```
+
+| `status` | Meaning |
+| --- | --- |
+| `open` | nobody has decided anything yet, or the issue was reopened |
+| `in_progress` | someone is working on it |
+| `resolved` | it is fixed; `decided_by` says whether a `person` or a `production_check` found so |
+| `not_an_issue` | it is not a problem; `list_issues` leaves it out |
+
+Say five sessions match an issue and you mark it `not_an_issue`. Three more
+match the next day. `list_issues(client)` still leaves the issue out, and
+`agent_issues_summary` shows it with 8 sessions. Pass
+`include_not_an_issue=True` to list it too.
+
+**`deployed_at` is when the change reached production, not when it was
+merged.** A change can wait for days between the two, and sessions that fail
+in that time ran without the fix. With the merge time they would look like
+failures of the fix. The SDK can't tell the two apart, so take the time from
+your deployment, not from the pull request. Without `deployed_at` the call is
+refused.
+
+`agent_issue_events` has one row per event:
+
+| Column | Holds |
+| --- | --- |
+| `event_id`, `issue_id`, `event_type` | a hash of the event, its issue, and `status` or `fix` |
+| `status`, `reason`, `decided_by`, `person_name`, `decided_at` | a status event; null for a fix |
+| `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event |
+| `created_at` | when the call that wrote the row was made |
+
+- **Which status counts.** The one with the latest `decided_at`, which
+  defaults to the time of the call. On equal times it is the first of `open`,
+  `in_progress`, `resolved` and `not_an_issue`, regardless of which was stored
+  first. So a tie never hides an issue. To correct a decision, record a later
+  one.
+- **Whose clock.** The time of the call is read from the computer that makes
+  it, not from BigQuery. If the clocks of two computers differ, the earlier of
+  two decisions can count as the latest. Pass `decided_at` from one clock when
+  the order matters.
+- **The same event twice.** An event is the same when all its values are,
+  `decided_at` or `deployed_at` included. Recording it again writes nothing.
+  Two calls at the same moment can each store a row, and it still counts once.
+  Pass `decided_at` if you may repeat a call: without it, each call is a
+  decision of its own.
+- **Several fixes.** An issue can have many, and `deployment` selects one. A
+  second fix of the issue under the same name is refused if any value differs.
+  If two such calls run at the same moment, both can be stored. `list_issues`
+  then shows the one with the earlier `created_at`, which is also the time of
+  the call. One deployment can fix several issues.
+- **A fix with a wrong value.** Events are never changed, so a fix recorded
+  with the wrong `deployed_at` stays, and its name is taken. Record it again
+  with the right time and a new name, such as `support-2026-03-02-corrected`,
+  and select it by that name. `fixes` still has the wrong one too, so don't
+  take the first or the last of them.
+- **A fix does not change the status.** Nothing is closed or reopened for you.
+- **What is refused.** An issue ID that `create_issue` did not store, a blank
+  reason, a status that is not in the table above, a time without a time zone,
+  a time in the future, and a `url` that is not an `https://` or `http://` link
+  with a host.
+- **Names.** `person_name` is never read from credentials. BigQuery's own job
+  history still shows which account ran a query. `reason` is stored as given.
+- **An older view.** If `agent_issues_summary` was created before it had a
+  `status`, both functions log a warning and leave it as it is. `list_issues`
+  doesn't read the view, so it shows the status either way.
+- **What it sends.** `list_issues` only reads, so it needs no right to create
+  tables. It sends one query. If the dataset has no `agent_issue_events` yet,
+  it sends a second one without that table, and every issue is `open` and has
+  no fix. The other two first create what is missing and look up the view's
+  columns, and then send one `INSERT`. If that adds no row, they ask why, and
+  try once more if the issue was created in the meantime.
+  The tables have no partitions, so each query reads the columns it needs in
+  full.
+
+## Record every checked session
+
+The issue tables hold only failures. To say that a failure stopped, you also
+need the sessions that came back clean, and those whose check never finished.
+`record_checked_sessions` adds one row per checked session:
+
+```python
+from bigquery_agent_analytics.issue_store import CheckedSession
+from bigquery_agent_analytics.issue_store import record_checked_sessions
+
+(checked,) = record_checked_sessions(client, [
+    CheckedSession(
+        rows,
+        identity=trace.identity,
+        scope=trace.scope,
+        failed=True,          # what your own check says
+        diagnosis=diagnosis,  # leave out for a session that passed
+        agent_version="2.1",  # if you know it
+    )
+])
+print(checked.result)
+```
+
+| `result` | Meaning |
+| --- | --- |
+| `passed` | your own check found no failure (`failed=False`) |
+| `failed_clear` | failed, and `record_diagnoses` would store it as `matchable` |
+| `failed_unclear` | failed and the judge finished, but the diagnosis would wait |
+| `excluded` | the judge excluded the session |
+| `not_finished` | failed, but there is no diagnosis, no judge ran, or it returned an error or an invalid reply |
+
+| Name | Holds |
+| --- | --- |
+| `agent_session_checks` | one row per check; rows are only added |
+| `agent_checked_sessions` (view) | one row per session, with its newest result |
+
+Count sessions in the view. This gives those since a deployment:
+
+```sql
+SELECT result, COUNT(*) AS sessions
+FROM `my-project.agent_analytics.agent_checked_sessions`
+WHERE session_time >= @deployed_at
+GROUP BY result
+```
+
+**Read `not_finished` before you read zero failures as good news.** After a
+judge outage every failed session is `not_finished`. Run the check again and
+record it: the newer result replaces it.
+
+- **You choose.** The store does not pick sessions or decide which ones
+  failed. Leave out a session whose own check did not run.
+- **Which check counts.** The one with the latest `checked_at`, then the later
+  call, then the higher `check_id`, so two calls in the same instant have a
+  fixed order too. `checked_at` defaults to the time of the call, so set it
+  when you record an older check. The newest check counts even when it did not
+  finish.
+- **Which session.** The key and the row checks are those of
+  `agent_issue_evidence`, so two users with one session ID are two sessions.
+- **`session_time`.** The time of the session's last row, for every result. A
+  failure's time is never later than that, so a session that failed after a
+  deployment is also counted as checked after it. It is `NULL` when no row has
+  a time. Such a session is on neither side of a date.
+- **Versions.** `taxonomy_version` and `judge_id` come from the diagnosis, and
+  `judge_status` from its judge. They are `NULL` when there is none.
+  `sdk_version` is the installed release and stands for the built-in rules,
+  which have no version of their own. `rules_version` is your name for your
+  own check and `checks`.
+- **Text.** No evidence, rationale, quote or error text is stored.
+- **Table and view.** Each call creates them when they are missing and never
+  changes them. Pass many sessions in one call rather than one at a time.
+
+## Compare issues before and after a fix
+
+A fix can solve one problem and feed another. `issues_after_fix` compares
+every issue of the agent before and after the deployment that you recorded
+with `record_fix`. It writes nothing.
+
+**Record both the check and the diagnosis of a failed session**, with
+`record_checked_sessions` and `record_diagnoses`. With the check alone, the
+session is checked but affects no issue. With the diagnosis alone, it is not
+counted. If you diagnose a session again, record both again. These are two
+writes, and a comparison that runs between them mixes the new record with the
+old one, so run it after both.
+
+In this made-up example, 50 sessions were checked in the week before the
+deployment and 100 in the week after:
+
+```python
+from bigquery_agent_analytics.issue_store import issues_after_fix
+
+result = issues_after_fix(client, issue_id, "support-2026-03-02")
+print(result.summary())
+```
+
+```text
+Issues after the fix in 'support-2026-03-02'
+Before: from 2026-02-23T09:30:00+00:00 until before 2026-03-02T09:30:00+00:00, 50 checked (0 failed without a matching issue), 2 unclear, 0 excluded, 0 not finished
+After: from 2026-03-02T09:30:00+00:00 until before 2026-03-09T09:30:00+00:00, 100 checked (0 failed without a matching issue), 3 unclear, 0 excluded, 0 not finished
+fixed: Fetch gives up: 10 of 50 (20.0%) -> 0 of 100 (0.0%), -20.00 points
+worse: Search finds nothing: 1 of 50 (2.0%) -> 6 of 100 (6.0%), +4.00 points
+not_worse: Order tool times out: 2 of 50 (4.0%) -> 4 of 100 (4.0%), +0.00 points
+After the fix does not mean because of it. Traffic may have changed too.
+```
+
+The affected sessions fell from 13 to 10, and still one issue grew.
+
+| Mark | The first that applies |
+| --- | --- |
+| `not_enough_data` | fewer than 20 checked sessions in either period (`min_sessions`) |
+| `new` | it affects sessions after the deployment, and none of its known sessions ended before it |
+| `worse` | its rate rose by at least one percentage point (`min_increase`) |
+| `not_worse` | everything else |
+
+The two limits are starting values and have not been tested on real traffic.
+With 20 sessions, a single one is five points. The fixed issue never gets a
+mark, but its line says when a period has fewer than `min_sessions` checked
+sessions.
+
+- **Periods.** Seven days on each side (`window_days`). If less time has
+  passed since the deployment, both periods are that short.
+- **Which side.** `session_time` decides, for every count. A session that
+  failed before the deployment and ended after it counts as after, so a fixed
+  issue can look as if it still happened. This matters most soon after a
+  deployment, when both periods are short. `prior_failure_sessions` has the
+  number of these sessions for each issue, and the text shows it when there
+  are any. They stay in the rate and don't change the mark.
+- **When it failed.** The time of the step that the session's newest diagnosis
+  blames, or of the run's last row if it blames none. The second can be later
+  than the failure itself, so the number can be too low.
+- **Rates.** Out of the sessions whose newest check is `passed` or
+  `failed_clear`. All others are in no rate. The numbers of `failed_unclear`,
+  `excluded` and `not_finished` are shown for each period. A new kind of failure
+  often shows up as unclear first. Many unfinished checks can make every rate
+  look better than it is.
+- **What `new` can miss.** Only a session's newest diagnosis counts. If a
+  session failed before the deployment, went on and was diagnosed again after
+  it, the earlier failure is not counted, so an old issue can be marked `new`.
+  The same happens if the earlier failures were never recorded, or if the
+  newest check of those sessions is not `failed_clear`.
+- **Diagnoses without a check.** They are in no count, but they can stop an
+  issue from being `new`. There is no check to take a `session_time` from, so
+  the failure time decides whether the session is an earlier one.
+- **Which issues.** All issues of the same root agent, also those marked
+  `not_an_issue`. A clear failure that is in none of them is in the checked
+  sessions but in no issue's line. `unmatched_sessions` gives their number for
+  each period. It includes sessions whose diagnosis was not recorded or is no
+  longer `matchable`.
+- **Order.** The fixed issue first, then the largest increase. Equal changes
+  are sorted by issue ID.
+- **Periods that can't be compared.** If `rules_version`, `judge_id`,
+  `taxonomy_version` or `sdk_version` is not the same for all finished checks
+  of both periods, the result names it in `changed_versions` and gives no
+  marks. The versions are those of the recorded checks, excluded sessions
+  included, and of the newest diagnosis of each clear failure. An unnamed
+  `rules_version` or `sdk_version` differs from a named one. To compare anyway,
+  check and diagnose the sessions of both periods again with one setup.
+
+## Rank issues by business result
+
+The failure that happens most often is not always the one that matters most.
+If you know what became of your sessions, for example which ones lost an
+order, `rank_issues_by_outcome` puts the issues in that order. It sends one
+query and writes nothing.
+
+You provide a table or view with one row per known result:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `session_id`, `user_id`, `root_agent_name` | `STRING` | the session, as in `agent_issue_evidence` |
+| `outcome` | `STRING` | for example `order_lost` or `ticket_reopened` |
+| `happened` | `BOOL` | `FALSE` means someone checked and it didn't happen |
+| `occurred_at` | `TIMESTAMP` | when it happened, if it did |
+| `outcome_id` | `STRING` | your own ID, such as the order number; may be null |
+| `basis` | `STRING` | `observed` or `projected` |
+
+**A session without a row is unknown.** It is not counted as "didn't happen".
+
+In this made-up example, seven sessions failed in March:
+
+| `session_id` | `user_id` | Issue |
+| --- | --- | --- |
+| s1 | ana | Search finds nothing |
+| s2 | ben | Search finds nothing |
+| s3 | cleo | Search finds nothing |
+| s4 | dev | Search finds nothing |
+| s5 | eli | Order tool times out |
+| s6 | fay | Order tool times out |
+| s7 | gus | Fetch gives up |
+
+The shop knows this about them. All rows have the root agent `support` and
+the outcome `order_lost`:
+
+| `session_id` | `user_id` | `happened` | `outcome_id` | `basis` |
+| --- | --- | --- | --- | --- |
+| s1 | ana | false | order-11 | observed |
+| s2 | ben | false | order-12 | observed |
+| s3 | cleo | true | order-13 | projected |
+| s5 | eli | true | order-14 | observed |
+| s5 | eli | true | order-14 | observed |
+| s5 | eli | true | order-15 | observed |
+| s6 | fay | true | order-16 | observed |
+
+```python
+from datetime import datetime, timezone
+
+from bigquery_agent_analytics.issue_store import rank_issues_by_outcome
+
+ranking = rank_issues_by_outcome(
+    client,
+    "session_outcomes",
+    "order_lost",
+    start=datetime(2026, 3, 1, tzinfo=timezone.utc),
+    end=datetime(2026, 4, 1, tzinfo=timezone.utc),
+)
+print(ranking.summary())
+```
+
+```text
+Issues seen with 'order_lost', by sessions
+Failed from 2026-03-01T00:00:00+00:00 until before 2026-04-01T00:00:00+00:00
+1. Order tool times out: observed 2 of 2 known (2 affected), projected no data
+2. Search finds nothing: observed 0 of 2 known (4 affected), projected 1
+- Fetch gives up: observed no data (1 affected), projected no data
+Rows left out: 0 rejected, 0 unclear
+Seen with an issue does not mean caused by it.
+```
+
+The issue with the most sessions comes second. Session s5 lost two orders,
+one of them listed twice, and counts as one session. `ranking.issues` holds
+the same figures with the issue IDs.
+
+- **Seen with, not caused by.** An order can be lost in a session for another
+  reason than its failure. The ranking does not compare with sessions that
+  don't have the issue either.
+- **Order.** By sessions with an observed outcome, then by issue ID. Issues
+  with no data come last. Projected results never change the order. A session
+  can be in both columns, so don't add them up.
+- **Known.** Sessions with an observed row, true or false. A true one counts
+  even if another row of the session says false. If an unclear row says it
+  happened, a false row does not make the session known: 0 is never shown for
+  a loss that only could not be placed. Compare known with affected
+  before you trust a position: an issue can be low because few of its sessions
+  were followed up.
+- **Period.** `start` is included, `end` is not, and both apply to the time of
+  the failure. Outcomes of those sessions count whenever they happened, so
+  `occurred_at` is not used. A ticket reopened next week changes this week's
+  ranking, so run it again later. Issues without a failure in the period are
+  not listed.
+- **Issues.** A session belongs to the issue of its newest diagnosis, as in
+  `agent_issues_summary`, so it counts for one issue at most. The status plays
+  no part: issues marked `not_an_issue` are ranked too.
+- **Rejected rows.** `basis` is anything but `observed` or `projected`, or
+  `happened` is null.
+- **Unclear rows.** The row fits several diagnosed sessions, such as two
+  experiments with one session ID, or has a null user or root agent that the
+  diagnosed session has. The same goes for an `outcome_id` that happened in
+  several sessions on the same basis: it is one lost order, and nothing says
+  whose. Such rows count for no session. An issue that they fit shows their
+  number at the end of its line. A row that fits sessions of two issues is
+  shown for both, and once in the total.
+- **Copies of one row.** Sessions are told apart by `session_id`, `user_id`
+  and `root_agent_name` as you give them. A second copy of a true row with the
+  same `outcome_id`, but without one of these, counts as another session and
+  makes both copies unclear. Leave incomplete copies out of your table.
+- **Upper and lower case** always differ, in `basis`, IDs and names, also when
+  a column or dataset has the collation `und:ci`.
+- **Types.** The text columns must be `STRING`. If your view has no order
+  number, write `CAST(NULL AS STRING) AS outcome_id`; cast a numeric one too.
+- **What is not reported.** Both numbers cover only rows that fit a session of
+  the ranking. Rows of other sessions, such as clean ones, are ignored. A
+  second run of a session is noticed only if it was diagnosed too.
+- **Other datasets.** `outcomes_table` can also be `dataset.table` or
+  `project.dataset.table`, in the same location as the issue tables.

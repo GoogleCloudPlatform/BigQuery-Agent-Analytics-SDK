@@ -49,6 +49,7 @@ def _mock_bq_client():
   client.query.return_value = job
   load_job = MagicMock()
   load_job.result.return_value = None
+  load_job.output_rows = 1
   client.load_table_from_json.return_value = load_job
   client.get_table.return_value = MagicMock(schema=[])
   client.insert_rows_json.return_value = []
@@ -193,7 +194,9 @@ class TestOntologyMaterializerLabels:
     )
     # Post-load: the DELETE runs (via _delete_for_sessions) and then
     # the INSERT INTO ... SELECT. Both should carry ontology-build.
-    for _sql, labels in _labels_per_call(mock_bq):
+    calls = _labels_per_call(mock_bq)
+    assert [sql.split()[0] for sql, _ in calls] == ["DELETE", "INSERT"]
+    for _sql, labels in calls:
       assert labels.get("sdk_feature") == "ontology-build"
 
 

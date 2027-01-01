@@ -258,7 +258,7 @@ class QuestionDistribution(BaseModel):
   total_questions: int = Field(default=0)
   failed_questions: int = Field(
       default=0,
-      description="Number of questions excluded due to AI.GENERATE failure.",
+      description="Number of questions excluded due to inference failure.",
   )
   categories: list[QuestionCategory] = Field(
       default_factory=list,
@@ -273,7 +273,7 @@ class QuestionDistribution(BaseModel):
     ]
     if self.failed_questions:
       lines.append(
-          f"  Questions excluded (AI.GENERATE failed): {self.failed_questions}"
+          f"  Questions excluded (inference failed): {self.failed_questions}"
       )
     lines.append("  Categories:")
     for cat in sorted(self.categories, key=lambda c: c.count, reverse=True):
@@ -411,7 +411,8 @@ WITH questions AS (
 )
 SELECT
   question,
-  ml_generate_text_llm_result AS category
+  ml_generate_text_llm_result AS category,
+  ml_generate_text_status AS status
 FROM ML.GENERATE_TEXT(
   MODEL `{model}`,
   (
@@ -1229,7 +1230,7 @@ async def _run_grouping_query(
       lambda: list(job.result()),
   )
 
-  # Aggregate by category, excluding rows where AI.GENERATE failed
+  # Aggregate by category, excluding rows where inference failed.
   cat_data: dict[str, list[str]] = {}
   failed_count = 0
   for r in rows:
@@ -1244,7 +1245,7 @@ async def _run_grouping_query(
 
   if failed_count:
     logger.warning(
-        "Excluded %d failed AI.GENERATE row(s) from question distribution.",
+        "Excluded %d failed inference row(s) from question distribution.",
         failed_count,
     )
 

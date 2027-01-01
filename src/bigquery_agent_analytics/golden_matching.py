@@ -96,6 +96,11 @@ def embed_texts(texts, model=None, batch_size=50, max_attempts=5):
   return vectors
 
 
+def _is_text(value):
+  """Whether *value* is a string with something other than whitespace."""
+  return isinstance(value, str) and bool(value.strip())
+
+
 def match_golden_qa(
     question_by_sid, golden_qa, threshold=DEFAULT_GOLDEN_THRESHOLD
 ):
@@ -106,7 +111,9 @@ def match_golden_qa(
         ``ResolvedTraceSelector`` on the BigQuery path, or a session id on the
         local-conversation path) to user question text.
     golden_qa: list of dicts with ``question`` and optional
-        ``expected_answer``, ``topic``, ``expected_behavior``.
+        ``expected_answer``, ``topic``, ``expected_behavior``. Entries
+        whose ``question`` is missing, blank or not a string are skipped,
+        and so are such session questions.
     threshold: minimum cosine similarity (0-1) for a match.
 
   Returns:
@@ -128,9 +135,18 @@ def match_golden_qa(
   if not golden_qa or not question_by_sid:
     return {}, {}
 
-  sids = [sid for sid, q in question_by_sid.items() if q]
+  # Only non-blank strings can be embedded. A missing golden question would
+  # raise, and a blank or non-string one would fail the embedding call.
+  # Indexes below refer to the filtered golden list.
+  sids = [sid for sid, q in question_by_sid.items() if _is_text(q)]
   conv_qs = [question_by_sid[sid] for sid in sids]
-  golden_qs = [g["question"] for g in golden_qa]
+  golden_entries = [g for g in golden_qa if _is_text(g.get("question"))]
+  if len(golden_entries) < len(golden_qa):
+    logger.warning(
+        "Golden matching: skipped %d golden entries without a question",
+        len(golden_qa) - len(golden_entries),
+    )
+  golden_qs = [g["question"] for g in golden_entries]
   if not conv_qs or not golden_qs:
     return {}, {}
 
@@ -154,7 +170,7 @@ def match_golden_qa(
         best_score, best_idx = score, gi
 
     if best_score >= threshold:
-      g = golden_qa[best_idx]
+      g = golden_entries[best_idx]
       is_oos = (
           g.get("expected_behavior") == "decline"
           or g.get("topic") == "out_of_scope"

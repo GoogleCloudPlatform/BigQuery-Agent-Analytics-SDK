@@ -42,6 +42,7 @@ Requires the optional ``bigframes`` dependency::
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import copy
 from typing import Any, Optional
 
 from ._defaults import DEFAULT_ENDPOINT
@@ -63,6 +64,17 @@ _FACET_PROMPT = (
     "Analyze this agent conversation transcript and extract "
     "structured facets.\\n\\nTranscript:\\n"
 )
+
+
+def _copy_model_params(value: Any) -> Any:
+  """Copies model parameters while normalizing nested mappings."""
+  if isinstance(value, Mapping):
+    return {key: _copy_model_params(item) for key, item in value.items()}
+  if isinstance(value, list):
+    return [_copy_model_params(item) for item in value]
+  if isinstance(value, tuple):
+    return tuple(_copy_model_params(item) for item in value)
+  return copy.deepcopy(value)
 
 
 def _snapshot_option(value: Any) -> Any:
@@ -143,7 +155,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     self.table_id = table_id
     self.endpoint = endpoint or DEFAULT_ENDPOINT
     self.connection_id = (connection_id or "").strip() or None
-    self.model_params = dict(model_params) if model_params is not None else None
+    self.model_params = _copy_model_params(model_params)
     self._session = None
     self._session_location = None
     self._session_forwarded_options = None
@@ -296,7 +308,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         df["prompt"],
         endpoint=endpoint,
         connection_id=self.connection_id,
-        model_params=self.model_params,
+        model_params=_copy_model_params(self.model_params),
         output_schema={
             "score": "INT64",
             "justification": "STRING",
@@ -354,8 +366,8 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
     conditions = []
     if session_ids is not None:
-      if isinstance(session_ids, (str, bytes)):
-        raise ValueError("session_ids must be a sequence of strings")
+      if isinstance(session_ids, (str, bytes, bytearray)):
+        raise ValueError("session_ids must be a non-string iterable of strings")
       session_ids = list(session_ids)
       if not session_ids:
         conditions.append("FALSE")
@@ -413,7 +425,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         df["prompt"],
         endpoint=endpoint,
         connection_id=self.connection_id,
-        model_params=self.model_params,
+        model_params=_copy_model_params(self.model_params),
         output_schema=facet_schema,
     )
 

@@ -661,6 +661,69 @@ LEFT JOIN pauses AS p
 WHERE c.rn = 1 AND (c.is_orphan OR c.timestamp >= p.pause_ts)
 """,
     ),
+    "session_coverage": (
+        "session_coverage",
+        """\
+WITH events AS (
+  SELECT
+    session_id, user_id,
+    JSON_VALUE(attributes, '$.root_agent_name') AS root_agent_name,
+    JSON_VALUE(attributes, '$.adk.app_name') AS app_name,
+    JSON_VALUE(attributes, '$.experiment_id') AS experiment_id,
+    NULLIF(trace_id, '') AS trace_id, NULLIF(span_id, '') AS span_id,
+    timestamp,
+    CASE WHEN is_truncated THEN 1 ELSE 0 END AS truncated,
+    event_type = 'LLM_RESPONSE' AS is_response,
+    event_type IN ('LLM_REQUEST', 'LLM_RESPONSE') AND COALESCE(
+      NULLIF(TRIM(JSON_VALUE(attributes, '$.model_version')), ''),
+      NULLIF(TRIM(JSON_VALUE(attributes, '$.model')), '')
+    ) IS NOT NULL AS has_model,
+    event_type = 'LLM_RESPONSE' AND COALESCE(
+      SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_tokens') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.input_tokens') AS INT64)
+    ) IS NOT NULL AS has_input,
+    event_type = 'LLM_RESPONSE' AND COALESCE(
+      SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.completion_tokens') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64),
+      SAFE_CAST(JSON_VALUE(attributes, '$.output_tokens') AS INT64)
+    ) IS NOT NULL AS has_output
+  FROM `{project}.{dataset}.{table}`
+), spans AS (
+  -- Fold chunks and their request only within the same session and span.
+  SELECT
+    session_id, user_id, root_agent_name, app_name, experiment_id,
+    MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts,
+    SUM(truncated) AS truncated_events, MAX(is_response) AS is_response,
+    MAX(has_model) AS has_model, MAX(has_input) AS has_input, MAX(has_output) AS has_output
+  FROM events
+  WHERE trace_id IS NOT NULL AND span_id IS NOT NULL
+  GROUP BY session_id, user_id, root_agent_name, app_name, experiment_id, trace_id, span_id
+  UNION ALL
+  -- Without both IDs, even identical rows may represent distinct calls.
+  SELECT
+    session_id, user_id, root_agent_name, app_name, experiment_id,
+    timestamp, timestamp, truncated, is_response, has_model, has_input, has_output
+  FROM events
+  WHERE trace_id IS NULL OR span_id IS NULL
+), sessions AS (
+  SELECT
+    session_id, user_id, root_agent_name, app_name, experiment_id,
+    MIN(first_ts) AS first_event_at, MAX(last_ts) AS last_event_at,
+    SUM(truncated_events) AS truncated_events,
+    COUNT(CASE WHEN is_response THEN 1 END) AS llm_responses,
+    COUNT(CASE WHEN is_response AND has_model THEN 1 END) AS responses_with_model,
+    COUNT(CASE WHEN has_input AND has_output THEN 1 END) AS responses_with_tokens,
+    COUNT(CASE WHEN has_model AND has_input AND has_output THEN 1 END) AS complete_responses
+  FROM spans
+  GROUP BY session_id, user_id, root_agent_name, app_name, experiment_id
+)
+SELECT *, 1.0 * complete_responses / NULLIF(llm_responses, 0) AS coverage_ratio
+FROM sessions
+""",
+    ),
 }
 
 # ------------------------------------------------------------------ #

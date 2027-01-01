@@ -49,14 +49,13 @@ diffs SQL text, so keep the restatements few.
 - **Error predicate.** An event counts as an error if any of these hold (used
   across overview and session queries):
   ```sql
-  ENDS_WITH(event_type, '_ERROR')
-    OR error_message IS NOT NULL
-    OR UPPER(status) = 'ERROR'
+  COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
+    OR COALESCE(LOWER(TRIM(error_message)) NOT IN ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+    OR COALESCE(UPPER(status) = 'ERROR', FALSE)
   ```
   `top_errors.sql` is the one deliberate narrowing: it groups by the message
-  text, so it keeps only the `error_message IS NOT NULL` arm — an error that
-  recorded no message has no string to group under. Its counts are therefore a
-  subset of `errors_over_time.sql`'s, and its header says so.
+  text and excludes blank and placeholder messages. Its counts are a subset
+  of the counts in `errors_over_time.sql`.
 
 - **Typed views.** Queries use typed views (e.g. `${view_prefix}llm_responses`)
   instead of parsing JSON from the raw `agent_events` table whenever possible.
@@ -101,7 +100,7 @@ diffs SQL text, so keep the restatements few.
 
 |             File              |                        Panel (dashboard row)                      |
 | ----------------------------- | ----------------------------------------------------------------- |
-| `overview_totals.sql`         | Sessions / Events / Error rate / Avg LLM latency stats (Overview) |
+| `overview_totals.sql`         | Sessions / Events / Event error rate / Avg LLM latency (Overview) |
 | `events_over_time.sql`        | Events over time (Overview)                                       |
 | `errors_over_time.sql`        | Errors over time (Overview)                                       |
 | `events_by_agent.sql`         | Events by agent (Overview)                                        |
@@ -147,7 +146,7 @@ files carry only a one- or two-line header. Read it before editing any of them.
 | -------------------------------- | ----------------------------------------- |
 | `overview_sessions.sql`          | Sessions (Overview)                       |
 | `overview_events.sql`            | Events (Overview)                         |
-| `overview_error_rate.sql`        | Error rate (Overview)                     |
+| `overview_error_rate.sql`        | Event error rate (Overview)               |
 | `overview_avg_llm_latency.sql`   | Avg LLM latency (Overview)                |
 | `events_over_time.sql`           | Events over time (Overview)               |
 | `errors_over_time.sql`           | Errors over time (Overview)               |

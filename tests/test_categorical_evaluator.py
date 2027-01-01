@@ -18,6 +18,8 @@ import asyncio
 from datetime import datetime
 from datetime import timezone
 import json
+import logging
+import sys
 from unittest.mock import AsyncMock
 from unittest.mock import call
 from unittest.mock import MagicMock
@@ -52,6 +54,7 @@ from bigquery_agent_analytics.categorical_evaluator import parse_categorical_row
 from bigquery_agent_analytics.categorical_evaluator import parse_classifications
 from bigquery_agent_analytics.categorical_evaluator import parse_classify_row
 from bigquery_agent_analytics.categorical_evaluator import resolve_ai_generate_endpoint
+from bigquery_agent_analytics.evaluators import DEFAULT_ENDPOINT
 from bigquery_agent_analytics.trace import AmbiguousSessionError
 from bigquery_agent_analytics.trace import ResolvedTraceSelector
 from bigquery_agent_analytics.trace import Span
@@ -532,6 +535,17 @@ class TestParseClassifications:
     assert all(r.parse_error is True for r in results)
     assert all(r.passed_validation is False for r in results)
 
+  def test_integer_over_digit_limit_returns_parse_errors(self):
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+      pytest.skip("Python integer string conversion limit is disabled")
+    config = _make_config()
+    raw = '[{"metric_name": "tone", "category": %s}]' % ("9" * (limit + 1))
+    results = parse_classifications(raw, config)
+    assert len(results) == 2
+    assert all(r.parse_error is True for r in results)
+    assert all(r.passed_validation is False for r in results)
+
   @pytest.mark.parametrize("bad_name", [["tone"], {"name": "tone"}, 42, None])
   def test_unhashable_or_non_string_metric_name_ignored(self, bad_name):
     config = _make_config()
@@ -692,6 +706,15 @@ class TestStripMarkdownFences:
     from bigquery_agent_analytics.utils import strip_markdown_fences
 
     assert strip_markdown_fences("```json5\n{}\n```") == "{}"
+
+  @pytest.mark.parametrize(
+      "suffix", ["\n```", "```", "```\nNote:\n```py\nx\n```"]
+  )
+  def test_fence_inside_json_string(self, suffix):
+    from bigquery_agent_analytics.utils import strip_markdown_fences
+
+    body = '{"justification": "It \\"ends\\" with ```print(x)``` as asked."}'
+    assert strip_markdown_fences(f"```json\n{body}{suffix}") == body
 
 
 # ------------------------------------------------------------------ #
@@ -2844,6 +2867,34 @@ class TestRetryFailedSessions:
     assert url in client.bq_client.query.call_args[0][0]
     mock_retry.assert_called_once()
     assert mock_retry.call_args[0][2] == "gemini-3.8-pro"
+
+  def test_ai_generate_retry_warns_about_an_endpoint_url_without_a_model(
+      self, caplog
+  ):
+    """A NULL-row retry with an endpoint URL that names no model calls the
+    default model, and says so in the log without the URL's query."""
+    client = self._make_client()
+    config = _make_config()
+    url = "https://example.test/v1/predict?key=s3cret"
+    client.bq_client.query.return_value.result.return_value = [
+        {"session_id": "s2", "transcript": "text2", "classifications": None},
+    ]
+
+    with (
+        patch.object(
+            client, "_retry_failed_sessions", return_value=[]
+        ) as mock_retry,
+        caplog.at_level(logging.WARNING),
+    ):
+      client._categorical_ai_generate(config, "t", "1=1", [], url)
+
+    assert mock_retry.call_args[0][2] == DEFAULT_ENDPOINT
+    assert (
+        "Endpoint URL https://example.test/v1/predict names no model in its"
+        f" path; direct Gemini API calls use {DEFAULT_ENDPOINT} instead."
+        in caplog.text
+    )
+    assert "s3cret" not in caplog.text
 
   def test_ai_generate_retry_uses_selector_keys_for_reused_session(self):
     client = self._make_client()

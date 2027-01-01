@@ -135,8 +135,14 @@ def _timeline(spans: list[Span]) -> list[dict[str, Any]]:
             },
         )
     )
-  open_tools: dict[Any, dict[str, Any]] = {}
+  # Paired the same way as the reasoning steps, so both views read the
+  # same rows as one call.
+  pairs = memory_layers.pair_tool_rows(spans)
+  # A start tied with an earlier end row is closed when it is reached.
+  late = {s: e for e, s in pairs.items() if s is not None and s > e}
+  start_rows: dict[int, dict[str, Any]] = {}
   for index, span in enumerate(spans):
+    end_index = index
     if span.event_type == "TOOL_STARTING":
       row = {
           "kind": "tool",
@@ -147,15 +153,18 @@ def _timeline(spans: list[Span]) -> list[dict[str, Any]]:
           "span_id": span.span_id,
           "detail": None,
       }
-      # Keyed like the reasoning steps pair calls, so both read the same
-      # rows as one call.
-      key = span.span_id or memory_layers.span_content(span).get("tool")
-      open_tools[key] = row
+      start_rows[index] = row
       entries.append((index, row))
-    elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+      if index not in late:
+        continue
+      end_index = late[index]
+    if spans[end_index].event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+      start_row = pairs[end_index]
+      if start_row is not None and start_row > index:
+        continue
+      span = spans[end_index]
       tool = memory_layers.span_content(span).get("tool")
-      key = span.span_id or tool
-      row = open_tools.pop(key, None)
+      row = start_rows[start_row] if start_row is not None else None
       if row is None:
         row = {
             "kind": "tool",

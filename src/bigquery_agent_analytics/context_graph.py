@@ -63,12 +63,19 @@ Example usage::
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+import copy
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 import logging
+import math
+import random
+import time
 from typing import Any, Optional
+import uuid
 
 from google.cloud import bigquery
 from pydantic import BaseModel
@@ -83,6 +90,7 @@ from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
 from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
+from .evalbench import _is_concurrent_update_error
 from .evaluators import _escape_sql_quoted
 from .evaluators import _whole_int
 from .feedback import _validate_table_name
@@ -257,6 +265,10 @@ class ContextGraphConfig(BaseModel):
       endpoint: AI.GENERATE endpoint for entity extraction.
       entity_types: Domain-specific entity types to extract.
       max_hops: Maximum causal hops for GQL traversal.
+      publish_retry_delay_seconds: Minimum delay before the first retry
+          after a concurrent update (default 60 seconds). The second retry
+          waits at least twice this value. Each wait can be up to 50% longer
+          due to jitter, and the call blocks while it waits. At most 300.
 
   Every table name and the graph name are formatted into backtick-quoted
   ``{project}.{dataset}.{name}`` paths, so each must be one table name,
@@ -285,6 +297,16 @@ class ContextGraphConfig(BaseModel):
       ]
   )
   max_hops: int = Field(default=20)
+  publish_retry_delay_seconds: float = Field(
+      default=60.0, ge=0, le=300, allow_inf_nan=False
+  )
+
+  @field_validator("publish_retry_delay_seconds", mode="before")
+  @classmethod
+  def _reject_boolean_retry_delay(cls, value: Any) -> Any:
+    if isinstance(value, bool):
+      raise ValueError("Publish retry delay must be a number, not a boolean")
+    return value
 
   @field_validator(
       "biz_nodes_table",
@@ -396,6 +418,49 @@ WHERE base.session_id IN UNNEST(@session_ids)
   )
   AND base.content IS NOT NULL
 ORDER BY base.timestamp ASC
+"""
+
+_STAGING_TABLE_TTL = timedelta(hours=6)
+
+_BIZ_NODES_SCHEMA = [
+    bigquery.SchemaField("biz_node_id", "STRING"),
+    bigquery.SchemaField("span_id", "STRING"),
+    bigquery.SchemaField("session_id", "STRING"),
+    bigquery.SchemaField("node_type", "STRING"),
+    bigquery.SchemaField("node_value", "STRING"),
+    bigquery.SchemaField("confidence", "FLOAT64"),
+    bigquery.SchemaField("artifact_uri", "STRING"),
+]
+
+_DECISION_POINTS_SCHEMA = [
+    bigquery.SchemaField("decision_id", "STRING"),
+    bigquery.SchemaField("session_id", "STRING"),
+    bigquery.SchemaField("span_id", "STRING"),
+    bigquery.SchemaField("decision_type", "STRING"),
+    bigquery.SchemaField("description", "STRING"),
+]
+
+_CANDIDATES_SCHEMA = [
+    bigquery.SchemaField("candidate_id", "STRING"),
+    bigquery.SchemaField("decision_id", "STRING"),
+    bigquery.SchemaField("session_id", "STRING"),
+    bigquery.SchemaField("name", "STRING"),
+    bigquery.SchemaField("score", "FLOAT64"),
+    bigquery.SchemaField("status", "STRING"),
+    bigquery.SchemaField("rejection_rationale", "STRING"),
+]
+
+_PUBLISH_MAX_ATTEMPTS = 3
+
+_PUBLISH_ROWS_QUERY = """\
+BEGIN TRANSACTION;
+BEGIN
+  {statements}
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+  RAISE;
+END;
 """
 
 _CREATE_BIZ_NODES_TABLE_QUERY = """\
@@ -519,9 +584,15 @@ ORDER BY base.timestamp ASC
 
 _EXTRACT_DECISION_POINTS_AI_QUERY = """\
 SELECT
-  base.span_id,
-  base.session_id,
-  TO_JSON_STRING(
+  span_id,
+  session_id,
+  TO_JSON_STRING(gen.decisions) AS decisions_json,
+  gen.status AS status
+FROM (
+  SELECT
+    base.span_id,
+    base.session_id,
+    base.timestamp,
     AI.GENERATE(
       CONCAT(
         'Extract agent decision points from the payload. ',
@@ -543,18 +614,18 @@ SELECT
       endpoint => '{endpoint}',
       model_params => JSON '{{"generationConfig": {{"temperature": 0.0, "topP": 0.1, "maxOutputTokens": 2048}}}}',
       output_schema => 'decisions ARRAY<STRUCT<decision_type STRING, description STRING, candidates ARRAY<STRUCT<name STRING, score FLOAT64, status STRING, rejection_rationale STRING>>>>'
-    ).decisions
-  ) AS decisions_json
-FROM `{project}.{dataset}.{table}` AS base
-WHERE base.session_id IN UNNEST(@session_ids)
-  AND base.event_type IN (
-    'LLM_RESPONSE',
-    'TOOL_COMPLETED',
-    'AGENT_COMPLETED',
-    'HITL_CONFIRMATION_REQUEST_COMPLETED'
-  )
-  AND base.content IS NOT NULL
-ORDER BY base.timestamp ASC
+    ) AS gen
+  FROM `{project}.{dataset}.{table}` AS base
+  WHERE base.session_id IN UNNEST(@session_ids)
+    AND base.event_type IN (
+      'LLM_RESPONSE',
+      'TOOL_COMPLETED',
+      'AGENT_COMPLETED',
+      'HITL_CONFIRMATION_REQUEST_COMPLETED'
+    )
+    AND base.content IS NOT NULL
+)
+ORDER BY timestamp ASC
 """
 
 _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY = """\
@@ -584,6 +655,85 @@ WHERE decision_id IN (
   WHERE session_id IN UNNEST(@session_ids)
 )
 """
+
+# The same deletes, but they leave alone the decisions of spans whose
+# extraction failed in this build, plus those decisions' candidates and
+# edges. Candidates have no span_id, so they are kept by decision_id.
+# NOT EXISTS rather than NOT IN, so a NULL decision_id can't block a delete.
+_DELETE_DECISION_POINTS_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{decision_points_table}` dp
+WHERE dp.session_id IN UNNEST(@session_ids)
+  AND NOT EXISTS (
+    SELECT 1 FROM UNNEST(@keep_spans) k
+    WHERE k.session_id = dp.session_id
+      AND k.span_id IS NOT DISTINCT FROM dp.span_id
+  )
+"""
+
+_DELETE_CANDIDATES_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{candidates_table}` c
+WHERE c.session_id IN UNNEST(@session_ids)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = c.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+_DELETE_MADE_DECISION_EDGES_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{made_decision_edges_table}` e
+WHERE e.decision_id IN (
+  SELECT decision_id
+  FROM `{project}.{dataset}.{decision_points_table}`
+  WHERE session_id IN UNNEST(@session_ids)
+)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = e.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+_DELETE_CANDIDATE_EDGES_KEEPING_SPANS_QUERY = """\
+DELETE FROM `{project}.{dataset}.{candidate_edges_table}` e
+WHERE e.decision_id IN (
+  SELECT decision_id
+  FROM `{project}.{dataset}.{decision_points_table}`
+  WHERE session_id IN UNNEST(@session_ids)
+)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = e.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+# Leaves out staged candidates (aliased ``s``) whose decision is one of the
+# kept decisions, so a kept candidate isn't inserted a second time.
+_SKIP_CANDIDATES_OF_KEPT_SPANS_FILTER = """\
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM `{project}.{dataset}.{decision_points_table}` kept, UNNEST(@keep_spans) k
+    WHERE kept.decision_id = s.decision_id
+      AND kept.session_id IN UNNEST(@session_ids)
+      AND k.session_id = kept.session_id
+      AND k.span_id IS NOT DISTINCT FROM kept.span_id
+  )
+"""
+
+_KEEP_SPANS_STRUCT_TYPE = bigquery.StructQueryParameterType(
+    bigquery.ScalarQueryParameterType("STRING", name="session_id"),
+    bigquery.ScalarQueryParameterType("STRING", name="span_id"),
+)
 
 _INSERT_MADE_DECISION_EDGES_QUERY = """\
 INSERT INTO `{project}.{dataset}.{made_decision_edges_table}`
@@ -961,10 +1111,8 @@ def _dedupe_rows_by_key(
   multiple objects that the SDK maps to the same composite key
   (e.g. the same decision surfacing from two LLM_RESPONSE rows).
 
-  The cross-batch / rerun case (a prior load is invisible to a
-  subsequent ``DELETE``) is handled by writing through
-  ``_append_rows_via_load_job`` — load jobs write to managed
-  storage, not the streaming buffer.
+  The store methods handle reruns by replacing prior session rows in
+  the same transaction that publishes the deduplicated batch.
   """
   seen: dict[Any, dict[str, Any]] = {}
   for row in rows:
@@ -975,6 +1123,84 @@ def _dedupe_rows_by_key(
 # ------------------------------------------------------------------ #
 # ContextGraphManager                                                  #
 # ------------------------------------------------------------------ #
+
+
+def _candidate_score(value: Any) -> float:
+  """Reads a candidate's score, or 0.0 if it's null, unreadable or not finite.
+
+  A bool is not a score. NaN and infinity are dropped because the
+  newline-delimited JSON load that stores candidates can't take them.
+  """
+  if value is None or isinstance(value, bool):
+    return 0.0
+  try:
+    score = float(value)
+  except (TypeError, ValueError, OverflowError):
+    return 0.0
+  return score if math.isfinite(score) else 0.0
+
+
+def _text_or(value: Any, default: Optional[str]) -> Optional[str]:
+  """Returns ``value`` if it's a string, else ``default`` (null included)."""
+  return value if isinstance(value, str) else default
+
+
+class _ExtractedDecisionPoints(list):
+  """The decision points ``extract_decision_points`` returns.
+
+  A plain list that also carries what the extraction couldn't read, so
+  ``store_decision_points`` called with this same list keeps the stored
+  decisions of the spans that failed. ``failed_spans`` holds those
+  ``(session_id, span_id)`` pairs; ``extraction_failed`` is True when the
+  whole query failed and nothing was read. ``sessions_read`` lists the
+  sessions the query returned rows for, so a session whose rows now give
+  no decisions has its old ones cleared, while a session with no rows at
+  all (for example, expired traces) keeps them.
+  """
+
+  def __init__(
+      self,
+      decision_points: Iterable[DecisionPoint] = (),
+      failed_spans: Optional[list[tuple[str, Optional[str]]]] = None,
+      extraction_failed: bool = False,
+      sessions_read: Iterable[str] = (),
+  ) -> None:
+    super().__init__(decision_points)
+    self.failed_spans: list[tuple[str, Optional[str]]] = list(
+        failed_spans or ()
+    )
+    self.extraction_failed = extraction_failed
+    self.sessions_read: list[str] = list(dict.fromkeys(sessions_read))
+
+  # ``sessions_read`` only describes the list as returned. A change that can
+  # drop a point (for example ``dps[:] = [...]``) clears it, so the store
+  # can't replace a session the caller filtered out.
+  def _forget_sessions_read(self) -> None:
+    self.sessions_read = []
+
+  def __setitem__(self, index, value):
+    self._forget_sessions_read()
+    super().__setitem__(index, value)
+
+  def __delitem__(self, index):
+    self._forget_sessions_read()
+    super().__delitem__(index)
+
+  def __imul__(self, count):
+    self._forget_sessions_read()
+    return super().__imul__(count)
+
+  def pop(self, index=-1):
+    self._forget_sessions_read()
+    return super().pop(index)
+
+  def remove(self, value):
+    self._forget_sessions_read()
+    super().remove(value)
+
+  def clear(self):
+    self._forget_sessions_read()
+    super().clear()
 
 
 class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
@@ -1104,76 +1330,143 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     job = self.client.query(ddl, job_config=job_config)
     job.result()
 
-  def _delete_biz_nodes_for_sessions(self, session_ids: list[str]) -> None:
-    """Deletes existing BizNode rows for the given sessions.
-
-    Mirrors ``_delete_decision_data_for_sessions``. Without this
-    step ``store_biz_nodes`` is not rerun-idempotent: load-job
-    appends would stack rows with duplicate ``biz_node_id`` keys,
-    violating the ``BizNode KEY (biz_node_id)`` graph contract.
-
-    Swallows "table does not exist" errors so the first run
-    against an empty dataset is not a failure.
-    """
-    if not session_ids:
-      return
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids),
-        ]
-    )
-    job_config = with_sdk_labels(job_config, feature="context-graph")
-    delete_query = _DELETE_BIZ_NODES_FOR_SESSIONS_QUERY.format(
-        project=self.project_id,
-        dataset=self.dataset_id,
-        biz_table=self.config.biz_nodes_table,
-    )
-    try:
-      job = self.client.query(delete_query, job_config=job_config)
-      job.result()
-    except Exception as e:  # pylint: disable=broad-except
-      msg = str(e).lower()
-      if "not found" in msg or "does not exist" in msg:
-        logger.debug("biz_nodes table does not exist yet: %s", e)
-      else:
-        logger.warning("biz_nodes delete failed: %s", e)
-
-  def _append_rows_via_load_job(
+  def _publish_rows(
       self,
-      table_ref: str,
-      rows: list[dict[str, Any]],
-      feature_label: str,
+      statements: list[str],
+      session_ids: list[str] | None,
+      operation: str,
+      extra_params: Optional[list[Any]] = None,
   ) -> bool:
-    """Append ``rows`` to ``table_ref`` via a BigQuery load job.
-
-    Load jobs write rows directly to managed storage, so a
-    subsequent ``DELETE`` DML in the same Python session sees the
-    rows and can evict them. The legacy streaming insert path
-    (``insert_rows_json``) buffers writes for ~30 minutes and the
-    DML cannot see buffered rows during that window — that gap is
-    what produced duplicate-key data on rerun before this fix.
-
-    Returns False (and logs a warning) on any load-job failure.
-    """
-    if not rows:
-      return True
-    job_config = bigquery.LoadJobConfig(
-        write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-        source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
-    )
+    """Publish the statements in one transaction."""
+    job_config = bigquery.QueryJobConfig()
+    if session_ids is not None:
+      job_config.query_parameters = [
+          bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids)
+      ] + list(extra_params or [])
     job_config = with_sdk_labels(job_config, feature="context-graph")
+    query = _PUBLISH_ROWS_QUERY.format(
+        statements=";\n  ".join(statements) + ";",
+    )
+    initial_delay = self.config.publish_retry_delay_seconds
+    for attempt in range(1, _PUBLISH_MAX_ATTEMPTS + 1):
+      try:
+        # The labeled client adds SDK labels to the config in place.
+        self.client.query(query, job_config=copy.deepcopy(job_config)).result()
+        return True
+      except Exception as e:
+        concurrent_update = _is_concurrent_update_error(e)
+        if concurrent_update and attempt < _PUBLISH_MAX_ATTEMPTS:
+          backoff = initial_delay * 2 ** (attempt - 1)
+          delay = random.uniform(backoff, backoff * 1.5)
+          logger.warning(
+              "Retrying %s after a concurrent update in %.2f seconds"
+              " (attempt %d of %d).",
+              operation,
+              delay,
+              attempt + 1,
+              _PUBLISH_MAX_ATTEMPTS,
+          )
+          time.sleep(delay)
+          continue
+        logger.warning("Failed to %s: %s", operation, e)
+        if concurrent_update:
+          logger.warning(
+              "A concurrent call changed the same table. This call changed"
+              " no rows and can be retried with backoff. Gave up after %d"
+              " attempts.",
+              _PUBLISH_MAX_ATTEMPTS,
+          )
+        break
+    return False
+
+  def _replace_session_rows(
+      self,
+      session_ids: list[str],
+      deletes: list[str],
+      replacements: list[
+          tuple[str, list[dict[str, Any]], list[bigquery.SchemaField]]
+      ],
+      ensure_tables: Callable[[], None],
+      extra_params: Optional[list[Any]] = None,
+      insert_filters: Optional[dict[str, str]] = None,
+  ) -> bool:
+    """Stage and verify each batch before publishing all changes together.
+
+    *insert_filters* maps a target table to a ``WHERE`` clause for its
+    insert; the clause refers to the staged rows as ``s``.
+    """
+    staging_refs = []
+    statements = list(deletes)
     try:
-      job = self.client.load_table_from_json(
-          rows, table_ref, job_config=job_config
-      )
-      job.result()
-      logger.info("Loaded %d %s into %s", len(rows), feature_label, table_ref)
+      for target, rows, schema in replacements:
+        if not rows:
+          continue
+
+        # Fixed length, so a long target name cannot exceed the name limit.
+        staging_ref = (
+            f"{self.project_id}.{self.dataset_id}"
+            f"._context_graph_staging_{uuid.uuid4().hex}"
+        )
+        table = bigquery.Table(staging_ref, schema=schema)
+        table.expires = datetime.now(timezone.utc) + _STAGING_TABLE_TTL
+        # Only tables created here are loaded into and dropped below.
+        self.client.create_table(table)
+        staging_refs.append(staging_ref)
+
+        load_config = bigquery.LoadJobConfig(
+            create_disposition=bigquery.CreateDisposition.CREATE_NEVER,
+            write_disposition=bigquery.WriteDisposition.WRITE_EMPTY,
+            source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+            autodetect=False,
+            schema=schema,
+            # Override tolerant client defaults that can drop rows or values.
+            max_bad_records=0,
+            ignore_unknown_values=False,
+        )
+        load_config = with_sdk_labels(load_config, feature="context-graph")
+        job = self.client.load_table_from_json(
+            rows, staging_ref, job_config=load_config
+        )
+        job.result()
+        staged_rows = job.output_rows
+        if type(staged_rows) is not int or staged_rows != len(rows):
+          raise RuntimeError(
+              f"staged {staged_rows} of {len(rows)} rows into {staging_ref}"
+              f" for {target}"
+          )
+
+        columns = ", ".join(field.name for field in schema)
+        insert = (
+            f"INSERT INTO `{target}` ({columns})\n"
+            f"  SELECT {columns} FROM `{staging_ref}`"
+        )
+        insert_filter = (insert_filters or {}).get(target)
+        if insert_filter:
+          insert += f" s\n  {insert_filter}"
+        statements.append(insert)
+
+      # Permanent table DDL must run outside the publish transaction.
+      ensure_tables()
+      if not self._publish_rows(
+          statements,
+          session_ids if deletes else None,
+          "replace context graph rows",
+          extra_params=extra_params,
+      ):
+        return False
+      for target, rows, _ in replacements:
+        if rows:
+          logger.info("Published %d rows to %s", len(rows), target)
       return True
-    except Exception as e:  # pylint: disable=broad-except
-      logger.warning(
-          "Load job for %s failed (%s): %s", feature_label, table_ref, e
-      )
+    except Exception as e:
+      logger.warning("Failed to replace context graph rows: %s", e)
       return False
+    finally:
+      for staging_ref in staging_refs:
+        try:
+          self.client.delete_table(staging_ref, not_found_ok=True)
+        except Exception as e:
+          logger.warning("Failed to drop staging table %s: %s", staging_ref, e)
 
   def _extract_via_ai_generate(self, session_ids: list[str]) -> list[BizNode]:
     """Server-side extraction using AI.GENERATE with MERGE upsert."""
@@ -1288,8 +1581,14 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
   def store_biz_nodes(self, nodes: list[BizNode]) -> bool:
     """Stores pre-extracted business nodes into BigQuery.
 
-    Use this when entities are extracted client-side (e.g. via
-    the Gemini API directly) rather than through AI.GENERATE.
+    Use this for client-side extraction (e.g. via the Gemini API).
+    The verified batch replaces prior rows for sessions with nonempty
+    IDs in one transaction.
+
+    If BigQuery aborts the publish due to a concurrent update, the call
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         nodes: List of BizNode objects to store.
@@ -1299,22 +1598,6 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     """
     if not nodes:
       return True
-
-    create_query = _CREATE_BIZ_NODES_TABLE_QUERY.format(
-        project=self.project_id,
-        dataset=self.dataset_id,
-        biz_table=self.config.biz_nodes_table,
-    )
-
-    try:
-      job_config = with_sdk_labels(
-          bigquery.QueryJobConfig(), feature="context-graph"
-      )
-      job = self.client.query(create_query, job_config=job_config)
-      job.result()
-    except Exception as e:
-      logger.warning("Failed to create biz nodes table: %s", e)
-      return False
 
     rows = [
         {
@@ -1328,27 +1611,29 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         }
         for n in nodes
     ]
+    session_ids = sorted({r["session_id"] for r in rows if r["session_id"]})
     # The BizNode property-graph KEY is biz_node_id; dedupe before
     # the load so multiple BizNode objects mapping to the same
     # composite id never produce a duplicate row in the table.
     rows = _dedupe_rows_by_key(rows, "biz_node_id")
 
-    # Idempotent rerun: delete prior BizNode rows for the sessions
-    # we are about to load. Without this, a re-call of
-    # store_biz_nodes() would stack appended rows with the same
-    # biz_node_id and violate the BizNode KEY graph contract. The
-    # delete + load pair must run in order; load_table_from_json
-    # writes to managed storage so the just-issued DELETE is
-    # visible by the time the load lands.
-    session_ids = list({r["session_id"] for r in rows if r["session_id"]})
-    self._delete_biz_nodes_for_sessions(session_ids)
-
+    deletes = []
+    if session_ids:
+      deletes.append(
+          _DELETE_BIZ_NODES_FOR_SESSIONS_QUERY.format(
+              project=self.project_id,
+              dataset=self.dataset_id,
+              biz_table=self.config.biz_nodes_table,
+          ).strip()
+      )
     table_ref = (
-        f"{self.project_id}.{self.dataset_id}" f".{self.config.biz_nodes_table}"
+        f"{self.project_id}.{self.dataset_id}.{self.config.biz_nodes_table}"
     )
-
-    return self._append_rows_via_load_job(
-        table_ref, rows, feature_label="biz nodes"
+    return self._replace_session_rows(
+        session_ids,
+        deletes,
+        [(table_ref, rows, _BIZ_NODES_SCHEMA)],
+        self._ensure_biz_nodes_table,
     )
 
   # -------------------------------------------------------------- #
@@ -1357,6 +1642,13 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
 
   def create_cross_links(self, session_ids: list[str]) -> bool:
     """Creates EVALUATED edges linking TechNodes to BizNodes.
+
+    Existing links for the given sessions are replaced in one transaction.
+
+    If BigQuery aborts the publish due to a concurrent update, the call
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         session_ids: Sessions to create cross-links for.
@@ -1380,45 +1672,23 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       logger.warning("Failed to create cross-links table: %s", e)
       return False
 
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids),
-        ]
-    )
-    job_config = with_sdk_labels(job_config, feature="context-graph")
-
-    # Delete existing cross-links for these sessions (idempotent)
-    try:
-      delete_query = _DELETE_CROSS_LINKS_FOR_SESSIONS_QUERY.format(
-          project=self.project_id,
-          dataset=self.dataset_id,
-          cross_links_table=self.config.cross_links_table,
-      )
-      job = self.client.query(delete_query, job_config=job_config)
-      job.result()
-    except Exception as e:
-      err_msg = str(e).lower()
-      if "not found" in err_msg or "does not exist" in err_msg:
-        logger.debug("Cross-links table does not exist yet: %s", e)
-      else:
-        logger.warning("Cross-links delete failed: %s", e)
-        return False
-
-    insert_query = _INSERT_CROSS_LINKS_QUERY.format(
-        project=self.project_id,
-        dataset=self.dataset_id,
-        biz_table=self.config.biz_nodes_table,
-        cross_links_table=self.config.cross_links_table,
-    )
-
-    try:
-      job = self.client.query(insert_query, job_config=job_config)
-      job.result()
-      logger.info("Cross-links created for %d sessions", len(session_ids))
-      return True
-    except Exception as e:
-      logger.warning("Failed to create cross-links: %s", e)
+    fmt = {
+        "project": self.project_id,
+        "dataset": self.dataset_id,
+        "biz_table": self.config.biz_nodes_table,
+        "cross_links_table": self.config.cross_links_table,
+    }
+    statements = [
+        tmpl.format(**fmt).strip()
+        for tmpl in (
+            _DELETE_CROSS_LINKS_FOR_SESSIONS_QUERY,
+            _INSERT_CROSS_LINKS_QUERY,
+        )
+    ]
+    if not self._publish_rows(statements, session_ids, "create cross-links"):
       return False
+    logger.info("Cross-links created for %d sessions", len(session_ids))
+    return True
 
   # -------------------------------------------------------------- #
   # Property Graph DDL                                               #
@@ -2071,7 +2341,14 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         use_ai_generate: Whether to use server-side extraction.
 
     Returns:
-        A tuple of (decision_points, candidates) lists.
+        A tuple of (decision_points, candidates) lists. The
+        decision-points list also carries ``failed_spans`` (the
+        ``(session_id, span_id)`` of each span whose generation failed,
+        once per span), ``extraction_failed`` (True when the whole query
+        failed) and ``sessions_read`` (the sessions the query returned rows
+        for), so passing it unchanged to ``store_decision_points`` keeps
+        the stored decisions of the failed spans and clears those of a
+        session whose rows now give no decisions.
     """
     if use_ai_generate:
       return self._extract_decisions_via_ai_generate(session_ids)
@@ -2081,6 +2358,18 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       self, session_ids: list[str]
   ) -> tuple[list[DecisionPoint], list[Candidate]]:
     """Server-side decision extraction using AI.GENERATE.
+
+    A row whose generation failed is skipped, unlike a row that returns
+    ``[]`` with no ``status``, which is a success with no decisions.
+    AI.GENERATE reports a per-row failure (quota, timeout, safety block,
+    truncated output) in ``status`` and leaves the typed ``decisions``
+    empty, so a non-empty ``status`` counts as a failure, as do ``NULL``
+    decisions and a reply that is missing or can't be parsed. When one row
+    of a span fails, the decisions from the span's other rows are dropped
+    too, so the span is either kept as stored or fully replaced. Each
+    failed ``(session_id, span_id)`` is listed once in the returned
+    list's ``failed_spans``, so the store can keep that span's earlier
+    records.
 
     The query uses AI.GENERATE's SQL-style ``output_schema`` to return
     a typed ``decisions`` array, then ``TO_JSON_STRING`` converts that
@@ -2112,59 +2401,113 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       rows = list(job.result())
     except Exception as e:
       logger.warning("AI.GENERATE decision extraction failed: %s", e)
-      return [], []
+      return _ExtractedDecisionPoints(extraction_failed=True), []
 
     all_dps: list[DecisionPoint] = []
     all_candidates: list[Candidate] = []
+    failed: list[tuple[str, Optional[str]]] = []
 
     for row in rows:
       span_id = row.get("span_id", "")
       session_id = row.get("session_id", "")
       raw_json = row.get("decisions_json", "")
 
+      # AI.GENERATE sets `status` when the row failed and returns an empty
+      # `decisions` array, so "[]" alone doesn't mean "no decisions".
+      status = row.get("status")
+      if isinstance(status, str) and status.strip():
+        failed.append((session_id, span_id))
+        continue
+
       if not raw_json:
+        failed.append((session_id, span_id))
         continue
 
       try:
         decisions = _json.loads(raw_json)
-      except (_json.JSONDecodeError, TypeError):
+      except (ValueError, TypeError, RecursionError):
+        # ValueError covers JSONDecodeError and an integer literal longer
+        # than Python's digit limit.
         logger.debug("Could not parse decisions JSON for span %s", span_id)
+        failed.append((session_id, span_id))
         continue
 
-      if not isinstance(decisions, list):
+      if isinstance(decisions, dict):
         decisions = [decisions]
+      elif not isinstance(decisions, list):
+        # "null" means AI.GENERATE failed for this row, so its typed
+        # `decisions` is NULL. A bare number, string or bool isn't a reply
+        # the output schema allows either.
+        failed.append((session_id, span_id))
+        continue
 
       for idx, dec in enumerate(decisions):
+        if not isinstance(dec, dict):
+          continue
         decision_id = f"{session_id}:dp:{span_id}:{idx}"
         dp = DecisionPoint(
             decision_id=decision_id,
             session_id=session_id,
             span_id=span_id,
-            decision_type=dec.get("decision_type", "unknown"),
-            description=dec.get("description", ""),
+            # The typed output gives null for a field the model left out, so
+            # a null or non-string value gets the same default as a missing
+            # key.
+            decision_type=_text_or(dec.get("decision_type"), "unknown"),
+            description=_text_or(dec.get("description"), ""),
         )
         all_dps.append(dp)
 
-        for cidx, cand in enumerate(dec.get("candidates", [])):
+        candidates = dec.get("candidates", [])
+        if not isinstance(candidates, list):
+          candidates = []
+        for cidx, cand in enumerate(candidates):
+          if not isinstance(cand, dict):
+            continue
           candidate_id = f"{decision_id}:c:{cidx}"
-          status = cand.get("status", "SELECTED").upper()
+          status = _text_or(cand.get("status"), "SELECTED").upper()
           c = Candidate(
               candidate_id=candidate_id,
               decision_id=decision_id,
               session_id=session_id,
-              name=cand.get("name", ""),
-              score=float(cand.get("score", 0.0)),
+              name=_text_or(cand.get("name"), ""),
+              score=_candidate_score(cand.get("score")),
               status=status,
-              rejection_rationale=cand.get("rejection_rationale"),
+              rejection_rationale=_text_or(
+                  cand.get("rejection_rationale"), None
+              ),
           )
           all_candidates.append(c)
 
+    if failed:
+      logger.warning(
+          "AI.GENERATE decision extraction failed for %d of %d rows; those"
+          " spans were skipped.",
+          len(failed),
+          len(rows),
+      )
+      # Several events can share a span. If any of them failed, leave the
+      # whole span to its stored records instead of mixing in a partial
+      # result whose ids would collide with the kept ones.
+      failed = list(dict.fromkeys(failed))
+      failed_set = set(failed)
+      all_dps = [
+          dp for dp in all_dps if (dp.session_id, dp.span_id) not in failed_set
+      ]
+      kept_ids = {dp.decision_id for dp in all_dps}
+      all_candidates = [c for c in all_candidates if c.decision_id in kept_ids]
     logger.info(
         "AI.GENERATE extracted %d decision points, %d candidates",
         len(all_dps),
         len(all_candidates),
     )
-    return all_dps, all_candidates
+    return (
+        _ExtractedDecisionPoints(
+            all_dps,
+            failed_spans=failed,
+            sessions_read=(row.get("session_id", "") for row in rows),
+        ),
+        all_candidates,
+    )
 
   def _extract_decisions_for_client(
       self, session_ids: list[str]
@@ -2188,7 +2531,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       rows = list(job.result())
     except Exception as e:
       logger.warning("Decision point extraction failed: %s", e)
-      return [], []
+      return _ExtractedDecisionPoints(extraction_failed=True), []
 
     all_dps: list[DecisionPoint] = []
     for row in rows:
@@ -2209,130 +2552,185 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
           )
       )
 
-    return all_dps, []
+    return (
+        _ExtractedDecisionPoints(
+            all_dps,
+            sessions_read=(row.get("session_id", "") for row in rows),
+        ),
+        [],
+    )
 
   def store_decision_points(
       self,
       decision_points: list[DecisionPoint],
       candidates: list[Candidate],
+      keep_spans: Optional[list[tuple[str, Optional[str]]]] = None,
   ) -> bool:
     """Stores pre-extracted decision points and candidates.
 
-    This is idempotent: existing data for the same sessions is
-    deleted before inserting new rows.
+    Once all supplied rows have been staged and verified, a single
+    transaction deletes prior decision data for those sessions and
+    inserts the new points and candidates. When *decision_points* is the
+    list ``extract_decision_points`` returned, the sessions it read rows
+    for are replaced too, even if they gave no new rows.
+
+    Prior decisions of the ``(session_id, span_id)`` pairs in
+    *keep_spans*, with their candidates and edges, are not deleted. Pass
+    the spans whose extraction failed, so a rerun after a transient
+    failure doesn't lose their history. Supplied decision points of a kept
+    span, and every supplied candidate whose decision is one of the kept
+    decisions (even if that decision isn't supplied), are left out, so
+    they can't be inserted next to the kept rows with the same ids.
+
+    If BigQuery aborts the publish due to a concurrent update, the call
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         decision_points: List of DecisionPoint objects.
         candidates: List of Candidate objects.
+        keep_spans: ``(session_id, span_id)`` pairs whose stored decisions
+            should be kept. When omitted, the failed spans that
+            ``extract_decision_points`` recorded on *decision_points* are
+            used, so its result can be passed straight in. Pass a list
+            (``[]`` to keep nothing) to override that; then only the
+            sessions in the supplied lists are replaced, and the
+            ``sessions_read`` the extraction recorded is ignored.
 
     Returns:
         True if successful.
     """
-    if not decision_points and not candidates:
+    # Sessions the extraction read rows for. Their old decisions are
+    # replaced even when the rows gave no new ones. Only used when the
+    # extracted list is passed as it is: with explicit *keep_spans*, only
+    # the sessions in the supplied lists are replaced.
+    sessions_read = []
+    if keep_spans is None:
+      keep_spans = getattr(decision_points, "failed_spans", None)
+      sessions_read = list(
+          getattr(decision_points, "sessions_read", None) or ()
+      )
+    if not decision_points and not candidates and not sessions_read:
       return True
 
-    try:
-      self._ensure_decision_tables()
-    except Exception as e:
-      logger.warning("Failed to create decision tables: %s", e)
-      return False
-
-    # Delete existing data for idempotency
-    session_ids = list(
-        {dp.session_id for dp in decision_points}
-        | {c.session_id for c in candidates}
-    )
-    if session_ids:
-      self._delete_decision_data_for_sessions(session_ids)
-
-    if decision_points:
-      dp_rows = [
-          {
-              "decision_id": dp.decision_id,
-              "session_id": dp.session_id,
-              "span_id": dp.span_id,
-              "decision_type": dp.decision_type,
-              "description": dp.description,
-          }
-          for dp in decision_points
-      ]
-      # The DecisionPoint KEY is decision_id; dedupe before the load.
-      dp_rows = _dedupe_rows_by_key(dp_rows, "decision_id")
-      dp_table = (
-          f"{self.project_id}.{self.dataset_id}"
-          f".{self.config.decision_points_table}"
-      )
-      if not self._append_rows_via_load_job(
-          dp_table, dp_rows, feature_label="decision points"
-      ):
-        return False
-
-    if candidates:
-      cand_rows = [
-          {
-              "candidate_id": c.candidate_id,
-              "decision_id": c.decision_id,
-              "session_id": c.session_id,
-              "name": c.name,
-              "score": c.score,
-              "status": c.status,
-              "rejection_rationale": c.rejection_rationale,
-          }
-          for c in candidates
-      ]
-      # The CandidateNode KEY is candidate_id; dedupe before the load.
-      cand_rows = _dedupe_rows_by_key(cand_rows, "candidate_id")
-      cand_table = (
-          f"{self.project_id}.{self.dataset_id}"
-          f".{self.config.candidates_table}"
-      )
-      if not self._append_rows_via_load_job(
-          cand_table, cand_rows, feature_label="candidates"
-      ):
-        return False
-
-    logger.info(
-        "Stored %d decision points, %d candidates "
-        "(post-dedupe; some inputs may have shared a key)",
-        len(decision_points),
-        len(candidates),
-    )
-    return True
-
-  def _delete_decision_data_for_sessions(
-      self,
-      session_ids: list[str],
-  ) -> None:
-    """Deletes existing decision data for the given sessions."""
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids),
-        ]
-    )
-    job_config = with_sdk_labels(job_config, feature="context-graph")
+    # Preserve every input session, even if dedupe replaces one of its rows.
+    input_sessions = {dp.session_id for dp in decision_points} | {
+        c.session_id for c in candidates
+    }
+    session_ids = list(input_sessions) + [
+        s for s in dict.fromkeys(sessions_read) if s not in input_sessions
+    ]
     fmt = {
         "project": self.project_id,
         "dataset": self.dataset_id,
         "decision_points_table": self.config.decision_points_table,
         "candidates_table": self.config.candidates_table,
-        "made_decision_edges_table": (self.config.made_decision_edges_table),
+        "made_decision_edges_table": self.config.made_decision_edges_table,
         "candidate_edges_table": self.config.candidate_edges_table,
     }
-    for tmpl in (
-        _DELETE_MADE_DECISION_EDGES_FOR_SESSIONS_QUERY,
-        _DELETE_CANDIDATE_EDGES_FOR_SESSIONS_QUERY,
-        _DELETE_CANDIDATES_FOR_SESSIONS_QUERY,
-        _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY,
-    ):
-      try:
-        job = self.client.query(tmpl.format(**fmt), job_config=job_config)
-        job.result()
-      except Exception as e:
-        err_msg = str(e).lower()
-        if "not found" in err_msg or "does not exist" in err_msg:
-          logger.debug("Table does not exist yet: %s", e)
-        else:
-          logger.warning("Decision data delete failed: %s", e)
+    keep = sorted(
+        {(s, span) for s, span in keep_spans or () if s in session_ids},
+        key=str,
+    )
+    if keep:
+      keep_set = set(keep)
+      dropped = {
+          dp.decision_id
+          for dp in decision_points
+          if (dp.session_id, dp.span_id) in keep_set
+      }
+      if dropped:
+        decision_points = [
+            dp
+            for dp in decision_points
+            if (dp.session_id, dp.span_id) not in keep_set
+        ]
+        candidates = [c for c in candidates if c.decision_id not in dropped]
+      templates = (
+          _DELETE_MADE_DECISION_EDGES_KEEPING_SPANS_QUERY,
+          _DELETE_CANDIDATE_EDGES_KEEPING_SPANS_QUERY,
+          _DELETE_CANDIDATES_KEEPING_SPANS_QUERY,
+          _DELETE_DECISION_POINTS_KEEPING_SPANS_QUERY,
+      )
+      extra_params = [
+          bigquery.ArrayQueryParameter(
+              "keep_spans",
+              _KEEP_SPANS_STRUCT_TYPE,
+              [
+                  bigquery.StructQueryParameter(
+                      None,
+                      bigquery.ScalarQueryParameter("session_id", "STRING", s),
+                      bigquery.ScalarQueryParameter("span_id", "STRING", span),
+                  )
+                  for s, span in keep
+              ],
+          )
+      ]
+    else:
+      templates = (
+          _DELETE_MADE_DECISION_EDGES_FOR_SESSIONS_QUERY,
+          _DELETE_CANDIDATE_EDGES_FOR_SESSIONS_QUERY,
+          _DELETE_CANDIDATES_FOR_SESSIONS_QUERY,
+          _DELETE_DECISION_POINTS_FOR_SESSIONS_QUERY,
+      )
+      extra_params = None
+    insert_filters = None
+    if keep:
+      # A candidate whose decision is kept stays as stored, even when its
+      # decision isn't among the supplied points (a caller can filter the
+      # points and not the candidates). Candidates have no span_id, so
+      # the check runs against the kept decisions in the table.
+      insert_filters = {
+          f"{self.project_id}.{self.dataset_id}"
+          f".{self.config.candidates_table}": (
+              _SKIP_CANDIDATES_OF_KEPT_SPANS_FILTER.format(**fmt).strip()
+          )
+      }
+    # Edge deletes look up decision IDs in the old points table.
+    deletes = [tmpl.format(**fmt).strip() for tmpl in templates]
+    dp_rows = [
+        {
+            "decision_id": dp.decision_id,
+            "session_id": dp.session_id,
+            "span_id": dp.span_id,
+            "decision_type": dp.decision_type,
+            "description": dp.description,
+        }
+        for dp in decision_points
+    ]
+    cand_rows = [
+        {
+            "candidate_id": c.candidate_id,
+            "decision_id": c.decision_id,
+            "session_id": c.session_id,
+            "name": c.name,
+            "score": c.score,
+            "status": c.status,
+            "rejection_rationale": c.rejection_rationale,
+        }
+        for c in candidates
+    ]
+    prefix = f"{self.project_id}.{self.dataset_id}"
+    return self._replace_session_rows(
+        session_ids,
+        deletes,
+        [
+            (
+                f"{prefix}.{self.config.decision_points_table}",
+                _dedupe_rows_by_key(dp_rows, "decision_id"),
+                _DECISION_POINTS_SCHEMA,
+            ),
+            (
+                f"{prefix}.{self.config.candidates_table}",
+                _dedupe_rows_by_key(cand_rows, "candidate_id"),
+                _CANDIDATES_SCHEMA,
+            ),
+        ],
+        self._ensure_decision_tables,
+        extra_params=extra_params,
+        insert_filters=insert_filters,
+    )
 
   def create_decision_edges(
       self,
@@ -2340,8 +2738,12 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
   ) -> bool:
     """Creates MadeDecision and CandidateEdge edges.
 
-    This is idempotent: existing edges for the given sessions
-    are deleted before inserting new ones.
+    Existing edges for the given sessions are replaced in one transaction.
+
+    If BigQuery aborts the publish due to a concurrent update, the call
+    tries again, up to 3 times in total. The call blocks between attempts
+    according to ``ContextGraphConfig.publish_retry_delay_seconds``.
+    If every try is aborted, it returns False and leaves prior rows intact.
 
     Args:
         session_ids: Sessions to create decision edges for.
@@ -2355,13 +2757,6 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       logger.warning("Failed to create decision tables: %s", e)
       return False
 
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids),
-        ]
-    )
-    job_config = with_sdk_labels(job_config, feature="context-graph")
-
     fmt = {
         "project": self.project_id,
         "dataset": self.dataset_id,
@@ -2371,42 +2766,17 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
         "candidate_edges_table": self.config.candidate_edges_table,
     }
 
-    # Delete existing edges (idempotent)
-    for del_tmpl in (
-        _DELETE_MADE_DECISION_EDGES_FOR_SESSIONS_QUERY,
-        _DELETE_CANDIDATE_EDGES_FOR_SESSIONS_QUERY,
-    ):
-      try:
-        job = self.client.query(del_tmpl.format(**fmt), job_config=job_config)
-        job.result()
-      except Exception as e:
-        err_msg = str(e).lower()
-        if "not found" not in err_msg and "does not exist" not in err_msg:
-          logger.warning("Edge delete failed: %s", e)
-          return False
-
-    # Insert MadeDecision edges
-    try:
-      job = self.client.query(
-          _INSERT_MADE_DECISION_EDGES_QUERY.format(**fmt),
-          job_config=job_config,
-      )
-      job.result()
-    except Exception as e:
-      logger.warning("Failed to insert MadeDecision edges: %s", e)
+    statements = [
+        tmpl.format(**fmt).strip()
+        for tmpl in (
+            _DELETE_MADE_DECISION_EDGES_FOR_SESSIONS_QUERY,
+            _DELETE_CANDIDATE_EDGES_FOR_SESSIONS_QUERY,
+            _INSERT_MADE_DECISION_EDGES_QUERY,
+            _INSERT_CANDIDATE_EDGES_QUERY,
+        )
+    ]
+    if not self._publish_rows(statements, session_ids, "create decision edges"):
       return False
-
-    # Insert CandidateEdge edges
-    try:
-      job = self.client.query(
-          _INSERT_CANDIDATE_EDGES_QUERY.format(**fmt),
-          job_config=job_config,
-      )
-      job.result()
-    except Exception as e:
-      logger.warning("Failed to insert CandidateEdge edges: %s", e)
-      return False
-
     logger.info("Decision edges created for %d sessions", len(session_ids))
     return True
 
@@ -2575,7 +2945,7 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
               decision_id=row.get("decision_id", ""),
               session_id=row.get("session_id", ""),
               name=row.get("name", ""),
-              score=float(row.get("score", 0.0)),
+              score=_candidate_score(row.get("score")),
               status=row.get("status", ""),
               rejection_rationale=row.get("rejection_rationale"),
           )
@@ -2662,6 +3032,16 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
     3. (Optional) Extract decision points and create decision edges
     4. Create the Property Graph
 
+    With the default ``include_decisions=False``, this publishes cross-links
+    once, with up to 4 minutes 30 seconds of retry waits at the default delay
+    or 22 minutes 30 seconds with the maximum delay.
+    With ``include_decisions=True``, this can run three publishes in
+    sequence: cross-links, decision points and candidates (when present),
+    and decision edges. Retry waits can add up to 13 minutes 30 seconds
+    with the default delay or 67 minutes 30 seconds with the maximum
+    delay. ``ContextGraphConfig.publish_retry_delay_seconds`` sets the
+    base delay for these waits. BigQuery job time is additional.
+
     Args:
         session_ids: Sessions to include.
         graph_name: Override graph name.
@@ -2670,7 +3050,14 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
             semantics (DecisionPoints, Candidates, edges).
 
     Returns:
-        Dict with results of each step.
+        Dict with results of each step. With *include_decisions*,
+        ``decision_spans_failed`` lists the ``(session_id, span_id)`` of
+        spans whose AI.GENERATE extraction failed; their earlier decisions,
+        candidates and edges are kept rather than replaced.
+        ``decision_extraction_failed`` is True when the whole extraction
+        query failed, in which case no stored decisions are replaced. A
+        session whose rows now give no decisions has its stored decisions
+        cleared; a session with no rows keeps them.
     """
     results: dict[str, Any] = {}
 
@@ -2688,8 +3075,20 @@ class ContextGraphManager(_CheckedProjectAndDataset, _CheckedTableId):
       dps, cands = self.extract_decision_points(
           session_ids, use_ai_generate=use_ai_generate
       )
+      # Read from the returned list, so a subclass that overrides
+      # extract_decision_points / store_decision_points with their
+      # original signatures still works.
+      failed_spans = list(getattr(dps, "failed_spans", ()))
       results["decision_points_count"] = len(dps)
-      if dps or cands:
+      # Spans whose extraction failed; their earlier decisions are kept.
+      results["decision_spans_failed"] = failed_spans
+      # The whole extraction query failed, so nothing was read or replaced.
+      results["decision_extraction_failed"] = bool(
+          getattr(dps, "extraction_failed", False)
+      )
+      # Store even with no new rows when the extraction read sessions, so a
+      # session whose decisions are now gone has its old ones cleared.
+      if dps or cands or getattr(dps, "sessions_read", None):
         store_ok = self.store_decision_points(dps, cands)
         results["decision_points_stored"] = store_ok
       edges_ok = self.create_decision_edges(session_ids)

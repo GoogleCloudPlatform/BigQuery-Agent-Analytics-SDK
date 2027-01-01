@@ -147,6 +147,71 @@ for trace in traces:
           f"final: {(trace.final_response or '')[:60]}...")
 ```
 
+### Look Up an Error Across Retained History
+
+Use `error_history()` to check whether the exact text in an error message has
+appeared before. The search treats `%`, `_`, and `\` literally. An optional
+tool name is matched exactly against `content.tool`.
+
+```python
+from bigquery_agent_analytics import ErrorHistoryStatus
+
+history = client.error_history(
+    "legacy_crm_db",
+    tool="lookup_order_history",
+    max_bytes_billed=1_000_000_000,
+)
+
+if history.status is ErrorHistoryStatus.MATCH_FOUND:
+    print(history.first_seen, history.last_seen, history.session_count)
+    for session in history.example_sessions:
+        print(session.session_id, session.user_id)
+else:
+    print(history.summary)
+```
+
+The result includes the searched period, the oldest event in that period, the
+dry-run byte estimate, and up to three distinct session identities. Sessions
+are distinct by session ID, user, root agent, and experiment. Root-agent and
+experiment JSON types remain distinct: for example, experiment `1` and `"1"`
+count separately. Example identities expose those attributes as decoded Python
+values. With no `start`, the search begins at `1970-01-01T00:00:00Z`; `end`
+defaults to the current UTC time. Naive `start` and `end` values are
+interpreted as UTC rather than the machine's local timezone. The period is
+half open: `start` is included and `end` is excluded. A period whose `start`
+is not earlier than its `end` returns `query_failed` rather than raising
+`ValueError`; other invalid arguments still raise `ValueError`.
+
+There are five explicit statuses: `match_found`, plus four distinct outcomes
+that must not be conflated: `no_match`, `empty_period`, `scan_over_limit`, and
+`query_failed`. A no-match summary names the oldest event searched, so it does
+not imply coverage before retained data begins. A missing events table also
+returns `query_failed`; its summary names the table and location and points to
+the `table_id=` and `location=` arguments. If no location was passed to
+`Client()`, the summary reports `location=client default` alongside the
+underlying BigQuery error, even if an injected `bq_client` has its own location.
+
+The method first submits a BigQuery dry run with the query cache disabled. It
+rounds the estimate up to a whole MiB, as BigQuery does when enforcing
+`maximum_bytes_billed`, and reports that rounded value as `bytes_estimate`.
+If the greater of the rounded estimate and BigQuery's 10 MiB minimum on-demand
+charge for the events table exceeds `max_bytes_billed`, it returns
+`scan_over_limit` without running the query. An unavailable dry-run estimate
+returns `query_failed` without risking a real query. Otherwise, the real query
+uses the effective limit as `maximum_bytes_billed`. The method default is 1
+GB. If the BigQuery client has a lower
+`default_query_job_config.maximum_bytes_billed`, that client-wide limit caps
+both a caller-provided value and the method default. The result's
+`max_bytes_billed` reports the effective limit. The execution request
+explicitly sets `dry_run=False`, overriding a client default of `dry_run=True`.
+
+Three limits apply. The lookup does not detect gaps inside the retained data.
+Tables partitioned by ingestion time are not supported when they require a
+partition filter; the fixed lower bound filters the event `timestamp` column,
+not `_PARTITIONTIME` or `_PARTITIONDATE`. Wildcard events tables are not
+supported because their per-physical-table billing floor cannot be checked
+before the job.
+
 ### Filter by Session IDs
 
 ```python
@@ -638,7 +703,12 @@ threshold. A 100% pass rate can therefore cover only part of the batch.
 Check the unevaluated count in `report.summary()` or use `--exit-code` with
 `evaluate` or `evalbench-score` to fail the gate on any inference error.
 These errors do not count toward strict-mode `parse_errors`. The Gemini
-API fallback still records judge exceptions as failed zero scores.
+API fallback still records judge exceptions (an API error, a timeout, or
+`google-genai` not installed) as failed zero scores, which fail the session
+at any threshold. A Gemini API reply with no usable score (empty, unreadable
+or outside 0-10) leaves that criterion out of `scores`. The `ML.GENERATE_TEXT`
+path does the same. `AI.GENERATE` also leaves a session with no score
+unscored, but clamps a score outside 0-10 into range.
 
 ```python
 from bigquery_agent_analytics import LLMAsJudge
@@ -669,7 +739,11 @@ An empty-score result already fails during normal evaluation. Strict mode
 makes those failures easy to count. It does not classify every judge error:
 legacy criterion failures represented as a populated zero score remain
 low-score results, while performance judge errors are also described in
-per-session `details["errors"]` and judge feedback.
+per-session `details["errors"]` and judge feedback. On the Gemini API
+judge path, a judge call that raises is such a zero score and is not
+counted. A session counts as a parse error there only when `scores` is
+empty: no criterion got a usable score or recorded a failed-call zero
+score.
 
 Operational counters are placed in `report.details` (not
 `aggregate_scores`) so downstream consumers can treat scores as
@@ -744,6 +818,15 @@ print(f"Trajectory score: {result.scores.get('trajectory_in_order')}")
 print(f"Response match: {result.scores.get('response_match')}")
 print(f"Step efficiency: {result.scores.get('step_efficiency')}")
 ```
+
+In a loaded trace, `include_event_types` with `"UNKNOWN"` or a blank string
+(empty or whitespace-only) selects `UNKNOWN` spans, including spans loaded
+from rows with `NULL` or blank event types. A blank filter also matches a
+manually constructed span with that exact blank type.
+In BigQuery, `get_session_trace()` and `get_trace_by_selector()` match stored
+`NULL`, empty, whitespace-only and `UNKNOWN` types for either filter value.
+`TraceFilter.to_sql_conditions()`, used by `list_traces()`, matches stored
+event types literally.
 
 ### Batch Evaluation
 
@@ -1170,7 +1253,7 @@ restored_suite = EvalSuite.from_json(open("eval_suite_v2.json").read())
 |-------|-----------------|----------|
 | `check_ambiguity` | Tasks missing both `expected_trajectory` and `expected_response` | warning |
 | `check_balance` | Positive/negative ratio outside 30-70% | warning |
-| `check_threshold_consistency` | Thresholds at exactly 0.0 (always passes) or 1.0 (perfect required) | warning |
+| `check_threshold_consistency` | Thresholds at exactly 0.0 (always passes) or 1.0 (perfect required); a NaN or infinite threshold is an error | warning / error |
 | `check_duplicate_sessions` | Multiple tasks pointing to the same `session_id` | info |
 | `check_saturation` | Tasks at 100% pass rate over recent runs | info |
 
@@ -1444,10 +1527,11 @@ relevant = ctx_mgr.select_relevant_context(
     current_context_tokens=5000,
 )
 
-# Summarize older context to save tokens
+# Summarize older context to save tokens. The most recent memories are kept
+# in input order, so they stay newest-first here.
 summary, recent = await ctx_mgr.summarize_old_context(
     memories=episodes,
-    preserve_recent=5,
+    preserve_recent=2,
 )
 ```
 
@@ -1642,7 +1726,10 @@ dedicated session while preserving the other
 cannot be combined or merged with frames from the default BigFrames session,
 even when both use the same location). Changing `location` or any forwarded
 BigFrames option replaces the dedicated session; frames created before and
-after that rebuild also cannot be combined or merged.
+after that rebuild also cannot be combined or merged. Setting `location` back
+to `None` uses the default session without discarding the cached dedicated
+session. Restoring that explicit location reuses the cached session only if
+the location and forwarded BigFrames options are unchanged.
 
 ---
 
@@ -1833,7 +1920,8 @@ bq-agent-sdk views create compaction_windows \
 
 The cross-event registry includes `compaction_windows` (#216),
 `agent_transfer_chains` (#213), `branch_fanout` (#214), `scope_cardinality`
-(#217), `workflow_invocations` (#212) and `long_running_tool_durations` (#215).
+(#217), `workflow_invocations` (#212), `long_running_tool_durations` (#215)
+and `session_coverage` (#1016).
 Both `create_all_views()` and `views create-all` deploy them after the
 per-event views, in that order.
 Existing per-event SQL is unchanged. The first five views key rows on the full
@@ -1963,6 +2051,24 @@ be present and nonempty. Both events must have `pause_kind = 'tool'`.
 
 Like the other aggregate views, this view cannot supply a partition filter
 on the source `timestamp` for tables with `require_partition_filter`.
+
+`adk_session_coverage` reports how much of each session's logged model usage
+has the fields needed for pricing. It groups by `session_id`, `user_id`,
+`root_agent_name`, `app_name` and `experiment_id`, keeping missing dimensions.
+`first_event_at`, `last_event_at` and `truncated_events` cover all event types.
+
+Each response-bearing `(trace_id, span_id)` counts once in `llm_responses`.
+A response missing either ID counts separately. `responses_with_model`
+accepts a nonblank model name or version on the request or response.
+`responses_with_tokens` requires both input and output counts on response
+rows, including zero. `complete_responses` meets both conditions.
+`coverage_ratio` is the fraction of logged responses that are complete,
+or NULL when none were logged. It cannot tell whether a price exists or
+whether the producer omitted events.
+
+The view reads the whole events table. Queries fail when the source requires
+a partition filter on `timestamp`. Denying either `attributes` or `content`
+skips the view during deployment.
 
 A registry entry maps a view key to `(view_suffix, query_sql)`. `query_sql` is
 the full `SELECT` body, rendered with `str.format` (double any literal braces)
@@ -2306,6 +2412,13 @@ cgm = ContextGraphManager(
 | `client` | `bigquery.Client` | `None` | Injectable BQ client |
 | `location` | `str` | `"US"` | BigQuery location |
 
+`ContextGraphConfig.publish_retry_delay_seconds` sets the minimum wait
+before the first publish retry after a concurrent update. It defaults to
+60 seconds. The second wait starts at twice that value, and jitter can add
+up to 50% to each wait. A publish blocks for 3 to 4.5 minutes in retry waits
+if it reaches the third attempt with the default setting. Use a smaller value
+to shorten the waits or `0` to retry immediately. The maximum is 300 seconds.
+
 ### End-to-End Pipeline
 
 Build the full Agent Context Graph in one call:
@@ -2320,6 +2433,49 @@ print(f"Extracted {results['biz_nodes_count']} business entities")
 print(f"Cross-links created: {results['cross_links_created']}")
 print(f"Property Graph created: {results['property_graph_created']}")
 ```
+
+`build_context_graph(include_decisions=True)` can run three publishes
+sequentially: cross-links, decision points and candidates (when present), and
+decision edges. Retry waits can add up to 13 minutes 30 seconds with the
+default delay or 67 minutes 30 seconds with the maximum delay. BigQuery job
+time is additional.
+
+#### When decision extraction fails
+
+`AI.GENERATE` can fail for a single row, for example on a quota limit or a
+timeout. A rebuild keeps the stored decisions, candidates and edges of a span
+whose extraction failed, instead of deleting them, and replaces the rest of
+the session as usual. With `include_decisions=True`, the results report what
+happened:
+
+| Key | Meaning |
+|-----|---------|
+| `decision_spans_failed` | `(session_id, span_id)` of each span whose extraction failed; its stored decisions were kept |
+| `decision_extraction_failed` | `True` when the whole extraction query failed; no stored decisions were replaced |
+
+When you call the steps yourself, pass the lists `extract_decision_points`
+returns straight to `store_decision_points`. The decision-points list carries
+the failed spans, so the store keeps them:
+
+```python
+dps, cands = cgm.extract_decision_points(session_ids)
+print(dps.failed_spans, dps.extraction_failed)
+cgm.store_decision_points(dps, cands)  # keeps the failed spans' decisions
+cgm.create_decision_edges(session_ids)
+```
+
+The list also carries `dps.sessions_read`, the sessions the query returned
+rows for. The store replaces those sessions even when they gave no new
+decisions, so a session whose spans now all return `[]` has its old decisions
+cleared. A session the query returned no rows for, for example because its
+traces expired, keeps its decisions. Changing the list in place (for example
+`dps[:] = [...]`) clears `sessions_read`.
+
+If you build or filter the lists yourself, pass the spans to keep as
+`store_decision_points(dps, cands, keep_spans=...)`. Passing `keep_spans=[]`
+replaces every span. Only sessions that appear in the lists you pass are
+replaced; `dps.sessions_read` is not used then. A supplied candidate whose decision is kept is left out, even if you
+removed that decision from the decision points.
 
 ### Extract Business Entities (BizNodes)
 

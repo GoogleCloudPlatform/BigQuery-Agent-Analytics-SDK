@@ -1,7 +1,10 @@
 """Unit and regression tests for scripts/check_streamlit_queries_sync.py."""
 
 import io
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
@@ -14,6 +17,11 @@ if str(SCRIPTS_DIR) not in sys.path:
   sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_streamlit_queries_sync
+
+_DISPLAY_ERROR_MESSAGE = (
+    f'IF({check_streamlit_queries_sync.queries.HAS_ERROR_MESSAGE.format(p="")},'
+    " error_message, NULL) AS error_message"
+)
 
 
 def run_check_with_patch(query_filename: str, patched_sql: str):
@@ -58,6 +66,302 @@ def test_baseline_check():
   )
   assert cli_res.returncode == 0
   assert expected_msg in cli_res.stdout
+
+
+def test_package_import_does_not_add_scripts_dir_to_sys_path():
+  env = os.environ.copy()
+  env.pop("PYTHONPATH", None)
+  env.pop("PYTHONSAFEPATH", None)
+  result = subprocess.run(
+      [
+          sys.executable,
+          "-c",
+          """
+import sys
+
+import scripts.check_streamlit_queries_sync
+
+if sys.argv[1] in sys.path:
+  raise SystemExit(f"scripts/ added to sys.path: {sys.path}")
+""",
+          str(SCRIPTS_DIR),
+      ],
+      cwd=REPOSITORY_ROOT,
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="PYTHONSAFEPATH requires Python 3.11+"
+)
+def test_streamlit_cli_with_safe_path(monkeypatch):
+  monkeypatch.delenv("PYTHONPATH", raising=False)
+  monkeypatch.setenv("PYTHONSAFEPATH", "1")
+  result = subprocess.run(
+      [sys.executable, "scripts/check_streamlit_queries_sync.py"],
+      cwd=REPOSITORY_ROOT,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
+
+
+def test_optional_dependency_stubs_do_not_leak():
+  result = subprocess.run(
+      [
+          sys.executable,
+          "-c",
+          """
+import sys
+
+missing = {"streamlit", "plotly"}
+
+class BlockOptionalDependencies:
+  def find_spec(self, fullname, path=None, target=None):
+    if fullname in missing:
+      raise ModuleNotFoundError(fullname, name=fullname)
+
+sys.meta_path.insert(0, BlockOptionalDependencies())
+import check_streamlit_queries_sync
+
+assert missing.isdisjoint(sys.modules), missing.intersection(sys.modules)
+""",
+      ],
+      cwd=SCRIPTS_DIR,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+  assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture
+def grafana_llm_sql():
+  path = check_streamlit_queries_sync.QUERIES_DIRECTORY / "llm_calls_total.sql"
+  assert path.is_file()
+  sql = path.read_text(encoding="utf-8")
+  assert sql.strip(), f"No SQL read from {path}"
+  return sql
+
+
+@pytest.mark.parametrize(
+    ("pattern", "replacement"),
+    [
+        (r"/\s*1e6(?=\s*\*\s*\$\{price_per_1m_input_tokens\})", ""),
+        (r"\$\{price_per_1m_input_tokens\}", "${price_per_1m_output_tokens}"),
+        (r"/\s*1e6(?=\s*\*\s*\$\{price_per_1m_output_tokens\})", ""),
+        (r"\$\{price_per_1m_output_tokens\}", "${price_per_1m_input_tokens}"),
+    ],
+    ids=[
+        "missing-input-divisor",
+        "output-price-for-input",
+        "missing-output-divisor",
+        "input-price-for-output",
+    ],
+)
+def test_grafana_cost_formula_drift(grafana_llm_sql, pattern, replacement):
+  filename = "llm_calls_total.sql"
+  normalize = check_streamlit_queries_sync.normalize_query
+  streamlit_sql = check_streamlit_queries_sync.get_streamlit_query(filename)
+  expected = normalize(streamlit_sql, filename)
+  assert normalize(grafana_llm_sql, filename) == expected
+  mutated_sql, replacements = re.subn(pattern, replacement, grafana_llm_sql)
+  assert replacements == 1
+  assert normalize(mutated_sql, filename) != expected
+
+
+@pytest.fixture
+def grafana_queries_dir(tmp_path):
+  queries_dir = tmp_path / "queries"
+  shutil.copytree(check_streamlit_queries_sync.QUERIES_DIRECTORY, queries_dir)
+  return queries_dir
+
+
+@pytest.mark.parametrize("outside", [True, False], ids=["outside", "root"])
+def test_grafana_query_drift_diff_path(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys, outside
+):
+  filename = "llm_calls_total.sql"
+  original = "COUNTIF(trace_id IS NULL OR span_id IS NULL)"
+  replacement = "COUNTIF(trace_id IS NULL AND span_id IS NULL)"
+  assert original in grafana_llm_sql
+  query_path = grafana_queries_dir / filename
+  query_path.write_text(
+      grafana_llm_sql.replace(original, replacement, 1), encoding="utf-8"
+  )
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      (
+          grafana_queries_dir.parent / "other_repository"
+          if outside
+          else grafana_queries_dir
+      ),
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  assert exc_info.value.code == 1
+  stderr_lines = capsys.readouterr().err.splitlines()
+  error = f"ERROR: Streamlit query {filename} has drifted from Grafana"
+  assert error in stderr_lines
+  assert f"--- {query_path if outside else filename}" in stderr_lines
+  assert any(
+      line.startswith("-") and replacement in line for line in stderr_lines
+  )
+  assert any(line.startswith("+") and original in line for line in stderr_lines)
+
+
+@pytest.mark.parametrize(
+    "python_flags", [[], ["-O"]], ids=["normal", "optimized"]
+)
+@pytest.mark.parametrize("count", [0, 2], ids=["missing", "duplicate"])
+def test_grafana_cost_projection_count(
+    grafana_llm_sql, grafana_queries_dir, count, python_flags
+):
+  filename = "llm_calls_total.sql"
+  mutated_sql, replacements = re.subn(
+      r",\s*IFNULL\(SUM\(COALESCE\(usage_prompt_tokens\b"
+      r".*?\bAS\s+estimated_cost_usd\b(?=\s*,)",
+      lambda match: match[0] * count,
+      grafana_llm_sql,
+      flags=re.DOTALL,
+  )
+  assert replacements == 1
+  (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
+  result = subprocess.run(
+      [
+          sys.executable,
+          *python_flags,
+          "-c",
+          """
+from pathlib import Path
+import sys
+
+import check_streamlit_queries_sync as checker
+
+checker.QUERIES_DIRECTORY = Path(sys.argv[1])
+checker.main()
+""",
+          str(grafana_queries_dir),
+      ],
+      cwd=SCRIPTS_DIR,
+      capture_output=True,
+      text=True,
+      check=False,
+  )
+
+  assert result.returncode == 1, result.stderr
+  assert (
+      f"Grafana query {filename} expected exactly one matching "
+      f"estimated_cost_usd projection, found {count}"
+  ) in result.stderr
+
+
+def test_grafana_cost_projection_with_line_comments(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys
+):
+  filename = "llm_calls_total.sql"
+  before = "  IFNULL(SUM(COALESCE(usage_prompt_tokens,"
+  after = "    AS estimated_cost_usd,\n"
+  assert before in grafana_llm_sql and after in grafana_llm_sql
+  commented_sql = grafana_llm_sql.replace(before, "-- /*\n" + before, 1)
+  commented_sql = commented_sql.replace(after, after + "-- */\n", 1)
+  (grafana_queries_dir / filename).write_text(commented_sql, encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  assert exc_info.value.code == 0, capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "expected_code", "expected_error"),
+    [
+        (
+            "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
+            "    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls,",
+            "-- /*\n"
+            "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
+            "    + COUNTIF(trace_id IS NULL OR span_id IS NULL) AS llm_calls,\n"
+            "-- */",
+            0,
+            "",
+        ),
+        (
+            "    AS estimated_cost_usd,\n",
+            "    AS estimated_cost_usd,\n-- /*\n"
+            "  0 AS estimated_cost_usd,\n-- */\n",
+            1,
+            "has drifted from Grafana",
+        ),
+    ],
+    ids=["retained-column", "noncanonical-duplicate"],
+)
+def test_grafana_line_comments_with_block_markers(
+    grafana_llm_sql,
+    grafana_queries_dir,
+    monkeypatch,
+    capsys,
+    original,
+    replacement,
+    expected_code,
+    expected_error,
+):
+  filename = "llm_calls_total.sql"
+  assert original in grafana_llm_sql
+  mutated_sql = grafana_llm_sql.replace(original, replacement, 1)
+  (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  stderr = capsys.readouterr().err
+  assert exc_info.value.code == expected_code, stderr
+  assert expected_error in stderr
+
+
+def test_grafana_duplicate_cost_projection_first_in_select(
+    grafana_llm_sql, grafana_queries_dir, monkeypatch, capsys
+):
+  filename = "llm_calls_total.sql"
+  cost_column = re.search(
+      check_streamlit_queries_sync.ESTIMATED_COST_COLUMN,
+      check_streamlit_queries_sync.strip_sql_comments(grafana_llm_sql),
+  )
+  assert cost_column is not None
+  assert "\nSELECT\n" in grafana_llm_sql
+  mutated_sql = grafana_llm_sql.replace(
+      "\nSELECT\n", f"\nSELECT\n  {cost_column[0]},\n", 1
+  )
+  (grafana_queries_dir / filename).write_text(mutated_sql, encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync, "QUERIES_DIRECTORY", grafana_queries_dir
+  )
+
+  with pytest.raises(SystemExit) as exc_info:
+    check_streamlit_queries_sync.main()
+
+  assert exc_info.value.code == 1
+  assert (
+      f"Grafana query {filename} expected exactly one matching "
+      "estimated_cost_usd projection, found 2"
+  ) in capsys.readouterr().err
 
 
 TOKEN_SUMS = {
@@ -147,9 +451,9 @@ TOKEN_SUMS = {
         ),
         (
             "tool_errors.sql",
-            "  tool_name,\n  error_message,\n  agent,\n  session_id\n"
+            f"  tool_name,\n  {_DISPLAY_ERROR_MESSAGE},\n  agent,\n  session_id\n"
             "FROM `project.dataset.adk_tool_errors`",
-            "  agent,\n  session_id,\n  tool_name,\n  error_message\n"
+            f"  agent,\n  session_id,\n  tool_name,\n  {_DISPLAY_ERROR_MESSAGE}\n"
             "FROM `project.dataset.adk_tool_errors`",
             "tool_name",
         ),
@@ -171,6 +475,40 @@ def test_query_drift_detected(filename, old, new, expected_token):
   assert expected_token in stderr
   if "missing required token column" not in expected_token:
     assert "has drifted from Grafana" in stderr
+    queries_label = check_streamlit_queries_sync.QUERIES_DIRECTORY.relative_to(
+        REPOSITORY_ROOT
+    ).as_posix()
+    assert f"--- {queries_label}/{filename}" in stderr.splitlines()
+
+
+@pytest.mark.parametrize("outside", [True, False], ids=["outside", "in_repo"])
+def test_unmapped_query_banner(tmp_path, monkeypatch, capsys, outside):
+  directory = tmp_path / "checkout_of_the_sdk" / "grafana" / "queries"
+  directory.mkdir(parents=True)
+  (directory / "unmapped.sql").write_text("SELECT 1", encoding="utf-8")
+  monkeypatch.setattr(
+      check_streamlit_queries_sync,
+      "REPOSITORY_ROOT",
+      tmp_path / "other_repository" if outside else directory.parents[1],
+  )
+
+  assert (
+      check_streamlit_queries_sync.check_unmapped_canonical_queries(
+          directory, set()
+      )
+      == 1
+  )
+  lines = capsys.readouterr().err.splitlines()
+  border = "  " + "*" * 64
+  header = lines[2 : lines.index(border, 2)]
+  assert all(len(line) == len(border) and line[-1] == "*" for line in header)
+  text = [line[4:-1].rstrip() for line in header]
+  title = "ERROR: unmapped SQL files in"
+  if outside:
+    assert text[0] == title
+    assert "".join(text[1:]) == str(directory) + os.sep
+  else:
+    assert text == [f"{title} grafana/queries/"]
 
 
 def test_unmapped_and_missing_query_guards(tmp_path):
@@ -404,7 +742,7 @@ def test_timestamp_bounds_validation_and_quote_tolerance():
       )
 
 
-def test_framework_adaptations_and_required_columns():
+def test_framework_adaptations_and_required_columns(grafana_llm_sql):
   """Verifies file-scoped IFNULL stripping and required token columns."""
   window = check_streamlit_queries_sync.DEFAULT_WINDOW
 
@@ -471,9 +809,6 @@ def test_framework_adaptations_and_required_columns():
           "llm_calls_total.sql", bad_sql, window
       )
 
-  grafana_llm = (
-      check_streamlit_queries_sync.QUERIES_DIRECTORY / "llm_calls_total.sql"
-  ).read_text(encoding="utf-8")
   whitespace_variant_sql = (
       "SELECT\n"
       "  COUNT(DISTINCT CONCAT(trace_id, '|', span_id))\n"
@@ -510,5 +845,5 @@ def test_framework_adaptations_and_required_columns():
   assert check_streamlit_queries_sync.normalize_query(
       whitespace_variant_sql, "llm_calls_total.sql", window
   ) == check_streamlit_queries_sync.normalize_query(
-      grafana_llm, "llm_calls_total.sql", window
+      grafana_llm_sql, "llm_calls_total.sql", window
   )

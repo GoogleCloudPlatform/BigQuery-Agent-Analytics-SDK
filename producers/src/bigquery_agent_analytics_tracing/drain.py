@@ -136,29 +136,63 @@ def _list_pending(spool: PrivateDir) -> list[str]:
   return sorted(n for n in names if fnmatch.fnmatchcase(n, "event-*.json"))
 
 
-def _read_envelope(spool: PrivateDir, name: str) -> _Envelope | None:
-  """Parse one envelope; None if it vanished or was corrupt (dead-lettered).
+def _read_envelope(
+    spool: PrivateDir,
+    name: str,
+    quarantined: list[tuple[str, str]] | None = None,
+) -> _Envelope | None:
+  """Parse one envelope; None if it vanished or was invalid (dead-lettered).
 
   Raises ``_SkippedEnvelope`` unless it is a regular file that we own.
+  Quarantined entries are appended to ``quarantined`` as
+  ``(name, reason)`` when a list is given, so the caller can log them.
   """
+
+  def _dead_letter(reason: str) -> None:
+    if _quarantine(spool, name, reason=reason) and quarantined is not None:
+      quarantined.append((name, reason))
+
   try:
     fd = spool.open(name, os.O_RDONLY)
-    with os.fdopen(fd, encoding="utf-8") as handle:
-      raw = handle.read()
   except FileNotFoundError:
     return None
   except OSError as exc:  # A symlink, or not a regular file of ours.
     raise _SkippedEnvelope(f"{spool.path / name}: {exc}") from exc
   try:
-    data = json.loads(raw)
-  except json.JSONDecodeError:
-    # Corrupt spool entry — dead-letter and move on.
-    _quarantine(spool, name, reason="corrupt-json")
+    with os.fdopen(fd, encoding="utf-8") as handle:
+      data = json.load(handle)
+  except OSError as exc:  # Read error (EIO/ESTALE) on an opened file.
+    raise _SkippedEnvelope(f"{spool.path / name}: {exc}") from exc
+  except (ValueError, RecursionError):
+    # Corrupt spool entry — dead-letter and move on. ValueError covers
+    # JSONDecodeError, UnicodeDecodeError (non-UTF-8 bytes), and the
+    # int-max-str-digits limit; RecursionError covers over-deep JSON.
+    _dead_letter("corrupt-json")
     return None
+  # Valid JSON, wrong shape: dead-letter like corrupt JSON. Left in
+  # place it would crash every respawned drainer (oldest first) and
+  # block every valid event behind it.
+  if not isinstance(data, dict):
+    _dead_letter("invalid-envelope")
+    return None
+  config_dict = data.get("config")
+  row = data.get("row")
+  if (config_dict is not None and not isinstance(config_dict, dict)) or (
+      row is not None and not isinstance(row, dict)
+  ):
+    _dead_letter("invalid-envelope")
+    return None
+  # Destination fields become dict keys in _group_envelopes; a non-str
+  # value (e.g. a list) is unhashable and would wedge every respawn.
+  for field in ("project_id", "dataset", "table", "location", "writer_label"):
+    value = (config_dict or {}).get(field)
+    if value is not None and not isinstance(value, str):
+      _dead_letter("invalid-envelope")
+      return None
   return _Envelope(
       path=spool.path / name,
-      config_dict=data.get("config") or {},
-      row=data.get("row") or {},
+      config_dict=config_dict or {},
+      row=row or {},
   )
 
 
@@ -191,14 +225,14 @@ def _group_envelopes(
   return grouped
 
 
-def _quarantine(spool: PrivateDir, name: str, reason: str) -> None:
+def _quarantine(spool: PrivateDir, name: str, reason: str) -> bool:
+  """Move ``name`` to dead-letter/; True only if the move happened."""
   with spool.subdir("dead-letter") as dead:
     try:
       spool.replace(name, f"{Path(name).stem}.{reason}.json", dead)
-    except FileNotFoundError:
-      pass
-    except OSError:
-      pass
+    except (FileNotFoundError, OSError):
+      return False
+  return True
 
 
 # ---------------------------------------------------------------------------
@@ -634,13 +668,20 @@ async def _drain_once(config: BQAAConfig, use_storage_api: bool) -> int:
     for name in _list_pending(spool):
       if len(envelopes) >= max(1, config.drain_batch_size):
         break
+      quarantined: list[tuple[str, str]] = []
       try:
-        env = _read_envelope(spool, name)
+        env = _read_envelope(spool, name, quarantined=quarantined)
       except _SkippedEnvelope as skipped:
         if str(skipped) not in _reported_skips:
           _reported_skips.add(str(skipped))
           log_to_file(config, f"DRAINER skipped {skipped}")
         continue
+      for quarantined_name, reason in quarantined:
+        log_to_file(
+            config,
+            f"DRAINER quarantined {quarantined_name} ({reason}); "
+            "moved to dead-letter/",
+        )
       if env is not None:
         envelopes.append(env)
     if not envelopes:

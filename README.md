@@ -23,6 +23,7 @@ regressions — all through BigQuery SQL or Python.
 - Trace reconstruction and DAG visualization
 - Per-event-type BigQuery views
 - Observability dashboards (Looker Studio, Power BI, Grafana, Streamlit, SQL, and BigFrames), including BigQuery Conversational Analytics prompt and response logging dashboards
+- The Grafana dashboard is also on grafana.com: import ID `26278` from the [listing](https://grafana.com/grafana/dashboards/26278/)
 
 **Evaluation**
 - System metrics (latency, turn count, tool call error rate, token efficiency, time to first token, cost)

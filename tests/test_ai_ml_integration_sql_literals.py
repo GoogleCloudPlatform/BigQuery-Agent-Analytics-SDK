@@ -27,6 +27,7 @@ became SQL.
 """
 
 import asyncio
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -267,6 +268,7 @@ class TestConnectionLiterals:
       self, send, then, valid, connection_id
   ):
     sql = _sent_sql(send, connection_id)
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", sql)
     value, end = _token_after(sql, "connection_id => ")
     assert value == connection_id.strip()
     assert sql[end:].startswith(then)
@@ -274,6 +276,24 @@ class TestConnectionLiterals:
   def test_valid_connection_renders_unchanged(self, send, then, valid):
     sql = _sent_sql(send, valid)
     assert f"connection_id => '{valid}'{then}" in sql
+    assert re.search(r"endpoint => '[^']*',\s*connection_id => '", sql)
+
+
+@pytest.mark.parametrize(
+    "connection_id",
+    ["", "   ", "\t\n"],
+    ids=["empty", "spaces", "whitespace"],
+)
+def test_embedding_search_blank_connection_is_omitted(connection_id):
+  bq = MagicMock()
+  bq.query.return_value.result.return_value = []
+  search = _search_client(bq, connection_id=connection_id)
+
+  assert search.connection_id is None
+
+  asyncio.run(search.build_embeddings_index())
+  [call] = bq.query.call_args_list
+  assert "connection_id =>" not in call.args[0]
 
 
 def test_batch_evaluator_audit_payload_renders_escaped():

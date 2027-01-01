@@ -34,6 +34,7 @@ import time
 from types import SimpleNamespace
 
 from . import evolve as evolve_module
+from . import handoff
 from . import hooks
 from . import registry
 from .bottleneck import detect_bottleneck
@@ -144,22 +145,37 @@ def coevolve(
   result = CoevolutionResult()
 
   # Step 1: Load report and detect bottleneck
-  with open(report_path) as f:
-    report = json.load(f)
+  with open(report_path, "rb") as f:
+    data = f.read()
+  report = json.loads(data)
+
+  # Settle the output folder first: the handoff file goes there too.
+  score_hook = None
+  if select_by_score:
+    score_hook, reason = hooks.get_hook("score")
+    if score_hook is not None and not output_dir:
+      output_dir = tempfile.mkdtemp(prefix="skill_coevolution_")
+      logger.info("Scoring artifacts will be saved to %s", output_dir)
+    elif score_hook is None:
+      logger.info(
+          "Scoring candidates by size, not by measured rate: %s", reason
+      )
+  result.output_dir = output_dir
 
   client = evolve_module._vertex_client()
 
   logger.info("Step 1: Detecting bottleneck...")
   _bound_targets = os.getenv("EVOLUTION_TARGET_AGENTS", "").strip()
   _precomputed = None
+  cache_key = None
   try:
     from . import tools
 
-    _precomputed = tools._bottleneck_cache.get(
-        tools._report_cache_key(report_path)
-    )
+    # Use the same snapshot for lookup and storage even if the file changes.
+    cache_key = tools._report_cache_key(report_path, data)
+    _precomputed = tools._bottleneck_cache.get(cache_key)
   except Exception:  # noqa: BLE001
-    pass
+    tools = None
   if _bound_targets:
     # Target bound (--mode <agent>): skip the ~5-min LLM
     # classification; agents_to_evolve is filtered to the bound
@@ -168,6 +184,7 @@ def coevolve(
         "Skipping bottleneck classification: EVOLUTION_TARGET_AGENTS=%s",
         _bound_targets,
     )
+    handoff.write(output_dir, handoff.skipped(handoff.TARGET_SET, cache_key))
     bottleneck = SimpleNamespace(
         recommendation="both",
         summary="skipped (target bound)",
@@ -183,6 +200,7 @@ def coevolve(
         "earlier detect_bottleneck call: %s",
         _precomputed.get("recommendation"),
     )
+    handoff.write(output_dir, tools._handoff_cache[cache_key])
     bottleneck = SimpleNamespace(
         recommendation=_precomputed.get("recommendation", "both"),
         summary=_precomputed.get("summary", "precomputed"),
@@ -192,8 +210,16 @@ def coevolve(
         tool_failures=_precomputed.get("tool_failures", 0),
         architecture_failures=_precomputed.get("architecture_failures", 0),
     )
-  else:
+  elif tools is None:
+    # Standalone callers can still classify without the orchestrator cache.
     bottleneck = detect_bottleneck(report, client, model_id)
+    handoff.write(output_dir, handoff.from_result(bottleneck, cache_key))
+  else:
+    bottleneck = SimpleNamespace(
+        **tools._classify_and_cache(
+            cache_key, report, client, model_id, output_dir
+        )
+    )
   result.bottleneck_recommendation = bottleneck.recommendation
   result.bottleneck_summary = bottleneck.summary
   logger.info("Bottleneck: %s", bottleneck.summary)
@@ -247,18 +273,6 @@ def coevolve(
       len(agents_to_evolve),
       agents_to_evolve,
   )
-
-  score_hook = None
-  if select_by_score:
-    score_hook, reason = hooks.get_hook("score")
-    if score_hook is not None and not output_dir:
-      output_dir = tempfile.mkdtemp(prefix="skill_coevolution_")
-      logger.info("Scoring artifacts will be saved to %s", output_dir)
-    elif score_hook is None:
-      logger.info(
-          "Scoring candidates by size, not by measured rate: %s", reason
-      )
-  result.output_dir = output_dir
 
   def _make_score_fn(skill_dir):
     """Score a candidate skill on the eval set; returns meaningful_rate."""

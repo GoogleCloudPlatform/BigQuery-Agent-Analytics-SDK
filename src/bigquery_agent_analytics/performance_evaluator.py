@@ -66,12 +66,15 @@ from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
 from .trace import _decode_row_attributes
+from .trace import _error_message_or_none
 from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
 from .trace import _is_json_text
 from .trace import _is_missing
+from .trace import _latency_numbers
 from .trace import _loads_row_content
+from .trace import _row_event_type
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -118,7 +121,7 @@ class TraceEvent:
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
   latency_ms: Optional[float] = None
-  status: str = "OK"
+  status: Optional[str] = "OK"
   error_message: Optional[str] = None
   invocation_id: Optional[str] = None
 
@@ -137,36 +140,19 @@ class TraceEvent:
 
     attributes = _decode_row_attributes(row.get("attributes"))
 
-    event_type = row.get("event_type", "UNKNOWN")
-    if not isinstance(event_type, str):
-      event_type = "UNKNOWN"
-
-    latency_ms = row.get("latency_ms")
-    if isinstance(latency_ms, str):
-      try:
-        latency_data = json.loads(latency_ms)
-      except (ValueError, TypeError, RecursionError):
-        latency_ms = None
-      else:
-        latency_ms = (
-            latency_data.get("total_ms")
-            if isinstance(latency_data, dict)
-            else None
-        )
-    elif isinstance(latency_ms, dict):
-      latency_ms = latency_ms.get("total_ms")
+    latency_ms, _ = _latency_numbers(row.get("latency_ms"))
 
     return cls(
-        event_type=event_type,
-        agent=row.get("agent"),
+        event_type=_row_event_type(row.get("event_type")),
+        agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now()),
         content=content,
         attributes=attributes,
         span_id=_str_or_none(row.get("span_id")),
         parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
-        status=row.get("status", "OK"),
-        error_message=row.get("error_message"),
+        status=_str_or_none(row.get("status", "OK")),
+        error_message=_error_message_or_none(row.get("error_message")),
         invocation_id=_str_or_none(row.get("invocation_id")),
     )
 
@@ -669,6 +655,10 @@ Required JSON format:
   ) -> SessionTrace:
     """Converts the U2 trace model without weakening its attribution."""
     included = set(include_event_types)
+    # The row loader reads a blank type as UNKNOWN, so a blank name selects
+    # UNKNOWN spans as well.
+    if any(isinstance(name, str) and not name.strip() for name in included):
+      included.add("UNKNOWN")
     events = [
         TraceEvent(
             event_type=span.event_type,

@@ -431,8 +431,10 @@ policy, or SQL) would change, and is written after the publish transaction
 committed; if the write fails (for example a missing
 `bigquery.tables.update` permission, or a view that kept changing
 underneath the conditional replace) `materialize()` raises a `ValueError`
-naming the published version, and simply re-running it retries the view
-(`status == "unchanged"`). A specific older version is queried
+naming the published version. Re-run `materialize()` to retry the view. For
+the same published version and source, a successful retry reports
+`unchanged` by default or `replaced` with `replace=True`.
+A specific older version is queried
 with the parameterized `failed_sessions_sql()` shown above or with
 `failed_sessions(import_version=...)`.
 

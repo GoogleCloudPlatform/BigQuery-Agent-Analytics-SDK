@@ -25,13 +25,18 @@ import inspect
 import json
 import math
 import re
+from unittest.mock import MagicMock
+from unittest.mock import patch
 
 from google.api_core.exceptions import Conflict
 from google.api_core.exceptions import NotFound
 from google.api_core.exceptions import PreconditionFailed
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import evalbench
+from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
 from bigquery_agent_analytics.evalbench import classify_sessions
 from bigquery_agent_analytics.evalbench import EvalBenchImportResult
 from bigquery_agent_analytics.evalbench import EvalBenchRun
@@ -699,13 +704,21 @@ def test_duplicate_scenario_ids_are_rejected() -> None:
 
 class _FakeJob:
 
-  def __init__(self, rows=(), error: Exception | None = None) -> None:
+  def __init__(
+      self,
+      rows=(),
+      error: Exception | None = None,
+      *,
+      output_rows: int | None = None,
+  ) -> None:
     self._rows = list(rows)
     self._error = error
+    self._output_rows = output_rows
 
   def result(self):
     if self._error is not None:
       raise self._error
+    self.output_rows = self._output_rows
     return self._rows
 
 
@@ -1285,8 +1298,9 @@ class _FakeWriteClient:
     ]
 
   def load_table_from_json(self, rows, destination, job_config=None):
-    self.loads.append((destination, list(rows), job_config))
-    return _FakeJob(error=self.load_error)
+    rows = list(rows)
+    self.loads.append((destination, rows, job_config))
+    return _FakeJob(error=self.load_error, output_rows=len(rows))
 
   def delete_table(self, table_ref: str, not_found_ok: bool = False) -> None:
     assert not_found_ok is True
@@ -1346,6 +1360,67 @@ def _lock_seed_queries(fake: _FakeWriteClient) -> list[str]:
       sql
       for sql, _ in fake.queries
       if sql.startswith("INSERT INTO") and ".evalbench_import_lock`" in sql
+  ]
+
+
+@pytest.mark.parametrize(
+    "client_type", [bigquery.Client, LabeledBigQueryClient]
+)
+def test_staging_load_overrides_tolerant_client_defaults(client_type):
+  client = client_type(
+      project="p",
+      credentials=AnonymousCredentials(),
+      default_load_job_config=bigquery.LoadJobConfig(
+          max_bad_records=5, ignore_unknown_values=True
+      ),
+  )
+  job = _FakeJob(output_rows=2)
+  with (
+      patch.object(client, "create_table"),
+      patch.object(client, "load_table_from_file", return_value=job) as load,
+      patch.object(job, "result", wraps=job.result) as result,
+  ):
+    evalbench._load_staging(
+        client,
+        "p.d.events_staging",
+        [{"id": "a"}, {"id": "b"}],
+        [bigquery.SchemaField("id", "STRING")],
+    )
+
+  config = load.call_args.kwargs["job_config"].to_api_repr()["load"]
+  assert config["maxBadRecords"] == 0
+  assert config["ignoreUnknownValues"] is False
+  result.assert_called_once()
+
+
+@pytest.mark.parametrize("staged", [1, 0, None, 3])
+def test_staging_load_mismatch_skips_publish_and_cleans_up(staged):
+  fake = _FakeWriteClient()
+  load = fake.load_table_from_json
+
+  def load_scores_with_wrong_count(rows, destination, job_config=None):
+    job = load(rows, destination, job_config=job_config)
+    if ".evalbench_scores_imported_staging_" in destination:
+      return _FakeJob(output_rows=staged)
+    return job
+
+  with (
+      patch.object(
+          fake, "load_table_from_json", side_effect=load_scores_with_wrong_count
+      ),
+      pytest.raises(RuntimeError) as exc_info,
+  ):
+    _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
+
+  assert not _transaction_queries(fake)
+  assert not _lock_seed_queries(fake)
+  events_ref, scores_ref = [destination for destination, _, _ in fake.loads]
+  assert str(exc_info.value) == f"{scores_ref}: staged {staged} of 2 rows"
+  suffix = scores_ref.rsplit("_staging_", 1)[1]
+  assert fake.deleted == [
+      events_ref,
+      scores_ref,
+      f"source-project.bqaa.evalbench_import_manifest_staging_{suffix}",
   ]
 
 
@@ -1631,6 +1706,20 @@ def test_materialize_transaction_failure_drops_staging_and_raises() -> None:
     _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
   staged = {destination for destination, _, _ in fake.loads}
   assert set(fake.deleted) == staged
+
+
+def test_materialize_dml_conflict_reports_rerun_without_retrying() -> None:
+  error = RuntimeError(
+      "400 Concurrent conflicting update to DML transaction conflict"
+  )
+  fake = _FakeWriteClient(transaction_error=error)
+  with pytest.raises(ValueError, match="claimed the import lock") as info:
+    _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
+
+  assert info.value.__cause__ is error
+  assert len(_transaction_queries(fake)) == 1
+  assert fake.store.rows == []
+  assert set(fake.deleted) == {destination for destination, _, _ in fake.loads}
 
 
 @pytest.mark.parametrize(
@@ -3184,6 +3273,7 @@ def test_materialize_reports_a_view_failure_after_publishing() -> None:
   ) as exc:
     _scored_run().materialize(**_TARGET, import_version="v1", bq_client=fake)
   assert "403 no bigquery.tables.update" in str(exc.value)
+  assert str(exc.value).endswith("Re-run materialize() to retry the view")
   assert len(fake.manifest_rows) == 1
   assert _VIEW_REF not in fake.store.views
   # The retry path: the import is a no-op and the view gets created.
@@ -3261,6 +3351,113 @@ def test_materialize_policy_change_on_the_same_version_rerenders_the_view() -> (
   )
   assert len(_view_writes(fake)) == 4
   assert _full_pin(fake)["policy"]["missing_score_fails"] is False
+
+
+@pytest.mark.parametrize(
+    ("error_message", "lock_conflict"),
+    [
+        pytest.param(
+            _CONCURRENT_UPDATE_ERROR.format(
+                lock_table="analytics-project.bqaa.evalbench_import_lock"
+            ),
+            True,
+            id="transaction-abort",
+        ),
+        pytest.param(
+            "400 Concurrent conflicting update to DML transaction conflict",
+            True,
+            id="dml-conflict",
+        ),
+        pytest.param("403 permission denied", False, id="permission-denied"),
+    ],
+)
+def test_materialize_reports_failed_view_policy_update(
+    error_message: str, lock_conflict: bool
+) -> None:
+  fake = _FakeWriteClient()
+  run = _scored_run()
+  run.materialize(**_TARGET, import_version="v1", bq_client=fake)
+  generation = _generation(fake)
+  original_view = fake.store.views[_VIEW_REF]
+
+  error = RuntimeError(error_message)
+  reimport = _FakeWriteClient(store=fake.store, transaction_error=error)
+  policy = EvalScorePolicy({"goal_completion": 0.5})
+  with pytest.raises(ValueError) as info:
+    run.materialize(
+        **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+    )
+
+  prefix = (
+      "EvalBench job 'job-123' import_version 'v1' is published (status"
+      " 'unchanged') but the failed_sessions view"
+      f" {_VIEW_REF!r} could not be created or updated:"
+  )
+  if lock_conflict:
+    assert str(info.value) == (
+        f"{prefix} BigQuery cancelled the policy update"
+        " because a concurrent import or sync claimed the import lock"
+        " ('analytics-project.bqaa.evalbench_import_lock') first; this"
+        " call did not change the view policy. Re-run materialize() to retry"
+        " the policy update"
+    )
+    assert info.value.__cause__.__cause__ is error
+  else:
+    assert str(info.value) == (
+        f"{prefix} {error_message}. Re-run materialize() to retry the policy"
+        " update"
+    )
+    assert info.value.__cause__ is error
+  (script,) = _transaction_queries(reimport)
+  assert "SET view_policy = @view_policy" in script
+  assert _row(fake, "v1")["view_policy"] is None
+  assert _generation(fake) == generation
+  assert fake.store.views[_VIEW_REF] == original_view
+  assert not _view_writes(reimport)
+
+  reimport.transaction_error = None
+  result = run.materialize(
+      **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+  )
+  assert result.status == "unchanged"
+  assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
+  assert _generation(fake) != generation
+  assert _full_pin(fake)["generation_id"] == _generation(fake)
+  assert "0.5 AS min_score" in fake.store.views[_VIEW_REF]
+
+
+def test_materialize_reports_concurrent_view_failure_after_policy_update() -> (
+    None
+):
+  fake = _FakeWriteClient()
+  run = _scored_run()
+  run.materialize(**_TARGET, import_version="v1", bq_client=fake)
+  original_view = fake.store.views[_VIEW_REF]
+
+  error = RuntimeError(_CONCURRENT_UPDATE_ERROR.format(lock_table=_VIEW_REF))
+  reimport = _FakeWriteClient(store=fake.store, view_error=error)
+  policy = EvalScorePolicy({"goal_completion": 0.5})
+  with pytest.raises(
+      ValueError, match="is published .status 'unchanged'."
+  ) as info:
+    run.materialize(
+        **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+    )
+
+  assert str(info.value).endswith("Re-run materialize() to retry the view")
+  assert info.value.__cause__ is error
+  assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
+  generation = _generation(fake)
+  assert fake.store.views[_VIEW_REF] == original_view
+
+  reimport.view_error = None
+  result = run.materialize(
+      **_TARGET, import_version="v1", policy=policy, bq_client=reimport
+  )
+  assert result.status == "unchanged"
+  assert _generation(fake) == generation
+  assert _full_pin(fake)["generation_id"] == generation
+  assert "0.5 AS min_score" in fake.store.views[_VIEW_REF]
 
 
 def test_materialize_same_job_create_race_keeps_the_newer_pin() -> None:

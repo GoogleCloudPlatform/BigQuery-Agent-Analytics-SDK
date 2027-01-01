@@ -26,7 +26,12 @@ ENRICHED_EVENTS_CTE = """
             WHEN event_type LIKE 'HITL_%' THEN 'hitl'
             ELSE 'other'
         END AS event_family,
-        (status = 'ERROR' OR error_message IS NOT NULL OR event_type LIKE '%_ERROR') AS is_canonical_error
+        (
+            COALESCE(UPPER(status) = 'ERROR', FALSE)
+            OR COALESCE(LOWER(TRIM(error_message)) NOT IN
+                ('', '<na>', 'nan', 'nat', 'none', 'null'), FALSE)
+            OR COALESCE(ENDS_WITH(event_type, '_ERROR'), FALSE)
+        ) AS is_canonical_error
     FROM {table_ref}
     WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @time_hours HOUR)
     AND (@agent_name IS NULL OR agent = @agent_name)
@@ -117,7 +122,7 @@ with tabs[0]:
     """, params=global_params)
     if not token_trend.empty:
         fig = px.area(token_trend, x="hour", y=["prompt", "completion"], title="Tokens over Time")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No token usage data found.")
 
@@ -151,7 +156,7 @@ with tabs[2]:
     """, params=global_params)
     if not err_data.empty:
         fig = px.bar(err_data, x="event_type", y="errors", color="event_family")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.success("No errors detected.")
 
@@ -165,7 +170,7 @@ with tabs[3]:
     """, params=global_params)
     if not multi_data.empty:
         fig = px.pie(multi_data, values='count', names='mime_type')
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No multimodal content found.")
 
@@ -199,7 +204,10 @@ with tabs[5]:
         sel_id = label_map[sel_label]
 
         trace_detail = safe_query("""
-            SELECT timestamp, event_type, agent, status, error_message
+            SELECT timestamp, event_type, agent, status,
+                IF(LOWER(TRIM(error_message)) NOT IN
+                    ('', '<na>', 'nan', 'nat', 'none', 'null'),
+                    error_message, NULL) AS error_message
             FROM {table_ref} WHERE session_id = @sid ORDER BY timestamp
         """, params=[bigquery.ScalarQueryParameter("sid", "STRING", sel_id)])
-        st.dataframe(trace_detail, use_container_width=True)
+        st.dataframe(trace_detail, width="stretch", placeholder="")

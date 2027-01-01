@@ -25,14 +25,22 @@ Live BigQuery integration is covered separately (a follow-up).
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 import pathlib
 import subprocess
 from unittest import mock
 
+from google.api_core.exceptions import BadRequest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import materialize_window as mw
+from bigquery_agent_analytics.extracted_models import ExtractedGraph
+from bigquery_agent_analytics.extracted_models import ExtractedNode
+from bigquery_agent_analytics.ontology_materializer import OntologyMaterializer
+from bigquery_agent_analytics.resolved_spec import resolve
 
 # Stub reference-extractor module for tests that pass
 # ``extraction_mode="compiled-only"``. The orchestrator's boundary
@@ -302,6 +310,17 @@ class TestMaxSuccessCompletion:
         2026, 5, 15, 10, tzinfo=_dt.timezone.utc
     )
 
+  def test_successes_at_or_after_first_failure_cannot_move_checkpoint(self):
+    t = _dt.datetime(2026, 5, 15, 10, tzinfo=_dt.timezone.utc)
+    later = t + _dt.timedelta(hours=1)
+    results = [
+        mw.SessionResult(session_id="a", ok=True, completion_timestamp=t),
+        mw.SessionResult(session_id="b", ok=False, completion_timestamp=t),
+        mw.SessionResult(session_id="c", ok=True, completion_timestamp=later),
+        mw.SessionResult(session_id="d", ok=False, completion_timestamp=later),
+    ]
+    assert mw._max_success_completion(results) is None
+
   def test_returns_none_when_no_successes(self):
     """Empty window or all-failed → no checkpoint advance."""
     assert mw._max_success_completion([]) is None
@@ -510,6 +529,147 @@ def _stub_bq_client(discovered_rows):
   client.query = mock.Mock(side_effect=results)
   client.insert_rows_json = mock.Mock(return_value=[])
   return client
+
+
+@pytest.mark.parametrize(
+    "job_kind, location",
+    [("load", "score"), ("load", None), ("insert", "query")],
+)
+def test_window_reports_specific_bigquery_job_error(
+    fixture_paths, job_kind, location
+):
+  ontology_yaml, binding_yaml = fixture_paths
+  now = _dt.datetime(2026, 5, 16, 12, tzinfo=_dt.timezone.utc)
+  client = _stub_bq_client(
+      [
+          _FakeBQRow(
+              session_id="s1", completion_timestamp=now - _dt.timedelta(hours=1)
+          ),
+      ]
+  )
+  client.get_table.return_value.schema = []
+  staging = "test-proj.test_ds.entity_staging_12345678"
+  if job_kind == "load":
+    summary = (
+        "Error while reading data, error message: JSON table encountered too "
+        "many errors, giving up. Rows: 2; errors: 1. Please look into the "
+        "errors[] collection for more details. File: "
+        "gs://materialization-staging-project/ontology/batch-load/"
+        "session-2026-05-16-110000/part-00000.json"
+    )
+    detail = (
+        "JSON parsing error in row starting at position 42: "
+        "Could not convert value to integer. Field: score"
+    )
+    reason = "invalid"
+    top_error = {"reason": reason, "message": summary}
+    detail_error = {"reason": reason, "message": detail}
+    if location is not None:
+      detail_error["location"] = location
+    errors = [
+        {"reason": reason, "message": summary + " Max bad: 0."},
+        {"reason": reason, "message": "\x00\x1b"},
+        detail_error,
+        {"reason": reason, "message": "Processing aborted"},
+    ]
+    job_cls = bigquery.LoadJob
+    config = {
+        "load": {
+            "destinationTable": bigquery.TableReference.from_string(
+                staging
+            ).to_api_repr(),
+        }
+    }
+  else:
+    detail = (
+        "Query column 2 has type STRING which cannot be inserted into column"
+        " score, which has type INT64 at [1:1]"
+    )
+    reason = "invalidQuery"
+    top_error = {"reason": reason, "location": location, "message": detail}
+    errors = [top_error]
+    job_cls = bigquery.QueryJob
+    config = {
+        "query": {"query": f"INSERT INTO entity SELECT * FROM `{staging}`"}
+    }
+  job = job_cls.from_api_repr(
+      {
+          "jobReference": {"projectId": "test-proj", "jobId": "failed-job"},
+          "configuration": config,
+          "status": {
+              "state": "DONE",
+              "errorResult": top_error,
+              "errors": errors,
+          },
+      },
+      bigquery.Client(project="test-proj", credentials=AnonymousCredentials()),
+  )
+  if job_kind == "load":
+    with pytest.raises(BadRequest) as exc:
+      job.result()
+    assert detail not in str(exc.value)[:500]
+    client.load_table_from_json.return_value = job
+  else:
+    client.load_table_from_json.return_value.output_rows = 2
+    client.query.side_effect = [*client.query.side_effect, mock.Mock(), job]
+
+  def build_manager(*, ontology, binding, **kwargs):
+    manager = mock.Mock(
+        extract_graph=mock.Mock(
+            return_value=ExtractedGraph(
+                name="test",
+                nodes=[
+                    ExtractedNode(
+                        node_id=f"s1:Entity:id={i}", entity_name="Entity"
+                    )
+                    for i in (1, 2)
+                ],
+            )
+        ),
+    )
+    manager.spec = resolve(ontology, binding)
+    return manager
+
+  statuses = []
+  batch_load_table = OntologyMaterializer._batch_load_table
+
+  def capture_status(materializer, *args):
+    status = batch_load_table(materializer, *args)
+    statuses.append(status)
+    return status
+
+  with (
+      mock.patch.object(mw, "_build_manager", side_effect=build_manager),
+      mock.patch.object(
+          OntologyMaterializer, "_batch_load_table", capture_status
+      ),
+  ):
+    result = mw.run_materialize_window(
+        project_id="test-proj",
+        dataset_id="test_ds",
+        ontology_path=str(ontology_yaml),
+        binding_path=str(binding_yaml),
+        lookback_hours=6.0,
+        validate_binding=False,
+        bq_client=client,
+        run_started_at=now,
+    )
+
+  (status,) = statuses
+  expected = (
+      f"{reason} {location} {detail}" if location else f"{reason} {detail}"
+  )
+  assert status.insert_error == expected
+  report = json.loads(json.dumps(result.to_json()))
+  assert report["table_statuses"][status.table_ref]["insert_error"] == expected
+  (failure,) = report["failures"]
+  assert failure["error_code"] == "materialization_failed"
+  assert expected in failure["error_detail"]
+
+
+def test_merge_table_status_normalizes_empty_insert_errors():
+  empty = {"insert_error": ""}
+  assert mw._merge_table_status(empty, empty)["insert_error"] is None
 
 
 def test_dry_run_returns_discovered_sessions_without_extracting(
@@ -1334,7 +1494,8 @@ class TestWorstStatusAggregation:
     # contaminates the table's overall idempotency claim.
     assert r.table_statuses["Entity"]["idempotent"] is False
 
-  def test_insert_failed_propagates_to_aggregate(self):
+  @pytest.mark.parametrize("first_error", ["first insert failed", ""])
+  def test_insert_failed_propagates_to_aggregate(self, first_error):
     """Insert-side parallel: ``insert_failed`` in one session must
     survive aggregation against ``inserted`` in another."""
     ts = _dt.datetime(2026, 5, 15, 10, tzinfo=_dt.timezone.utc)
@@ -1351,6 +1512,7 @@ class TestWorstStatusAggregation:
                     "rows_inserted": 0,
                     "cleanup_status": "deleted",
                     "insert_status": "insert_failed",
+                    "insert_error": first_error,
                     "idempotent": False,
                 }
             },
@@ -1372,6 +1534,19 @@ class TestWorstStatusAggregation:
             },
         ),
     ]
+    results.append(
+        mw.SessionResult(
+            session_id="c",
+            ok=False,
+            completion_timestamp=ts,
+            table_statuses={
+                "E": {
+                    **results[0].table_statuses["E"],
+                    "insert_error": "later insert failed",
+                }
+            },
+        )
+    )
     r = mw._build_result(
         run_id="r",
         state_key="k",
@@ -1379,7 +1554,7 @@ class TestWorstStatusAggregation:
         scan_end=ts,
         checkpoint_read=None,
         checkpoint_written=ts,
-        sessions_discovered=2,
+        sessions_discovered=3,
         session_results=results,
         compiled_outcomes={
             "compiled_unchanged": 0,
@@ -1390,6 +1565,9 @@ class TestWorstStatusAggregation:
     )
     assert r.table_statuses["E"]["insert_status"] == "insert_failed"
     assert r.table_statuses["E"]["idempotent"] is False
+    assert r.table_statuses["E"]["insert_error"] == (
+        first_error or "later insert failed"
+    )
 
   def test_all_clean_aggregate_remains_clean(self):
     """Sanity check — when nothing failed, the aggregate is clean
@@ -2181,8 +2359,11 @@ class TestEmptyExtractionNotOk:
     # for s3 — the break-on-failure semantics save BQ quota.
     assert fake_materializer.materialize_with_status.call_count == 2
 
+  @pytest.mark.parametrize(
+      "blank_reason", ["", mock.Mock()], ids=["blank", "mock"]
+  )
   def test_insert_failure_classified_as_materialization_failed(
-      self, fixture_paths
+      self, fixture_paths, blank_reason
   ):
     """The materializer can produce zero rows in
     ``row_counts`` for two distinct reasons: extraction
@@ -2224,6 +2405,8 @@ class TestEmptyExtractionNotOk:
       ts.insert_status = "insert_failed"
       ts.idempotent = False
       fake_mat.table_statuses[table] = ts
+    fake_mat.table_statuses["DecisionExecution"].insert_error = "load denied"
+    fake_mat.table_statuses["Candidate"].insert_error = blank_reason
 
     fake_manager = mock.Mock()
     fake_manager.spec = mock.Mock()
@@ -2264,6 +2447,13 @@ class TestEmptyExtractionNotOk:
     assert "DecisionExecution" in detail
     assert "Candidate" in detail
     assert "insert_failed" in detail
+    assert "insert_error='load denied'" in detail
+    assert detail.count("insert_error=") == 1
+    report = json.loads(json.dumps(result.to_json()))
+    assert report["table_statuses"]["DecisionExecution"]["insert_error"] == (
+        "load denied"
+    )
+    assert report["table_statuses"]["Candidate"]["insert_error"] is None
     # Crucial: failed-session table_statuses must surface in
     # the aggregate report. Without this, an operator seeing
     # ``ok=false`` would have no per-table diagnostic at the
@@ -2315,6 +2505,349 @@ class TestEmptyExtractionNotOk:
     assert result.sessions_materialized == 0
     assert result.sessions_failed == 0
     assert result.failures == []
+
+
+class TestPartialMaterializationFailure:
+  """Partial insert failure must fail the session and hold the
+  checkpoint; ``delete_failed`` alone (streaming-buffer
+  pinning) must not."""
+
+  def test_partial_insert_failure_not_ok_checkpoint_not_advanced(
+      self, fixture_paths
+  ):
+    """One table inserts, another reports ``insert_failed``:
+    ``total_rows > 0`` must NOT mark the session ok. Otherwise
+    the checkpoint advances past the session and the failed
+    table's rows are only retried while the session remains in
+    the overlap window — after that they are permanently lost
+    with ``failures=[]``. Later sessions should still be written
+    before they age out of the lookback window, without advancing
+    the checkpoint past the failed session."""
+    ontology_yaml, binding_yaml = fixture_paths
+    now = _dt.datetime(2026, 5, 16, 12, 0, tzinfo=_dt.timezone.utc)
+    ts1 = _dt.datetime(2026, 5, 16, 11, 0, tzinfo=_dt.timezone.utc)
+    ts2 = _dt.datetime(2026, 5, 16, 11, 30, tzinfo=_dt.timezone.utc)
+    ts3 = _dt.datetime(2026, 5, 16, 11, 45, tzinfo=_dt.timezone.utc)
+    discovered = [
+        _FakeBQRow(session_id="s1", completion_timestamp=ts1),
+        _FakeBQRow(session_id="s2", completion_timestamp=ts2),
+        _FakeBQRow(session_id="s3", completion_timestamp=ts3),
+    ]
+    client = _stub_bq_client(discovered)
+
+    # Session 2 partial shape: DecisionExecution inserted 3
+    # rows (so row_counts is non-empty), Candidate attempted 7
+    # and failed — only successful inserts populate row_counts.
+    partial_mat = mock.Mock()
+    partial_mat.row_counts = {"DecisionExecution": 3}
+    partial_mat.table_statuses = {}
+    for table, attempted, inserted, insert_status in (
+        ("DecisionExecution", 3, 3, "inserted"),
+        ("Candidate", 7, 0, "insert_failed"),
+    ):
+      ts = mock.Mock()
+      ts.table_ref = f"p.d.{table}"
+      ts.rows_attempted = attempted
+      ts.rows_inserted = inserted
+      ts.cleanup_status = "deleted"
+      ts.insert_status = insert_status
+      ts.idempotent = True
+      partial_mat.table_statuses[table] = ts
+    partial_mat.table_statuses["Candidate"].insert_error = "invalid schema"
+
+    fake_manager = mock.Mock()
+    fake_manager.spec = mock.Mock()
+    fake_manager.extract_graph = mock.Mock(return_value=mock.Mock())
+
+    fake_materializer_cls = mock.Mock()
+    fake_materializer = fake_materializer_cls.return_value
+    fake_materializer.materialize_with_status = mock.Mock(
+        side_effect=[
+            _fake_mat_result({"DecisionExecution": 1}),
+            partial_mat,
+            _fake_mat_result({"DecisionExecution": 1, "Candidate": 1}),
+        ]
+    )
+
+    with (
+        mock.patch.object(mw, "_build_manager", return_value=fake_manager),
+        mock.patch(
+            "bigquery_agent_analytics.ontology_materializer.OntologyMaterializer",
+            fake_materializer_cls,
+        ),
+    ):
+      result = mw.run_materialize_window(
+          project_id="test-proj",
+          dataset_id="test_ds",
+          ontology_path=str(ontology_yaml),
+          binding_path=str(binding_yaml),
+          lookback_hours=6.0,
+          validate_binding=False,
+          bq_client=client,
+          run_started_at=now,
+      )
+
+    assert not result.ok
+    assert result.sessions_materialized == 2, "s1 and s3 succeeded"
+    assert result.sessions_failed == 1, "only s2 failed"
+    assert result.failures, "partial failure must surface in failures"
+    assert result.failures[0]["session_id"] == "s2"
+    assert result.failures[0]["error_code"] == "materialization_failed"
+    detail = result.failures[0]["error_detail"]
+    assert "Candidate" in detail
+    assert "insert_failed" in detail
+    assert (
+        "DecisionExecution" not in detail
+    ), "healthy tables must be omitted from error_detail"
+    assert "lookback_hours" in detail
+    assert "insert_error='invalid schema'" in detail
+    report = json.loads(json.dumps(result.to_json()))
+    assert (
+        report["table_statuses"]["Candidate"]["insert_error"]
+        == "invalid schema"
+    )
+    assert report["table_statuses"]["DecisionExecution"]["insert_error"] is None
+    # Checkpoint stops at s1 — it must not advance past the
+    # partially-failed s2, so s2 is retried on the next run
+    # regardless of the overlap window.
+    assert result.checkpoint_written == ts1
+    assert fake_materializer.materialize_with_status.call_count == 3
+    assert result.table_statuses["Candidate"]["rows_inserted"] == 1
+    assert (
+        result.table_statuses["Candidate"]["insert_status"] == "insert_failed"
+    )
+
+  def test_immediate_retry_replaces_rows_after_partial_failure(
+      self, fixture_paths
+  ):
+    """Exercise the real materializer while streamed rows cannot be deleted."""
+    from bigquery_agent_analytics.extracted_models import ExtractedGraph
+    from bigquery_agent_analytics.extracted_models import ExtractedNode
+    from bigquery_agent_analytics.resolved_spec import ResolvedEntity
+    from bigquery_agent_analytics.resolved_spec import ResolvedGraph
+
+    now = _dt.datetime(2026, 5, 16, 12, tzinfo=_dt.timezone.utc)
+    sessions = [
+        _FakeBQRow(
+            session_id=f"s{i}",
+            completion_timestamp=now - _dt.timedelta(minutes=60 - 10 * i),
+        )
+        for i in (1, 2, 3)
+    ]
+    tables = ("decision", "candidate")
+    manager = mock.Mock()
+    manager.spec = ResolvedGraph(
+        name="g",
+        entities=tuple(
+            ResolvedEntity(t, t, ("session_id",), (t,), ()) for t in tables
+        ),
+        relationships=(),
+    )
+    manager.extract_graph.side_effect = lambda session_ids, **_: ExtractedGraph(
+        name="g",
+        nodes=[
+            ExtractedNode(node_id=f"{session_ids[0]}:{t}", entity_name=t)
+            for t in tables
+        ],
+    )
+    copies = {}
+    pinned = set()
+    staging = {}
+    client = mock.Mock()
+    client.get_table.return_value.schema = []
+    checkpoint = None
+
+    def insert(table, rows, *, streaming):
+      key = (table.split(".")[-1], rows[0]["session_id"])
+      if key == ("candidate", "s2") and checkpoint is None:
+        raise RuntimeError("transient insert failure")
+      copies[key] = copies.get(key, 0) + 1
+      if streaming:
+        pinned.add(key)
+
+    def stream(table, rows, **kwargs):
+      if table.split(".")[-1] in tables:
+        insert(table, rows, streaming=True)
+      return []
+
+    def query(sql, job_config=None):
+      result = []
+      if "ORDER BY completion_timestamp" in sql:
+        result = sessions
+      elif "ORDER BY last_completion_at" in sql and checkpoint:
+        result = [_FakeBQRow(last_completion_at=checkpoint)]
+      elif sql.startswith("DELETE FROM"):
+        table = sql.split("`")[1].split(".")[-1]
+        key = (table, job_config.query_parameters[0].values[0])
+        if key in pinned:
+          raise RuntimeError("row still in streaming buffer")
+        copies.pop(key, None)
+      elif sql.startswith("INSERT INTO"):
+        _, table, _, source, _ = sql.split("`")
+        insert(table, staging[source], streaming=False)
+      return mock.Mock(result=mock.Mock(return_value=result))
+
+    def load(rows, table, **kwargs):
+      staging[table] = rows
+      return mock.Mock(output_rows=len(rows))
+
+    client.query.side_effect = query
+    client.insert_rows_json.side_effect = stream
+    client.load_table_from_json.side_effect = load
+
+    def run(start):
+      with mock.patch.object(mw, "_build_manager", return_value=manager):
+        return mw.run_materialize_window(
+            project_id="test-proj",
+            dataset_id="test_ds",
+            ontology_path=str(fixture_paths[0]),
+            binding_path=str(fixture_paths[1]),
+            lookback_hours=6.0,
+            validate_binding=False,
+            bq_client=client,
+            run_started_at=start,
+        )
+
+    first = run(now)
+    assert not first.ok and first.sessions_materialized == 2
+    checkpoint = first.checkpoint_written
+    assert checkpoint == sessions[0].completion_timestamp
+    assert copies["candidate", "s3"] == 1
+    retry = run(now + _dt.timedelta(minutes=1))
+    assert retry.checkpoint_read == checkpoint
+    assert retry.ok
+    assert retry.checkpoint_written == sessions[-1].completion_timestamp
+    assert copies == {(t, s.session_id): 1 for t in tables for s in sessions}
+
+  def test_delete_failed_replay_does_not_stop_subsequent_sessions(
+      self, fixture_paths
+  ):
+    """Replayed session with ``cleanup_status="delete_failed"``
+    and ``insert_status="inserted"`` (streaming-buffer pinning)
+    is ok and must not stop subsequent sessions materializing."""
+    ontology_yaml, binding_yaml = fixture_paths
+    now = _dt.datetime(2026, 5, 16, 12, 0, tzinfo=_dt.timezone.utc)
+    ts1 = _dt.datetime(2026, 5, 16, 11, 0, tzinfo=_dt.timezone.utc)
+    ts2 = _dt.datetime(2026, 5, 16, 11, 30, tzinfo=_dt.timezone.utc)
+    discovered = [
+        _FakeBQRow(session_id="s1", completion_timestamp=ts1),
+        _FakeBQRow(session_id="s2", completion_timestamp=ts2),
+    ]
+    client = _stub_bq_client(discovered)
+
+    pinned_mat = mock.Mock()
+    pinned_mat.row_counts = {"DecisionExecution": 3, "Candidate": 2}
+    pinned_mat.table_statuses = {}
+    for table, n, cleanup_status, idempotent in (
+        ("DecisionExecution", 3, "delete_failed", False),
+        ("Candidate", 2, "deleted", True),
+    ):
+      ts = mock.Mock()
+      ts.table_ref = f"p.d.{table}"
+      ts.rows_attempted = n
+      ts.rows_inserted = n
+      ts.cleanup_status = cleanup_status
+      ts.insert_status = "inserted"
+      ts.idempotent = idempotent
+      pinned_mat.table_statuses[table] = ts
+
+    fake_manager = mock.Mock()
+    fake_manager.spec = mock.Mock()
+    fake_manager.extract_graph = mock.Mock(return_value=mock.Mock())
+
+    fake_materializer_cls = mock.Mock()
+    fake_materializer = fake_materializer_cls.return_value
+    fake_materializer.materialize_with_status = mock.Mock(
+        side_effect=[
+            pinned_mat,
+            _fake_mat_result({"DecisionExecution": 1}),
+        ]
+    )
+
+    with (
+        mock.patch.object(mw, "_build_manager", return_value=fake_manager),
+        mock.patch(
+            "bigquery_agent_analytics.ontology_materializer.OntologyMaterializer",
+            fake_materializer_cls,
+        ),
+    ):
+      result = mw.run_materialize_window(
+          project_id="test-proj",
+          dataset_id="test_ds",
+          ontology_path=str(ontology_yaml),
+          binding_path=str(binding_yaml),
+          lookback_hours=6.0,
+          validate_binding=False,
+          bq_client=client,
+          run_started_at=now,
+      )
+
+    assert result.ok
+    assert result.sessions_materialized == 2
+    assert result.sessions_failed == 0
+    assert result.failures == []
+    assert result.checkpoint_written == ts2
+    assert fake_materializer.materialize_with_status.call_count == 2
+    # delete_failed still surfaced for operators.
+    assert (
+        result.table_statuses["DecisionExecution"]["cleanup_status"]
+        == "delete_failed"
+    )
+
+  def test_rows_attempted_zero_table_does_not_fail_session(self, fixture_paths):
+    """A table with ``rows_attempted=0`` attempted nothing; a
+    non-inserted status there must not fail the session."""
+    ontology_yaml, binding_yaml = fixture_paths
+    now = _dt.datetime(2026, 5, 16, 12, 0, tzinfo=_dt.timezone.utc)
+    ts1 = _dt.datetime(2026, 5, 16, 11, 0, tzinfo=_dt.timezone.utc)
+    discovered = [_FakeBQRow(session_id="s1", completion_timestamp=ts1)]
+    client = _stub_bq_client(discovered)
+
+    fake_mat = mock.Mock()
+    fake_mat.row_counts = {"DecisionExecution": 3}
+    fake_mat.table_statuses = {}
+    for table, attempted, inserted, insert_status in (
+        ("DecisionExecution", 3, 3, "inserted"),
+        ("Candidate", 0, 0, "skipped"),
+        ("Edge", None, 0, "skipped"),
+    ):
+      ts = mock.Mock()
+      ts.table_ref = f"p.d.{table}"
+      ts.rows_attempted = attempted
+      ts.rows_inserted = inserted
+      ts.cleanup_status = "skipped"
+      ts.insert_status = insert_status
+      ts.idempotent = True
+      fake_mat.table_statuses[table] = ts
+
+    fake_manager = mock.Mock()
+    fake_manager.spec = mock.Mock()
+    fake_manager.extract_graph = mock.Mock(return_value=mock.Mock())
+    fake_materializer_cls = mock.Mock()
+    fake_materializer = fake_materializer_cls.return_value
+    fake_materializer.materialize_with_status = mock.Mock(return_value=fake_mat)
+
+    with (
+        mock.patch.object(mw, "_build_manager", return_value=fake_manager),
+        mock.patch(
+            "bigquery_agent_analytics.ontology_materializer.OntologyMaterializer",
+            fake_materializer_cls,
+        ),
+    ):
+      result = mw.run_materialize_window(
+          project_id="test-proj",
+          dataset_id="test_ds",
+          ontology_path=str(ontology_yaml),
+          binding_path=str(binding_yaml),
+          lookback_hours=6.0,
+          validate_binding=False,
+          bq_client=client,
+          run_started_at=now,
+      )
+
+    assert result.ok
+    assert result.sessions_materialized == 1
+    assert result.checkpoint_written == ts1
 
 
 # ====================================================================== #

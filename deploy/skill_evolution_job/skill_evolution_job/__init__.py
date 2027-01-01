@@ -38,6 +38,7 @@ __all__ = [
     "engine",
     "evolve",
     "gcs_utils",
+    "handoff",
     "hooks",
     "main",
     "registry",

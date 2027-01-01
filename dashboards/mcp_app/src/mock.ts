@@ -15,7 +15,7 @@
  */
 
 // Deterministic synthetic agent_events aggregates. Used by server.ts when
-// BQAA_MOCK=1 (or no BQAA_PROJECT is set) and by the UI's standalone preview.
+// BQAA_MOCK=1 (or true, or no BQAA_PROJECT outside production) and by the UI's standalone preview.
 // Browser-safe: no Node APIs.
 
 import { sqlStringLiteral } from "./sqltext.js";

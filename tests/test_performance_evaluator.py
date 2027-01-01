@@ -145,6 +145,167 @@ class TestTraceEvent:
     assert event.parent_span_id is None
     assert event.invocation_id is None
 
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [
+          ("", "UNKNOWN"),
+          ("  ", "UNKNOWN"),
+          ("\n", "UNKNOWN"),
+          (" TOOL_STARTING ", " TOOL_STARTING "),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_blank_event_type(self, value, expected):
+    event = TraceEvent.from_bigquery_row({"event_type": value})
+
+    assert event.event_type == expected
+
+  def test_blank_name_selects_blank_and_unknown_rows(self):
+    rows = [
+        {"event_type": "", "span_id": "empty"},
+        {"event_type": "  ", "span_id": "spaces"},
+        {"event_type": None, "span_id": "missing"},
+        {"event_type": "UNKNOWN", "span_id": "unknown"},
+        {"event_type": "LLM_RESPONSE", "span_id": "response"},
+    ]
+    trace = Trace(
+        trace_id="trace-1",
+        session_id="session-1",
+        spans=[
+            *(Span.from_bigquery_row(row) for row in rows),
+            Span(
+                event_type="",
+                agent=None,
+                timestamp=datetime.now(timezone.utc),
+                span_id="direct-empty",
+            ),
+        ],
+    )
+
+    def selected(names):
+      converted = PerformanceEvaluator._to_session_trace(trace, names)
+      return [event.span_id for event in converted.events]
+
+    normalized = ["empty", "spaces", "missing", "unknown"]
+    assert selected(["  "]) == normalized
+    assert selected([""]) == [*normalized, "direct-empty"]
+    assert selected(["LLM_RESPONSE"]) == ["response"]
+
+  @pytest.mark.parametrize(
+      ("names", "expected"),
+      [
+          pytest.param(iter(["  "]), ["UNKNOWN"], id="one-pass-iterator"),
+          pytest.param([None], [], id="non-string"),
+      ],
+  )
+  def test_unknown_event_type_filter(self, names, expected):
+    trace = Trace(
+        trace_id="trace-1",
+        session_id="session-1",
+        spans=[Span.from_bigquery_row({"event_type": "UNKNOWN"})],
+    )
+
+    converted = PerformanceEvaluator._to_session_trace(trace, names)
+
+    assert [event.event_type for event in converted.events] == expected
+
+  @staticmethod
+  def _read_with_both(field, value):
+    """Reads a one-column row with ``TraceEvent`` and with ``Span``."""
+    row = {field: value}
+    event = getattr(TraceEvent.from_bigquery_row(row), field)
+    span = getattr(Span.from_bigquery_row(row), field)
+    assert type(event) is type(span)
+    assert event == span
+    return event
+
+  @pytest.mark.parametrize("field", ["agent", "status"])
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (None, None),
+          ("", ""),
+          (float("nan"), None),
+          (7, None),
+          (b"x", None),
+          ({"a": 1}, None),
+      ],
+  )
+  def test_from_bigquery_row_reads_text_like_span(self, field, value, expected):
+    assert self._read_with_both(field, value) == expected
+
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (None, None),
+          (float("nan"), None),
+          ("", ""),
+          ("boom", "boom"),
+          (b"boom", "boom"),
+          (7, "7"),
+          ({"code": 7}, '{"code":7}'),
+          ({"code": float("nan")}, '{"code":NaN}'),
+          ([1, "x"], '[1,"x"]'),
+      ],
+  )
+  def test_from_bigquery_row_reads_error_message_like_span(
+      self, value, expected
+  ):
+    assert self._read_with_both("error_message", value) == expected
+
+  @pytest.mark.parametrize(
+      "value, expected",
+      [
+          (None, None),
+          (5, 5),
+          (5.5, 5.5),
+          ("5", 5),
+          ("not json", None),
+          ("NaN", None),
+          (float("nan"), None),
+          (Decimal("5.5"), 5.5),
+          (True, None),
+          (b"5", None),
+          ([1], None),
+          ({}, None),
+          ('{"total_ms": 5}', 5),
+          ('{"total_ms": NaN}', None),
+          ('{"total_ms": "5"}', None),
+          ({"total_ms": 5.5}, 5.5),
+          ({"total_ms": float("nan")}, None),
+          ({"total_ms": float("inf")}, None),
+          ({"total_ms": "5"}, None),
+          ({"total_ms": True}, None),
+          ({"total_ms": [1]}, None),
+      ],
+  )
+  def test_from_bigquery_row_reads_latency_like_span(self, value, expected):
+    latency_ms = self._read_with_both("latency_ms", value)
+    assert type(latency_ms) is type(expected)
+    assert latency_ms == expected
+
+  def test_from_bigquery_row_reads_numpy_values_like_span(self):
+    np = pytest.importorskip("numpy")
+    for field, value, expected in (
+        ("status", np.float32("nan"), None),
+        ("error_message", np.float32("nan"), None),
+        ("error_message", np.ma.masked, None),
+        ("latency_ms", np.int64(5), 5),
+        ("latency_ms", np.array('{"total_ms": 5}'), 5),
+        ("latency_ms", {"total_ms": np.float32("nan")}, None),
+    ):
+      assert self._read_with_both(field, value) == expected
+
+  def test_from_bigquery_row_reads_pandas_missing_values_like_span(self):
+    pd = pytest.importorskip("pandas")
+    for field in ("agent", "status", "error_message", "latency_ms"):
+      for value in (pd.NA, pd.NaT):
+        assert self._read_with_both(field, value) is None
+    assert self._read_with_both("latency_ms", {"total_ms": pd.NA}) is None
+
+  def test_from_bigquery_row_without_a_status_is_ok_like_span(self):
+    assert TraceEvent.from_bigquery_row({}).status == "OK"
+    assert Span.from_bigquery_row({}).status == "OK"
+
   @pytest.mark.parametrize("attributes", [["invalid"], False])
   def test_from_bigquery_row_normalizes_non_dict_attributes(self, attributes):
     event = TraceEvent.from_bigquery_row({"attributes": attributes})
@@ -2427,22 +2588,24 @@ class TestPerformanceEvaluatorIssue983:
     assert expected_msg in result.details["errors"][0]
 
   @pytest.mark.parametrize(
-      "raw_latency",
+      "raw_latency, expected",
       [
-          "null",
-          "42",
-          "12.5",
-          "true",
-          '"fast"',
-          "[1, 2]",
-          "[" * 2000 + "]" * 2000,
+          ("null", None),
+          ("42", 42),
+          ("12.5", 12.5),
+          ("true", None),
+          ('"fast"', None),
+          ("[1, 2]", None),
+          ("[" * 2000 + "]" * 2000, None),
       ],
   )
-  def test_trace_event_non_dict_or_deep_latency_ms_json(self, raw_latency):
+  def test_trace_event_non_dict_or_deep_latency_ms_json(
+      self, raw_latency, expected
+  ):
     event = TraceEvent.from_bigquery_row(
         {"event_type": "LLM_RESPONSE", "latency_ms": raw_latency}
     )
-    assert event.latency_ms is None
+    assert event.latency_ms == expected
 
   def test_trace_event_zero_latency_ms_json_preserved(self):
     event = TraceEvent.from_bigquery_row(

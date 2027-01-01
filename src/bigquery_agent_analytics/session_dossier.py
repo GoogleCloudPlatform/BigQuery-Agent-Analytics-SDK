@@ -553,10 +553,11 @@ def _task_segments(facts: SessionFacts) -> Optional[list[tuple[str, bool]]]:
     if isinstance(span.content, str) and span.content.strip():
       return [(span.content, True)]
     content = span.content if isinstance(span.content, Mapping) else {}
+    summary = content.get("text_summary")
     for key in ("text", "text_summary", "raw"):
       value = content.get(key)
       if isinstance(value, str) and value.strip():
-        if key == "text_summary":
+        if isinstance(summary, str) and value == summary:
           aligned = _summary_segments(value, span.content_parts)
           if aligned is not None:
             return aligned

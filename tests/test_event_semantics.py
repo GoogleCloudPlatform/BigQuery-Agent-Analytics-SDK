@@ -90,12 +90,8 @@ class TestIsErrorEvent:
       assert sql_no_error in (0, 1)
       assert sql_error + sql_no_error == 1
 
-    sql_error, sql_no_error = connection.execute(
-        sql, (None, None, None)
-    ).fetchone()
-    assert sql_error in (0, 1)
-    assert sql_no_error in (0, 1)
-    assert sql_error + sql_no_error == 1
+    assert connection.execute(sql, (None, None, None)).fetchone() == (0, 1)
+    assert connection.execute(sql, (None, None, "ERROR")).fetchone() == (1, 0)
     connection.close()
 
 
