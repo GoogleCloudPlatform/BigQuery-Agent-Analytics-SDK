@@ -838,6 +838,9 @@ def _emit_evaluate_failures(
       cache_state = detail.get("cache_state")
       if cache_state is not None:
         parts.append(f"cache_state={cache_state}")
+      for key in ("cost_state", "known_cost_usd"):
+        if detail.get(key) is not None:
+          parts.append(f"{key}={escape_log_text(str(detail[key]))}")
       # Always include score + threshold so the reader has numeric
       # context even when observed / budget weren't declared (custom
       # metrics, LLM judges).
