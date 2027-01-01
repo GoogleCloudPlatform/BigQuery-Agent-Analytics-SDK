@@ -44,6 +44,10 @@ the issues marked ``not_an_issue`` unless asked.
 deployed, and says whether the issue is still happening, has stopped, or that
 there is not enough data to tell (#1006). It only reads.
 
+``update_issue_from_check`` closes an issue that such a check found to have
+stopped, and reopens the same issue if it fails again (#1010). It writes
+nothing unless asked.
+
 ``issues_after_fix`` compares each issue's share of the checked sessions
 before and after the deployment of a fix, and only reads (#1007).
 """
@@ -158,6 +162,17 @@ CHECKS_NOT_FINISHED = "checks_not_finished"
 DIAGNOSES_NOT_RECORDED = "diagnoses_not_recorded"
 CHECKS_CHANGED = "checks_changed"
 
+# What ``update_issue_from_check`` does, or would do.
+ACTION_CLOSE = "close"
+ACTION_REOPEN = "reopen"
+ACTION_NONE = "none"
+
+# Why it does nothing.
+MARKED_NOT_AN_ISSUE = "not_an_issue"
+NOT_STOPPED = "not_stopped"
+CLOSED_BEFORE = "closed_before"
+NO_NEW_FAILURE = "no_new_failure"
+
 # Enough sessions means that, at the earlier rate, so many in a row without
 # the issue have a chance below this one. A frequent issue still needs
 # ``_MIN_SESSIONS``.
@@ -244,7 +259,8 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issues` (
 """
 
 # A status event has ``decided_at`` and a fix has ``deployed_at``. The columns
-# of the other kind are null.
+# of the other kind are null, but for the ``deployment`` of a status event that
+# ``update_issue_from_check`` wrote: the fix that it checked.
 _EVENTS_DDL = """\
 CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_events` (
   event_id STRING,
@@ -331,8 +347,12 @@ _EVIDENCE_OF_ISSUE = """\
 _RANKED_STATUSES_CTE = """\
 ranked_statuses AS (
   SELECT
+    COLLATE(event_id, '') AS event_id,
     COLLATE(issue_id, '') AS issue_id,
     COLLATE(status, '') AS status,
+    COLLATE(decided_by, '') AS decided_by,
+    COLLATE(deployment, '') AS deployment,
+    decided_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(issue_id, '')
       ORDER BY
@@ -342,10 +362,26 @@ ranked_statuses AS (
           WHEN 'in_progress' THEN 2
           WHEN 'resolved' THEN 3
           ELSE 4
-        END
+        END,
+        COLLATE(event_id, '')
     ) AS status_rank
   FROM `{project}.{dataset}.agent_issue_events`
   WHERE COLLATE(event_type, '') = 'status'
+)"""
+
+# An issue was reopened as often as its status changed from ``resolved`` to
+# ``open`` or ``in_progress``. That is a change between two events in a row, so
+# an event that two writers both stored still counts once.
+_REOPENINGS_CTE = """\
+reopenings AS (
+  SELECT later.issue_id, COUNT(*) AS reopened_count
+  FROM ranked_statuses AS later
+  INNER JOIN ranked_statuses AS earlier
+    ON earlier.issue_id = later.issue_id
+    AND earlier.status_rank = later.status_rank + 1
+  WHERE earlier.status = 'resolved'
+    AND later.status IN ('open', 'in_progress')
+  GROUP BY later.issue_id
 )"""
 
 _SUMMARY_SELECT = f"""\
@@ -362,13 +398,18 @@ SELECT
   MIN(evidence.failure_time) AS first_seen,
   MAX(evidence.failure_time) AS last_seen,
   COUNT(evidence.identity_key) AS session_count,
-  COALESCE(statuses.status, 'open') AS status
+  COALESCE(statuses.status, 'open') AS status,
+  CASE WHEN statuses.status = 'resolved' THEN statuses.decided_by END
+    AS resolved_by,
+  COALESCE(reopenings.reopened_count, 0) AS reopened_count
 FROM ranked_issues AS issues
 LEFT JOIN ranked_evidence AS evidence
 {_EVIDENCE_OF_ISSUE}
 LEFT JOIN ranked_statuses AS statuses
   ON statuses.issue_id = issues.issue_id
   AND statuses.status_rank = 1
+LEFT JOIN reopenings
+  ON reopenings.issue_id = issues.issue_id
 WHERE issues.issue_rank = 1
 GROUP BY
   issues.issue_id,
@@ -380,13 +421,16 @@ GROUP BY
   issues.tool_status,
   issues.tool,
   issues.created_at,
-  statuses.status
+  statuses.status,
+  statuses.decided_by,
+  reopenings.reopened_count
 """
 
 _SUMMARY_VIEW_SQL = f"""\
 CREATE VIEW IF NOT EXISTS `{{project}}.{{dataset}}.agent_issues_summary` AS
 {_RANKED_CTES},
-{_RANKED_STATUSES_CTE}
+{_RANKED_STATUSES_CTE},
+{_REOPENINGS_CTE}
 {_SUMMARY_SELECT}"""
 
 # Two writers can both store a fix under one deployment name, so only the first
@@ -407,14 +451,18 @@ ranked_fixes AS (
   WHERE COLLATE(event_type, '') = 'fix'
 )"""
 
-# These stand in for the two parts above when there is no events table. Their
+# These stand in for the statuses and the fixes when there is no events table. Their
 # issue ID is null, which matches no issue, so each issue is open and has no
 # fix. The types are those of the table.
 _NO_EVENTS_CTES = """\
 ranked_statuses AS (
   SELECT
+    CAST(NULL AS STRING) AS event_id,
     CAST(NULL AS STRING) AS issue_id,
     CAST(NULL AS STRING) AS status,
+    CAST(NULL AS STRING) AS decided_by,
+    CAST(NULL AS STRING) AS deployment,
+    CAST(NULL AS TIMESTAMP) AS decided_at,
     1 AS status_rank
 ),
 ranked_fixes AS (
@@ -449,11 +497,13 @@ _LIST_ISSUES_SQL = f"""\
 {_RANKED_CTES},
 {_RANKED_STATUSES_CTE},
 {_RANKED_FIXES_CTE},
+{_REOPENINGS_CTE},
 {_LISTED_SELECT}"""
 
 _LIST_WITHOUT_EVENTS_SQL = f"""\
 {_RANKED_CTES},
 {_NO_EVENTS_CTES},
+{_REOPENINGS_CTE},
 {_LISTED_SELECT}"""
 
 # Outcome rows have no experiment or labels, so one row can fit several
@@ -1032,8 +1082,8 @@ WHERE NOT EXISTS (
 )
 """
 
-# A deployment names one fix of an issue. A status event has no deployment,
-# and a comparison with null is never true.
+# A deployment names one fix of an issue. A status event names one only if a
+# check of a recorded fix closed the issue, and is not refused for it.
 _INSERT_EVENT_SQL = """\
 INSERT INTO `{project}.{dataset}.agent_issue_events` (
   event_id, issue_id, event_type, status, reason, decided_by, person_name,
@@ -1052,9 +1102,55 @@ AND NOT EXISTS (
   SELECT 1 FROM `{project}.{dataset}.agent_issue_events`
   WHERE COLLATE(event_id, '') = @event_id
     OR (
-      COLLATE(issue_id, '') = @issue_id
+      @event_type = 'fix'
+      AND COLLATE(issue_id, '') = @issue_id
       AND COLLATE(deployment, '') = @deployment
     )
+)
+"""
+
+# The status that counts now, and whether a check of this deployment closed the
+# issue before. One row, also for an issue without a status event.
+#
+# What a newer failure is depends on who closed the issue. A check looked at
+# every session since a deployment, and that is the one of its own fix, which
+# need not be the one asked for now.
+_CURRENT_STATUS_SQL = f"""\
+WITH {_RANKED_STATUSES_CTE},
+{_RANKED_FIXES_CTE}
+SELECT
+  COALESCE(statuses.event_id, '') AS event_id,
+  COALESCE(statuses.status, 'open') AS status,
+  statuses.decided_at,
+  fixes.deployment AS closed_deployment,
+  fixes.deployed_at,
+  (
+    SELECT COUNT(*) FROM ranked_statuses
+    WHERE issue_id = @issue_id
+      AND status = 'resolved'
+      AND deployment = @deployment
+  ) AS closed_before
+FROM (SELECT @issue_id AS issue_id) AS asked
+LEFT JOIN ranked_statuses AS statuses
+  ON statuses.issue_id = asked.issue_id
+  AND statuses.status_rank = 1
+LEFT JOIN ranked_fixes AS fixes
+  ON fixes.issue_id = statuses.issue_id
+  AND fixes.deployment = statuses.deployment
+  AND fixes.fix_rank = 1
+"""
+
+# An event of ``update_issue_from_check`` rests on the status that it read. If
+# another one counts by now, a person may have decided, so nothing is written.
+_INSERT_DECISION_SQL = f"""\
+{_INSERT_EVENT_SQL}\
+AND @seen_event_id = COALESCE(
+  (
+    WITH {_RANKED_STATUSES_CTE}
+    SELECT event_id FROM ranked_statuses
+    WHERE issue_id = @issue_id AND status_rank = 1
+  ),
+  ''
 )
 """
 
@@ -1308,7 +1404,10 @@ class ListedIssue:
 
   ``tool`` is None when the failure is not on a tool call. ``first_seen`` and
   ``last_seen`` are None when no session matches. ``fixes`` are sorted by
-  ``deployed_at``, then by deployment name.
+  ``deployed_at``, then by deployment name. ``resolved_by`` is ``person`` or
+  ``production_check`` while the issue is ``resolved``, otherwise None.
+  ``reopened_count`` is how often it went from ``resolved`` back to ``open`` or
+  ``in_progress``.
   """
 
   issue_id: str
@@ -1323,6 +1422,8 @@ class ListedIssue:
   last_seen: Optional[datetime]
   session_count: int
   fixes: tuple[IssueFix, ...]
+  resolved_by: Optional[str] = None
+  reopened_count: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1426,6 +1527,39 @@ class IssueCheck:
     )
     lines.append("Stopped after a fix does not mean stopped by it.")
     return "\n".join(lines)
+
+
+@dataclasses.dataclass(frozen=True)
+class IssueUpdate:
+  """What a check does to the status of an issue, or would do.
+
+  Attributes:
+    check: the check itself.
+    status: the status before this call.
+    action: ``close``, ``reopen`` or ``none``.
+    reason: for ``none``, why: ``not_an_issue``, ``not_stopped``,
+      ``closed_before`` or ``no_new_failure``. For the others, the text that
+      is stored with the event.
+    applied: whether an event was written. False for a preview.
+  """
+
+  check: IssueCheck
+  status: str
+  action: str
+  reason: str
+  applied: bool
+
+  def summary(self) -> str:
+    """What is done, or would be, and the check as text."""
+    if self.action == ACTION_NONE:
+      first = f"Nothing to do: the issue is {self.status} ({self.reason})"
+    else:
+      new = ISSUE_RESOLVED if self.action == ACTION_CLOSE else ISSUE_OPEN
+      first = (
+          f"{'Changed' if self.applied else 'Would change'} the status from"
+          f" {self.status} to {new}"
+      )
+    return f"{first}\n{self.check.summary()}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1895,6 +2029,8 @@ def list_issues(
                   key=lambda fix: (fix.deployed_at, fix.deployment),
               )
           ),
+          resolved_by=row["resolved_by"],
+          reopened_count=row["reopened_count"],
       )
       for issue_id, row in issues.items()
   ]
@@ -2031,6 +2167,122 @@ def check_issue(
   )
 
 
+def update_issue_from_check(
+    client: Client,
+    issue_id: str,
+    deployment: str,
+    *,
+    baseline_days: int = 28,
+    apply: bool = False,
+) -> IssueUpdate:
+  """Close an issue that stopped, or reopen it if it fails again.
+
+  It runs ``check_issue`` and reads the issue's status. Without
+  ``apply=True`` it only says what it would do. With it, it appends at most one
+  event to ``agent_issue_events``:
+
+  * **Close:** the issue is ``open`` or ``in_progress`` and the answer is
+    ``stopped``. The event is ``resolved`` by ``production_check``, and its
+    reason holds the check's numbers.
+  * **Reopen:** the issue is ``resolved`` and has a newer failure. The event is
+    ``open``. If a check closed it, newer means since the deployment of the fix
+    which that check looked at. Otherwise it means after ``decided_at``. The
+    time that the session failed counts, not when that was recorded.
+
+  A check of one deployment closes an issue once. If the issue was opened again
+  since, by a failure or by a person, it takes a new fix or a person to close
+  it. An issue that is ``not_an_issue`` is never changed.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    issue_id: the ID that ``create_issue`` returned.
+    deployment: the name that ``record_fix`` was given.
+    baseline_days: how many days before the deployment to compare with.
+    apply: whether to write the event.
+
+  Raises:
+    TypeError: ``apply`` is not True or False, or ``baseline_days`` is not a
+      whole number.
+    ValueError: as in ``check_issue``.
+    RuntimeError: the status changed while the issue was checked, so nothing
+      was written. The call can be repeated.
+
+  Errors of BigQuery, such as a table that does not exist, are raised as the
+  client's own exceptions.
+  """
+  if not isinstance(apply, bool):
+    raise TypeError("apply must be True or False")
+  if not _is_name(issue_id):
+    raise ValueError("issue_id must be the ID that create_issue returned")
+  if not _is_name(deployment):
+    raise ValueError("deployment must be a non-blank name")
+  # The status is read first: if it changes during the check, the insert sees
+  # that it is no longer the one that this rests on.
+  (current,) = _run(
+      client,
+      _CURRENT_STATUS_SQL,
+      [
+          bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id),
+          bigquery.ScalarQueryParameter("deployment", "STRING", deployment),
+      ],
+  ).result()
+  check = check_issue(client, issue_id, deployment, baseline_days=baseline_days)
+  status = current["status"]
+  action = ACTION_NONE
+  if status == ISSUE_NOT_AN_ISSUE:
+    reason = MARKED_NOT_AN_ISSUE
+  elif status == ISSUE_RESOLVED:
+    reason = NO_NEW_FAILURE
+    if current["deployed_at"] is not None:
+      since = current["deployed_at"]
+      closed = f"deployment {current['closed_deployment']!r}"
+    else:
+      # Times are kept to the microsecond, so this is the first one after it.
+      since = current["decided_at"] + timedelta(microseconds=1)
+      closed = "the issue was resolved"
+    failed = _failed_since(client, issue_id, since)
+    if failed:
+      action = ACTION_REOPEN
+      reason = f"Sessions that failed with the issue since {closed}: {failed}"
+  elif check.answer != ANSWER_STOPPED:
+    reason = NOT_STOPPED
+  elif current["closed_before"]:
+    reason = CLOSED_BEFORE
+  else:
+    action = ACTION_CLOSE
+    reason = (
+        f"{check.summary()}\nCompared with the sessions since"
+        f" {_utc(check.baseline_start)}"
+    )
+  applied = apply and action != ACTION_NONE
+  if applied:
+    closing = action == ACTION_CLOSE
+    now = datetime.now(timezone.utc)
+    decided_at = now
+    if current["decided_at"] is not None:
+      # The clock of the computer that stored the last one can be ahead.
+      decided_at = max(now, current["decided_at"] + timedelta(microseconds=1))
+    _append_event(
+        client,
+        now,
+        issue_id=issue_id,
+        event_type=EVENT_STATUS,
+        seen_event_id=current["event_id"],
+        status=ISSUE_RESOLVED if closing else ISSUE_OPEN,
+        reason=reason,
+        decided_by=DECIDED_BY_PRODUCTION_CHECK if closing else None,
+        deployment=deployment if closing else None,
+        decided_at=decided_at,
+    )
+  return IssueUpdate(
+      check=check,
+      status=status,
+      action=action,
+      reason=reason,
+      applied=applied,
+  )
+
+
 def rank_issues_by_outcome(
     client: Client,
     outcomes_table: str,
@@ -2145,6 +2397,24 @@ def _issue_period(
       excluded_sessions=counts.get("excluded", 0),
       unchecked_sessions=counts.get("not_checked", 0),
   )
+
+
+def _failed_since(client: Client, issue_id: str, since: datetime) -> int:
+  """How many sessions failed with the issue from ``since`` on.
+
+  These are the sessions for which ``check_issue`` says ``still_happening``.
+  """
+  job = _run(
+      client,
+      _CHECK_ISSUE_SQL,
+      [
+          bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id),
+          bigquery.ScalarQueryParameter("baseline_start", "TIMESTAMP", since),
+          bigquery.ScalarQueryParameter("deployed_at", "TIMESTAMP", since),
+      ],
+  )
+  after = _issue_period(list(job.result()), "after")
+  return after.affected_sessions + after.unchecked_sessions
 
 
 def _sessions_needed(rate: float) -> int:
@@ -2356,9 +2626,13 @@ def _append_event(
     event_type: str,
     decided_at: Optional[datetime] = None,
     deployed_at: Optional[datetime] = None,
+    seen_event_id: Optional[str] = None,
     **texts: Optional[str],
 ) -> None:
   """Store one event, unless it is stored already.
+
+  With ``seen_event_id`` it is stored only if that is still the status event
+  that counts, or if there is still none for an empty one.
 
   Two calls at the same moment can each store a row. The queries that read
   events count them once.
@@ -2403,10 +2677,16 @@ def _append_event(
           "deployment", "STRING", strings["deployment"]
       ),
   ]
+  insert = _INSERT_EVENT_SQL
+  if seen_event_id is not None:
+    insert = _INSERT_DECISION_SQL
+    parameters.append(
+        bigquery.ScalarQueryParameter("seen_event_id", "STRING", seen_event_id)
+    )
   # create_issue can store the issue between the two statements. Nothing then
   # speaks against the event any more, so it is inserted once more.
   for _ in range(2):
-    job = _run(client, _INSERT_EVENT_SQL, parameters)
+    job = _run(client, insert, parameters)
     # None says nothing about the row, so the tables are asked, as for 0.
     if job.num_dml_affected_rows:
       return
@@ -2423,6 +2703,11 @@ def _append_event(
       raise ValueError(
           f"issue {issue_id} already has another fix with the deployment"
           f" {strings['deployment']!r}; give this one a name of its own"
+      )
+    if seen_event_id is not None:
+      raise RuntimeError(
+          f"the status of issue {issue_id} changed while it was checked, so"
+          " nothing was written; repeat the call"
       )
   raise RuntimeError(
       f"BigQuery did not store the {event_type} event of issue {issue_id};"
@@ -2445,7 +2730,7 @@ def _is_events_table_missing(
 
 
 def _warn_of_old_summary(client: Client) -> None:
-  """Say so when an earlier version created the view without a status.
+  """Say so when an earlier version created the view without a column.
 
   The view is not replaced, because its definition may have been edited. The
   event does not depend on the view, so a failed look at it is only logged.
@@ -2458,12 +2743,18 @@ def _warn_of_old_summary(client: Client) -> None:
         "Could not check the columns of the view %s: %s", view, error
     )
     return
-  if "status" not in columns:
+  missing = [
+      name
+      for name in ("status", "resolved_by", "reopened_count")
+      if name not in columns
+  ]
+  if missing:
     logger.warning(
-        "The view %s was created by an earlier version and has no status"
-        " column. Drop it, and the next call creates the new one; a view holds"
-        " no rows. list_issues shows the status either way.",
+        "The view %s was created by an earlier version and does not have: %s."
+        " Drop it, and the next call creates the new one; a view holds no rows."
+        " list_issues shows the values either way.",
         view,
+        ", ".join(missing),
     )
 
 

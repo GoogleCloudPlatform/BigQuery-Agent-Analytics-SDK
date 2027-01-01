@@ -313,7 +313,7 @@ client's dataset:
 | `agent_issue_evidence` | one row per recorded diagnosis; rows are only added |
 | `agent_issues` | one row per issue: ID, matching fields, title, definition |
 | `agent_issue_events` | what you decided about an issue, and its fixes; rows are only added |
-| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen`, `session_count` and `status` |
+| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen`, `session_count`, `status`, `resolved_by` and `reopened_count` |
 
 ```python
 from bigquery_agent_analytics.issue_store import create_issue
@@ -452,7 +452,7 @@ refused.
 | --- | --- |
 | `event_id`, `issue_id`, `event_type` | a hash of the event, its issue, and `status` or `fix` |
 | `status`, `reason`, `decided_by`, `person_name`, `decided_at` | a status event; null for a fix |
-| `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event |
+| `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event, but for the `deployment` of one that [`update_issue_from_check`](#close-and-reopen-an-issue-from-a-check) wrote when it closed the issue |
 | `created_at` | when the call that wrote the row was made |
 
 - **Which status counts.** The one with the latest `decided_at`, which
@@ -479,7 +479,8 @@ refused.
   with the right time and a new name, such as `support-2026-03-02-corrected`,
   and select it by that name. `fixes` still has the wrong one too, so don't
   take the first or the last of them.
-- **A fix does not change the status.** Nothing is closed or reopened for you.
+- **A fix does not change the status.** Nothing is closed or reopened unless you
+  [ask for it](#close-and-reopen-an-issue-from-a-check).
 - **What is refused.** An issue ID that `create_issue` did not store, a blank
   reason, a status that is not in the table above, a time without a time zone,
   a time in the future, and a `url` that is not an `https://` or `http://` link
@@ -487,8 +488,9 @@ refused.
 - **Names.** `person_name` is never read from credentials. BigQuery's own job
   history still shows which account ran a query. `reason` is stored as given.
 - **An older view.** If `agent_issues_summary` was created before it had a
-  `status`, both functions log a warning and leave it as it is. `list_issues`
-  doesn't read the view, so it shows the status either way. If the view can't
+  `status`, a `resolved_by` or a `reopened_count`, both functions log a warning
+  and leave it as it is. `list_issues` doesn't read the view, so it shows them
+  either way. If the view can't
   be looked up, for example without `bigquery.tables.get`, that is also only
   logged, and the event is stored.
 - **What it sends.** `list_issues` only reads, so it needs no right to create
@@ -677,6 +679,72 @@ Stopped after a fix does not mean stopped by it.
   `agent_version` is not compared, since a fix changes it.
 - **What it sends.** Two queries that only read. The issue's status stays as it
   is.
+
+## Close and reopen an issue from a check
+
+`update_issue_from_check` records the answer on the issue: it closes one that
+stopped, and reopens the same one if it fails again. First look at what it
+would do:
+
+```python
+from bigquery_agent_analytics.issue_store import update_issue_from_check
+
+found = update_issue_from_check(client, issue_id, "support-2026-03-02")
+print(found.summary())  # this has written nothing
+
+update_issue_from_check(client, issue_id, "support-2026-03-02", apply=True)
+```
+
+It runs `check_issue`, and with `apply=True` adds at most one event to
+`agent_issue_events`:
+
+| `action` | When | Event |
+| --- | --- | --- |
+| `close` | the issue is `open` or `in_progress`, and the answer is `stopped` | `resolved`, decided by `production_check`, with the `deployment` and, in `reason`, the numbers of the check |
+| `reopen` | the issue is `resolved` and has a newer failure | `open` |
+| `none` | `reason` says why | none |
+
+| `reason` of `none` | Meaning |
+| --- | --- |
+| `not_stopped` | the answer is `still_happening` or `not_enough_data`; see `check` |
+| `no_new_failure` | the issue is resolved, and nothing newer failed |
+| `closed_before` | a check of this deployment closed the issue once, and it was opened again since |
+| `not_an_issue` | a person said so, and that is never changed here |
+
+- **What is a newer failure.** If a check closed the issue, one since the
+  deployment of the fix that it checked, because it said that there was none.
+  If a person did, one after `decided_at`: they may have known the earlier
+  ones. The time at which the session failed counts, not when it was recorded,
+  so an older failure that arrives late changes nothing. It must be a failure
+  for which `check_issue` says `still_happening`. An unclear or unfinished check
+  reopens nothing.
+- **One deployment closes an issue once.** If it was opened again since, by a
+  failure or by a person, the same check doesn't overrule that. Record the next
+  fix and check that one, or let a person decide.
+- **A resolved issue still needs a fix here**, also one that a person closed:
+  `deployment` names the check to run. Which failures are newer does not depend
+  on it.
+- **If someone decides at the same time.** The event is written only if the
+  status is still the one that this call read before the check. Otherwise it
+  raises `RuntimeError` and writes nothing, and you can repeat the call. Two
+  such calls at the same moment can each store a row, and both count as one
+  change.
+- **How often a fix lasts.** `reopened_count` is how often an issue went from
+  `resolved` back to `open` or `in_progress`, whoever reopened it.
+  `resolved_by` tells the closed ones apart:
+
+  ```sql
+  SELECT resolved_by, COUNT(*) AS issues, COUNTIF(reopened_count > 0) AS came_back
+  FROM `my-project.agent_analytics.agent_issues_summary`
+  WHERE status = 'resolved'
+  GROUP BY resolved_by
+  ```
+
+- **What it does not do.** It runs when you call it, for one issue. It sends no
+  alert, and closes nothing in another tracker.
+- **What it sends.** A preview sends three queries that only read, and a fourth
+  for a resolved issue. `apply=True` then sends the same statements as
+  `set_issue_status`.
 
 ## Compare issues before and after a fix
 

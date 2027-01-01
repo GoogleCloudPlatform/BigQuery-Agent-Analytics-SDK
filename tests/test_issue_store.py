@@ -66,6 +66,7 @@ from bigquery_agent_analytics.issue_store import record_checked_sessions
 from bigquery_agent_analytics.issue_store import record_diagnoses
 from bigquery_agent_analytics.issue_store import record_fix
 from bigquery_agent_analytics.issue_store import set_issue_status
+from bigquery_agent_analytics.issue_store import update_issue_from_check
 from bigquery_agent_analytics.trace import TraceIdentity
 from bigquery_agent_analytics.trace import TraceScope
 
@@ -94,7 +95,13 @@ def _micros(value):
 def _with_times(row):
   """The row with the times that BigQuery would return as datetimes."""
   row = dict(row)
-  for name in ("created_at", "first_seen", "last_seen", "deployed_at"):
+  for name in (
+      "created_at",
+      "first_seen",
+      "last_seen",
+      "deployed_at",
+      "decided_at",
+  ):
     if row.get(name) is not None:
       row[name] = _EPOCH + timedelta(microseconds=row[name])
   return row
@@ -1322,14 +1329,15 @@ def _check(
     scope=TraceScope(),
     checked_at=None,
     judge=None,
+    tool="fetch",
     **fields,
 ):
   """A checked session. The judge that gives ``result`` really runs."""
   run = Session(session_id).start()
   if result == "passed":
-    rows = run.tool("fetch", {"url": "x"}, "a page").answer("42").rows
+    rows = run.tool(tool, {"url": "x"}, "a page").answer("42").rows
   else:
-    rows = run.tool("fetch", {"url": "x"}, ERROR, error=True).answer(ANSWER)
+    rows = run.tool(tool, {"url": "x"}, ERROR, error=True).answer(ANSWER)
     rows = rows.rows
   rows = _end_at(rows, ended)
   diagnosis = None
@@ -2389,7 +2397,9 @@ class TestCaseInsensitiveColumns:
 
   def test_no_text_column_of_an_event_keeps_its_collation(self):
     listed = issue_store._LIST_ISSUES_SQL
-    fixes = listed[listed.index("ranked_fixes AS") : listed.index("summary AS")]
+    fixes = listed[
+        listed.index("ranked_fixes AS") : listed.index("reopenings AS")
+    ]
     insert = issue_store._INSERT_EVENT_SQL
     ddl = issue_store._EVENTS_DDL
     for sql in (
@@ -3197,6 +3207,8 @@ class TestListIssues:
         "last_seen": later,
         "session_count": 2,
         "fixes": (),
+        "resolved_by": None,
+        "reopened_count": 0,
     }
     (row,) = _summary(bq)
     for name in ("status", "session_count", "first_seen", "last_seen"):
@@ -3348,8 +3360,10 @@ class TestListIssues:
       assert (row["status"], row["deployment"]) == ("open", None)
       names.append(list(row.keys()))
     assert names[0] == names[1]
-    assert names[0][-5:] == [
+    assert names[0][-7:] == [
         "status",
+        "resolved_by",
+        "reopened_count",
         "change_url",
         "deployment",
         "deployed_at",
@@ -3374,11 +3388,17 @@ def _old_view():
   sql = issue_store._SUMMARY_VIEW_SQL
   for added in (
       ",\n" + issue_store._RANKED_STATUSES_CTE,
+      ",\n" + issue_store._REOPENINGS_CTE,
       ",\n  COALESCE(statuses.status, 'open') AS status",
+      ",\n  CASE WHEN statuses.status = 'resolved' THEN statuses.decided_by END"
+      "\n    AS resolved_by",
+      ",\n  COALESCE(reopenings.reopened_count, 0) AS reopened_count",
       "LEFT JOIN ranked_statuses AS statuses\n"
       "  ON statuses.issue_id = issues.issue_id\n"
       "  AND statuses.status_rank = 1\n",
-      ",\n  statuses.status",
+      "LEFT JOIN reopenings\n  ON reopenings.issue_id = issues.issue_id\n",
+      ",\n  statuses.status,\n  statuses.decided_by,\n"
+      "  reopenings.reopened_count",
   ):
     assert sql.count(added) == 1
     sql = sql.replace(added, "")
@@ -3488,6 +3508,16 @@ class TestUpgrade:
     set_issue_status(client, issue_id, "in_progress", reason="b")
     assert _status(bq) == "in_progress"
     assert caplog.records == []
+
+  def test_a_view_with_only_a_status_is_reported_too(
+      self, bq, client, issue_id, caplog
+  ):
+    view = "test-project.analytics.agent_issues_summary"
+    bq.db.execute(f"DROP VIEW `{view}`")
+    bq.db.execute(f"CREATE VIEW `{view}` AS SELECT 'open' AS status")
+    with caplog.at_level(logging.WARNING):
+      _fix(client, issue_id)
+    assert "does not have: resolved_by, reopened_count." in caplog.text
 
   def test_a_failed_look_at_the_view_does_not_lose_the_event(
       self, bq, client, issue_id, caplog, monkeypatch
@@ -5427,3 +5457,405 @@ class TestCheckIssue:
       given = {p.name for p in config.query_parameters}
       assert set(re.findall(r"@(\w+)", sql)) == given
       assert config.labels["sdk_feature"] == "issue-store"
+
+
+def _stopped(client):
+  """Records 5 of 20 sessions with the issue before, and 20 clean ones since."""
+  _record(client, _baseline(), _run_of("new", 20, after=True))
+
+
+def _fails(client, *names, failed_at=DEPLOYED + timedelta(hours=2)):
+  """Records sessions whose call to the issue's tool failed at that time."""
+  sessions = [_check(name, "failed_clear") for name in names]
+  _record(
+      client,
+      [
+          dataclasses.replace(
+              s, session_events=_shift(s.session_events, failed_at)
+          )
+          for s in sessions
+      ],
+  )
+
+
+def _update(client, issue_id, deployment="april", *, apply=True):
+  return update_issue_from_check(client, issue_id, deployment, apply=apply)
+
+
+def _statuses(bq):
+  """The status events as written, in the order of their time."""
+  found = [e for e in _events(bq) if e["event_type"] == "status"]
+  found.sort(key=lambda event: event["decided_at"])
+  return [(e["status"], e["decided_by"], e["deployment"]) for e in found]
+
+
+CLOSED = ("resolved", "production_check", "april")
+
+
+class TestUpdateIssueAcceptanceCriteria:
+  """The criteria of #1010, in its order."""
+
+  @pytest.mark.parametrize("action", ["close", "reopen", "none"])
+  def test_a_preview_writes_nothing(self, bq, client, april, action):
+    _stopped(client)
+    status = "open"
+    if action != "close":
+      _update(client, april)
+      status = "resolved"
+    if action == "reopen":
+      _fails(client, "back")
+    before = [bq.rows(table) for table in bq.tables()]
+    bq.queries.clear()
+    found = update_issue_from_check(client, april, "april")
+    assert (found.action, found.status) == (action, status)
+    assert found.applied is False
+    assert {sql.split()[0] for sql, _ in bq.queries} == {"WITH"}
+    assert [bq.rows(table) for table in bq.tables()] == before
+
+  def test_the_same_check_twice_writes_one_event(self, bq, client, april):
+    _stopped(client)
+    first, second = _update(client, april), _update(client, april)
+    assert (first.action, first.applied) == ("close", True)
+    assert (second.action, second.applied) == ("none", False)
+    assert (second.status, second.reason) == ("resolved", "no_new_failure")
+    assert _statuses(bq) == [CLOSED]
+    assert _status(bq) == "resolved"
+
+  def test_a_late_failure_from_before_the_deployment(self, bq, client, april):
+    _stopped(client)
+    _update(client, april)
+    _fails(client, "late", failed_at=DEPLOYED - timedelta(microseconds=1))
+    assert _update(client, april).action == "none"
+    assert _statuses(bq) == [CLOSED]
+    # The first moment of the deployment is no longer before it.
+    _fails(client, "first", failed_at=DEPLOYED)
+    assert _update(client, april).action == "reopen"
+
+  def test_new_failures_reopen_the_same_issue_once(self, bq, client, april):
+    _stopped(client)
+    _update(client, april)
+    _fails(client, "back1", "back2", "back3")
+    found = _update(client, april)
+    assert (found.action, found.applied) == ("reopen", True)
+    assert found.reason == (
+        "Sessions that failed with the issue since deployment 'april': 3"
+    )
+    _fails(client, "back4", failed_at=DEPLOYED + timedelta(hours=3))
+    again = _update(client, april)
+    assert (again.action, again.reason) == ("none", "not_stopped")
+    assert _statuses(bq) == [CLOSED, ("open", None, None)]
+    (issue,) = list_issues(client)
+    assert (issue.issue_id, issue.status) == (april, "open")
+    assert issue.reopened_count == 1
+
+  def test_it_closes_again_after_a_second_fix(self, bq, client, april):
+    _stopped(client)
+    _update(client, april)
+    _fails(client, "back")
+    _update(client, april)
+    second = DEPLOYED + timedelta(days=5)
+    _fix(client, april, deployment="may", deployed_at=second)
+    _record(client, [_check(f"l{i}", ended=second + HOUR) for i in range(80)])
+    found = _update(client, april, "may")
+    assert (found.action, found.applied) == ("close", True)
+    assert _statuses(bq) == [
+        CLOSED,
+        ("open", None, None),
+        ("resolved", "production_check", "may"),
+    ]
+    (row,) = _summary(bq)
+    assert (row["status"], row["reopened_count"]) == ("resolved", 1)
+    # The failure between the two fixes is not newer than the second one, for
+    # the first deployment either.
+    for deployment in ("april", "may"):
+      assert _update(client, april, deployment).action == "none"
+
+  def test_closed_by_a_check_or_by_a_person(self, bq, client, april):
+    search = create_issue(client, SEARCH)
+    create_issue(client, dataclasses.replace(FETCH, tool="open"))
+    _stopped(client)
+    _update(client, april)
+    set_issue_status(
+        client, search, "resolved", reason="Gone.", decided_by="person"
+    )
+    listed = {i.issue_id: i.resolved_by for i in list_issues(client)}
+    assert listed.pop(april) == "production_check"
+    assert listed.pop(search) == "person"
+    assert list(listed.values()) == [None]
+    found = bq.db.execute(
+        "SELECT resolved_by, COUNT(*) FROM"
+        " `test-project.analytics.agent_issues_summary`"
+        " WHERE status = 'resolved' GROUP BY resolved_by ORDER BY resolved_by"
+    )
+    assert [tuple(row) for row in found] == [
+        ("person", 1),
+        ("production_check", 1),
+    ]
+
+
+class TestUpdateIssue:
+
+  def test_the_event_holds_the_check(self, bq, client, april):
+    _stopped(client)
+    found = _update(client, april)
+    (event,) = [e for e in _events(bq) if e["event_type"] == "status"]
+    assert event["reason"] == found.reason
+    assert event["reason"].splitlines() == [
+        "stopped",
+        "Fix 'april', deployed 2026-03-31T12:00:00+00:00",
+        "Before: 5 of 20 checked sessions (25.0%)",
+        "After: 0 of 20 checked sessions (0.0%)",
+        "Sessions needed after the fix: 20",
+        "Stopped after a fix does not mean stopped by it.",
+        "Compared with the sessions since 2026-03-03T12:00:00+00:00",
+    ]
+    # It is no second fix, and the fix is still the one that was recorded.
+    assert event["deployed_at"] is None
+    assert check_issue(client, april, "april").fix.deployment == "april"
+    _fix(client, april, deployment="april", deployed_at=DEPLOYED)
+    assert len(_events(bq)) == 2
+
+  @pytest.mark.parametrize("status", ["open", "in_progress"])
+  def test_what_it_closes(self, client, april, status):
+    _stopped(client)
+    set_issue_status(client, april, status, reason="a", decided_at=DAY_1)
+    found = _update(client, april)
+    assert (found.status, found.action) == (status, "close")
+
+  @pytest.mark.parametrize("failed", [0, 1])
+  def test_not_an_issue_is_never_changed(self, bq, client, april, failed):
+    _stopped(client)
+    _fails(client, *["back"][:failed])
+    set_issue_status(client, april, "not_an_issue", reason="a")
+    found = _update(client, april)
+    assert (found.action, found.reason) == ("none", "not_an_issue")
+    assert _statuses(bq) == [("not_an_issue", None, None)]
+
+  @pytest.mark.parametrize("count", [0, 19])
+  def test_without_enough_data_it_stays_open(self, bq, client, april, count):
+    _record(client, _baseline(), _run_of("new", count, after=True))
+    found = _update(client, april)
+    assert found.check.answer == "not_enough_data"
+    assert (found.action, found.reason) == ("none", "not_stopped")
+    assert _statuses(bq) == []
+
+  @pytest.mark.parametrize(
+      "late, action", [(0, "none"), (1, "reopen")], ids=["at it", "after it"]
+  )
+  def test_closed_by_a_person(self, bq, client, april, late, action):
+    """Failures between the deployment and the decision were known to them."""
+    _stopped(client)
+    _fails(client, "known")
+    closed = DEPLOYED + timedelta(days=3)
+    set_issue_status(
+        client,
+        april,
+        "resolved",
+        reason="Gone.",
+        decided_by="person",
+        decided_at=closed,
+    )
+    _fails(client, "back", failed_at=closed + timedelta(microseconds=late))
+    found = _update(client, april)
+    assert found.action == action
+    if late:
+      assert found.reason == (
+          "Sessions that failed with the issue since the issue was resolved: 1"
+      )
+      assert _status(bq) == "open"
+
+  def test_a_check_recorded_by_hand_names_no_deployment(self, client, april):
+    """Then only its time is known, as for a person."""
+    _stopped(client)
+    _fails(client, "known")
+    set_issue_status(
+        client,
+        april,
+        "resolved",
+        reason="Our own check.",
+        decided_by="production_check",
+        decided_at=DEPLOYED + timedelta(days=3),
+    )
+    assert _update(client, april).action == "none"
+    _fails(client, "back", failed_at=DEPLOYED + timedelta(days=4))
+    assert _update(client, april).action == "reopen"
+
+  def test_a_person_who_opens_it_again_is_not_overruled(
+      self, bq, client, april
+  ):
+    _stopped(client)
+    _update(client, april)
+    set_issue_status(client, april, "in_progress", reason="Seen it again.")
+    found = _update(client, april)
+    assert found.check.answer == "stopped"
+    assert (found.action, found.reason) == ("none", "closed_before")
+    assert _status(bq) == "in_progress"
+    assert _summary(bq)[0]["reopened_count"] == 1
+    # A fix of its own can close it.
+    _fix(client, april, deployment="may", deployed_at=DEPLOYED)
+    assert _update(client, april, "may").action == "close"
+
+  def test_a_failure_whose_check_was_not_recorded(self, client, april):
+    _stopped(client)
+    _update(client, april)
+    record_diagnoses(
+        client, _diagnosed(_run_of("back", 1, "failed_clear", after=True))
+    )
+    assert _update(client, april).action == "reopen"
+
+  @pytest.mark.parametrize(
+      "kind", ["passed", "failed_unclear", "excluded", "not_finished"]
+  )
+  def test_what_is_no_confirmed_failure(self, client, april, kind):
+    _stopped(client)
+    _update(client, april)
+    _record(client, _run_of("more", 3, kind, after=True))
+    assert _update(client, april).action == "none"
+
+  def test_other_issues_are_left_alone(self, client, april):
+    other = create_issue(client, SEARCH)
+    _fix(client, other, deployment="april", deployed_at=DEPLOYED)
+    _stopped(client)
+    _update(client, april)
+    search = _session("s", tool="search", failed_at=DEPLOYED + HOUR)
+    record_diagnoses(client, [search])
+    assert _update(client, april).action == "none"
+    statuses = {i.issue_id: i.status for i in list_issues(client)}
+    assert statuses == {april: "resolved", other: "open"}
+
+  def test_one_deployment_can_close_two_issues(self, client, april):
+    other = create_issue(client, SEARCH)
+    _fix(client, other, deployment="april", deployed_at=DEPLOYED)
+    _stopped(client)
+    ended = DEPLOYED - HOUR
+    _record(client, [_check("s", "failed_clear", tool="search", ended=ended)])
+    _record(client, _run_of("more", 80, after=True))
+    assert _update(client, april).action == "close"
+    assert _update(client, other).action == "close"
+
+  @pytest.mark.parametrize("closed", [False, True], ids=["close", "reopen"])
+  def test_a_decision_made_during_the_check(self, bq, client, april, closed):
+    _stopped(client)
+    if closed:
+      _update(client, april)
+      _fails(client, "back")
+    count = len(_events(bq))
+
+    def decide_first(sql):
+      if _is_event_insert(sql):
+        bq.before = lambda sql: None
+        set_issue_status(client, april, "not_an_issue", reason="A test site.")
+
+    bq.before = decide_first
+    with pytest.raises(RuntimeError, match="changed while it was checked"):
+      _update(client, april)
+    assert len(_events(bq)) == count + 1
+    assert _status(bq) == "not_an_issue"
+
+  def test_no_count_is_not_taken_for_a_change(self, bq, client, april):
+    _stopped(client)
+    _affected(bq, None)
+    assert _update(client, april).applied
+    assert _statuses(bq) == [CLOSED]
+
+  def test_two_calls_at_once_count_as_one(self, bq, client, april):
+    """Both can store a row, and then each event is there twice."""
+    table = "`test-project.analytics.agent_issue_events`"
+    _stopped(client)
+    for step in range(2):
+      _update(client, april)
+      bq.db.execute(
+          f"INSERT INTO {table} SELECT 'x' || event_id, issue_id, event_type,"
+          " status, reason, decided_by, person_name, decided_at + 1,"
+          " change_url, deployment, deployed_at, agent_version, created_at"
+          f" FROM {table} WHERE event_type = 'status'"
+          " ORDER BY decided_at DESC LIMIT 1"
+      )
+      _fails(client, "back")
+    assert [s for s, _, _ in _statuses(bq)] == ["resolved"] * 2 + ["open"] * 2
+    (issue,) = list_issues(client)
+    assert (issue.status, issue.reopened_count) == ("open", 1)
+    assert _update(client, april).action == "none"
+
+  def test_a_clock_that_is_behind(self, bq, client, april, monkeypatch):
+    """The event must still be the latest, or every call would write one."""
+    _stopped(client)
+    ahead = datetime.now(timezone.utc)
+    set_issue_status(client, april, "in_progress", reason="a", decided_at=ahead)
+    _stop_clock(monkeypatch, ahead - timedelta(minutes=5))
+    _update(client, april)
+    assert _status(bq) == "resolved"
+    assert _update(client, april).action == "none"
+    assert len(_statuses(bq)) == 2
+
+  def test_the_baseline_days_reach_the_check(self, client, april):
+    _stopped(client)
+    found = update_issue_from_check(client, april, "april", baseline_days=3)
+    assert found.check.baseline_start == DEPLOYED - timedelta(days=3)
+
+  def test_the_summary_says_what_changes(self, client, april):
+    _stopped(client)
+    would = update_issue_from_check(client, april, "april")
+    did = _update(client, april)
+    nothing = _update(client, april)
+    assert [f.summary().splitlines()[0] for f in (would, did, nothing)] == [
+        "Would change the status from open to resolved",
+        "Changed the status from open to resolved",
+        "Nothing to do: the issue is resolved (no_new_failure)",
+    ]
+    assert did.summary().endswith("\n" + did.check.summary())
+    _fails(client, "back")
+    assert (
+        _update(client, april)
+        .summary()
+        .startswith(
+            "Changed the status from resolved to open\nstill_happening\n"
+        )
+    )
+
+  @pytest.mark.parametrize(
+      "changes, error, message",
+      [
+          ({"apply": 1}, TypeError, "apply must be"),
+          ({"issue_id": " "}, ValueError, "issue_id must be"),
+          ({"deployment": ""}, ValueError, "deployment must be"),
+          ({"deployment": "june"}, ValueError, "has no fix"),
+          ({"baseline_days": 0}, ValueError, "baseline_days"),
+      ],
+  )
+  def test_what_is_refused(self, bq, client, april, changes, error, message):
+    _stopped(client)
+    given = {"issue_id": april, "deployment": "april", "apply": True}
+    with pytest.raises(error, match=message):
+      update_issue_from_check(client, **(given | changes))
+    assert _statuses(bq) == []
+
+  def test_case_is_never_ignored(self, bq, client):
+    bq.default_collation = "COLLATE NOCASE"
+    fetch = create_issue(client, FETCH)
+    for name in ("april", "APRIL"):
+      _fix(client, fetch, deployment=name, deployed_at=DEPLOYED)
+    _stopped(client)
+    _update(client, fetch)
+    set_issue_status(client, fetch, "open", reason="a")
+    assert _update(client, fetch).reason == "closed_before"
+    assert _update(client, fetch, "APRIL").action == "close"
+
+  def test_the_guide(self, bq, client, april, capsys):
+    """Its example only looks first, and then closes the issue."""
+    guide = pathlib.Path(__file__).parents[1] / "docs/failure_diagnosis.md"
+    text = guide.read_text(encoding="utf-8")
+    section = text.split("## Close and reopen an issue from a check\n")[1]
+    section = section.split("\n## ")[0]
+    (code,) = re.findall(r"```python\n(.*?)```", section, re.S)
+    name = "support-2026-03-02"
+    _fix(client, april, deployment=name, deployed_at=DEPLOYED)
+    _stopped(client)
+    look, close = code.split("  # this has written nothing\n")
+    given = {"client": client, "issue_id": april}
+    exec(look, given)
+    printed = capsys.readouterr().out
+    assert printed.startswith("Would change the status from open to resolved")
+    assert _statuses(bq) == []
+    exec(close, given)
+    assert _statuses(bq) == [("resolved", "production_check", name)]
