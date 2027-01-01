@@ -600,7 +600,7 @@ answer that applies:
 | `no_baseline` | no session was checked before, or none had the issue | record older sessions and their missing diagnoses, or raise `baseline_days` |
 | `too_few_sessions` | fewer than `sessions_needed` were checked since | wait, or check more sessions |
 | `checks_not_finished` | a session that failed since is `not_finished` | run its check again and record it |
-| `diagnoses_not_recorded` | a session is `failed_clear` since, and no `matchable` diagnosis belongs to the check that counts | record the diagnosis |
+| `diagnoses_not_recorded` | a session is `failed_clear` since, and no `matchable` diagnosis belongs to the check that counts | record the diagnosis; if another judge or other categories made it, record a check with it too |
 | `checks_changed` | a column in `changed` has more than one value | check the older sessions again with the new version |
 
 In this made-up example, 5 of 100 sessions had the issue before the fix:
@@ -641,7 +641,11 @@ Stopped after a fix does not mean stopped by it.
   fail: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`. Its
   older rows have no value there. They still count in the list of issues, but
   belong to no check, so their sessions are in `undiagnosed_sessions` until you
-  record the diagnoses again. The views `agent_issues_summary` and
+  record the diagnoses again. Record all of them again, not only those of the
+  issue that was fixed: otherwise the other failures stay out of the earlier
+  rate, which comes out too high, and `sessions_needed` too low. An older row
+  that was diagnosed after its session passed a check counts as a failure
+  without a check. The views `agent_issues_summary` and
   `agent_checked_sessions` keep their old order until you drop them. They are
   made again with the next record.
 - **What is left out.** Sessions that are `failed_unclear`, `not_finished` or

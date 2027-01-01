@@ -16,6 +16,7 @@
 
 import ast
 import dataclasses
+from datetime import timedelta
 import importlib.util
 from itertools import combinations
 from pathlib import Path
@@ -412,10 +413,17 @@ def test_documented_query_exports_the_issues(bq, client, scores):  # noqa: F811
       "INSERT INTO `test-project.analytics.agent_issues`"
       " SELECT * FROM `test-project.analytics.agent_issues`"
   )
-  # s1 again, as waiting: the newest diagnosis counts.
+  # s1 again, as waiting: the newest diagnosis counts. For s5 the newest one saw
+  # less of the session, as when the shorter of two batches ends last.
   later = DAY_1.replace(day=2)
   record_diagnoses(
-      client, [_session("s1", judge=no_answer, diagnosed_at=later)]
+      client,
+      [
+          _session("s1", judge=no_answer, diagnosed_at=later),
+          _session(
+              "s5", failed_at=DAY_1 - timedelta(hours=1), diagnosed_at=later
+          ),
+      ],
   )
 
   rows = [dict(row) for row in bq.db.execute(sql)]
