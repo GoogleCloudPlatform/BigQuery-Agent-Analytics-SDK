@@ -14,10 +14,23 @@
 
 """Tests for the SDK feedback module."""
 
+import asyncio
+import contextlib
+import json
+import sqlite3
+from unittest.mock import MagicMock
+
 import pytest
 
+from bigquery_agent_analytics.feedback import _AI_EMBED_SEMANTIC_DRIFT_QUERY
 from bigquery_agent_analytics.feedback import _AI_GENERATE_SEMANTIC_GROUPING_QUERY
+from bigquery_agent_analytics.feedback import _FREQUENTLY_ASKED_QUERY
+from bigquery_agent_analytics.feedback import _FREQUENTLY_UNANSWERED_QUERY
+from bigquery_agent_analytics.feedback import _LEGACY_SEMANTIC_DRIFT_QUERY
+from bigquery_agent_analytics.feedback import _LEGACY_SEMANTIC_GROUPING_QUERY
+from bigquery_agent_analytics.feedback import _PRODUCTION_QUESTIONS_QUERY
 from bigquery_agent_analytics.feedback import AnalysisConfig
+from bigquery_agent_analytics.feedback import compute_drift
 from bigquery_agent_analytics.feedback import DriftReport
 from bigquery_agent_analytics.feedback import QuestionCategory
 from bigquery_agent_analytics.feedback import QuestionDistribution
@@ -165,3 +178,109 @@ class TestAIGenerateSemanticGroupingQuery:
 
   def test_does_not_contain_ml_generate_text(self):
     assert "ML.GENERATE_TEXT" not in _AI_GENERATE_SEMANTIC_GROUPING_QUERY
+
+
+class TestLimitKeepsTheLatestQuestions:
+  """``limit`` keeps the most recent questions, the same ones on every run."""
+
+  @pytest.mark.parametrize(
+      "query",
+      [
+          _PRODUCTION_QUESTIONS_QUERY,
+          _AI_EMBED_SEMANTIC_DRIFT_QUERY,
+          _LEGACY_SEMANTIC_DRIFT_QUERY,
+          _AI_GENERATE_SEMANTIC_GROUPING_QUERY,
+          _LEGACY_SEMANTIC_GROUPING_QUERY,
+      ],
+      ids=[
+          "production_questions",
+          "ai_embed_drift",
+          "ml_generate_embedding_drift",
+          "ai_generate_grouping",
+          "ml_generate_text_grouping",
+      ],
+  )
+  def test_latest_first_with_fixed_tiebreakers(self, query):
+    before_limit, _ = query.split("LIMIT @trace_limit")
+    assert before_limit.rstrip().endswith(
+        "ORDER BY timestamp DESC, session_id, question"
+    )
+
+  def test_ai_embed_runs_on_the_limited_rows(self):
+    # The sort needs every matching row; the embedding call must not.
+    production = _AI_EMBED_SEMANTIC_DRIFT_QUERY.split("production AS (")[1]
+    assert "FROM (" in production
+    embed, limited = production.split("FROM (", 1)
+    assert "AI.EMBED(" in embed
+    assert "AI.EMBED(" not in limited
+    assert "LIMIT @trace_limit" in limited
+
+  def test_drift_compares_the_latest_questions(self):
+    with contextlib.closing(
+        sqlite3.connect(":memory:", check_same_thread=False)
+    ) as db:
+      db.row_factory = sqlite3.Row
+      db.create_function(
+          "JSON_EXTRACT_SCALAR",
+          2,
+          lambda doc, path: json.loads(doc).get(path.removeprefix("$.")),
+      )
+      db.execute(
+          "CREATE TABLE `p.d.agent_events`"
+          " (session_id, event_type, content, timestamp)"
+      )
+      db.execute("CREATE TABLE `p.d.golden` (question)")
+      db.execute("INSERT INTO `p.d.golden` VALUES ('newest')")
+      db.executemany(
+          "INSERT INTO `p.d.agent_events`"
+          " VALUES (?, 'USER_MESSAGE_RECEIVED', ?, ?)",
+          [
+              ("s1", json.dumps({"text_summary": "oldest"}), 1),
+              # Same timestamp: session_id, then the text, decides which one
+              # is kept.
+              ("s4", json.dumps({"text_summary": "tie, dropped"}), 2),
+              ("s3", json.dumps({"text_summary": "tie, same session"}), 2),
+              ("s3", json.dumps({"text_summary": "tie, kept"}), 2),
+              ("s2", json.dumps({"text_summary": "newest"}), 3),
+          ],
+      )
+
+      def query(sql, job_config=None):
+        job = MagicMock()
+        params = {"trace_limit": 2} if "@trace_limit" in sql else {}
+        job.result.return_value = [dict(r) for r in db.execute(sql, params)]
+        return job
+
+      report = asyncio.run(
+          compute_drift(
+              bq_client=MagicMock(query=query),
+              project_id="p",
+              dataset_id="d",
+              table_id="agent_events",
+              golden_table="golden",
+              where_clause="1=1",
+              query_params=[],
+          )
+      )
+
+    assert report.covered_questions == ["newest"]
+    assert report.new_questions == ["tie, kept"]
+
+
+class TestTopKKeepsTheSameQuestions:
+  """Questions with the same count make the ``top_k`` cut in a fixed order."""
+
+  @pytest.mark.parametrize(
+      "query, order_by",
+      [
+          (_FREQUENTLY_ASKED_QUERY, "ORDER BY frequency DESC, question"),
+          (
+              _FREQUENTLY_UNANSWERED_QUERY,
+              "ORDER BY frequency DESC, u.question",
+          ),
+      ],
+      ids=["frequently_asked", "frequently_unanswered"],
+  )
+  def test_question_text_breaks_ties(self, query, order_by):
+    before_limit, _ = query.split("LIMIT @top_k")
+    assert before_limit.rstrip().endswith(order_by)
