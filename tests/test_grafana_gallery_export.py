@@ -587,10 +587,14 @@ def test_runtime_datasource_refs_allow_text_panel_without_datasource():
     "dashboard", [DASHBOARD, GALLERY], ids=["source", "gallery"]
 )
 @pytest.mark.parametrize(
-    "kind", [None, "wrong", 42], ids=["missing", "wrong", "int"]
-)
-@pytest.mark.parametrize(
-    "uid", DATASOURCE_TYPES, ids=["bigquery", "dashboard", "grafana"]
+    "uid, kind",
+    [
+        (uid, kind)
+        for uid, expected in DATASOURCE_TYPES.items()
+        # The types of the other uids are valid names, but wrong for this uid.
+        for kind in (None, "wrong", 42, *DATASOURCE_TYPES.values())
+        if kind != expected
+    ],
 )
 def test_runtime_datasource_refs_reject_invalid_type(dashboard, kind, uid):
   dashboard = copy.deepcopy(dashboard)

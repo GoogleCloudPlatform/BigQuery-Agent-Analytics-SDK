@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check whether a fixed issue has stopped in production (#1006)** —
+  `issue_store.check_issue()` compares the checked sessions before a deployment
+  with those since, and answers `still_happening`, `not_enough_data` or
+  `stopped`. It shows both rates, how many sessions are needed at the earlier
+  rate, and the sessions that say nothing certain. An unfinished check, a
+  diagnosis that was not recorded or a changed judge never counts as good news.
+  It only reads. See `docs/failure_diagnosis.md`.
+  An `agent_issue_evidence` table made from `main` before this needs a new
+  column once: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`.
+  Its older rows belong to no check until their diagnoses are recorded again.
+  Existing `agent_issues_summary` and `agent_checked_sessions` views keep their
+  old order until you drop them. The next record makes them again.
+
 - **Every other issue before and after a fix (#1007)** —
   `issue_store.issues_after_fix()` compares the share of checked sessions that
   each issue of an agent affects in two equal periods around a deployment. The
@@ -43,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
   `excluded` or `not_finished`, with the time of the session and the versions
   of the check. The view `agent_checked_sessions` counts each session once, by
-  its newest result, so running the check again after a judge outage repairs
+  the check that saw the most of it and, of those, the newest, so running the
+  check again after a judge outage repairs
   the record. A failed session without a finished judge is `not_finished`,
   never `passed`. See `docs/failure_diagnosis.md`.
 
@@ -137,6 +151,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fence inside a multiline string no longer cuts a fenced JSON reply
+  short (#1201)** — in a reply that starts with a fence, such as
+  ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
+  `strip_markdown_fences` reads strings only within a line, so it took the
+  fence inside the note for the closing one and the array looked cut off.
+  `_parse_json_from_text` now reads such a reply again with strings running
+  across lines, and uses that reading only when it is one complete JSON
+  value, so the reply gives what the same JSON gives without the fences.
+  A reply cut off inside a string still returns `None`.
+- **The batch LLM judge says why a session was left unscored (#1201)** — On
+  the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
+  now gives the feedback "Invalid judge score for <criterion>: expected a
+  number from 0 to 10, got <value>.", the Gemini API judge's message plus the
+  value, followed by the judge's justification. Before, the feedback held only
+  the justification, often empty. A justification that is a list or an object
+  is written as JSON instead of a Python repr. After the replies for every
+  criterion are merged, a session left without a score for some criteria lists
+  them in `SessionScore.details["unscored_criteria"]`, on the `AI.GENERATE`
+  path too, and the debug log names them. A reply that isn't a JSON object,
+  including a list around a score object such as `[{"correctness": 9}]`, is
+  still left unscored, as the Gemini API judge leaves it, with the reply as the
+  feedback. Scores and pass results are unchanged.
 - **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
   When an LLM judge's reply has no readable score for a criterion,
   `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
@@ -157,8 +193,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects the raw newline and decoding stopped there instead of at the cut.
   `_parse_json_from_text` now reads through raw control characters when
   checking whether an array was cut off, so these replies return `None` too.
-  A complete array with a raw newline is read as before. A fenced reply after
-  prose also no longer decodes each failed bracket twice.
+  A complete array with a raw newline is read as before, unless reading
+  through it reaches an integer past Python's digit limit or nesting too
+  deep to decode, which now returns `None` too. A fenced reply after prose
+  also no longer decodes each failed bracket twice.
 - **`Client.evaluate` reads the most recent sessions (#55)** — with more
   sessions than `limit` (100 by default), the `SystemEvaluator` query and the
   `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an
