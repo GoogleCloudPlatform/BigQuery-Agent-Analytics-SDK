@@ -309,6 +309,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same rule as `LLMAsJudge`, with the same limits and the same handling of
   credential requests, and also reads `LLM_RESPONSE`, `AGENT_RESPONSE`,
   `A2A_INTERACTION` and `TOOL_ERROR` rows. Its prompts get longer too.
+- **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
+  `bq-agent-sdk distribution` in the `frequently_asked` and
+  `frequently_unanswered` modes added up only the `top_k` questions they
+  returned (20 by default), so `total_questions` was too low and every
+  `percentage` too high when there were more. Both now count every question
+  that matches the filters. The same applies when semantic grouping falls back
+  to `frequently_asked`.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
