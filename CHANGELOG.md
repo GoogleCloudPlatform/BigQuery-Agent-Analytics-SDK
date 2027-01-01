@@ -352,6 +352,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no scores. On an events table without the `attributes` column
   (`payload_column_denylist=["attributes"]`), a credential request can't be
   told from other tool events, so they all show only the tool's name.
+  Callers now also need read access to the `attributes` and `error_message`
+  columns: if a policy tag denies either one, `evaluate_recent_sessions` logs
+  the error and returns no scores.
 - **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
   `bq-agent-sdk distribution` in the `frequently_asked` and
   `frequently_unanswered` modes added up only the `top_k` questions they
