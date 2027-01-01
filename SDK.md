@@ -533,6 +533,16 @@ alternate paths recognized by the separate input and output counters.
 `thoughts_token_count` field, so do not treat it as provider invoice
 reconciliation when thinking tokens are present.
 
+The metric details include a `cost_state`. When a count is missing, it is
+`missing_token_counts`: the observed cost is `None`, and `known_cost_usd`
+holds the part that is known. The session fails if that part is already over
+the budget. Otherwise it passes by default; set
+`fail_on_missing_telemetry=True` to make it fail. Only the Python API has
+this option so far. `no_model_calls` means that both counts are missing and
+no `LLM_REQUEST` events were found, and the cost is $0. It does not prove
+that no model ran: a setup that filters those events out looks the same.
+Negative, boolean and non-finite counts fail as `invalid_telemetry`.
+
 `context_cache_hit_rate()` requires source telemetry that includes
 Gemini `usage_metadata.cached_content_token_count`. Older plugin data
 may not contain that field. When cache telemetry is absent, the

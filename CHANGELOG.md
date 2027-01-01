@@ -165,6 +165,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the last user message of a past session had no response,
   `BigQuerySessionMemory.get_recent_context()` paired it with the response to
   an earlier message. `agent_response` is now `None` for that episode.
+- **`cost_per_session()` no longer reads a missing token count as $0 (#1014)** —
+  a session whose model calls had no token counts got an estimated cost of $0,
+  passed, and looked like the cheapest one. Its observed cost is now `None`.
+  The metric details have a `cost_state` (`estimated`, `missing_token_counts`,
+  `no_model_calls` or `invalid_telemetry`). For `missing_token_counts` they also
+  name the missing counts and give the known part of the cost as
+  `known_cost_usd`. Such a session still fails when the known part is over the
+  budget and otherwise passes, unless the new `fail_on_missing_telemetry=True`
+  is set. `bq-agent-sdk evaluate` prints the state, and the known cost if there
+  is one, on its failure lines. Negative token counts, which passed before, now
+  fail. So does a negative, boolean or non-finite `llm_calls`, which was not
+  read before.
 - **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
   `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
   function and its CLI. Both now use the deployed job's default. Standard
@@ -307,6 +319,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   200,000. Credential requests, including the `TOOL_PAUSED` row that ADK logs
   with each one, show only the tool's name. Judge prompts get longer, so token
   use rises with the size of the tool results.
+- **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
+  `bq-agent-sdk distribution` in the `frequently_asked` and
+  `frequently_unanswered` modes added up only the `top_k` questions they
+  returned (20 by default), so `total_questions` was too low and every
+  `percentage` too high when there were more. Both now count every question
+  that matches the filters. The same applies when semantic grouping falls back
+  to `frequently_asked`.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
@@ -331,14 +350,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `threshold=0.0` such a session passed. That criterion is now left out of
   `scores` and fails the session at any threshold, as on the
   `ML.GENERATE_TEXT` path (`AI.GENERATE` also leaves a reply with no score
-  unscored, but clamps a score outside 0-10 into range); the reply is still
-  its feedback, and report
+  unscored, but clamps a score outside 0-10 into range); its feedback is the
+  reply or a message saying why the score was rejected, and report
   averages no longer include those synthetic `0.0`s. A judge call that
   raises (an API error, a timeout, or `google-genai` not installed) is still
   recorded as a `0.0` score, so strict mode doesn't count it as a parse
   error, but it now fails at any threshold too. An exception with no message
   uses its type name as feedback. An `AggregateGrader` LLM grader still
-  counts an unscored criterion as `0.0` when it averages the judge's scores.
+  counts an unscored criterion as `0.0` when it averages the scores of a
+  failed session; a passing session's scores are used as reported, so an
+  `LLMAsJudge` subclass that reports its own score names keeps them.
 
 - **Blank trace event types and empty correlation IDs (#1251, #1253)** —
   `Span.from_bigquery_row()` and `TraceEvent.from_bigquery_row()` read empty
@@ -562,8 +583,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1193)** — a key such as `EvalCategory.CAPABILITY` showed as
   `capability` in the header of a list-of-dicts table but as
   `EvalCategory.CAPABILITY` in a flat dict table. Both now show
-  `capability`. `StrEnum` keys already showed their value in both, and a
-  plain `Enum` key still shows as `Class.NAME`.
+  `capability`. The same goes for any `str` subclass with its own
+  `__str__`: both tables show its underlying string. `StrEnum` keys already
+  showed their value in both, and a plain `Enum` key still shows as
+  `Class.NAME`.
 
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which

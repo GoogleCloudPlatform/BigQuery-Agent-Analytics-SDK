@@ -486,7 +486,13 @@ alternate paths recognized by the separate input and output counters.
 
 `cost_per_session()` does not consume a separate `thoughts_token_count` field;
 it remains an estimate over the extracted input and output counts and the
-caller-supplied rates.
+caller-supplied rates. When a count is missing, the session reports
+`cost_state="missing_token_counts"`, no observed cost, and the known part as
+`known_cost_usd`. It fails if the known part exceeds the budget and otherwise
+passes by default unless `fail_on_missing_telemetry=True` is set.
+`cost_state="no_model_calls"` only means that both counts are missing and no
+`LLM_REQUEST` events were found. A setup that filters those events out looks
+the same.
 
 `context_cache_hit_rate()` treats missing cache telemetry as unknown,
 not as a cache miss. Older plugin rows without
