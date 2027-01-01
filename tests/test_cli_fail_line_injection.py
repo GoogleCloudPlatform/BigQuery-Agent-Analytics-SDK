@@ -606,7 +606,7 @@ def test_judge_warning_is_escaped_when_logged(caplog):
 
 
 def _llm_response_row(session_id):
-  """A trace-listing row for an LLM_RESPONSE event whose response is a number.
+  """A trace-listing row for an LLM_RESPONSE event whose text is a number.
 
   Judging the trace fails: ``Span.summary`` calls ``len()`` on the number.
   """
@@ -620,7 +620,7 @@ def _llm_response_row(session_id):
       "trace_id": "trace-1",
       "span_id": "span-1",
       "parent_span_id": None,
-      "content": {"response": 7},
+      "content": {"text": 7},
       "content_parts": [],
       "attributes": {"root_agent_name": "root_agent", "experiment_id": "job-1"},
       "latency_ms": None,
