@@ -89,12 +89,14 @@ _QUOTED_FRACTION = re.compile(
 _BEFORE_LIST = re.compile(rf"(?:^|\s){_PREFIX}$")
 # A word that a string can follow, as in r".75", IN'total' or NUMERIC".75".
 _KEYWORDS = (
-    "all and any between case contains distinct else escape except from glob "
-    "having ilike intersect into like limit not over print qualify regexp "
-    "return rlike select set some then union using values when where with "
-    "yield bigdecimal bignumeric bytes date datetime decimal double float "
-    "float64 int64 integer interval json jsonb money numeric range real "
-    "string time timestamp timestamptz"
+    "all and any assert await between case contains del distinct elif else "
+    "escape except from glob having ilike intersect into like limit not over "
+    "print qualify raise regexp return rlike select set some then union using "
+    "values when where while with yield "
+    "array bigdecimal bignumeric bool boolean bytes char date datetime decimal "
+    "double float float64 geography int64 integer interval json jsonb money "
+    "numeric range real string struct text time timestamp timestamptz timetz "
+    "uuid varchar"
 )
 _STRING_WORD = rf"(?:[a-z]{{1,2}}|{_KEYWORDS.replace(' ', '|')})"
 _ENDS_STRING_WORD = re.compile(rf"(?<!\w){_STRING_WORD}$")
@@ -102,10 +104,14 @@ _ENDS_STRING_WORD = re.compile(rf"(?<!\w){_STRING_WORD}$")
 _OPERATOR = re.compile(r"[=<>%|;*+]")
 # An apostrophe in prose, as in didn't or O'Brien. Any other quote can
 # delimit a string, as in IN's='.500' or L'key:'.500'.
+_WORD_END = r"(?:[\s.,;!?)\"”]|$)"
 _APOSTROPHE = re.compile(
-    rf"(?<!\w)((?:(?!{_STRING_WORD}['’])[^\W\d_]+|i|he|it|we)"
-    r"(?=['’](?:[dmst]|ll|re|ve)(?:[\s.,;!?)\"”]|$))|"
-    r"o(?=['’][^\W\d_]{2,}(?:['’]s)?(?:[\s.,;!?)\"”]|$)))['’]"
+    rf"(?<!\w)((?!{_STRING_WORD}['’])[^\W\d_]+"
+    rf"(?=['’](?:[dmst]|ll|re|ve){_WORD_END})"
+    rf"|i(?=['’](?:[dm]|ll|ve){_WORD_END})"
+    rf"|(?:he|it)(?=['’](?:[ds]|ll){_WORD_END})"
+    rf"|we(?=['’](?:d|ll|re|ve){_WORD_END})"
+    rf"|o(?=['’][^\W\d_]{{2,}}(?:['’]s)?{_WORD_END}))['’]"
 )
 # An apostrophe before a space cannot open a string, as in the users' files.
 _TRAILING_APOSTROPHE = re.compile(r"['’](?=\s)")
@@ -461,8 +467,17 @@ def _quote_readings(text: str) -> dict[int, tuple[str, ...]]:
           and (text[start + 1].isalnum() or text[end - 1].isalnum())
       ):
         unclear[style].add(start)
-    for start, end in pairs:
+    # Pairs close inside out. Walk back from the right so an unclear
+    # enclosing pair also covers its contents, whatever their quote style.
+    boundary = cell.end()
+    for start, end in reversed(pairs):
       marks = unclear[_STYLE[text[end]]]
+      if start > boundary:
+        # In log='x=".75"' both strings start at explicit assignments.
+        if not boundary or text[boundary - 1] != "=" or text[start - 1] != "=":
+          continue
+      elif marks:
+        boundary = start
       # Another pair of this style can shift the quotes, before or after it.
       if not marks <= {start}:
         continue
@@ -621,27 +636,61 @@ def _has_spaced_header(text: str) -> bool:
 
 
 def _splits_amount(cell: str) -> bool:
-  """Whether the next cell can continue an amount, as in Total €5 or Rs.5."""
-  # A bare number such as 101 or - 101 can be a field of its own.
-  cell = cell.strip().lstrip("- ")
+  """Whether the last digits follow a currency prefix, as in Rs.5 or USD5."""
+  cell = cell.rstrip()
   before = cell.rstrip(string.digits)
-  return before != cell and (
-      bool(re.search(r"\s|[^\W\d_]\.$", before))
-      or any(unicodedata.category(char) == "Sc" for char in before)
+  if before == cell:
+    return False
+  prefix = before.rstrip().rstrip("+-−").rstrip()
+  return bool(prefix) and (
+      unicodedata.category(prefix[-1]) == "Sc"
+      or bool(re.search(r"[^\W\d_]\.$|(?<!\w)[A-Z]{3}$", before))
   )
 
 
-def _join_prose(row: list[str]) -> list[str]:
-  """Rejoin an amount in prose, as in "Total €5,000" below Paris, France."""
+def _join_prose(row: list[str], width: int) -> list[str]:
+  """Join the groups of an unquoted price, reserving fields for its siblings."""
   cells: list[list[str]] = []
+  extra = len(row) - width
   joining = False
-  for cell in row:
-    if joining and re.match(r"000(?![0-9A-Za-z_])", cell):
-      cells[-1].append(cell)
-    else:
-      cells.append([cell])
-    joining = (joining and cell == "000") or _splits_amount(cell)
+  for i, cell in enumerate(row):
+    if i and re.match(r"[0-9]{3}(?![0-9A-Za-z_])", cell):
+      left = row[i - 1]
+      suffix = cell[3:].strip()
+      last = i == len(row) - 1
+      if extra > 0 and left.isdigit() and suffix:
+        # The currency can follow the price, as in 5,000 USD.
+        joining = (
+            joining
+            or unicodedata.category(suffix[0]) == "Sc"
+            or bool(re.fullmatch(r"[A-Z]{3}", suffix))
+        )
+      if extra > 0 and last and cell.startswith("000"):
+        # A trailing group can complete a label such as "Total 5,000".
+        joining = joining or bool(re.search(r"[^\W\d_]\s+[0-9]+$", left))
+      # A final price can also be prose, as in Paris, France\nTotal €5,250.
+      standalone = (
+          last
+          and len(cells) == 1
+          and (cell.startswith("000") or not suffix or suffix.startswith("."))
+      )
+      if joining and (extra > 0 or standalone or (extra < 0 and last)):
+        cells[-1].append(cell)
+        extra -= 1
+        # Stop before the 101 in $5,000,101,000 under a three-column header.
+        joining = (len(cell) == 3 and extra > 0) or _splits_amount(cell)
+        continue
+    cells.append([cell])
+    joining = _splits_amount(cell)
   return [",".join(parts) for parts in cells]
+
+
+# A measurement, a range or a price can occupy a whole line of prose.
+_PROSE_AMOUNT = re.compile(
+    r"[^,]*[^\W\d_]\s+[0-9]+,000(?:\.[0-9]+)?\s+[^\W\d_]+"  # Measured 5,000 mm
+    r"|[^,]*[0-9](?:,[0-9]{3})*,000-[0-9]+(?:,[0-9]{3})+"  # 1,000-2,500
+    r"|[^,]*[^\d,][0-9]{1,3}(?:,000){2,}"  # Total €5,000,000
+)
 
 
 def _csv_rows(text: str) -> list[list[str]]:
@@ -658,13 +707,27 @@ def _csv_rows(text: str) -> list[list[str]]:
       return []
     table = []
     for row in rows:
-      cells = _join_prose(row) if spaced else row
-      if 1 < len(cells) < len(header) <= len(row):
-        # Some of the joined cells are fields, as in Order 101,000,ok.
-        cells = row
-      elif len(cells) != len(header):
-        # Keep the row together if the header cannot separate it.
-        cells = [",".join(row)]
+      cells = row
+      if spaced or len(row) > len(header):
+        cells = _join_prose(row, len(header))
+      if spaced:
+        line = ",".join(row)
+        if _PROSE_AMOUNT.fullmatch(line) or (
+            len(row) > len(header)
+            and re.fullmatch(r"[0-9]{1,3}(?:,000)+", line)
+        ):
+          cells = [line]
+      elif len(cells) != len(header) and len(row) > 1:
+        # A ragged row can still disclose each field. Keep the complete
+        # reading as well, including a grouped value after a fraction.
+        table.append([_normalized_quote(",".join(row)).casefold()])
+        if (
+            len(header) == 2
+            and len(cells) > 2
+            and _follows_fraction(cells[0], cells[1])
+            and _AMOUNT.fullmatch(",".join(cells[1:]))
+        ):
+          continue
       table.append([_normalized_quote(cell).casefold() for cell in cells])
     return table
   except csv.Error:
@@ -693,14 +756,28 @@ def _add_amounts(
   if spaced or not rows:
     # "Paris, France" can be a header or prose, so read a row like
     # 101,500 below it as one amount and as two fields.
-    names = re.split(r"[\r\n]", text)[0].split(",")
+    # csv.reader can fail on a later, oversized cell. The header can
+    # still contain quoted column names in that case.
+    names = re.split(r"[\r\n]", text, maxsplit=1)[0].split(",")
     split = bool(rows) or (
-        len(names) > 1 and all(n.strip().isidentifier() for n in names)
+        len(names) > 1
+        and all(n.strip().strip('"').isidentifier() for n in names)
     )
+    # The prose pass must not turn the price in a single cell back into
+    # separate fields. Actual fields are still checked below.
+    grouped = {
+        _group_spelling(match[0])
+        for row in rows
+        for cell in row
+        if "," in cell
+        for match in _AMOUNT.finditer(cell)
+        if "," in match[0]
+    }
     for value, group in _amounts(
         _normalized_quote(text).casefold(), private=True, split=split
     ):
-      amounts.setdefault(value, set()).add(group)
+      if group not in grouped:
+        amounts.setdefault(value, set()).add(group)
   for row in rows:
     # Cells can spell a grouped number, as in $1,500 mm.
     line = "\n".join(row)

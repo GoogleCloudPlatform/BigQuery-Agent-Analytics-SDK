@@ -826,6 +826,18 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
             )
             for row in (("Paid $500", text), (text, "Observed 500"))
         ),
+        # A different quote style inside an unclear pair is not independent.
+        *(
+            row
+            for text in (
+                """'key:".500" in x'""",
+                """'the users' and 'key:".500"'""",
+                """'key:".500"'""",
+                "See \"key:'.500' in 6\"",
+                '"pipe 6" and "key:\'.500\'"',
+            )
+            for row in (("Paid $500", text), (text, "Observed 500"))
+        ),
         # The first quote can close a label, so this is not a list.
         ("Paid $500", 'key:".500,600" wide'),
         ("500,600", 'key:".500,600" wide'),
@@ -869,6 +881,10 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 "O'key:'.500'",
                 "O'key='.500'",
                 "O's '.500'",
+                "i's '.500'",
+                "he'm '.500'",
+                "it're '.500'",
+                "we't '.500'",
                 "Field's:'.500'",
                 "Field's='.500'",
                 "col_a's:'.500'",
@@ -953,6 +969,45 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("a, b\n- 101,000", "Order ID 101"),
         ("a, b\n\t101,000", "Order ID 101"),
         ("a, b\n\u00a0101,000", "Order ID 101"),
+        # An unquoted price must not merge the other columns, or absorb
+        # another three-digit field after its last group.
+        *(
+            row
+            for table in (
+                *(
+                    f"order_id, amount, total\n101,000,{price}"
+                    for price in (
+                        "$5,250",
+                        "$1,234.56",
+                        "$1,234,567.89",
+                        "€5,500.00",
+                        "Rs.5,250",
+                        "USD5,000",
+                        "CHF5,000",
+                        "5,000€",
+                        "5,000 USD",
+                    )
+                ),
+                "a, b, c\n$5,250,101,000",
+                "a, b, c\nSKU 101,000,ok",
+                "a, b, c\n$5,000,101,000",
+                "a, b, c\nTotal €5,000,101,000",
+                "a, b\n+ 101,000",
+                "a, b\n− 101,000",
+                "a, b\n-\u00a0101,000",
+                "order_id,amount,total\n101,000,$5,000",
+                "order_id,amount\n101,500,600",
+                '"order_id","amount"\n101,500,600',
+                'order_id,amount,note\n101,500, "ok, fine"',
+                "order_id, code, price\nOrder 101,000,$5,500",
+                "order_id, code, note\nOrder 101,000,Paris, France",
+            )
+            for row in ((table, "Order ID 101"), ("Order ID 101", table))
+        ),
+        ("store, delta\nStore 42,000.50", "In Store 42"),
+        ("store, delta\nStore 42,000.50", "Delta 0.5"),
+        ("In Store 42", "store, delta\nStore 42,000.50"),
+        ("Delta 0.5", "store, delta\nStore 42,000.50"),
         # The columns can be quoted below a header with spaces.
         ('"order_id", amount\n101,500,600', "Order 101"),
         ('"order_id", amount\n101,500,600', "Step 600 failed"),
@@ -1240,6 +1295,27 @@ def test_private_amount_after_punctuation(reference, quote):
         ("0.50", "Expected .5", 'Field "the plan".500'),
         ("Paid 75,500", "Total 75,500", '{"csv": "day,rain\\n.75,500"}'),
         ("$75", "Paid 75.0", '{"note": "ok\\n.75"}'),
+        (
+            "order_id, amount, total\n101,000,€5,250.00",
+            "Order ID 101",
+            "Step 5 failed",
+        ),
+        (
+            "order_id, amount, total\n101,000,5,000 USD",
+            "Order ID 101",
+            "Step 5 failed",
+        ),
+        (
+            "order_id, amount, total\n101,000,USD5,000",
+            "Order ID 101",
+            "Step 5 failed",
+        ),
+        ("Paris, France\nTotal €5,250.00", "Paid 5,250", "Step 5 failed"),
+        (
+            "order, amount, total\nOrder 101,000,$5,000",
+            "Order ID 101",
+            "Step 5 failed",
+        ),
         ("Paris, France\nTotal €5,000.00", "Read 5,000 mm", "Step 5 failed"),
         (
             "\ufeffParis, France\nTotal €5,000.00",
@@ -1345,7 +1421,15 @@ def test_long_grouped_amount_is_joined_once(monkeypatch):
 
 
 @pytest.mark.parametrize("mark", ["", "\ufeff", "\ufeff\ufeff"])
-@pytest.mark.parametrize("header", ["id, amount, note", "id,amount,note"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "id, amount, note",
+        "id,amount,note",
+        '"id", "amount", "note"',
+        '"id","amount","note"',
+    ],
+)
 def test_csv_cell_over_the_parser_limit_is_read_as_text(mark, header):
   reference = f'{mark}{header}\n101,500,"{"x" * 200}"'
   limit = csv.field_size_limit(100)
@@ -1369,7 +1453,8 @@ def test_keyword_before_a_quote_can_introduce_a_fraction():
       regexp return rlike select set some then union using values when where
       with yield bigdecimal bignumeric bytes date datetime decimal double float
       float64 int64 integer interval json jsonb money numeric range real string
-      time timestamp timestamptz
+      time timestamp timestamptz assert raise elif while await del bool boolean
+      geography struct array varchar char text uuid timetz
   """
   for keyword in keywords.split():
     for reference, title in (
