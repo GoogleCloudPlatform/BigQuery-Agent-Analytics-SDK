@@ -454,20 +454,81 @@ _JUDGE_FINAL_RESPONSES = _final_response_sql(
     "`{project}.{dataset}.{table}`", "{where}"
 )
 
-_AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE = (
+# Limits on the judge's transcript, the same as ``dossier_from_events`` uses for
+# one tool result and for the whole text.
+_JUDGE_MAX_JSON_CHARS = 8000
+_JUDGE_MAX_TRACE_CHARS = 200_000
+_JUDGE_CUT_MARKER = " ... [truncated]"
+
+# A request for credentials can hold tokens or authorization codes, so the judge
+# only gets the name of the tool that asked. ADK also logs the request as a
+# TOOL_PAUSED row with the same content, which the pause kind and ADK's own tool
+# name identify.
+_JUDGE_CREDENTIAL_EVENTS = (
+    "HITL_CREDENTIAL_REQUEST",
+    "HITL_CREDENTIAL_REQUEST_COMPLETED",
+)
+_JUDGE_CREDENTIAL_PAUSE_KIND = "hitl_credential"
+_JUDGE_CREDENTIAL_TOOL = "adk_request_credential"
+
+
+def _judge_cut_sql(expression: str, limit: int) -> str:
+  """SQL for *expression*, cut to *limit* characters with a marker."""
+  return (
+      f"CASE WHEN LENGTH({expression}) > {limit}"
+      f" THEN CONCAT(SUBSTR({expression}, 1, {limit}), '{_JUDGE_CUT_MARKER}')"
+      f" ELSE {expression} END"
+  )
+
+
+# One event's text in the judge's transcript: the message, the model's or a
+# remote agent's reply, or a tool event's name, arguments and result as JSON,
+# then the error if there is one. ``client._judge_event_text`` is the same rule
+# in Python for the Gemini API judge.
+_JUDGE_EVENT_TEXT_SQL = f"""\
+CASE
+          WHEN event_type IN {_JUDGE_CREDENTIAL_EVENTS}
+            OR JSON_VALUE(attributes, '$.adk.pause_kind')
+              = '{_JUDGE_CREDENTIAL_PAUSE_KIND}'
+            OR JSON_VALUE(content, '$.tool') = '{_JUDGE_CREDENTIAL_TOOL}'
+            THEN COALESCE(JSON_VALUE(content, '$.tool'), '')
+          ELSE LTRIM(CONCAT(
+            COALESCE(
+              NULLIF(JSON_VALUE(content, '$.text_summary'), ''),
+              NULLIF(JSON_VALUE(content, '$.response'), ''),
+              CASE
+                WHEN JSON_TYPE(JSON_QUERY(content, '$.response'))
+                  IN ('object', 'array')
+                  THEN {_judge_cut_sql(
+                      "TO_JSON_STRING(JSON_QUERY(content, '$.response'))",
+                      _JUDGE_MAX_JSON_CHARS,
+                  )}
+              END,
+              NULLIF(JSON_VALUE(content, '$.artifacts[0].parts[0].text'), ''),
+              CASE
+                WHEN NULLIF(JSON_VALUE(content, '$.tool'), '') IS NOT NULL
+                  THEN {_judge_cut_sql(
+                      "TO_JSON_STRING(content)", _JUDGE_MAX_JSON_CHARS
+                  )}
+              END,
+              ''
+            ),
+            COALESCE(CONCAT(' error: ', NULLIF(error_message, '')), '')
+          ), ' ')
+        END"""
+
+# The sessions that the judge scores, with each transcript cut to its limit.
+_JUDGE_SESSION_TRACES_SQL = (
     """\
-WITH """
-    + _JUDGE_FINAL_RESPONSES
-    + """,
-session_traces AS (
+full_traces AS (
   SELECT
     session_id,
     STRING_AGG(
       CONCAT(
         event_type, ': ',
-        COALESCE(
-          JSON_VALUE(content, '$.text_summary'), ''
-        )
+        """
+    + _JUDGE_EVENT_TEXT_SQL
+    + """
       ),
       '\\n' ORDER BY timestamp
     ) AS trace_text,
@@ -480,7 +541,25 @@ session_traces AS (
   HAVING LENGTH(trace_text) > 10
   ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
+),
+session_traces AS (
+  SELECT
+    session_id,
+    """
+    + _judge_cut_sql("trace_text", _JUDGE_MAX_TRACE_CHARS)
+    + """ AS trace_text,
+    final_response
+  FROM full_traces
+)"""
 )
+
+_AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE = (
+    """\
+WITH """
+    + _JUDGE_FINAL_RESPONSES
+    + ",\n"
+    + _JUDGE_SESSION_TRACES_SQL
+    + """
 SELECT
   session_id,
   trace_text,
@@ -656,29 +735,9 @@ _LEGACY_LLM_JUDGE_BATCH_QUERY = (
     """\
 WITH """
     + _JUDGE_FINAL_RESPONSES
-    + """,
-session_traces AS (
-  SELECT
-    session_id,
-    STRING_AGG(
-      CONCAT(
-        event_type, ': ',
-        COALESCE(
-          JSON_VALUE(content, '$.text_summary'), ''
-        )
-      ),
-      '\\n' ORDER BY timestamp
-    ) AS trace_text,
-    -- The final answer, chosen like Trace.final_response.
-    ANY_VALUE(final_responses.final_response) AS final_response
-  FROM `{project}.{dataset}.{table}`
-  LEFT JOIN final_responses USING (session_id)
-  WHERE {where}
-  GROUP BY session_id
-  HAVING LENGTH(trace_text) > 10
-  ORDER BY MAX(timestamp) DESC, session_id
-  LIMIT @trace_limit
-)
+    + ",\n"
+    + _JUDGE_SESSION_TRACES_SQL
+    + """
 SELECT
   session_id,
   trace_text,
