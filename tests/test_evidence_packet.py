@@ -1362,6 +1362,104 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                     (f"a,b\n$5,000.50{text},x", "Total $5", "Paid 5,000.50")
                     for text in ("FR5", "x5")
                 ),
+                # So does one after a space, a sign or a parenthesis.
+                *(
+                    (f"a,b\n$5,000{text},x", "Total $5")
+                    for text in (
+                        " $7",
+                        " USD7",
+                        " EUR 7",
+                        "€ 7",
+                        "€ .5",
+                        "€−7",
+                        "€+7",
+                        " USD -7",
+                        "$(7)",
+                        ".50 x5",
+                        " $7,250",
+                    )
+                ),
+                *(
+                    (f"a,b\n$5,{groups}{text}", "Total $5")
+                    for groups in ("000,000", "250,000")
+                    for text in (" $7", "$7", "x5")
+                ),
+                ("a,b,c\n$2,000 $7,$5,000", "Total $5"),
+                # A price that ends in a range joins none of its groups.
+                *(
+                    (f"a, b\n$5,250,000{sign}2,x", "Total $5", "Count 250")
+                    for sign in "-/:"
+                ),
+                *(
+                    (row, "Total $5", "Count 250")
+                    for row in (
+                        "a, b, c\n$5,250,000.00-2,10,20",
+                        "a,b,c\n$5,250,000.00-2,ok,y",
+                    )
+                ),
+                ("a, b\n$5,000,000-2,x", "Total $5"),
+                ("Paris, France\nTotal $5,000,000-2", "Observed $5"),
+                # Prices join by their 000 together, or not at all.
+                *(
+                    (f"{header}\n{row}", "Total $2")
+                    for header in ("a, b, c", "a,b,c")
+                    for row in (
+                        "$5,000,$2,000,000.50",
+                        "$5,000,$2,000,000.00",
+                        "$5,000,$2,000,000-2",
+                        "$2,000,000.50,$5,000",
+                        "101,000,250 USD,$2,000,000.50",
+                        "$5,250,000,$2,000",
+                        "$5,000-2,$2,000",
+                    )
+                ),
+                ("a, b, c, d, e\n$5,000,$2,000,$7,250", "Total $5"),
+                # The comma in a date needs room too.
+                *(
+                    (f"{header}\n{row}", "Order ID 101")
+                    for header in ("order_id, fee, note", "order_id,fee,note")
+                    for row in (
+                        "$101,000, Jan 1, 2026",
+                        "$101,000, 1 Jan, 2026",
+                        "Jan 1, 2026, $101,000",
+                    )
+                ),
+                *(
+                    (f"order_id, fee, note{more}", "Order ID 101")
+                    for more in (
+                        "\n$101,000,Jan 1,2026",
+                        "\n$101,000, Jan 1, 2026 note",
+                        ", end\n$101,000,Jan 1,2026,Feb 2,2026",
+                    )
+                ),
+                # Other amounts can explain the extra fields.
+                ("a,b,c\n5,000,$5,250,000.50", "Count 250", "Delta 0.5"),
+                ("a,b,c\n5,000,$5,250,000.00", "Count 250"),
+                ("a,b,c\n5,000,$5,250,000 USD", "Count 250"),
+                ("a, b, c\n$3,000,000.50,Total 5,000", "Delta 0.5"),
+                ("a, b, c\nTotal 5,000,$3,000,000.50", "Delta 0.5"),
+                ("a, b, c\n1,000-2,500,Rs.5,250,000.05", "Expected 0.05"),
+                ("a, b, c\n1,000-2,500,$5,250", "Total $5"),
+                ("a, b, c\n$101,250,Paris,France", "Order ID 101"),
+                # Below a header without spaces, or with more commas than
+                # columns need, the comma before a space is in a cell.
+                ("order_id,amount\n$42,250, items", "Total $42", "Count 250"),
+                ("order_id,amount\n$42,100, Paris", "Total $42"),
+                (
+                    "order_id, fee, note\n$101,000, Paris, France, UK",
+                    "Order ID 101",
+                ),
+                # A row with one quoted cell is also a JSON string.
+                *(
+                    (row, "Paid 5,000")
+                    for row in (
+                        'a,b\n"$5,000-2"',
+                        'a,b\nx,y\n"$5,000-2"',
+                        'a, b\r\n "$5,000-2"\r\n1,2',
+                        '{"x": 1}\na,b\n"$5,000-2"\n{"y": 2}',
+                    )
+                ),
+                ('a,b\n"$5,000.50-2"', "Paid 5,000.50"),
                 # A currency code can be next to the number.
                 ("USD5,000", "Paid 5,000", "Total $5,000"),
                 ("XCG5,000", "Paid 5,000"),
@@ -1800,6 +1898,34 @@ def test_private_amount_after_punctuation(reference, quote):
             "Delta 0.5",
         ),
         ("a, b\n5,000 USD,ok", "Paid 5,000", "Step 5 failed"),
+        # Each of these rows has room for its complete prices.
+        *(
+            (row, "Paid 5,000", "Step 5 failed")
+            for row in (
+                "a,b,c\n$5,000,250,$7,000",
+                "a, b, c\n$5,000,101.50,$7,000",
+                "a, b, c\n$5,000,Jan 1,2026,x",
+                "a, b\n$5,000, Jan 1, 2026,x",
+                "a, b, c\n1,000-2,$5,000, Jan 1, 2026",
+                "a,b\n$5,000 USD (2 items),x",
+                "fee,code,total\n$1,00042,$5,000",
+                'a,b\n"$5,000"',
+            )
+        ),
+        *(
+            (
+                "a, b, c, d\n$5,000,$2,000,1,000-2,500",
+                f"Paid {digit},000",
+                f"Step {digit} failed",
+            )
+            for digit in "52"
+        ),
+        *(
+            (f"a, b, c\n1,000-2,{cell},$5,250", "Paid 5,250", "Step 5 failed")
+            for cell in ("x", '"500"')
+        ),
+        # Without a CSV header, each JSON string is separate.
+        ('"200"\n".75"', "Delta 0.75", "Check 75 rows"),
         ("price,id,total\n$5,000,101,$2,000", "Order 101", "Step 2 failed"),
         ("a,b,c\n$1234,101,$5,101", "Paid 5,101", "Step 5 failed"),
         ("a,b,c\n$5,250,,", "Paid 5,250", "Step 5 failed"),

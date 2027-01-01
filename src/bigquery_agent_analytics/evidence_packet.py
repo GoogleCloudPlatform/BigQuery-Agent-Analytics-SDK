@@ -152,15 +152,18 @@ _BEFORE_PRICE = re.compile(
 # The text between a label and its number, as in Total 5.
 _BEFORE_LABELED = re.compile(r"[^\W\d_]\s+$")
 # The digits that can continue an amount after a comma. Text can follow 000,
-# as in 5,000 mm, but not another number, as in 5,000$7 or 5,000.50x5. Other
-# digits must end the field, as in 5,250.00 USD.
+# as in 5,000 mm, but not another number, as in 5,000 $7, 5,000 USD 7 or
+# 5,000.50 x5. Other digits must end the field, as in 5,250.00 USD.
 _NEXT_GROUP = re.compile(
     rf"(?:000(?:\.[0-9]+)?|[0-9]{{3}}(?:\.[0-9]+)?(?=\s*(?:{_CURRENCY}\s*)?\)?$))"
-    rf"(?:\s*({_CURRENCY})(?![\w-]|{_CURRENCY_SIGN})"
-    rf"|(?![0-9A-Za-z_]|(?:\.[0-9]*)?(?:{_CURRENCY}|[^\W\d_]+[0-9])))"
+    rf"(?:\s*({_CURRENCY})(?![\w(-]|\s*[+−-]?\.?[0-9]|{_CURRENCY_SIGN})"
+    rf"|(?![0-9A-Za-z_]|(?:\.[0-9]*)?\s*(?:{_CURRENCY}|[^\W\d_]+[0-9])))"
 )
-# A field that can start a range, as in 1,000-2,500, or stand alone.
-_RANGE_FIELD = re.compile(r"000(?:\.[0-9]+)?[-/:]\.?[0-9]")
+# A field that can stand alone. It can start a range, as in 1,000-2,500, or
+# hold another number, as in $5,000 $7.
+_RANGE_FIELD = re.compile(
+    rf"000(?:\.[0-9]+)?[-/:]\.?[0-9]|(?!{_NEXT_GROUP.pattern})000(?![0-9])"
+)
 # A CSV field as csv.reader reads it. Only a quote at the start opens a string,
 # and text after the closing quote still belongs to the field.
 _CSV_FIELD = re.compile(r'("[^"]*(?:""[^"]*)*(?:"|\Z))?[^,]*')
@@ -363,7 +366,16 @@ def _literals(
         if line.strip()
     ]
     # Read the other lines together so that CSV rows keep their header.
-    yield "\n".join(line for line, found in lines if found[0][1]), True
+    plain = "\n".join(line for line, found in lines if found[0][1])
+    yield plain, True
+    # A CSV row with one quoted cell, such as "$5,000-2", is a JSON string too.
+    table = "\n".join(
+        line
+        for line, found in lines
+        if found[0][1] or line.lstrip().startswith('"')
+    )
+    if table != plain and _csv_rows(table):
+      yield table, True
     for _, found in lines:
       is_json = not found[0][1]
       for literal, readable in found:
@@ -727,7 +739,7 @@ def _grouped_fields(row: list[str], width: int) -> list[tuple[str, list[int]]]:
   """Find each amount and the fields that can continue it, as in $5,000."""
   amounts: list[tuple[str, list[int]]] = []
   for i, (left, cell) in enumerate(zip(row, row[1:]), 1):
-    group = _NEXT_GROUP.match(cell)
+    group = _NEXT_GROUP.match(cell) or _RANGE_FIELD.match(cell)
     if not group:
       continue
     if amounts and amounts[-1][1][-1] == i - 1 and len(left) == 3:
@@ -751,6 +763,8 @@ def _raw_fields(
   In $101,000,Paris, France the other commas have no space after them, so the
   one before France does not separate columns. Neither does the one before
   items in $101,000,250, items below three columns, which need two separators.
+  The commas before a space also belong to cells if there are more than the
+  header needs, or if the header has no spaces.
   """
   quoted: set[int] = set()
   inner: set[int] = set()
@@ -769,7 +783,9 @@ def _raw_fields(
       inner.add(i)
     elif i and (field[1] or not _NEXT_GROUP.match(cell)):
       compact = True
-  return quoted, inner if compact or len(inner) < width - 1 else set()
+  if spaced and not compact and len(inner) == width - 1:
+    inner = set()
+  return quoted, inner
 
 
 def _divide_row(
@@ -804,24 +820,28 @@ def _divide_row(
       for cell in row
   ]
   extra = len(row) - width
+  dates = 0
   for i, cell in enumerate(row[1:], 1):
-    year = re.match(r"\s*(?:19|20)[0-9]{2}(?![0-9])", cell)
+    date = re.match(r"\s*(?:19|20)[0-9]{2}(?![0-9])", cell) and re.search(
+        "[0-9]", row[i - 1]
+    )
     if i in inner or (
-        words[i - 1]
-        and (words[i] or year and re.search("[0-9]", row[i - 1]))
-        and (spaced or cell[0].isspace())
+        words[i - 1] and (words[i] or date) and (spaced or cell[0].isspace())
     ):
       extra -= 1
+      dates += bool(date and i not in inner)
 
   last = len(row) - 1
   joined: set[int] = set()
-  thousands: list[tuple[list[int], int]] = []
+  thousands: list[list[int]] = []
+  need = 0
   ranges: set[int] = set()
   prices: set[int] = set()
   likely: set[int] = set()
   labels: set[int] = set()
   others: set[int] = set()
-  # Whether a price ends in a group that can be a field, or in more than digits.
+  # Whether a price has a group that can be a field, or ends in more than
+  # digits.
   unclear = mixed = False
   starts = {i for i, cell in enumerate(row) if _RANGE_FIELD.match(cell)}
   plain = ["" if i in quoted else cell for i, cell in enumerate(row)]
@@ -833,28 +853,34 @@ def _divide_row(
     if zeros and (zeros[-1] in starts or re.match(decimal, row[zeros[-1]])):
       zeros.pop()
     if kind == "price":
+      ranged = fields[-1] in starts
       # In 101,000,250 USD the 101 can be a field. So can the 101 in
       # 101,000,000 USD below Order, Amount.
       signed = _splits_amount(row[fields[0] - 1]) == "price"
-      if not signed:
+      if ranged or not signed:
         zeros = []
       elif prose:
         joined.update(zeros)
+      end = max((i for i in fields if row[i].startswith("000")), default=0)
       # Without extra fields, 000 joins only when the whole row is a number such
       # as $5,000,000, or when a short row ends in a price.
-      if (
+      if end and (
           len(row) > width
           or 1 < len(zeros) == last
           or (len(row) < width and zeros[-1:] == [last])
       ):
-        thousands.append((zeros, count))
-      if fields[-1] in starts:
-        ranges.add(fields.pop())
+        thousands.append(zeros)
+        # The 101.50 in $5,000,101.50 can be a field, but the 250 USD in
+        # 101,000,250 USD needs the 101,000.
+        need += (end if signed else fields[-1]) - fields[0] + 1
+      if ranged:
+        ranges.update(fields)
+        continue
       prices.update(fields)
       if len(fields) > 1:
         group = row[fields[-1]]
         mixed |= not group.isdigit()
-        unclear |= group.isdigit() or signed and not group.startswith("000")
+        unclear |= group.isdigit() or signed and count < len(fields)
         # The last group can be a field too, as in $5,250,101, but not 000.
         if not group.startswith("000"):
           fields = fields[:-1]
@@ -871,20 +897,23 @@ def _divide_row(
       ranges.update(fields)
     elif spaced and extra > 0 and len(zeros) == len(row) - 1:
       joined.update(fields)
-  # In $5,000,$2,000 below three columns, one 000 must be a field. So a price
-  # joins only if the row has room for the 000 fields of all the others too.
-  need = sum(count for _, count in thousands)
-  for zeros, count in thousands:
-    if len(row) <= width or need - count + len(zeros) + len(inner) <= (
-        len(row) - width
-    ):
-      joined.update(zeros)
+  # In $5,000,$2,000 below three columns, one 000 must be a field. So if there
+  # are several prices, their 000 joins only if the row has room for all of
+  # them. The commas inside other cells need room too.
+  if len(thousands) == 1:
+    need = len(thousands[0])
+  if len(row) <= width or need + len(inner) + dates <= len(row) - width:
+    joined.update(*thousands)
   # Other digits join only if the row has room for all of them. In
   # 18,500,$3,250,101 the 101 can also be a field, and so can a last 101.50.
+  # And in $3,000,000.50,Total 5,000 either price can be complete.
   fits = len(ranges | prices) <= extra
   rivals = others if unclear else set()
   if mixed and not unclear:
     rivals = {i for i in others if not row[i].startswith("000")}
+    rivals |= labels
+  # The 500 in 1,000-2,500 can end the range too.
+  rivals |= {i + 1 for i in starts - {last} if _NEXT_GROUP.match(plain[i + 1])}
   for groups in (prices, likely):
     if len(groups | rivals | ranges) <= extra and (fits or not mixed):
       joined |= groups
@@ -892,6 +921,7 @@ def _divide_row(
   if (
       fits
       and len(starts - {last}) == len(starts) == 1
+      and _NEXT_GROUP.match(row[min(starts)])
       and all(
           left[-1:].isdigit() and re.match("[0-9]{3}(?![0-9])", cell)
           for left, cell in zip(plain, plain[1:])
