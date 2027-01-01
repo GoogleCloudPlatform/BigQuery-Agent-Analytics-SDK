@@ -161,6 +161,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Session memory no longer answers a message with an earlier response** —
+  when the last user message of a past session had no response,
+  `BigQuerySessionMemory.get_recent_context()` paired it with the response to
+  an earlier message. `agent_response` is now `None` for that episode.
 - **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
   `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
   function and its CLI. Both now use the deployed job's default. Standard

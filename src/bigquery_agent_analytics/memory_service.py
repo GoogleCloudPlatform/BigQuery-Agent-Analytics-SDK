@@ -274,6 +274,7 @@ class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
 
     # Group events by session and construct episodes
     episodes: dict[str, Episode] = {}
+    message_times: dict[str, datetime] = {}
     for row in results:
       session_id = row.get("session_id")
       if session_id not in episodes:
@@ -289,8 +290,14 @@ class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
         content = row.get("content_summary") or ""
         if content and not episodes[session_id].user_message:
           episodes[session_id].user_message = content
+          message_times[session_id] = row.get("timestamp")
       elif event_type in ("LLM_RESPONSE", "AGENT_COMPLETED"):
         response = row.get("response") or row.get("content_summary")
+        # Rows come newest first, so a response older than the chosen message
+        # answers an earlier turn.
+        message_time = message_times.get(session_id)
+        if message_time and row.get("timestamp") < message_time:
+          continue
         if response and not episodes[session_id].agent_response:
           episodes[session_id].agent_response = response
 
