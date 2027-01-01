@@ -71,7 +71,7 @@ class _SQLiteBigQuery:
     )
     self._db.executemany(
         "INSERT INTO `p.d.agent_events`"
-        " VALUES ('s', ?, ?, ?, ?, ?, '{}', ?, 'OK', NULL)",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OK', ?)",
         rows,
     )
 
@@ -86,32 +86,67 @@ class _SQLiteBigQuery:
     return job
 
 
-def _reply(timestamp, span_id, output_tokens, total_ms, ttft=100, trace_id="t"):
+def _row(
+    timestamp,
+    event_type,
+    span_id="a",
+    trace_id="t",
+    session_id="s",
+    content=None,
+    attributes=None,
+    latency=None,
+    error=None,
+):
+  return (
+      session_id,
+      timestamp,
+      event_type,
+      trace_id,
+      span_id,
+      json.dumps(content or {}),
+      json.dumps(attributes or {}),
+      json.dumps(latency or {}),
+      error,
+  )
+
+
+def _reply(timestamp, span_id, output_tokens, total_ms, ttft=100, **fields):
   """One LLM_RESPONSE row of a call that read 1,000 tokens."""
   usage = {
       "prompt": 1000,
       "completion": output_tokens,
       "total": 1000 + output_tokens,
   }
-  return (
+  return _row(
       timestamp,
       "LLM_RESPONSE",
-      trace_id,
       span_id,
-      json.dumps({"response": "text: '...'", "usage": usage}),
-      json.dumps({"total_ms": total_ms, "time_to_first_token_ms": ttft}),
+      content={"response": "text: '...'", "usage": usage},
+      latency={"total_ms": total_ms, "time_to_first_token_ms": ttft},
+      **fields,
   )
 
 
-def _observed(rows, metric, evaluator):
+def _scores(rows, metric, evaluator):
   client = Client(
       project_id="p",
       dataset_id="d",
       verify_schema=False,
       bq_client=_SQLiteBigQuery(rows),
   )
-  (score,) = client.evaluate(evaluator=evaluator).session_scores
-  return score.details[f"metric_{metric}"]["observed"]
+  return {
+      score.session_id: score.details[f"metric_{metric}"]["observed"]
+      for score in client.evaluate(evaluator=evaluator).session_scores
+  }
+
+
+def _observed(rows, metric, evaluator):
+  return _scores(rows, metric, evaluator)["s"]
+
+
+def _total(key):
+  """An evaluator that reports one column of the session summary."""
+  return SystemEvaluator().add_metric(key, lambda s: 1.0, observed_key=key)
 
 
 _EVALUATORS = [
@@ -152,17 +187,70 @@ def test_replies_without_a_span_all_count(trace_id, span_id):
   assert _observed(rows, "token_efficiency", evaluator) == 3150
 
 
+@pytest.mark.parametrize("metric, evaluator, expected", _EVALUATORS)
+@pytest.mark.parametrize("final_first", [True, False])
+def test_chunks_with_one_timestamp(metric, evaluator, expected, final_first):
+  chunks = [
+      _reply(2, "b", 10, 300, ttft=300),
+      _reply(2, "b", 40, 900, ttft=300),
+  ]
+  if final_first:
+    chunks.reverse()
+  rows = [_reply(1, "a", 20, 200, ttft=200), *chunks]
+  assert _observed(rows, metric, evaluator) == expected
+
+
+def test_last_chunk_without_usage_keeps_the_counts():
+  last = _row(3, "LLM_RESPONSE", latency={"total_ms": 900}, error="MAX_TOKENS")
+  rows = [_reply(2, "a", 40, 300), last]
+  assert _observed(rows, "total_tokens", _total("total_tokens")) == 1040
+  assert _observed(rows, "latency", SystemEvaluator.latency()) == 900.0
+  assert _observed(rows, "has_error", _total("has_error"))
+
+
+@pytest.mark.parametrize("partial", [(1000, None), (500, 300)])
+def test_cache_hit_rate_of_a_streamed_call(partial):
+  def chunk(prompt, cached):
+    usage = {"prompt_token_count": prompt, "cached_content_token_count": cached}
+    return _row(2, "LLM_RESPONSE", attributes={"usage_metadata": usage})
+
+  rows = [chunk(1000, 800), chunk(*partial)]
+  evaluator = SystemEvaluator.context_cache_hit_rate()
+  assert _observed(rows, "context_cache_hit_rate", evaluator) == 0.8
+  key = "cache_telemetry_events"
+  assert _observed(rows, key, _total(key)) == 1
+
+
+def test_calls_in_other_sessions_and_traces_count():
+  rows = [
+      _reply(1, "a", 10, 200),
+      _reply(1, "a", 20, 200, trace_id="t2"),
+      _reply(1, "a", 30, 200, session_id="s2"),
+  ]
+  evaluator = SystemEvaluator.token_efficiency()
+  observed = _scores(rows, "token_efficiency", evaluator)
+  assert observed == {"s": 2030, "s2": 1030}
+
+
+def test_session_latency_spans_every_chunk():
+  rows = [_reply(n, "a", 40, 200) for n in (10, 20, 50)]
+  key = "total_latency_ms"
+  assert _observed(rows, key, _total(key)) == 40
+
+
 def test_other_events_on_one_span_all_count():
   # A resumed tool is logged on the invocation's span.
-  rows = [
-      (n, event_type, "t", "a", "{}", None)
-      for n, event_type in enumerate(
-          ["TOOL_STARTING", "TOOL_ERROR", "TOOL_STARTING", "TOOL_ERROR", None]
-      )
-  ]
+  types = ["TOOL_STARTING", "TOOL_ERROR", "TOOL_STARTING", "TOOL_ERROR"]
+  rows = [_row(n, event_type) for n, event_type in enumerate(types)]
   evaluator = SystemEvaluator.error_rate()
   assert _observed(rows, "error_rate", evaluator) == 1.0
-  evaluator = SystemEvaluator().add_metric(
-      "events", lambda s: 1.0, observed_key="total_events"
-  )
-  assert _observed(rows, "events", evaluator) == 5
+  rows += [
+      _row(4, None),
+      _row(5, None),
+      _row(6, "LLM_REQUEST"),
+      _reply(7, "a", 10, 200),
+      _reply(8, "a", 40, 900),
+      _row(8, "AGENT_COMPLETED"),
+  ]
+  assert _observed(rows, "total_events", _total("total_events")) == 9
+  assert _observed(rows, "total_tokens", _total("total_tokens")) == 1040

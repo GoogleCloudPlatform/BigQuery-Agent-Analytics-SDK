@@ -911,172 +911,181 @@ CodeEvaluator = SystemEvaluator
 
 SESSION_SUMMARY_QUERY = (
     """\
+WITH events AS (
+  SELECT
+    session_id, timestamp, event_type,
+    NULLIF(trace_id, '') AS trace_id, NULLIF(span_id, '') AS span_id,
+    CAST(JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64) AS total_ms,
+    CAST(
+      JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS FLOAT64
+    ) AS ttft_ms,
+    """
+    + ERROR_SQL_PREDICATE
+    + """ AS is_error,
+    COALESCE(
+      CAST(JSON_VALUE(
+        attributes, '$.usage_metadata.prompt_token_count'
+      ) AS INT64),
+      CAST(JSON_VALUE(
+        content, '$.usage.prompt'
+      ) AS INT64),
+      CAST(JSON_VALUE(
+        attributes, '$.input_tokens'
+      ) AS INT64)
+    ) AS input_tokens,
+    COALESCE(
+      CAST(JSON_VALUE(
+        attributes, '$.usage_metadata.candidates_token_count'
+      ) AS INT64),
+      CAST(JSON_VALUE(
+        content, '$.usage.completion'
+      ) AS INT64),
+      CAST(JSON_VALUE(
+        attributes, '$.output_tokens'
+      ) AS INT64)
+    ) AS output_tokens,
+    COALESCE(
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.usage_metadata.cached_content_token_count'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.context_cache_metadata.cached_content_token_count'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.context_cache_metadata.cached_tokens'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.cache_metadata.cached_content_token_count'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.cache_metadata.cached_tokens'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.cached_content_token_count'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        attributes, '$.cached_tokens'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        content, '$.usage_metadata.cached_content_token_count'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        content, '$.context_cache_metadata.cached_content_token_count'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        content, '$.context_cache_metadata.cached_tokens'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        content, '$.usage.cached_tokens'
+      ) AS INT64),
+      SAFE_CAST(JSON_VALUE(
+        content, '$.usage.prompt_tokens_details.cached_tokens'
+      ) AS INT64)
+    ) AS cached_tokens,
+    COALESCE(
+      JSON_VALUE(
+        attributes, '$.usage_metadata.cached_content_token_count'
+      ),
+      JSON_VALUE(
+        attributes, '$.context_cache_metadata.cached_content_token_count'
+      ),
+      JSON_VALUE(
+        attributes, '$.context_cache_metadata.cached_tokens'
+      ),
+      JSON_VALUE(
+        attributes, '$.cache_metadata.cached_content_token_count'
+      ),
+      JSON_VALUE(
+        attributes, '$.cache_metadata.cached_tokens'
+      ),
+      JSON_VALUE(
+        attributes, '$.cached_content_token_count'
+      ),
+      JSON_VALUE(
+        attributes, '$.cached_tokens'
+      ),
+      JSON_VALUE(
+        content, '$.usage_metadata.cached_content_token_count'
+      ),
+      JSON_VALUE(
+        content, '$.context_cache_metadata.cached_content_token_count'
+      ),
+      JSON_VALUE(
+        content, '$.context_cache_metadata.cached_tokens'
+      ),
+      JSON_VALUE(
+        content, '$.usage.cached_tokens'
+      ),
+      JSON_VALUE(
+        content, '$.usage.prompt_tokens_details.cached_tokens'
+      )
+    ) IS NOT NULL AS has_cache_telemetry,
+    COALESCE(
+      CAST(JSON_VALUE(
+        attributes, '$.usage_metadata.total_token_count'
+      ) AS INT64),
+      CAST(JSON_VALUE(
+        content, '$.usage.total'
+      ) AS INT64),
+      COALESCE(
+        CAST(JSON_VALUE(
+          attributes, '$.input_tokens'
+        ) AS INT64), 0
+      ) + COALESCE(
+        CAST(JSON_VALUE(
+          attributes, '$.output_tokens'
+        ) AS INT64), 0
+      )
+    ) AS total_tokens
+  FROM `{project}.{dataset}.{table}`
+  WHERE {where}
+), calls AS (
+  -- A streamed call logs one LLM_RESPONSE per chunk, all on the call's span.
+  -- Token counts and latency only grow, so the largest are the call's totals.
+  SELECT
+    session_id, event_type,
+    MIN(timestamp) AS first_timestamp, MAX(timestamp) AS timestamp,
+    MAX(total_ms) AS total_ms, MAX(ttft_ms) AS ttft_ms,
+    MAX(is_error) AS is_error,
+    MAX(input_tokens) AS input_tokens, MAX(output_tokens) AS output_tokens,
+    MAX(cached_tokens) AS cached_tokens,
+    MAX(has_cache_telemetry) AS has_cache_telemetry,
+    MAX(total_tokens) AS total_tokens
+  FROM events
+  WHERE event_type = 'LLM_RESPONSE'
+    AND trace_id IS NOT NULL AND span_id IS NOT NULL
+  GROUP BY session_id, event_type, trace_id, span_id
+  UNION ALL
+  -- Without both IDs, even identical rows may be separate calls.
+  SELECT
+    session_id, event_type, timestamp, timestamp, total_ms, ttft_ms, is_error,
+    input_tokens, output_tokens, cached_tokens, has_cache_telemetry,
+    total_tokens
+  FROM events
+  WHERE COALESCE(event_type, '') != 'LLM_RESPONSE'
+    OR trace_id IS NULL OR span_id IS NULL
+)
 SELECT
   session_id,
   COUNT(*) AS total_events,
   COUNTIF(event_type = 'TOOL_STARTING') AS tool_calls,
   COUNTIF(event_type = 'TOOL_ERROR') AS tool_errors,
   COUNTIF(event_type = 'LLM_REQUEST') AS llm_calls,
-  AVG(
-    CAST(
-      JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64
-    )
-  ) AS avg_latency_ms,
-  MAX(
-    CAST(
-      JSON_VALUE(latency_ms, '$.total_ms') AS FLOAT64
-    )
-  ) AS max_latency_ms,
+  AVG(total_ms) AS avg_latency_ms,
+  MAX(total_ms) AS max_latency_ms,
   TIMESTAMP_DIFF(
-    MAX(timestamp), MIN(timestamp), MILLISECOND
+    MAX(timestamp), MIN(first_timestamp), MILLISECOND
   ) AS total_latency_ms,
-  COUNTIF(
-    event_type = 'USER_MESSAGE_RECEIVED'
-  ) AS turn_count,
-  AVG(
-    CAST(
-      JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS FLOAT64
-    )
-  ) AS avg_ttft_ms,
+  COUNTIF(event_type = 'USER_MESSAGE_RECEIVED') AS turn_count,
+  AVG(ttft_ms) AS avg_ttft_ms,
   COUNTIF(event_type LIKE 'HITL_%') AS hitl_events,
-  COUNTIF(
-    """
-    + ERROR_SQL_PREDICATE
-    + """
-  ) > 0 AS has_error,
-  SUM(COALESCE(
-    CAST(JSON_VALUE(
-      attributes, '$.usage_metadata.prompt_token_count'
-    ) AS INT64),
-    CAST(JSON_VALUE(
-      content, '$.usage.prompt'
-    ) AS INT64),
-    CAST(JSON_VALUE(
-      attributes, '$.input_tokens'
-    ) AS INT64)
-  )) AS input_tokens,
-  SUM(COALESCE(
-    CAST(JSON_VALUE(
-      attributes, '$.usage_metadata.candidates_token_count'
-    ) AS INT64),
-    CAST(JSON_VALUE(
-      content, '$.usage.completion'
-    ) AS INT64),
-    CAST(JSON_VALUE(
-      attributes, '$.output_tokens'
-    ) AS INT64)
-  )) AS output_tokens,
-  SUM(COALESCE(
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.usage_metadata.cached_content_token_count'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.context_cache_metadata.cached_content_token_count'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.context_cache_metadata.cached_tokens'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.cache_metadata.cached_content_token_count'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.cache_metadata.cached_tokens'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.cached_content_token_count'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      attributes, '$.cached_tokens'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      content, '$.usage_metadata.cached_content_token_count'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      content, '$.context_cache_metadata.cached_content_token_count'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      content, '$.context_cache_metadata.cached_tokens'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      content, '$.usage.cached_tokens'
-    ) AS INT64),
-    SAFE_CAST(JSON_VALUE(
-      content, '$.usage.prompt_tokens_details.cached_tokens'
-    ) AS INT64),
-    0
-  )) AS cached_tokens,
-  COUNTIF(COALESCE(
-    JSON_VALUE(
-      attributes, '$.usage_metadata.cached_content_token_count'
-    ),
-    JSON_VALUE(
-      attributes, '$.context_cache_metadata.cached_content_token_count'
-    ),
-    JSON_VALUE(
-      attributes, '$.context_cache_metadata.cached_tokens'
-    ),
-    JSON_VALUE(
-      attributes, '$.cache_metadata.cached_content_token_count'
-    ),
-    JSON_VALUE(
-      attributes, '$.cache_metadata.cached_tokens'
-    ),
-    JSON_VALUE(
-      attributes, '$.cached_content_token_count'
-    ),
-    JSON_VALUE(
-      attributes, '$.cached_tokens'
-    ),
-    JSON_VALUE(
-      content, '$.usage_metadata.cached_content_token_count'
-    ),
-    JSON_VALUE(
-      content, '$.context_cache_metadata.cached_content_token_count'
-    ),
-    JSON_VALUE(
-      content, '$.context_cache_metadata.cached_tokens'
-    ),
-    JSON_VALUE(
-      content, '$.usage.cached_tokens'
-    ),
-    JSON_VALUE(
-      content, '$.usage.prompt_tokens_details.cached_tokens'
-    )
-  ) IS NOT NULL) AS cache_telemetry_events,
-  SUM(COALESCE(
-    CAST(JSON_VALUE(
-      attributes, '$.usage_metadata.total_token_count'
-    ) AS INT64),
-    CAST(JSON_VALUE(
-      content, '$.usage.total'
-    ) AS INT64),
-    COALESCE(
-      CAST(JSON_VALUE(
-        attributes, '$.input_tokens'
-      ) AS INT64), 0
-    ) + COALESCE(
-      CAST(JSON_VALUE(
-        attributes, '$.output_tokens'
-      ) AS INT64), 0
-    )
-  )) AS total_tokens
-FROM (
-  SELECT
-    session_id, timestamp, event_type, trace_id, span_id,
-    content, attributes, latency_ms, status, error_message,
-    ROW_NUMBER() OVER (
-      PARTITION BY session_id, trace_id, span_id, event_type
-      ORDER BY timestamp DESC
-    ) AS newest_first
-  FROM `{project}.{dataset}.{table}`
-  WHERE {where}
-)
--- A streamed call logs one LLM_RESPONSE per chunk, each with the token counts
--- and latency so far. Only its last row has the call's totals.
-WHERE newest_first = 1
-  OR COALESCE(event_type, '') != 'LLM_RESPONSE'
-  OR NULLIF(trace_id, '') IS NULL
-  OR NULLIF(span_id, '') IS NULL
+  COUNTIF(is_error) > 0 AS has_error,
+  SUM(input_tokens) AS input_tokens,
+  SUM(output_tokens) AS output_tokens,
+  SUM(COALESCE(cached_tokens, 0)) AS cached_tokens,
+  COUNTIF(has_cache_telemetry) AS cache_telemetry_events,
+  SUM(total_tokens) AS total_tokens
+FROM calls
 GROUP BY session_id
 ORDER BY MAX(timestamp) DESC, session_id
 LIMIT @trace_limit
