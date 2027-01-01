@@ -822,7 +822,10 @@ ORDER BY identity_key
 
 Like `agent_issues_summary`, it uses the diagnosis that saw the most of each
 session and, of those, the newest. A view that was created before the
-`session_time` column picks the newest until you drop it. The group is blank for
+`session_time` column picks the newest until you drop it. An
+`agent_issue_evidence` table from before that column needs it added first: see
+"Tables from before `session_time`" in
+[failure_diagnosis.md](../docs/failure_diagnosis.md). The group is blank for
 a session that is waiting or excluded, and for a failure whose issue was not
 created yet. With `bq query --use_legacy_sql=false --format=csv`, also set
 `--max_rows`, because it returns 100 rows by default.
