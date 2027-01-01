@@ -186,6 +186,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   criterion is now checked against its own threshold, so one that passed no
   longer gets a FAIL line next to the criterion that failed, and a failing
   one shows `threshold=...`.
+- **Structured answers with infinity or NaN are written as valid JSON (#631)**
+  — When the SDK writes a dict or list answer as text for `final_response`, a
+  bare `Infinity`, `-Infinity` or `NaN` is now `"Infinity"`, `"-Infinity"` or
+  `null`, because strict JSON readers reject the bare constants. The same goes
+  for `replay_session()` when the whole content of an `LLM_RESPONSE` row is a
+  list. Loaded content keeps its numbers. When `final_response` picks a row's
+  `text_summary`, it still returns that text as it is.
+
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more

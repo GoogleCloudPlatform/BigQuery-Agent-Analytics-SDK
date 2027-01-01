@@ -1885,6 +1885,7 @@ class TestTraceReplayRunner:
           (0, "0"),
           ([], "[]"),
           (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+          ([-math.inf, math.nan], '["-Infinity",null]'),
       ],
   )
   async def test_replay_session_keeps_decoded_llm_answers(
