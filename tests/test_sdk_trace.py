@@ -21,6 +21,7 @@ from datetime import timezone
 from decimal import Decimal
 import json
 import math
+import sys
 import types
 
 from google.cloud.bigquery.table import Row
@@ -1883,6 +1884,11 @@ class TestSpan:
               lambda np: np.ma.array([]), "[]", id="numpy-empty-masked"
           ),
           pytest.param(
+              lambda np: np.empty(0).view(np.memmap),
+              "[]",
+              id="numpy-empty-memmap",
+          ),
+          pytest.param(
               {"response": {"text": "x" * 200}},
               '{"text":"' + "x" * 108 + "...",
               id="long-dict",
@@ -1942,6 +1948,59 @@ class TestSpan:
         content_parts=[ContentPart(text="part")] if expected == "part" else [],
     )
     assert span.summary == expected
+
+  @pytest.mark.parametrize("key", ["text_summary", "response", "text", "raw"])
+  def test_summary_empty_numpy_array_falls_through_to_content_parts(self, key):
+    np = pytest.importorskip("numpy")
+    span = Span(
+        event_type="LLM_RESPONSE",
+        agent=None,
+        timestamp=datetime.now(timezone.utc),
+        content={key: np.array([])},
+        content_parts=[ContentPart(text="part")],
+    )
+    assert span.summary == "part"
+
+  @pytest.mark.parametrize(
+      "module, attrs",
+      [
+          pytest.param("foreign", {"shape": (0,)}, id="foreign-ndarray"),
+          pytest.param("numpy", {}, id="numpy-impostor-no-shape"),
+          pytest.param(
+              "numpy", {"shape": (0,)}, id="numpy-impostor-empty-shape"
+          ),
+          pytest.param(None, {}, id="missing-module"),
+      ],
+  )
+  def test_summary_shows_foreign_ndarray(self, module, attrs):
+    attrs = {**attrs, "__str__": lambda self: "foreign array"}
+    if module is None:
+      ndarray = eval("type('ndarray', (), attrs)", {"attrs": attrs})
+      assert not hasattr(ndarray, "__module__")
+    else:
+      ndarray = type("ndarray", (), {**attrs, "__module__": module})
+    span = Span(
+        event_type="LLM_RESPONSE",
+        agent=None,
+        timestamp=datetime.now(timezone.utc),
+        content={"response": ndarray(), "text": "later"},
+    )
+    assert span.summary == "foreign array"
+
+  def test_summary_with_lazy_numpy_that_fails_to_load(self, monkeypatch):
+    class BrokenNumpy(types.ModuleType):
+
+      def __getattribute__(self, name):
+        raise ImportError(name)
+
+    monkeypatch.setitem(sys.modules, "numpy", BrokenNumpy("numpy"))
+    span = Span(
+        event_type="LLM_RESPONSE",
+        agent=None,
+        timestamp=datetime.now(timezone.utc),
+        content={"response": "hello"},
+    )
+    assert span.summary == "hello"
 
   def test_summary_truncation(self):
     long_text = "x" * 200
