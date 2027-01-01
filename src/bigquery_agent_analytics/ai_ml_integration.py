@@ -81,6 +81,9 @@ from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted
 from .evaluators import _finite_float
+from .evaluators import _judge_cut_sql
+from .evaluators import _JUDGE_EVENT_TEXT_SQL
+from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _whole_int
 from .feedback import _validate_source_table
 from .feedback import _validate_table_name
@@ -1735,17 +1738,19 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
   _DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
-  _BATCH_EVALUATION_QUERY = """
-  WITH session_traces AS (
+  # The transcript follows the same rule as the ``LLMAsJudge`` queries, so the
+  # scores for tool usage and task completion can rest on what the tools were
+  # given and returned and on the agent's replies.
+  _BATCH_EVALUATION_QUERY = (
+      """
+  WITH full_traces AS (
     SELECT
       session_id,
       STRING_AGG(
         CONCAT(event_type, ': ',
-          COALESCE(
-            JSON_EXTRACT_SCALAR(
-              content, '$.text_summary'
-            ), ''
-          )
+          """
+      + _JUDGE_EVENT_TEXT_SQL
+      + """
         ),
         '\\n' ORDER BY timestamp
       ) AS trace_text
@@ -1755,13 +1760,25 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     )
       AND event_type IN (
         'USER_MESSAGE_RECEIVED',
+        'LLM_RESPONSE',
         'TOOL_STARTING',
         'TOOL_COMPLETED',
+        'TOOL_ERROR',
+        'A2A_INTERACTION',
+        'AGENT_RESPONSE',
         'AGENT_COMPLETED'
       )
     GROUP BY session_id
     HAVING LENGTH(trace_text) > 10
     LIMIT @limit
+  ),
+  session_traces AS (
+    SELECT
+      session_id,
+      """
+      + _judge_cut_sql("trace_text", _JUDGE_MAX_TRACE_CHARS)
+      + """ AS trace_text
+    FROM full_traces
   )
   SELECT
     session_id,
@@ -1786,6 +1803,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     FROM session_traces
   )
   """
+  )
 
   def __init__(
       self,

@@ -34,6 +34,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
 from bigquery_agent_analytics.client import _judge_event_text
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.system_evaluator import SessionScore
@@ -277,8 +278,8 @@ _TEMPLATES = pytest.mark.parametrize(
 )
 
 
-@_TEMPLATES
-def test_bigquery_judge_transcript_lines(connection, template):
+def _transcript_lines(connection, template, events, where="TRUE"):
+  """The lines that *template* writes for the *events* that match *where*."""
   line_sql = re.search(
       r"STRING_AGG\((.*?),\s*'\\n' ORDER BY timestamp", template, re.DOTALL
   )[1]
@@ -295,13 +296,81 @@ def test_bigquery_judge_transcript_lines(connection, template):
               error,
               None if attributes is None else json.dumps(attributes),
           )
-          for event_type, content, error, attributes in _EVENTS
+          for event_type, content, error, attributes in events
       ],
   )
   rows = connection.execute(
-      f"SELECT {line_sql} FROM agent_events ORDER BY rowid"
+      f"SELECT {line_sql} FROM agent_events WHERE {where} ORDER BY rowid"
   )
-  assert [line for (line,) in rows] == _LINES
+  return [line for (line,) in rows]
+
+
+@_TEMPLATES
+def test_bigquery_judge_transcript_lines(connection, template):
+  assert _transcript_lines(connection, template, _EVENTS) == _LINES
+
+
+def _batch_evaluation_query():
+  """The query that ``BatchEvaluator`` sends to BigQuery."""
+  client = MagicMock(location="US")
+  client.query.return_value.result.return_value = []
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  asyncio.run(evaluator.evaluate_recent_sessions())
+  return client.query.call_args.args[0]
+
+
+def test_batch_evaluator_transcript_lines(connection):
+  lines = _transcript_lines(connection, _batch_evaluation_query(), _EVENTS)
+  assert lines == _LINES
+
+
+def test_batch_evaluator_reads_tools_errors_and_replies(connection):
+  query = _batch_evaluation_query()
+  where = re.search(r"AND (event_type IN \(.*?\))\s*GROUP BY", query, re.DOTALL)
+  events = [
+      ("USER_MESSAGE_RECEIVED", {"text_summary": "Price?"}, None, None),
+      ("LLM_REQUEST", {"prompt": "Price?"}, None, None),
+      ("LLM_RESPONSE", {"response": "call: get_order"}, None, None),
+      ("TOOL_STARTING", {"tool": "get_order", "args": {"id": 7}}, None, None),
+      ("TOOL_ERROR", {"tool": "get_order"}, "Not found", None),
+      ("TOOL_COMPLETED", {"tool": "find", "result": {"id": 8}}, None, None),
+      (
+          "A2A_INTERACTION",
+          {"artifacts": [{"parts": [{"text": "Ships."}]}]},
+          None,
+          None,
+      ),
+      ("AGENT_RESPONSE", {"response": {"total": "$87.50"}}, None, None),
+      ("AGENT_COMPLETED", {"text_summary": "Done."}, None, None),
+      ("INVOCATION_COMPLETED", None, None, None),
+  ]
+  assert _transcript_lines(connection, query, events, where[1]) == [
+      "USER_MESSAGE_RECEIVED: Price?",
+      "LLM_RESPONSE: call: get_order",
+      'TOOL_STARTING: {"tool":"get_order","args":{"id":7}}',
+      'TOOL_ERROR: {"tool":"get_order"} error: Not found',
+      'TOOL_COMPLETED: {"tool":"find","result":{"id":8}}',
+      "A2A_INTERACTION: Ships.",
+      'AGENT_RESPONSE: {"total":"$87.50"}',
+      "AGENT_COMPLETED: Done.",
+  ]
+
+
+def test_batch_evaluator_transcript_has_a_total_limit(connection):
+  cut_sql = re.search(
+      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)",
+      _batch_evaluation_query(),
+      re.DOTALL,
+  )[1]
+  connection.execute("CREATE TABLE full_traces (session_id, trace_text)")
+  connection.executemany(
+      "INSERT INTO full_traces VALUES (?, ?)",
+      [("long", "y" * 200_001), ("short", "y" * 200_000)],
+  )
+  assert connection.execute(cut_sql).fetchall() == [
+      ("long", _cut("y" * 200_001, 200_000)),
+      ("short", "y" * 200_000),
+  ]
 
 
 @_TEMPLATES
