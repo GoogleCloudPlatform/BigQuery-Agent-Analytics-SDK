@@ -3146,8 +3146,12 @@ scalar/list is wrapped as `{"value": ...}` because LangSmith inputs and outputs
 are objects. Unmapped columns are copied to `extra.metadata`. When a nested
 path is mapped, the original top-level column also remains in metadata so
 sibling data is not lost. Non-JSON BigQuery scalars use loss-minimizing
-transport encodings: decimal/date/time values become strings and bytes become
-a tagged base64 object.
+transport encodings: decimal, date, time, and non-finite float values (`NaN`,
+`Infinity`, `-Infinity`) become strings, and bytes become a tagged base64
+object. Rows whose decoded payloads are nested deeper than 200 container levels
+are skipped and reported in `dropped_rows`; for the built-in ADK mapping, a JSON
+string too deep for Python's JSON decoder is left as raw text rather than
+decoded (so nested sub-paths inside it are treated as missing).
 
 ```python
 from bigquery_agent_analytics.export import FieldMapping

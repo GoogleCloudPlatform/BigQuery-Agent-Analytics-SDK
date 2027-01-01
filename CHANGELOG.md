@@ -183,6 +183,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Client.evaluate(dataset="staging_events", evaluator=...)` with a
   `SystemEvaluator` read `staging_events` but labelled the report with the
   client's default table. `report.dataset` now names the table that was read.
+- **Hardened LangSmith export latency, scalar, JSON, and config handling (#1030)** —
+  `_map_row()` now ignores negative, non-finite, and overflowing `latency_ms`
+  values (leaving `end_time` unset) instead of aborting exports with
+  `OverflowError`, dropping valid rows on `NaN`, or emitting `end_time <
+  start_time`. `_required_string()` and `_optional_string()` reject booleans and
+  non-finite `float`/`Decimal` scalars (including `Decimal("sNaN")`), preventing
+  malformed IDs from exporting as `"True"`/`"nan"` and preventing `NaN`
+  `error_message` or `parent_span_id` cells from marking healthy runs as errored
+  or corrupting parent links. `_row_watermark()` aligns missing/`None` (`""`),
+  `bool` (`"true"`/`"false"`), and non-finite `float`/`Decimal` (`"nan"`,
+  `"inf"`, `"-inf"`) cursor components with BigQuery
+  `COALESCE(CAST(... AS STRING), '')` output (finite floats and decimals keep
+  Python `str()`, and unsupported cursor types such as `BYTES`, `date`, or
+  `time` continue falling back to `""`), and saved watermarks stay monotonic so
+  skipped rows are not re-read or cause replays. `_path_value()` catches
+  `RecursionError`, `_load_watermark()` translates `RecursionError` to
+  `ValueError` and rejects boolean `version` values, and `_json_compatible()`
+  plus batch retry payload cloning run iteratively, encoding non-finite floats
+  in JSON payloads as strings (`"NaN"`, `"Infinity"`, `"-Infinity"`) and
+  skipping rows whose decoded payloads are nested deeper than 200 container
+  levels to avoid `RecursionError` in Python or downstream serializers. Non-UTC
+  timestamps near `datetime.min`/`datetime.max` that overflow
+  `.astimezone(timezone.utc)` return `None` in `_as_datetime()`, raise
+  `ValueError` in `ExportConfig`, and exit with a CLI parameter error.
+  `ExportConfig` now rejects boolean and non-integral integer limits, rejects
+  boolean/non-finite `requests_per_second` (also validated via CLI) and
+  `retry_backoff_seconds` (Python-API-only), storing both as validated `float`
+  values, rejects non-`datetime` `since`/`until` values such as ISO strings and `date`
+  objects, and normalizes naive/aware `since`/`until` datetimes to UTC before
+  comparison.
 - **A fence inside a multiline string no longer cuts a fenced JSON reply
   short (#1201)** — in a reply that starts with a fence, such as
   ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
