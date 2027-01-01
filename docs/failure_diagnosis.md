@@ -248,20 +248,27 @@ can match. Exponent signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles
 `0012.50` and leading-dot fractions such as `.50`. Grouping remains
 significant. A private `1,234.50` matches `1,234.5`, while `1234567`
-does not match `1,234,567`. For CSV with a header, the check compares
-amounts in each cell, including quoted cells spanning multiple lines
-and CSV inside JSON strings. The fields in `.75,100` can match `0.75`
-and `100` in a list without implying an amount of `75,100`. The judge
-may collapse CSV rows into a single line. To cover this case, the check
-also considers `101,500 USD` as two fields, while a measurement such as
-`5,000 mm` stays grouped.
+does not match `1,234,567`. For CSV with a header of plain column names
+like `order_id`, the check compares amounts in each cell, including
+quoted cells spanning multiple lines and CSV inside JSON strings. The
+fields in `.75,100` can match `0.75` and `100` in a list without
+implying an amount of `75,100`. A first line such as `Paris, France`
+can be a header or prose, so the lines below it are read both ways.
 
 Punctuation can be ambiguous. The check treats `रु.500` and `₹.500`
-as 500 and keeps the group in `₹.5,100` intact. It also checks
-`$.125` as a fraction. A two-place price such as `$.75,100` can be
-cents followed by another field, so both readings are checked.
-The check does not normalize Unicode signs. It follows up to two embedded
-JSON layers in partial quotes.
+as 500 and a private `₹.5,100` as 5,100. It also checks `$.125` as a
+fraction. A price such as `$.75,100` or `$.125,500` can be a fraction
+followed by another field, so both readings are checked.
+
+A comma in text to be exported can group digits or separate fields, even
+before a unit. `Row 101,500 ok` therefore matches a private `$101`,
+`$500` or `101,500`. Three zeros stay with the amount before them, so
+`$5` does not hide `5,000`. In the same way, `".500` can follow a quoted
+label or start a quoted fraction. The check reads it both ways unless
+the other quotes settle it. These choices can hide extra evidence.
+
+The check does not normalize Unicode signs inside exponents. It follows
+up to two embedded JSON layers in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
 ASCII letters and digits stay together, so user ID `42` matches `case-42`
 but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for

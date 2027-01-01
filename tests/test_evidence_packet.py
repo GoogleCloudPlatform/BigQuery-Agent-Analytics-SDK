@@ -20,6 +20,7 @@ import re
 
 import pytest
 
+from bigquery_agent_analytics import evidence_packet
 from bigquery_agent_analytics.categorical_evaluator import build_categorical_report
 from bigquery_agent_analytics.categorical_evaluator import CategoricalMetricResult
 from bigquery_agent_analytics.categorical_evaluator import CategoricalSessionResult
@@ -375,6 +376,7 @@ def test_signed_answer_still_matches_the_amount_after_a_hyphen():
         (5, "Use 1e-5 as the tolerance"),
         (".75", "Read 12.75 mm"),
         (5317, r'City: "\u5317"'),
+        ('the "big" pipe', 'item,qty\n"the ""big"" pipe",2'),
     ],
 )
 def test_extra_amount_checks_preserve_conservative_literal_matches(
@@ -612,6 +614,131 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         (500, "Field 'total'.500"),
         ("Answer:42.5", "Observed 42.50"),
         ("42.5, then stop", "Observed 42.50"),
+        # A quote pairs with the one that opened it, not the one beside it.
+        ("0.75", "Compare 'a' and '.75'"),
+        ("$500", "Column `total`.500"),
+        # Typographic quotes can follow a label too.
+        ("$500", "Field “key:”.500"),
+        ("$500", "Field ‘key:’.500"),
+        ("$500", "Field «key:».500"),
+        ("$500", "Prompt “Total: ”.500"),
+        ("$500", "Feld „total“.500"),
+        ("$500", "Felt »total«.500"),
+        ('Start "label\nend:".500', "Observed 500"),
+        # Check both readings when a quote has no partner.
+        ("$500", 'Pipe 6" wide, "key:".500'),
+        ("0.75", 'Pipe 6" wide, ".75"'),
+        ("$500", 'Pipe 6" wide, "total".500, 7" long'),
+        ("$500", 'item,qty "the ""total"".500",1'),
+        ("0.05", "Paid ₹.050"),
+        # A word after the last field does not join the fields.
+        ("$101", "row 101,500 ok"),
+        ("2026-11-15,500", "Total 15,500 rows"),
+        ("Price 500 USD", "Paid ₹.5,500 USD"),
+        ("$500", '{"csv": "order_id,amount\\n101,500 USD'),
+        ("500.0 mm", '{"csv": "low,high\\n$2,500 mm'),
+        ("$500", "region 101,500 US"),
+        ("$500", "order_id,amount,size 101,500 S"),
+        # A price can be a fraction followed by another field.
+        ("0.125", "unit_price,qty $.125,500"),
+        ("$500", "unit_price,qty $.125,500"),
+        ("125,500", "unit_price,qty $.125,500"),
+        ("0.5", "unit_price,qty $.5,500"),
+        ("0.75", "fee,total $.75,500.00"),
+        ("$500", "fee,total $.75,500.00"),
+        ("0.125", "unit_price,qty €.125,500"),
+        ("0.75", "unit_price,qty ₹.75,100"),
+        ("0.75", "Item#.75,100.00 in stock"),
+        ("Paid $.125,500", "Expected 0.125"),
+        ("Paid $.125,500 mm", "Read 500.0 mm"),
+        # A table does not change how another member is read.
+        ({"summary": "$1,500 mm"}, "Total 1,500 mm"),
+        (
+            {"summary": "$1,500 mm", "table": "low,high\n$1,500 mm"},
+            "Total 1,500 mm",
+        ),
+        (
+            {"table": "low,high\n$1,500 mm", "z_summary": "$1,500 mm"},
+            "Total 1,500 mm",
+        ),
+        (["$1,500 mm", "low,high\n$1,500 mm"], "Total 1,500 mm"),
+        (
+            '{"table":"low,high\\n$1,500 mm"}\n{"summary":"$1,500 mm"}',
+            "Total 1,500 mm",
+        ),
+        ("price,size,note\n$2,500 mm,ok", "Observed $2,500 mm"),
+        ("low,high\n$75,500 mm", "Values .75,500 ok"),
+        ('{"note": "ok\\n.75 mm', "Expected 0.75"),
+        ("order_id, amount\n101,500 USD", "Observed 500.0"),
+        ("order_id, amount\nrow12,500 USD", "Observed 500.0"),
+        ("low, high\r$1,500 mm", "Read 500.0 mm"),
+        ("Paid .75, 500", "Observed 75,500"),
+        # A CSV cell can hold more than the digits next to its neighbor.
+        ('sku,price\n"id_21,500 (v1)",500 USD', "order_id,amount 21,500 USD"),
+        ('sku,price\n"id_21,500 (v1)",500 USD', "row 21,500 ok"),
+        ("sku,price\nid_1,500 USD", "Total 1,500"),
+        ("low,high\n3-1,500 mm", "Observed 500.0"),
+        ("low, high\n3-1,500 mm", "Observed 500.0"),
+        ("low,high\n$1,500-600 mm", "Read 1.0 rows"),
+        ('low,high\n"1,500",250 mm', "Total 1,500.00"),
+        ('summary,high\n"Target $500; min $1",500 mm', "Total 1,500"),
+        ('low,summary\n$1,"500 mm; cap $500"', "Total 1,500"),
+        ("low,high\n.5 to 1,500", "Total 1,500"),
+        ("low,high\nरु.75,500", "Total 75,500"),
+        ("day,rain\n.75,50", "Version 1.2.50"),
+        ("low,high\n2026-11-15 $2,500 mm", "Due 2026-11-15 $2,500"),
+        ("low,high\nMin $2,500 mm", "Observed $2,500 mm"),
+        # Inch marks and possessives change which quotes seem to pair.
+        ("$500", 'Pipe 6" wide, "key:".500, 7" long'),
+        ("$500", 'Pipe 6" wide, "key(".500, 7" long'),
+        ("$500", 'Pipe 6" wide, "plan b".500, 7" long'),
+        ("$500", 'Pipe 6" wide, "len:".500"'),
+        ("$500", 'x", "key:".500, "note'),
+        ("$500", 'total:".500, "next'),
+        ("$500", 'Field " total: ".500", 6" wide'),
+        ("$500", "Check users' 'key:'.500 in customers' logs"),
+        ("0.75", 'Pipe 6" wide, ".75", 7" long'),
+        ("0.75", 'Pipe 6" by".75, 7" by 8"'),
+        ("0.75", 'Size "by".75", 6" long'),
+        ("0.75", 'Size "by".75, 6" long'),
+        ("$500", 'Pipe 6" wide, ".500", 7" long'),
+        ("$500", 'Pipe 6" wide, " total: ".500"'),
+        ("$500", 'Pipe 6" wide, " len:".500"'),
+        ("$500", 'Pipe 6" wide, " len:".500in"'),
+        ("$500", 'Pipe 6" wide, ":key:".500"'),
+        ("$500", 'Pipe 6" wide, ".key:".500"'),
+        ("$500", 'Pipe 6" wide, "a: 1" ".500"'),
+        ("$500", '6" wide, "x" " total: ".500"'),
+        ("$500", "Check users' ' total: '.500'"),
+        ("$500", "Check 'the users' total: '.500'"),
+        ("$500", 'The "pipe 6" wide, len: ".500" ok'),
+        ("$500", 'len: ".500 by 6" wide'),
+        ("$500", 'Field r" total:".500"'),
+        ("$500", 'x", " total:".500"'),
+        ("$500", 'a "b " c ".500"'),
+        ("$500", 'Row "a"key:".500" ok'),
+        ("$500", "Note total: ”.500” ok"),
+        ("0.75", '6"-wide (max)".75 of rows'),
+        ("0.75", '6"(max)".75 of rows'),
+        ("0.75", "a'=1 AND y=N'.75"),
+        ("0.75", "b'=(1) AND y=(N)'.75"),
+        ("0.75", 'Field "a r".75 ok'),
+        ("0.75", 'Set "x=".75 mm'),
+        ("0.75", "Check users' score '.75'"),
+        ("$500", "Check users' 'key:'.500"),
+        ("0.75", 'Pipe 5" wide r".75"'),
+        ("0.75", 'WHERE c LIKE \'%"%\' AND v = ".75"'),
+        ("$500", 's.split(\'"\'); Field "key:".500'),
+        ("$500", "Note \"missing ' token\" and 'key:'.500"),
+        # Each CSV cell has its own quotes and its own first number.
+        ("item,length\nkey:'.500,100'", "Paid $500"),
+        ("item,length\nkey:'.500,100'", "row 500,100 ok"),
+        ('item,length\n"key:"".500","100"""', "Paid $500"),
+        ('item,length\n"key:"".500","100 in"""', "Paid $500"),
+        ("price,qty\n₹.500,100", "Paid $500"),
+        ("price,qty\n$.500,100 mm", "Total 500,100"),
+        ("price,qty\nरु.500,100 mm", "Total 500,100"),
+        ('item,length\n"Field ""total"".500","100 in"', "row 500,100 ok"),
     ],
 )
 def test_private_amount_after_punctuation(reference, quote):
@@ -663,7 +790,6 @@ def test_private_amount_after_punctuation(reference, quote):
         ("0.50", "Expected .5", "Paid ₹.5000"),
         ("0.50", "Expected .5", "Paid ₹.5,000"),
         ("0.50", "Expected .5", "Paid ₹.5,500 USD"),
-        ("Price 500 USD", "Expected 500.0", "Paid ₹.5,500 USD"),
         ("0 mm", "Read 0.0 mm", "Read 5,000.00 mm"),
         ("0 mm", "Read 0.0 mm", "Total 5,000.00"),
         ("day,rain\n.75,500.00", "Read 500.0", "Total 75,500"),
@@ -735,16 +861,60 @@ def test_private_amount_after_punctuation(reference, quote):
         ("rate,total\n.75,123,456", "Paid 123,456", "Step 123 failed"),
         ("rate,total\n.75,123,456", "Expected 0.75", "Check 456 rows"),
         ("id_1,234", "Check id_1,234", "Processed 1,234 rows"),
-        ("2026-11-15,500", "Observed 500", "Total 15,500 rows"),
         ({"width": "5 mm"}, "Read 5.0 mm", "Read 5,000 mm today"),
         (["5 mm"], "Read 5.0 mm", "Read 5,000 mm"),
         ('day,rain\n1,"5 mm"', "Read 5.0 mm", "Read 5,000 mm"),
-        ("5 mm", "Read 5,000 mm2", "Read 5,000 mm"),
+        ("5 mm", "Read 5.0 mm", "Read 5,000 mm2"),
         ("-5 mm", "Read -5.0 mm", "Read 5,000 mm"),
         ("+5 mm", "Read 5.0 mm", "Read 5,000 mm"),
         ('|1|".75"|', "Read 0.75", "Check 75 values"),
         ('x>".05"', "Read 0.05", "Check 5 values"),
         (1234567, "Total 1234567", "Total 1,234,567"),
+        ("75 mm", "Read 75.0 mm", "Didn't show '.75'"),
+        ("0.50", "Expected .5", 'Field "कुल रु".500'),
+        ("0.50", "Expected .5", 'कुल "रु".500'),
+        ("0.50", "Expected .5", "Paid ₨.5,500 USD"),
+        ("5 μs", "Read 5.0 μs", "Read 5,000 μs"),
+        (
+            "low,high\r\n$1,500 mm\r\n$2,600 mm",
+            "Read 600.0 mm",
+            "Total 1,500 mm",
+        ),
+        (
+            "low,high\r$1,500 mm\r$2,600 mm",
+            "Read 500.0 mm",
+            "Total 1,500 mm",
+        ),
+        ('"day,rain\\n.75,500"', "Read 500.0", "Total 75,500"),
+        ('"low,high\\n$1,500 mm"', "Read 500.0 mm", "Total 1,500 mm"),
+        ("day,rain\n-.75,500", "Read 500.0", "Total 75,500"),
+        ("day,rain\nRate .75,500", "Read 500.0", "Total 75,500"),
+        ("low, high\n$2,500,000", "Total 2,500,000", "Total 1,500,000"),
+        ("75 mm", "Read 75.0 mm", '{"note": "", "rate": ".75"}'),
+        ("75 mm", "Read 75.0 mm", """{"sql": "WHERE x = '.75'"}"""),
+        ("0.50", "Expected .5", "Feld „total“.500"),
+        ("price,qty\n₹.500,100", "Paid $500", "Expected 0.5"),
+        (
+            'note,length\n"Field ""total"".500","100"""',
+            "Paid $500",
+            "Expected 0.5",
+        ),
+        ("75 mm", "Read 75.0 mm", 'Row "rain": ".75%" is dry'),
+        ("Paid 75,500", "Total 75,500", '{"csv": "day,rain\\n.75,500"}'),
+        ("$75", "Paid 75.0", '{"note": "ok\\n.75"}'),
+        ("Paris, France\nTotal €5,000.00", "Read 5,000 mm", "Step 5 failed"),
+        (
+            "Hello, world\nMeasured 5,000.00 mm",
+            "Read 5,000 mm",
+            "Step 5 failed",
+        ),
+        (
+            "Paris, France\nTotal €5,000.00 EUR",
+            "Paid 5,000.00 EUR",
+            "Step 5 failed",
+        ),
+        ("1,500\n2,500", "Observed 1,500", "Observed 500"),
+        ("1,234.5e20", "Paid 1,234.5e20", "Paid 1,234.5e2"),
     ],
 )
 def test_decimal_and_grouped_answers_do_not_supply_fragments(
@@ -757,6 +927,23 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
   assert packet["issue"]["title"] == "withheld"
   assert packet["fix"]["test_steps"] == other
   assert amount not in md and json.dumps(other, ensure_ascii=False) in md
+
+
+def test_long_text_with_many_quotes_is_scanned_once(monkeypatch):
+  scans = []
+  readings = evidence_packet._quote_readings
+
+  def scan(text, family):
+    scans.append(family)
+    return readings(text, family)
+
+  monkeypatch.setattr(evidence_packet, "_quote_readings", scan)
+  steps = '".75",100 ' * 5000
+  raw, _ = build_evidence_packet(
+      [_example(reference_answer="$9")], test_steps=steps
+  )
+  assert json.loads(raw)["fix"]["test_steps"] == steps
+  assert len(scans) == 1
 
 
 @pytest.mark.parametrize("rate", [".75", "0.75"])
