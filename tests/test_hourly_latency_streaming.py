@@ -189,6 +189,13 @@ async def test_only_replies_with_a_latency_count(call, legacy, position, hour):
   assert (await _inputs(rows, call, legacy))[position] == {hour: 900}
 
 
+@_every_input
+@pytest.mark.asyncio
+async def test_call_of_zero_ms_counts(call, legacy, position, hour):
+  rows = [_reply(hour, 0, "a"), _reply(hour, 1000, "b")]
+  assert (await _inputs(rows, call, legacy))[position] == {hour: 500}
+
+
 @pytest.mark.asyncio
 async def test_call_that_streams_across_the_cutoff_is_recent():
   rows = [

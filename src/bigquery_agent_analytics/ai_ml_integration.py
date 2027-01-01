@@ -1056,7 +1056,8 @@ def _hourly_latency_sql(since: str, until: str = "TRUE") -> str:
 
   A streamed call logs one ``LLM_RESPONSE`` per chunk, all on the call's
   span, each with the latency so far. It counts once, with its highest
-  latency, in the hour of its last chunk.
+  latency, in the hour of its last chunk. Rows without ``total_ms`` are
+  skipped.
 
   *since* filters the rows to read. *until* filters the calls by their last
   chunk, so a call still streaming at that time is not counted half done.
