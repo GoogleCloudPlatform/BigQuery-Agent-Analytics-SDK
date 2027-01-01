@@ -1193,6 +1193,175 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 ("a,b\n101,000USD5,x", "Paid 101,000"),
                 ("a,b\n101,000USD-5,x", "Paid 101,000"),
                 ("a,b\n5,000USD5,x", "Total $5", "Paid 5,000"),
+                # Without a space, Order,Amount is a header and not prose.
+                *(
+                    (f"{header}\n101,000,000 USD", "Order 101")
+                    for header in ("Order,Amount", "City,Fee", "Order, Amount")
+                ),
+                ("Price,Qty\n$5,000,000", "Total $5"),
+                # A row with a field for each column has no room for 000.
+                ("price, col2, col3, note\n$5,000,000,ok", "Total $5"),
+                ("price, col2, col3, col4\n$5,000,000,000.50", "Total $5"),
+                # In a short row, only the last price can be complete.
+                ("a, b, c, d\n$5,000,ok", "Total $5"),
+                ("a, b, c, d, e\n$5,000,$2,000", "Total $5"),
+                ("a, b, c, d, e\n$5,000,101,202", "Total $5"),
+                ("a, b, c, d, e, f\n$5,000,000,$2,000", "Total $5"),
+                # Another price that touches 000 makes 000 a field.
+                *(
+                    (f"{header}\n$5,000{price},x", "Total $5")
+                    for header in ("a,b", "a, b")
+                    for price in ("$7", "€7", "€-7", "£7", "руб7", ".5$7")
+                ),
+                ("a,b\n$5,000€7,101", "Total $5", "Paid 5,000", "Order 101"),
+                ("a,b\n101$5,250,ok", "Order 101", "Count 250"),
+                # FR, KR and RS can be country codes.
+                *(
+                    (f"a,b\n{row},ok", "Order 101", "Count 250")
+                    for code in ("FR", "KR", "RS")
+                    for row in (f"101,250 {code}", f"{code} 101,250")
+                ),
+                # A fraction other than .00 and a range can be fields.
+                ("City, Delta\nStore 42,000.50 mm", "In Store 42", "Delta 0.5"),
+                ("City, Delta\nStore 42,000.05 mm", "In Store 42"),
+                *(
+                    (f"City, Range\nOrder 101,{field}", "Order ID 101")
+                    for field in ("000-2", "000/2", "000:2")
+                ),
+                *(
+                    row
+                    for sign in "-/:"
+                    for row in (
+                        (f"City, Delta\nStore 42,000.00{sign}2", "In Store 42"),
+                        (f"City, Range\nOrder 101,000{sign}.5", "Order ID 101"),
+                        (
+                            f"a, b\n101,000{sign}2,5,000 USD",
+                            "Order ID 101",
+                            "Paid 101,000",
+                        ),
+                        (f"a,b\n$5,000{sign}2,x", "Total $5", "Paid 5,000"),
+                        (f"a, b, c\n1,500,000{sign}2,$5,250", "Count 250"),
+                    )
+                ),
+                ("a,b\n$5,000.50-2,x", "Total $5", "Paid 5,000.50"),
+                ("a, b, c\n$5,250,000.00-2,ok,y", "Total $5", "Count 250"),
+                ("City, Amount\nAmount 101,000", "Order ID 101"),
+                # Only a row with one range and nothing else joins 000-2.
+                ("a, b, c\n1,000-2,500,$5,250", "Use 1 mm", "Paid 1,000"),
+                *(
+                    (row, "Order ID 101")
+                    for row in (
+                        "a, b\n101,000-2 mm,202",
+                        "a, b\n101,000-2,202,000-2",
+                        "a, b\n101,000-2,202,000-2,250",
+                        "a,b\n101,000-2,250",
+                        "a, b, c\n101,000-2,250",
+                        'a, b, c\n"x 5",101,000-2,500',
+                        "a, b, c\n7,000-2,Order 101,000",
+                        "a,b,c\n18,500,Order 101,000-2",
+                    )
+                ),
+                ("a, b\nSKU5,250,000-2", "Count 250"),
+                *(
+                    (f"{header}\n$12,000.50", "Total $12", "Delta 0.5")
+                    for header in ("Fee, Qty", "a, b, c", "Paris, France")
+                ),
+                ("Paris, France\nTotal €5,000.50", "Total $5", "Delta 0.5"),
+                # In 101,000,250 USD the 101 can be a field.
+                *(
+                    (f"{header}\n101,000,250{end}", "Order ID 101")
+                    for header in ("a,b", "a, b")
+                    for end in (" USD", "€", ".50 USD")
+                ),
+                ("a,b,c\n101,000,250 USD,ok", "Order ID 101"),
+                # The 101.50 in $3,250,101.50 can be a field, like the 101.
+                *(
+                    (f"a, b, c\n{row},101.50", "Amount 101.5")
+                    for row in (
+                        "18,500,$3,250",
+                        "18,500,$3,000",
+                        "101,000,$3,250",
+                    )
+                ),
+                ("a, b, c\n18,500,$3,000,000.50", "Delta 0.5"),
+                ("a, b, c\n18,500,$3,250,101 USD", "Order ID 101"),
+                ("a,b,c\n5,000,$5,250,000", "Count 250"),
+                ("a, b, c, d\n101,000,250 USD,Order 5,000", "Total $5"),
+                # The dot in $.75 and USD.75 can start a fraction.
+                *(
+                    (
+                        f"{header}\n{price},{field},ok",
+                        "Count 75",
+                        "Read 0.75 mm",
+                    )
+                    for header in ("a,b", "a, b")
+                    for price in ("$.75", "USD.75")
+                    for field in ("100", "000")
+                ),
+                ("Fee, Qty\n$.5,000", "Total $5"),
+                # The comma in Paris, France is part of a cell.
+                *(
+                    (f"order_id, fee, note\n{row}", "Order ID 101")
+                    for row in (
+                        "$101,000,Jan 1, 2026",
+                        "$101,000,Paris, France",
+                        "$101,000, Paris,France",
+                        "$101,000,2026, May",
+                        "$101,500,items, 42",
+                        "$101,500,42, items",
+                        "Paris, France,Order 101,000",
+                        '"$5",  "x, y",$101,000',
+                        # These numbers are not part of an amount.
+                        "$101,000,123 Main St, Apt 2",
+                        "$101,000,100 items, 42",
+                        "$101,000,202-555-0199, ext 4",
+                        "$101,000,123 Main St, Apt 2, x",
+                        '$101,000,"000", France',
+                        '$101,000,"500", France',
+                        # Two separators are needed, but only one has a space.
+                        "$101,000,250, items",
+                        "$101,000,100, Paris",
+                        "$101,000,100.50, items",
+                        # Text can follow a closing quote, or the quote is
+                        # never closed.
+                        '$101,000,"a" "b", France',
+                        '$101,000, Paris, France,"500',
+                    )
+                ),
+                ("a, b, c, d\n$101,000,250, x, y", "Order ID 101"),
+                ('a,b,c,d\n"x"y"z",$101,000,Paris, France', "Order ID 101"),
+                # Below this header, a quote after a space is part of the text.
+                ('a,b,c\n$101,000, "x, y",z', "Order ID 101"),
+                *(
+                    (f"order_id,fee,note\nx,y,z\n{row}", "Order ID 101")
+                    for row in (
+                        "$101,000,Paris, France, UK",
+                        "$101,000,Paris,\tFrance",
+                        "$101,000,123 Main St, Apt 2",
+                        '$101,000,"a ""b""", France',
+                    )
+                ),
+                (
+                    "order_id, fee, note\n$42,000.50,Paris, France",
+                    "Total $42",
+                    "Delta 0.5",
+                ),
+                # A quoted cell is complete.
+                ('a,b,c\n"$5",250,"Paris, France",x', "Total $5", "Count 250"),
+                *(
+                    (f'a,b,c\n{cell},"$5",250,x', "Total $5", "Count 250")
+                    for cell in ('"a" "b"', '"x"y"z"', '"x "",\r\ny,z"')
+                ),
+                ('a,b\n"$5,000-2",ok', "Paid 5,000"),
+                # Another number that touches 000 makes 000 a field.
+                *(
+                    (f"a,b\n$5,000{text},x", "Total $5")
+                    for text in ("€€7", "$$7", ".$7", "мм7", "α7")
+                ),
+                *(
+                    (f"a,b\n$5,000.50{text},x", "Total $5", "Paid 5,000.50")
+                    for text in ("FR5", "x5")
+                ),
                 # A currency code can be next to the number.
                 ("USD5,000", "Paid 5,000", "Total $5,000"),
                 ("XCG5,000", "Paid 5,000"),
@@ -1523,6 +1692,27 @@ def test_private_amount_after_punctuation(reference, quote):
             for price in ("€5,000.00", "-€5,000.00", "€ 5,000", "Rs.5,000.00")
         ),
         ("a, b, c\nTotal €5,000,000", "Paid 5,000,000", "Step 5 failed"),
+        ("a, b, c, d\n$5,000,000", "Paid 5,000,000", "Step 5 failed"),
+        ("a, b, c, d, e\n101,$5,000", "Order ID 101", "Step 5 failed"),
+        ("Price, Qty\n$5,000,000", "Paid 5,000,000", "Step 5 failed"),
+        # A space after every comma, or a few, can also separate columns.
+        *(
+            (f"a, b, c\n{row}", "Paid 5,000", "Step 5 failed")
+            for row in ("$5,000, Paris, France", " $5,000,ok,x")
+        ),
+        # The end of a line is not a space before an empty last cell.
+        *(
+            (f"a,b,c\n$5,000,x,{end}", "Paid 5,000", "Step 5 failed")
+            for end in ("", "\n1,2,3", "\r\n1,2,3")
+        ),
+        ("a, b, c\n18,500,$3,250", "Paid 3,250", "Step 3 failed"),
+        ("a,b,c\n$5,250,€7,000", "Paid 5,250", "Step 7 failed"),
+        ("a,b\n$5,000,000.00", "Paid 5,000,000", "Step 5 failed"),
+        ("Range 1,000-2,500", "In range 1,000-2,500", "Check 1,000 rows"),
+        ("AUSD.75", "Check 75 rows", "Read 0.75 mm"),
+        # Without a digit after the dot, USD. is not a price.
+        ("$.", "Costs in $.", "Costs in USD."),
+        ("$.id", "Read from $.id", "Read from ALL.id"),
         ("Paris, France\n5,000,000", "Paid 5,000,000", "Step 5 failed"),
         (
             "order_id, amount, total\n101,000,$5,000",
@@ -1573,8 +1763,14 @@ def test_private_amount_after_punctuation(reference, quote):
                 "£5,250",
                 "Rs.5,250",
                 "Rs. 5,000",
+                "RS. 5,000",
+                "RS.5,250",
+                "rs 5,250",
                 "Fr.5,250",
+                "fr.5,250",
                 "kr 5,250",
+                "Kr 5,250",
+                "US$5,250",
                 "zł 5,250",
                 "руб.5,250",
                 "रु.5,250",
@@ -1637,6 +1833,8 @@ def test_private_amount_after_punctuation(reference, quote):
             "Read 5,000 mm",
             "Step 5 failed",
         ),
+        ("Hello, world\nRead 5,000/day", "Read 5,000 mm", "Step 5 failed"),
+        ("Hello, world\nRead 5,000.0mm", "Read 5,000 mm", "Step 5 failed"),
         # Other capitals before a number are part of an identifier.
         *(
             (name + number, f"Got {name}{number}", f"Step {number} failed")
