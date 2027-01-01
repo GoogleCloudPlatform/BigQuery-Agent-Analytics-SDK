@@ -835,6 +835,14 @@ class TestSessionMetadataQuery:
 
     assert "state_changes" in _SESSION_METADATA_QUERY
 
+  def test_sessions_with_the_same_start_have_a_fixed_order(self):
+    from bigquery_agent_analytics.insights import _SESSION_METADATA_QUERY
+
+    before_limit, _ = _SESSION_METADATA_QUERY.split("LIMIT @max_sessions")
+    assert before_limit.rstrip().endswith(
+        "ORDER BY start_time DESC, session_id"
+    )
+
   def test_uses_json_value(self):
     from bigquery_agent_analytics.insights import _SESSION_METADATA_QUERY
 
