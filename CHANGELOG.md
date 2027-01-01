@@ -137,6 +137,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The batch LLM judge says why a session was left unscored (#1201)** — On
+  the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
+  now gives the feedback "Invalid judge score for <criterion>: expected a
+  number from 0 to 10, got <value>.", the Gemini API judge's message plus the
+  value, followed by the judge's justification. Before, the feedback held only
+  the justification, often empty. A justification that is a list or an object
+  is written as JSON instead of a Python repr. After the replies for every
+  criterion are merged, a session left without a score for some criteria lists
+  them in `SessionScore.details["unscored_criteria"]`, on the `AI.GENERATE`
+  path too, and the debug log names them. A reply that isn't a JSON object,
+  including a list around a score object such as `[{"correctness": 9}]`, is
+  still left unscored, as the Gemini API judge leaves it, with the reply as the
+  feedback. Scores and pass results are unchanged.
 - **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
   When an LLM judge's reply has no readable score for a criterion,
   `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
@@ -159,6 +172,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checking whether an array was cut off, so these replies return `None` too.
   A complete array with a raw newline is read as before. A fenced reply after
   prose also no longer decodes each failed bracket twice.
+- **`Client.evaluate` reads the most recent sessions (#55)** — with more
+  sessions than `limit` (100 by default), the `SystemEvaluator` query and the
+  `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an
+  `ORDER BY`, so BigQuery was free to return any of them. Two runs over the
+  same data could score different sessions, and a judge with several criteria,
+  which runs one query per criterion, could miss a criterion for a session and
+  fail it. All three now take the newest sessions first, with `session_id` as
+  the tiebreaker, as `list_traces` and `evaluate_categorical` do.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
