@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Iterable, Mapping
-import copy
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
@@ -66,6 +65,10 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MISSING = object()
 _SOURCE_STATUS_ERROR = "[SOURCE_STATUS_ERROR]"
 _WATERMARK_VERSION = 1
+# Chosen to stay comfortably below Python's default recursion limit and
+# downstream JSON serializer nesting limits while leaving room for the run
+# envelope.
+_MAX_JSON_DEPTH = 200
 _FIELD_MAPPING_NAMES = (
     "run_id",
     "trace_id",
@@ -216,12 +219,14 @@ class ExportConfig:
         ) from exc
       if not math.isfinite(interval):
         raise ValueError("requests_per_second must be positive or None")
+      object.__setattr__(self, "requests_per_second", rps)
     _validate_int_option(self.max_retries, "max_retries", minimum=0)
-    _validate_finite_float_option(
+    backoff = _validate_finite_float_option(
         self.retry_backoff_seconds,
         "retry_backoff_seconds",
         strictly_positive=False,
     )
+    object.__setattr__(self, "retry_backoff_seconds", backoff)
     _validate_int_option(self.max_dropped_rows, "max_dropped_rows", minimum=0)
     if self.since is not None:
       object.__setattr__(
@@ -391,7 +396,7 @@ def _path_value(
     if decode_json and isinstance(value, str):
       try:
         value = json.loads(value)
-      except (json.JSONDecodeError, TypeError):
+      except (json.JSONDecodeError, TypeError, RecursionError):
         return _MISSING
     if not isinstance(value, Mapping) or segment not in value:
       return _MISSING
@@ -399,7 +404,7 @@ def _path_value(
   if decode_json and isinstance(value, str):
     try:
       return json.loads(value)
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError, RecursionError):
       pass
   return value
 
@@ -448,7 +453,10 @@ def _normalize_config_datetime(value: Any, name: str) -> datetime:
     raise ValueError(f"{name} must be a datetime or None")
   if value.tzinfo is None:
     return value.replace(tzinfo=timezone.utc)
-  return value.astimezone(timezone.utc)
+  try:
+    return value.astimezone(timezone.utc)
+  except OverflowError as exc:
+    raise ValueError(f"{name} is out of range for UTC conversion") from exc
 
 
 def _is_valid_scalar_text(value: Any) -> bool:
@@ -485,6 +493,47 @@ def _optional_string(
   return str(value)
 
 
+def _non_finite_float_label(value: float) -> str | None:
+  if math.isnan(value):
+    return "NaN"
+  if math.isinf(value):
+    return "Infinity" if value > 0 else "-Infinity"
+  return None
+
+
+def _cursor_string(row: Mapping[str, Any], path: tuple[str, ...] | None) -> str:
+  """Format a cursor component for incremental watermark comparisons.
+
+  Aligns missing/``None`` (``""``), ``bool`` (``"true"``/``"false"``), and
+  non-finite ``float``/``Decimal`` (``"nan"``/``"inf"``/``"-inf"``) with
+  BigQuery's ``COALESCE(CAST(... AS STRING), '')`` output. Finite floats and
+  decimals keep Python ``str()`` formatting, and unsupported cursor types
+  (such as ``bytes``, ``date``, or ``time``) continue falling back to ``""``.
+  """
+  value = _path_value(row, path)
+  if value is _MISSING or value is None:
+    return ""
+  if isinstance(value, bool):
+    return "true" if value else "false"
+  if isinstance(value, str):
+    return value
+  if isinstance(value, int):
+    return str(value)
+  if isinstance(value, float):
+    if math.isnan(value):
+      return "nan"
+    if math.isinf(value):
+      return "inf" if value > 0 else "-inf"
+    return str(value)
+  if isinstance(value, Decimal):
+    if value.is_nan():
+      return "nan"
+    if value.is_infinite():
+      return "-inf" if value.is_signed() else "inf"
+    return str(value)
+  return ""
+
+
 def _as_datetime(value: Any) -> datetime | None:
   if isinstance(value, datetime):
     parsed = value
@@ -497,7 +546,10 @@ def _as_datetime(value: Any) -> datetime | None:
     return None
   if parsed.tzinfo is None:
     return parsed.replace(tzinfo=timezone.utc)
-  return parsed.astimezone(timezone.utc)
+  try:
+    return parsed.astimezone(timezone.utc)
+  except OverflowError:
+    return None
 
 
 def _as_io(value: Any) -> dict[str, Any] | None:
@@ -508,33 +560,114 @@ def _as_io(value: Any) -> dict[str, Any] | None:
   return {"value": _json_compatible(value)}
 
 
-def _json_compatible(value: Any) -> Any:
-  """Encode BigQuery scalar/container values without inspecting semantics."""
+def _json_scalar_or_container(value: Any) -> tuple[bool, Any]:
   if value is None or isinstance(value, (str, bool, int)):
-    return value
+    return False, value
   if isinstance(value, float):
-    if math.isnan(value):
-      return "NaN"
-    if math.isinf(value):
-      return "Infinity" if value > 0 else "-Infinity"
-    return value
+    non_finite = _non_finite_float_label(value)
+    return False, non_finite if non_finite is not None else value
   if isinstance(value, bytes):
-    return {
+    return False, {
         "encoding": "base64",
         "data": base64.b64encode(value).decode("ascii"),
     }
   if isinstance(value, Decimal):
-    return str(value)
+    return False, str(value)
   if isinstance(value, (datetime, date, datetime_time)):
-    return value.isoformat()
+    return False, value.isoformat()
   if isinstance(value, uuid.UUID):
-    return str(value)
+    return False, str(value)
   items = getattr(value, "items", None)
   if callable(items):
-    return {str(key): _json_compatible(item) for key, item in items()}
+    return True, ("mapping", items())
   if isinstance(value, (list, tuple)):
-    return [_json_compatible(item) for item in value]
-  return str(value)
+    return True, ("sequence", value)
+  return False, str(value)
+
+
+def _json_compatible(value: Any, *, max_depth: int = _MAX_JSON_DEPTH) -> Any:
+  """Encode BigQuery scalar/container values without inspecting semantics."""
+  is_container, encoded = _json_scalar_or_container(value)
+  if not is_container:
+    return encoded
+  if max_depth < 1:
+    raise ValueError(f"payload nesting exceeds maximum depth of {max_depth}")
+  kind, raw_children = encoded
+  root: Any = {} if kind == "mapping" else []
+  stack: list[tuple[str, Any, Any, int]] = [(kind, root, iter(raw_children), 1)]
+  while stack:
+    cur_kind, target, iterator, depth = stack[-1]
+    try:
+      entry = next(iterator)
+    except StopIteration:
+      stack.pop()
+      continue
+    if cur_kind == "mapping":
+      key, child = entry
+      child_key: Any = str(key)
+    else:
+      child = entry
+      child_key = None
+    child_is_container, child_encoded = _json_scalar_or_container(child)
+    if not child_is_container:
+      if cur_kind == "mapping":
+        target[child_key] = child_encoded
+      else:
+        target.append(child_encoded)
+      continue
+    next_depth = depth + 1
+    if next_depth > max_depth:
+      raise ValueError(f"payload nesting exceeds maximum depth of {max_depth}")
+    sub_kind, sub_children = child_encoded
+    sub_target: Any = {} if sub_kind == "mapping" else []
+    if cur_kind == "mapping":
+      target[child_key] = sub_target
+    else:
+      target.append(sub_target)
+    stack.append((sub_kind, sub_target, iter(sub_children), next_depth))
+  return root
+
+
+def _clone_run_payload(value: Any) -> Any:
+  """Iteratively deep-copy run payload dicts and lists without recursion."""
+  if isinstance(value, dict):
+    root: Any = {}
+    stack: list[tuple[Any, Any]] = [(root, iter(value.items()))]
+  elif isinstance(value, list):
+    root = []
+    stack = [(root, iter(value))]
+  else:
+    return value
+  while stack:
+    target, iterator = stack[-1]
+    try:
+      entry = next(iterator)
+    except StopIteration:
+      stack.pop()
+      continue
+    if isinstance(target, dict):
+      key, child = entry
+      if isinstance(child, dict):
+        copied: Any = {}
+        target[key] = copied
+        stack.append((copied, iter(child.items())))
+      elif isinstance(child, list):
+        copied = []
+        target[key] = copied
+        stack.append((copied, iter(child)))
+      else:
+        target[key] = child
+    elif isinstance(entry, dict):
+      copied = {}
+      target.append(copied)
+      stack.append((copied, iter(entry.items())))
+    elif isinstance(entry, list):
+      copied = []
+      target.append(copied)
+      stack.append((copied, iter(entry)))
+    else:
+      target.append(entry)
+  return root
 
 
 def _add_latency(start_time: datetime, latency: Any) -> datetime | None:
@@ -922,8 +1055,8 @@ def _row_watermark(row: Mapping[str, Any], mapping: FieldMapping) -> _Watermark:
   """Return a total-order cursor even when the row itself is malformed."""
   return _Watermark(
       _as_datetime(_path_value(row, mapping.start_time)) or _EPOCH,
-      _optional_string(row, mapping.trace_id) or "",
-      _optional_string(row, mapping.run_id) or "",
+      _cursor_string(row, mapping.trace_id),
+      _cursor_string(row, mapping.run_id),
   )
 
 
@@ -936,7 +1069,10 @@ def _load_watermark(
 ) -> _Watermark | None:
   if not path.exists():
     return None
-  raw = json.loads(path.read_text(encoding="utf-8"))
+  try:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+  except RecursionError as exc:
+    raise ValueError("watermark file is nested too deeply") from exc
   if not isinstance(raw, dict):
     raise ValueError("watermark file must contain an object")
   version = raw.get("version")
@@ -1262,7 +1398,7 @@ def export(
       try:
         _call_with_retry(
             lambda: langsmith_client.batch_ingest_runs(
-                create=copy.deepcopy(pending.runs)
+                create=_clone_run_payload(pending.runs)
             ),
             config=config,
             limiter=limiter,
@@ -1381,15 +1517,17 @@ def export(
   # Never advance past a failed API batch. Replaying successful rows is safe
   # because IDs are stable, while advancing could permanently skip failures.
   if config.incremental and failed == 0 and read_watermark is not None:
-    next_watermark = read_watermark
-    _save_watermark(
-        config.watermark_path,
-        next_watermark,
-        source=canonical_source,
-        mapping=resolved_mapping,
-        destination=destination,
-    )
-    final_watermark = next_watermark.timestamp
+    next_watermark = _max_watermark(watermark, read_watermark)
+    if next_watermark is not None:
+      if next_watermark != watermark:
+        _save_watermark(
+            config.watermark_path,
+            next_watermark,
+            source=canonical_source,
+            mapping=resolved_mapping,
+            destination=destination,
+        )
+      final_watermark = next_watermark.timestamp
 
   return ExportStats(
       rows_read=rows_read,

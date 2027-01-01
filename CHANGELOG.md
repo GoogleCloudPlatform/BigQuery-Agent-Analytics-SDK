@@ -145,13 +145,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-finite `float`/`Decimal` scalars (including `Decimal("sNaN")`), preventing
   malformed IDs from exporting as `"True"`/`"nan"` and preventing `NaN`
   `error_message` or `parent_span_id` cells from marking healthy runs as errored
-  or corrupting parent links/watermarks. `_json_compatible()` encodes non-finite
-  floats (`NaN`, `Infinity`, `-Infinity`) as strings for strict JSON compliance
-  across `inputs`, `outputs`, and `extra.metadata`. `ExportConfig` now rejects
-  boolean and non-integral integer limits, rejects boolean/non-finite
-  `requests_per_second` and `retry_backoff_seconds` (including via CLI), and
-  normalizes naive `since`/`until` datetimes to UTC before comparison;
-  `_load_watermark()` also rejects boolean `version` values.
+  or corrupting parent links. `_row_watermark()` aligns missing/`None` (`""`),
+  `bool` (`"true"`/`"false"`), and non-finite `float`/`Decimal` (`"nan"`,
+  `"inf"`, `"-inf"`) cursor components with BigQuery
+  `COALESCE(CAST(... AS STRING), '')` output (finite floats and decimals keep
+  Python `str()`, and unsupported cursor types such as `BYTES`, `date`, or
+  `time` continue falling back to `""`), and saved watermarks stay monotonic so
+  skipped rows are not re-read or cause replays. `_path_value()` catches
+  `RecursionError`, `_load_watermark()` translates `RecursionError` to
+  `ValueError` and rejects boolean `version` values, and `_json_compatible()`
+  plus batch retry payload cloning run iteratively, encoding non-finite floats
+  in JSON payloads as strings (`"NaN"`, `"Infinity"`, `"-Infinity"`) and
+  skipping rows whose decoded payloads are nested deeper than 200 container
+  levels to avoid `RecursionError` in Python or downstream serializers. Non-UTC
+  timestamps near `datetime.min`/`datetime.max` that overflow
+  `.astimezone(timezone.utc)` return `None` in `_as_datetime()`, raise
+  `ValueError` in `ExportConfig`, and exit with a CLI parameter error.
+  `ExportConfig` now rejects boolean and non-integral integer limits, rejects
+  boolean/non-finite `requests_per_second` (also validated via CLI) and
+  `retry_backoff_seconds` (Python-API-only), storing both as validated `float`
+  values, rejects non-`datetime` `since`/`until` values such as ISO strings and `date`
+  objects, and normalizes naive/aware `since`/`until` datetimes to UTC before
+  comparison.
 - **The batch LLM judge says why a session was left unscored (#1201)** — On
   the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
   now gives the feedback "Invalid judge score for <criterion>: expected a
