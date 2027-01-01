@@ -685,15 +685,20 @@ class AggregateGrader:
             scores={},
             passed=False,
         )
-      # A criterion the judge couldn't score is left out of score.scores.
-      # Here it still counts as 0.0 evidence, so the grader's average
-      # doesn't rise just because one criterion went unscored.
-      scores = {
-          criterion.name: score.scores.get(criterion.name, 0.0)
-          for criterion in evaluator._criteria
-      }
-      for name, value in score.scores.items():
-        scores.setdefault(name, value)
+      # A criterion the judge couldn't score is left out of score.scores
+      # and fails the session. Only then does it count here as 0.0
+      # evidence, so the grader's average doesn't rise just because one
+      # criterion went unscored. A passing session keeps its scores as
+      # reported, including a subclass that uses its own score names.
+      if score.passed:
+        scores = dict(score.scores)
+      else:
+        scores = {
+            criterion.name: score.scores.get(criterion.name, 0.0)
+            for criterion in evaluator._criteria
+        }
+        for name, value in score.scores.items():
+          scores.setdefault(name, value)
       return GraderResult(
           grader_name=entry.name,
           scores=scores,
