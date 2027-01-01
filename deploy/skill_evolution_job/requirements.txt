@@ -4,13 +4,15 @@
 # scripts/quality_report.py imports (golden matching, evaluation
 # rubrics) plus the BigQuery/Vertex clients.
 #
-# google-adk / google-genai are pinned EXPLICITLY on top of the SDK's
-# own floors: the SDK allows adk>=1.0 uncapped, which a fresh build
-# would resolve to untested adk 2.x / genai 2.x. The agent harness
-# needs App/LoggingPlugin (adk >= 1.32) and is proven on adk 1.32.x +
-# genai 1.73.x — keep both below the next major.
+# google-adk / google-genai are pinned explicitly on top of the SDK's
+# own floors, keeping both below their next major versions.
+# google-adk>=2.17.1 remediates CVE-2026-18236 (GHSA-8qg5-x5vm-75jx,
+# Dependabot alert 71, patched in 2.5.0) and pulls authlib>=1.9.1
+# (2.13.0+, CVE-2026-104056 / CVE-2026-96760). google-genai>=2.34,<4.0
+# matches google-adk 2.17.1's requirement; both require Python >=3.11
+# (satisfied by Dockerfile's python:3.11-slim base image).
 bigquery-agent-analytics[llm]>=0.5.1
-google-adk>=1.32,<2.0
-google-genai>=1.73,<2.0
+google-adk>=2.17.1,<3.0
+google-genai>=2.34,<4.0
 google-cloud-storage>=2.18.0
 python-dotenv>=1.0.0
