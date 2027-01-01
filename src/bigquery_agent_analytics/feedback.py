@@ -317,7 +317,9 @@ class AnalysisConfig(BaseModel):
 _FREQUENTLY_ASKED_QUERY = """\
 SELECT
   JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
-  COUNT(*) AS frequency
+  COUNT(*) AS frequency,
+  -- Over every question, not only the top_k that LIMIT keeps.
+  SUM(COUNT(*)) OVER () AS total_questions
 FROM `{project}.{dataset}.{table}`
 WHERE event_type = 'USER_MESSAGE_RECEIVED'
   AND JSON_EXTRACT_SCALAR(
@@ -355,7 +357,9 @@ errors AS (
 )
 SELECT
   u.question,
-  COUNT(*) AS frequency
+  COUNT(*) AS frequency,
+  -- Over every question, not only the top_k that LIMIT keeps.
+  SUM(COUNT(*)) OVER () AS total_questions
 FROM user_msgs u
 JOIN errors e ON u.session_id = e.session_id
 GROUP BY u.question
@@ -1021,7 +1025,7 @@ async def _frequently_asked(
       lambda: list(job.result()),
   )
 
-  total = sum(r.get("frequency", 0) for r in rows)
+  total = rows[0].get("total_questions", 0) if rows else 0
   categories = []
   for r in rows:
     q = r.get("question", "")
@@ -1075,7 +1079,7 @@ async def _frequently_unanswered(
       lambda: list(job.result()),
   )
 
-  total = sum(r.get("frequency", 0) for r in rows)
+  total = rows[0].get("total_questions", 0) if rows else 0
   categories = []
   for r in rows:
     q = r.get("question", "")
