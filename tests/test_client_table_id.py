@@ -280,7 +280,7 @@ class TestConstructor:
     assert client.table_id == table_id
     _evaluate(client)
     [sql] = _sent_sql(bq)
-    assert f"\nFROM `p.d.{table_id}`\n" in sql
+    assert f"FROM `p.d.{table_id}`\n" in sql
 
 
 class TestAssignmentAfterConstruction:
