@@ -334,14 +334,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `threshold=0.0` such a session passed. That criterion is now left out of
   `scores` and fails the session at any threshold, as on the
   `ML.GENERATE_TEXT` path (`AI.GENERATE` also leaves a reply with no score
-  unscored, but clamps a score outside 0-10 into range); the reply is still
-  its feedback, and report
+  unscored, but clamps a score outside 0-10 into range); its feedback is the
+  reply or a message saying why the score was rejected, and report
   averages no longer include those synthetic `0.0`s. A judge call that
   raises (an API error, a timeout, or `google-genai` not installed) is still
   recorded as a `0.0` score, so strict mode doesn't count it as a parse
   error, but it now fails at any threshold too. An exception with no message
   uses its type name as feedback. An `AggregateGrader` LLM grader still
-  counts an unscored criterion as `0.0` when it averages the judge's scores.
+  counts an unscored criterion as `0.0` when it averages the scores of a
+  failed session; a passing session's scores are used as reported, so an
+  `LLMAsJudge` subclass that reports its own score names keeps them.
 
 - **Blank trace event types and empty correlation IDs (#1251, #1253)** —
   `Span.from_bigquery_row()` and `TraceEvent.from_bigquery_row()` read empty
@@ -565,8 +567,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1193)** — a key such as `EvalCategory.CAPABILITY` showed as
   `capability` in the header of a list-of-dicts table but as
   `EvalCategory.CAPABILITY` in a flat dict table. Both now show
-  `capability`. `StrEnum` keys already showed their value in both, and a
-  plain `Enum` key still shows as `Class.NAME`.
+  `capability`. The same goes for any `str` subclass with its own
+  `__str__`: both tables show its underlying string. `StrEnum` keys already
+  showed their value in both, and a plain `Enum` key still shows as
+  `Class.NAME`.
 
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
