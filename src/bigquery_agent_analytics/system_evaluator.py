@@ -31,7 +31,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
+import decimal
 import logging
+import math
+import numbers
 from typing import Any, Callable, Optional
 
 from pydantic import BaseModel
@@ -85,7 +88,11 @@ class EvaluationReport(BaseModel):
   failed_sessions: int = Field(default=0)
   aggregate_scores: dict[str, float] = Field(
       default_factory=dict,
-      description="Average scores across all sessions.",
+      description=(
+          "Average score per metric across sessions. Non-finite scores"
+          " are left out of the average, and a metric with no finite"
+          " score is omitted."
+      ),
   )
   details: dict[str, Any] = Field(
       default_factory=dict,
@@ -210,6 +217,102 @@ class _MetricDef:
   detail_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None
 
 
+def _validate_finite_number(value: Any, name: str) -> float:
+  """Validates that *value* is a non-boolean finite real number."""
+  if isinstance(value, bool) or not isinstance(
+      value, (numbers.Real, decimal.Decimal)
+  ):
+    raise ValueError(f"{name} must be a finite number, got {value!r}")
+  try:
+    num = float(value)
+  except (OverflowError, ValueError) as exc:
+    raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+  if not math.isfinite(num):
+    raise ValueError(f"{name} must be a finite number, got {value!r}")
+  return num
+
+
+def _validate_unit_interval(
+    value: Any,
+    name: str,
+    *,
+    allow_str: bool = False,
+) -> float:
+  """Validates that *value* is a finite non-boolean number in ``[0.0, 1.0]``."""
+  if isinstance(value, bool):
+    raise ValueError(f"{name} must be a number, got {value!r}")
+  if allow_str and isinstance(value, str):
+    try:
+      num = float(value)
+    except ValueError as exc:
+      raise ValueError(f"{name} must be a number, got {value!r}") from exc
+  elif isinstance(value, (numbers.Real, decimal.Decimal)):
+    try:
+      num = float(value)
+    except (OverflowError, ValueError) as exc:
+      raise ValueError(f"{name} must be a number, got {value!r}") from exc
+  else:
+    raise ValueError(f"{name} must be a number, got {value!r}")
+  if not math.isfinite(num) or not 0.0 <= num <= 1.0:
+    raise ValueError(f"{name} must satisfy 0 <= {name} <= 1, got {value!r}")
+  return num
+
+
+def _validate_non_negative_number(value: Any, name: str) -> float:
+  """Validates that *value* is a finite non-boolean number >= 0."""
+  num = _validate_finite_number(value, name)
+  if num < 0.0:
+    raise ValueError(f"{name} must be >= 0, got {value!r}")
+  return num
+
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+  """Validates that *value* is a non-boolean integer >= 0."""
+  if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+  num = int(value)
+  if num < 0:
+    raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+  # add_metric() needs a budget that fits in a float. Reject an oversized
+  # integer here so the error names the caller's argument.
+  _validate_finite_number(num, name)
+  return num
+
+
+def _finite_observed_number(value: Any) -> Optional[float]:
+  """Parses a session summary metric value, returning None if non-finite.
+
+  Missing values (``None``) default to ``0.0`` to preserve existing summary
+  semantics; booleans, non-numeric values, and ``NaN``/``±inf`` return
+  ``None`` so prebuilt gates fail closed instead of passing ``-inf`` or
+  corrupted values.
+  """
+  if value is None:
+    return 0.0
+  if isinstance(value, bool) or not isinstance(
+      value, (numbers.Real, decimal.Decimal)
+  ):
+    return None
+  try:
+    num = float(value)
+  except (OverflowError, ValueError):
+    return None
+  return num if math.isfinite(num) else None
+
+
+def _within_integer_budget(value: Any, budget: int) -> bool:
+  """Returns whether a session summary count is usable and within *budget*.
+
+  ``_finite_observed_number`` decides whether the count is usable. The
+  count is then compared as given rather than as a float, so a count a
+  float cannot hold exactly, such as ``2**53 + 1`` or a ``Decimal`` with
+  more digits than a float keeps, is not rounded onto the budget.
+  """
+  if _finite_observed_number(value) is None:
+    return False
+  return (0 if value is None else value) <= budget
+
+
 class SystemEvaluator:
   """Deterministic evaluator using code-based metric functions.
 
@@ -273,12 +376,19 @@ class SystemEvaluator:
 
     Returns:
         Self for chaining.
+
+    Raises:
+        ValueError: If *threshold* is not a finite number in ``[0.0, 1.0]``
+            or *budget* is provided and not a finite number.
     """
+    validated_threshold = _validate_unit_interval(threshold, "threshold")
+    if budget is not None:
+      _validate_finite_number(budget, "budget")
     self._metrics.append(
         _MetricDef(
             name=name,
             fn=fn,
-            threshold=threshold,
+            threshold=validated_threshold,
             observed_key=observed_key,
             budget=budget,
             observed_fn=observed_fn,
@@ -302,8 +412,20 @@ class SystemEvaluator:
 
     for metric in self._metrics:
       try:
-        score = metric.fn(session_summary)
-        score = max(0.0, min(1.0, float(score)))
+        raw_score = metric.fn(session_summary)
+        if isinstance(raw_score, bool) or not isinstance(
+            raw_score, (numbers.Real, decimal.Decimal)
+        ):
+          raise ValueError(
+              f"Metric {metric.name!r} returned non-numeric score:"
+              f" {raw_score!r}"
+          )
+        score = float(raw_score)
+        if not math.isfinite(score):
+          raise ValueError(
+              f"Metric {metric.name!r} returned non-finite score: {raw_score!r}"
+          )
+        score = max(0.0, min(1.0, score))
         scores[metric.name] = score
         metric_passed = score >= metric.threshold
         if not metric_passed:
@@ -331,6 +453,14 @@ class SystemEvaluator:
           observed_value = None
       elif metric.observed_key is not None:
         observed_value = session_summary.get(metric.observed_key)
+      if isinstance(
+          observed_value, (numbers.Real, decimal.Decimal)
+      ) and not isinstance(observed_value, bool):
+        try:
+          if not math.isfinite(float(observed_value)):
+            observed_value = None
+        except (OverflowError, ValueError):
+          observed_value = None
       metric_details = {
           "observed": observed_value,
           "budget": metric.budget,
@@ -380,9 +510,15 @@ class SystemEvaluator:
         SystemEvaluator configured for latency checking.
     """
 
+    threshold_ms_val = _validate_non_negative_number(
+        threshold_ms, "threshold_ms"
+    )
+
     def _score(s: dict[str, Any]) -> float:
-      observed = s.get("avg_latency_ms", 0) or 0
-      return 1.0 if observed <= threshold_ms else 0.0
+      observed = _finite_observed_number(s.get("avg_latency_ms"))
+      if observed is None:
+        return 0.0
+      return 1.0 if observed <= threshold_ms_val else 0.0
 
     evaluator = SystemEvaluator(name="latency_evaluator")
     evaluator.add_metric(
@@ -390,7 +526,7 @@ class SystemEvaluator:
         _score,
         threshold=1.0,
         observed_key="avg_latency_ms",
-        budget=threshold_ms,
+        budget=threshold_ms_val,
     )
     return evaluator
 
@@ -407,10 +543,11 @@ class SystemEvaluator:
     Returns:
         SystemEvaluator configured for turn count checking.
     """
+    max_turns_val = _validate_non_negative_int(max_turns, "max_turns")
 
     def _score(s: dict[str, Any]) -> float:
-      observed = s.get("turn_count", 0) or 0
-      return 1.0 if observed <= max_turns else 0.0
+      within = _within_integer_budget(s.get("turn_count"), max_turns_val)
+      return 1.0 if within else 0.0
 
     evaluator = SystemEvaluator(name="turn_count_evaluator")
     evaluator.add_metric(
@@ -418,7 +555,7 @@ class SystemEvaluator:
         _score,
         threshold=1.0,
         observed_key="turn_count",
-        budget=max_turns,
+        budget=max_turns_val,
     )
     return evaluator
 
@@ -438,19 +575,25 @@ class SystemEvaluator:
     Returns:
         SystemEvaluator configured for error rate checking.
     """
+    max_error_rate_val = _validate_unit_interval(
+        max_error_rate, "max_error_rate"
+    )
 
-    def _observed(s: dict[str, Any]) -> float:
-      calls = s.get("tool_calls", 0) or 0
-      errors = s.get("tool_errors", 0) or 0
+    def _observed(s: dict[str, Any]) -> Optional[float]:
+      calls = _finite_observed_number(s.get("tool_calls"))
+      errors = _finite_observed_number(s.get("tool_errors"))
+      if calls is None or errors is None:
+        return None
       if calls <= 0:
         return 0.0
-      return errors / calls
+      rate = errors / calls
+      return rate if math.isfinite(rate) else None
 
     def _score(s: dict[str, Any]) -> float:
-      calls = s.get("tool_calls", 0) or 0
-      if calls <= 0:
-        return 1.0
-      return 1.0 if _observed(s) <= max_error_rate else 0.0
+      rate = _observed(s)
+      if rate is None:
+        return 0.0
+      return 1.0 if rate <= max_error_rate_val else 0.0
 
     evaluator = SystemEvaluator(name="error_rate_evaluator")
     evaluator.add_metric(
@@ -458,7 +601,7 @@ class SystemEvaluator:
         _score,
         threshold=1.0,
         observed_fn=_observed,
-        budget=max_error_rate,
+        budget=max_error_rate_val,
     )
     return evaluator
 
@@ -477,10 +620,11 @@ class SystemEvaluator:
     Returns:
         SystemEvaluator configured for token efficiency.
     """
+    max_tokens_val = _validate_non_negative_int(max_tokens, "max_tokens")
 
     def _score(s: dict[str, Any]) -> float:
-      observed = s.get("total_tokens", 0) or 0
-      return 1.0 if observed <= max_tokens else 0.0
+      within = _within_integer_budget(s.get("total_tokens"), max_tokens_val)
+      return 1.0 if within else 0.0
 
     evaluator = SystemEvaluator(name="token_efficiency_evaluator")
     evaluator.add_metric(
@@ -488,7 +632,7 @@ class SystemEvaluator:
         _score,
         threshold=1.0,
         observed_key="total_tokens",
-        budget=max_tokens,
+        budget=max_tokens_val,
     )
     return evaluator
 
@@ -507,10 +651,15 @@ class SystemEvaluator:
     Returns:
         SystemEvaluator configured for TTFT checking.
     """
+    threshold_ms_val = _validate_non_negative_number(
+        threshold_ms, "threshold_ms"
+    )
 
     def _score(s: dict[str, Any]) -> float:
-      observed = s.get("avg_ttft_ms", 0) or 0
-      return 1.0 if observed <= threshold_ms else 0.0
+      observed = _finite_observed_number(s.get("avg_ttft_ms"))
+      if observed is None:
+        return 0.0
+      return 1.0 if observed <= threshold_ms_val else 0.0
 
     evaluator = SystemEvaluator(name="ttft_evaluator")
     evaluator.add_metric(
@@ -518,7 +667,7 @@ class SystemEvaluator:
         _score,
         threshold=1.0,
         observed_key="avg_ttft_ms",
-        budget=threshold_ms,
+        budget=threshold_ms_val,
     )
     return evaluator
 
@@ -541,16 +690,29 @@ class SystemEvaluator:
     Returns:
         SystemEvaluator configured for cost checking.
     """
+    max_cost_val = _validate_non_negative_number(max_cost_usd, "max_cost_usd")
+    input_rate = _validate_non_negative_number(
+        input_cost_per_1k, "input_cost_per_1k"
+    )
+    output_rate = _validate_non_negative_number(
+        output_cost_per_1k, "output_cost_per_1k"
+    )
 
-    def _observed(s: dict[str, Any]) -> float:
-      input_tokens = s.get("input_tokens", 0) or 0
-      output_tokens = s.get("output_tokens", 0) or 0
-      return (input_tokens / 1000.0) * input_cost_per_1k + (
+    def _observed(s: dict[str, Any]) -> Optional[float]:
+      input_tokens = _finite_observed_number(s.get("input_tokens"))
+      output_tokens = _finite_observed_number(s.get("output_tokens"))
+      if input_tokens is None or output_tokens is None:
+        return None
+      cost = (input_tokens / 1000.0) * input_rate + (
           output_tokens / 1000.0
-      ) * output_cost_per_1k
+      ) * output_rate
+      return cost if math.isfinite(cost) else None
 
     def _score(s: dict[str, Any]) -> float:
-      return 1.0 if _observed(s) <= max_cost_usd else 0.0
+      cost = _observed(s)
+      if cost is None:
+        return 0.0
+      return 1.0 if cost <= max_cost_val else 0.0
 
     evaluator = SystemEvaluator(name="cost_evaluator")
     evaluator.add_metric(
@@ -558,7 +720,7 @@ class SystemEvaluator:
         _score,
         threshold=1.0,
         observed_fn=_observed,
-        budget=max_cost_usd,
+        budget=max_cost_val,
     )
     return evaluator
 
@@ -578,6 +740,17 @@ class SystemEvaluator:
     cache hit so older plugin data does not become a false failure by
     default.
 
+    A count that is a boolean, ``NaN``, infinite, or too large for a
+    float is corrupt, not ``0``: the session fails with score ``0.0``,
+    also at ``min_hit_rate=0.0``, and so does one whose ratio
+    overflows. ``cached_tokens`` and ``cache_telemetry_events`` are only
+    read for a session with input tokens, and ``cached_tokens`` only
+    when cache telemetry is present. Cache telemetry is missing, not
+    corrupt, when ``cache_telemetry_events`` is ``0`` or ``None``, or
+    when that key is absent and ``cached_tokens`` is absent or ``None``.
+    A legacy summary that has ``cached_tokens`` but no
+    ``cache_telemetry_events`` key is read as having telemetry.
+
     Args:
         min_hit_rate: Minimum acceptable cached-token fraction.
         fail_on_missing_telemetry: If ``True``, sessions with input
@@ -591,30 +764,43 @@ class SystemEvaluator:
     Returns:
         SystemEvaluator configured for context cache efficiency.
     """
-    try:
-      min_hit_rate = float(min_hit_rate)
-    except (TypeError, ValueError) as exc:
-      raise ValueError(
-          f"min_hit_rate must be a number, got {min_hit_rate!r}"
-      ) from exc
-    if not 0.0 <= min_hit_rate <= 1.0:
-      raise ValueError(
-          "min_hit_rate must satisfy 0 <= min_hit_rate <= 1, "
-          f"got {min_hit_rate}"
-      )
-    if not 0.0 <= cold_start_rate < warm_rate <= 1.0:
+    min_hit_rate = _validate_unit_interval(
+        min_hit_rate, "min_hit_rate", allow_str=True
+    )
+    cold_start_rate = _validate_unit_interval(
+        cold_start_rate, "cold_start_rate", allow_str=True
+    )
+    warm_rate = _validate_unit_interval(warm_rate, "warm_rate", allow_str=True)
+    if not cold_start_rate < warm_rate:
       raise ValueError(
           "cold_start_rate and warm_rate must satisfy "
           "0 <= cold_start_rate < warm_rate <= 1"
       )
 
-    def _number(value: Any, default: float = 0.0) -> float:
+    def _is_invalid_token_value(value: Any) -> bool:
       if value is None:
+        return False
+      if isinstance(value, bool):
+        return True
+      if isinstance(value, decimal.Decimal) and not value.is_finite():
+        # float() raises ValueError for a signaling NaN, which would
+        # otherwise read as a non-numeric value below.
+        return True
+      try:
+        return not math.isfinite(float(value))
+      except OverflowError:
+        return True
+      except (TypeError, ValueError):
+        return False
+
+    def _number(value: Any, default: float = 0.0) -> float:
+      if value is None or isinstance(value, bool):
         return default
       try:
-        return float(value)
-      except (TypeError, ValueError):
+        num = float(value)
+      except (OverflowError, TypeError, ValueError):
         return default
+      return num if math.isfinite(num) else default
 
     def _has_cache_telemetry(s: dict[str, Any]) -> bool:
       if "cache_telemetry_events" in s:
@@ -622,26 +808,68 @@ class SystemEvaluator:
       return s.get("cached_tokens") is not None
 
     def _rate(s: dict[str, Any]) -> Optional[float]:
-      input_tokens = _number(s.get("input_tokens"))
+      raw_input = s.get("input_tokens")
+      if _is_invalid_token_value(raw_input):
+        return None
+      input_tokens = _number(raw_input)
       if input_tokens <= 0:
         return 1.0
+      if _is_invalid_token_value(s.get("cache_telemetry_events")):
+        return None
       if not _has_cache_telemetry(s):
         return None
-      cached_tokens = _number(s.get("cached_tokens"))
-      return max(0.0, min(1.0, cached_tokens / input_tokens))
+      raw_cached = s.get("cached_tokens")
+      if _is_invalid_token_value(raw_cached):
+        return None
+      cached_tokens = _number(raw_cached)
+      ratio = cached_tokens / input_tokens
+      if not math.isfinite(ratio):
+        return None
+      return max(0.0, min(1.0, ratio))
 
     def _score(s: dict[str, Any]) -> float:
+      raw_input = s.get("input_tokens")
+      if _is_invalid_token_value(raw_input):
+        raise ValueError(f"Invalid input_tokens value: {raw_input!r}")
+      input_tokens = _number(raw_input)
+      if input_tokens <= 0:
+        return 1.0
+      # A corrupt event count is not missing telemetry: check it before
+      # the missing-telemetry branch can pass the session.
+      raw_events = s.get("cache_telemetry_events")
+      if _is_invalid_token_value(raw_events):
+        raise ValueError(
+            f"Invalid cache_telemetry_events value: {raw_events!r}"
+        )
+      if not _has_cache_telemetry(s):
+        return 0.0 if fail_on_missing_telemetry else 1.0
+      raw_cached = s.get("cached_tokens")
+      if _is_invalid_token_value(raw_cached):
+        raise ValueError(f"Invalid cached_tokens value: {raw_cached!r}")
       rate = _rate(s)
       if rate is None:
-        return 0.0 if fail_on_missing_telemetry else 1.0
+        raise ValueError("Computed context cache hit rate is non-finite")
       return rate
 
     def _details(s: dict[str, Any]) -> dict[str, Any]:
-      input_tokens = _number(s.get("input_tokens"))
-      cached_tokens = _number(s.get("cached_tokens"))
-      telemetry_events = int(_number(s.get("cache_telemetry_events")))
+      raw_input = s.get("input_tokens")
+      raw_cached = s.get("cached_tokens")
+      raw_events = s.get("cache_telemetry_events")
+      invalid_input = _is_invalid_token_value(raw_input)
+      invalid_events = _is_invalid_token_value(raw_events)
+      input_tokens = _number(raw_input)
+      cached_tokens = _number(raw_cached)
+      telemetry_events = int(_number(raw_events))
       rate = _rate(s)
-      if input_tokens <= 0:
+      # Corrupt telemetry is reported as "cold_start", never as missing:
+      # an invalid count, or cache telemetry with no usable rate (an
+      # invalid cached_tokens or an overflowing ratio).
+      if invalid_input or (
+          input_tokens > 0
+          and (invalid_events or (_has_cache_telemetry(s) and rate is None))
+      ):
+        cache_state = "cold_start"
+      elif input_tokens <= 0:
         cache_state = "no_llm_input"
       elif rate is None:
         cache_state = "no_cache_telemetry"
