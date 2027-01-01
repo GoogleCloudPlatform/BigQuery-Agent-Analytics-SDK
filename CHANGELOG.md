@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Close an issue on production evidence, and reopen it if it comes back (#1010)** —
+  `issue_store.update_issue_from_check()` runs `check_issue()` and says what it
+  would do. With `apply=True` it marks an issue that stopped as `resolved`, with
+  the deployment and the numbers of the check, or reopens the same issue after a
+  newer failure. It never changes an issue that is `not_an_issue`, and one
+  deployment closes an issue only once. `agent_issues_summary` and
+  `list_issues()` gain `resolved_by` and `reopened_count`. A view that already
+  exists is not changed: drop it to get the columns. See
+  `docs/failure_diagnosis.md`.
+
 - **Check whether a fixed issue has stopped in production (#1006)** —
   `issue_store.check_issue()` compares the checked sessions before a deployment
   with those since, and answers `still_happening`, `not_enough_data` or
@@ -305,6 +315,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   200,000. Credential requests, including the `TOOL_PAUSED` row that ADK logs
   with each one, show only the tool's name. Judge prompts get longer, so token
   use rises with the size of the tool results.
+- **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
+  `bq-agent-sdk distribution` in the `frequently_asked` and
+  `frequently_unanswered` modes added up only the `top_k` questions they
+  returned (20 by default), so `total_questions` was too low and every
+  `percentage` too high when there were more. Both now count every question
+  that matches the filters. The same applies when semantic grouping falls back
+  to `frequently_asked`.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
