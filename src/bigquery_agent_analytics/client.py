@@ -876,7 +876,7 @@ def _judge_event_text(span: Span) -> str:
     text = summary if isinstance(summary, str) else ""
   if span.error_message:
     text = f"{text} error: {span.error_message}"
-  # Only spaces, as LTRIM does in BigQuery.
+  # Only spaces, as the SQL's two-argument LTRIM does.
   return text.lstrip(" ")
 
 
@@ -902,7 +902,7 @@ def _plain_json(value: Any) -> Any:
   """*value* with every mapping in it as a ``dict``."""
   if isinstance(value, Mapping):
     return {key: _plain_json(item) for key, item in value.items()}
-  if isinstance(value, list):
+  if isinstance(value, (list, tuple)):
     return [_plain_json(item) for item in value]
   return value
 

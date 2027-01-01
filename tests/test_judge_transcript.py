@@ -34,6 +34,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics.client import _judge_event_text
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.system_evaluator import SessionScore
 from bigquery_agent_analytics.trace import EventType
@@ -242,6 +243,11 @@ def _to_json_string(document):
   )
 
 
+def _ltrim(value, characters=None):
+  """LTRIM: without *characters* it removes all whitespace, unlike SQLite's."""
+  return None if value is None else value.lstrip(characters)
+
+
 def _concat(*parts):
   return None if None in parts else "".join(parts)
 
@@ -255,6 +261,8 @@ def connection():
   db.create_function("JSON_TYPE", 1, _json_type)
   db.create_function("TO_JSON_STRING", 1, _to_json_string)
   db.create_function("CONCAT", -1, _concat)
+  db.create_function("LTRIM", 1, _ltrim)
+  db.create_function("LTRIM", 2, _ltrim)
   yield db
   db.close()
 
@@ -372,7 +380,7 @@ def test_api_judge_transcript_reads_any_mapping():
   args = MappingProxyType({"a": MappingProxyType({"b": 1})})
   content = MappingProxyType({"tool": "t", "args": args})
   part = MappingProxyType({"text": "Ships."})
-  artifacts = [MappingProxyType({"parts": [part]})]
+  artifacts = (MappingProxyType({"parts": (part,)}),)
   assert (
       _api_transcript(
           [
@@ -395,3 +403,22 @@ def test_api_judge_hides_credentials_for_an_enum_event_type(event_type):
   content = {"tool": "login", "args": {"client_secret": "s3cret"}}
   transcript = _api_transcript([(event_type, content, None, None)])
   assert transcript == f"{event_type.value}: login"
+
+
+def test_api_judge_hides_a_paused_credential_request_in_any_mapping():
+  content = {"tool": "login", "args": {"client_secret": "s3cret"}}
+  adk = MappingProxyType({"pause_kind": "hitl_credential"})
+  attributes = MappingProxyType({"adk": adk})
+  event = (EventType.TOOL_PAUSED, content, None, attributes)
+  assert _api_transcript([event]) == "TOOL_PAUSED: login"
+
+
+def test_api_judge_accepts_a_state_delta_without_attributes():
+  span = Span(
+      event_type="STATE_DELTA",
+      agent="orders",
+      timestamp=_T0,
+      content={"a": 1},
+      attributes=None,
+  )
+  assert _judge_event_text(span) == "keys: a"

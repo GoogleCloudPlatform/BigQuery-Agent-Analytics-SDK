@@ -512,7 +512,7 @@ CASE
               ''
             ),
             COALESCE(CONCAT(' error: ', NULLIF(error_message, '')), '')
-          ))
+          ), ' ')
         END"""
 
 # The sessions that the judge scores, with each transcript cut to its limit.
