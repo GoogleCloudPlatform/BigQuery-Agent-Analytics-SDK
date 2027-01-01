@@ -103,7 +103,7 @@ WHERE event_type = 'USER_MESSAGE_RECEIVED'
   AND JSON_EXTRACT_SCALAR(content, '$.text_summary') IS NOT NULL
   AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
   AND {where}
-ORDER BY timestamp DESC, session_id
+ORDER BY timestamp DESC, session_id, question
 LIMIT @trace_limit
 """
 
@@ -147,7 +147,7 @@ production AS (
       ) IS NOT NULL
       AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
       AND {where}
-    ORDER BY timestamp DESC, session_id
+    ORDER BY timestamp DESC, session_id, question
     LIMIT @trace_limit
   )
 )
@@ -209,7 +209,7 @@ production AS (
         ) IS NOT NULL
         AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
         AND {where}
-      ORDER BY timestamp DESC, session_id
+      ORDER BY timestamp DESC, session_id, question
       LIMIT @trace_limit
     )
   )
@@ -381,7 +381,7 @@ WITH questions AS (
       content, '$.text_summary'
     ) IS NOT NULL
     AND {where}
-  ORDER BY timestamp DESC, session_id
+  ORDER BY timestamp DESC, session_id, question
   LIMIT @trace_limit
 )
 SELECT
@@ -420,7 +420,7 @@ WITH questions AS (
       content, '$.text_summary'
     ) IS NOT NULL
     AND {where}
-  ORDER BY timestamp DESC, session_id
+  ORDER BY timestamp DESC, session_id, question
   LIMIT @trace_limit
 )
 SELECT

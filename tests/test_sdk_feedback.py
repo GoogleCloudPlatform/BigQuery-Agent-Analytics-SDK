@@ -15,6 +15,7 @@
 """Tests for the SDK feedback module."""
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 from unittest.mock import MagicMock
@@ -199,61 +200,68 @@ class TestLimitKeepsTheLatestQuestions:
           "ml_generate_text_grouping",
       ],
   )
-  def test_latest_first_with_session_id_tiebreaker(self, query):
+  def test_latest_first_with_fixed_tiebreakers(self, query):
     before_limit, _ = query.split("LIMIT @trace_limit")
-    assert before_limit.rstrip().endswith("ORDER BY timestamp DESC, session_id")
+    assert before_limit.rstrip().endswith(
+        "ORDER BY timestamp DESC, session_id, question"
+    )
 
   def test_ai_embed_runs_on_the_limited_rows(self):
     # The sort needs every matching row; the embedding call must not.
     production = _AI_EMBED_SEMANTIC_DRIFT_QUERY.split("production AS (")[1]
+    assert "FROM (" in production
     embed, limited = production.split("FROM (", 1)
     assert "AI.EMBED(" in embed
     assert "AI.EMBED(" not in limited
     assert "LIMIT @trace_limit" in limited
 
   def test_drift_compares_the_latest_questions(self):
-    db = sqlite3.connect(":memory:", check_same_thread=False)
-    db.row_factory = sqlite3.Row
-    db.create_function(
-        "JSON_EXTRACT_SCALAR",
-        2,
-        lambda doc, path: json.loads(doc).get(path.removeprefix("$.")),
-    )
-    db.execute(
-        "CREATE TABLE `p.d.agent_events`"
-        " (session_id, event_type, content, timestamp)"
-    )
-    db.execute("CREATE TABLE `p.d.golden` (question)")
-    db.execute("INSERT INTO `p.d.golden` VALUES ('newest')")
-    db.executemany(
-        "INSERT INTO `p.d.agent_events`"
-        " VALUES (?, 'USER_MESSAGE_RECEIVED', ?, ?)",
-        [
-            ("s1", json.dumps({"text_summary": "oldest"}), 1),
-            # Same timestamp: session_id decides which one is kept.
-            ("s4", json.dumps({"text_summary": "tie, dropped"}), 2),
-            ("s3", json.dumps({"text_summary": "tie, kept"}), 2),
-            ("s2", json.dumps({"text_summary": "newest"}), 3),
-        ],
-    )
+    with contextlib.closing(
+        sqlite3.connect(":memory:", check_same_thread=False)
+    ) as db:
+      db.row_factory = sqlite3.Row
+      db.create_function(
+          "JSON_EXTRACT_SCALAR",
+          2,
+          lambda doc, path: json.loads(doc).get(path.removeprefix("$.")),
+      )
+      db.execute(
+          "CREATE TABLE `p.d.agent_events`"
+          " (session_id, event_type, content, timestamp)"
+      )
+      db.execute("CREATE TABLE `p.d.golden` (question)")
+      db.execute("INSERT INTO `p.d.golden` VALUES ('newest')")
+      db.executemany(
+          "INSERT INTO `p.d.agent_events`"
+          " VALUES (?, 'USER_MESSAGE_RECEIVED', ?, ?)",
+          [
+              ("s1", json.dumps({"text_summary": "oldest"}), 1),
+              # Same timestamp: session_id, then the text, decides which one
+              # is kept.
+              ("s4", json.dumps({"text_summary": "tie, dropped"}), 2),
+              ("s3", json.dumps({"text_summary": "tie, same session"}), 2),
+              ("s3", json.dumps({"text_summary": "tie, kept"}), 2),
+              ("s2", json.dumps({"text_summary": "newest"}), 3),
+          ],
+      )
 
-    def query(sql, job_config=None):
-      job = MagicMock()
-      params = {"trace_limit": 2} if "@trace_limit" in sql else {}
-      job.result.return_value = [dict(r) for r in db.execute(sql, params)]
-      return job
+      def query(sql, job_config=None):
+        job = MagicMock()
+        params = {"trace_limit": 2} if "@trace_limit" in sql else {}
+        job.result.return_value = [dict(r) for r in db.execute(sql, params)]
+        return job
 
-    report = asyncio.run(
-        compute_drift(
-            bq_client=MagicMock(query=query),
-            project_id="p",
-            dataset_id="d",
-            table_id="agent_events",
-            golden_table="golden",
-            where_clause="1=1",
-            query_params=[],
-        )
-    )
+      report = asyncio.run(
+          compute_drift(
+              bq_client=MagicMock(query=query),
+              project_id="p",
+              dataset_id="d",
+              table_id="agent_events",
+              golden_table="golden",
+              where_clause="1=1",
+              query_params=[],
+          )
+      )
 
     assert report.covered_questions == ["newest"]
     assert report.new_questions == ["tie, kept"]

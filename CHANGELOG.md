@@ -295,7 +295,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Client.deep_analysis` and `BatchEvaluator.evaluate_recent_sessions` also had
   a `LIMIT` without an `ORDER BY`, so BigQuery was free to return any of the
   matching questions or sessions. They now take the newest first, with
-  `session_id` as the tiebreaker. The `AI.EMBED` drift query picks those
+  `session_id` as the tiebreaker, and then the question text in the queries
+  that read questions. The `AI.EMBED` drift query picks those
   questions in a subquery and embeds only them. `BigFramesEvaluator` and
   `Client.insights` already took the newest sessions and now use the same
   tiebreaker. In the `frequently_asked` and `frequently_unanswered` modes of
